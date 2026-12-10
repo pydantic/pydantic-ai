@@ -7,6 +7,7 @@ Pure translation, with no server or plugin in it. Wire payloads are kw-only data
 import difflib
 import hashlib
 import json
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -28,6 +29,8 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -60,6 +63,7 @@ from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session import STEERING
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result, native_stream_event
 from pydantic_ai_pax.ui.rendering.usage_report import SessionUsage, format_cost, starts_turn
 
 MONTY_TOOL = 'run_code'
@@ -163,7 +167,9 @@ class Questions:
     asker: str | None = None
     """Who asks when it is not the conversation itself, such as a delegated task."""
     approval: ApprovalInfo | None = None
-    """Set when the question asks to approve a held tool call; its one question's labels approve or deny it."""
+    """Details of a call `/permissions` holds, for its card; its one question's labels approve or deny it."""
+    needs_user_approval: bool = False
+    """Set on every approval the server asks for (a held tool call or a plan), which only the user answers."""
 
 
 @dataclass(kw_only=True)
@@ -1130,28 +1136,20 @@ def image_id(image: BinaryContent) -> str:
 
 
 class ImageIds:
-    """The transcript IDs of a live session's images, each hashed once while the session holds the image."""
+    """The transcript IDs of a live session's images, each hashed once and forgotten once nothing holds the image."""
 
     def __init__(self) -> None:
         """Start knowing no image."""
-        self._known: dict[int, tuple[BinaryContent, str]] = {}
-        """By `id()`, which stays unique as the image is kept here with its ID."""
+        self._known: dict[int, tuple[weakref.ref[BinaryContent], str]] = {}
+        """By `id()`, which stays unique while the image lives."""
 
     def __call__(self, image: BinaryContent) -> str:
         """The ID of `image`."""
-        known = self._known.get(id(image))
+        key = id(image)
+        known = self._known.get(key)
         if known is None:
-            known = self._known[id(image)] = (image, image_id(image))
+            known = self._known[key] = (weakref.ref(image, lambda _: self._known.pop(key, None)), image_id(image))
         return known[1]
-
-    def find(self, wanted: str) -> BinaryContent | None:
-        """The image whose ID is `wanted`, of those the transcript listed and the session still holds."""
-        return next((image for image, known in self._known.values() if known == wanted), None)
-
-    def keep(self, images: Sequence[BinaryContent]) -> None:
-        """Forget every image but `images`, those the session holds now."""
-        held = {id(image) for image in images}
-        self._known = {key: known for key, known in self._known.items() if key in held}
 
 
 def user_images(part: UserPromptPart) -> list[BinaryContent]:
@@ -1193,13 +1191,13 @@ def user_item(part: UserPromptPart, *, id: str, image_ids: ImageIds | None = Non
 
 
 def history_images(messages: Sequence[ModelMessage]) -> list[BinaryContent]:
-    """Every image the prompts of a history carry."""
+    """Every image the typed prompts of a history carry, as its transcript lists them."""
     return [
         image
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, UserPromptPart)
+        if is_typed_prompt(part)
         for image in user_images(part)
     ]
 
@@ -1275,7 +1273,7 @@ def _join_tool_result(history: _HistoryEntriesContext, part: ToolReturnPart) -> 
 
 
 def _add_response_entries(history: _HistoryEntriesContext, response: ModelResponse) -> None:
-    """Add `response`'s text, thinking, and tool calls."""
+    """Add `response`'s text, thinking, and tool calls, native ones with their results."""
     for part in response.parts:
         match part:
             case TextPart() if part.content:
@@ -1284,6 +1282,10 @@ def _add_response_entries(history: _HistoryEntriesContext, response: ModelRespon
                 history.entries.append(Item(id=f'h{len(history.entries)}', kind='thinking', text=part.content))
             case ToolCallPart():
                 _add_tool_call(history, part)
+            case NativeToolCallPart():
+                _add_tool_call(history, native_call(part))
+            case NativeToolReturnPart():
+                _join_tool_result(history, native_result(part))
             case _:
                 pass
 
@@ -1303,12 +1305,19 @@ def _add_tool_call(history: _HistoryEntriesContext, part: ToolCallPart) -> None:
         history.edits[part.tool_call_id] = part
 
 
-def questions_info(request: AskUserRequest, *, asker: str | None, approval: ApprovalInfo | None = None) -> Questions:
-    """The browser's copy of an `ask_user_question` request, or of the question approving a held call."""
+def questions_info(
+    request: AskUserRequest,
+    *,
+    asker: str | None,
+    approval: ApprovalInfo | None = None,
+    needs_user_approval: bool = False,
+) -> Questions:
+    """The browser's copy of an `ask_user_question` request, or of the question asking for an approval."""
     return Questions(
         id=request.id,
         asker=asker,
         approval=approval,
+        needs_user_approval=needs_user_approval,
         questions=[
             QuestionInfo(
                 header=question.header,
@@ -1353,6 +1362,7 @@ class EventTranslator:
         ]
 
     def _translate(self, event: AgentStreamEvent) -> list[ItemMessage]:
+        event = native_stream_event(event) or event
         if isinstance(event, PartStartEvent):
             return self._start(event)
         if isinstance(event, PartDeltaEvent):
