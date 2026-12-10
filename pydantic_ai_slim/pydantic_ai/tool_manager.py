@@ -10,13 +10,11 @@ from typing import TYPE_CHECKING, Any, Generic, Literal
 
 import pydantic
 import pydantic_core
-from opentelemetry.baggage import get_baggage
-from opentelemetry.trace import INVALID_SPAN, NoOpTracer, get_current_span
 from pydantic import ValidationError
 
 from . import _usage_attribution, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
-from ._instrumentation import RUN_ID_BAGGAGE_KEY
+from ._instrumentation import record_denied_tool_call
 from ._output import (
     ObjectOutputProcessor,
     OutputSchema,
@@ -304,41 +302,6 @@ def _json_types(property_schema: dict[str, Any]) -> set[str]:
     if 'number' in types:
         types.add('integer')
     return types
-
-
-def record_denied_tool_call(ctx: RunContext[Any], call: ToolCallPart) -> None:
-    """Record a denied deferred tool call's approval decision on the run's own current span.
-
-    A denied call never executes, so it has no `execute_tool` span of its own to carry
-    the decision, and none is opened for it: the `pydantic_ai.tool.approval_decision`
-    event, with `approved=False`, goes on the span the run currently has open where the
-    denial is applied — the run span itself for a batch's supplied results, the calling
-    tool's span for a call resolved on its own through `handle_call` — so the trace shows
-    that a decision was obtained for the call and what it was. Only the decision is
-    recorded, never who made it: `DeferredToolResults.answered_by` is not read.
-
-    Nothing is recorded unless that span is the run's own. The run must be traced (its
-    tracer is not a `NoOpTracer`), the current span must be recording with a valid
-    context, and the baggage `Instrumentation.wrap_run` attaches for the run's context
-    must name this run, so an uninstrumented run never writes the event onto an
-    enclosing span, such as a host application's, and a span that cannot be attributed
-    to the run gets nothing.
-    """
-    if isinstance(ctx.tracer, NoOpTracer):
-        return
-    if not ctx.run_id or get_baggage(RUN_ID_BAGGAGE_KEY) != ctx.run_id:
-        return
-    span = get_current_span()
-    if span is INVALID_SPAN or not span.is_recording() or not span.get_span_context().is_valid:
-        return
-    span.add_event(
-        'pydantic_ai.tool.approval_decision',
-        {
-            'gen_ai.tool.call.id': call.tool_call_id,
-            'gen_ai.tool.name': call.tool_name,
-            'approved': False,
-        },
-    )
 
 
 def _copy_args(value: Any, *, memo: dict[int, Any] | None = None) -> Any:

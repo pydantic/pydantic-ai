@@ -21,9 +21,10 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, assert_never, cast
 
 from typing_extensions import TypeVar
 
+from pydantic_ai._instrumentation import record_denied_tool_call
 from pydantic_ai._run_context import EventStreamBuffer
 from pydantic_ai._utils import cancel_and_drain
-from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager, ValidatedToolCall, record_denied_tool_call
+from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager, ValidatedToolCall
 from pydantic_graph import GraphRunContext
 from pydantic_graph.basenode import NodeRunEndT
 
@@ -625,10 +626,11 @@ def _record_supplied_denials(
     batch would let a sibling's failure drop the event and would timestamp it only
     once the other calls had finished.
     """
-    if run_ctx := tool_manager.ctx:
-        for call in tool_calls:
-            if isinstance(tool_call_results.get(call.tool_call_id), ToolDenied):
-                record_denied_tool_call(run_ctx, call)
+    run_ctx = tool_manager.ctx
+    assert run_ctx is not None  # A step's tool manager is always bound to the run.
+    for call in tool_calls:
+        if isinstance(tool_call_results.get(call.tool_call_id), ToolDenied):
+            record_denied_tool_call(run_ctx, call)
 
 
 @dataclasses.dataclass
@@ -1290,7 +1292,6 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         deferred_metadata: dict[str, dict[str, Any]],
         deferred_validated_args: dict[str, dict[str, Any]],
     ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
-        # Record the batch's supplied denials before any call in the batch runs.
         _record_supplied_denials(self.tool_manager, tool_calls, tool_call_results)
         results = _CallResults()
         mode = self.tool_manager.get_parallel_execution_mode()

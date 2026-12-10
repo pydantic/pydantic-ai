@@ -31,6 +31,7 @@ from pydantic_ai._instrumentation import (
     model_request_telemetry_url_ids,
     model_response_span_capture,
     open_model_request_span,
+    record_approval_decision,
     record_exception as _record_exception,
     record_uncaught_errors as _record_uncaught_errors,
     redact_binary_content,
@@ -856,7 +857,7 @@ class Instrumentation(AbstractCapability[Any]):
                 # `_run_tool_span` opened is where the decision is applied: record it as an
                 # event on that span. (A denied call never reaches this hook; its decision
                 # is recorded by the tool-execution path when the batch's results are applied.)
-                _record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
+                record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
             # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
             # `opentelemetry-api` versions leaves an enclosing run's span current.
             with bind_tool_call_span(span, run_id=ctx.run_id):
@@ -942,26 +943,6 @@ class Instrumentation(AbstractCapability[Any]):
             ).decode(),
             run_context=ctx,
         )
-
-
-def _record_approval_decision(span: Span, *, tool_name: str, tool_call_id: str, approved: bool) -> None:
-    """Record a deferred tool call's approval decision as an event on its `execute_tool` span.
-
-    A deferral raised during execution is recorded on that run's span (see `_record_deferral`);
-    this event is the answer, recorded when the decision is applied, so its timestamp is the
-    time the decision took effect for this call. Only the decision is recorded here; who
-    answered is recorded separately, by the `pydantic_ai.approval.answered_by` span attribute.
-    """
-    if not span.is_recording():
-        return
-    span.add_event(
-        'pydantic_ai.tool.approval_decision',
-        attributes={
-            'gen_ai.tool.call.id': tool_call_id,
-            'gen_ai.tool.name': tool_name,
-            'approved': approved,
-        },
-    )
 
 
 def _record_retry(span: Span, names: InstrumentationNames, error: BaseException, run_context: RunContext[Any]) -> None:

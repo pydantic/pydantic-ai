@@ -71,6 +71,7 @@ from pydantic_ai.capabilities import (
     IncludeToolReturnSchemas,
     Instrumentation,
     PrepareTools,
+    WrapRunHandler,
 )
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -2349,27 +2350,16 @@ def _approval_test_agent(
     return agent
 
 
-def _approval_decision_events(exporter: 'InMemorySpanExporter') -> list[tuple[str, dict[str, Any]]]:
-    """The approval decision events on the exported `execute_tool` spans: `(span name, event attributes)`."""
-    return [
-        (span.name, dict(event.attributes or {}))
-        for span in exporter.get_finished_spans()
-        if (span.attributes or {}).get('gen_ai.operation.name') == 'execute_tool'
-        for event in span.events
-        if event.name == 'pydantic_ai.tool.approval_decision'
-    ]
+def _decision_events(exporter: 'InMemorySpanExporter', operation_name: str) -> list[tuple[str, dict[str, Any]]]:
+    """The approval decision events on spans of one `gen_ai.operation.name`: `(span name, event attributes)`.
 
-
-def _denial_decision_events(exporter: 'InMemorySpanExporter') -> list[tuple[str, dict[str, Any]]]:
-    """The approval decision events recorded for denied calls: `(span name, event attributes)`.
-
-    A denied call gets no `execute_tool` span of its own, so the batch path records
-    its event on the run span, which is where this collects it from.
+    Approvals are recorded on `execute_tool` spans. A denied call gets no span of its own, so the batch
+    path records its event on the `invoke_agent` run span.
     """
     return [
         (span.name, dict(event.attributes or {}))
         for span in exporter.get_finished_spans()
-        if (span.attributes or {}).get('gen_ai.operation.name') == 'invoke_agent'
+        if (span.attributes or {}).get('gen_ai.operation.name') == operation_name
         for event in span.events
         if event.name == 'pydantic_ai.tool.approval_decision'
     ]
@@ -2401,7 +2391,7 @@ def test_deferred_tool_approval_recorded_on_tool_span():
     )
     assert result.output == 'Done!'
     assert executed == [True]
-    assert _approval_decision_events(exporter) == snapshot(
+    assert _decision_events(exporter, 'execute_tool') == snapshot(
         [
             (
                 'execute_tool my_tool',
@@ -2433,7 +2423,7 @@ def test_deferred_tool_denial_recorded_on_run_span():
     )
     assert result.output == 'Done!'
     assert executed == []
-    assert _denial_decision_events(exporter) == snapshot(
+    assert _decision_events(exporter, 'invoke_agent') == snapshot(
         [
             (
                 'invoke_agent agent',
@@ -2499,7 +2489,7 @@ def test_deferred_tool_denial_recorded_when_sibling_tool_raises():
             deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied(), 'call-2': ToolApproved()}),
         )
     assert executed == ['other_tool']
-    assert _denial_decision_events(exporter) == snapshot(
+    assert _decision_events(exporter, 'invoke_agent') == snapshot(
         [
             (
                 'invoke_agent agent',
@@ -2507,7 +2497,7 @@ def test_deferred_tool_denial_recorded_when_sibling_tool_raises():
             )
         ]
     )
-    assert _approval_decision_events(exporter) == snapshot(
+    assert _decision_events(exporter, 'execute_tool') == snapshot(
         [
             (
                 'execute_tool other_tool',
@@ -2569,7 +2559,7 @@ def test_deferred_tool_approvals_recorded_for_whole_batch():
     )
     assert result.output == 'Done!'
     assert sorted(executed) == ['my_tool', 'other_tool']
-    events = _approval_decision_events(exporter)
+    events = _decision_events(exporter, 'execute_tool')
     assert len(events) == 2
     assert (
         'execute_tool my_tool',
@@ -2584,6 +2574,9 @@ def test_deferred_tool_approvals_recorded_for_whole_batch():
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_approval_decision_not_recorded_when_span_is_not_recording():
     """With a sampler that records nothing, an approved call still runs; no span carries its decision."""
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider(sampler=ALWAYS_OFF)
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
     executed: list[bool] = []
 
     def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -2594,9 +2587,7 @@ def test_approval_decision_not_recorded_when_span_is_not_recording():
     agent = Agent(
         FunctionModel(llm),
         output_type=[str, DeferredToolRequests],
-        capabilities=[
-            Instrumentation(settings=InstrumentationSettings(tracer_provider=TracerProvider(sampler=ALWAYS_OFF)))
-        ],
+        capabilities=[Instrumentation(settings=InstrumentationSettings(tracer_provider=tracer_provider))],
     )
 
     @agent.tool_plain(requires_approval=True)
@@ -2613,16 +2604,7 @@ def test_approval_decision_not_recorded_when_span_is_not_recording():
     )
     assert result.output == 'Done!'
     assert executed == [True]
-
-
-def test_supplied_denials_skipped_without_run_context():
-    """A batch's supplied denials are recorded on the run's own span; without a run context, there is none."""
-    from pydantic_ai._tool_execution import _record_supplied_denials
-
-    tool_manager = ToolManager(toolset=FunctionToolset())
-    assert tool_manager.ctx is None
-    call = ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')
-    _record_supplied_denials(tool_manager, [call], {'call-1': ToolDenied()})
+    assert exporter.get_finished_spans() == ()
 
 
 def _deny_all_deferred(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
@@ -2661,7 +2643,7 @@ def test_deferred_tool_denial_recorded_when_handler_denies_inline():
     result = agent.run_sync('Hello')
     assert result.output == 'Done!'
     assert executed == []
-    assert _denial_decision_events(exporter) == snapshot(
+    assert _decision_events(exporter, 'invoke_agent') == snapshot(
         [
             (
                 'invoke_agent agent',
@@ -2713,7 +2695,7 @@ def test_deferred_tool_denial_recorded_on_single_call_path():
     result = agent.run_sync('Hello')
     assert result.output == 'Done!'
     assert executed == []
-    assert _approval_decision_events(exporter) == snapshot(
+    assert _decision_events(exporter, 'execute_tool') == snapshot(
         [
             (
                 'execute_tool outer',
@@ -2762,7 +2744,7 @@ def test_deferred_tool_denial_recorded_with_instrumentation_version_2():
     )
     assert result.output == 'Done!'
     assert executed == []
-    events = _denial_decision_events(exporter)
+    events = _decision_events(exporter, 'invoke_agent')
     assert len(events) == 1
     assert events[0][1] == {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False}
     assert _execute_tool_span_names(exporter) == []
@@ -2816,7 +2798,7 @@ def test_deferred_tool_denial_not_recorded_when_context_names_another_run():
     hooks = Hooks()
 
     @hooks.on.run
-    async def replace_run_identifier(ctx: RunContext[Any], *, handler: Any) -> AgentRunResult[Any]:
+    async def replace_run_identifier(ctx: RunContext[Any], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         token = attach(set_baggage('gen_ai.agent.call.id', 'another-run'))
         try:
             return await handler()
