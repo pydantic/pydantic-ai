@@ -18,7 +18,7 @@ from pydantic_ai import CallToolsNode, ModelRequestNode
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapRunHandler, WrapToolExecuteHandler
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolFailedError, ToolRetryError
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
@@ -110,10 +110,14 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     replay is safe, and saves a `ContinuableSnapshot` at every settled
     `CallToolsNode` boundary -- folding in the pending tool-return request, so
     the point is durable the moment the tool completes -- plus a fallback save
-    at `after_run` when the run ends past that boundary. A run that *fails*
-    saves the live at-failure history (see `on_run_error`), classified by its
-    tool-work state: `complete` when every tool call is resolved,
-    `interrupted` otherwise.
+    at `after_run` when the run ends past that boundary. With
+    `capture_frontier=True`, it also checkpoints accepted request histories
+    before the first model request (and before any later request whose history
+    changed after the preceding `CallToolsNode` save) and the model response
+    before tool execution. A run that *fails* saves the live at-failure history
+    (see `on_run_error`), classified by its tool-work state: `complete` when
+    every tool call is resolved, `interrupted` otherwise. Snapshots whose state
+    and messages match the last saved snapshot are skipped.
 
     A run that crashes between `before_tool_execute` and `after_tool_execute`
     leaves a visible event trail, a `started` tool-effect record (the
@@ -193,10 +197,13 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     """Free-form metadata stored on the `RunRecord` and on each event."""
 
     capture_frontier: bool = False
-    """Also checkpoint accepted inputs and model tool-call frontiers before execution.
+    """Also checkpoint accepted request histories and model response frontiers before execution.
 
-    These additional writes make first-request failures and process kills before a
-    settled tool cycle inspectable. They do not make side effects safe to replay.
+    Saves before the first model request, before any later request whose history changed
+    after the preceding `CallToolsNode` save (such as redaction or compaction), and after
+    each model response before tools run. Snapshots matching the last saved state and
+    messages are skipped. These writes make first-request failures and process kills before
+    a settled tool cycle inspectable; they do not make side effects safe to replay.
     """
 
     _event_sequence: int = field(default=0, init=False, repr=False)
@@ -205,8 +212,6 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     _last_snapshot_key: str | None = field(default=None, init=False, repr=False)
     _last_snapshot_step: int | None = field(default=None, init=False, repr=False)
     _last_snapshot_state: SnapshotState | None = field(default=None, init=False, repr=False)
-    _next_request_saved: bool = field(default=False, init=False, repr=False)
-    """The last `CallToolsNode` snapshot already holds the next request, so its frontier save is redundant."""
     _open_tool_calls: set[int] = field(default_factory=set[int], init=False, repr=False)
     """`id()` of each call whose `started` effect this run wrote and no terminal hook has finished yet."""
 
@@ -612,7 +617,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         state: SnapshotState = 'complete',
     ) -> None:
         """Save and announce a snapshot, unless it repeats the last one saved."""
-        if state == self._last_snapshot_state and messages == self._last_snapshot_messages:
+        if state == self._last_snapshot_state and _identical(messages, self._last_snapshot_messages):
             return
         await self._save_snapshot(
             run_id=self._effective_run_id(ctx),
@@ -641,14 +646,14 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         """Persist the live at-failure history as the run's last resume point, then emit `run_failed`.
 
         The single error-path save site: reads the list reference stashed by
-        `after_node_run` (see `_stash_live_history`), whose content at this
-        point is the full history the run had built when it failed -- including
-        a failing model request's payload and any partial tool returns captured
-        by the graph during unwind. Nothing is compared against the store:
-        the live history is by definition the newest state, so an earlier
-        boundary snapshot is simply superseded, and a history a sticky
-        processor trimmed is persisted as trimmed -- exactly what the next
-        request would have sent.
+        `after_node_run` or `before_model_request` (see `_stash_live_history`),
+        whose content at this point is the full history the run had built when
+        it failed -- including a failing model request's payload and any
+        partial tool returns captured by the graph during unwind. Nothing is
+        read back from the store, and a snapshot whose history and state match
+        the last save is not written or emitted again; any changed history
+        (including one a sticky processor trimmed) supersedes the previous
+        snapshot.
 
         The history is saved whenever it contains a model response (a bare
         prompt equals restarting the run), classified `complete` when every
@@ -674,10 +679,26 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     ) -> ModelRequestContext:
         if self.capture_frontier:
             self._stash_live_history(ctx)
-            if not self._next_request_saved:
-                messages = list(ctx.messages)
-                await self._save_continuable_snapshot(ctx, messages, ctx.run_step, _snapshot_state(messages))
-        self._next_request_saved = False
+            messages = list(ctx.messages)
+            state = _snapshot_state(messages)
+            saved = self._last_snapshot_messages
+            # The preceding `CallToolsNode` saved the pending request before `_prepare_request` stamped
+            # per-request metadata (`timestamp`, `run_id`, `conversation_id`, `instructions`); skip the
+            # frontier write unless content changed (for example via `ProcessHistory` redaction or compaction).
+            matches_pending = (
+                state == self._last_snapshot_state
+                and saved is not None
+                and len(messages) == len(saved)
+                and bool(messages)
+                and isinstance(messages[-1], ModelRequest)
+                and isinstance(saved[-1], ModelRequest)
+                and _identical(messages[:-1], saved[:-1])
+                and _identical(messages[-1].parts, saved[-1].parts)
+                and _identical(messages[-1].metadata, saved[-1].metadata)
+                and messages[-1].state == saved[-1].state
+            )
+            if not matches_pending:
+                await self._save_continuable_snapshot(ctx, messages, ctx.run_step, state)
         await self._record_event(ctx, kind='model_request_started')
         return request_context
 
@@ -823,7 +844,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         defense in case a custom node reshapes history. `after_run` compares the
         saved content with the final history, including same-length rewrites
         by other capabilities. With `capture_frontier`, the next request's frontier
-        save is skipped: this snapshot already holds that request.
+        save is skipped unless history is rewritten before the request is sent.
 
         This save is the durable one: it lands in the store while the run is
         still healthy, so it survives a hard kill that fires no hook. The
@@ -847,5 +868,4 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
                 messages = [*messages, result.request]
             if is_provider_valid(messages):
                 await self._save_continuable_snapshot(ctx, messages, ctx.run_step)
-                self._next_request_saved = isinstance(result, ModelRequestNode)
         return result

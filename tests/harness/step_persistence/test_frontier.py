@@ -1,16 +1,28 @@
 """Earlier checkpoints are opt-in and survive a real process kill without unwind hooks."""
 
+from __future__ import annotations
+
 import subprocess
 import sys
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 
 import anyio
 import pytest
 
-from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai.capabilities import Hooks
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai import Agent, AgentRunResult, CallToolsNode, RunContext
+from pydantic_ai.capabilities import Hooks, ProcessHistory
+from pydantic_ai.capabilities.abstract import AgentNode, NodeResult
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence import (
@@ -136,15 +148,16 @@ async def test_recovery_inspection_reports_facts_not_replay_permission() -> None
     assert inspected.failed_tools == ('push',)
 
 
-async def test_frontier_saves_each_history_once() -> None:
-    store = InMemoryStepStore()
+@pytest.mark.parametrize('backend', ['memory', 'sqlite'])
+async def test_frontier_saves_each_history_once(backend: str, tmp_path: Path) -> None:
+    store = InMemoryStepStore() if backend == 'memory' else SqliteStepStore(database=tmp_path / 'steps.db')
     agent = Agent(TestModel(call_tools=['ping']), capabilities=[StepPersistence(store=store, capture_frontier=True)])
 
     @agent.tool_plain
     def ping() -> str:
         return 'pong'
 
-    await agent.run('go', run_id='once')
+    result = await agent.run('go', run_id='once')
     snapshots = await store.list_snapshots(run_id='once', include_interrupted=True)
     # Prompt, tool-call frontier, tool returns with the next request, final response: one save each.
     assert [(s.state, len(s.messages)) for s in snapshots] == [
@@ -153,3 +166,100 @@ async def test_frontier_saves_each_history_once() -> None:
         ('complete', 3),
         ('complete', 4),
     ]
+    assert snapshots[-1].messages == result.all_messages()
+
+
+async def test_frontier_saves_when_process_history_rewrites_tool_return() -> None:
+    store = InMemoryStepStore()
+    in_flight_returns: list[object] = []
+
+    def redact(messages: list[ModelMessage]) -> list[ModelMessage]:
+        rewritten: list[ModelMessage] = []
+        for message in messages:
+            if isinstance(message, ModelRequest):
+                parts = [
+                    replace(part, content='[redacted]') if isinstance(part, ToolReturnPart) else part
+                    for part in message.parts
+                ]
+                rewritten.append(replace(message, parts=parts))
+            else:
+                rewritten.append(message)
+        return rewritten
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(m, ModelResponse) for m in messages):
+            return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='fetch-1')])
+        snap = await store.latest_snapshot(run_id='redact')
+        assert snap is not None
+        assert isinstance(snap.messages[-1], ModelRequest)
+        part = snap.messages[-1].parts[-1]
+        assert isinstance(part, ToolReturnPart)
+        in_flight_returns.append(part.content)
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model),
+        capabilities=[ProcessHistory(redact), StepPersistence(store=store, capture_frontier=True)],
+    )
+
+    @agent.tool_plain
+    def fetch() -> str:
+        return 'raw-secret'
+
+    await agent.run('go', run_id='redact')
+    assert in_flight_returns == ['[redacted]']
+    snapshots = await store.list_snapshots(run_id='redact', include_interrupted=True)
+    assert [(s.state, len(s.messages)) for s in snapshots] == [
+        ('complete', 1),
+        ('interrupted', 2),
+        ('complete', 3),
+        ('complete', 3),
+        ('complete', 4),
+    ]
+
+
+async def test_on_run_error_skips_identical_snapshot() -> None:
+    # With capture_frontier=True, before_model_request already saved the prompt; on_run_error must not repeat it.
+    store = InMemoryStepStore()
+    notices: list[SnapshotSavedEvent] = []
+    hooks = Hooks()
+
+    @hooks.on.event(SnapshotSavedEvent)
+    async def on_saved(ctx: RunContext[None], event: SnapshotSavedEvent) -> None:
+        notices.append(event)
+
+    async def fail_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        assert len(await store.list_snapshots(run_id='err-frontier', include_interrupted=True)) == 1
+        raise RuntimeError('provider failed')
+        yield ''  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(stream_function=fail_stream),
+        capabilities=[StepPersistence(store=store, capture_frontier=True), hooks],
+    )
+    with pytest.raises(RuntimeError, match='provider failed'):
+        await agent.run('prompt', run_id='err-frontier')
+    assert len(await store.list_snapshots(run_id='err-frontier', include_interrupted=True)) == 1
+    assert len(notices) == 1
+    assert any(e.kind == 'run_failed' for e in await store.list_events(run_id='err-frontier'))
+
+    # With capture_frontier=False, an error after a settled save with unchanged history must not repeat it either.
+    fail_hooks = Hooks()
+
+    @fail_hooks.on.after_node_run
+    async def fail_after_tools(
+        ctx: RunContext[None], *, node: AgentNode[None], result: NodeResult[None]
+    ) -> NodeResult[None]:
+        if isinstance(node, CallToolsNode):
+            assert len(await store.list_snapshots(run_id='err-default', include_interrupted=True)) == 1
+            raise RuntimeError('post-boundary failed')
+        return result
+
+    agent_default = Agent(
+        TestModel(custom_output_text='ok'),
+        capabilities=[fail_hooks, StepPersistence(store=store)],
+    )
+    with pytest.raises(RuntimeError, match='post-boundary failed'):
+        await agent_default.run('prompt', run_id='err-default')
+    assert len(await store.list_snapshots(run_id='err-default', include_interrupted=True)) == 1
+    assert any(e.kind == 'run_failed' for e in await store.list_events(run_id='err-default'))
