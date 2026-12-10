@@ -8971,18 +8971,21 @@ async def test_text_without_a_lookalike_gets_no_note_and_no_announcement() -> No
     assert conn.sent == ['Just a question.']
 
 
-async def test_framing_announcement_always_opens_the_instructions_and_is_not_repeated() -> None:
+@pytest.mark.parametrize('system_role', [True, False], ids=['system-role', 'no-system-role'])
+async def test_framing_announcement_always_opens_the_instructions_and_is_not_repeated(system_role: bool) -> None:
     conn = FakeRealtimeConnection([ResponseDone()])
     agent: Agent[None, str] = Agent(instructions='Be brief.')
-    model = FakeRealtimeModel(conn, settings={'framing_announcement': 'always'})
-    announcement = lookalike_note_announcement(system_role=True)
+    model = FakeRealtimeModel(
+        conn, profile=_profile(supports_system_messages=system_role), settings={'framing_announcement': 'always'}
+    )
+    announcement = lookalike_note_announcement(system_role=system_role)
 
     async with agent.realtime(model).session() as session:
         await session.send(LOOKALIKE)
         _ = [event async for event in session]
 
     assert model.last_instructions == f'{announcement}\n\nBe brief.'
-    assert [type(item) for item in conn.sent] == [NoteContext, str]
+    assert [type(item) for item in conn.sent] == [NoteContext if system_role else TextContext, str]
     assert all(announcement not in str(item) for item in conn.sent)
 
 
