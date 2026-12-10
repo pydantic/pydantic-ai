@@ -387,7 +387,11 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         | None = None,
         **kwargs: object,
     ) -> v2_schema.ResumeSessionResponse:
-        """Reopen a stored or resident session, optionally replaying its stored v2 transcript from the start."""
+        """Reopen a stored or resident session, optionally replaying its stored v2 transcript.
+
+        An in-flight resident turn is preserved rather than cancelled. Every successful resume emits
+        the session's current `state_update` snapshot (after any requested replay) before returning.
+        """
         assert self._conn is not None, 'resume_session called before on_connect()'
         if replay_from is not None and not isinstance(replay_from, v2_schema.ReplayFromStartVariant):
             raise acp.RequestError.invalid_params(
@@ -399,6 +403,9 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             for update in replay_updates:
                 await self._conn.session_update(session_id=session_id, update=_sanitize_replay_update(update))
             await self._conn.session_update(session_id=session_id, update=v2_schema.SessionReplayComplete())
+        # Per ACP v2, every successful session/resume MUST emit the current state snapshot before
+        # returning, even when replay_from is omitted.
+        await self._conn.session_update(session_id=session_id, update=state.current_state)
         options = self._model_config_options(state.model)
         if options is not None:
             return v2_schema.ResumeSessionResponse(config_options=options)
@@ -410,24 +417,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         stored = await load_stored_session(store, session_id)
         if stored is None:
             raise session_not_found(session_id)
-        # Build replacement config before popping/cancelling any resident session so a config
-        # failure leaves the live session intact.
         config = await self._build_config(session_id, cwd, mcp_servers)
-        prior = self._sessions.pop(session_id, None)
-        prior_ahead = False
-        if prior is not None:
-            await self._cancel_all_turns(prior)
-            # Re-read the store in case a turn finished saving while `_build_config` awaited,
-            # and keep `prior` if a completed turn committed before its save was cancelled.
-            stored = await load_stored_session(store, session_id) or stored
-            if len(prior.history) > len(stored.messages):
-                prior_ahead = True
-                stored = StoredSession(
-                    messages=list(prior.history),
-                    updates=list(prior.v1_transcript),
-                    v2_updates=list(prior.transcript),
-                    model=prior.model,
-                )
         state = V2SessionState(
             session_id=session_id,
             config=config,
@@ -437,32 +427,39 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             v1_transcript=list(stored.updates),
             model=stored.model,
         )
-        if prior_ahead:
-            await self._persist(state)
         return state, list(stored.v2_updates)
 
     async def _load_resumed_state(
         self, session_id: str, cwd: str, mcp_servers: V2McpServers
     ) -> tuple[V2SessionState[AgentDepsT], list[v2_schema.SessionUpdate]]:
+        resident = self._sessions.get(session_id)
+        if resident is not None and any(not task.done() for task in resident.queued_turns):
+            # Keep an in-flight turn running when a client reattaches; rebuild config safely first
+            # for subsequent turns and clear workspace-relative remembered approvals.
+            config = await self._build_config(session_id, cwd, mcp_servers)
+            if self._sessions.get(session_id) is not resident:
+                raise session_not_found(session_id)
+            resident.config = config
+            resident.cwd = cwd
+            resident.always_allow.clear()
+            resident.always_reject.clear()
+            return resident, list(resident.transcript)
         if self._session_store is not None:
             return await self._load_stored_resumed_state(self._session_store, session_id, cwd, mcp_servers)
-        if session_id not in self._sessions:
-            raise session_not_found(session_id)
-        # Build replacement config before popping/cancelling the resident session so a config
-        # failure never discards the live session.
-        config = await self._build_config(session_id, cwd, mcp_servers)
-        resident = self._sessions.pop(session_id, None)
         if resident is None:
             raise session_not_found(session_id)
-        await self._cancel_all_turns(resident)
+        config = await self._build_config(session_id, cwd, mcp_servers)
+        popped = self._sessions.pop(session_id, None)
+        if popped is None:
+            raise session_not_found(session_id)
         # Do not carry remembered `always_allow`/`always_reject` across a resume that rebuilds
         # `cwd`/MCP config: default permission scopes are workspace-relative.
         state = V2SessionState(
             session_id=session_id,
             config=config,
             cwd=cwd,
-            history=list(resident.history),
-            model=resident.model,
+            history=list(popped.history),
+            model=popped.model,
         )
         return state, []
 
@@ -638,7 +635,9 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
 
         captured: list[ModelMessage] = []
         try:
-            await conn.session_update(session_id=state.session_id, update=v2_schema.RunningSessionStateUpdate())
+            running = v2_schema.RunningSessionStateUpdate()
+            state.current_state = running
+            await conn.session_update(session_id=state.session_id, update=running)
             while True:
                 with capture_run_messages() as captured:
                     async with self._agent.run_stream_events(
@@ -668,6 +667,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 deferred_results = await self._resolve_approvals(turn, state, output)
                 run_input = None
         except (asyncio.CancelledError, TurnCancelled):
+            state.current_state = v2_schema.IdleSessionStateUpdate()
             with anyio.CancelScope(shield=True):
                 await self._fail_outstanding_tool_calls(turn, cancelled=True)
                 with contextlib.suppress(Exception):
@@ -681,6 +681,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 await self._fail_outstanding_tool_calls(turn, record=True)
             history, stop_reason = apply_usage_limit(exc, usage, captured, history, turn.started)
         except Exception as exc:
+            state.current_state = v2_schema.IdleSessionStateUpdate()
             with anyio.CancelScope(shield=True):
                 await self._fail_outstanding_tool_calls(turn)
                 error = _exception_to_v2_error(exc)
@@ -703,6 +704,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 )
                 stop_reason = 'cancelled'
 
+        state.current_state = v2_schema.IdleSessionStateUpdate()
         with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
             await conn.session_update(
                 session_id=state.session_id,
@@ -945,7 +947,9 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             decision, asked_client = await self._resolve_one_approval(turn, state, call, asked_client)
             results.approvals[call.tool_call_id] = decision
         if asked_client:
-            await turn.conn.session_update(session_id=turn.session_id, update=v2_schema.RunningSessionStateUpdate())
+            running = v2_schema.RunningSessionStateUpdate()
+            state.current_state = running
+            await turn.conn.session_update(session_id=turn.session_id, update=running)
         return results
 
     async def _resolve_one_approval(
@@ -962,9 +966,9 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         if decision is None:
             if not asked_client:
                 asked_client = True
-                await turn.conn.session_update(
-                    session_id=turn.session_id, update=v2_schema.RequiresActionSessionStateUpdate()
-                )
+                requires_action = v2_schema.RequiresActionSessionStateUpdate()
+                state.current_state = requires_action
+                await turn.conn.session_update(session_id=turn.session_id, update=requires_action)
             decision = await self._request_permission(turn, state, call, scope)
         if isinstance(decision, ToolDenied):
             turn.denied.add(call.tool_call_id)

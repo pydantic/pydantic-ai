@@ -30,6 +30,11 @@ V2PermissionSubject: TypeAlias = (
     | v2_schema.OtherPermissionSubject
 )
 
+# Current-state snapshot notifications carried by ACP v2 `state_update`.
+V2SessionStateUpdate: TypeAlias = (
+    v2_schema.IdleSessionStateUpdate | v2_schema.RunningSessionStateUpdate | v2_schema.RequiresActionSessionStateUpdate
+)
+
 
 class ACPv2Client(Protocol):
     """Outbound ACP v2 client surface used by `PydanticAIACPv2Agent`.
@@ -94,4 +99,5 @@ class V2SessionState(Generic[AgentDepsT]):
     idempotency_keys: dict[str, str] = field(default_factory=dict[str, str])
     always_allow: set[Hashable] = field(default_factory=set[Hashable])
     always_reject: set[Hashable] = field(default_factory=set[Hashable])
+    current_state: V2SessionStateUpdate = field(default_factory=v2_schema.IdleSessionStateUpdate)
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))

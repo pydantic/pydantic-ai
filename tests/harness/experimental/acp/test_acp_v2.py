@@ -1147,15 +1147,17 @@ class TestV2ModelsAndPersistence:
             fresh_res = await conn.resume_session(session_id=session.session_id, cwd='/ws')
             assert fresh_res.config_options is None
 
-        # Resume without replay_from restores history and model without sending replay updates.
+        # Resume without replay_from restores history and model and still emits the current-state snapshot
+        # before the resume response arrives.
         reopened_no_replay = V2WireClient()
         async with wire_v2_agent(adapter, reopened_no_replay) as (conn, _c):
             await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
             res = await conn.resume_session(session_id=session.session_id, cwd='/ws')
             assert _select_option(res).current_value == 'test'
-        assert reopened_no_replay.updates == []
+            assert reopened_no_replay.updates == [v2_schema.IdleSessionStateUpdate()]
 
-        # Resume with replay_from=start replays sanitized updates followed by replay_complete.
+        # Resume with replay_from=start replays sanitized updates, replay_complete, then the state snapshot
+        # before the resume response arrives.
         reopened_replay = V2WireClient()
         async with wire_v2_agent(adapter, reopened_replay) as (conn, _c):
             await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
@@ -1164,8 +1166,9 @@ class TestV2ModelsAndPersistence:
                 cwd='/ws',
                 replay_from=v2_schema.ReplayFromStartVariant(),
             )
-        assert isinstance(reopened_replay.updates[0], v2_schema.UserMessageChunk)
-        assert isinstance(reopened_replay.updates[-1], v2_schema.SessionReplayComplete)
+            assert isinstance(reopened_replay.updates[0], v2_schema.UserMessageChunk)
+            assert isinstance(reopened_replay.updates[-2], v2_schema.SessionReplayComplete)
+            assert reopened_replay.updates[-1] == v2_schema.IdleSessionStateUpdate()
         assert reopened_replay.texts() == '{"shell":"out"}'
         # Completion tool_call_update must not carry explicit None fields after sanitization.
         tool_updates = [u for u in reopened_replay.updates if isinstance(u, v2_schema.SessionToolCallUpdate)]
@@ -1196,18 +1199,21 @@ class TestV2ModelsAndPersistence:
 
         resumed_no_replay = await no_store.resume_session(session_id=created.session_id, cwd='/ws2')
         assert _select_option(resumed_no_replay).current_value == 'test'
-        assert no_store_client.updates == []
+        assert no_store_client.updates == [v2_schema.IdleSessionStateUpdate()]
         assert no_store.session_history(created.session_id) == history_before
         assert no_store_cwds == ['/ws1', '/ws2']
 
-        # With replay_from=start on a resident session without a store, send replay_complete with no replay chunks.
+        # With replay_from=start on a resident session without a store, send replay_complete then idle snapshot.
+        no_store_client.updates.clear()
         await no_store.resume_session(
             session_id=created.session_id,
             cwd='/ws3',
             replay_from=v2_schema.ReplayFromStartVariant(),
         )
-        assert len(no_store_client.updates) == 1
-        assert isinstance(no_store_client.updates[0], v2_schema.SessionReplayComplete)
+        assert no_store_client.updates == [
+            v2_schema.SessionReplayComplete(),
+            v2_schema.IdleSessionStateUpdate(),
+        ]
 
         # A config failure during resident resume (with or without a store) leaves the live session intact.
         plain_no_store = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='alive')))
@@ -1275,7 +1281,8 @@ class TestV2ModelsAndPersistence:
         assert perm_calls == 1
         await perm_adapter.resume_session(session_id=perm_sid, cwd='/ws2')
         await perm_adapter.prompt(session_id=perm_sid, prompt=[_v2_text('go again')])
-        await perm_client.wait_for_idle(count=2)
+        # 1: turn 1 idle, 2: resume idle snapshot, 3: turn 2 idle.
+        await perm_client.wait_for_idle(count=3)
         assert perm_calls == 2
 
         store = InMemorySessionStore()
@@ -1353,7 +1360,8 @@ class TestV2ModelsAndPersistence:
                 replay_from=v2_schema.ReplayFromStartVariant(),
             )
         assert reopened_v2.texts() == 'reply'
-        assert isinstance(reopened_v2.updates[-1], v2_schema.SessionReplayComplete)
+        assert isinstance(reopened_v2.updates[-2], v2_schema.SessionReplayComplete)
+        assert reopened_v2.updates[-1] == v2_schema.IdleSessionStateUpdate()
 
         # Direction 2: created on v1 -> resumed and continued on v2 -> loaded with replay on v1.
         async with wire_router_v1(router) as (conn1_new, _c1):
@@ -1371,7 +1379,8 @@ class TestV2ModelsAndPersistence:
             await conn2_mid.initialize(protocol_version=2, info=_CLIENT_INFO)
             await conn2_mid.resume_session(session_id=v1_session.session_id, cwd='/ws')
             await conn2_mid.prompt(session_id=v1_session.session_id, prompt=[_v2_text('v2 turn 2')])
-            await client2_mid.wait_for_idle()
+            # 1: resume idle snapshot, 2: turn 2 completion idle.
+            await client2_mid.wait_for_idle(count=2)
 
         stored_after_v2_mid = await store.load(v1_session.session_id)
         assert stored_after_v2_mid is not None
@@ -1411,50 +1420,84 @@ class TestV2ModelsAndPersistence:
         assert idle.usage is not None
         assert adapter.session_history(sid)
 
-    async def test_resume_during_post_commit_save_preserves_resident_history(self) -> None:
-        saving = asyncio.Event()
+    async def test_resume_during_in_flight_turn_preserves_turn_and_reports_running_state(self) -> None:
+        in_flight = asyncio.Event()
+        release = asyncio.Event()
 
-        class _BlockingStore(InMemorySessionStore):
-            def __init__(self) -> None:
-                super().__init__()
-                self.block = False
+        async def gated_stream(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+            yield 'working '
+            in_flight.set()
+            await asyncio.wait_for(release.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            yield 'done'
 
-            async def save(self, session_id: str, session: StoredSession) -> None:
-                if self.block:
-                    self.block = False
-                    saving.set()
-                    await asyncio.Event().wait()
-                await super().save(session_id, session)
+        store = InMemorySessionStore()
+        adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=gated_stream)), session_store=store)
+        async with wire_v2_agent(adapter) as (conn, client):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            session = await conn.new_session(cwd='/ws1')
+            await conn.prompt(session_id=session.session_id, prompt=[_v2_text('hi')])
+            await asyncio.wait_for(in_flight.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
-        store = _BlockingStore()
-        adapter = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='saved-turn')), session_store=store)
-        client = V2WireClient()
-        sid = await _start_v2(adapter, client)
-        store.block = True
-        await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')])
-        await asyncio.wait_for(saving.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            # Resuming while the turn is in flight must not cancel it and must emit `running` before
+            # the resume response returns (both with and without `replay_from`).
+            client.updates.clear()
+            await conn.resume_session(session_id=session.session_id, cwd='/ws2')
+            assert client.updates == [v2_schema.RunningSessionStateUpdate()]
 
-        # Resume while the turn's post-commit save is blocked: the committed turn must not be lost.
-        client.updates.clear()
-        await adapter.resume_session(
-            session_id=sid,
-            cwd='/ws2',
-            replay_from=v2_schema.ReplayFromStartVariant(),
-        )
-        assert adapter.session_history(sid)
-        assert client.texts() == 'saved-turn'
-        stored = await store.load(sid)
-        assert stored is not None and len(stored.messages) == len(adapter.session_history(sid) or [])
-
-        # A config failure on stored resume also leaves the live resident session intact.
-        with pytest.raises(RequestError) as e_cfg:
-            await adapter.resume_session(
-                session_id=sid,
-                cwd='/ws3',
-                mcp_servers=[v2_schema.StdioMcpServer(name='m', command='echo', args=[])],
+            client.updates.clear()
+            await conn.resume_session(
+                session_id=session.session_id,
+                cwd='/ws2',
+                replay_from=v2_schema.ReplayFromStartVariant(),
             )
-        assert e_cfg.value.code == -32602
-        assert adapter.session_history(sid) == stored.messages
+            assert client.updates == [
+                v2_schema.SessionReplayComplete(),
+                v2_schema.RunningSessionStateUpdate(),
+            ]
+
+            # A config failure during in-flight resume leaves the live turn running.
+            with pytest.raises(RequestError) as e_cfg:
+                await conn.resume_session(
+                    session_id=session.session_id,
+                    cwd='/ws3',
+                    mcp_servers=[v2_schema.StdioMcpServer(name='m', command='echo', args=[])],
+                )
+            assert e_cfg.value.code == -32602
+
+            # Release the turn and verify it completes normally instead of being cancelled.
+            release.set()
+            idle = await client.wait_for_idle()
+            assert idle.stop_reason == 'end_turn'
+            assert 'done' in client.texts()
+
+        # Concurrent close while an in-flight resume awaits session_config raises session-not-found.
+        in_flight2 = asyncio.Event()
+        release2 = asyncio.Event()
+
+        async def gated_stream2(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+            yield 'started'
+            in_flight2.set()
+            await asyncio.wait_for(release2.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+        close_adapter: PydanticAIACPv2Agent[None, str]
+
+        async def close_during_live_resume(session: ACPv2Session) -> ACPSessionConfig[None]:
+            if session.cwd == '/ws-close-live':
+                await close_adapter.close_session(session_id=session.session_id)
+            return ACPSessionConfig(deps=None)
+
+        close_adapter = PydanticAIACPv2Agent(
+            Agent(FunctionModel(stream_function=gated_stream2)),
+            session_config=close_during_live_resume,
+        )
+        close_adapter.on_connect(V2WireClient())
+        await close_adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        live_s = await close_adapter.new_session(cwd='/ws-live')
+        await close_adapter.prompt(session_id=live_s.session_id, prompt=[_v2_text('run')])
+        await asyncio.wait_for(in_flight2.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        with pytest.raises(RequestError) as e_closed:
+            await close_adapter.resume_session(session_id=live_s.session_id, cwd='/ws-close-live')
+        assert e_closed.value.code == -32002
 
 
 class TestDualStackRouterAndClientToolsetFallback:

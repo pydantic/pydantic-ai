@@ -191,11 +191,9 @@ def _permission_content(turn: _TurnState, tool_call_id: str, fields: _ToolCallFi
 class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
     """An ACP agent backed by a Pydantic AI [`Agent`][pydantic_ai.Agent].
 
-    Each ACP session is an independent conversation, keyed by session ID. Pass the instance to
-    [`run_acp_stdio`][pydantic_ai_harness.experimental.acp.run_acp_stdio] (or the lower-level `acp.run_agent`)
-    to serve it over stdio. When calling `acp.run_agent` yourself, pass `use_unstable_protocol=True`
-    as `run_acp_stdio` does, or the SDK router rejects `session/close` (still UNSTABLE in the SDK)
-    with `method_not_found`.
+    Each ACP session is an independent conversation, keyed by session ID. Use
+    [`run_acp_stdio`][pydantic_ai_harness.experimental.acp.run_acp_stdio] to serve dual-stack ACP v1/v2
+    over stdio, or pass this adapter to `acp.run_agent` for a v1-only server.
 
     A tool that [requires approval](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/)
     pauses the run and asks the client via `session/request_permission`; "always allow"/"always
