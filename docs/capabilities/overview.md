@@ -113,6 +113,7 @@ Finding and reading things on the open web.
 | [You.com Research](https://pydantic.dev/docs/ai/harness/youdotcom/) | Harness | Cited answers and multi-step research via the You.com Answer, Research, and Finance Research APIs |
 | [Firecrawl Search](../harness/firecrawl-search.md) | Harness | Web research via [Firecrawl](https://www.firecrawl.dev): search with query-relevant highlights or full-page markdown, and page scraping |
 | [Keenable Search](../harness/keenable-search.md) | Harness | Web research via [Keenable](https://keenable.ai): excerpted search and full-page reads, keyless and with no extra to install |
+| [TinyFish Search](../harness/tinyfish-search.md) | Harness | Web research via [TinyFish](https://www.tinyfish.ai): excerpted search and browser-rendered page reads, with no extra to install |
 | [Browser Use](https://pydantic.dev/docs/ai/harness/browser-use/) | Harness | Hand web tasks to an autonomous [browser-use](https://github.com/browser-use/browser-use) agent driving a real browser |
 | [CDP Browser](https://pydantic.dev/docs/ai/harness/cdp-browser/) | Harness | Drive a throwaway Chrome tab with raw DevTools Protocol commands, best from Code Mode |
 | [Playwright Browser](https://pydantic.dev/docs/ai/harness/playwright/) | Harness | Drive a real Chromium page yourself: navigate, click, type, read, and inspect what the page did |

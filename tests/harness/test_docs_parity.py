@@ -133,6 +133,7 @@ _ALLOWED_CLASSNAME_HEADINGS = {
     'OpenSandbox',
     'PostHog',
     'StackOne',
+    'TinyFish',
 }
 _FORBIDDEN_HEADINGS = {'overflow', 'authoring', 'overflow capability', 'compaction capabilities'}
 
@@ -196,6 +197,7 @@ _CAPABILITY_PAGE_META = {
     'youdotcom.md': ('youdotcom', 'You.com'),
     'keenable-search.md': ('keenable', 'Keenable Search'),
     'firecrawl-search.md': ('firecrawl', 'Firecrawl Search'),
+    'tinyfish-search.md': ('tinyfish', 'TinyFish Search'),
     'macroscope.md': ('macroscope', 'Macroscope'),
     'browser-use.md': ('browser_use', 'Browser Use'),
     'cdp-browser.md': ('cdp_browser', 'CDP Browser'),

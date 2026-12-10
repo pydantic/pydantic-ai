@@ -2,7 +2,7 @@
 
 Web research and browser capabilities: `Researcher` (a ready-made research stack), `ExaSearch` /
 `ExaAgent` (Exa API), `YouSearch` / `YouResearch` (You.com API), `KeenableSearch` (Keenable API, keyless),
-`FirecrawlSearch` (Firecrawl API, key optional),
+`FirecrawlSearch` (Firecrawl API, key optional), `TinyFishSearch` (TinyFish API, browser-rendered page reads),
 `BrowserUse` (hand a goal to an autonomous browser agent), `PlaywrightBrowser` (the model drives Chromium itself),
 `CDPBrowser` (the model's code drives Chrome with raw DevTools Protocol commands), and `ComputerUse` (the model clicks
 and types on the workspace's desktop from screenshots). All are
@@ -16,6 +16,7 @@ capabilities passed in `Agent(capabilities=[...])`.
 | A research agent with cited answers, sub-question delegation, and bounded tool output, no API keys beyond the model | `Researcher` |
 | Same search behaviour on every model, excerpts per hit, domain filters, one vendor | `ExaSearch`, `YouSearch`, or `FirecrawlSearch` |
 | Same search behaviour on every model with no API key and no extra to install | `KeenableSearch` |
+| Search plus page reads rendered in a browser, so JS-heavy pages come back with their content | `TinyFishSearch` |
 | Synthesized, cited answer or multi-step research in one tool call | `ExaSearch(include_deep_search=True)`, `ExaAgent`, or `YouResearch` |
 | Fuzzy goal on unknown pages ("find the Pro plan price") | `BrowserUse` |
 | Known, repeatable flows, logged-in pages, JS-rendered SPAs, deterministic actions | `PlaywrightBrowser` |
@@ -28,19 +29,20 @@ models without native support; pass `local=True` for the fallback (needs `pydant
 and `pydantic-ai-slim[web-fetch]`).
 
 Tool-name collisions: core `WebSearch` (its native tool on Anthropic models), `ExaSearch`, `YouSearch`,
-`KeenableSearch`, and `FirecrawlSearch` all expose a tool named `web_search`; the four harness ones all expose
+`KeenableSearch`, `FirecrawlSearch`, and `TinyFishSearch` all expose a tool named `web_search`; the five harness ones all expose
 `get_page`. Use one search capability
 per agent, wrap extras in core `PrefixTools(wrapped=..., prefix='cb')` (a second instance of the same
 class also needs its own `id=`, since each carries a default one), or use `WebSearch(native=False, local=True)`
 (needs the `pydantic-ai-slim[duckduckgo]` extra) whose DuckDuckGo tool is `duckduckgo_search`. `Researcher` includes core `WebSearch`, so do not add
-`ExaSearch`/`YouSearch`/`KeenableSearch`/`FirecrawlSearch` next to it on Anthropic models without `PrefixTools`.
+`ExaSearch`/`YouSearch`/`KeenableSearch`/`FirecrawlSearch`/`TinyFishSearch` next to it on Anthropic models without `PrefixTools`.
 
 To use the provider's native search where the model has one and Exa, You.com, or Firecrawl elsewhere, set
 `ExaSearch(native=True)` / `YouSearch(native=True)` / `FirecrawlSearch(native=True)` (their `web_search` is then only sent to models without
 native search, or whose native search can't apply the `include_domains`/`exclude_domains` filters, like Gemini's;
 `get_page` stays), or pass `WebSearch(local=ExaSearch().web_search_tool())` to keep core
 `WebSearch`'s native options. `KeenableSearch().web_search_tool()` works as that keyless fallback too, with `web_search` only (no
-`get_page`); `KeenableSearch` has no `native` flag.
+`get_page`); `KeenableSearch` has no `native` flag. `TinyFishSearch().web_search_tool()` works the same way, and
+`TinyFishSearch` has no `native` flag either.
 
 ## Researcher
 
@@ -290,6 +292,43 @@ Gotchas:
   close it. Each request has a 90-second deadline.
 - Citations under `metadata['sources']` as `FirecrawlSource`; durable execution records each request
   under the default `id` (`firecrawl_search`).
+
+## TinyFishSearch
+
+`TinyFishSearch` adds `web_search` (a short excerpt per hit) and `get_page` (one URL rendered in a
+browser by TinyFish Fetch, as markdown). It needs no extra, since the client uses `httpx2`, but it
+needs an API key.
+
+```bash
+uv add pydantic-ai-harness   # and set TINYFISH_API_KEY (https://agent.tinyfish.ai/api-keys)
+```
+
+```python {test="skip"}
+from pydantic_ai import Agent
+
+from pydantic_ai_harness import TinyFishSearch
+
+agent = Agent('anthropic:claude-sonnet-5', capabilities=[TinyFishSearch(max_results=5)])
+```
+
+Fields: `max_results=5` (1 to 10; one TinyFish search returns at most 10), `max_snippet_chars=500`
+(per-hit excerpt cap), `max_page_chars=10_000` (`get_page` cap; the truncation marker counts
+against it, and a budget too small to hold the marker ends the page with `…` instead),
+`guidance=None`, `client=None`.
+
+Gotchas:
+
+- No `TINYFISH_API_KEY` (and no `client=`) raises `UserError` when the agent is built.
+- Search and Fetch are separate hosts: `TINYFISH_SEARCH_API_URL` and `TINYFISH_FETCH_API_URL`
+  override them, and must be `https://` (plain `http` only on loopback), or `UserError` is raised.
+- Rate limits, 5xx, a 404, a non-JSON body, a body without the lists the API always sends, and an
+  empty page become `ModelRetry`; a page TinyFish could not read becomes `ModelRetry` with its reason
+  (`page_not_found (HTTP 404)`, `invalid_url`); 401/402/403 stop the run. For tests, pass `client=` a
+  fake satisfying the exported `TinyFishClient` protocol.
+- `get_page` cites the URL the page ended up at after redirects.
+- `HttpTinyFishClient(http_client=...)` sends every request through your `httpx2.AsyncClient`; you
+  close it. Each request has a 60-second deadline.
+- Citations under `metadata['sources']` as `TinyFishSource`, like Exa.
 
 ## BrowserUse
 
@@ -596,6 +635,7 @@ Gotchas:
 - https://pydantic.dev/docs/ai/harness/youdotcom/
 - https://pydantic.dev/docs/ai/harness/keenable-search/
 - https://pydantic.dev/docs/ai/harness/firecrawl-search/
+- https://pydantic.dev/docs/ai/harness/tinyfish-search/
 - https://pydantic.dev/docs/ai/harness/browser-use/
 - https://pydantic.dev/docs/ai/harness/playwright/
 - https://pydantic.dev/docs/ai/harness/cdp-browser/

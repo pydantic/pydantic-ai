@@ -140,6 +140,7 @@ if TYPE_CHECKING:
     from .system_reminders import SystemReminders
     from .temporal import TemporalDurability
     from .timers import Timers
+    from .tinyfish import TinyFishSearch
     from .tool_bridge import ToolBridge
     from .tool_budgets import ToolBudgets
     from .tool_call_judge import ToolCallJudge
@@ -306,6 +307,7 @@ __all__ = [
     'SystemReminders',
     'TemporalDurability',
     'TieredCompaction',
+    'TinyFishSearch',
     'ToolBridge',
     'ToolBudgets',
     'ToolBlocked',
@@ -480,6 +482,7 @@ _LAZY_EXPORTS = {
     'SystemReminders': 'system_reminders',
     'TemporalDurability': 'temporal',
     'TieredCompaction': 'compaction',
+    'TinyFishSearch': 'tinyfish',
     'ToolBridge': 'tool_bridge',
     'ToolBudgets': 'tool_budgets',
     'ToolBlocked': 'guardrails',

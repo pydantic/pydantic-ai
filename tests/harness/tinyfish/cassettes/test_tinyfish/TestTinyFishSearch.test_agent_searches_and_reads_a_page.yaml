@@ -1,0 +1,192 @@
+version: 1
+interactions:
+- request:
+    method: GET
+    uri: https://api.search.tinyfish.ai/?query=Pydantic+AI+agent+framework
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      host:
+      - api.search.tinyfish.ai
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-allow-headers:
+      - >-
+        Content-Type, X-API-Key, Authorization, X-TF-Request-Origin, X-TF-Client-Name,
+        X-TF-Client-Version, X-TF-API-Source, X-TF-API-Example, X-TF-Setup-Attempt-Id,
+        X-TF-Connect-Source, X-TF-Connect-Client, X-TF-Connect-Attempt-Id,
+        Payment-Authorization
+      access-control-allow-methods:
+      - GET, POST, PUT, DELETE, OPTIONS
+      access-control-allow-origin:
+      - "*"
+      access-control-expose-headers:
+      - >-
+        Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset,
+        X-Request-ID, X-TF-Notice, X-TF-Notice-Level, X-TF-Notice-Latest, X-TF-Notice-Package,
+        WWW-Authenticate, Payment-Receipt
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      referrer-policy:
+      - no-referrer
+      strict-transport-security:
+      - max-age=63072000; includeSubDomains
+      transfer-encoding:
+      - chunked
+      vary:
+      - rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch
+      - Accept-Encoding
+    body:
+      type: json
+      content:
+        query: Pydantic AI agent framework
+        results:
+        - position: 1
+          site_name: pydantic.dev
+          snippet: "[`WrapperAgent`](https://pydantic.dev/docs/ai/api/pydantic-ai/agent/#pydantic_ai.agent.WrapperAgent), and your own custom agent implementations."
+          title: pydantic_ai.agent
+          url: https://pydantic.dev/docs/ai/api/pydantic-ai/agent
+        - position: 2
+          site_name: pydantic.dev
+          snippet: "agent, and hosting on Microsoft Foundry and Azure Functions. Pydantic AI starts from one typed [`Agent`](https://pydantic.dev/docs/ai/api/pydantic-ai/agent/#pydantic_ai.agent.Agent) on [any"
+          title: Pydantic AI vs Microsoft Agent Framework
+          url: https://pydantic.dev/docs/ai/comparisons/vs-microsoft-agent-framework
+        - position: 3
+          site_name: pydantic.dev
+          snippet: "Pydantic AI is the Python AI SDK: a typed, extensible agent loop with every model a string swap away, and another one to fall back to when a provider fails."
+          title: Pydantic AI | Pydantic Docs
+          url: https://pydantic.dev/docs/ai/overview/
+        - position: 4
+          site_name: buildrlabs.ai
+          snippet: >-
+            Pydantic AI. Pydantic AI is a Python-native agent framework built by the
+            Pydantic team for building type-safe, production-ready LLM applications and agents.
+          title: What is Pydantic AI? · Framework Tool Guide
+          url: https://buildrlabs.ai/tool-guide/pydantic-ai/
+        - date: 2026-11-02T09:00:00Z
+          position: 5
+          site_name: pydantic.dev
+          snippet: "Absurd, pgtask, Azure Durable Task, Apache Airflow | 5 providers: OpenAI, Azure OpenAI, Gemini Live, xAI, ElevenLabs | AG-UI, Vercel AI, CLI, web chat, ACP (experimental) | Client and server |"
+          title: Best Python AI Agent Frameworks in 2026 | Pydantic AI
+          url: https://pydantic.dev/articles/best-python-ai-agent-frameworks
+        - position: 6
+          site_name: medium.com
+          snippet: >-
+            PydanticAI is a Python Agent Framework designed to make building
+            production-grade applications with Generative AI less painful.
+          title: "Pydantic AI: Agent Framework"
+          url: https://medium.com/ai-agent-insider/pydantic-ai-agent-framework-02b138e8db71
+        - position: 7
+          site_name: pydantic.dev
+          snippet: |-
+            when running the agent. |
+            | [Capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) | Reusable bundles of tools, hooks, instructions, and model settings that extend agent behavior. |
+          title: Agents
+          url: https://pydantic.dev/docs/ai/core-concepts/agent
+        - position: 8
+          site_name: pydantic.dev
+          snippet: |-
+            systems. Pydantic AI provides a modular, type-safe platform for building production-ready AI agents with any model provider.
+            Built-in integration with [Pydantic
+          title: "Pydantic AI: Type-Safe Python Framework for AI Agents & LLM Applications"
+          url: https://pydantic.dev/pydantic-ai
+        - position: 9
+          site_name: pydantic.dev
+          snippet: |-
+            Single agent workflows -- what most of the `pydantic_ai` documentation covers
+            2. Agent delegation -- agents using another agent via tools, either wired up by hand or with the Harness's
+          title: Multi-agent Applications
+          url: https://pydantic.dev/docs/ai/guides/multi-agent-applications
+        - position: 10
+          site_name: github.com
+          snippet: |-
+            ### GenAI Agent Framework, the Pydantic way
+            
+            model when running the agent.
+            agent = Agent(
+            'anthropic:claude-sonnet-4-6',
+            # Register static instructions using a keyword argument to the
+          title: GitHub - pydantic/pydantic-ai at v1.107.0
+          url: https://github.com/pydantic/pydantic-ai/tree/v1.107.0
+        total_results: 10
+        page: 0
+  recorded_at: 2026-12-10T10:44:10.215499+00:00
+- request:
+    method: POST
+    uri: https://api.fetch.tinyfish.ai/
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "53"
+      content-type:
+      - application/json
+      host:
+      - api.fetch.tinyfish.ai
+    body:
+      type: json
+      content:
+        urls:
+        - https://example.com/
+        format: markdown
+  response:
+    status: 200
+    headers:
+      access-control-allow-headers:
+      - >-
+        Content-Type, X-API-Key, Authorization, X-TF-Request-Origin, X-TF-Client-Name,
+        X-TF-Client-Version, X-TF-API-Source, X-TF-API-Example, X-TF-Setup-Attempt-Id,
+        X-TF-Connect-Source, X-TF-Connect-Client, X-TF-Connect-Attempt-Id,
+        Payment-Authorization
+      access-control-allow-methods:
+      - GET, POST, PUT, DELETE, OPTIONS
+      access-control-allow-origin:
+      - "*"
+      access-control-expose-headers:
+      - >-
+        Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset,
+        X-Request-ID, X-TF-Notice, X-TF-Notice-Level, X-TF-Notice-Latest, X-TF-Notice-Package,
+        WWW-Authenticate, Payment-Receipt
+      connection:
+      - keep-alive
+      content-length:
+      - "425"
+      content-type:
+      - application/json
+      referrer-policy:
+      - no-referrer
+      strict-transport-security:
+      - max-age=63072000; includeSubDomains
+      vary:
+      - rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch
+    body:
+      type: json
+      content:
+        results:
+        - url: https://example.com/
+          final_url: https://example.com
+          title: Example Domain
+          description: null
+          language: en
+          text: >-
+            This domain is for use in documentation examples without needing permission.
+            This is not a service; avoid relying on it for testing and monitoring purposes.
+          author: null
+          published_date: null
+          latency_ms: 108.6891549930442
+          format: markdown
+        errors: []
+  recorded_at: 2026-12-10T10:44:11.149587+00:00

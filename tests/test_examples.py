@@ -179,6 +179,7 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'skills.md',
         'smart-search.md',
         'timers.md',
+        'tinyfish-search.md',
         'tool-budgets.md',
         'wrap-up-at-limits.md',
     }
@@ -709,6 +710,7 @@ def test_docs_examples(
     env.set('ELEVENLABS_API_KEY', 'testing')
     env.set('TAVILY_API_KEY', 'testing')
     env.set('EXA_API_KEY', 'testing')
+    env.set('TINYFISH_API_KEY', 'testing')
     env.set('ZAI_API_KEY', 'testing')
     env.set('SNOWFLAKE_ACCOUNT', 'myorg-myaccount')
     env.set('SNOWFLAKE_TOKEN', 'testing')
@@ -1318,6 +1320,10 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'rm -rf /var/lib/postgresql/data': ToolCallPart(tool_name='final_result', args={'irreversible': True}),
     # docs/harness/keenable-search.md
     'What changed in the EU AI Act this year? Cite your sources.': 'General-purpose AI obligations took effect in August (artificialintelligenceact.eu).',
+    # docs/harness/tinyfish-search.md
+    'Which durable execution engines does Pydantic AI support? Cite your sources.': (
+        'Temporal, DBOS and Prefect (pydantic.dev/docs/ai/durable_execution/overview).'
+    ),
     # docs/harness/peers.md
     'Use list_peers to find bob, then send_message with your findings about the migration.': 'Sent bob my findings.',
     'Review the migration findings sent by alice.': 'The migration findings look sound.',

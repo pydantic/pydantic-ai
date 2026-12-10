@@ -172,6 +172,16 @@ class KeenableClient:
         return {'url': url, 'title': 'A', 'content': 'body'}
 
 
+class TinyFishClient:
+    async def search(self, query: str) -> list[dict[str, object]]:
+        REQUESTS['tinyfish.search'] += 1
+        return [{'url': 'https://a.dev', 'title': 'A', 'snippet': 'excerpt'}]
+
+    async def fetch(self, url: str) -> dict[str, object]:
+        REQUESTS['tinyfish.fetch'] += 1
+        return {'results': [{'url': url, 'final_url': url, 'title': 'A', 'text': 'body'}], 'errors': []}
+
+
 class FirecrawlClient:
     async def search(
         self,

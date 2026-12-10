@@ -103,6 +103,7 @@ from pydantic_ai_harness import (
     SystemReminders,
     TieredCompaction,
     Timers,
+    TinyFishSearch,
     ToolBridge,
     ToolBudgets,
     ToolCallJudge,
@@ -159,6 +160,7 @@ from ._counting_clients import (
     ExaClient,
     FirecrawlClient,
     KeenableClient,
+    TinyFishClient,
     YouClient,
     counting_aws_cli,
     counting_model,
@@ -535,6 +537,7 @@ _DURABILITY = (
 )
 _EXA_KEY = {'EXA_API_KEY': 'test-key'}
 _YOU_KEY = {'YDC_API_KEY': 'test-key'}
+_TINYFISH_KEY = {'TINYFISH_API_KEY': 'test-key'}
 
 
 CASES: dict[str, CapabilityCase] = {
@@ -1712,6 +1715,22 @@ CASES: dict[str, CapabilityCase] = {
                 dbos=('capability__keenable_search.web_search', 'capability__keenable_search.get_page'),
                 temporal=('toolset__keenable_search__call_tool',) * 2,
                 requests=('keenable.search', 'keenable.fetch'),
+            ),
+        ),
+    ),
+    'TinyFishSearch': CapabilityCase(
+        Narrows(
+            'one TinyFish search configuration per id; two that differ need their own ids and PrefixTools',
+            lambda cls: (cls(), cls(max_results=3)),
+        ),
+        env=_TINYFISH_KEY,
+        calls=Calls(
+            (('web_search', {'query': 'q'}), ('get_page', {'url': 'https://a.dev'})),
+            lambda _: TinyFishSearch(client=TinyFishClient()),
+            durable_steps=DurableSteps(
+                dbos=('capability__tinyfish_search.web_search', 'capability__tinyfish_search.get_page'),
+                temporal=('toolset__tinyfish_search__call_tool',) * 2,
+                requests=('tinyfish.search', 'tinyfish.fetch'),
             ),
         ),
     ),
