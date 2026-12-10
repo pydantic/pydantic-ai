@@ -283,10 +283,10 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
     elif isinstance(obj, InstructionDeltaPart) and obj.authority == 'operator':
         # A lowered authority changes how the block is rendered, so it stays in the key.
         excluded_fields |= _OPERATOR_AUTHORITY_EXCLUDED_FIELDS
-    return excluded_fields | _unset_added_fields(obj)
+    return excluded_fields | _unset_newer_fields(obj)
 
 
-def _unset_added_fields(obj: object) -> frozenset[str]:
+def _unset_newer_fields(obj: object) -> frozenset[str]:
     """Fields added after keys were first pinned, left out while unset so the keys stay what they were before.
 
     A set value stays in the key, since it changes what the task does or returns.
