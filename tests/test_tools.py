@@ -2407,11 +2407,13 @@ def test_deferred_tool_approval_recorded_on_tool_span():
 
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
-def test_deferred_tool_denial_recorded_on_run_span():
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
+def test_deferred_tool_denial_recorded_on_run_span(end_strategy: EndStrategy):
     """A denied deferred call records the decision as an event on the run span, and gets no tool span."""
     exporter = InMemorySpanExporter()
     executed: list[bool] = []
     agent = _approval_test_agent(exporter, executed)
+    agent.end_strategy = end_strategy
 
     result = agent.run_sync('Hello')
     assert isinstance(result.output, DeferredToolRequests)
