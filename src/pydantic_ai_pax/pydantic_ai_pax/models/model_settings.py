@@ -446,7 +446,7 @@ def family_model_defaults(
     def defaults(name: str) -> ModelSettings | None:
         saved = store.model_settings(selected_model) if selected_model is not None else {}
         own = saved if name == selected_model else {}
-        account = account_settings(name) if account_settings is not None else {}
+        account: Mapping[str, JsonValue] = account_settings(name) if account_settings is not None else {}
         family = default_model_settings(model=name, saved={**account, **own}, selected={**account, **saved})
         if not account:
             return family

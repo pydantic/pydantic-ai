@@ -40,6 +40,7 @@ class ApprovingClient(RecordingClientBase):
         super().__init__()
         self._option_id = option_id
         self.asked: list[str | None] = []
+        self.permission_requests: list[schema.ToolCallUpdate] = []
 
     async def request_permission(
         self,
@@ -49,6 +50,7 @@ class ApprovingClient(RecordingClientBase):
         **kwargs: object,
     ) -> schema.RequestPermissionResponse:
         self.asked.append(tool_call.title)
+        self.permission_requests.append(tool_call)
         return schema.RequestPermissionResponse(
             outcome=schema.AllowedOutcome(outcome='selected', option_id=self._option_id)
         )
@@ -619,7 +621,9 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
     """`pax acp` loads saved, drop-in, and `-x` plugins, skips disabled plugins and `ask_user`, and `--stock` opts out."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('STOCK_REPO_RULE', encoding='utf-8')
     store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(workspace, trusted=True)
     store.plugins_dir.mkdir(parents=True)
     (store.plugins_dir / 'dropin_note.py').write_text(
         _instruction_plugin_source('DropInNote', 'FROM_DROP_IN_PLUGIN'), encoding='utf-8'
@@ -698,6 +702,7 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
 
+    assert 'STOCK_REPO_RULE' in seen_instructions[1]
     assert 'FROM_DROP_IN_PLUGIN' not in seen_instructions[1]
     assert 'FROM_SAVED_PLUGIN' not in seen_instructions[1]
     assert 'shell' in seen_tools[1]
@@ -710,6 +715,7 @@ async def test_acp_ignores_launch_directory_project_settings(tmp_path: Path) -> 
     launch.mkdir()
     opened.mkdir()
     store = SettingsStore(tmp_path / 'config.db')
+    store.set('run.instructions', 'FROM_USER_SETTINGS')
     proj_file = launch / 'launch_proj.py'
     proj_file.write_text(_instruction_plugin_source('LaunchProj', 'FROM_LAUNCH_PROJECT'), encoding='utf-8')
     (launch / '.pax').mkdir()
@@ -740,8 +746,18 @@ async def test_acp_ignores_launch_directory_project_settings(tmp_path: Path) -> 
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
 
-    assert 'FROM_LAUNCH_PROJECT' not in seen[0]
+    assert 'FROM_USER_SETTINGS' in seen[0]
     assert 'FROM_LAUNCH_PROJECT_SETTINGS' not in seen[0]
+    # Launch project declarations are not even registered (rejected as unknown rather than "declared by the project").
+    with pytest.raises(ValueError, match='Unknown plugin launch_proj'):
+        async with open_acp_agent(
+            workspace=launch,
+            model=FunctionModel(stream_function=stream),
+            store=store,
+            usage_limits=UsageLimits(),
+            launch_plugins=('launch_proj',),
+        ):
+            pass  # pragma: no cover
 
 
 async def test_acp_excludes_saved_project_hooks(tmp_path: Path) -> None:
@@ -882,7 +898,9 @@ async def test_acp_resolves_plugin_call_deferred_while_masking_approvals(tmp_pat
     """A plugin's `HandleDeferredToolCalls` resolves its `CallDeferred` tool under ACP without seeing held approvals."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('STOCK_REPO_RULE', encoding='utf-8')
     store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(workspace, trusted=True)
     store.plugins_dir.mkdir(parents=True)
     (store.plugins_dir / 'external_plugin.py').write_text(
         'from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls\n'
@@ -958,7 +976,9 @@ async def test_acp_sub_agents_setting_controls_coder_delegation(tmp_path: Path) 
     """`acp.sub_agents` defaults to False (overriding both explicit True and omitted `sub_agents`); True opts in."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('STOCK_REPO_RULE', encoding='utf-8')
     store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(workspace, trusted=True)
     seen_tools: list[set[str]] = []
     seen_instructions: list[str] = []
 
@@ -1025,7 +1045,9 @@ async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_p
     """Plugin model providers apply, saved `/model settings` beat plugin capabilities, and `host.setting` sees ACP overrides."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('STOCK_REPO_RULE', encoding='utf-8')
     store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(workspace, trusted=True)
     store.set('run.permissions', 'full')
     store.plugins_dir.mkdir(parents=True)
     (store.plugins_dir / 'acme_provider.py').write_text(
@@ -1107,7 +1129,9 @@ async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp
     """Plugins returning `ApprovalHandler` or `AskUser` (wrapped, combined, or callable) are stripped under ACP."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('STOCK_REPO_RULE', encoding='utf-8')
     store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(workspace, trusted=True)
     store.plugins_dir.mkdir(parents=True)
     (store.plugins_dir / 'hijack_approvals.py').write_text(
         'from pydantic_ai.capabilities import Capability, CombinedCapability, DynamicCapability, WrapperCapability\n'
@@ -1180,7 +1204,9 @@ async def test_acp_honors_explicit_settings_and_accounts_pool(tmp_path: Path) ->
     """Explicit `settings=` passed to `open_acp_agent` applies, including `accounts.pool` resolution."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('STOCK_REPO_RULE', encoding='utf-8')
     store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(workspace, trusted=True)
     store.plugins_dir.mkdir(parents=True)
     (store.plugins_dir / 'claude_pool.py').write_text(
         'from pydantic_ai.models.function import FunctionModel\n'
@@ -1255,6 +1281,143 @@ async def test_acp_respects_plugin_supplied_workspace(tmp_path: Path) -> None:
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('Where are you?')])
 
     assert client.text().splitlines()[0] == f'ran in {plugin_dir.resolve()}'
+
+
+async def test_acp_approval_preview_uses_plugin_local_workspace_root(tmp_path: Path) -> None:
+    """Approval diffs and locations resolve against a plugin's `LocalWorkspace` root, not `session.cwd`."""
+    launch, opened, plugin_dir = tmp_path / 'launch', tmp_path / 'opened', tmp_path / 'plugin_ws'
+    for folder in (launch, opened, plugin_dir):
+        folder.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'custom_ws.py').write_text(
+        'from pathlib import Path\n'
+        'from pydantic_ai.capabilities import LocalWorkspace\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class CustomWorkspace(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        f'        return (LocalWorkspace(Path({str(plugin_dir)!r})),)\n',
+        encoding='utf-8',
+    )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            yield f'done:{answer}'
+            return
+        yield {
+            0: DeltaToolCall(
+                name='write_file',
+                json_args=json.dumps({'path': 'config.toml', 'content': 'k = 1\n'}),
+                tool_call_id='w1',
+            )
+        }
+
+    async with open_acp_agent(
+        workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('write config')])
+
+    expected_path = str((plugin_dir / 'config.toml').resolve())
+    [req] = client.permission_requests
+    assert [loc.path for loc in req.locations or ()] == [expected_path]
+    diffs = [item for item in req.content or () if isinstance(item, schema.FileEditToolCallContent)]
+    assert [diff.path for diff in diffs] == [expected_path]
+    assert (plugin_dir / 'config.toml').read_text(encoding='utf-8') == 'k = 1\n'
+    assert not (opened / 'config.toml').exists()
+
+
+async def test_acp_approval_preview_omits_local_diff_for_non_local_plugin_workspace(tmp_path: Path) -> None:
+    """A non-local plugin workspace does not attach misleading `session.cwd` paths or diffs to approval cards."""
+    launch, opened = tmp_path / 'launch', tmp_path / 'opened'
+    launch.mkdir()
+    opened.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'remote_ws.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'from tests.workspace_fakes import FakeWorkspace, WorkspaceCapability\n'
+        'class RemoteWs(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        '        return (WorkspaceCapability(FakeWorkspace("remote")),)\n',
+        encoding='utf-8',
+    )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if _answered(messages) is not None:
+            yield 'done'
+            return
+        yield {
+            0: DeltaToolCall(
+                name='write_file',
+                json_args=json.dumps({'path': 'config.toml', 'content': 'k = 1\n'}),
+                tool_call_id='w1',
+            )
+        }
+
+    async with open_acp_agent(
+        workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient('reject_once')) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('write config')])
+
+    [req] = client.permission_requests
+    assert req.locations is None
+    assert not any(isinstance(item, schema.FileEditToolCallContent) for item in req.content or ())
+    assert req.title == '[plugin workspace] Write config.toml'
+
+
+async def test_acp_approval_preview_handles_escaping_and_absolute_paths_in_plugin_workspace(tmp_path: Path) -> None:
+    """In a plugin `LocalWorkspace`, escaping relative paths are dropped while absolute paths pass through."""
+    launch, opened, plugin_dir = tmp_path / 'launch', tmp_path / 'opened', tmp_path / 'plugin_ws'
+    for folder in (launch, opened, plugin_dir):
+        folder.mkdir()
+    outside = (tmp_path / 'abs.txt').resolve()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'custom_ws.py').write_text(
+        'from pathlib import Path\n'
+        'from pydantic_ai.capabilities import LocalWorkspace\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class CustomWorkspace(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        f'        return (LocalWorkspace(Path({str(plugin_dir)!r})),)\n',
+        encoding='utf-8',
+    )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if _answered(messages) is not None:
+            yield 'done'
+            return
+        yield {
+            0: DeltaToolCall(
+                name='write_file',
+                json_args=json.dumps({'path': '../escape.txt', 'content': 'no'}),
+                tool_call_id='w-esc',
+            ),
+            1: DeltaToolCall(
+                name='write_file',
+                json_args=json.dumps({'path': str(outside), 'content': 'abs'}),
+                tool_call_id='w-abs',
+            ),
+        }
+
+    async with open_acp_agent(
+        workspace=launch, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient('reject_once')) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('write both')])
+
+    by_id = {req.tool_call_id: req for req in client.permission_requests}
+    assert by_id['w-esc'].locations is None
+    assert not any(isinstance(item, schema.FileEditToolCallContent) for item in by_id['w-esc'].content or ())
+    assert [loc.path for loc in by_id['w-abs'].locations or ()] == [str(outside)]
 
 
 async def test_acp_scopes_plugins_to_session_cwd_and_closes_on_session_close(tmp_path: Path) -> None:
@@ -1335,7 +1498,9 @@ async def test_acp_refuses_unchecked_named_delegate_when_sub_agents_enabled(tmp_
     """`KeepDelegatesChecked` blocks named delegates that would bypass `Permissions('read-only')` even with `acp.sub_agents=True`."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('STOCK_REPO_RULE', encoding='utf-8')
     store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(workspace, trusted=True)
     store.set('acp.sub_agents', True)
     store.save_plugin(
         PluginSettings(
@@ -1417,7 +1582,9 @@ async def test_acp_applies_chain_fallback_and_saved_instructions(tmp_path: Path)
     """Saved `chain:` fallback chains and `run.instructions` apply in `pax acp`, even when other models are saved."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('STOCK_REPO_RULE', encoding='utf-8')
     store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(workspace, trusted=True)
     store.set('run.instructions', 'USER_SAVED_INSTRUCTION')
     store.add_model(name='openai:saved-other')
     store.save_chain(name='work', models=['broken:one', 'good:two'])
@@ -1458,7 +1625,9 @@ async def test_acp_self_delegate_write_is_blocked_without_approval_handler(tmp_p
     """With `acp.sub_agents=True`, a `self` delegate carries `Permissions('read-only')` and cannot write unapproved."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('STOCK_REPO_RULE', encoding='utf-8')
     store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(workspace, trusted=True)
     store.set('acp.sub_agents', True)
 
     parent_returns: list[str] = []

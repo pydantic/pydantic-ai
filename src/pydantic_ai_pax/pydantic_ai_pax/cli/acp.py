@@ -9,7 +9,7 @@ import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TextIO
@@ -31,11 +31,18 @@ from pydantic_ai.capabilities import (
     CapabilityOrdering,
     DynamicCapability,
 )
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
-from pydantic_ai_harness.experimental.acp import ACPSession, ACPSessionConfig, PydanticAIACPAgent
+from pydantic_ai_harness.experimental.acp import (
+    ACPSession,
+    ACPSessionConfig,
+    PydanticAIACPAgent,
+    ToolCallPresentation,
+    default_coding_presenter,
+)
 from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.cli.install import agent_name, command_name
@@ -63,11 +70,12 @@ from pydantic_ai_pax.runtime.session import (
     local_workspace,
     resolve_model_name,
     set_folder_authority,
+    supplies_workspace,
     workspace_path_authority,
 )
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, local_workspace_roots, undecided_notice
 
 TERMINAL_AUTH_ID = 'terminal'
 """The id of the one authentication method `pax acp` offers: `--login`, run by the client in a terminal."""
@@ -147,13 +155,72 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
         return response.model_copy(update={'auth_methods': [method]})
 
 
+@dataclass(frozen=True)
+class _PreviewTarget:
+    """How ACP tool-call previews map paths when a plugin supplies the session's workspace."""
+
+    local_root: str | None
+    """Single `LocalWorkspace` root to resolve relative paths against, or `None` for a non-local workspace."""
+
+
+def _preview_target(configured: Sequence[AgentCapability[None]], folder: Path) -> _PreviewTarget | None:
+    """Return the preview mapping for a plugin-supplied workspace, or `None` when using `session.cwd`."""
+    if not supplies_workspace(configured, include_dynamic=False):
+        return None
+    roots = local_workspace_roots(configured)
+    if len(roots) == 1:
+        root = str(Path(next(iter(roots))).resolve())
+        return None if root == str(folder) else _PreviewTarget(local_root=root)
+    return _PreviewTarget(local_root=None)
+
+
+def _resolve_in_root(path: str, root: str) -> str | None:
+    if os.path.isabs(path):
+        return path
+    resolved = os.path.normpath(os.path.join(root, path))
+    relative = os.path.relpath(resolved, os.path.normpath(root))
+    if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+        return None
+    return resolved
+
+
+def _remap_content(
+    item: schema.ContentToolCallContent | schema.FileEditToolCallContent | schema.TerminalToolCallContent,
+    root: str,
+) -> schema.ContentToolCallContent | schema.FileEditToolCallContent | schema.TerminalToolCallContent | None:
+    # `default_coding_presenter` only emits `FileEditToolCallContent` today; keep other content items unchanged.
+    if not isinstance(item, schema.FileEditToolCallContent):  # pragma: no cover
+        return item
+    resolved = _resolve_in_root(item.path, root)
+    return None if resolved is None else item.model_copy(update={'path': resolved})
+
+
+def _present_for_workspace(call: ToolCallPart, target: _PreviewTarget | None) -> ToolCallPresentation | None:
+    """Adjust `default_coding_presenter` paths for a plugin-supplied workspace before harness absolutizes them."""
+    presentation = default_coding_presenter(call)
+    if presentation is None or target is None:
+        return presentation
+    if target.local_root is None:
+        content = tuple(item for item in presentation.content if not isinstance(item, schema.FileEditToolCallContent))
+        title = f'[plugin workspace] {presentation.title}' if presentation.title else None
+        return replace(presentation, title=title, locations=(), content=content)
+    root = target.local_root
+    locations = tuple(
+        loc.model_copy(update={'path': resolved})
+        for loc in presentation.locations
+        if (resolved := _resolve_in_root(loc.path, root)) is not None
+    )
+    content = tuple(remapped for item in presentation.content if (remapped := _remap_content(item, root)) is not None)
+    return replace(presentation, locations=locations, content=content)
+
+
 class _ManagedPaxACPAgent(PaxACPAgent):
     """`PaxACPAgent` that dispatches each prompt to its session's bound agent and live-session context."""
 
     def __init__(
         self,
         *,
-        session_context: Callable[[str], tuple[AbstractAgent[None, str], LiveRuntime]],
+        session_context: Callable[[str], tuple[AbstractAgent[None, str], LiveRuntime, _PreviewTarget | None]],
         on_close: Callable[[str], Awaitable[None]],
         name: str,
         version: str,
@@ -163,12 +230,14 @@ class _ManagedPaxACPAgent(PaxACPAgent):
         usage_limits: UsageLimits | None = None,
     ) -> None:
         self._current_agent: ContextVar[AbstractAgent[None, str] | None] = ContextVar('pax_acp_agent', default=None)
+        self._current_preview: ContextVar[_PreviewTarget | None] = ContextVar('pax_acp_preview', default=None)
         super().__init__(
             _SessionAgent(self._current_agent),
             name=name,
             version=version,
             session_config=session_config,
             prompt_capabilities=prompt_capabilities,
+            tool_presenter=lambda call: _present_for_workspace(call, self._current_preview.get()),
             models=models,
             usage_limits=usage_limits,
         )
@@ -187,13 +256,15 @@ class _ManagedPaxACPAgent(PaxACPAgent):
         ],
         **kwargs: object,
     ) -> schema.PromptResponse:
-        agent, live_session = self._session_context(session_id)
-        token = self._current_agent.set(agent)
+        agent, live_session, preview_target = self._session_context(session_id)
+        agent_token = self._current_agent.set(agent)
+        preview_token = self._current_preview.set(preview_target)
         with handling(live_session):
             try:
                 return await super().prompt(session_id=session_id, prompt=prompt, **kwargs)
             finally:
-                self._current_agent.reset(token)
+                self._current_preview.reset(preview_token)
+                self._current_agent.reset(agent_token)
 
     async def close_session(self, session_id: str, **kwargs: object) -> schema.CloseSessionResponse | None:
         response = await super().close_session(session_id, **kwargs)
@@ -250,12 +321,10 @@ async def _session_config(
         local: AgentCapability[None] | None = local_workspace(
             configured, folder, authority=trust.authority, path_authority=path_authority
         )
-        if isinstance(local, DynamicCapability):
-            resolved_local = local.capability_func(ctx)
-            assert not isinstance(resolved_local, Awaitable)
-            return resolved_local
+        if local is None:
+            return None
         assert not callable(local)
-        return local
+        return await local.for_run(ctx) if type(local) is DynamicCapability else local
 
     return ACPSessionConfig(deps=None, capabilities=[DynamicCapability[None](workspace)])
 
@@ -309,7 +378,7 @@ async def _open_session_agent(
     session_settings: Settings,
     template: StockAgent[None, str],
     model_name: str | None,
-) -> tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, ACPSessionConfig[None]]:
+) -> tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, ACPSessionConfig[None], _PreviewTarget | None]:
     """Load per-session plugins rooted at `session.cwd`, bind them onto a `StockAgent`, and return its ACP config."""
     folder = Path(session.cwd).resolve()
     models = ModelResolver(console=console, store=store, settings=lambda: effective)
@@ -360,11 +429,12 @@ async def _open_session_agent(
             configured=plugin_capabilities,
             global_file_paths=active_global_file_paths(loader.loaded_plugins()),
         )
+        preview_target = _preview_target(plugin_capabilities, folder)
     except BaseException:
         with CancelScope(shield=True):
             await _close_session_parts(loader, stack, 'error')
         raise
-    return session_agent, loader, stack, config
+    return session_agent, loader, stack, config, preview_target
 
 
 _PROMPT_CAPABILITIES = schema.PromptCapabilities(embedded_context=True)
@@ -391,22 +461,22 @@ def _validate_launch_plugins(launch_plugins: Sequence[str]) -> None:
 
 
 def _lookup_session(
-    sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack]],
+    sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, _PreviewTarget | None]],
     session_id: str,
-) -> tuple[AbstractAgent[None, str], LiveRuntime]:
+) -> tuple[AbstractAgent[None, str], LiveRuntime, _PreviewTarget | None]:
     entry = sessions.get(session_id)
     if entry is None:
         raise acp.RequestError.invalid_params({'session_id': f'Unknown session: {session_id}'})
-    return entry[0], entry[1].live_session
+    return entry[0], entry[1].live_session, entry[3]
 
 
 async def _close_all_sessions(
-    sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack]],
+    sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, _PreviewTarget | None]],
     reason: SessionEndReason,
 ) -> None:
     with CancelScope(shield=True):
         async with AsyncExitStack() as cleanup:
-            for _agent, loader, stack in list(sessions.values()):
+            for _agent, loader, stack, _preview in list(sessions.values()):
                 cleanup.push_async_callback(_close_session_parts, loader, stack, reason)
             sessions.clear()
 
@@ -515,17 +585,17 @@ async def open_acp_agent(
         output_type=str,
         capabilities=[],
     )
-    sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack]] = {}
+    sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, _PreviewTarget | None]] = {}
 
     async def close_session(session_id: str) -> None:
         if (entry := sessions.pop(session_id, None)) is not None:
-            _agent, loader, stack = entry
+            _agent, loader, stack, _preview = entry
             with CancelScope(shield=True):
                 await _close_session_parts(loader, stack, 'exit')
 
     async def build_session(session: ACPSession) -> ACPSessionConfig[None]:
         await close_session(session.session_id)
-        session_agent, loader, stack, config = await _open_session_agent(
+        session_agent, loader, stack, config, preview_target = await _open_session_agent(
             session,
             process=process,
             store=store,
@@ -535,7 +605,7 @@ async def open_acp_agent(
             template=template,
             model_name=model_name,
         )
-        sessions[session.session_id] = (session_agent, loader, stack)
+        sessions[session.session_id] = (session_agent, loader, stack, preview_target)
         return config
 
     reason: SessionEndReason = 'error'

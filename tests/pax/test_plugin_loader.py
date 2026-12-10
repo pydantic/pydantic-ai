@@ -1978,6 +1978,31 @@ async def test_save_settings_preserves_saved_values_under_settings_overrides(tmp
     assert second.store.plugins()[0].settings == {'sub_agents': True, 'label': 'updated'}
     await second.loader.close('exit')
 
+    # Case 3: saving during a staged `/plugins add` preserves the staged value instead of persisting the host override.
+    dir_c = tmp_path / 'c'
+    dir_c.mkdir()
+    staged_source = (
+        'from pydantic import BaseModel\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class StagedSettings(BaseModel):\n'
+        '    sub_agents: bool = True\n'
+        '    label: str = "default"\n'
+        'class StagedSaver(Plugin[StagedSettings]):\n'
+        '    async def on_session_start(self, event):\n'
+        '        self.host.save_settings(self.settings.model_copy(update={"label": "during-add"}))\n'
+    )
+    third = Harness(dir_c, settings_overrides={'staged_saver': {'sub_agents': False}})
+    module_path = dir_c / 'staged_saver_mod.py'
+    module_path.write_text(staged_source)
+    sys.path.insert(0, str(dir_c))
+    try:
+        await third.loader.command(['add', 'staged_saver', 'staged_saver_mod:StagedSaver', '{"sub_agents": true}'])
+    finally:
+        sys.path.remove(str(dir_c))
+        sys.modules.pop('staged_saver_mod', None)
+    assert third.store.plugins()[0].settings == {'sub_agents': True, 'label': 'during-add'}
+    await third.loader.close('exit')
+
 
 async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
