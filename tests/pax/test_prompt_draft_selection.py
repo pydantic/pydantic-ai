@@ -381,12 +381,17 @@ async def test_draft_clipboard_write_is_serialized_with_surface_output(monkeypat
         original_write = terminal.write
         with ThreadPoolExecutor(max_workers=1) as executor:
 
+            def probe_lock() -> bool:
+                acquired = lock.acquire(blocking=False)
+                if acquired:
+                    lock.release()
+                return acquired
+
+            assert executor.submit(probe_lock).result(timeout=READINESS_WAIT_TIMEOUT)
+
             def write(text: str) -> int:
                 if text == make_clipboard_copy('raf'):
-                    acquired = executor.submit(lock.acquire, blocking=False).result(timeout=READINESS_WAIT_TIMEOUT)
-                    if acquired:
-                        executor.submit(lock.release).result(timeout=READINESS_WAIT_TIMEOUT)
-                    assert not acquired
+                    assert not executor.submit(probe_lock).result(timeout=READINESS_WAIT_TIMEOUT)
                 return original_write(text)
 
             monkeypatch.setattr(terminal, 'write', write)
