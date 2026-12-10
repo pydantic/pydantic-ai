@@ -453,6 +453,16 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             return v2_schema.ResumeSessionResponse(config_options=options)
         return v2_schema.ResumeSessionResponse()
 
+    def _reattach_live_state(
+        self, resident: V2SessionState[AgentDepsT], config: ACPSessionConfig[AgentDepsT], cwd: str
+    ) -> tuple[V2SessionState[AgentDepsT], list[v2_schema.SessionUpdate]]:
+        resident.config = config
+        resident.cwd = cwd
+        resident.config_generation += 1
+        resident.always_allow.clear()
+        resident.always_reject.clear()
+        return resident, [*resident.transcript, *resident.active_turn_updates]
+
     async def _load_stored_resumed_state(
         self, store: SessionStore, session_id: str, cwd: str, mcp_servers: V2McpServers
     ) -> tuple[V2SessionState[AgentDepsT], list[v2_schema.SessionUpdate]]:
@@ -460,6 +470,12 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         if stored is None:
             raise session_not_found(session_id)
         config = await self._build_config(session_id, cwd, mcp_servers)
+        # If a prompt arrived for an already-resident session while `load_stored_session` or
+        # `_build_config` awaited, reattach to that live session instead of replacing it with an
+        # older snapshot and orphaning the in-flight turn.
+        current = self._sessions.get(session_id)
+        if current is not None and any(not task.done() for task in current.queued_turns):
+            return self._reattach_live_state(current, config, cwd)
         state = V2SessionState(
             session_id=session_id,
             config=config,
@@ -481,28 +497,24 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             config = await self._build_config(session_id, cwd, mcp_servers)
             if self._sessions.get(session_id) is not resident:
                 raise session_not_found(session_id)
-            resident.config = config
-            resident.cwd = cwd
-            resident.config_generation += 1
-            resident.always_allow.clear()
-            resident.always_reject.clear()
-            return resident, [*resident.transcript, *resident.active_turn_updates]
+            return self._reattach_live_state(resident, config, cwd)
         if self._session_store is not None:
             return await self._load_stored_resumed_state(self._session_store, session_id, cwd, mcp_servers)
         if resident is None:
             raise session_not_found(session_id)
         config = await self._build_config(session_id, cwd, mcp_servers)
-        popped = self._sessions.pop(session_id, None)
-        if popped is None:
+        if self._sessions.get(session_id) is not resident:
             raise session_not_found(session_id)
+        if any(not task.done() for task in resident.queued_turns):
+            return self._reattach_live_state(resident, config, cwd)
         # Do not carry remembered `always_allow`/`always_reject` across a resume that rebuilds
         # `cwd`/MCP config: default permission scopes are workspace-relative.
         state = V2SessionState(
             session_id=session_id,
             config=config,
             cwd=cwd,
-            history=list(popped.history),
-            model=popped.model,
+            history=list(resident.history),
+            model=resident.model,
         )
         return state, []
 
@@ -643,6 +655,12 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         try:
             async with state.lock:
                 if self._sessions.get(state.session_id) is not state:
+                    assert self._conn is not None
+                    with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+                        await self._conn.session_update(
+                            session_id=state.session_id,
+                            update=v2_schema.IdleSessionStateUpdate(stop_reason='cancelled'),
+                        )
                     return
                 await self._run_turn(state, message_id, prompt, user_content)
         except asyncio.CancelledError:

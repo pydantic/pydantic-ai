@@ -1643,6 +1643,61 @@ class TestV2ModelsAndPersistence:
         await delayed_client.wait_for_idle(count=2)
         assert perm_calls == 2
 
+        # A prompt arriving while `session_config` is blocked during an idle resume (both stored and
+        # no-store) transitions the resume onto the live session instead of orphaning the new turn.
+        for use_store in (True, False):
+            cfg_entered = asyncio.Event()
+            cfg_release = asyncio.Event()
+            turn_started = asyncio.Event()
+            turn_release = asyncio.Event()
+
+            async def racing_stream(
+                messages: list[ModelMessage],
+                _info: AgentInfo,
+                _turn_started: asyncio.Event = turn_started,
+                _turn_release: asyncio.Event = turn_release,
+            ) -> AsyncIterator[str]:
+                yield 'raced-ok'
+                _turn_started.set()
+                await asyncio.wait_for(_turn_release.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            async def blocking_cfg(
+                session: ACPv2Session,
+                _cfg_entered: asyncio.Event = cfg_entered,
+                _cfg_release: asyncio.Event = cfg_release,
+            ) -> ACPSessionConfig[None]:
+                if session.cwd == '/ws-resume':
+                    _cfg_entered.set()
+                    await asyncio.wait_for(_cfg_release.wait(), timeout=READINESS_WAIT_TIMEOUT)
+                return ACPSessionConfig(deps=None)
+
+            race_store = InMemorySessionStore() if use_store else None
+            race_adapter = PydanticAIACPv2Agent(
+                Agent(FunctionModel(stream_function=racing_stream)),
+                session_config=blocking_cfg,
+                session_store=race_store,
+            )
+            race_client = V2WireClient()
+            race_sid = await _start_v2(race_adapter, race_client, cwd='/ws-init')
+            resume_task = asyncio.create_task(race_adapter.resume_session(session_id=race_sid, cwd='/ws-resume'))
+            await asyncio.wait_for(cfg_entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            await race_adapter.prompt(session_id=race_sid, prompt=[_v2_text('during resume')])
+            await asyncio.wait_for(turn_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            cfg_release.set()
+            await resume_task
+            assert isinstance(race_client.updates[-1], v2_schema.RunningSessionStateUpdate)
+
+            turn_release.set()
+            idle = await race_client.wait_for_idle()
+            assert idle.stop_reason == 'end_turn'
+            assert race_adapter.session_history(race_sid)
+            if race_store is not None:
+                persisted = await race_store.load(race_sid)
+                assert persisted is not None and len(persisted.messages) == len(
+                    race_adapter.session_history(race_sid) or []
+                )
+
 
 class TestDualStackRouterAndClientToolsetFallback:
     async def test_acp_client_toolsets_return_none_on_v2_session(self) -> None:
@@ -1880,8 +1935,14 @@ class TestDualStackRouterAndClientToolsetFallback:
         await race_adapter.prompt(session_id=r1.session_id, prompt=[_v2_text('hold')])
         await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
         # Enqueue on r2 without yielding, then immediately aclose(): r1's teardown yields so r2's task
-        # wakes after `_sessions.clear()` and exits via the stale-session guard.
+        # wakes after `_sessions.clear()`, emits a cancelled idle update for its receipt, and exits.
         await race_adapter.prompt(session_id=r2.session_id, prompt=[_v2_text('raced')])
         await race_adapter.aclose()
         assert race_adapter.session_history(r1.session_id) is None
         assert race_adapter.session_history(r2.session_id) is None
+        cancelled_idles = [
+            u
+            for u in race_client.updates
+            if isinstance(u, v2_schema.IdleSessionStateUpdate) and u.stop_reason == 'cancelled'
+        ]
+        assert len(cancelled_idles) == 2
