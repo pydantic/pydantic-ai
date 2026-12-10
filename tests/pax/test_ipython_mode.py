@@ -65,12 +65,6 @@ requires_ipython = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(scope='module')
-def anyio_backend() -> str:
-    """Module-scoped so `shared_kernel` can run once per module."""
-    return 'asyncio'
-
-
 @pytest.fixture(scope='module', autouse=True)
 def ipython_dir(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
     """Isolate IPython history SQLite files from other workers and the user's home directory."""
@@ -303,56 +297,25 @@ class TestCodeModeBackendSetting:
 
 @requires_ipython
 class TestIPythonCodeModeBehavior:
-    @pytest.mark.subprocess(
-        reason='starts a real IPython kernel process to verify pax session persistence and shutdown'
-    )
-    async def test_session_keeps_kernel_state_across_calls_and_turns_and_shuts_down(self, tmp_path: Path) -> None:
+    async def test_session_keeps_kernel_state_across_calls_and_turns(
+        self, tmp_path: Path, use_shared_kernel: IPythonKernel
+    ) -> None:
         script = _ScriptedRunner(
             {
-                'turn-1': ['import os\nx = 41\nos.getpid()', 'x + 1'],
-                'turn-2': ['import os\n(x + 1, os.getpid(), os.getcwd())'],
+                'turn-1': ['x = 41', 'x + 1'],
+                'turn-2': ['x + 1'],
             }
         )
         shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
         try:
             await shell.run_turn(TurnStart(text='turn-1'), headless=True)
             await shell.run_turn(TurnStart(text='turn-2'), headless=True)
-            assert len(script.results) == 3
-            pid = script.results[0]
-            assert isinstance(pid, int)
-            assert script.results[1] == 42
-            assert script.results[2] == [42, pid, str(tmp_path.resolve())]
+            assert script.results == [{}, 42, 42]
             assert 'without `await`' in script.instructions[0]
             assert 'not a sandbox' in script.instructions[0]
             assert 'persists across `run_code` calls and prompts' in script.instructions[0]
         finally:
             await shell.close('exit')
-        _assert_process_gone(pid)
-
-    @pytest.mark.subprocess(reason='starts a real IPython kernel process to verify /new shuts down the previous kernel')
-    async def test_new_conversation_shuts_down_previous_kernel(self, tmp_path: Path) -> None:
-        script = _ScriptedRunner(
-            {
-                'first': ['import os\nmarker = 99\nos.getpid()'],
-                'second': ['import os\n("marker" in globals(), os.getpid())'],
-            }
-        )
-        shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
-        try:
-            await shell.run_turn(TurnStart(text='first'), headless=True)
-            first_pid = script.results[0]
-            assert isinstance(first_pid, int)
-
-            await shell.commands.execute_async('/new')
-            _assert_process_gone(first_pid)
-
-            await shell.run_turn(TurnStart(text='second'), headless=True)
-            marker_present, second_pid = TypeAdapter(tuple[bool, int]).validate_python(script.results[1])
-            assert marker_present is False
-            assert second_pid != first_pid
-        finally:
-            await shell.close('exit')
-        _assert_process_gone(second_pid)
 
     @pytest.mark.moves_cache_prefix(
         reason='resuming a conversation on a fresh IPython kernel adds a restart notice to instructions'
@@ -468,47 +431,6 @@ class TestIPythonCodeModeBehavior:
             assert script.results == [{}, 42]
             assert 'The kernel was restarted' not in script.instructions[1]
             assert script.instructions[0] == script.instructions[1]
-        finally:
-            await shell.close('exit')
-
-    @pytest.mark.subprocess(
-        reason='starts a real per-run IPython kernel to verify workspace cwd and shutdown for sub-agents/forks'
-    )
-    async def test_subagent_or_fork_per_run_kernel_uses_workspace_cwd_and_shuts_down(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        process_dir = tmp_path / 'process-cwd'
-        workspace = tmp_path / 'session-workspace'
-        process_dir.mkdir()
-        workspace.mkdir()
-        (workspace / 'input.txt').write_text('from-workspace')
-        monkeypatch.chdir(process_dir)
-
-        script = _ScriptedRunner(
-            {
-                'child': [
-                    'import os\n'
-                    'text = open("input.txt").read()\n'
-                    'open("output.txt", "w").write(text + ":ok")\n'
-                    '(text, os.getpid(), os.getcwd())'
-                ]
-            }
-        )
-        shell = _make_shell(workspace, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
-        try:
-            shell.session.plugins = shell.run_plugins()
-            async with shell.agent:
-                caps = [*shell.session.plugins, LocalWorkspace(workspace)]
-                # Different conversation_id models a delegated sub-agent or background fork.
-                await shell.agent.run('child', conversation_id='subagent-or-fork', capabilities=caps)
-            text, child_pid, child_cwd = TypeAdapter(tuple[str, int, str]).validate_python(script.results[0])
-            assert text == 'from-workspace'
-            assert child_cwd == str(workspace.resolve())
-            assert (workspace / 'output.txt').read_text() == 'from-workspace:ok'
-            assert not (process_dir / 'output.txt').exists()
-            assert 'within this run' in script.instructions[0]
-            # The per-run kernel must be shut down as soon as the sub-agent/fork run ends, before session close.
-            _assert_process_gone(child_pid)
         finally:
             await shell.close('exit')
 
@@ -752,3 +674,75 @@ class TestIPythonCodeModeBehavior:
         assert isinstance(opaque_bundle[2], ShowSandboxCalls)
         assert opaque_bundle[0] == WorkspaceIPythonCodeMode(tools=sandboxed_tool)
         assert opaque_bundle[0].permissions == ()
+
+
+@requires_ipython
+@pytest.mark.subprocess(
+    reason='launches dedicated ipykernel subprocesses to verify kernel process PID, workspace cwd, and shutdown'
+)
+class TestIPythonKernelLifecycle:
+    async def test_session_kernel_process_cwd_persistence_and_shutdown(self, tmp_path: Path) -> None:
+        script = _ScriptedRunner(
+            {
+                'first': ['import os\nmarker = 99\n(os.getpid(), os.getcwd())'],
+                'first-followup': ['import os\n(marker, os.getpid())'],
+                'second': ['import os\n("marker" in globals(), os.getpid())'],
+            }
+        )
+        shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
+        try:
+            await shell.run_turn(TurnStart(text='first'), headless=True)
+            first_pid, first_cwd = TypeAdapter(tuple[int, str]).validate_python(script.results[0])
+            assert first_cwd == str(tmp_path.resolve())
+
+            await shell.run_turn(TurnStart(text='first-followup'), headless=True)
+            assert script.results[1] == [99, first_pid]
+
+            await shell.commands.execute_async('/new')
+            _assert_process_gone(first_pid)
+
+            await shell.run_turn(TurnStart(text='second'), headless=True)
+            marker_present, second_pid = TypeAdapter(tuple[bool, int]).validate_python(script.results[2])
+            assert marker_present is False
+            assert second_pid != first_pid
+        finally:
+            await shell.close('exit')
+        _assert_process_gone(second_pid)
+
+    async def test_subagent_or_fork_per_run_kernel_uses_workspace_cwd_and_shuts_down(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        process_dir = tmp_path / 'process-cwd'
+        workspace = tmp_path / 'session-workspace'
+        process_dir.mkdir()
+        workspace.mkdir()
+        (workspace / 'input.txt').write_text('from-workspace')
+        monkeypatch.chdir(process_dir)
+
+        script = _ScriptedRunner(
+            {
+                'child': [
+                    'import os\n'
+                    'text = open("input.txt").read()\n'
+                    'open("output.txt", "w").write(text + ":ok")\n'
+                    '(text, os.getpid(), os.getcwd())'
+                ]
+            }
+        )
+        shell = _make_shell(workspace, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
+        try:
+            shell.session.plugins = shell.run_plugins()
+            async with shell.agent:
+                caps = [*shell.session.plugins, LocalWorkspace(workspace)]
+                # Different conversation_id models a delegated sub-agent or background fork.
+                await shell.agent.run('child', conversation_id='subagent-or-fork', capabilities=caps)
+            text, child_pid, child_cwd = TypeAdapter(tuple[str, int, str]).validate_python(script.results[0])
+            assert text == 'from-workspace'
+            assert child_cwd == str(workspace.resolve())
+            assert (workspace / 'output.txt').read_text() == 'from-workspace:ok'
+            assert not (process_dir / 'output.txt').exists()
+            assert 'within this run' in script.instructions[0]
+            # The per-run kernel must be shut down as soon as the sub-agent/fork run ends, before session close.
+            _assert_process_gone(child_pid)
+        finally:
+            await shell.close('exit')
