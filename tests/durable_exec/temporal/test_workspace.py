@@ -357,10 +357,8 @@ class TokenWorkflow:
         return ref.id if ref else None
 
 
-async def _execute_token(client: Client, run_id: str, **worker_options: Any) -> tuple[str | None, WorkflowHistory]:
-    async with Worker(
-        client, task_queue=TASK_QUEUE, workflows=[TokenWorkflow], plugins=[AgentPlugin(token_agent)], **worker_options
-    ):
+async def _execute_token(client: Client, run_id: str) -> tuple[str | None, WorkflowHistory]:
+    async with Worker(client, task_queue=TASK_QUEUE, workflows=[TokenWorkflow], plugins=[AgentPlugin(token_agent)]):
         handle = await client.start_workflow(
             TokenWorkflow.run,
             args=[run_id],

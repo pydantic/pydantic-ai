@@ -9,7 +9,7 @@ import sys
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import anyio
 import pytest
@@ -767,7 +767,7 @@ def test_from_spec_keeps_the_deprecated_arguments_working() -> None:
 
 
 class _LostLookup:
-    async def aio(self, *args: Any, **kwargs: Any) -> Any:
+    async def aio(self, *args: object, **kwargs: object) -> NoReturn:
         raise RuntimeError('worker lost')
 
 
