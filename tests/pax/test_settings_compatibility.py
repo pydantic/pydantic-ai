@@ -1680,6 +1680,9 @@ async def test_saving_mcp_settings_tags_the_servers_being_saved(
         assert plugin.settings == MCPSettings(), 'a build without on-demand servers drops them, not the plugin'
         await older.close('exit')
 
+    # Loaded again, `mcp` starts with the tag, which neither a save without servers nor `disable` may keep.
+    await this_build.disable('mcp')
+    await this_build.enable('mcp')
     await save(MCPSettings())
     assert store.plugin_requirements('mcp') is None
     await this_build.disable('mcp')
