@@ -68,7 +68,7 @@ class SpecNotes(AbstractCapability[None]):
         return self.text
 
 
-SPEC: dict[str, Any] = {
+SPEC = {
     'instructions': 'Spec instructions.',
     'capabilities': [{'SpecNotes': {'text': 'Capability note.'}}],
 }
