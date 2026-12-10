@@ -35,7 +35,7 @@ from tests.conftest import try_import
 from tests.harness.conftest import (
     CountingModel,
     agent_run_names,
-    enclosing_agent_run,
+    enclosing_agent_runs,
     openai_imports_successful,
     openai_without_token_counting,
 )
@@ -273,7 +273,7 @@ class TestAdvisor:
         await agent.run('Plan the deployment.')
 
         assert agent_run_names(capfire) == ['advisor', 'outer']
-        assert enclosing_agent_run(capfire, 'advisor') == 'outer'
+        assert enclosing_agent_runs(capfire, 'advisor') == ['outer']
 
     async def test_unsupported_native_profile_exposes_local_tool(self) -> None:
         seen: list[ModelRequestParameters] = []

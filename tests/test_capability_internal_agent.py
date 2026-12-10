@@ -137,8 +137,16 @@ async def test_internal_run_does_not_show_the_first_run_banner(
     assert 'inner' not in banner
 
 
-async def _durable_internal_run(**carried: Any) -> None:
-    [instrumentation] = parent_instrumentation(DurableRunContext(deps=None, **carried))
+async def _durable_internal_run(
+    *, trace_include_content: bool | None = None, agent: Agent[None, str] | None = None
+) -> None:
+    """Run an internal agent under a durable context; `trace_include_content=None` leaves the field uncarried."""
+    ctx = (
+        DurableRunContext(deps=None, agent=agent)
+        if trace_include_content is None
+        else DurableRunContext(deps=None, agent=agent, trace_include_content=trace_include_content)
+    )
+    [instrumentation] = parent_instrumentation(ctx)
     await Agent(TestModel(custom_output_text='inner'), name='inner').run('inner prompt', capabilities=[instrumentation])
 
 

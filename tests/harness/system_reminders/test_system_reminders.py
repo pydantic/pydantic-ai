@@ -56,7 +56,7 @@ from tests.harness._recording_durability import (
     RestrictedRunContext,
 )
 from tests.harness._rendering import sent_messages
-from tests.harness.conftest import agent_run_names, enclosing_agent_run
+from tests.harness.conftest import agent_run_names, enclosing_agent_runs
 
 if TYPE_CHECKING:
     from logfire.testing import CaptureLogfire
@@ -794,7 +794,7 @@ class TestLLMReminder:
         await agent.run('stay focused')
 
         assert agent_run_names(capfire) == ['system_reminders', 'outer']
-        assert enclosing_agent_run(capfire, 'system_reminders') == 'outer'
+        assert enclosing_agent_runs(capfire, 'system_reminders') == ['outer']
 
     async def test_generation_run_belongs_to_the_reminded_conversation(self) -> None:
         generation_conversations: set[str | None] = set()
