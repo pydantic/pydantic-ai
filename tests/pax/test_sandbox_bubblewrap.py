@@ -16,13 +16,13 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, LocalWorkspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
-from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins import sandbox
@@ -142,6 +142,70 @@ async def test_a_capability_function_beside_it_keeps_the_folder_wrapped(folder: 
     await session.prompt('go')
     assert probe.layers == [[BubblewrapWorkspace, AuthorityWorkspace, LocalWorkspaceBackend]]
     assert bwrap_log.exists()
+
+
+@pytest.mark.parametrize('pax_agent', [True, False], ids=['pax-agent', 'chat-launcher'])
+async def test_an_agents_own_folder_workspace_is_wrapped(folder: Path, bwrap_log: Path, pax_agent: bool) -> None:
+    """Bubblewrap wraps the agent's own `LocalWorkspace` at the folder, as it wraps Pax's, however Pax started."""
+    probe = Probe()
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[LocalWorkspace(folder)])
+    loaded = load(folder, {'bubblewrap': True})
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=folder)
+    session.agent_folder = folder if pax_agent else None
+    loaded.host.conversation = session
+    result = await session.prompt('go')
+    assert probe.layers[0][0] is BubblewrapWorkspace and probe.layers[0][-1] is LocalWorkspaceBackend
+    assert result.response.workspace_ref == WorkspaceRef(provider='local', id=str(folder))
+    assert bwrap_log.exists()
+
+
+@pytest.mark.parametrize('grouped', [False, True])
+async def test_an_agent_that_sandboxes_its_own_workspace_keeps_its_sandbox(
+    folder: Path, bwrap_log: Path, grouped: bool
+) -> None:
+    """Bubblewrap leaves the agent's own wrapper as it is, grouped or not, rather than wrap its workspace again."""
+    probe = Probe()
+    own = LocalWorkspace[None](folder)
+    sandboxed = BubblewrappedWorkspace[None](CombinedCapability([own]) if grouped else own, network=False)
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[sandboxed])
+    loaded = load(folder, {'bubblewrap': True})
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=folder)
+    loaded.host.conversation = session
+    await session.prompt('go')
+    assert probe.layers == [[BubblewrapWorkspace, LocalWorkspaceBackend]]
+    assert '--unshare-net' in bwrap_log.read_text(encoding='utf-8').splitlines()
+
+
+@pytest.mark.parametrize('pax_agent', [True, False], ids=['pax-agent', 'chat-launcher'])
+def test_the_footer_with_an_agents_own_workspace(folder: Path, tmp_path: Path, pax_agent: bool) -> None:
+    """`(no sandbox)` while the agent's own `LocalWorkspace` runs commands unwrapped, and only then."""
+
+    def footer(workspace: AbstractCapability[None], loaded: LoadedPlugin[None]) -> str:
+        shell = create_shell(
+            Agent(TestModel(), deps_type=type(None), capabilities=[workspace]),
+            deps=None,
+            plugins=loaded.capabilities,
+            usage_limits=None,
+            console=Console(file=io.StringIO(), force_terminal=False, width=200),
+            settings=Settings(model='test', permissions='auto', footer_fields=['permissions']),
+            store=SettingsStore(tmp_path / f'config-{len(list(tmp_path.iterdir()))}.db'),
+            builtin_plugins=(),
+            project=ProjectSettings(),
+            headless=True,
+            workspace=folder,
+            agent_folder=folder if pax_agent else None,
+        )
+        return shell.status.text()
+
+    own, elsewhere = LocalWorkspace[None](folder), LocalWorkspace[None](tmp_path)
+    assert footer(own, load(folder)) == 'auto mode (no sandbox)'
+    assert footer(own, load(folder, {'bubblewrap': True})) == 'auto mode'
+    # Bubblewrap wraps only the folder Pax picked; a root the agent named elsewhere runs unwrapped.
+    assert footer(elsewhere, load(folder, {'bubblewrap': True})) == 'auto mode (no sandbox)'
+    assert footer(BubblewrappedWorkspace[None](own), load(folder)) == 'auto mode'
+    # Under `--agent`, an agent with no workspace runs no commands; a launcher's gets Pax's own, unwrapped.
+    expected = 'auto mode' if pax_agent else 'auto mode (no sandbox)'
+    assert footer(AbstractCapability[None](), load(folder)) == expected
 
 
 async def test_off_by_default(folder: Path, bwrap_log: Path) -> None:

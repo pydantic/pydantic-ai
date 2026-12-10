@@ -360,7 +360,8 @@ With your own agent (`pax -a`), Pax asks only about a folder it picked:
   still follow your saved decision for the launch directory.
 - When the agent's `LocalWorkspace` works in the launch directory (`LocalWorkspace('.')`), or its root goes
   through a link that leads into the launch directory, and it leaves its `authority` alone, Pax asks. Your
-  answer doesn't change that workspace's authority yet; set `authority=` on it to lower what its files may say.
+  answer sets that workspace's authority, as it does for the workspace Pax attaches itself (see
+  [Your own agent](#your-own-agent)).
 - A `LocalWorkspace` with any other root named directly, such as `LocalWorkspace(ROOT)`, is a folder your
   agent's code chose. Pax does not ask and shows no `trusted` or `untrusted` marker. The workspace keeps the
   `authority` it declares, `'operator'` by default, exactly as it does outside Pax, and your saved decision for the
@@ -4131,9 +4132,10 @@ not in the web UI.
 
 On Linux, `/sandbox bubblewrap` (or `/sandbox bubblewrap on`) runs the agent's commands and file tools in a
 [bubblewrap](../../../docs/harness/bubblewrap-sandbox.md) wrapper around the folder each conversation works in,
-from the next turn. Unlike `/sandbox PROVIDER`, it starts nothing new and copies nothing: every conversation on
-this machine keeps its history and its folder, and only how its commands run changes. `/sandbox bubblewrap off`
-turns it off, and `/sandbox` says whether it is on. The status row shows `bubblewrap` while it is.
+from the next turn, including an agent's own `LocalWorkspace` in the launch directory (see
+[Your own agent](#your-own-agent)). Unlike `/sandbox PROVIDER`, it starts nothing new and copies nothing: every
+conversation on this machine keeps its history and its folder, and only how its commands run changes.
+`/sandbox bubblewrap off` turns it off, and `/sandbox` says whether it is on. The status row shows `bubblewrap` while it is.
 
 It is best effort, not a security boundary. It keeps a trusted agent from accidentally changing files outside
 its folder:
@@ -4910,10 +4912,19 @@ workspace the agent supplies, such as `capabilities=[LocalWorkspace('.')]` for
 the folder you start Pax in, and an agent without one runs with none. Earlier
 versions gave every agent the session's folder when it had no workspace; to keep
 that, add `LocalWorkspace('.')` to the agent (or `LocalWorkspace: '.'` under a
-spec's `capabilities`). Pax runs that workspace as written: your trust answer
-and `/sandbox bubblewrap` don't change it, and its commands get only `PATH`,
-`HOME` and the locale; pass `env=` for the variables your tools need and
-`authority=` to lower what its files may say. `LocalWorkspace('.')` pins its root
+spec's `capabilities`).
+
+Pax sets up that workspace as it sets up its own, also for an agent a launcher
+passes to `chat()`: when it is the agent's first workspace, works in the launch
+directory and isn't inside a wrapper of the agent's, your
+[trust answer](#folder-trust) sets its authority, Pax lowers the same untrusted
+paths (vendored code, submodules, `workspace.untrusted_paths`), and
+[`/sandbox bubblewrap`](#bubblewrap-sandbox-bubblewrap) wraps it (under `--agent`, load
+its plugin with `-x sandbox`). Its commands get only `PATH`, `HOME`, the locale and the `env=` you
+pass, never Pax's own environment. A `path_authority=` entry you set wins over
+Pax's, and an `authority=` below `'operator'` is kept. An agent that already
+declared `LocalWorkspace('.')` now loses `'operator'` authority for its files in a
+folder you haven't trusted. `LocalWorkspace('.')` pins its root
 when Pax imports the agent, so `--resume` moves the session but not the agent's
 tools, which stay in the launch directory, also when a resumed conversation
 last worked in another folder. Pax refuses `--worktree` with `--agent`; to work
@@ -4940,6 +4951,8 @@ Pax asks "Trust this folder?" for your own agent only about a folder it picked:
   and leaves `authority` at its default.
 - A workspace whose root your agent's code names is yours, and keeps the authority it declares.
 - An agent with no workspace gets none from Pax, so there is no folder to ask about.
+
+Your answer then sets that workspace's authority.
 
 See [Folder trust](#folder-trust).
 

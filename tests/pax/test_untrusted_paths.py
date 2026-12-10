@@ -11,7 +11,7 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
 from pydantic_ai.messages import Authority, ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -98,6 +98,35 @@ async def test_a_trusted_folder_lowers_vendored_code_submodules_and_your_entries
         await shell.session.prompt('two')
         assert probe.seen['extra/AGENTS.md'] == probe.seen['missing/AGENTS.md'] == 'none'
         assert probe.seen['vendor/x/AGENTS.md'] == 'none', 'your entries add to the defaults'
+        assert probe.seen['AGENTS.md'] == 'operator'
+    finally:
+        await shell.close('exit')
+
+
+@pytest.mark.parametrize('pax_agent', [True, False], ids=['pax-agent', 'chat-launcher'])
+async def test_an_agents_own_workspace_gets_them_beneath_its_own_entries(tmp_path: Path, pax_agent: bool) -> None:
+    """An agent's `LocalWorkspace` at the folder lowers the same paths; a `path_authority` entry it sets wins."""
+    folder, store = _folder(tmp_path, trusted=True)
+    probe = AuthorityProbe()
+    workspace = LocalWorkspace[None](folder, path_authority={'vendor/x': 'user'})
+    shell = create_shell(
+        Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str, capabilities=[workspace]),
+        deps=None,
+        plugins=(probe,),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=folder,
+        agent_folder=folder.resolve() if pax_agent else None,
+    )
+    try:
+        await shell.session.prompt('one')
+        assert probe.seen['libs/sub/AGENTS.md'] == probe.seen['node_modules/pkg/SKILL.md'] == 'none'
+        assert probe.seen['vendor/x/AGENTS.md'] == 'user'
         assert probe.seen['AGENTS.md'] == 'operator'
     finally:
         await shell.close('exit')

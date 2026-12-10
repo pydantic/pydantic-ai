@@ -1931,7 +1931,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         such as speculation's code mode, supplies no workspace.
         """
         supplied = (*(agent_capabilities(self.session.agent) or ()), *self.plugins, *self.loader.run_capabilities())
-        return runs_unwrapped(supplied, self.session.messages)
+        folder = folder_pax_picked(Path(self.session.workspace), agent_folder=self.session.agent_folder)
+        return runs_unwrapped(
+            supplied, self.session.messages, folder=folder, attaches=self.session.agent_folder is None
+        )
 
     async def _shell_line(self, command: str) -> str | None:
         """Run a `!` line where the conversation's runs work, its sandbox or this machine; return what to save."""

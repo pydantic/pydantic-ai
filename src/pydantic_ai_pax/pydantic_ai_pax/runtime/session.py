@@ -86,7 +86,14 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, local_workspace_roots
+from pydantic_ai_pax.runtime.workspace_trust import (
+    WorkspaceTrust,
+    folder_pax_picked,
+    local_workspace_roots,
+    registered_capabilities,
+    registered_local_workspaces,
+    works_in,
+)
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -352,13 +359,9 @@ def shell_line_workspace(
 
 def _conversation_workspaces(plugins: Sequence[AgentCapability[DepsT]]) -> list[ConversationWorkspace[DepsT]]:
     """The `ConversationWorkspace`s among `plugins` loaded up front, looking through plain wrappers, in order."""
-    leaves: list[AbstractCapability[DepsT]] = []
-    for plugin in plugins:
-        if isinstance(plugin, AbstractCapability):
-            cast('AbstractCapability[DepsT]', plugin).apply(leaves.append)
     return [
         supplier
-        for leaf in leaves
+        for leaf in registered_capabilities(plugins)
         if not leaf.defer_loading and isinstance(supplier := _workspace_leaf(leaf), ConversationWorkspace)
     ]
 
@@ -368,15 +371,75 @@ def _local_wrappers(configured: Sequence[AgentCapability[DepsT]]) -> list['Local
     return [wrapper for supplier in _conversation_workspaces(configured) if (wrapper := supplier.local_wrapper())]
 
 
-def runs_unwrapped(configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]) -> bool:
-    """Whether a run continuing `messages` runs its commands straight in the session's directory, as the footer says.
+def runs_unwrapped(
+    configured: Sequence[AgentCapability[DepsT]],
+    messages: Sequence[ModelMessage],
+    *,
+    folder: Path | None = None,
+    attaches: bool = True,
+) -> bool:
+    """Whether a run continuing `messages` runs its commands straight on this machine, as the footer says.
 
-    True when Pax attaches the directory and nothing wraps it, and when only a capability function might
-    supply the workspace instead, since what it supplies is known only once the run starts.
+    True when Pax attaches the directory (`attaches`, false for `--agent`) and nothing wraps it, and when only a
+    capability function might supply the workspace instead, since what it supplies is known only once the run
+    starts. When the agent brings the workspace, true when it takes it first from a bare `LocalWorkspace` that
+    `agent_workspace` leaves unwrapped for `folder`, the folder Pax picked, or from a capability function the agent
+    keeps a bare one beside.
     """
-    return not supplies_workspace(configured, include_dynamic=False, messages=messages) and not _local_wrappers(
-        configured
+    if not supplies_workspace(configured, include_dynamic=False, messages=messages):
+        return attaches and not _local_wrappers(configured)
+    if _conversation_supplies(configured, messages):
+        return False
+    bare = _bare_local_workspaces(configured)
+    first = _first_workspace_provider(configured)
+    if isinstance(first, DynamicCapability):
+        return bool(bare)
+    return any(first is workspace for workspace in bare) and not (
+        _local_wrappers(configured) and folder is not None and _promotable(configured, folder) is not None
     )
+
+
+def _conversation_supplies(configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]) -> bool:
+    """Whether a `ConversationWorkspace` supplies the workspace of a run continuing `messages`."""
+    return any(supplier.supplies(messages) for supplier in _conversation_workspaces(configured))
+
+
+def _first_workspace_provider(configured: Sequence[AgentCapability[DepsT]]) -> AbstractCapability[DepsT] | None:
+    """The leaf, loaded up front, a run takes its workspace from first; a capability function counts."""
+    return next(
+        (
+            leaf
+            for leaf in registered_capabilities(configured)
+            if not leaf.defer_loading and _overrides_get_workspace(leaf, include_dynamic=True, messages=())
+        ),
+        None,
+    )
+
+
+def _bare_local_workspaces(configured: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
+    """The `LocalWorkspace`s registered as themselves, inside no wrapper: the agent sandboxed the rest its own way."""
+    enclosed: set[int] = set()
+    for capability in registered_capabilities(configured):
+        if isinstance(capability, WrapperCapability):
+            capability.wrapped.apply(lambda inner: enclosed.add(id(inner)))
+    return [
+        workspace
+        for registered_as, workspace in registered_local_workspaces(configured)
+        if registered_as is workspace and id(workspace) not in enclosed
+    ]
+
+
+def _promotable(configured: Sequence[AgentCapability[DepsT]], folder: Path) -> LocalWorkspace[DepsT] | None:
+    """The agent's bare `LocalWorkspace` in `folder` that a run takes its workspace from first, with an `id` to replace.
+
+    Only the first: a run-level workspace is asked before the agent's, so promoting another would change which one
+    the run uses. Resolves links, so call it off the event loop.
+    """
+    first = _first_workspace_provider(configured)
+    for workspace in _bare_local_workspaces(configured):
+        if workspace is first and workspace.id is not None and works_in(workspace, folder):
+            return workspace
+    return None
 
 
 class WorkspacelessCapability(DynamicCapability[DepsT]):
@@ -750,6 +813,36 @@ def local_workspace(
         )
         return DynamicCapability[DepsT](lambda ctx: fallback)
     return wrapped(local(directory, env=_command_env(), authority=authority, path_authority=path_authority))
+
+
+def agent_workspace(
+    configured: Sequence[AgentCapability[DepsT]],
+    folder: Path,
+    messages: Sequence[ModelMessage] = (),
+    *,
+    authority: Authority = 'operator',
+    path_authority: Mapping[str, Authority] | None = None,
+) -> AbstractCapability[DepsT] | None:
+    """The agent's own `LocalWorkspace` in `folder`, set up as Pax sets up its own there, to replace it under its `id`.
+
+    Left at the default authority, it gets `authority`, and `path_authority` beneath its own entries; its `env` stays
+    as the agent set it. It's in what each `ConversationWorkspace.local_wrapper` wraps it in. `None` when there's
+    nothing to change, or when a `ConversationWorkspace` supplies the workspace of a run continuing `messages`.
+    Resolves links, so call it off the event loop.
+    """
+    if _conversation_supplies(configured, messages) or (own := _promotable(configured, folder)) is None:
+        return None
+    set_up: AbstractCapability[DepsT] = own
+    if own.authority == 'operator':
+        paths = {**_absolute(path_authority, folder), **_absolute(own.path_authority, Path(own.working_dir))}
+        set_up = replace(own, authority=authority, path_authority=paths or None)
+    for wrapper in _local_wrappers(configured):
+        set_up = wrapper(set_up)
+    return None if set_up is own else set_up
+
+
+def _absolute(paths: Mapping[str, Authority] | None, root: Path) -> dict[str, Authority]:
+    return {os.path.normpath(root / path): level for path, level in (paths or {}).items()}
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -1729,8 +1822,8 @@ class Session(Generic[DepsT, OutputT]):
     async def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
-        With `agent_folder` set (`--agent`), it adds none and returns `False`, but still sets the run's
-        `folder_authority`. It reads `trust` once, for that workspace and for the run's `folder_authority`, inside
+        The agent's own `LocalWorkspace` in the folder Pax picked gets the same setup (`agent_workspace`). With
+        `agent_folder` set (`--agent`), Pax adds none of its own and returns `False`. It reads `trust` once, for that workspace and for the run's `folder_authority`, inside
         `_folder_authority`.
         """
         configured = self.configured_capabilities
@@ -1745,6 +1838,24 @@ class Session(Generic[DepsT, OutputT]):
             )
         )
         set_folder_authority(self.workspace, authority, path_authority)
+        folder = folder_pax_picked(Path(self.workspace), agent_folder=self.agent_folder)
+        if folder != Path(self.workspace):
+            path_authority = await to_thread.run_sync(
+                partial(
+                    workspace_path_authority,
+                    self.global_instruction_files(),
+                    self.untrusted_paths(),
+                    working_dir=folder,
+                    authority=authority,
+                )
+            )
+        own = await to_thread.run_sync(
+            partial(
+                agent_workspace, configured, folder, self._messages, authority=authority, path_authority=path_authority
+            )
+        )
+        if own is not None:
+            capabilities.append(own)
         if self.agent_folder is not None:
             return False
         if (
