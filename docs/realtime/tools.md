@@ -87,6 +87,11 @@ When one response calls several tools, each result goes back to the model as its
 model is asked to answer only once all of them are in, so it answers them together, once, rather than
 answering the first result while its siblings are still running.
 
+On OpenAI, Azure, xAI and Eleven Realtime, a request to answer results that arrives while a response is active is
+held until that response completes, and skipped if nothing joined the conversation since the last response was
+requested: a response answers the conversation as it stands when it starts, so one with nothing new would only repeat
+the last.
+
 Whether the *model* keeps the conversation going while a tool runs — speaking (typically saying
 what it's doing) and answering the user before the result is back — depends on the model. Its
 profile's [`async_tool_call_mode`][pydantic_ai.realtime.RealtimeModelProfile.async_tool_call_mode]
