@@ -1,7 +1,11 @@
 """Frame data in the tags Pydantic AI writes into prompt text, so that content can't break out of them.
 
 Where a provider has no channel for something, Pydantic AI says it in prompt text and frames it in a
-tag: a mid-conversation instruction as `<system>`, a tool's file on the user channel as `<tool_result>`.
+tag: a mid-conversation instruction as `<system>`, a tool's file on the user channel as `<pyai:tool_result>`.
+Pydantic AI's own frames carry the reserved `pyai:` prefix; the unprefixed data tags `wrap` takes, such as
+`'tool_result'`, are for extensions to render themselves, and a plain `<tool_result>` in prompt text is
+ordinary text.
+
 A capability that puts its own data into prompt text, such as a memory or a reviewer's feedback, frames
 it the same way, with a tag it registers with [`register_tag`][pydantic_ai.framing.register_tag] and
 renders with [`wrap`][pydantic_ai.framing.wrap], or with [`open_tag`][pydantic_ai.framing.open_tag] and
