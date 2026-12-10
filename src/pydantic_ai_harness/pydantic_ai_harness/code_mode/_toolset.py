@@ -236,12 +236,54 @@ def in_durable_execution(ctx: RunContext[object]) -> bool:
     return bool(_active_durability(ctx))
 
 
-def _in_replayed_durable_code(ctx: RunContext[object]) -> bool:
-    """Whether this code runs in a durable container the engine replays, where an elapsed-time limit could diverge.
+def _replaying_engine(ctx: RunContext[object]) -> DurabilityEngineSpec | None:
+    """The engine replaying this code, where an elapsed-time limit could make the replay diverge, or `None`.
 
     Engines that run container code once, such as Prefect and Render Workflows, keep the limit.
     """
-    return any(capability.engine_spec.replays_orchestrator_code for capability in _active_durability(ctx))
+    return next(
+        (
+            capability.engine_spec
+            for capability in _active_durability(ctx)
+            if capability.engine_spec.replays_orchestrator_code
+        ),
+        None,
+    )
+
+
+def _in_replayed_durable_code(ctx: RunContext[object]) -> bool:
+    """Whether this code runs in a durable container the engine replays; see `_replaying_engine`."""
+    return _replaying_engine(ctx) is not None
+
+
+warned_duration_ignored: set[str] = set()
+"""The engines whose ignored `max_duration_seconds` this process has already warned about."""
+
+
+def _warn_duration_ignored(
+    configured: CodeModeResourceLimits | Literal['unlimited'] | None, spec: DurabilityEngineSpec
+) -> None:
+    """Warn, once per engine per process, that an explicit `max_duration_seconds` is dropped in replayed code.
+
+    Once per engine rather than per `CodeMode` or per run: the run copies the toolset, so an instance
+    can't remember it warned, and a long-running worker would otherwise repeat the same line on every run.
+    A `None` value asks for no limit, so there is nothing to ignore.
+    """
+    if (
+        not isinstance(configured, dict)
+        or configured.get('max_duration_seconds') is None
+        or spec.engine_name in warned_duration_ignored
+    ):
+        return
+    warnings.warn(
+        f'`max_duration_seconds` is ignored under {spec.engine_name}: Code Mode runs in '
+        f'{spec.durable_container_noun} code there, which is replayed, so a time limit could make a replay '
+        f'diverge. Put long-running work in a tool configured to run as a durable {spec.durable_unit_noun}.',
+        category=UserWarning,
+        stacklevel=2,
+    )
+    # After the warning: one promoted to an error must not make the next run skip it and drop the limit unannounced.
+    warned_duration_ignored.add(spec.engine_name)
 
 
 def _durable_run_ending_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
@@ -1664,6 +1706,14 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             )
             return partial(feed.start, code, type_check_stubs), None
         type_check = type_check_stubs is not None
+        spec = _replaying_engine(ctx)
+        if spec is None and in_temporal_workflow():
+            # The deprecated `TemporalAgent` attaches no durability capability, but the limit is dropped all the same.
+            from pydantic_ai.durable_exec.temporal._spec import TEMPORAL_ENGINE_SPEC
+
+            spec = TEMPORAL_ENGINE_SPEC
+        if spec is not None:
+            _warn_duration_ignored(self.resource_limits, spec)
         session = await run_state.get_session(
             type_check=type_check, type_check_stubs=type_check_stubs, limits=limits, use_portal=in_temporal_workflow()
         )

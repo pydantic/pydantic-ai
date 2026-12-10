@@ -306,7 +306,7 @@ In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, 
 or pgtask workflow, or a workflow of a
 [custom engine](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/) that doesn't
 declare `replays_orchestrator_code`, `CodeMode` disables `max_duration_seconds`, even an explicit
-override, because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render
+override (which warns once per engine per process that it's ignored), because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render
 Workflows, which run their flow or workflow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns
 as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, and suspension caps still apply,
 but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's

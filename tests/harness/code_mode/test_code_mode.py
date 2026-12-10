@@ -14,6 +14,7 @@ import sys
 import threading
 import warnings as _warnings
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import replace as dc_replace
 from datetime import datetime
 from decimal import Decimal
@@ -1275,7 +1276,12 @@ class TestCodeMode:
                 capabilities=[CodeMode[None](resource_limits=limits), RecordingDurability()],
             )
 
-            messages = (await agent.run('go')).all_messages()
+            with (
+                pytest.warns(UserWarning, match='`max_duration_seconds` is ignored')
+                if limits and limits.get('max_duration_seconds')
+                else nullcontext()
+            ):
+                messages = (await agent.run('go')).all_messages()
 
             busy, large = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
             assert (busy.outcome, busy.content) == ('success', 4_999_950_000)
@@ -1322,7 +1328,9 @@ class TestCodeMode:
             capabilities=[CodeMode[None](resource_limits={'max_duration_seconds': 1e-6}), Durability()],
         )
 
-        messages = (await agent.run('go')).all_messages()
+        # A warning on a keeping engine would error here: the suite turns warnings into errors.
+        with pytest.warns(UserWarning, match='`max_duration_seconds` is ignored') if replays else nullcontext():
+            messages = (await agent.run('go')).all_messages()
 
         request = messages[2]
         assert isinstance(request, ModelRequest)

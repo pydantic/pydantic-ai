@@ -238,7 +238,7 @@ CodeMode(
 `CodeMode` works next to `TemporalDurability()` (install `pydantic-ai-harness[codemode,temporal]`), but
 `run_code` executes in workflow code and is re-run on replay. Keep snippets deterministic: put external
 reads, writes, and clock access in wrapped tools (which become activities), not in `mount`/`os_access`.
-Under an engine that replays workflow code (Temporal, DBOS, AWS Lambda, Absurd, pgtask, Hatchet, or a custom engine that doesn't declare `replays_orchestrator_code`) `max_duration_seconds` is disabled for code run in workflow code, while Prefect and Render Workflows keep it (memory and suspension
+Under an engine that replays workflow code (Temporal, DBOS, AWS Lambda, Absurd, pgtask, Hatchet, or a custom engine that doesn't declare `replays_orchestrator_code`) `max_duration_seconds` is disabled for code run in workflow code (a value you set is ignored with a `UserWarning`, once per engine per process), while Prefect and Render Workflows keep it (memory and suspension
 caps still apply), because an elapsed timer could make a replay take a different path. Inside a Temporal workflow a workflow task that does
 not yield within 2 seconds fails, so move heavy computation into a tool. A replay that diverges from the recorded
 steps fails the run, even inside a snippet's `try`/`except`: with `DBOSUnexpectedStepError` under DBOS and
