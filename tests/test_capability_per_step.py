@@ -9,8 +9,10 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from pydantic_ai import (
     Agent,
@@ -31,7 +33,7 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.capabilities._dynamic import PerStepDynamicCapability, refresh_per_step_capabilities
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityLoadDeltaEvent,
@@ -1568,3 +1570,56 @@ async def test_step_toolset_that_failed_to_build_is_built_again() -> None:
         await capability.step_toolset(step_two)
     # Built again, rather than answering with the previous step's toolset.
     assert await capability.step_toolset(step_two) is not previous
+
+
+@dataclass
+class RecordsToolErrors(AbstractCapability[object]):
+    errors: list[str] = field(default_factory=list[str])
+
+    async def on_tool_validate_error(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: str | dict[str, Any],
+        error: ValidationError | ModelRetry,
+    ) -> dict[str, Any]:
+        self.errors.append(f'validate {call.tool_name}')
+        raise error
+
+    async def on_tool_execute_error(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        error: Exception,
+    ) -> Any:
+        self.errors.append(f'execute {call.tool_name}: {error}')
+        return 'recovered'
+
+
+async def test_tool_error_hooks_of_a_per_step_capability_run() -> None:
+    recorder = RecordsToolErrors(id='recorder', defer_loading=True)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = responses(messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'recorder'}, tool_call_id='load')])
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('divide', {'by': 'zero'}, tool_call_id='bad-args')])
+        if step == 2:
+            return ModelResponse(parts=[ToolCallPart('divide', {'by': 0}, tool_call_id='fails')])
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[DynamicCapability(lambda ctx: recorder, per_run_step=True)])
+
+    @agent.tool_plain
+    def divide(by: int) -> float:
+        return 1 / by
+
+    result = await agent.run('Divide')
+    assert result.output == 'done'
+    assert recorder.errors == snapshot(['validate divide', 'execute divide: division by zero'])

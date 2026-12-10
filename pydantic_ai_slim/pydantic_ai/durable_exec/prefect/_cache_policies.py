@@ -283,16 +283,8 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
     elif isinstance(obj, InstructionDeltaPart) and obj.authority == 'operator':
         # A lowered authority changes how the block is rendered, so it stays in the key.
         excluded_fields |= _OPERATOR_AUTHORITY_EXCLUDED_FIELDS
-    elif isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
-        # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the key,
-        # since the model task's cached response carries it.
-        excluded_fields |= {'ui_visibility'}
-    elif isinstance(obj, CapabilityLoadDeltaPart) and not obj.unloaded:
-        # Left out while empty, so a load's key stays what it was before the field was added.
-        excluded_fields |= {'unloaded'}
-    elif isinstance(obj, WorkspaceCall) and not obj.destination:
-        # Only `move` and `copy` set it, so every other workspace call keeps the key it had before the field existed.
-        excluded_fields |= {'destination'}
+    else:
+        excluded_fields |= _left_out_while_unset(obj)
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         # Left out while unset, for the same reason: keys stay what they were before the field was added.
         excluded_fields |= {'pricing_provider'}
@@ -300,6 +292,21 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
         # Left out while unset, so keys stay what they were before the field was added.
         excluded_fields |= {'annotations'}
     return excluded_fields
+
+
+def _left_out_while_unset(obj: object) -> frozenset[str]:
+    """Fields of `obj` left out of its key while unset or empty, so keys stay what they were before each was added."""
+    if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
+        # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the key,
+        # since the model task's cached response carries it.
+        return frozenset({'ui_visibility'})
+    if isinstance(obj, CapabilityLoadDeltaPart) and not obj.unloaded:
+        # Left out while empty, so a load's key stays what it was before the field was added.
+        return frozenset({'unloaded'})
+    if isinstance(obj, WorkspaceCall) and not obj.destination:
+        # Only `move` and `copy` set it, so every other workspace call keeps the key it had before the field existed.
+        return frozenset({'destination'})
+    return frozenset()
 
 
 def _strip_cache_excluded_fields(

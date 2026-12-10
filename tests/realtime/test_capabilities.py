@@ -2727,7 +2727,7 @@ async def test_a_call_in_flight_keeps_the_hooks_of_its_per_step_capability(dropp
                         connection.push(*_call('get_forecast', '{"city": "Paris"}', call_id='forecast'))
                     elif event.part.tool_name == 'ping':
                         release.set()
-                    elif event.part.tool_name == 'get_forecast':
+                    elif event.part.tool_name == 'get_forecast':  # pragma: no branch
                         break
 
     assert results['get_forecast'] == '[redacted]'
