@@ -104,8 +104,9 @@ The `fail_on_*` arguments control whether task, evaluator and report evaluator f
 `include_*` arguments control what the report shows. See
 [`assert_evaluation_passes`][pydantic_evals.pytest.assert_evaluation_passes] for each criterion.
 
-Most [`Dataset.evaluate()`][pydantic_evals.dataset.Dataset.evaluate] keyword arguments can be passed through the marker,
-including `name`, `max_concurrency`, `retry_task`, `retry_evaluators`, `metadata`, `repeat`, and `lifecycle`.
+Every [`Dataset.evaluate()`][pydantic_evals.dataset.Dataset.evaluate] keyword argument except the task can be passed
+through the marker, such as `max_concurrency`, `repeat`, `retry_task` and `task_timeout`. The assertion pass rate
+counts every assertion of every run once, so `repeat` doesn't change how much each case weighs.
 
 Use `--pydantic-evals-report` to control terminal-summary report rendering:
 

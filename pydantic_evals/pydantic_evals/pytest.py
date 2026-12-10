@@ -8,11 +8,12 @@ import weakref
 from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass
 from types import FunctionType
-from typing import TYPE_CHECKING, Any, TypeAlias, TypeGuard
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 import pytest
 from typing_extensions import TypedDict, TypeVar
 
+from ._utils import get_event_loop
 from .dataset import Case, Dataset
 from .reporting import EvaluationReport
 
@@ -372,7 +373,8 @@ def pytest_pycollect_makeitem(
     config = _parse_eval_mark(eval_mark)
     inputs_parameter: str | None = None
     if not config.task_factory:
-        if _has_parametrize_mark(obj) or any(collector.iter_markers('parametrize')):
+        own_marks: list[pytest.Mark] = getattr(obj, 'pytestmark', [])
+        if any(mark.name == 'parametrize' for mark in own_marks) or any(collector.iter_markers('parametrize')):
             raise pytest.UsageError(
                 '`pytest.mark.eval` can only be combined with `pytest.mark.parametrize` when `task_factory=True`.'
             )
@@ -415,7 +417,20 @@ def _evaluate(
     task = _call_task_factory(function, fixtures) if config.task_factory else function
 
     report = config.dataset.evaluate_sync(task, **config.evaluate_kwargs)
-    pyfuncitem.stash[_ITEM_SUMMARY_KEY] = _summarize(config.dataset.name, report, config.test_config)
+    test_config = config.test_config
+    pyfuncitem.stash[_ITEM_SUMMARY_KEY] = _EvalReportSummary(
+        dataset_name=config.dataset.name,
+        rendered=report.render(
+            width=120,
+            include_input=test_config.include_input,
+            include_metadata=test_config.include_metadata,
+            include_output=test_config.include_output,
+            include_expected_output=test_config.include_expected_output,
+            include_reasons=test_config.include_reasons,
+            include_error_stacktrace=test_config.include_error_stacktrace,
+        ),
+        logfire_url=_logfire_eval_url(report),
+    )
     # The terminal summary shows a failed eval test's report unless it's turned off, so the failure message needn't.
     in_summary = pyfuncitem.config.getoption(_EVAL_REPORT_OPTION) != 'none'
     _assert_report_passes(report, config.test_config, include_report=not in_summary)
@@ -460,27 +475,10 @@ def pytest_terminal_summary(terminalreporter: TerminalReporter, exitstatus: int,
         terminalreporter.write_sep('-', entry.nodeid)
         terminalreporter.write_line(entry.summary['rendered'])
         if url := entry.summary['logfire_url']:
-            link = _terminal_hyperlink(url) if terminalreporter.hasmarkup else url
+            # With markup on, an OSC 8 hyperlink, colored like pytest's own markup.
+            link = f'\033]8;;{url}\033\\\033[36m{url}\033[0m\033]8;;\033\\' if terminalreporter.hasmarkup else url
             terminalreporter.write_line(f'Logfire ({entry.summary["dataset_name"]}): {link}')
             terminalreporter.write_line('')
-
-
-def _summarize(
-    dataset_name: str, report: EvaluationReport[Any, Any, Any], config: _EvaluationTestConfig
-) -> _EvalReportSummary:
-    return _EvalReportSummary(
-        dataset_name=dataset_name,
-        rendered=report.render(
-            width=120,
-            include_input=config.include_input,
-            include_metadata=config.include_metadata,
-            include_output=config.include_output,
-            include_expected_output=config.include_expected_output,
-            include_reasons=config.include_reasons,
-            include_error_stacktrace=config.include_error_stacktrace,
-        ),
-        logfire_url=_logfire_eval_url(report),
-    )
 
 
 def _logfire_eval_url(report: EvaluationReport[Any, Any, Any]) -> str | None:
@@ -497,16 +495,9 @@ def _logfire_eval_url(report: EvaluationReport[Any, Any, Any]) -> str | None:
     return None if url_from_eval is None else url_from_eval(report)
 
 
-def _terminal_hyperlink(url: str) -> str:
-    """`url` as a clickable link in a terminal that supports OSC 8 hyperlinks, colored like pytest's own markup."""
-    return f'\033]8;;{url}\033\\\033[36m{url}\033[0m\033]8;;\033\\'
-
-
 def _call_task_factory(factory: Callable[..., Any], fixtures: dict[str, Any]) -> EvalTask[Any, Any]:
     task = factory(**fixtures)
     if inspect.isawaitable(task):
-        from ._utils import get_event_loop
-
         task = get_event_loop().run_until_complete(task)
     if not callable(task):
         raise TypeError('A `pytest.mark.eval(..., task_factory=True)` test must return the task callable.')
@@ -543,16 +534,20 @@ def _collect_report_problems(report: EvaluationReport[Any, Any, Any], config: _E
 
 def _assertion_problems(report: EvaluationReport[Any, Any, Any], config: _EvaluationTestConfig) -> list[str]:
     problems: list[str] = []
-    n_assertions, n_failed_assertions = _count_assertions(report)
+    outcomes = [assertion.value for case in report.cases for assertion in case.assertions.values()]
+    n_assertions = len(outcomes)
+    n_failed_assertions = outcomes.count(False)
     if config.require_assertions and n_assertions == 0:
         problems.append('no assertions were produced')
     if config.min_assertion_pass_rate is None:
         return problems
 
-    averages = report.averages()
-    # Without assertions there's no pass rate to check: `require_assertions` alone decides that case.
-    assertion_pass_rate = averages.assertions if averages is not None else None
-    if assertion_pass_rate is not None and assertion_pass_rate < config.min_assertion_pass_rate:
+    # Every assertion of every run counts once, so `repeat` doesn't change the rate. Without assertions there's no
+    # pass rate to check: `require_assertions` alone decides that case.
+    if n_assertions == 0:
+        return problems
+    assertion_pass_rate = (n_assertions - n_failed_assertions) / n_assertions
+    if assertion_pass_rate < config.min_assertion_pass_rate:
         # A pass rate below the minimum means at least one assertion failed.
         problems.append(
             f'assertion pass rate {assertion_pass_rate:.2f} is below required {config.min_assertion_pass_rate:.2f}'
@@ -588,15 +583,6 @@ def _format_failure_message(
         )
     )
     return '\n'.join(lines)
-
-
-def _count_assertions(report: EvaluationReport[Any, Any, Any]) -> tuple[int, int]:
-    n_assertions = 0
-    n_failed_assertions = 0
-    for case in report.cases:
-        n_assertions += len(case.assertions)
-        n_failed_assertions += sum(not assertion.value for assertion in case.assertions.values())
-    return n_assertions, n_failed_assertions
 
 
 def _failed_assertion_lines(report: EvaluationReport[Any, Any, Any], *, include_reasons: bool) -> list[str]:
@@ -659,16 +645,7 @@ def _parse_eval_mark(mark: pytest.Mark) -> _EvalMarkConfig:
 
 
 def _is_plugin_eval_mark(mark: pytest.Mark) -> bool:
-    return mark.name == 'eval' and bool(mark.args) and _is_dataset(mark.args[0])
-
-
-def _has_parametrize_mark(obj: object) -> bool:
-    marks = getattr(obj, 'pytestmark', ())
-    return any(isinstance(mark, pytest.Mark) and mark.name == 'parametrize' for mark in marks)
-
-
-def _is_dataset(value: object) -> TypeGuard[Dataset[Any, Any, Any]]:
-    return isinstance(value, Dataset)
+    return mark.name == 'eval' and bool(mark.args) and isinstance(mark.args[0], Dataset)
 
 
 def _direct_task_inputs_parameter(function: Callable[..., Any]) -> str | None:

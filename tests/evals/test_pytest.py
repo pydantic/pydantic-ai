@@ -17,28 +17,43 @@ import pytest
 from ..conftest import try_import
 
 with try_import() as imports_successful:
+    from opentelemetry import trace
+
     from pydantic_evals import Case, Dataset
     from pydantic_evals.evaluators import EqualsExpected, Evaluator, EvaluatorContext
-    from pydantic_evals.evaluators.evaluator import EvaluationReason
+    from pydantic_evals.evaluators.evaluator import EvaluationReason, EvaluatorOutput
     from pydantic_evals.evaluators.report_evaluator import ReportEvaluator, ReportEvaluatorContext
-    from pydantic_evals.pytest import assert_evaluation_passes, assert_evaluation_passes_sync
+    from pydantic_evals.pytest import (
+        _EVALUATE_KWARGS,  # pyright: ignore[reportPrivateUsage]
+        assert_evaluation_passes,
+        assert_evaluation_passes_sync,
+    )
     from pydantic_evals.reporting import EvaluationReport
     from pydantic_evals.reporting.analyses import ReportAnalysis
 
     @dataclass
-    class _RaisingEvaluator(Evaluator[Any, Any, Any]):
-        def evaluate(self, ctx: EvaluatorContext[Any, Any, Any]) -> bool:
+    class _RaisingEvaluator(Evaluator[object, object, object]):
+        def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> bool:
             raise RuntimeError('evaluator boom')
 
     @dataclass
-    class _RaisingReportEvaluator(ReportEvaluator[Any, Any, Any]):
-        def evaluate(self, ctx: ReportEvaluatorContext[Any, Any, Any]) -> ReportAnalysis:
+    class _RaisingReportEvaluator(ReportEvaluator[object, object, object]):
+        def evaluate(self, ctx: ReportEvaluatorContext[object, object, object]) -> ReportAnalysis:
             raise RuntimeError('report evaluator boom')
 
     @dataclass
-    class _FailWithReason(Evaluator[Any, Any, Any]):
-        def evaluate(self, ctx: EvaluatorContext[Any, Any, Any]) -> EvaluationReason:
+    class _FailWithReason(Evaluator[object, object, object]):
+        def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> EvaluationReason:
             return EvaluationReason(value=False, reason='because reasons')
+
+    @dataclass
+    class _ThreePassesOrOneFailure(Evaluator[str, str, None]):
+        """Three passing assertions for the input `'many'`, and one failing assertion for any other."""
+
+        def evaluate(self, ctx: EvaluatorContext[str, str, None]) -> EvaluatorOutput:
+            if ctx.inputs == 'many':
+                return {'a': True, 'b': True, 'c': True}
+            return {'x': False}
 
 
 pytest_plugins = ['pytester']
@@ -243,10 +258,22 @@ def test_assert_evaluation_passes_sync_omits_reasons_when_disabled() -> None:
     assert 'because reasons' not in str(exc_info.value)
 
 
+@pytest.mark.parametrize('repeat', [1, 2])
+def test_assert_evaluation_passes_sync_weighs_every_assertion_once(repeat: int) -> None:
+    """The pass rate is the share of all assertions that passed, so `repeat` doesn't change it: 3 of 4 here."""
+    dataset = Dataset[str, str, None](
+        name='weights',
+        cases=[Case(name='many', inputs='many'), Case(name='one', inputs='one')],
+        evaluators=[_ThreePassesOrOneFailure()],
+    )
+
+    assert_evaluation_passes_sync(dataset, str.upper, min_assertion_pass_rate=0.75, repeat=repeat)
+    with pytest.raises(pytest.fail.Exception, match=r'assertion pass rate 0\.75 is below required 0\.80'):
+        assert_evaluation_passes_sync(dataset, str.upper, min_assertion_pass_rate=0.8, repeat=repeat)
+
+
 def test_eval_mark_accepts_every_dataset_evaluate_argument() -> None:
     """The marker passes `Dataset.evaluate`'s keyword arguments through, so a new one must be added here too."""
-    from pydantic_evals.pytest import _EVALUATE_KWARGS  # pyright: ignore[reportPrivateUsage]
-
     parameters = set(inspect.signature(Dataset.evaluate).parameters) - {'self', 'task'}
     assert _EVALUATE_KWARGS == parameters
     for helper in (assert_evaluation_passes, assert_evaluation_passes_sync):
@@ -542,8 +569,6 @@ def test_eval_marker_without_dataset_runs_as_ordinary_test(pytester: pytest.Pyte
 def test_suite_without_eval_tests_leaves_global_state_alone(
     pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from opentelemetry import trace
-
     logfire = pytest.importorskip('logfire')
 
     def configure(*args: Any, **kwargs: Any) -> None:  # pragma: no cover
