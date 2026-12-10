@@ -715,8 +715,9 @@ class _ContinuationStreamedResponse(StreamedResponse):
         Only while it's opened: a segment can be closed from another task, which can't reset a context variable.
         """
         attempt = 1 if self.request_context is None else self.request_context.attempt
-        user_id = None if self.run_context is None else self.run_context.user_id
-        with set_current_request_attempt(attempt), bind_user_id(user_id):
+        # Without a run context (a direct `model_request_stream()`), whatever user is already bound stays bound.
+        user = nullcontext() if self.run_context is None else bind_user_id(self.run_context.user_id)
+        with set_current_request_attempt(attempt), user:
             yield
 
     def get_stream_cancel_errors(self) -> tuple[type[BaseException], ...]:

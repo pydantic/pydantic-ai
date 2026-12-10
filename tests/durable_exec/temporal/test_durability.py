@@ -681,6 +681,53 @@ async def test_durability_model_request_activity_sees_user_id(client: Client):
     assert model_request_user_ids == ['u-42']
 
 
+async def _record_streamed_request_user_id(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    # A run started inside the streamed model request activity inherits the user the activity bound.
+    await _user_id_recorder.run('inside the streamed model request')
+    yield 'ok'
+
+
+async def _record_stream_handler_user_id(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _event in stream:
+        pass
+    await _user_id_recorder.run('inside the event stream handler')
+
+
+user_id_streamed_model_agent = Agent(
+    FunctionModel(stream_function=_record_streamed_request_user_id),
+    name='durability_user_id_streamed_model',
+    capabilities=[
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, event_stream_handler=_record_stream_handler_user_id)
+    ],
+)
+
+
+@workflow.defn
+class UserIdStreamedModelWorkflow:
+    @workflow.run
+    async def run(self, user_id: str) -> str:
+        return (await user_id_streamed_model_agent.run('Hi', user_id=user_id)).output
+
+
+async def test_durability_streamed_model_request_activity_sees_user_id(client: Client):
+    """The streamed model request activity, which also runs the event stream handler, gets the run's `user_id` too."""
+    model_request_user_ids.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UserIdStreamedModelWorkflow],
+        plugins=[AgentPlugin(user_id_streamed_model_agent)],
+    ):
+        await client.execute_workflow(
+            UserIdStreamedModelWorkflow.run,
+            args=['u-42'],
+            id=UserIdStreamedModelWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+    # Once from the streaming model, once from the event stream handler.
+    assert model_request_user_ids == ['u-42', 'u-42']
+
+
 async def test_durability_run_sync_in_workflow_fails_the_workflow(client: Client):
     """`agent.run_sync()` inside a workflow fails the workflow with a clear error instead of hanging.
 

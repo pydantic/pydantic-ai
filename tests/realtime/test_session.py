@@ -11391,6 +11391,30 @@ async def test_realtime_instruction_refresh_starts_runs_as_the_session_user_not_
     assert set(seen) == {'alice'}
 
 
+async def test_a_realtime_session_opened_without_a_user_id_inherits_the_runs() -> None:
+    """A session opened from inside a run without its own `user_id` is for that run's user."""
+    session_agent: Agent[object, str] = Agent()
+
+    @session_agent.tool
+    def whoami(ctx: RunContext) -> str:
+        return f'user={ctx.user_id}'
+
+    seen: list[str] = []
+    caller: Agent[object, str] = Agent(TestModel(call_tools=['open_session']))
+
+    @caller.tool
+    async def open_session(ctx: RunContext) -> str:
+        conn = FakeRealtimeConnection([ToolCall(tool_call_id='t1', tool_name='whoami', args='{}'), ResponseDone()])
+        async with session_agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            events = [e async for e in session]
+        result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
+        seen.append(str(result.part.content))
+        return 'done'
+
+    await caller.run('go', user_id='alice')
+    assert seen == ['user=alice']
+
+
 async def test_run_started_from_a_realtime_tool_inherits_the_session_user_id() -> None:
     inner: Agent[object, str] = Agent(TestModel(call_tools=['whoami']))
 
