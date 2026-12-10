@@ -417,6 +417,90 @@ def test_eval_mark_supports_direct_task_methods(pytester: pytest.Pytester) -> No
     result.stdout.fnmatch_lines(['*Evaluation Summary: test_uppercase*'])
 
 
+def test_eval_mark_direct_task_parameters_with_defaults(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            """
+            @pytest.mark.eval(dataset)
+            async def test_uppercase(text: str, suffix: str = '', *args: str, **kwargs: str) -> str:
+                return text.upper() + suffix
+
+
+            class TestUppercase:
+                @pytest.mark.eval(dataset)
+                def test_uppercase(self, text: str, /, suffix: str = '') -> str:
+                    return text.upper() + suffix
+            """
+        )
+    )
+
+    result = _run(pytester)
+
+    result.assert_outcomes(passed=2)
+
+
+@pytest.mark.parametrize(
+    'signature',
+    [
+        pytest.param('()', id='no-parameters'),
+        pytest.param('(text: str, suffix: str)', id='parameter-without-default'),
+        pytest.param('(*, text: str)', id='keyword-only-inputs'),
+    ],
+)
+def test_eval_mark_rejects_functions_that_are_not_direct_tasks(pytester: pytest.Pytester, signature: str) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            f"""
+            @pytest.mark.eval(dataset)
+            def test_uppercase{signature}:
+                return str.upper
+            """
+        )
+    )
+
+    result = _run(pytester)
+
+    assert result.ret != 0
+    assert (
+        "`pytest.mark.eval` test 'test_uppercase' must take the case inputs as its one positional parameter, "
+        'with defaults for any others. To use pytest fixtures, pass `task_factory=True` and return the task.'
+    ) in _output(result)
+
+
+def test_eval_mark_supports_parametrized_task_factory(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            """
+            @pytest.fixture
+            def prefix() -> str:
+                return ''
+
+
+            @pytest.mark.eval(dataset, task_factory=True)
+            @pytest.mark.parametrize('method', ['upper', 'lower'])
+            def test_case(prefix: str, method: str):
+                def task(text: str) -> str:
+                    return prefix + getattr(text, method)()
+
+                return task
+            """
+        )
+    )
+
+    result = _run(pytester, '-v')
+
+    result.assert_outcomes(passed=1, failed=1)
+    result.stdout.fnmatch_lines(
+        [
+            '*test_case?upper? PASSED*',
+            '*test_case?lower? FAILED*',
+            '*Pydantic Evals*',
+            '*test_case?upper? -*',
+            '*test_case?lower? -*',
+        ]
+    )
+
+
 def test_eval_marker_without_dataset_runs_as_ordinary_test(pytester: pytest.Pytester) -> None:
     pytester.makepyfile(
         """
@@ -687,7 +771,7 @@ def test_terminal_summary_supports_missing_logfire(pytester: pytest.Pytester, mo
     assert 'Logfire (' not in result.stdout.str()
 
 
-def test_eval_mark_rejects_parametrize(pytester: pytest.Pytester) -> None:
+def test_eval_mark_rejects_parametrize_for_direct_tasks(pytester: pytest.Pytester) -> None:
     pytester.makepyfile(
         _with_dataset(
             """
@@ -702,7 +786,9 @@ def test_eval_mark_rejects_parametrize(pytester: pytest.Pytester) -> None:
     result = _run(pytester)
 
     assert result.ret != 0
-    assert '`pytest.mark.eval` cannot be combined with `pytest.mark.parametrize`.' in _output(result)
+    assert (
+        '`pytest.mark.eval` can only be combined with `pytest.mark.parametrize` when `task_factory=True`.'
+    ) in _output(result)
 
 
 def test_eval_mark_rejects_multiple_markers(pytester: pytest.Pytester) -> None:
@@ -904,3 +990,27 @@ def test_eval_mark_task_factory_shares_the_async_fixtures_loop(pytester: pytest.
     result = _run(pytester, '--pydantic-evals-report=none')
 
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.subprocess(reason='`pytest-xdist` runs the eval tests in worker processes')
+def test_terminal_summary_shows_reports_from_xdist_workers(pytester: pytest.Pytester) -> None:
+    pytest.importorskip('xdist')
+    pytester.makepyfile(
+        _with_dataset(
+            _UPPERCASE_TEST
+            + """
+
+@pytest.mark.eval(Dataset(name='wrong', cases=[Case(inputs='hello', expected_output='NOPE')], evaluators=[EqualsExpected()]))
+async def test_wrong(text: str) -> str:
+    return text.upper()
+"""
+        )
+    )
+
+    result = _run(pytester, '-p', 'xdist', '-n', '2', '--pydantic-evals-report=failures')
+
+    result.assert_outcomes(passed=1, failed=1)
+    output = result.stdout.str()
+    assert '= Pydantic Evals =' in output
+    assert 'Evaluation Summary: test_wrong' in output.split('= Pydantic Evals =')[1]
+    assert 'Evaluation Summary: test_uppercase' not in output

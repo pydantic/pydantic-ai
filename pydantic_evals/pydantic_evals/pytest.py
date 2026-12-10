@@ -11,7 +11,7 @@ from types import FunctionType
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeGuard
 
 import pytest
-from typing_extensions import TypeVar
+from typing_extensions import TypedDict, TypeVar
 
 from .dataset import Case, Dataset
 from .reporting import EvaluationReport
@@ -65,17 +65,46 @@ _STAND_INS: weakref.WeakSet[FunctionType] = weakref.WeakSet()
 """The functions pytest collects in place of `pytest.mark.eval` test functions; see `pytest_pycollect_makeitem`."""
 
 
+class _EvalReportSummary(TypedDict):
+    """What the terminal summary shows for an eval test, carried on its test report.
+
+    It's rendered where the test runs and holds only plain values, so `pytest-xdist` can ship it from a worker to the
+    controller, which writes the terminal summary.
+    """
+
+    dataset_name: str
+    rendered: str
+    logfire_url: str | None
+
+
+_REPORT_SUMMARY_ATTR = 'pydantic_evals_report'
+"""The attribute of an eval test's call-phase `TestReport` that holds its `_EvalReportSummary`."""
+
+_ITEM_SUMMARY_KEY: pytest.StashKey[_EvalReportSummary] = pytest.StashKey()
+
+
 @dataclass(kw_only=True)
 class _EvalReportEntry:
     nodeid: str
-    dataset_name: str
-    report: EvaluationReport[Any, Any, Any]
-    test_config: _EvaluationTestConfig
-    failed: bool = False
+    summary: _EvalReportSummary
+    failed: bool
     """Whether the test failed on the report, by its criteria or its `report_check`."""
 
 
-_EVAL_REPORTS_KEY: pytest.StashKey[list[_EvalReportEntry]] = pytest.StashKey()
+class _EvalReportCollector:
+    """Collects the eval reports for the terminal summary, from test reports that may come from `pytest-xdist` workers."""
+
+    def __init__(self) -> None:
+        self.entries: list[_EvalReportEntry] = []
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        summary: _EvalReportSummary | None = getattr(report, _REPORT_SUMMARY_ATTR, None)
+        if summary is not None:
+            # Nothing runs after the evaluation, so a failed eval test failed on its report.
+            self.entries.append(_EvalReportEntry(nodeid=report.nodeid, summary=summary, failed=report.failed))
+
+
+_EVAL_REPORTS_KEY: pytest.StashKey[_EvalReportCollector] = pytest.StashKey()
 
 
 @dataclass(kw_only=True)
@@ -247,7 +276,9 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    config.stash[_EVAL_REPORTS_KEY] = []
+    collector = _EvalReportCollector()
+    config.stash[_EVAL_REPORTS_KEY] = collector
+    config.pluginmanager.register(collector, 'pydantic-evals-reports')
     config.addinivalue_line(
         'markers',
         (
@@ -269,13 +300,24 @@ def pytest_pycollect_makeitem(
         return None
 
     config = _parse_eval_mark(eval_mark)
-    if _has_parametrize_mark(obj):
-        raise pytest.UsageError('`pytest.mark.eval` cannot be combined with `pytest.mark.parametrize`.')
+    inputs_parameter: str | None = None
+    if not config.task_factory:
+        if _has_parametrize_mark(obj):
+            raise pytest.UsageError(
+                '`pytest.mark.eval` can only be combined with `pytest.mark.parametrize` when `task_factory=True`.'
+            )
+        inputs_parameter = _direct_task_inputs_parameter(obj)
+        if inputs_parameter is None:
+            raise pytest.UsageError(
+                f'`pytest.mark.eval` test {name!r} must take the case inputs as its one positional parameter, '
+                'with defaults for any others. To use pytest fixtures, pass `task_factory=True` and return the task.'
+            )
 
-    # pytest requests a fixture for each parameter of a test function, but a direct task's last parameter takes each
-    # case's inputs, which the plugin passes in. So pytest collects the test from a stand-in without that parameter,
-    # which leaves the test function itself unchanged. The items it makes still run the test function.
-    stand_in = _stand_in(obj, direct_task=not config.task_factory and _is_direct_task(obj))
+    # pytest requests a fixture for each parameter of a test function without a default, but a direct task's inputs
+    # parameter takes each case's inputs, which the plugin passes in. So pytest collects the test from a stand-in
+    # without that parameter, which leaves the test function itself unchanged. The items it makes still run the test
+    # function.
+    stand_in = _stand_in(obj, inputs_parameter=inputs_parameter)
     _STAND_INS.add(stand_in)
     return collector.ihook.pytest_pycollect_makeitem(collector=collector, name=name, obj=stand_in)
 
@@ -300,26 +342,29 @@ def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> Generator[None, object | 
 def _evaluate(
     pyfuncitem: pytest.Function, function: Callable[..., Any], config: _EvalMarkConfig, /, **fixtures: Any
 ) -> None:
-    if not config.task_factory and _is_direct_task(function):
-        task = function
-    else:
-        task = _call_task_factory(function, fixtures)
+    task = _call_task_factory(function, fixtures) if config.task_factory else function
 
     report = config.dataset.evaluate_sync(task, **config.evaluate_kwargs)
-    entry = _add_report(pyfuncitem, config.dataset.name, report, config.test_config)
-    try:
-        _assert_report_passes(report, config.test_config)
-    except BaseException:
-        entry.failed = True
-        raise
+    pyfuncitem.stash[_ITEM_SUMMARY_KEY] = _summarize(config.dataset.name, report, config.test_config)
+    _assert_report_passes(report, config.test_config)
 
 
-def _stand_in(function: FunctionType, *, direct_task: bool) -> FunctionType:
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    if call.when == 'call' and (summary := item.stash.get(_ITEM_SUMMARY_KEY, None)) is not None:
+        setattr(report, _REPORT_SUMMARY_ATTR, summary)
+    return report
+
+
+def _stand_in(function: FunctionType, *, inputs_parameter: str | None) -> FunctionType:
     """A function with `function`'s name and marks, and its parameters but a direct task's inputs."""
     stand_in = FunctionType(_never_called.__code__, function.__globals__)
     functools.update_wrapper(stand_in, function)
-    parameters = list(inspect.signature(function).parameters.values())
-    stand_in.__signature__ = inspect.Signature(parameters[:-1] if direct_task else parameters)
+    parameters = inspect.signature(function).parameters.values()
+    stand_in.__signature__ = inspect.Signature([p for p in parameters if p.name != inputs_parameter])
     return stand_in
 
 
@@ -332,48 +377,38 @@ def pytest_terminal_summary(terminalreporter: TerminalReporter, exitstatus: int,
     if report_mode == 'none':
         return
 
-    empty_reports: list[_EvalReportEntry] = []
-    reports = config.stash.get(_EVAL_REPORTS_KEY, empty_reports)
-    if not reports:
-        return
-
-    entries = reports
+    entries = config.stash[_EVAL_REPORTS_KEY].entries
     if report_mode == 'failures':
-        entries = [entry for entry in reports if entry.failed]
+        entries = [entry for entry in entries if entry.failed]
     if not entries:
         return
 
     terminalreporter.section('Pydantic Evals')
     for entry in entries:
         terminalreporter.write_sep('-', entry.nodeid)
-        terminalreporter.write_line(
-            entry.report.render(
-                width=120,
-                include_input=entry.test_config.include_input,
-                include_metadata=entry.test_config.include_metadata,
-                include_output=entry.test_config.include_output,
-                include_expected_output=entry.test_config.include_expected_output,
-                include_reasons=entry.test_config.include_reasons,
-                include_error_stacktrace=entry.test_config.include_error_stacktrace,
-            )
-        )
-        if url := _logfire_eval_url(entry.report):
+        terminalreporter.write_line(entry.summary['rendered'])
+        if url := entry.summary['logfire_url']:
             link = _terminal_hyperlink(url) if terminalreporter.hasmarkup else url
-            terminalreporter.write_line(f'Logfire ({entry.dataset_name}): {link}')
+            terminalreporter.write_line(f'Logfire ({entry.summary["dataset_name"]}): {link}')
             terminalreporter.write_line('')
 
 
-def _add_report(
-    pyfuncitem: pytest.Function,
-    dataset_name: str,
-    report: EvaluationReport[Any, Any, Any],
-    test_config: _EvaluationTestConfig,
-) -> _EvalReportEntry:
-    entry = _EvalReportEntry(
-        nodeid=pyfuncitem.nodeid, dataset_name=dataset_name, report=report, test_config=test_config
+def _summarize(
+    dataset_name: str, report: EvaluationReport[Any, Any, Any], config: _EvaluationTestConfig
+) -> _EvalReportSummary:
+    return _EvalReportSummary(
+        dataset_name=dataset_name,
+        rendered=report.render(
+            width=120,
+            include_input=config.include_input,
+            include_metadata=config.include_metadata,
+            include_output=config.include_output,
+            include_expected_output=config.include_expected_output,
+            include_reasons=config.include_reasons,
+            include_error_stacktrace=config.include_error_stacktrace,
+        ),
+        logfire_url=_logfire_eval_url(report),
     )
-    pyfuncitem.config.stash[_EVAL_REPORTS_KEY].append(entry)
-    return entry
 
 
 def _logfire_eval_url(report: EvaluationReport[Any, Any, Any]) -> str | None:
@@ -562,12 +597,22 @@ def _is_dataset(value: object) -> TypeGuard[Dataset[Any, Any, Any]]:
     return isinstance(value, Dataset)
 
 
-def _is_direct_task(obj: Callable[..., Any]) -> bool:
-    signature = inspect.signature(obj)
-    parameters = list(signature.parameters.values())
+def _direct_task_inputs_parameter(function: Callable[..., Any]) -> str | None:
+    """The name of the parameter a direct task takes the case inputs with, if `function` can be one.
+
+    That's its first positional parameter after `self`, when it can be called with only that argument.
+    """
+    parameters = list(inspect.signature(function).parameters.values())
     if parameters and parameters[0].name in {'self', 'cls'}:
         parameters = parameters[1:]
-    return len(parameters) == 1 and parameters[0].kind in (
-        inspect.Parameter.POSITIONAL_ONLY,
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-    )
+    if not parameters:
+        return None
+    inputs, *others = parameters
+    if inputs.kind not in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+        return None
+    if any(parameter.default is inspect.Parameter.empty and parameter.kind not in _VARIADIC for parameter in others):
+        return None
+    return inputs.name
+
+
+_VARIADIC = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)

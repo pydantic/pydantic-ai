@@ -30,7 +30,9 @@ The plugin only acts on tests marked with `pytest.mark.eval(dataset, ...)` whose
 ## Mark a Task Function
 
 The recommended pattern is to mark the task function directly. The marked function receives each
-[`Case.inputs`][pydantic_evals.dataset.Case.inputs] value and returns the task output.
+[`Case.inputs`][pydantic_evals.dataset.Case.inputs] value as its first positional parameter and returns the task
+output. Any other parameters need defaults, as the plugin passes only the inputs; to use pytest fixtures, use a
+[task factory](#use-pytest-fixtures). A marked method's `self` comes first, as usual.
 
 ```python
 import pytest
@@ -56,6 +58,7 @@ Pytest collects this as one test item. The plugin runs [`Dataset.evaluate()`][py
 with `progress=False` and fails the test if the evaluation report does not meet the configured criteria.
 
 At the end of the pytest run, the plugin renders each eval report in a `Pydantic Evals` terminal-summary section.
+This also works when [`pytest-xdist`](https://pytest-xdist.readthedocs.io/) runs the tests in worker processes.
 
 By default, the test fails when:
 
@@ -168,8 +171,44 @@ def test_suffix_eval(suffix: str):
     return task
 ```
 
-Use `task_factory=True` for any marked function parameters that should be resolved as pytest fixtures. Without it,
-a single function parameter is treated as the dataset input argument.
+Without `task_factory=True`, the marked function is the task itself, and the plugin raises a usage error if it can't
+be called with just the case inputs.
+
+A task factory can also be combined with `pytest.mark.parametrize`, for example to evaluate several implementations of
+the same task. Each parameter value is its own pytest test, with its own evaluation report:
+
+```python
+from collections.abc import Callable
+
+import pytest
+
+from pydantic_evals import Case, Dataset
+from pydantic_evals.evaluators import EqualsExpected
+
+dataset = Dataset(
+    name='uppercase',
+    cases=[
+        Case(name='basic', inputs='hello', expected_output='HELLO'),
+    ],
+    evaluators=[EqualsExpected()],
+)
+
+
+def uppercase(text: str) -> str:
+    return text.upper()
+
+
+def uppercase_ascii(text: str) -> str:
+    return ''.join(chr(ord(char) - 32) if 'a' <= char <= 'z' else char for char in text)
+
+
+@pytest.mark.eval(dataset, task_factory=True)
+@pytest.mark.parametrize('task', [uppercase, uppercase_ascii])
+def test_uppercase_eval(task: Callable[[str], str]):
+    return task
+```
+
+A direct task can't be parametrized, as its only required parameter takes the case inputs.
 
 ## Helper Functions
 
