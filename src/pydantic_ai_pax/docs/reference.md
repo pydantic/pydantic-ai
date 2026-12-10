@@ -156,7 +156,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
 | `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open |
-| `BROWSER` | The command sign-ins open their page with, instead of the system's browser. On Windows, sign-ins Pax opens itself, such as Logfire's, take its program from absolute `PATH` directories other than Pax's working directory; MCP server sign-in starts it through FastMCP without that lookup |
+| `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take its program from absolute `PATH` directories other than Pax's working directory. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when the first browser is a program named without a folder and its file is in the folder Pax runs in |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
@@ -4074,6 +4074,8 @@ included, can read it, and it goes when the sandbox does. A `kubernetes` sandbox
 your [agent-sandbox](https://agent-sandbox.sigs.k8s.io) warm pool, on the cluster `kubectl`'s current
 context names, and reaches through `kubectl port-forward`. Its pod runs commands but takes no file
 uploads, so the token travels base64-encoded inside a command to the pod.
+On Windows, `/sandbox` does not start or reopen a `kubernetes` sandbox while the folder Pax runs in holds a
+`kubectl.exe`: move it out, or start Pax from another folder.
 
 `local smol` and `local boxlite` run a microVM on this machine, with its own kernel and filesystem; neither needs an
 account or key. Nothing of this machine is mounted into it, but it has network access, from this machine's network,
