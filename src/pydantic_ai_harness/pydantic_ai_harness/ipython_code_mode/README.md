@@ -114,7 +114,7 @@ Tools are defined in the kernel as synchronous functions with keyword-only param
 - Nested calls count toward the run's [`tool_calls_limit`](https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits), together with the `run_code` call. A call that would exceed it ends the run with `UsageLimitExceeded`.
 - When a tool returns a [`ToolReturn`](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#advanced-tool-returns), the code gets its `return_value`. Its `content` is kept with the `run_code` result as an attachment of the nested call, in call order, and is sent to the model as for a direct tool call.
 
-The `run_code` return carries every nested call in its metadata, under `tool_calls` and `tool_returns`, in the same shape as Code Mode.
+The `run_code` return carries every nested call in its metadata, under `tool_calls` and `tool_returns`, in the same shape as Code Mode. Once compaction clears a `run_code` result, each of its `tool_returns` entries keeps its keys but its content becomes `[cleared with the enclosing result]`.
 
 ## Return values
 

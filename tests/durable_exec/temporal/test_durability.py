@@ -172,6 +172,7 @@ from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceBackend, WorkspaceRef, WrapperWorkspace
 from pydantic_graph import GraphBuilder, StepContext
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import FALLBACK_REWINDS, TOOLS_CHANGE_MID_RUN
 
 from ..._inline_snapshot import snapshot
@@ -366,6 +367,9 @@ _bounded_tool_active = 0
 _bounded_tool_peak = 0
 _bounded_tool_active_by_workflow: dict[str, int] = {}
 _bounded_tool_peak_by_workflow: dict[str, int] = {}
+_BOUNDED_TOOL_WORKFLOWS = 4
+_BOUNDED_TOOL_CONCURRENCY = 2
+_bounded_tool_all_running = anyio.Event()
 
 
 def _bounded_tool_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -383,8 +387,12 @@ async def bounded_work(value: int) -> int:
     active = _bounded_tool_active_by_workflow.get(workflow_id, 0) + 1
     _bounded_tool_active_by_workflow[workflow_id] = active
     _bounded_tool_peak_by_workflow[workflow_id] = max(_bounded_tool_peak_by_workflow.get(workflow_id, 0), active)
-    # real-wait: activities from different workflows must overlap for the peak to show the bound is per run
-    await asyncio.sleep(0.05)
+    if _bounded_tool_active == _BOUNDED_TOOL_WORKFLOWS * _BOUNDED_TOOL_CONCURRENCY:
+        _bounded_tool_all_running.set()
+    # Hold every activity of the first wave until each workflow has filled its bound, so the overlap the test
+    # asserts never depends on how quickly the worker starts the activities.
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await _bounded_tool_all_running.wait()
     _bounded_tool_active -= 1
     _bounded_tool_active_by_workflow[workflow_id] -= 1
     return value
@@ -394,7 +402,7 @@ bounded_tool_agent = Agent(
     FunctionModel(_bounded_tool_model),
     name='bounded_tool_agent',
     tools=[bounded_work],
-    max_tool_concurrency=2,
+    max_tool_concurrency=_BOUNDED_TOOL_CONCURRENCY,
     capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
 )
 
@@ -408,12 +416,15 @@ class BoundedToolDurableAgentWorkflow:
 
 async def test_max_tool_concurrency_temporal_replay(client: Client) -> None:
     """Each workflow gets an independent agent-level bound and replays deterministically."""
-    global _bounded_tool_active, _bounded_tool_peak
+    global _bounded_tool_active, _bounded_tool_peak, _bounded_tool_all_running
+    _bounded_tool_all_running = anyio.Event()
     _bounded_tool_active = 0
     _bounded_tool_peak = 0
     _bounded_tool_active_by_workflow.clear()
     _bounded_tool_peak_by_workflow.clear()
-    workflow_ids = [f'{BoundedToolDurableAgentWorkflow.__name__}-{uuid.uuid4()}' for _ in range(4)]
+    workflow_ids = [
+        f'{BoundedToolDurableAgentWorkflow.__name__}-{uuid.uuid4()}' for _ in range(_BOUNDED_TOOL_WORKFLOWS)
+    ]
 
     async with Worker(
         client,
@@ -436,8 +447,8 @@ async def test_max_tool_concurrency_temporal_replay(client: Client) -> None:
             *[client.get_workflow_handle(workflow_id).fetch_history() for workflow_id in workflow_ids]
         )
 
-    assert outputs == ['done'] * 4
-    assert _bounded_tool_peak_by_workflow == {workflow_id: 2 for workflow_id in workflow_ids}
+    assert outputs == ['done'] * _BOUNDED_TOOL_WORKFLOWS
+    assert _bounded_tool_peak_by_workflow == {workflow_id: _BOUNDED_TOOL_CONCURRENCY for workflow_id in workflow_ids}
     assert _bounded_tool_peak > 2
     replayer = Replayer(
         workflows=[BoundedToolDurableAgentWorkflow],

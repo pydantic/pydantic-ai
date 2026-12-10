@@ -2000,6 +2000,7 @@ def test_model_json_schema_with_capabilities():
                         'huggingface:moonshotai/Kimi-K3',
                         'huggingface:openai/gpt-oss-120b',
                         'huggingface:zai-org/GLM-5.3',
+                        'meta:muse-ember-1.1',
                         'meta:muse-spark-1.3',
                         'meta:muse-spark-1.3-contributor',
                         'meta:muse-wonder-1.0',
@@ -2964,6 +2965,7 @@ def test_model_json_schema_with_capabilities():
                             'type': 'boolean',
                         },
                         'include_content': {'title': 'Include Content', 'type': 'boolean'},
+                        'include_message_history': {'title': 'Include Message History', 'type': 'boolean'},
                         'version': {'enum': [2, 3, 4, 5, 6], 'title': 'Version', 'type': 'integer'},
                         'use_aggregated_usage_attribute_names': {
                             'title': 'Use Aggregated Usage Attribute Names',

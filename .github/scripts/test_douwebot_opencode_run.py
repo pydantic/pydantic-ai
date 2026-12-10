@@ -25,6 +25,7 @@ import category_classify_opencode
 import douwebot_opencode_run
 from douwebot_opencode_run import (
     MISTRAL,
+    MISTRAL_2,
     MODEL_DECLARATIONS,
     OPENCODE_GO,
     OPENCODE_GO_2,
@@ -336,6 +337,7 @@ def assert_runs_on(launch: Launch, provider: Provider) -> None:
         'ZAI_API_KEY': 'zai-key',
         'SECOND_ZAI_KEY': 'second-zai-key',
         'MISTRAL_API_KEY': 'mistral-key',
+        'MISTRAL_API_KEY_2': 'mistral-key-2',
     }
     names = {*secrets, OPENCODE_GO.key_variable, ZAI.key_variable}
     assert {name: value for name, value in launch.env.items() if name in names} == (
@@ -975,7 +977,7 @@ MISTRAL_THEN_GLM = json.dumps(
 )
 
 
-def assert_vibe_runs(launch: VibeLaunch, model: str) -> None:
+def assert_vibe_runs(launch: VibeLaunch, model: str, key: str = 'mistral-key') -> None:
     """The Vibe run names `model` in its own config, enables only `read_file`, approves nothing, loads nothing from the
     checkout, sends no telemetry, and holds only the Mistral key."""
     args = launch.args
@@ -1020,7 +1022,7 @@ def assert_vibe_runs(launch: VibeLaunch, model: str) -> None:
         'HOME': str(Path(launch.env['VIBE_HOME']).parent),
         'PATH': os.environ['PATH'],
         'VIBE_HOME': launch.env['VIBE_HOME'],
-        'MISTRAL_API_KEY': 'mistral-key',
+        'MISTRAL_API_KEY': key,
     }
 
 
@@ -1038,6 +1040,18 @@ def test_vibe_link_serves_a_configured_chain(
     assert_vibe_runs(vibe[0], 'mistral/devstral-3')
     assert (attempts[0].steps, attempts[0].tokens) == (2, 35)
     assert capsys.readouterr().out == f'Vibe run served by mistral/devstral-3 on {MISTRAL.plan}.\n'
+
+
+def test_configured_chain_runs_a_second_mistral_subscription_with_its_own_key(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vibe reads the second subscription's key as `MISTRAL_API_KEY`, in place of the first's."""
+    monkeypatch.setenv('MISTRAL_API_KEY_2', 'mistral-key-2')
+    vibe: list[VibeLaunch] = []
+    fake_opencode(monkeypatch, VibeRun([VIBE_READ, VIBE_ANSWER], vibe_export(2)), vibe=vibe)
+    chain = json.dumps([{'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY_2'}])
+    assert review_on(review_env, chain) == replace(MISTRAL_2, declares_model=True)
+    assert_vibe_runs(vibe[0], MISTRAL.model, 'mistral-key-2')
 
 
 @pytest.mark.parametrize(
