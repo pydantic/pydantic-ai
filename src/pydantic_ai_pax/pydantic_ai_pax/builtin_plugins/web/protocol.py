@@ -11,9 +11,9 @@ import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Literal, assert_never
+from typing import Annotated, Literal, assert_never
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import AfterValidator, JsonValue, TypeAdapter
 from typing_extensions import TypeIs
 
 from pydantic_ai import (
@@ -76,6 +76,13 @@ ItemKind = Literal['user', 'assistant', 'thinking', 'tool']
 ToolState = Literal['running', 'done', 'error', 'interrupted']
 
 
+def _item_kind(kind: str) -> str:
+    """Reject `'turn'` on `Item.kind`, keeping `Item` disjoint from `TurnSummary` in `Snapshot.items`."""
+    if kind == 'turn':
+        raise ValueError("Item kind cannot be 'turn'; 'turn' is reserved for TurnSummary.")
+    return kind
+
+
 @dataclass(kw_only=True)
 class Diff:
     """One file change a tool made, as a unified diff."""
@@ -105,8 +112,8 @@ class Item:
     """One transcript entry: a prompt, an answer, a thinking block, or a tool call with what it produced."""
 
     id: str
-    kind: ItemKind | str
-    """Open on the wire so older clients tolerate new item kinds."""
+    kind: Annotated[ItemKind | str, AfterValidator(_item_kind)]
+    """Open on the wire so older clients tolerate new item kinds (`'turn'` stays reserved for `TurnSummary`)."""
     text: str = ''
     """The prompt, answer, or thinking text; a tool's result."""
     name: str = ''

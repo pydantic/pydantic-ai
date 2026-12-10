@@ -340,7 +340,8 @@ async def test_unknown_approval_action_does_not_crash_client(tmp_path: Path) -> 
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await view.ready()
             async with served.client.messages() as messages:
-                await anext(messages)  # Initial snapshot confirms the WebSocket is subscribed.
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await anext(messages)  # Initial snapshot confirms the WebSocket is subscribed.
                 payload = json.dumps(
                     {
                         'type': 'question',
@@ -450,7 +451,8 @@ async def test_unknown_wire_enum_values_do_not_crash_stream(tmp_path: Path) -> N
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await view.ready()
             async with served.client.messages() as messages:
-                await anext(messages)
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await anext(messages)
                 hub = served.web.service.hub
                 for frame in frames:
                     hub.send(hub.connected(), json.dumps(frame))
@@ -601,3 +603,9 @@ def test_snapshot_and_transcript_tolerate_unknown_wire_enums() -> None:
     bad_payload['questions'][0]['approval']['action'] = 123
     with pytest.raises(ValidationError):
         TypeAdapter(Snapshot).validate_json(json.dumps(bad_payload))
+
+    # A `kind: 'turn'` entry that fails `TurnSummary` validation must not fall back to `Item`.
+    bad_turn_payload = json.loads(json.dumps(snapshot_payload))
+    bad_turn_payload['items'] = [{'id': 't-bad', 'kind': 'turn', 'outcome': 'completed'}]
+    with pytest.raises(ValidationError):
+        TypeAdapter(Snapshot).validate_json(json.dumps(bad_turn_payload))
