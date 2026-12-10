@@ -818,8 +818,8 @@ def test_context_window_row_stores_and_clears(tmp_path: Path, model: str) -> Non
     assert 'context_window' not in store.model_settings(model)
 
 
-def test_a_chain_has_no_context_window_row(tmp_path: Path) -> None:
-    """Each model in a chain keeps its own window, so the chain's settings do not offer one."""
+def test_a_chain_has_no_context_window_or_display_label(tmp_path: Path) -> None:
+    """Each model in a chain keeps its own context window and display label."""
     store = SettingsStore(tmp_path / 'config.db')
     store.save_chain(name='pair', models=['anthropic:claude-sonnet-4-5', 'openai:gpt-5'])
     source = ModelSettingsSource(store, 'chain:pair', settings_as='anthropic:claude-sonnet-4-5')

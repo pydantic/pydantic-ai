@@ -69,7 +69,7 @@ async def test_create_custom_model_and_select_without_command_syntax(tmp_path: P
     assert 'display_name' not in (context.model_settings(name) or {})
     assert await ModelResolver(console=QUIET, store=context.store).resolve(name) == name
     picker = build_model_picker(context)
-    assert next(item for item in picker._items if item.value == name).label.startswith('Work (openai:my-deployment)')  # pyright: ignore[reportPrivateUsage]
+    assert picker.highlighted is not None and picker.highlighted.label.startswith('Work (openai:my-deployment)')
 
 
 @pytest.mark.parametrize('step', [0, 1, 2])
