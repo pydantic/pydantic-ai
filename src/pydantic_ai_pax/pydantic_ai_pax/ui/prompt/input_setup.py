@@ -12,6 +12,25 @@ SendRoute = Literal['save', 'choose-save', 'question', 'choose', 'send', 'after-
 """What Send does with the draft now; each caller words it for its own surface."""
 
 
+def describe_send_route(route: SendRoute, *, question_hint: str = '') -> str:
+    """Describe what Send does for `route`."""
+    match route:
+        case 'save':
+            return 'save queued edit'
+        case 'choose-save':
+            return 'choose save delivery'
+        case 'question':
+            return question_hint
+        case 'choose':
+            return 'choose delivery'
+        case 'send':
+            return 'send'
+        case 'after-turn':
+            return 'after turn'
+        case 'next-checkpoint':  # pragma: no branch -- the cases cover every `SendRoute`.
+            return 'next checkpoint'
+
+
 @dataclass(frozen=True, kw_only=True)
 class InputContext:
     """Composer state snapshot used to describe effective key actions during calibration and hints."""
@@ -152,29 +171,11 @@ class PromptCalibration:
             case _:
                 return 'edit'
 
-    def binding_action(self, action: InputAction) -> str:
-        """Describe remappable actions using the same current state as their handlers."""
-        return self._binding_action(action, self.context())
-
     @staticmethod
     def _binding_action(action: InputAction, state: InputContext) -> str:
         match action:
             case 'send':
-                match state.send_route:
-                    case 'save':
-                        return 'save queued edit'
-                    case 'choose-save':
-                        return 'choose save delivery'
-                    case 'question':
-                        return state.question_hint
-                    case 'choose':
-                        return 'choose delivery'
-                    case 'send':
-                        return 'send'
-                    case 'after-turn':
-                        return 'after turn'
-                    case 'next-checkpoint':  # pragma: no branch -- the cases cover every `SendRoute`.
-                        return 'next checkpoint'
+                return describe_send_route(state.send_route, question_hint=state.question_hint)
             case 'steer':
                 if not state.draft_text.strip():
                     return (

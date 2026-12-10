@@ -1,4 +1,8 @@
-"""Input requirements exercised through the composer, decoder and shared settings store."""
+"""Input requirements exercised through the composer, decoder and shared settings store.
+
+Not a VCR test module: these composer controls are pure key/state machines issuing no provider requests, so a
+cassette test cannot reach them.
+"""
 
 from collections.abc import AsyncIterator
 from functools import partial
@@ -1509,7 +1513,7 @@ async def test_remapped_question_and_queue_bindings_drive_focus_panel_hints_and_
 
 
 async def test_queue_panel_pins_typeahead_wrapping_mode_toggle_ctrl_c_and_command_steer(tmp_path: Path) -> None:
-    """Pin F4 queue panel behavior end-to-end before and after extracting the control."""
+    """Pin F4 queue panel behavior end-to-end (not a VCR test: pure composer key/state machine, no provider requests)."""
     store = SettingsStore(tmp_path / 'settings.db')
     context = CommandContext(settings=Settings(model=None), store=store, apply_setting=lambda key, settings: None)
     async with editor() as (live, _, _):
@@ -1556,9 +1560,13 @@ async def test_queue_panel_pins_typeahead_wrapping_mode_toggle_ctrl_c_and_comman
 
 
 async def test_delivery_choice_pins_unhandled_keys_discard_and_wake() -> None:
-    """Pin delivery choice behavior on unhandled keys, held-edit discard, and idle wakeups."""
+    """Pin delivery choice on idle submit, unhandled keys, discard, and wake (not a VCR test: pure key/state machine)."""
     async with editor() as (live, _, _):
         live.busy_delivery = lambda: 'next-checkpoint'
+        # Idle composer with empty queue submits directly without opening the delivery choice.
+        live.buffer.replace('idle prompt')
+        live.feed('enter')
+        assert await live.read() == 'idle prompt'
         live.submit('older')
         live.submit('held')
         _, held = live.queued_prompts()
@@ -1590,7 +1598,7 @@ async def test_delivery_choice_pins_unhandled_keys_discard_and_wake() -> None:
 
 
 async def test_calibration_pins_every_send_route_binding_and_composer_key(tmp_path: Path) -> None:
-    """Pin calibration reports for every binding action, send route, and fixed composer key."""
+    """Pin calibration reports for every binding, route, and key (not a VCR test: pure key/state machine)."""
     process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, _ = runtime_over(process, tmp_path / 'project')
     async with editor() as (live, _, _):
@@ -1653,4 +1661,7 @@ async def test_calibration_pins_every_send_route_binding_and_composer_key(tmp_pa
 
             live.feed('ctrl-g')
             await anyio.lowlevel.checkpoint()
+            # Unsupported terminal reports are ignored once calibration closes.
+            for char in '\x1b[999u':
+                live.keys.dispatch(KeyPress(Keys.Escape if char == '\x1b' else char, char))
             live.feed('escape')

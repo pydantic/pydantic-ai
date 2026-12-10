@@ -28,7 +28,7 @@ from pydantic_ai_pax.config.input_bindings import (
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
 from pydantic_ai_pax.ui.prompt.image_input import ATTACHED, ImageInput, clipboard_images, pasted_paths, read_images
-from pydantic_ai_pax.ui.prompt.input_setup import InputContext, PromptCalibration, SendRoute
+from pydantic_ai_pax.ui.prompt.input_setup import InputContext, PromptCalibration, SendRoute, describe_send_route
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
 from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
@@ -139,6 +139,7 @@ class LivePrompt:
         self.questions = PromptQuestions(
             paint=self.paint, preference=lambda: 'ask', remember=lambda _: None, show=self.console.print
         )
+        # Late-bound lambdas read callbacks that callers or tests may reassign after construction.
         self.calibration = PromptCalibration(
             paint=self.paint,
             keyboard_labels=lambda: self.keyboard_labels(),
@@ -148,7 +149,7 @@ class LivePrompt:
         )
         self.queue_panel = PromptQueuePanel(
             runnable=self.runnable_prompts,
-            busy_delivery=self._busy_delivery,
+            busy_delivery=lambda: self.busy_delivery(),
             remember_busy_delivery=lambda mode: self.remember_busy_delivery(mode),
             edit=self.edit_queue_entry,
             discard=self.discard,
@@ -158,7 +159,7 @@ class LivePrompt:
             on_toggle=self._clear_question_focus,
         )
         self.delivery = PromptDeliveryChoice(
-            busy_delivery=self._busy_delivery,
+            busy_delivery=lambda: self.busy_delivery(),
             steer=self._steered,
             finish_steering=self.finish_steering,
             keep_position=lambda: self.accept(follow_up=True, keep_position=True),
@@ -501,9 +502,6 @@ class LivePrompt:
         if action == 'newline' and not self.ctrl_enter_steers:
             return 'Ctrl+J'
         return self.bindings().label(action, keyboard=self.keyboard_labels())
-
-    def _busy_delivery(self) -> BusyDelivery:
-        return self.busy_delivery()
 
     def _set_notice(self, notice: str) -> None:
         self.notice = notice
@@ -1175,7 +1173,7 @@ class LivePrompt:
         queue = self.key_label('queue')
         if self.queued_messages:
             return f'{queue} Queue: Edit / Remove / Steer / Delivery - {newline} newline - /input setup'
-        action = self.calibration.binding_action('send')
+        action = describe_send_route(self.send_route())
         return f'{send}: {action} - {queue} Delivery - {newline} newline - /input'
 
     def _footer(self, width: int, *, muted: str) -> str:
