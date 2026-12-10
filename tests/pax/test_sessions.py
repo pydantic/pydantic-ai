@@ -61,7 +61,13 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, PluginHost, load_plugin
 from pydantic_ai_pax.runtime import session as session_module
-from pydantic_ai_pax.runtime.session import ConversationWorkspace, SelectionFallback, Session, SessionStepStore
+from pydantic_ai_pax.runtime.session import (
+    Continuation,
+    ConversationWorkspace,
+    SelectionFallback,
+    Session,
+    SessionStepStore,
+)
 from pydantic_ai_pax.runtime.session_runtime import _prompt_with_steering  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
@@ -1248,3 +1254,46 @@ def test_a_conversation_workspace_runs_shell_lines_locally_by_default() -> None:
             return False
 
     assert Sometimes().shell_line_workspace([]) is None
+
+
+async def test_sessions_of_a_session_without_a_repl_fork_and_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    for conversation in ('older', 'saved'):
+        await store.save(
+            summary=ConversationSummary(id=conversation, workspace=str(tmp_path)),
+            messages=[ModelRequest.user_text_prompt('hi'), ModelResponse(parts=[TextPart('hello')])],
+        )
+    session = Session[None, str](Agent(TestModel(), deps_type=type(None)), deps=None, workspace=tmp_path)
+    sessions = Sessions(
+        session=session,
+        store=store,
+        context=CommandContext(
+            settings=Settings(), store=SettingsStore(tmp_path / 'config.db'), apply_setting=lambda _key, _settings: None
+        ),
+    )
+    try:
+        assert session.repl_states is None
+        copy = await sessions.fork('saved')
+        await sessions.delete(copy.id)
+        assert len(await sessions.listing(archived=None, backfill_names=False)) == 2
+        # A conversation whose fork another live session shows is shown there rather than resumed here.
+
+        async def show_live(conversation_id: str) -> str | None:
+            return '' if conversation_id == 'fork' else None
+
+        async def continuation(conversation_id: str) -> Continuation:
+            return Continuation(conversation_id='fork')
+
+        monkeypatch.setattr(sessions, 'show_live', show_live)
+        monkeypatch.setattr(session, 'continuation', continuation)
+        assert await sessions.resume('saved') == ''
+    finally:
+        sessions.close()
+
+
+def test_the_browser_lists_only_the_newest_beyond_its_limit() -> None:
+    saved = [ConversationSummary(id='newer', workspace='/w'), ConversationSummary(id='older', workspace='/w')]
+    browser_entries = Sessions._browser_entries  # pyright: ignore[reportPrivateUsage]
+    assert len(browser_entries(saved, [], limit=1, archived=True)) == 1
