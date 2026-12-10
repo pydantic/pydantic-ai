@@ -846,6 +846,9 @@ class Instrumentation(AbstractCapability[Any]):
             # backends can recognize the session tree; the tool span is shared with classic runs,
             # which stay unmarked.
             attributes['pydantic_ai.realtime'] = True
+        if (answered_by := ctx._answered_by) is not None:  # pyright: ignore[reportPrivateUsage]
+            # Identity, not content, so it's recorded whatever `include_content` says.
+            attributes['pydantic_ai.approval.answered_by'] = answered_by
 
         async def call_with_bound_span(span: Span) -> Any:
             # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
