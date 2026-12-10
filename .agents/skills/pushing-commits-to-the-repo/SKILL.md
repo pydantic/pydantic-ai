@@ -540,10 +540,10 @@ if the head changes, capture the new SHA and restart the loop.
    contributor could change: `git fetch -q origin main && git show origin/main:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 -I - <pr>`.
    Run `ack` the same way.
    It reads the PR once (every list paginated) and prints one line: `READY`, `NOT READY` with what blocks, or `STALE`.
-   It applies the `main` ruleset's required checks, from the app each is pinned to, `Gate: review findings dispositioned`,
-   douwebot on the head (a receipt from a successful PR Bots run; on a `size: S` PR a missing review is a note,
-   since only you can judge it obviously trivial),
-   the size label, `needs-*` labels, unresolved threads and human requests for changes.
+   It names each blocker it finds; its docstring is the one list of what it checks. On a `size: S` PR a missing
+   douwebot review is only a note, since only you can judge it obviously trivial. A bot's standing request for
+   changes (`bot_changes`) clears once you have handled every finding and dismissed it with
+   [`dismiss-addressed-bot-review`](dismiss-addressed-bot-review) (step 4).
    It lists every review body and top-level comment with content, APPROVED reviews included, until you
    acknowledge each one after handling it: `pr-readiness ack <pr> <id>...`. Acknowledgements are local, not GitHub replies,
    and are bound to the body read: an edited body is listed again.

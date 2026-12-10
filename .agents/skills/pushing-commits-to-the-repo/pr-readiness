@@ -13,13 +13,16 @@ that the live head still matches: a moved head is reported as STALE. It reads Gi
 Run `main`'s copy, not one from a PR's checkout:
     git show origin/main:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 -I - <pr>
 
-The verdict follows the merge bar in `SKILL.md`:
+The verdict follows the merge bar in `SKILL.md`, and this is the one list of what it checks:
+- the PR is not a draft, has no merge conflict (and GitHub has finished computing that), and targets the default branch;
 - every status check the base branch's ruleset requires passes on the head, published by the app it is pinned to;
 - `Gate: review findings dispositioned` passes, published by the review-gates app;
 - douwebot has approved the current head, with a receipt from a successful PR Bots run for that head,
-  and is not running;
-- exactly one size label, no `needs-*` label, no unresolved thread, no reviewer (bot or human)
-  whose latest decision is CHANGES_REQUESTED;
+  and is not running (its label is off); on a `size: S` PR a missing review is only a note;
+- exactly one size label, no `needs-*` label, no unresolved thread;
+- no reviewer whose latest decision is CHANGES_REQUESTED: a human's blocks until their later approval, a bot's
+  until it is dismissed with `dismiss-addressed-bot-review` or the same reviewer approves later. douwebot,
+  `CI Review` and `PR Review Checks` all post as `github-actions`, so each counts as its own reviewer;
 - every review body and top-level comment with content has been read and acknowledged with `ack`.
 
 Acknowledgements are local, in `$XDG_STATE_HOME/pr-readiness/` (default `~/.local/state`), keyed by
@@ -54,6 +57,12 @@ DOUWEBOT_ACCOUNT = 'github-actions'
 DOUWEBOT_WORKFLOW = '.github/workflows/bots.yml'
 REVIEW_CHECKS = 'PR Review Checks'
 DISMISS_HELPER = 'dismiss-addressed-bot-review'
+# The workflows that review as `github-actions`, told apart by the marker each puts in its review body.
+REVIEWER_MARKERS = (
+    ('douwebot', DOUWEBOT_RUN),
+    ('PR Review Checks', re.compile(r'<!-- pr-review-checks run=')),
+    ('CI Review', re.compile(r'gh-aw-workflow-call-id')),
+)
 # Far in the future, so a check run that is queued but not started sorts as the newest run of its name.
 NOT_STARTED = '9999-12-31T23:59:59Z'
 # The apps a ruleset pins required checks to, by id. GitHub reports a commit status's creator by login only, and
@@ -319,6 +328,18 @@ def login(node: dict[str, Any]) -> str:
     return (node.get('author') or {}).get('login') or 'ghost'
 
 
+def reviewer(review: dict[str, Any]) -> str:
+    """Who wrote a review: its login, or for the shared `github-actions` account, the workflow its marker names."""
+    author = login(review)
+    if author != DOUWEBOT_ACCOUNT or not is_bot(review):
+        return author
+    body = review['body'] or ''
+    for name, marker in REVIEWER_MARKERS:
+        if marker.search(body):
+            return name
+    return author
+
+
 def is_bot(node: dict[str, Any]) -> bool:
     return (node.get('author') or {}).get('__typename') == 'Bot'
 
@@ -354,6 +375,9 @@ def evaluate(snap: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
         block('draft', 'the PR is a draft')
     if pull['mergeable'] == 'CONFLICTING' or pull['mergeStateStatus'] == 'DIRTY':
         block('mergeable', 'merge conflict: merge the base branch in (no rebase, no force-push)')
+    elif pull['mergeable'] == 'UNKNOWN':
+        # For a while after a push to the head or the base, GitHub hasn't recomputed this, and a conflict can hide.
+        block('mergeable', 'GitHub is still computing whether this merges cleanly: run it again shortly')
     if pull['baseRefName'] != snap['default_branch']:
         block('base', f'base is {pull["baseRefName"]}, not {snap["default_branch"]}')
 
@@ -363,13 +387,15 @@ def evaluate(snap: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
     for name in sorted(set(ignored)):
         result['notes'].append(f'ignored {name!r} results from another publisher than the one the ruleset names')
     for name in snap['required']:
+        if name == DISPOSITIONS:
+            continue  # Checked on its own below, whether or not the ruleset requires it.
         context = contexts.get(name)
         if context is None:
             block('required_checks', f'required check {name!r} has not reported on this head')
         elif context['state'] not in PASSING:
             block('required_checks', f'required check {name!r} is {context["state"]}', context['url'])
     gate = contexts.get(DISPOSITIONS)
-    if gate is None or gate['state'] != 'SUCCESS':
+    if gate is None or gate['state'] not in PASSING:
         state = gate['state'] if gate else 'missing'
         block('dispositions', f'{DISPOSITIONS!r} is {state}: reply to each bot thread', gate['url'] if gate else '')
     labels = {label['name'] for label in pull['labels']['nodes']}
@@ -424,11 +450,11 @@ def evaluate(snap: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
         comment = (thread['comments']['nodes'] or [{}])[0]
         block('threads', f'unresolved thread by {login(comment)} on {thread["path"]}', comment.get('url', ''))
 
-    # Each reviewer's latest decision counts, bots included, as in GitHub's `reviewDecision`: a later douwebot
-    # approval supersedes the same account's earlier request, but another bot's request stands until dismissed.
+    # Each reviewer's latest decision counts, bots included: a later douwebot approval supersedes douwebot's own
+    # earlier request, but another reviewer's request, `CI Review`'s on the same account too, stands until dismissed.
     decisions: dict[tuple[str, bool], dict[str, Any]] = {}
     for review in snap['reviews']:
-        key = (login(review), is_bot(review))
+        key = (reviewer(review), is_bot(review))
         if review['state'] in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'):
             if key not in decisions or (review['submittedAt'] or '') >= (decisions[key]['submittedAt'] or ''):
                 decisions[key] = review

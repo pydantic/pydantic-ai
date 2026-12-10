@@ -212,6 +212,33 @@ def test_another_publisher_cannot_shadow_a_pinned_failure():
     assert "ignored 'check' results from another publisher than the one the ruleset names" in result['notes']
 
 
+def test_a_later_douwebot_approval_does_not_supersede_a_ci_review_request():
+    # douwebot and `CI Review` both post as `github-actions`; each is its own reviewer.
+    ci_review = review(
+        6,
+        bot('github-actions'),
+        'CHANGES_REQUESTED',
+        'High: z\n\n<!-- gh-aw-workflow-call-id: ci -->',
+        when='2026-12-08T10:00:00Z',
+    )
+    data = snap(reviews=[ci_review, *snap()['reviews']])
+    result = pr_readiness.evaluate(data, acks(data, 1, 6))
+    assert checks(result) == ['bot_changes']
+    assert result['blocking'][0]['detail'].startswith('CI Review requests changes')
+
+
+def test_mergeability_github_has_not_computed_yet_blocks():
+    result = pr_readiness.evaluate(snap(pull={'mergeable': 'UNKNOWN', 'mergeStateStatus': 'UNKNOWN'}), {})
+    assert checks(result) == ['mergeable']
+
+
+def test_a_required_dispositions_gate_blocks_once():
+    required = {'Gate: clean douwebot approval': GATES, pr_readiness.DISPOSITIONS: GATES, 'check': ACTIONS}
+    contexts = [*CONTEXTS[:2], status(pr_readiness.DISPOSITIONS, 'FAILURE'), review_checks()]
+    result = pr_readiness.evaluate(snap(contexts=contexts, required=required), {})
+    assert checks(result) == ['dispositions']
+
+
 def test_a_queued_rerun_replaces_the_success_it_reruns():
     queued = check('check', started='') | {'status': 'QUEUED', 'conclusion': None, 'startedAt': None}
     result = pr_readiness.evaluate(snap(contexts=[*CONTEXTS, queued]), {})
@@ -225,7 +252,7 @@ def test_the_dispositions_gate_keeps_its_own_pin():
     required = {pr_readiness.DISPOSITIONS: GATES, 'check': ACTIONS}
     contexts = [check('check'), status(pr_readiness.DISPOSITIONS, creator=bot('impostor')), review_checks()]
     result = pr_readiness.evaluate(snap(contexts=contexts, required=required), {})
-    assert set(checks(result)) == {'required_checks', 'dispositions'}
+    assert checks(result) == ['dispositions']
 
 
 def test_a_status_pinned_to_an_unlisted_app_fails_closed():
@@ -284,7 +311,7 @@ def test_a_bot_request_for_changes_blocks_until_dismissed_or_superseded():
     dismissed = snap(reviews=[*snap()['reviews'], bot_asks | {'state': 'DISMISSED'}])
     assert pr_readiness.evaluate(dismissed, acks(dismissed, 4))['verdict'] == 'READY'
     # The douwebot account's earlier request is superseded by its later approval, as in GitHub's review decision.
-    earlier = review(5, bot('github-actions'), 'CHANGES_REQUESTED', 'High: y', when='2026-12-08T10:00:00Z')
+    earlier = review(5, bot('github-actions'), 'CHANGES_REQUESTED', f'High: y\n\n{MARKER}', when='2026-12-08T10:00:00Z')
     superseded = snap(reviews=[earlier, *snap()['reviews']])
     assert pr_readiness.evaluate(superseded, acks(superseded, 1, 5))['verdict'] == 'READY'
 
