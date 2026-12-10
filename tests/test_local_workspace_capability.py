@@ -309,6 +309,30 @@ async def test_a_spec_below_operator_caps_its_workspaces_files_and_the_paths_it_
     ] == [spec_authority, spec_authority]
 
 
+async def test_a_spec_never_raises_the_authority_its_workspace_already_has(tmp_path: Path) -> None:
+    """The cap lowers what a spec names above its authority, and leaves what is already below it alone."""
+    (tmp_path / 'trusted').mkdir()
+    spec = {
+        'model': 'test',
+        'capabilities': [
+            {
+                'LocalWorkspace': {
+                    'working_dir': str(tmp_path),
+                    'authority': 'none',
+                    'path_authority': {str(tmp_path / 'trusted'): 'none'},
+                }
+            }
+        ],
+    }
+
+    result = await Agent.from_spec(spec, authority='user').run('go')
+
+    assert [
+        await result.workspace.authority_of('AGENTS.md'),
+        await result.workspace.authority_of('trusted/AGENTS.md'),
+    ] == ['none', 'none']
+
+
 async def test_with_authority_leaves_a_local_workspaces_files_as_configured(tmp_path: Path) -> None:
     """`with_authority` caps what the capability enqueues and its instructions, not the authority of the files."""
     (tmp_path / 'trusted').mkdir()
