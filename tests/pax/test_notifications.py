@@ -10,15 +10,18 @@ import pytest
 from pydantic import JsonValue
 from rich.console import Console
 
-from pydantic_ai import Agent, ToolDefinition
+from pydantic_ai import Agent, Tool, ToolDefinition
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins import notifications
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, TurnEnd, TurnOutcome, TurnStart, load_plugin
+from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from tests.pax.function_models import run_command_model, streamed
 
 
 @pytest.fixture
@@ -86,6 +89,28 @@ async def test_question_notifies_before_answerer(sent: list[str]) -> None:
     )
     await agent.run('private prompt')
     assert sent == ['Your input is needed.']
+
+
+async def test_approval_notifies_before_approver(sent: list[str]) -> None:
+    plugin = load_plugin(notifications.NotificationsPlugin, host())
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        assert sent == ['Approval needed.']
+        return PermissionDecision(approved=True)
+
+    tool = Tool(
+        lambda command: f'ran {command}',
+        name='run_command',
+        metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
+    )
+    agent = Agent(
+        streamed(run_command_model),
+        deps_type=type(None),
+        tools=[tool],
+        capabilities=[*session_permissions(lambda: 'auto'), approval_handler(approve), *plugin.capabilities],
+    )
+    await agent.run('private prompt')
+    assert sent == ['Approval needed.']
 
 
 async def test_default_plugin_disable_enable(tmp_path: Path, sent: list[str]) -> None:
