@@ -3,6 +3,7 @@ settings that always ask outside `full`."""
 
 import io
 import re
+import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import get_args
@@ -852,6 +853,10 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
 
 
 @pytest.mark.parametrize(
+    'code_mode',
+    [pytest.param(False, id='direct-shell'), pytest.param(True, id='code-mode')],
+)
+@pytest.mark.parametrize(
     ('command', 'expects_ask', 'expects_run'),
     [
         pytest.param('echo safe-marker', False, True, id='allowed-command'),
@@ -865,9 +870,9 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
     ],
 )
 async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
-    tmp_path: Path, command: str, expects_ask: bool, expects_run: bool
+    tmp_path: Path, code_mode: bool, command: str, expects_ask: bool, expects_run: bool
 ) -> None:
-    """A `ToolGuardrail(tools=['shell'])` plugin binds to the stock `Coder` agent and still runs after `/permissions auto` approval."""
+    """A `ToolGuardrail(tools=['shell'])` plugin binds to the stock `Coder` agent (direct and in code mode) and still runs after `/permissions auto` approval."""
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
     store = SettingsStore(tmp_path / 'config.db')
@@ -894,6 +899,8 @@ async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
         if returned:
             returns.append(str(returned[0].content))
             return ModelResponse(parts=[TextPart('done')])
+        if code_mode:
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': f'await shell(command={command!r})'})])
         return ModelResponse(parts=[ToolCallPart('shell', {'command': command})])
 
     coder_only = tuple(plugin for plugin in STOCK_PLUGINS if plugin.id == 'coder')
@@ -903,7 +910,7 @@ async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
         plugins=(approval_handler(recording_approver(asked)),),
         usage_limits=None,
         console=Console(file=io.StringIO(), force_terminal=False, width=200),
-        settings=Settings(model=None, code_mode=False),
+        settings=Settings(model=None, code_mode=code_mode),
         store=None,
         builtin_plugins=coder_only,
         project=ProjectSettings(),
@@ -912,14 +919,17 @@ async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
         process=ClaiProcess.open(store, builtin_plugins=coder_only),
         signals=False,
     )
-    try:
-        await shell.loader.load_all()
-        shell.send_input('run command')
-        shell.send_input('/exit')
-        assert await shell.run() == 'exit'
-    finally:
-        await shell.close('exit')
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        try:
+            await shell.loader.load_all()
+            shell.send_input('run command')
+            shell.send_input('/exit')
+            assert await shell.run() == 'exit'
+        finally:
+            await shell.close('exit')
 
+    assert not [w for w in caught if 'ToolGuardrail' in str(w.message)]
     assert [req.subject for req in asked] == ([command] if expects_ask else [])
     assert len(returns) == 1
     if expects_run:
