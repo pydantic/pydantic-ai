@@ -547,7 +547,7 @@ class LivePrompt:
                 question_label=self.key_label('question'),
             )
             if self.questions.menu is not None
-            else ''
+            else None
         )
         return InputContext(
             bindings=self.bindings(),
@@ -557,7 +557,6 @@ class LivePrompt:
             editing=self._editing is not None,
             draft_text=self.buffer.text,
             has_queued=bool(self._submissions),
-            has_question=self.questions.menu is not None,
             backtab_toggles_plan_mode=self._backtab_toggles_plan_mode(),
         )
 

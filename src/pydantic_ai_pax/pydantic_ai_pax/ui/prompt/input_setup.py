@@ -12,7 +12,7 @@ SendRoute = Literal['save', 'choose-save', 'question', 'choose', 'send', 'after-
 """What Send does with the draft now; each caller words it for its own surface."""
 
 
-def describe_send_route(route: SendRoute, *, question_hint: str = '') -> str:
+def describe_send_route(route: SendRoute, *, question_hint: str | None = None) -> str:
     """Describe what Send does for `route`."""
     match route:
         case 'save':
@@ -20,6 +20,7 @@ def describe_send_route(route: SendRoute, *, question_hint: str = '') -> str:
         case 'choose-save':
             return 'choose save delivery'
         case 'question':
+            assert question_hint is not None
             return question_hint
         case 'choose':
             return 'choose delivery'
@@ -37,12 +38,11 @@ class InputContext:
 
     bindings: InputBindings
     send_route: SendRoute
-    question_hint: str
+    question_hint: str | None
     turn_active: bool
     editing: bool
     draft_text: str
     has_queued: bool
-    has_question: bool
     backtab_toggles_plan_mode: bool
 
 
@@ -185,7 +185,7 @@ class PromptCalibration:
             case 'newline':
                 return 'newline'
             case 'question':
-                return 'focus question' if state.has_question else 'no pending question'
+                return 'focus question' if state.question_hint is not None else 'no pending question'
             case 'queue':
                 return 'queue actions'
             case _:

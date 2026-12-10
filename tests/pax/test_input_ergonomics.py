@@ -1661,7 +1661,13 @@ async def test_calibration_pins_every_send_route_binding_and_composer_key(tmp_pa
 
             live.feed('ctrl-g')
             await anyio.lowlevel.checkpoint()
+            assert live.calibration.test is None
             # Unsupported terminal reports are ignored once calibration closes.
             for char in '\x1b[999u':
                 live.keys.dispatch(KeyPress(Keys.Escape if char == '\x1b' else char, char))
+            assert live.calibration.test is None
+            assert live.notice == ''
+            assert live.buffer.text == 'prompt'
+            assert 'Unsupported terminal key report' not in '\n'.join(live.frame())
             live.feed('escape')
+        assert not live.interrupts.active and live.notice == ''
