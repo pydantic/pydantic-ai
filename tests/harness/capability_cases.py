@@ -1531,9 +1531,9 @@ CASES: dict[str, CapabilityCase] = {
         Collides('its toolset registers its browser tools under fixed names'),
         requires='browser_use',
         # Only the browser-use CI job installs `browser_use`, so only that job runs both durable suites for this
-        # case. Under DBOS its first run must make the `requests` below, and recovering it makes both again
-        # (`DURABLE_DBOS` exempts it, and `test_dbos_recovery_sends_the_browser_agents_requests_again` pins the
-        # repeat). Temporal refuses it without `llm` (`DURABLE_TEMPORAL` exempts it), so it records nothing there.
+        # case. Under DBOS its first run must make the `requests` below, and recovering it makes both again (its
+        # `ENGINE_SUPPORT` cell is `broken`, and `test_dbos_recovery_sends_the_browser_agents_requests_again` pins the
+        # repeat). Temporal refuses it without `llm` (its cell is `refused`), so it records nothing there.
         calls=Calls(
             (('browse_web', {'task': 'Find the price of the Pro plan.'}),),
             _browser_use,
