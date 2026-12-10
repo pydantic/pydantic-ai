@@ -42,8 +42,10 @@ from pydantic_ai.capabilities import (
     LocalWorkspace,
     ModelFallback,
     ResolveModelId,
+    ValidatedToolArgs,
     WindowsWorkspace,
     WrapperCapability,
+    WrapToolExecuteHandler,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -51,7 +53,6 @@ from pydantic_ai.messages import (
     BinaryContent,
     CompactionReason,
     DeferredToolRequestsEvent,
-    DeferredToolResultsEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -263,21 +264,14 @@ class _PendingCheckpointGate(AbstractCapability[DepsT]):
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='outermost')
 
-    async def handle_deferred_tool_calls(
-        self, ctx: RunContext[DepsT], *, requests: DeferredToolRequests
-    ) -> DeferredToolResults | None:
-        # Pass-through: combined dispatch calls capabilities in order; the strict delete happens at
-        # `wrap_tool_execute` below, immediately before the approved call's handler runs.
-        return None
-
     async def wrap_tool_execute(
         self,
         ctx: RunContext[DepsT],
         *,
         call: ToolCallPart,
         tool_def: ToolDefinition,
-        args: dict[str, Any],
-        handler: Callable[[dict[str, Any]], Awaitable[Any]],
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
     ) -> Any:
         if not self._call_ids or self._deleted or call.tool_call_id not in self._call_ids:
             return await handler(args)
@@ -302,6 +296,7 @@ class _PendingCheckpointGate(AbstractCapability[DepsT]):
         return await handler(args)
 
 
+@dataclass
 class _GateAroundGroup(WrapperCapability[DepsT]):
     """Gate a sole `CombinedCapability` group without flattening it (#16708).
 
@@ -311,10 +306,7 @@ class _GateAroundGroup(WrapperCapability[DepsT]):
     (ToolBudgets etc.) around the downstream handler.
     """
 
-    def __init__(self, gate: _PendingCheckpointGate[DepsT], wrapped: AbstractCapability[DepsT]) -> None:
-        object.__setattr__(self, 'wrapped', wrapped)
-        self._gate = gate
-        self.__post_init__()
+    gate: _PendingCheckpointGate[DepsT]
 
     async def wrap_tool_execute(
         self,
@@ -322,16 +314,16 @@ class _GateAroundGroup(WrapperCapability[DepsT]):
         *,
         call: ToolCallPart,
         tool_def: ToolDefinition,
-        args: dict[str, Any],
-        handler: Callable[[dict[str, Any]], Awaitable[Any]],
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
     ) -> Any:
-        async def gated(args: dict[str, Any]) -> Any:
+        async def gated(args: ValidatedToolArgs) -> Any:
             # After the checkpoint-delete barrier inside `handler` completes its await, run the wrapped
             # group's hooks around the downstream handler. Composing the wrapped hook outside the
             # gate would run group execution hooks before the strict delete commits.
             return await self.wrapped.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
 
-        return await self._gate.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=gated)
+        return await self.gate.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=gated)
 
 
 @dataclass
@@ -1267,8 +1259,9 @@ class Session(Generic[DepsT, OutputT]):
         )
         self._pending_deferred: DeferredToolRequests | None = None
         self._pending_checkpoint = False
-        self._gating_ids: frozenset[str] | None = None
         """Whether a `pending_deferred` row may exist for the current conversation, so clears can skip the table."""
+        self._gating_ids: frozenset[str] | None = None
+        """Call IDs the gate restored this run; a re-emitted pause for them must not re-checkpoint (reset per turn)."""
         self._tracking_deferred = False
         self._auxiliary_usage: dict[str, AuxiliaryUsage] = {}
         self._auxiliary_lock = Lock()
@@ -2317,25 +2310,24 @@ class Session(Generic[DepsT, OutputT]):
                         # after approval, before execution) via the run-level capabilities, so the agent's
                         # bound plugins (incl. the approval handler) keep their place.
                         capabilities = self._gate_restored_calls(capabilities, pending)
-                        if True:
-                            result = await self.agent.run(
-                                content,
-                                deps=self.deps,
-                                model=run_model,
-                                model_settings=self._run_settings(models),
-                                # Run-level, not a capability: composing one more would split a plugin group that
-                                # supplies the workspace into its members. A rebuilt stock agent has them bound already.
-                                instructions=self._user_instructions if self.agent is self._base_agent else None,
-                                retries={'tools': self.tool_retries} if self.tool_retries is not None else None,
-                                message_history=previous,
-                                conversation_id=self.summary.id,
-                                run_id=run_id,
-                                capabilities=capabilities,
-                                workspace=workspace,
-                                usage_limits=self.usage_limits,
-                                event_stream_handler=self._stream,
-                                deferred_tool_results=deferred_results,
-                            )
+                        result = await self.agent.run(
+                            content,
+                            deps=self.deps,
+                            model=run_model,
+                            model_settings=self._run_settings(models),
+                            # Run-level, not a capability: composing one more would split a plugin group that
+                            # supplies the workspace into its members. A rebuilt stock agent has them bound already.
+                            instructions=self._user_instructions if self.agent is self._base_agent else None,
+                            retries={'tools': self.tool_retries} if self.tool_retries is not None else None,
+                            message_history=previous,
+                            conversation_id=self.summary.id,
+                            run_id=run_id,
+                            capabilities=capabilities,
+                            workspace=workspace,
+                            usage_limits=self.usage_limits,
+                            event_stream_handler=self._stream,
+                            deferred_tool_results=deferred_results,
+                        )
                         self._accepting_steering = False
                         self._messages = result.all_messages()
                         await self._save_completed_turn()
@@ -2366,6 +2358,7 @@ class Session(Generic[DepsT, OutputT]):
                         raise
             finally:
                 self._tracking_deferred = False
+                self._gating_ids = None
                 self._accepting_steering = False
                 self.unread_steering = self._unread_steering()
                 self._run_context = self._last_context = None
@@ -2422,8 +2415,7 @@ class Session(Generic[DepsT, OutputT]):
         """Settle the saved pause after a user cancel, so restart never re-asks it; a no-op without a checkpoint.
 
         Settle only (row survives as `cancelled`): restarting then flags it for deletion on the next
-        turn-path clear instead of restoring it. Deleting here would erase the settle that
-        `test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt` pins.
+        turn-path clear instead of restoring it. Deleting here would erase that settle.
         """
         if self._pending_checkpoint and self.pending_deferred_store is not None:
             if await self.pending_deferred_store.settle(self.summary.id):
@@ -2444,7 +2436,7 @@ class Session(Generic[DepsT, OutputT]):
             # `get_workspace`). Wrap the group behind the gate instead of a sibling, so its own
             # composition (and workspace) survives and the delete still precedes execution.
             sole = cast('AbstractCapability[DepsT]', capabilities[0])
-            return [_GateAroundGroup(gate, sole)]
+            return [_GateAroundGroup(wrapped=sole, gate=gate)]
         return [gate, *capabilities]
 
     async def _delete_checkpoint_row(self) -> None:
@@ -2549,7 +2541,7 @@ class Session(Generic[DepsT, OutputT]):
         return reported
 
     async def _record_deferred(self, ctx: RunContext[DepsT], event: AgentStreamEvent) -> None:
-        """Checkpoint pending deferred requests at `DeferredToolRequestsEvent` and clear them once answered."""
+        """Checkpoint pending deferred requests at `DeferredToolRequestsEvent`, unless the gate already handled the pause."""
         assert self.pending_deferred_store is not None
         if isinstance(event, DeferredToolRequestsEvent) and ctx.run_id is not None:
             # Checkpoint only when every call in the paused response is itself pending: a sibling that
@@ -2571,7 +2563,3 @@ class Session(Generic[DepsT, OutputT]):
                 self.summary.id, run_id=ctx.run_id, requests=event.requests, messages=ctx.messages
             )
             self._pending_checkpoint = True
-        elif isinstance(event, DeferredToolResultsEvent) and self._pending_checkpoint:
-            # The gate deletes strictly before execution; a surviving row here means the call deferred
-            # (re-armed), so leave it for the retry. Turn completion clears via `_clear_pending_deferred`.
-            pass

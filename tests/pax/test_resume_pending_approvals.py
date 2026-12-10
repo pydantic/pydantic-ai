@@ -1288,6 +1288,98 @@ async def test_gate_around_group_runs_wrapped_hooks_after_delete() -> None:
     call = ToolCallPart(tool_name='remove_file', tool_call_id='a', args={})
     tool_def = ToolDefinition(name='remove_file', parameters_json_schema={'type': 'object', 'properties': {}})
     gate = _PendingCheckpointGate[object](delete, frozenset({'a'}))
-    around = _GateAroundGroup[object](gate, _Group())
+    around = _GateAroundGroup[object](gate=gate, wrapped=_Group())
     assert await around.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args={}, handler=handler) == 'ok'
     assert order == ['delete', 'group-before', 'handler', 'group-after']
+
+
+async def test_pending_question_row_previews_zero_approvals_one_question(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A still-pending question pause previews `Pending approvals: 0. Pending questions: 1.`.
+
+    Pins the calls half of the counts line: the approvals test above only covers `Pending questions: 0`,
+    so a swapped or always-zero counter would pass it.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    waiting = anyio.Event()
+    seen_answers: list[object] = []
+
+    async def park_question(request: AskUserRequest) -> AskUserResponse:
+        waiting.set()
+        await anyio.sleep_forever()
+        return AskUserResponse(cancelled=True)  # pragma: no cover
+
+    shell, _ = _shell(
+        workspace,
+        tmp_path / 'before',
+        _question_agent(seen_answers),
+        plugins=(AskUser(answerer=park_question),),
+    )
+    conversation_id = shell.session.summary.id
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(shell.run)
+        shell.send_input('deploy it')
+        await waiting.wait()
+        (tmp_path / 'after').mkdir(parents=True, exist_ok=True)
+        _snapshot_database(tmp_path / 'before' / 'sessions.db', tmp_path / 'after' / 'sessions.db')
+        shell.interrupts.cancel(exit_on_repeat=False)
+        shell.send_input('/exit')
+    await shell.close('exit')
+    assert seen_answers == []
+
+    probe, _ = _shell(workspace, tmp_path / 'after', _question_agent(seen_answers))
+    previews: list[str] = []
+
+    def inspect_preview(browser: SessionBrowser) -> str:
+        previews.append(browser.preview(conversation_id))
+        return ''
+
+    monkeypatch.setattr(SessionBrowser, 'run', inspect_preview)
+    assert await probe.sessions.command([]) == ''
+    await probe.close('exit')
+
+    assert len(previews) == 1
+    assert 'Pending approvals: 0. Pending questions: 1.' in previews[0]
+
+
+async def test_resume_without_any_model_does_not_reask_pending(tmp_path: Path) -> None:
+    """A restored pending pause with no session model and no agent model is not re-asked.
+
+    `_has_resumable_pending` falls through to a normal prompt read instead of resuming on a model
+    the shell does not have, so the approval handler is never called and the pause stays set.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'nomodel_before', tmp_path / 'nomodel_after', _removing_agent(ran)
+    )
+
+    asked_after: list[PermissionRequest] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        asked_after.append(held)  # pragma: no cover
+        return PermissionDecision(approved=True)  # pragma: no cover
+
+    def run_command(command: str) -> str:  # pragma: no cover
+        return f'ran {command}'  # pragma: no cover
+
+    bare_agent = Agent[None, str](
+        deps_type=type(None),
+        tools=[Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})],
+    )
+    resumed, output = _shell(workspace, tmp_path / 'nomodel_after', bare_agent, plugins=(approval_handler(approve),))
+    assert resumed.session.model is None
+    assert resumed.agent.model is None
+    await resumed.sessions.resume(conversation_id)
+    assert resumed.session.pending_deferred is not None
+    assert not resumed._has_resumable_pending()
+    resumed.send_input('/exit')
+    assert await resumed.run() == 'exit'
+    await resumed.close('exit')
+
+    assert asked_after == []
+    assert resumed.session.pending_deferred is not None
+    assert 'Choose a model first' not in output.getvalue()

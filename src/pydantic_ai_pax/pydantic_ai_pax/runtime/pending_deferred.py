@@ -18,7 +18,7 @@ from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TypeVar
 
 from anyio.to_thread import run_sync
 from pydantic import TypeAdapter
@@ -34,7 +34,10 @@ _REQUESTS_ADAPTER = TypeAdapter(DeferredToolRequests)
 _UNANSWERED_CALL = 'No one could be asked to answer this call here.'
 
 
-def _dump_json(adapter: TypeAdapter[Any], value: object) -> str:
+_T = TypeVar('_T')
+
+
+def _dump_json(adapter: TypeAdapter[_T], value: _T) -> str:
     """Serialize `value` to JSON, falling back to escaped ASCII if lone surrogates are present."""
     try:
         return adapter.dump_json(value).decode()
@@ -76,8 +79,9 @@ def unanswered_deferred_results(requests: DeferredToolRequests) -> DeferredToolR
 class PendingDeferredStore:
     """Per-conversation pending deferred requests stored in `sessions.db`'s `pending_deferred` table.
 
-    Connections are short-lived and all SQL runs off the caller's event loop. A write locked out by
-    another Pax process is logged and skipped so checkpointing never breaks a turn.
+    Connections are short-lived and all SQL runs off the caller's event loop. A locked save or settle
+    degrades (logged and skipped) so checkpointing never breaks a turn; deletes raise, because a
+    surviving row would re-ask an already-answered call after a crash.
     """
 
     def __init__(self, *, database: Path) -> None:
@@ -106,18 +110,10 @@ class PendingDeferredStore:
         messages_json = await run_sync(_dump_json, ModelMessagesTypeAdapter, list(messages))
         await run_sync(self._save, conversation_id, run_id, requests_json, messages_json)
 
-    @staticmethod
-    def _ensure_state(conn: sqlite3.Connection) -> None:
-        """Add the `state` column to a `pending_deferred` table an older Pax created without one."""
-        columns = {row[1] for row in conn.execute('PRAGMA table_info(pending_deferred)')}
-        if columns and 'state' not in columns:
-            conn.execute("ALTER TABLE pending_deferred ADD COLUMN state TEXT NOT NULL DEFAULT 'pending'")
-
     def _save(self, conversation_id: str, run_id: str, requests_json: str, messages_json: str) -> None:
         try:
             with self._connection(create=True) as conn:
                 assert conn is not None
-                self._ensure_state(conn)
                 conn.execute(
                     'INSERT OR REPLACE INTO pending_deferred '
                     "(conversation_id, run_id, requests_json, messages_json, state) VALUES (?, ?, ?, ?, 'pending')",
@@ -142,7 +138,6 @@ class PendingDeferredStore:
         with self._connection(create=False) as conn:
             if conn is None or not SessionsDb.has_table(conn, 'pending_deferred'):
                 return None
-            self._ensure_state(conn)
             row = conn.execute(
                 'SELECT run_id, requests_json, messages_json, state FROM pending_deferred WHERE conversation_id = ?',
                 (conversation_id,),
@@ -173,7 +168,6 @@ class PendingDeferredStore:
             with self._connection(create=False) as conn:
                 if conn is None or not SessionsDb.has_table(conn, 'pending_deferred'):
                     return True
-                self._ensure_state(conn)
                 conn.execute(
                     "UPDATE pending_deferred SET state = 'cancelled' WHERE conversation_id = ?", (conversation_id,)
                 )
