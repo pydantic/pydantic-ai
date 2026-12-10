@@ -7,11 +7,8 @@ from typing import Literal
 
 from rich.console import Console
 
-from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, on_event
-from pydantic_ai.messages import DeferredToolRequestsEvent, DeferredToolResultsEvent
-from pydantic_ai_harness.ask_user import AskUserAnsweredEvent, AskUserRequestedEvent
-from pydantic_ai_harness.permissions import permission_requests
+from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai_pax.builtin_plugins.run_waits import RunWaits, RunWaitsCapability
 from pydantic_ai_pax.plugins import (
     NoSettings,
     Plugin,
@@ -62,16 +59,16 @@ class _Status:
 
     console: Console
     turns: int = 0
-    approvals: dict[str | None, set[str]] = field(default_factory=dict[str | None, set[str]])
-    """The tool calls of each run, by run ID, that `Permissions` holds for the user to approve."""
-    questions: dict[str | None, set[str]] = field(default_factory=dict[str | None, set[str]])
-    """The open questions of each run, by run ID."""
+    waits: RunWaits = field(init=False)
     live: LiveRuntime | None = None
     signing_in: bool = False
     shown: bool = False
     """Whether the console reached the terminal at the last session change."""
     at_rest: str = _IDLE
     """What to report once no turn is open: `idle`, or how the last turn ended."""
+
+    def __post_init__(self) -> None:
+        self.waits = RunWaits(on_change=self.report)
 
     def session_changed(self) -> None:
         """Report when a sign-in wait opens or closes, or the terminal starts showing the session.
@@ -85,9 +82,9 @@ class _Status:
             self.report()
 
     def report(self) -> None:
-        if any(self.approvals.values()):
+        if self.waits.has_approvals:
             self.write(_PERMISSION)
-        elif any(self.questions.values()):
+        elif self.waits.has_questions:
             self.write(_QUESTION)
         elif self.signing_in:
             self.write(_AUTH)
@@ -112,44 +109,6 @@ class _Status:
             self.console.file.flush()
 
 
-@dataclass
-class _RunWaits(AbstractCapability[None]):
-    """Track each run's open `ask_user` questions and the approvals it waits for."""
-
-    status: _Status
-
-    async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[object]:
-        try:
-            return await handler()
-        finally:
-            # A cancelled run's open questions and approvals get no answer event.
-            questions = self.status.questions.pop(ctx.run_id, None)
-            if self.status.approvals.pop(ctx.run_id, None) or questions:
-                self.status.report()
-
-    @on_event(DeferredToolRequestsEvent)
-    async def _held(self, ctx: RunContext[None], event: DeferredToolRequestsEvent) -> None:
-        if held := permission_requests(event.requests):
-            self.status.approvals.setdefault(ctx.run_id, set()).update(request.call.tool_call_id for request in held)
-            self.status.report()
-
-    @on_event(DeferredToolResultsEvent)
-    async def _decided(self, ctx: RunContext[None], event: DeferredToolResultsEvent) -> None:
-        if held := self.status.approvals.get(ctx.run_id):
-            held.difference_update(event.results.approvals)
-            self.status.report()
-
-    @on_event(AskUserRequestedEvent)
-    async def _asked(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
-        self.status.questions.setdefault(ctx.run_id, set()).add(event.request.id)
-        self.status.report()
-
-    @on_event(AskUserAnsweredEvent)
-    async def _answered(self, ctx: RunContext[None], event: AskUserAnsweredEvent) -> None:
-        self.status.questions.get(ctx.run_id, set()).discard(event.request_id)
-        self.status.report()
-
-
 class TerminalStatusPlugin(Plugin):
     """Report the session's state to the terminal as OSC 7501, which terminals that do not implement it ignore.
 
@@ -163,7 +122,7 @@ class TerminalStatusPlugin(Plugin):
         self._unlisten: Callable[[], None] = lambda: None
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        return (_RunWaits(self._status),)
+        return (RunWaitsCapability(self._status.waits),)
 
     async def on_session_start(self, event: SessionStart) -> None:
         # The session being handled is this one, whose sign-ins open user waits.
