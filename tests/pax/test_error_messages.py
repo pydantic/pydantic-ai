@@ -1,4 +1,9 @@
-"""Provider failures remain recoverable without exposing nested authentication payloads."""
+"""Provider failures remain recoverable without exposing nested authentication payloads.
+
+Not VCR tests: cassettes record HTTP exchanges with a provider, so local transport
+failures, credential-refresh chains, and synthetic cause or group combinations cannot
+be recorded on demand.
+"""
 
 import io
 from pathlib import Path
