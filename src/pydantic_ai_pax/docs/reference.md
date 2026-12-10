@@ -1130,6 +1130,11 @@ models. Pax adds the display beta when requesting updates; core adds the
 block-binding beta. These native controls do not add Anthropic protocol support
 to third-party Chat Completions endpoints.
 
+`claude-agent` models expose **Claude Code MCP Servers**, which lets Claude Code
+bring the MCP servers and claude.ai connectors you set up for it: `true` for all,
+or their names, comma-separated, as `claude mcp list` shows them. It is off by
+default, as each server adds its tools to every request.
+
 GLM-4.5 and newer expose **Thinking (GLM)** and **Clear Thinking (GLM)**;
 GLM-5.2 and newer also expose **Reasoning Effort (GLM)**. Clear Thinking set to
 true clears earlier reasoning; false preserves it. These controls send GLM's

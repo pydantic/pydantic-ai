@@ -1,11 +1,11 @@
-"""Claude Fable 5.1 thinking controls and GLM thinking controls."""
+"""Claude Fable 5.1 and GLM thinking controls, and the `claude-agent` Claude Code MCP servers control."""
 
 from pathlib import Path
 
 import pytest
 
 from pydantic_ai_pax.models.model_options import model_options, validate_model_options
-from pydantic_ai_pax.models.model_settings import ModelSettingsForm
+from pydantic_ai_pax.models.model_settings import ModelSettingsForm, model_settings_from_json
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
 from tests.pax.menu_script import make_context
@@ -263,3 +263,46 @@ def test_resetting_thinking_mode_clears_its_dependents(tmp_path: Path) -> None:
     assert row is not None
     source.reset(row)
     assert context.store.model_settings(model) == {}
+
+
+INHERIT_MCP = 'claude_agent_inherit_mcp_servers'
+
+
+def test_inherit_mcp_offered_only_for_claude_agent_models() -> None:
+    assert INHERIT_MCP in model_options(model='claude-agent:claude-opus-5-5')
+    assert INHERIT_MCP in model_options(model='claude-agent@work:claude-opus-5-5')
+    assert INHERIT_MCP not in model_options(model='anthropic:claude-opus-5-5')
+
+
+def test_inherit_mcp_off_by_default() -> None:
+    settings = model_settings_from_json({}, model='claude-agent:claude-opus-5-5').to_model_settings() or {}
+    assert INHERIT_MCP not in settings
+
+
+@pytest.mark.parametrize(
+    'typed,saved',
+    [
+        ('true', True),
+        ('false', False),
+        ('github', ['github']),
+        ('github, claude.ai Linear', ['github', 'claude.ai Linear']),
+        ('["github"]', ['github']),
+    ],
+)
+def test_inherit_mcp_typed_in_the_editor(tmp_path: Path, typed: str, saved: bool | list[str]) -> None:
+    context, _ = make_context(tmp_path)
+    model = 'claude-agent:claude-opus-5-5'
+    source = ModelSettingsSource(context.store, model)
+    row = next(row for row in source.rows() if row.key == INHERIT_MCP)
+    assert row.label == 'Claude Code MCP Servers'
+    assert row.choices == ('true', 'false')
+    assert row.allow_custom
+    source.apply(row, typed)
+    assert context.store.model_settings(model) == {INHERIT_MCP: saved}
+    assert ModelSettingsForm.model_validate({INHERIT_MCP: saved}).to_model_settings() == {INHERIT_MCP: saved}
+
+
+@pytest.mark.parametrize('typed', [',', ' , ', []])
+def test_inherit_mcp_rejects_no_names(typed: str | list[str]) -> None:
+    with pytest.raises(ValueError, match='name at least one server'):
+        ModelSettingsForm.model_validate({INHERIT_MCP: typed})

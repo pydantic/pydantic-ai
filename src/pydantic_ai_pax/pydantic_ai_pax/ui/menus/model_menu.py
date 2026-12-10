@@ -82,7 +82,7 @@ class ModelSettingsSource:
                 FieldRow(
                     key=key,
                     label=setting_label(key),
-                    allow_custom=False,
+                    allow_custom=_takes_list(info.annotation),
                     description=info.description or '',
                     default=shown(
                         model_defaults(model=self._settings_as, saved=with_codex_speed(saved, None)).get(key)
@@ -200,14 +200,23 @@ def setting_label(key: str) -> str:
         'glm_thinking': 'Thinking (GLM)',
         'glm_clear_thinking': 'Clear Thinking (GLM)',
         'glm_reasoning_effort': 'Reasoning Effort (GLM)',
+        'claude_agent_inherit_mcp_servers': 'Claude Code MCP Servers',
     }
     return labels.get(key, key.removeprefix('openai_').removeprefix('anthropic_').replace('_', ' ').title())
 
 
+def _members(annotation: object) -> tuple[object, ...]:
+    return get_args(annotation) if get_origin(annotation) is not None else (annotation,)
+
+
+def _takes_list(annotation: object) -> bool:
+    """Whether a field takes a list, typed as comma-separated text next to any fixed choices."""
+    return any(get_origin(member) is list for member in _members(annotation))
+
+
 def _choices(annotation: object) -> tuple[str, ...]:
-    members = get_args(annotation) if get_origin(annotation) is not None else (annotation,)
     choices: list[str] = []
-    for member in members:
+    for member in _members(annotation):
         if member is bool:
             choices += ['true', 'false']
         elif get_origin(member) is Literal:
