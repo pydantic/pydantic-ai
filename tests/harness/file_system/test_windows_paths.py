@@ -146,8 +146,8 @@ class TestFileSystemOnWindows:
         )
         assert results == [
             'notes.txt\nsrc/app.py',
-            'notes.txt:1:main notes\nsrc/app.py:4:def main():',
-            'src/app.py:4:def main():',
+            '[2 matching lines in 2 files]\nnotes.txt:1:main notes\nsrc/app.py:4:def main():',
+            '[1 matching line in 1 file]\nsrc/app.py:4:def main():',
         ]
 
     async def test_search_without_ripgrep_walks_the_files(self, drive: Path) -> None:
@@ -160,9 +160,9 @@ class TestFileSystemOnWindows:
             'src/app.py',
         ]
         grep = await call_tool([tools], 'grep', {'pattern': 'main', 'glob': '*.py'}, workspace=backend)
-        assert grep == 'src/app.py:4:def main():'
+        assert grep == '[1 matching line in 1 file]\nsrc/app.py:4:def main():'
         search = await call_tool([tools], 'search_files', {'pattern': 'def main'}, workspace=backend)
-        assert search == 'src/app.py:4:def main():'
+        assert search == '[1 matching line in 1 file]\nsrc/app.py:4:def main():'
 
     async def test_output_past_the_workspace_cap_is_cut(self, drive: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         for index in range(100):

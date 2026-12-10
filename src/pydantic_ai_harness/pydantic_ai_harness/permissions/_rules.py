@@ -12,7 +12,7 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from fnmatch import fnmatchcase
 from typing import Any, Generic, Literal, NamedTuple, Required
 
-from typing_extensions import TypedDict
+from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, ToolSelector
@@ -31,15 +31,12 @@ _GLOB = re.compile(r'[*?]|\[[^\[\]]*\]')
 """A pattern the shell expands: `*`, `?`, or a closed bracket expression, so the `[` builtin isn't one."""
 _LITERAL = re.compile(r'[^*?\[\]]')
 _OPTIONS = re.compile(r'-[A-Za-z]+')
+_ABSOLUTE = re.compile(r'[/~]|[A-Za-z]:')
 _REDIRECTION = re.compile(r'(?<!\d)\d*[<>]+&?\s*[^\s;&|<>()]*')
 _GLOB_LIMIT = 4096
 """Longer argument values aren't globbed, which could take quadratic time: ask and deny rules match them."""
-_COMMAND_LIMIT = 65536
+COMMAND_LIMIT = 65536
 """Longer commands aren't parsed: no rule allows them, and they ask when an ask or deny command rule applies."""
-_ASSIGNMENT = re.compile(r'[A-Za-z_]\w*=')
-_REDIRECTS = frozenset({'>', '>>', '<', '<>', '>&', '<&', '&>', '&>>', '>|'})
-_DESCRIPTOR = re.compile(r'.*&(\d+|-)')
-"""A redirection to a file descriptor, such as `2>&1` or `>&-`, rather than to a file."""
 _HARMLESS_REDIRECTS = frozenset({('>', '/dev/null'), *(('>&', str(fd)) for fd in range(10))})
 
 
@@ -82,16 +79,6 @@ class PermissionRule(Generic[AgentDepsT]):
     and also match the end of a longer path, so `'secrets/*'` covers `/project/secrets/key`.
     """
 
-    writes: Sequence[str] = ()
-    """Globs for the paths a call writes, matched as `args` globs are: a file write tool's `path`, or a command's
-    `shell_write_targets`, or every word of a command too complex to split.
-
-    An `'ask'` or `'deny'` rule matches when any written path does; an `'allow'` rule only a file write whose path does.
-    """
-
-    remember: bool = True
-    """Whether a person approving a call this rule asks about may have it remembered for the conversation."""
-
     reason: str | None = None
     """Why the rule asks or denies, shown to the person asked or to the model when denied."""
 
@@ -108,8 +95,6 @@ class PermissionRuleSpec(TypedDict, total=False):
     tools: SerializableToolSelector
     command: str
     args: dict[str, str]
-    writes: list[str]
-    remember: bool
     reason: str
 
 
@@ -117,8 +102,6 @@ class PermissionRuleSpec(TypedDict, total=False):
 class _Segment:
     words: list[str] = field(default_factory=list[str])
     redirected: bool = False
-    targets: list[str] = field(default_factory=list[str])
-    """The files its output redirections write."""
     descriptors: set[int] = field(default_factory=set[int])
     """Indexes of `words` that may be the file descriptor of the redirection after them, as in `2>`."""
 
@@ -203,22 +186,14 @@ def _segments(command: str) -> list[_Segment] | None:
             segments.append(_Segment())
         elif _is_word(token):
             segment.words.append(token)
-        elif _UNSPLITTABLE_OPERATOR.search(token) or token not in _REDIRECTS:
-            return None  # such as `;>`, two operators the lexer joined
+        elif _UNSPLITTABLE_OPERATOR.search(token):
+            return None
         else:
             target = True
-            _redirect(segment, token, following)
+            segment.redirected |= (token, following) not in _HARMLESS_REDIRECTS
+            if segment.words and segment.words[-1].isdigit():
+                segment.descriptors.add(len(segment.words) - 1)
     return [segment for segment in segments if segment.words or segment.redirected]
-
-
-def _redirect(segment: _Segment, operator: str, following: str) -> None:
-    """Note on `segment` a redirection `operator` to `following`, and the descriptor it may follow."""
-    segment.redirected |= (operator, following) not in _HARMLESS_REDIRECTS
-    to_file = '>' in operator and _is_word(following) and not _DESCRIPTOR.fullmatch(f'{operator}{following}')
-    if to_file and following:
-        segment.targets.append(following)
-    if segment.words and segment.words[-1].isdigit():
-        segment.descriptors.add(len(segment.words) - 1)
 
 
 def _loose(words: Iterable[str]) -> list[str]:
@@ -226,14 +201,47 @@ def _loose(words: Iterable[str]) -> list[str]:
     return [part for word in words for part in _LOOSE_SPLIT.split(word) if part]
 
 
+def _assigned(words: Iterable[str]) -> list[str]:
+    """`words` with each `name=value` split, its value at whitespace too, as `git -c alias.x=config x` runs the value."""
+    parts: list[str] = []
+    for word in words:
+        name, assigns, value = word.partition('=')
+        parts += [name, *_loose([value.lstrip('!')])] if assigns else [word]
+    return parts
+
+
+def _readings(words: list[str], *, assigned: bool) -> tuple[list[str], ...]:
+    """`words`, and with `assigned` also `_assigned(words)`."""
+    return (words, _assigned(words)) if assigned else (words,)
+
+
 def _matches_word(word: str, expected: str) -> bool:
     """Whether `word` is `expected`, or a pattern with a literal character that could expand into it, such as `r[m]`.
 
     A bare wildcard such as `*` stands for any file, not for the program or flag a rule names.
     """
+    # A pattern needing more characters than `expected` has can't match; checking first keeps `fnmatch`, which
+    # reads to the word's end for each unclosed `[`, from taking quadratic time.
     return word == expected or (
-        _GLOB.search(word) is not None and _LITERAL.search(word) is not None and fnmatchcase(expected, word)
+        _shortest(word) <= len(expected)
+        and _GLOB.search(word) is not None
+        and _LITERAL.search(word) is not None
+        and fnmatchcase(expected, word)
     )
+
+
+def _shortest(pattern: str) -> int:
+    """How few characters `pattern` can match: one per character or bracket expression, none per `*`."""
+    count = i = 0
+    closed = True
+    while i < len(pattern):
+        if pattern[i] == '[' and closed:
+            end = pattern.find(']', i + 2 + (pattern[i + 1 : i + 2] == '!'))
+            closed = end != -1
+            i = end if closed else i
+        count += pattern[i] != '*'
+        i += 1
+    return count
 
 
 def _contains(words: Sequence[str], rule: Sequence[str]) -> bool:
@@ -275,11 +283,16 @@ def _as_data(rule: PermissionRule[Any] | None) -> PermissionRule[Any] | None:
     return replace(rule, verdict='ask') if rule is not None and rule.verdict == 'deny' else rule
 
 
-def _segment_rule(rules: Sequence[_CommandRule], segment: _Segment) -> PermissionRule[Any] | None:
-    """The strictest rule matching one simple command: allow rules by prefix, others in its words or a quoted one."""
+def _segment_rule(rules: Sequence[_CommandRule], segment: _Segment, *, assigned: bool) -> PermissionRule[Any] | None:
+    """The strictest rule matching one simple command: allow rules by prefix, others in its words or a quoted one.
+
+    With `assigned`, also in its words with each `name=value` split, as `_assigned` does.
+    """
     # A number before a redirection may be its file descriptor or an argument, so either reading can match.
     readings = (segment.words, [word for index, word in enumerate(segment.words) if index not in segment.descriptors])
     quoted = [_loose([word]) for word in segment.words if _LOOSE_SPLIT.search(word)]
+    if assigned and any('=' in word for word in segment.words):
+        quoted.append(_assigned(segment.words))
     matched = (_match(parsed, segment, readings, quoted) for parsed in rules)
     return _strictest(rule for rule in matched if rule is not None)
 
@@ -326,7 +339,7 @@ def _globbed_name(segments: Iterable[_Segment]) -> bool:
 
 
 def _unsplittable_rule(
-    rules: Sequence[PermissionRule[Any]], command: str, *, expands: bool, posix: bool = True
+    rules: Sequence[PermissionRule[Any]], command: str, *, expands: bool, assigned: bool, posix: bool = True
 ) -> PermissionRule[Any] | None:
     """Match a command too complex to split word by word, quotes removed; no rule allows it.
 
@@ -340,24 +353,29 @@ def _unsplittable_rule(
 
     def strictest_in(text: str) -> PermissionRule[Any] | None:
         words = _loose([fold(_REDIRECTION.sub(' ', text))])
-        return _strictest(rule for rule, rule_words in restrictive if _contains(words, rule_words))
+        readings = _readings(words, assigned=assigned)
+        return _strictest(
+            rule for rule, rule_words in restrictive if any(_contains(reading, rule_words) for reading in readings)
+        )
 
     everywhere = _as_data(strictest_in(re.sub(r'[\'"\\]', '', command)))
     found = _strictest(rule for rule in (strictest_in(_unquoted(command)), everywhere) if rule is not None)
     return found or (_UNSPLITTABLE_RULE if expands else None)
 
 
-def _command_rule(rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool) -> PermissionRule[Any] | None:
+def _command_rule(
+    rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool, assigned: bool = False
+) -> PermissionRule[Any] | None:
     """The rule deciding a shell command: the strictest any simple command matches, `'allow'` only if all do."""
-    if len(command) > _COMMAND_LIMIT:
+    if len(command) > COMMAND_LIMIT:
         return _UNSPLITTABLE_RULE if _restricts(rules) else None
     segments = _segments(command) if posix else None
     if segments is None:
-        return _unsplittable_rule(rules, command, expands=_expands(command), posix=posix)
+        return _unsplittable_rule(rules, command, expands=_expands(command), assigned=assigned, posix=posix)
     if _globbed_name(segments):
-        return _unsplittable_rule(rules, command, expands=True)
+        return _unsplittable_rule(rules, command, expands=True, assigned=assigned)
     parsed = [_CommandRule(rule, words := _words(rule.command or ''), _loose(words)) for rule in rules]
-    deciders = [_segment_rule(parsed, segment) for segment in segments]
+    deciders = [_segment_rule(parsed, segment, assigned=assigned) for segment in segments]
     restrictive = _strictest(rule for rule in deciders if rule is not None and rule.verdict != 'allow')
     if restrictive is not None or None in deciders:
         return restrictive
@@ -383,201 +401,24 @@ def _arg_matches(rule: PermissionRule[Any], value: object, glob: str, *, posix: 
     return any(fnmatchcase(form, glob) or fnmatchcase(form, f'*/{glob}') for form in forms)
 
 
-_WRITE_EVERY_OPERAND = frozenset({'tee', 'rm', 'truncate'})
-_WRITE_DESTINATION = frozenset({'cp', 'install', 'ln', 'mv'})
-_WRITE_IN_PLACE = frozenset({'sed', 'perl'})
-_IN_PLACE_OPTION = re.compile(r'-[A-Za-z]*i(.*)|--(?:i|in|in-|in-p|in-pl|in-pla|in-plac|in-place)(?:=(.*))?')
-"""`sed -i` or `perl -i`, with the backup suffix, if any, as its group."""
-_WRITERS = _WRITE_EVERY_OPERAND | _WRITE_DESTINATION | _WRITE_IN_PLACE
-_BACKUP_OPTION = re.compile(r'--b|--su|-[A-Za-z]*[bS]')
-"""A `cp`, `install`, `ln` or `mv` option that makes or names a backup of the destination."""
-_SHORT_TARGET_DIRECTORY = re.compile(r'-[A-Za-z]*?t(.*)')
-
-
-def _target_directory(arg: str) -> str | None:
-    """The directory a `-t` or `--target-directory` option, or a GNU abbreviation of it, names in `arg`.
-
-    `''` when it is in the next argument, `None` for another option.
-    """
-    name, _, value = arg.partition('=')
-    if len(name) > 3 and '--target-directory'.startswith(name):
-        return value
-    match = None if arg.startswith('--') else _SHORT_TARGET_DIRECTORY.fullmatch(arg)
-    return None if match is None else match[1]
-
-
-def _split_options(args: Sequence[str], *, target: bool) -> tuple[list[str], list[str]]:
-    """`args`' options and operands, with `target` a `-t` option holding its directory; all after `--` are operands."""
-    options: list[str] = []
-    operands: list[str] = []
-    words = iter(args)
-    for arg in words:
-        if arg == '--':
-            operands += words
-        elif not arg.startswith('-'):
-            operands.append(arg)
-        elif target and _target_directory(arg) == '':
-            options.append(f'--target-directory={next(words, "")}')
-        else:
-            options.append(arg)
-    return options, operands
-
-
-def _destinations(options: Sequence[str], operands: Sequence[str]) -> list[str] | None:
-    """Each operand in `cp`, `install`, `ln` or `mv`'s `-t` directory, else in its last one; `None` past a size budget."""
-    directory = next(
-        (directory for arg in options if (directory := _target_directory(arg)) is not None),
-        operands[-1] if operands else '',
-    )
-    if len(directory) * len(operands) > _COMMAND_LIMIT:
-        return None
-    return [posixpath.join(directory, posixpath.basename(operand)) for operand in operands]
-
-
-def shell_write_targets(command: str) -> list[str] | None:
-    """Best effort: the files a POSIX command writes, or `None` when it can't tell.
-
-    `None` is for a command too complex or too long to split, holding a `#`, or naming its program with a pattern. Otherwise it is
-    the target of a `>`, `>>` or `>&` redirection, the operands of `tee`, `rm`, `truncate`, `cp`, `install`, `ln` and
-    `mv`, with each in a `-t` directory or in the last operand, as for a directory, and the operands of `sed -i` or
-    `perl -i`, with their backup suffix. Scripts, `cd`, and commands that run other
-    commands, such as `git apply` or `python x.py`, are not seen through.
-    """
-    # A `#` may start a comment, which the lexer would read as operands.
-    segments = None if len(command) > _COMMAND_LIMIT or '#' in command else _segments(command)
-    if segments is None:
-        return None
-    targets: list[str] = []
-    for segment in segments:
-        written = _segment_targets(segment)
-        if written is None:
-            return None
-        targets += written
-    return targets
-
-
-def _segment_targets(segment: _Segment) -> list[str] | None:
-    """The files one simple command writes, or `None` when it can't tell."""
-    # The program is the first word that isn't a redirection's descriptor or an assignment.
-    words = [
-        (index, word)
-        for index, word in enumerate(segment.words)
-        if index not in segment.descriptors and not _ASSIGNMENT.match(word)
-    ]
-    if words and _GLOB.search(words[0][1]):
-        return None
-    found = next(((index, name) for index, word in words if (name := posixpath.basename(word)) in _WRITERS), None)
-    if found is None:
-        return segment.targets
-    index, name = found
-    options, operands = _split_options(segment.words[index + 1 :], target=name in _WRITE_DESTINATION)
-    written = _operand_targets(name, options, operands)
-    return None if written is None else [*segment.targets, *written]
-
-
-def _operand_targets(name: str, options: Sequence[str], operands: Sequence[str]) -> list[str] | None:
-    """The files writer `name` writes given its `options` and `operands`, or `None` when it can't tell."""
-    if name in _WRITE_EVERY_OPERAND:
-        return list(operands)
-    if name in _WRITE_DESTINATION:
-        destinations = _destinations(options, operands)
-        if destinations is None:
-            return None
-        # Every operand, as an option's value can follow the destination, as in `install a b -m 0644`;
-        # a backup may take any name, so any file may be written.
-        backup = ['*'] if any(_BACKUP_OPTION.match(arg) for arg in options) else []
-        return [*operands, *destinations, *backup]
-    in_place = [match for arg in options if (match := _IN_PLACE_OPTION.fullmatch(arg))]
-    if not in_place:
-        return []
-    suffix = in_place[-1][1] or in_place[-1][2]
-    return [*operands, *(f'{operand}{suffix}' for operand in operands if suffix)]
-
-
-def _written(command: str | None, paths: Sequence[str], *, posix: bool) -> list[str] | None:
-    """The paths a call writes, for `writes` rules; `None` for a command naming a shell pattern, which may be any."""
-    if command is None:
-        return list(paths)
-    targets = shell_write_targets(command) if posix else None
-    if targets is None:
-        # PowerShell also passes a value as `-Name:value`, and a list as `a,b`.
-        unquoted = re.sub(r'[\'"\\]' if posix else r'[\'"`]|(?<!\w)-\w+:', '', command)
-        targets = _loose([re.sub(r'=' if posix else r'[=,]', ' ', unquoted)])  # also `--opt=PATH`
-        if _expands(command) and ('>' in command or any(posixpath.basename(word) in _WRITERS for word in targets)):
-            return None  # an expanded word may be the file written
-    return None if any(_GLOB.search(target) for target in targets) else targets
-
-
-def _writes_match(
-    rule: PermissionRule[Any], *, command: str | None, paths: Sequence[str], written: list[str] | None, posix: bool
-) -> bool:
-    """Whether the paths a call writes match `rule.writes`: any of them for ask and deny, a file write's for allow.
-
-    Ask and deny also match a command writing a folder a glob names, such as `mv .pax old` for `.pax/*`.
-    """
-    if not rule.writes:
-        return True
-    if rule.verdict == 'allow':
-        return (
-            command is None
-            and bool(paths)
-            and all(any(_arg_matches(rule, path, glob, posix=posix) for glob in rule.writes) for path in paths)
-        )
-    if written is None:
-        return True
-    globs = list(rule.writes)
-    if command is not None:
-        globs += [folder for glob in globs for folder in _folders(glob)]
-    return any(_arg_matches(rule, value, glob, posix=posix) for value in written for glob in globs)
-
-
-def _folders(glob: str) -> list[str]:
-    """The folders `glob` names, such as `.agents` and `.agents/skills` for `.agents/skills/*`."""
-    parts = posixpath.normpath(glob).split('/')[:-1]
-    return ['/'.join(parts[: end + 1]) for end in range(len(parts))]
-
-
-def _applies(
-    rule: PermissionRule[Any],
-    *,
-    command: str | None,
-    command_arg: str | None,
-    args: Mapping[str, Any],
-    paths: Sequence[str],
-    written: list[str] | None,
-    posix: bool,
-) -> bool:
-    """Whether `rule`'s `args` and `writes` match the call; an allow globbing the command argument never does."""
-    if rule.verdict == 'allow' and command_arg in rule.args:
-        return False
-    if not all(_arg_matches(rule, args.get(name), glob, posix=posix) for name, glob in rule.args.items()):
-        return False
-    return _writes_match(rule, command=command, paths=paths, written=written, posix=posix)
-
-
 def decide(
     rules: Sequence[PermissionRule[Any]],
     *,
     command: str | None,
     command_arg: str | None,
     args: Mapping[str, Any],
-    paths: Sequence[str] = (),
     posix: bool,
 ) -> PermissionRule[Any] | None:
     """The rule deciding a call to a tool `rules` all apply to, or `None` when no rule does.
 
     An allow rule that globs the shell command argument (`command_arg`) is skipped: only `command` splits a command.
-    `paths` are the spellings of the file a file write tool writes: an allow needs every one to match. With `posix=False`, for a Windows
-    workspace, a command is never split, since PowerShell quotes differently. An ask is never remembered when any
-    matching ask rule says so.
+    With `posix=False`, for a Windows workspace, a command is never split, since PowerShell quotes differently.
     """
-    written = _written(command, paths, posix=posix) if any(rule.writes for rule in rules) else []
     applicable = [
         rule
         for rule in rules
-        if _applies(
-            rule, command=command, command_arg=command_arg, args=args, paths=paths, written=written, posix=posix
-        )
+        if not (rule.verdict == 'allow' and command_arg in rule.args)
+        and all(_arg_matches(rule, args.get(name), glob, posix=posix) for name, glob in rule.args.items())
     ]
     found = [rule for rule in applicable if rule.command is None]
     command_rules = [rule for rule in applicable if rule.command is not None]
@@ -585,17 +426,229 @@ def decide(
         decided = _command_rule(command_rules, command, posix=posix)
         if decided is not None:
             found.append(decided)
-    result = _strictest(found)
-    if result is not None and result.verdict == 'ask' and _one_time(applicable, command, posix=posix):
-        return replace(result, remember=False)
-    return result
+    return _strictest(found)
 
 
-def _one_time(rules: Sequence[PermissionRule[Any]], command: str | None, *, posix: bool) -> bool:
-    """Whether an ask rule with `remember=False` among `rules` matches the call."""
-    return any(
-        rule.verdict == 'ask'
-        and not rule.remember
-        and (rule.command is None or (command is not None and _command_rule([rule], command, posix=posix)))
-        for rule in rules
+def command_matches(rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool) -> bool:
+    """Whether one of the ask `rules` matches `command`, not counting the ask for a command too complex to split."""
+    found = _command_rule(rules, command, posix=posix, assigned=True) if rules else None
+    return found is not None and found is not _UNSPLITTABLE_RULE
+
+
+def command_segments(command: str) -> list[tuple[list[str], bool]] | None:
+    """The simple commands in `command`, each with whether it redirects; `None` when it is too complex to split.
+
+    The caller checks `COMMAND_LIMIT` first: `Permissions` counts a longer command as protected without splitting it.
+    """
+    segments = _segments(command)
+    return None if segments is None else [(segment.words, segment.redirected) for segment in segments]
+
+
+_SHELL_NAMES = frozenset({'Bash', 'Shell'})
+_CLAUDE_CODE_TOOLS: dict[str, str] = {
+    'Read': '`read_file`',
+    'Edit': '`edit_file`',
+    'MultiEdit': '`edit_file`',
+    'Write': '`write_file`',
+    'Glob': '`find_files`',
+    'Grep': '`grep`',
+    'WebFetch': '`web_fetch`',
+    'WebSearch': '`web_search`',
+    'PowerShell': '`Shell`',
+}
+"""Claude Code tool names a rule string can't use, with the tools to name instead."""
+_SHELL_TOOL_NAMES = frozenset({'bash', 'shell', 'run_command', 'start_command'})
+"""Lowercase names of shell tools, whose calls have no `path` for a pattern to match."""
+
+
+def _split_rule(rule: str) -> tuple[str, str | None]:
+    """A rule string's tool name and the pattern in its `()`, if any; raises `UserError` when it is malformed.
+
+    Split by hand, not by regular expression: a rule string comes from a settings file, and backtracking on one
+    would take time quadratic in its length.
+    """
+    name, paren, rest = rule.strip().partition('(')
+    inner = rest[:-1] if paren and rest.endswith(')') else None
+    if (
+        not name
+        or any(char.isspace() or char == ')' for char in name)
+        or (paren and (inner is None or not inner.strip()))
+    ):
+        raise UserError(f'Permission rule {rule!r} must be a tool name, optionally followed by a pattern in `()`.')
+    return name, inner
+
+
+def parse_permission_rule(rule: str, verdict: PermissionVerdict, *, reason: str | None = None) -> PermissionRule[Any]:
+    """A `PermissionRule` from a rule string in the style of Claude Code's permission rules.
+
+    - `'Bash(git push:*)'` or `'Shell(git push:*)'`: shell commands that start with `git push`, as a
+      `PermissionRule.command`, on any tool that declares a shell command argument. `'Bash'` alone matches every
+      shell command.
+    - `'Bash(git push *)'`: the same as `'Bash(git push:*)'`, and `'Bash(*)'` the same as `'Bash'`. A `*` anywhere
+      else in a command raises `UserError`: a command rule matches words, not wildcards.
+    - `'Bash(git push)'`, without `:*`: the same rule for `'ask'` and `'deny'`. For `'allow'` it raises
+      `UserError`, since Claude Code reads it as one exact command and a command rule's allow matches every
+      command that starts with its words.
+    - `'write_file'`: every call to the tool of that name.
+    - `'write_file(docs/**)'`: calls whose `path` argument matches the glob. A `*` matches across `/` here, so
+      `docs/*` and `docs/**` mean the same thing. A leading `./` is dropped, and so is a leading `**/` for `'ask'`
+      and `'deny'`, which match the end of a longer path anyway. A path starting with `/`, `~` or a drive such as
+      `C:` raises `UserError`: Claude Code reads those against the project or home folder, while a glob here is
+      matched as written. So does a path with a backslash, since a Windows path is matched with `/` separators.
+    - `'web_fetch(url=https://example.com/*)'`: calls whose `url` argument matches the glob.
+
+    A pattern ending in `:*` on any other name raises `UserError`, and so does a `path` pattern on a shell tool's
+    lowercase name, such as `'bash(rm -rf)'` or `'run_command(rm -rf)'`, whose calls have no `path`. So does
+    a wildcard in a tool name, such as `'mcp__github__*'`, or Claude Code's rule for a whole MCP server, such as
+    `'mcp__github'`: a rule names tools exactly.
+
+    The text between the first `(` and the last `)` is the pattern, so a command may hold parentheses. Claude Code's
+    own tool names, such as `Read` or `Edit`, raise `UserError` naming the tool to use: no tool here has them, so
+    a rule naming one would match nothing.
+    """
+    _check_verdict(verdict, f'Permission rule {rule!r}')
+    name, inner = _split_rule(rule)
+    if (instead := _CLAUDE_CODE_TOOLS.get(name)) is not None:
+        raise UserError(f'Permission rule {rule!r} uses the Claude Code tool name {name!r}: name {instead} instead.')
+    if any(char in name for char in '*?['):
+        raise UserError(f'Permission rule {rule!r} has a wildcard in its tool name: name each tool in full.')
+    if name.startswith('mcp__') and '__' not in name.removeprefix('mcp__'):
+        # Claude Code's rule for every tool of one MCP server; tool names here carry no server by convention.
+        raise UserError(
+            f'Permission rule {rule!r} names an MCP server the way Claude Code does, which matches no tool here: '
+            'name each tool as the agent sees it.'
+        )
+    inner = None if inner is None else inner.strip()
+    if name in _SHELL_NAMES:
+        return _shell_rule(rule, name, inner, verdict, reason=reason)
+    if inner is None:
+        return PermissionRule(verdict, tools=[name], reason=reason)
+    arg, glob = _argument_glob(rule, inner)
+    if arg == 'path' and inner.endswith(':*'):
+        # Otherwise it would be a `path` glob that a shell tool's call never matches, so a deny would refuse nothing.
+        raise UserError(f'Permission rule {rule!r} uses `:*`, which only `Bash(...)` and `Shell(...)` take.')
+    if arg == 'path' and name.lower() in _SHELL_TOOL_NAMES:
+        # A shell tool's call has no `path`, so the rule would match nothing.
+        raise UserError(
+            f'Permission rule {rule!r} matches a path, which a shell command has none of: '
+            f'write `Bash({inner})` for a command rule.'
+        )
+    return PermissionRule(
+        verdict, tools=[name], args={arg: _path_glob(rule, glob, verdict) if arg == 'path' else glob}, reason=reason
     )
+
+
+def _shell_rule(
+    rule: str, name: str, inner: str | None, verdict: PermissionVerdict, *, reason: str | None
+) -> PermissionRule[Any]:
+    """The rule for a `Bash(...)` or `Shell(...)` string, whose pattern is `inner`."""
+    if inner is None or inner == '*':
+        return PermissionRule(verdict, tools={'code_arg_language': 'shell'}, reason=reason)
+    prefix = inner.endswith((':*', ' *'))
+    command = inner[:-2].rstrip() if prefix else inner
+    if '*' in command:
+        # A command rule matches words in order, so the wildcard would be a literal word and the rule match nothing.
+        raise UserError(f'Permission rule {rule!r} has a `*` that is not at its end: a command rule matches words.')
+    # A call is split into simple commands without their redirections, each matched alone, so this would match nothing.
+    if (segments := _segments(command)) and (
+        len(segments) > 1 or segments[0].redirected or segments[0].words != _words(command)
+    ):
+        raise UserError(
+            f'Permission rule {rule!r} is not one simple command: write one rule per command, without redirections, '
+            f'such as `{name}(git push)`.'
+        )
+    if command.split()[:1] == ['run_in_background']:
+        raise UserError(
+            f"Permission rule {rule!r} matches Claude Code's background flag, which no command has here: "
+            'name the tools that start background jobs, such as `start_command`, instead.'
+        )
+    if verdict == 'allow' and not prefix:
+        raise UserError(
+            f'Permission rule {rule!r} would allow every command starting with {inner!r}, not just that one: '
+            f'write `{name}({inner}:*)` to allow them.'
+        )
+    return PermissionRule(verdict, command=command, reason=reason)
+
+
+def _argument_glob(rule: str, inner: str) -> tuple[str, str]:
+    """The argument a rule's parenthesized text globs, and the glob: `arg=glob`, or `path` for a bare glob."""
+    arg, equals, glob = inner.partition('=')
+    arg, glob = arg.strip(), glob.strip()
+    if not (equals and arg.isidentifier()):
+        return 'path', inner
+    if not glob:
+        # Otherwise it would be a `path` glob of the text itself, so a deny would refuse nothing.
+        raise UserError(f'Permission rule {rule!r} names {arg!r} but gives no glob for it: write `{arg}=<glob>`.')
+    return arg, glob
+
+
+def _path_glob(rule: str, glob: str, verdict: PermissionVerdict) -> str:
+    """A rule string's `path` glob as a `PermissionRule` matches it: without a leading `./`.
+
+    An ask or deny glob also matches the end of a longer path, so a leading `**/` is dropped there: kept, it would
+    miss a match at the top, such as `**/.env` missing `.env`. An ask or deny glob that is only `./` becomes `**`;
+    as an allow it raises, since `**` would allow every path, not only the working directory.
+
+    A glob ending in `/` names a directory and everything under it in Claude Code, which no one glob matches here
+    without also matching a sibling such as `secrets-old`, so it raises.
+    """
+    if absolute := _ABSOLUTE.match(glob):
+        reach = 'only a call that passes a relative path' if verdict == 'allow' else 'the end of a longer path too'
+        raise UserError(
+            f'Permission rule {rule!r} starts its path with {absolute.group()!r}: '
+            'write it relative, such as `secrets/**`, '
+            f'which matches {reach}.'
+        )
+    if '\\' in glob:
+        # A call's Windows path is matched with `/` separators, so a `\` in the glob would match nothing there.
+        raise UserError(f'Permission rule {rule!r} has a `\\` in its path: separate it with `/`.')
+    while True:
+        if glob.startswith('./'):
+            glob = glob[2:]
+        elif verdict != 'allow' and glob.startswith('**/'):
+            glob = glob[3:]
+        else:
+            break
+    if glob.endswith('/'):
+        raise UserError(
+            f'Permission rule {rule!r} ends its path with `/`: write `{glob}**` for what is under the directory, '
+            f'and add `{glob[:-1]}` to cover the directory itself.'
+        )
+    if not glob and verdict == 'allow':
+        raise UserError(
+            f'Permission rule {rule!r} allows a path of only `./`, which would allow every path, not only the working '
+            'directory: name what it may reach, such as `docs/**`.'
+        )
+    return glob or '**'
+
+
+def _check_verdict(verdict: str, where: str) -> None:
+    """Raise `UserError` unless `verdict` is `'allow'`, `'ask'` or `'deny'`.
+
+    A typo such as `'denny'` would otherwise build a rule that neither allows nor denies, so it would ask.
+    """
+    if verdict not in _SEVERITY:
+        raise UserError(f'{where} has the verdict {verdict!r}: use `allow`, `ask` or `deny`.')
+
+
+def parse_permission_rules(rules: Mapping[PermissionVerdict, Sequence[str]]) -> list[PermissionRule[Any]]:
+    """`PermissionRule`s from rule strings by verdict, such as `{'allow': ['Bash(git status:*)'], 'deny': [...]}`.
+
+    Each string is parsed by `parse_permission_rule`. The order doesn't matter: `'deny'` beats `'ask'`, which beats
+    `'allow'`, whatever the order. A key other than a verdict, or anything but a list of strings under one, such
+    as a single string, raises `UserError`, since settings files that people write by hand aren't type-checked.
+    """
+    for verdict, strings in rules.items():
+        _check_verdict(verdict, 'A permission rules mapping')
+        if not _is_strings(strings):
+            raise UserError(f'Permission rules for {verdict!r} must be a list of strings: {strings!r}.')
+    return [parse_permission_rule(rule, verdict) for verdict, strings in rules.items() for rule in strings]
+
+
+def _is_strings(value: object) -> TypeIs[Sequence[str]]:
+    """Whether `value` is a sequence of strings, not a single string."""
+    return _is_sequence(value) and all(isinstance(item, str) for item in value)
+
+
+def _is_sequence(value: object) -> TypeIs[Sequence[object]]:
+    return isinstance(value, Sequence) and not isinstance(value, str)

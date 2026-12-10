@@ -64,6 +64,8 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
         journal_discovery=True,
         sequential_tools_in_durable_context=False,
         tool_config_key='prefect',
+        # A flow run's task results are cached by input, so a retried flow doesn't replay its code by position.
+        replays_orchestrator_code=False,
     )
 
     # Tasks are keyed by their inputs, so a flow run an earlier release left in flight takes the new task as it
