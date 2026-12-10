@@ -1434,11 +1434,12 @@ class TestV2ModelsAndPersistence:
             await failing.resume_session(session_id='not-resident', cwd='/ws')
         assert e_load.value.code == -32603
 
-    async def test_cross_protocol_persistence_preserves_both_transcripts(self) -> None:
+    async def test_cross_protocol_reopen_rejects_mismatched_transcript_and_preserves_store(self) -> None:
         store = InMemorySessionStore()
         router = create_acp_router(Agent(TestModel(custom_output_text='reply')), session_store=store)
 
-        # Direction 1: created on v2 -> loaded and continued on v1 -> resumed with replay on v2.
+        # Direction 1: committed on v2 -> v1 session/load is rejected with invalid_params and leaves
+        # the stored v2 session intact for v2 session/resume replay.
         async with wire_router_v2(router) as (conn2, client2):
             await conn2.initialize(protocol_version=2, info=_CLIENT_INFO)
             v2_session = await conn2.new_session(cwd='/ws')
@@ -1452,19 +1453,12 @@ class TestV2ModelsAndPersistence:
 
         async with wire_router_v1(router) as (conn1, client1):
             await conn1.initialize(protocol_version=1)
-            await conn1.load_session(cwd='/ws', session_id=v2_session.session_id)
+            with pytest.raises(RequestError) as e_v1_load:
+                await conn1.load_session(cwd='/ws', session_id=v2_session.session_id)
+            assert e_v1_load.value.code == -32602
             assert client1.updates == []
-            res1 = await conn1.prompt(
-                session_id=v2_session.session_id,
-                prompt=[v1_schema.TextContentBlock(type='text', text='from v1')],
-            )
-            assert res1.stop_reason == 'end_turn'
 
-        stored_after_v1 = await store.load(v2_session.session_id)
-        assert stored_after_v1 is not None
-        assert stored_after_v1.v2_updates == stored_after_v2.v2_updates
-        assert len(stored_after_v1.updates) > 0
-        assert len(stored_after_v1.messages) > len(stored_after_v2.messages)
+        assert await store.load(v2_session.session_id) == stored_after_v2
 
         reopened_v2 = V2WireClient()
         async with wire_router_v2(router, reopened_v2) as (conn2_again, _c2):
@@ -1478,7 +1472,8 @@ class TestV2ModelsAndPersistence:
         assert isinstance(reopened_v2.updates[-2], v2_schema.SessionReplayComplete)
         assert reopened_v2.updates[-1] == v2_schema.IdleSessionStateUpdate()
 
-        # Direction 2: created on v1 -> resumed and continued on v2 -> loaded with replay on v1.
+        # Direction 2: committed on v1 -> v2 session/resume (both with and without replay_from) is
+        # rejected with invalid_params and leaves the stored v1 session intact for v1 session/load.
         async with wire_router_v1(router) as (conn1_new, _c1):
             await conn1_new.initialize(protocol_version=1)
             v1_session = await conn1_new.new_session(cwd='/ws')
@@ -1490,22 +1485,38 @@ class TestV2ModelsAndPersistence:
         stored_v1_first = await store.load(v1_session.session_id)
         assert stored_v1_first is not None and len(stored_v1_first.updates) > 0
 
-        async with wire_router_v2(router) as (conn2_mid, client2_mid):
+        async with wire_router_v2(router) as (conn2_mid, _client2_mid):
             await conn2_mid.initialize(protocol_version=2, info=_CLIENT_INFO)
-            await conn2_mid.resume_session(session_id=v1_session.session_id, cwd='/ws')
-            await conn2_mid.prompt(session_id=v1_session.session_id, prompt=[_v2_text('v2 turn 2')])
-            # 1: resume idle snapshot, 2: turn 2 completion idle.
-            await client2_mid.wait_for_idle(count=2)
+            with pytest.raises(RequestError) as e_v2_resume:
+                await conn2_mid.resume_session(
+                    session_id=v1_session.session_id,
+                    cwd='/ws',
+                    replay_from=v2_schema.ReplayFromStartVariant(),
+                )
+            assert e_v2_resume.value.code == -32602
+            with pytest.raises(RequestError) as e_v2_resume_no_replay:
+                await conn2_mid.resume_session(session_id=v1_session.session_id, cwd='/ws')
+            assert e_v2_resume_no_replay.value.code == -32602
 
-        stored_after_v2_mid = await store.load(v1_session.session_id)
-        assert stored_after_v2_mid is not None
-        assert stored_after_v2_mid.updates == stored_v1_first.updates
-        assert len(stored_after_v2_mid.v2_updates) > 0
+        assert await store.load(v1_session.session_id) == stored_v1_first
 
         async with wire_router_v1(router) as (conn1_again, client1_again):
             await conn1_again.initialize(protocol_version=1)
             await conn1_again.load_session(cwd='/ws', session_id=v1_session.session_id)
         assert client1_again.texts() == 'reply'
+
+        # An empty session with no committed turns can still be reopened across protocols.
+        async with wire_router_v1(router) as (conn1_empty, _c1_empty):
+            await conn1_empty.initialize(protocol_version=1)
+            empty_v1 = await conn1_empty.new_session(cwd='/ws')
+        async with wire_router_v2(router) as (conn2_empty, client2_empty):
+            await conn2_empty.initialize(protocol_version=2, info=_CLIENT_INFO)
+            await conn2_empty.resume_session(
+                session_id=empty_v1.session_id,
+                cwd='/ws',
+                replay_from=v2_schema.ReplayFromStartVariant(),
+            )
+            assert client2_empty.updates == [v2_schema.SessionReplayComplete(), v2_schema.IdleSessionStateUpdate()]
 
     async def test_cancel_during_post_commit_save_reports_cancelled_and_keeps_history(self) -> None:
         saving = asyncio.Event()

@@ -9,7 +9,6 @@ from typing import Generic, Protocol, TypeAlias
 
 import anyio
 from acp import Client, schema
-from acp.experimental.v2 import schema as v2_schema
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage
@@ -114,8 +113,6 @@ class SessionState(Generic[AgentDepsT]):
     cwd: str
     history: list[ModelMessage] = field(default_factory=list[ModelMessage])
     transcript: list[SessionUpdate] = field(default_factory=list[SessionUpdate])
-    # V2 transcript preserved across cross-protocol load/save so v1 turns never wipe v2 replay history.
-    v2_transcript: list[v2_schema.SessionUpdate] = field(default_factory=list[v2_schema.SessionUpdate])
     # The model the client selected for this session via the `model` config option, or `None` to
     # use the agent's own model. Applied as a per-run override so the shared agent is never mutated.
     model: str | None = None

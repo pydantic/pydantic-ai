@@ -394,6 +394,10 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             raise acp.RequestError.invalid_params(
                 {'session_id': session_id, 'reason': 'no stored session with this id'}
             )
+        if stored.v2_updates:
+            raise acp.RequestError.invalid_params(
+                {'session_id': session_id, 'reason': 'session was persisted on ACP v2 and cannot be loaded on ACP v1'}
+            )
         # A client may load a session id that is still open (a reconnecting editor, or a double
         # load). Tear down any live turn first so the orphaned turn cannot later persist its stale
         # state over the transcript and history we are about to restore.
@@ -407,7 +411,6 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             cwd=cwd,
             history=list(stored.messages),
             transcript=list(stored.updates),
-            v2_transcript=list(stored.v2_updates),
             model=stored.model,
         )
         self._sessions[session_id] = state
@@ -426,7 +429,6 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             StoredSession(
                 messages=list(state.history),
                 updates=list(state.transcript),
-                v2_updates=list(state.v2_transcript),
                 model=state.model,
             ),
             label='ACP session',

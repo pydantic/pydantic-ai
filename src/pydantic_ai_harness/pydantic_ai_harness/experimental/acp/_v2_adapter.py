@@ -464,6 +464,10 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         stored = await load_stored_session(store, session_id)
         if stored is None:
             raise session_not_found(session_id)
+        if stored.updates:
+            raise acp.RequestError.invalid_params(
+                {'session_id': session_id, 'reason': 'session was persisted on ACP v1 and cannot be resumed on ACP v2'}
+            )
         config = await self._build_config(session_id, cwd, mcp_servers)
         state = V2SessionState(
             session_id=session_id,
@@ -471,7 +475,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             cwd=cwd,
             history=list(stored.messages),
             transcript=list(stored.v2_updates),
-            v1_transcript=list(stored.updates),
             model=stored.model,
         )
         return state, list(stored.v2_updates)
@@ -495,7 +498,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 cwd=cwd,
                 history=list(resident.history),
                 transcript=list(resident.transcript),
-                v1_transcript=list(resident.v1_transcript),
                 model=resident.model,
                 idempotency_keys=dict(resident.idempotency_keys),
             )
@@ -1116,7 +1118,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             state.session_id,
             StoredSession(
                 messages=list(state.history),
-                updates=list(state.v1_transcript),
                 v2_updates=list(state.transcript),
                 model=state.model,
             ),

@@ -235,7 +235,7 @@ run_acp_stdio_sync(agent, prompt_capabilities=schema.PromptCapabilities(image=Tr
 
 ## Session persistence
 
-Pass a `session_store` to let a client reopen a past conversation (`session/load` on ACP v1; `session/resume` with optional `replay_from` on ACP v2). Each committed turn is persisted as the model's message history plus the client-visible transcript (v1 `updates` and v2 `v2_updates`), preserving the other protocol's transcript across cross-protocol reopens. Reopening restores the history into the agent and replays the transcript to the client so its UI is rebuilt as the user last saw it. Without a store, v1 `session/load` is rejected as unsupported, while v2 `session/resume` can still reattach and replay resident sessions on the same connection and rejects unknown session ids as not found.
+Pass a `session_store` to let a client reopen a past conversation (`session/load` on ACP v1; `session/resume` with optional `replay_from` on ACP v2). Each committed turn is persisted as the model's message history plus the client-visible transcript (`updates` on ACP v1, `v2_updates` on ACP v2). Reopening restores the history into the agent and replays the transcript to the client so its UI is rebuilt as the user last saw it. Once a session has committed turns on one protocol version, reopening it on the other protocol is rejected with `invalid_params` rather than serving an incomplete replay, leaving the stored session intact. Without a store, v1 `session/load` is rejected as unsupported, while v2 `session/resume` can still reattach and replay resident sessions on the same connection and rejects unknown session ids as not found.
 
 ```python
 from pydantic_ai_harness.experimental.acp import InMemorySessionStore

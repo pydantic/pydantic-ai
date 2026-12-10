@@ -13,7 +13,7 @@ from acp.experimental.v2 import schema as v2_schema
 
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT
-from pydantic_ai_harness.experimental.acp._session import ACPSessionConfig, SessionUpdate
+from pydantic_ai_harness.experimental.acp._session import ACPSessionConfig
 
 # A single MCP server configuration in any of the transports ACP v2 carries.
 V2McpServer: TypeAlias = (
@@ -94,8 +94,6 @@ class V2SessionState(Generic[AgentDepsT]):
     # Live updates emitted by the currently running turn so `session/resume(replay_from=start)`
     # replays in-flight tool calls and chunks before any subsequent live patch.
     active_turn_updates: list[v2_schema.SessionUpdate] = field(default_factory=list[v2_schema.SessionUpdate])
-    # V1 transcript preserved across cross-protocol resume/save so v2 turns never wipe v1 replay history.
-    v1_transcript: list[SessionUpdate] = field(default_factory=list[SessionUpdate])
     model: str | None = None
     lock: anyio.Lock = field(default_factory=lambda: anyio.Lock(fast_acquire=True))
     queued_turns: list[asyncio.Task[None]] = field(default_factory=list[asyncio.Task[None]])

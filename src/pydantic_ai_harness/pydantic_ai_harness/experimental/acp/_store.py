@@ -25,9 +25,10 @@ class StoredSession:
 
     On ACP v1 `session/load`, `messages` is restored into the agent and `updates` is replayed
     verbatim to the client. On ACP v2 `session/resume`, `messages` is restored and `v2_updates` is
-    replayed when `replay_from` requests replay. Each adapter preserves the other protocol's
-    transcript when saving so reopening a session across protocols does not discard prior replay
-    history. All fields hold Pydantic models, so a durable store can serialize them with Pydantic.
+    replayed when `replay_from` requests replay. Once a session has committed turns on one protocol,
+    reopening it on the other protocol is rejected with `invalid_params` rather than serving an
+    empty or partial replay, leaving the stored session intact. All fields hold Pydantic models, so
+    a durable store can serialize them with Pydantic.
     """
 
     messages: list[ModelMessage] = field(default_factory=list[ModelMessage])
