@@ -53,6 +53,7 @@ from pydantic_ai.toolsets import (
     WrapperToolset,
 )
 from pydantic_ai.workspaces import Workspace
+from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness.code_mode import (
     FOLD_INTO_CODE_MODE,
     CodeMode,
@@ -415,14 +416,20 @@ def _permitted(
     permissions: _RunPermissions[AgentDepsT],
     ctx: RunContext[AgentDepsT],
 ) -> _MountMode | None:
-    """`mode`, narrowed when any of `permissions` is in `read-only` mode or has ask/deny rules on file tools."""
+    """`mode`, narrowed when any of `permissions` asks before file writes or has ask/deny rules on file tools.
+
+    Writes ask in `read-only` mode, and outside `full` with `protected_paths`, which `pathlib` could change unasked.
+    """
     if mode is None:
         return None
     bound = (permissions,) if isinstance(permissions, Permissions) else permissions or ()
     if any(_rule_matches(permission, _READ_TOOLS) for permission in bound):
         return None
     if mode == 'read-write' and any(
-        permission.mode_for(ctx) == 'read-only' or _rule_matches(permission, _WRITING_TOOLS) for permission in bound
+        (held := permission.mode_for(ctx)) == 'read-only'
+        or (held != 'full' and bool(permission.protected_paths))
+        or _rule_matches(permission, _WRITING_TOOLS)
+        for permission in bound
     ):
         return 'read-only'
     return mode
@@ -603,14 +610,22 @@ class ShowSandboxCalls(AbstractCapability[AgentDepsT]):
             )
             await ctx.emit(event_type(tool_call_id=call.tool_call_id, call=call))
         try:
-            value = await handler(args)
+            value: object = await handler(args)
         except Exception as exc:
             failure = ToolReturnPart(
                 tool_name=call.tool_name, content=str(exc), tool_call_id=call.tool_call_id, outcome='retried'
             )
             await self._finish(ctx, call, failure, speculative=speculative)
             raise
-        returned = ToolReturnPart(tool_name=call.tool_name, content=value, tool_call_id=call.tool_call_id)
+        if is_tool_return(value):
+            returned = ToolReturnPart(
+                tool_name=call.tool_name,
+                content=value.return_value,
+                tool_call_id=call.tool_call_id,
+                metadata=value.metadata,
+            )
+        else:
+            returned = ToolReturnPart(tool_name=call.tool_name, content=value, tool_call_id=call.tool_call_id)
         await self._finish(ctx, call, returned, speculative=speculative)
         return value
 

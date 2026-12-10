@@ -23,6 +23,8 @@ the one the run already acted on, and diverge from the engine's history.
 Engines whose external events are addressed by name rather than by token (Temporal signals, Azure
 Durable Task external events, DBOS messages) can implement the same contract by encoding the
 execution's ID and an event key in the token they hand out, as Temporal's and DBOS's do.
+A waiter that has handed the token on and is about to suspend announces the wait to the run with
+`_announce_wait`, so stream consumers see it while it lasts.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ import anyio
 from pydantic import JsonValue
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 
+from pydantic_ai._deferred import DeferredToolResults, wrap_plain_call_values
 from pydantic_ai._utils import await_maybe, is_async_callable, run_in_executor
 from pydantic_ai.durable_exec._capability_operation import dispatches_as_durable_operation
 from pydantic_ai.durable_exec._operation_backend import durable_unit_scope, in_durable_unit
@@ -101,6 +104,19 @@ class ExternalEventWaiter(ABC):
         Raises:
             ExternalEventError: The timeout elapsed, or the token was resolved with a failure.
         """
+
+
+_on_wait: ContextVar[Callable[[str], Awaitable[None]] | None] = ContextVar('_on_external_event_wait', default=None)
+"""What to call with the token once `ask` handed it on and the run is about to wait, for the current wait."""
+
+
+async def _announce_wait(token: str) -> None:
+    """Called by a waiter after `ask` returned `None` and before it suspends, unless the token is already resolved.
+
+    Waiters that don't call it still work; the run then waits without announcing it.
+    """
+    if (on_wait := _on_wait.get()) is not None:
+        await on_wait(token)
 
 
 _current_waiter: ContextVar[ExternalEventWaiter | None] = ContextVar('_current_external_event_waiter', default=None)
@@ -189,6 +205,9 @@ class _InProcessWaiter(ExternalEventWaiter):
                 answer = await ask(token)
                 if answer is not None:
                     return answer
+                # A resolver called from inside `ask` already settled the wait: there's nothing to announce.
+                if not pending.resolved:
+                    await _announce_wait(token)
                 await pending.done.wait()
         finally:
             with _pending_events_lock:
@@ -301,6 +320,17 @@ async def wait_for_external_event(
             durable agent run on an engine that does not support waiting for external events; or `ask`
             returned a value that can't be converted to JSON.
     """
+    return await _wait_for_external_event(name, ask=ask, timeout=timeout, on_wait=None)
+
+
+async def _wait_for_external_event(
+    name: str,
+    *,
+    ask: Callable[[str], Awaitable[object | None] | object | None],
+    timeout: timedelta | None,
+    on_wait: Callable[[str], Awaitable[None]] | None,
+) -> JsonValue:
+    """`wait_for_external_event`, also calling `on_wait` with the token when the run starts waiting."""
     _check_timeout(timeout)
     if in_durable_unit():
         raise UserError(
@@ -337,12 +367,16 @@ async def wait_for_external_event(
             return None if answer is None else _to_json(answer)
 
         wait_ask = _OperationAsk(inline=ask_with_token, dispatch=dispatch)
-    if durable_waiter is None:
-        return await waiter.wait(name, ask=wait_ask, timeout=timeout)
+    context_token = _on_wait.set(on_wait)
+    try:
+        if durable_waiter is None:
+            return await waiter.wait(name, ask=wait_ask, timeout=timeout)
 
-    # A durable wait applies the `on_end` of the run's in-flight work: see `InFlightOnEnd`.
-    async with durable_wait_scope():
-        return await waiter.wait(name, ask=wait_ask, timeout=timeout)
+        # A durable wait applies the `on_end` of the run's in-flight work: see `InFlightOnEnd`.
+        async with durable_wait_scope():
+            return await waiter.wait(name, ask=wait_ask, timeout=timeout)
+    finally:
+        _on_wait.reset(context_token)
 
 
 def resolve_external_event(token: str, payload: object) -> None:
@@ -401,7 +435,10 @@ def _settle(token: str, *, payload: JsonValue = None, error: ExternalEventError 
 def _to_json(payload: object) -> JsonValue:
     """The JSON form of a payload, as it would arrive through a durable engine."""
     try:
-        return to_jsonable_python(payload)
+        if isinstance(payload, DeferredToolResults):
+            # Read back, a plain `calls` value that spells a call result would become that result.
+            payload = wrap_plain_call_values(payload, by_alias=True)
+        return to_jsonable_python(payload, by_alias=True)
     except PydanticSerializationError as error:
         raise UserError(f'The payload for an external event must be JSON-serializable: {error}') from error
 

@@ -37,7 +37,7 @@ pip/uv-add "pydantic-ai-harness[anthropic]"
 
 Use your model provider's extra instead of `anthropic`. Set `ANTHROPIC_API_KEY`, and have Docker running.
 
-```python {title="computer_use.py" test="skip"}
+```python {title="computer_use.py" test="skip - starts a Docker desktop container"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import ComputerUse, DockerContainer
 
@@ -102,7 +102,7 @@ The model controls a real screen, and anything it clicks or types happens. Run i
 the task needs. To approve each call that does more than look at the screen, raise `ApprovalRequired` from a
 [`before_tool_execute` hook](../hooks.md):
 
-```python {title="computer_use_ask_before_acting.py" test="skip" lint="skip"}
+```python {title="computer_use_ask_before_acting.py" lint="skip"}
 from pydantic_ai import ApprovalRequired
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.computer_use import COMPUTER_KIND

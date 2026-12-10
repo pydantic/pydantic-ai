@@ -1,27 +1,50 @@
-"""`compact_now` -- run a compaction strategy outside an agent run."""
+"""`compact_now` -- compact a history with a strategy outside an agent run."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, overload
 
-from opentelemetry.trace import NoOpTracer
+from opentelemetry.trace import NoOpTracer, Tracer
 
+from pydantic_ai import Agent
+from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, WrapperCapability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models import infer_model
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.compaction._shared import SupportsFocus, compact_with_span
+from pydantic_ai_harness._warn import warn_argument_ignored
+from pydantic_ai_harness.compaction._shared import is_realtime_model
 
 if TYPE_CHECKING:
-    from opentelemetry.trace import Tracer
-
     from pydantic_ai.models import KnownModelName, Model
-    from pydantic_ai_harness.compaction._shared import CompactionStrategy
+
+
+@dataclass
+class _OnTracer(WrapperCapability[AgentDepsT]):
+    """Compact with *wrapped*, recording its `compact_messages` span on `tracer` rather than the agent's."""
+
+    tracer: Tracer = field(kw_only=True)
+
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        return await self.wrapped.compact_history(replace(ctx, tracer=self.tracer), request)
+
+
+def _instrumentation_tracer() -> Tracer:
+    """The tracer of the instrumentation `Agent.instrument_all` set, or a no-op one when there is none."""
+    default = Agent._instrument_default  # pyright: ignore[reportPrivateUsage]
+    if default is False:
+        return NoOpTracer()
+    return (InstrumentationSettings() if default is True else default).tracer
 
 
 @overload  # pragma: no cover -- a typing-only stub, never executed
 async def compact_now(
-    strategy: CompactionStrategy[None],
+    strategy: AbstractCapability[None],
     messages: list[ModelMessage],
     *,
     model: Model | KnownModelName | str,
@@ -35,7 +58,7 @@ async def compact_now(
 
 @overload  # pragma: no cover -- a typing-only stub, never executed
 async def compact_now(
-    strategy: CompactionStrategy[AgentDepsT],
+    strategy: AbstractCapability[AgentDepsT],
     messages: list[ModelMessage],
     *,
     model: Model | KnownModelName | str,
@@ -49,7 +72,7 @@ async def compact_now(
 
 
 async def compact_now(
-    strategy: CompactionStrategy[Any],
+    strategy: AbstractCapability[Any],
     messages: list[ModelMessage],
     *,
     model: Model | KnownModelName | str,
@@ -60,74 +83,81 @@ async def compact_now(
     tracer: Tracer | None = None,
     tokenizer: Callable[[str], int] | None = None,
 ) -> list[ModelMessage]:
-    """Compact `messages` with `strategy`, without an agent run in progress.
+    """Compact `messages` with `strategy`, without an agent run in progress, as a `/compact` command does.
 
-    A strategy's `compact` takes a `RunContext` because it may need the run's model and usage
-    -- but an application holding a conversation *between* runs has neither, which is exactly
-    when a user-invoked `/compact` happens. This builds a throwaway context so the same
-    strategy the agent uses can be driven from a command handler, and the compacted history
-    handed back to the next `agent.run(message_history=...)`.
-
-    `compact_now` applies no trigger of its own, so a strategy whose `compact` is unconditional
-    runs whatever the history size. A strategy that defines its own stop condition still honours
-    it: `TieredCompaction` escalates only until the history fits its target, so a history already
-    under target comes back unchanged -- by that strategy's own definition there is nothing left
-    to reclaim. Pass the tier directly if you need it to run regardless.
-
-    A compaction that changes the history emits the same `compact_messages` span the in-run
-    path emits, so an instrumented application sees one shape however compaction was
-    triggered. Pass `tracer` to record it; without one the span goes to a no-op tracer.
+    A thin wrapper over [`Agent.compact_history`][pydantic_ai.agent.AbstractAgent.compact_history] on an agent
+    with `model` and `strategy` as its only capability, with reason `'manual'`: a strategy that writes a summary
+    raises if it fails, and applies a summary that isn't smaller. Call `compact_history` on your own agent instead
+    to compact with its capabilities, instructions and instrumentation; that also returns the compaction's record.
 
     Args:
-        strategy: The strategy to run. Any `CompactionStrategy` works.
-        messages: History to compact. Not mutated; the compacted list is returned.
-        model: Model the strategy should use, needed by summarizing strategies that call one.
-        focus: What the summary should prioritize. Passed over by strategies that cannot honour
-            it; a composing strategy forwards it to the tiers that can.
-        deps: Dependencies to expose on the throwaway context. Required for a strategy that
-            declares a deps type, so one is never handed a context whose `deps` is `None` it
-            has no way to expect.
-        usage: Usage to accumulate into, so a summarization call can be billed to your own
-            counter. A fresh `RunUsage` is used when omitted.
-        conversation_id: Conversation the compacted history belongs to, set on the throwaway
-            context so a model call the strategy makes (the summary run of
-            `SummarizingCompaction`, for one) is filed under that conversation. Without it, such
-            a run starts a conversation of its own.
-        tracer: Tracer the `compact_messages` span is started on. Defaults to a no-op tracer,
-            which records nothing.
-        tokenizer: Tokenizer the span's before/after counts are measured with. Pass the one the
-            strategy was configured with, or the span reports the built-in text estimate for a
-            run the in-run path measured differently. `CompactionStrategy` does not promise a
-            `tokenizer` attribute, so it cannot be read off `strategy`.
+        strategy: The compaction capability to compact with, such as `SummarizingCompaction`.
+        messages: History to compact. Not mutated; the compacted list is returned, or `messages` itself when the
+            strategy didn't compact.
+        model: The model the compacted history is for, which a summarizing strategy without a `model` of its own
+            writes the summary with.
+        focus: What the compaction should keep. Strategies that write a summary give it particular weight; others
+            pass it over.
+        deps: Dependencies of the run, for a strategy that declares a deps type.
+        usage: Usage to accumulate into, so a summarization call can be billed to your own counter.
+        conversation_id: Conversation the compacted history belongs to, so a model call the strategy makes is filed
+            under it.
+        tracer: Tracer the strategy's `compact_messages` span is started on, rather than the one of the instrumentation
+            `Agent.instrument_all` set, if any. That span records statistics only: the agent this compacts on isn't
+            instrumented, so no run span exports the history.
+        tokenizer: Deprecated and ignored: the span measures with the strategy's own `tokenizer`, which every
+            strategy now has.
+
+    Raises:
+        UserError: If `model` is a realtime model: a realtime session never compacts, so there is no request to
+            compact the history for.
 
     Example:
         ```python {test="skip"}
         from pydantic_ai_harness.compaction import SummarizingCompaction, compact_now
 
-        strategy = SummarizingCompaction(max_fraction=0.9, keep_messages=20)
         history = await compact_now(
-            strategy,
+            SummarizingCompaction(keep_messages=20),
             history,
             model='anthropic:claude-sonnet-4-6',
             focus='the auth refactor, not the earlier CSS work',
         )
         ```
     """
-    from pydantic_ai.models import infer_model
-
-    focused = strategy.with_focus(focus) if focus is not None and isinstance(strategy, SupportsFocus) else strategy
-
-    ctx = RunContext[Any](
-        deps=deps,
-        model=infer_model(model) if isinstance(model, str) else model,
-        usage=usage if usage is not None else RunUsage(),
-        conversation_id=conversation_id,
-        tracer=tracer if tracer is not None else NoOpTracer(),
+    if tokenizer is not None:
+        warn_argument_ignored(
+            'compact_now',
+            'tokenizer',
+            "the span's token counts use the strategy's own `tokenizer`; set it there, as in "
+            '`SummarizingCompaction(tokenizer=...)`.',
+            stacklevel=2,
+        )
+    if is_realtime_model(model):
+        raise UserError(
+            f'`compact_now` compacts a history for a request-response model, and {model!r} is a realtime model: a '
+            'realtime session never compacts. Pass the request-response model the history is for.'
+        )
+    resolved = infer_model(model)
+    # Not instrumented: its run span would export the history as its messages. Only the strategy's span, which records
+    # statistics, goes to the tracer.
+    capability = _OnTracer(strategy, tracer=tracer if tracer is not None else _instrumentation_tracer())
+    agent = Agent[Any, str](resolved, capabilities=[capability])
+    agent.instrument = False
+    result = await agent.compact_history(
+        messages, focus=focus, reason='manual', deps=deps, usage=usage, conversation_id=conversation_id
     )
-    return await compact_with_span(
-        ctx,
-        strategy=type(focused).__name__,
-        messages=messages,
-        compact=lambda: focused.compact(messages, ctx),
-        tokenizer=tokenizer,
+    if not result.compactions:
+        return messages
+    kept_from = result.compactions[-1].kept_from
+    compacted = result.all_messages()
+    # The agent's run prepared the request it compacted for, stating its own capabilities' instructions and withdrawing
+    # the history's others in the kept messages. The history's instruction state is the next run's to change, so the
+    # kept messages go back as they were given: only what the compaction replaced changes.
+    compacted = [*compacted[:kept_from], *messages[len(messages) - (len(compacted) - kept_from) :]]
+    # The agent compacted on registers only `strategy`, so core recorded again only the loads of capabilities it
+    # knows. The run the history is for is one this doesn't know, so a context without a registry stands for it:
+    # every load the compaction removed is recorded again, and that run ignores one of a capability it doesn't have.
+    unknown_run = RunContext[Any](deps=deps, model=resolved, usage=RunUsage())
+    return keep_loaded_state(
+        messages, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(unknown_run)
     )
