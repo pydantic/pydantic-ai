@@ -1,6 +1,6 @@
-"""Tests for the `pydantic_evals.pytest` plugin and helpers.
+"""Tests for the `pydantic_evals.pytest` plugin.
 
-They run the plugin and helpers in-process (or via `pytester`) and make no HTTP requests, so there is nothing to
+They run the plugin in-process (or via `pytester`) and make no HTTP requests, so there is nothing to
 record and none of these is a VCR test.
 """
 
@@ -9,7 +9,6 @@ from __future__ import annotations
 import builtins
 import inspect
 import textwrap
-from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -19,41 +18,8 @@ from ..conftest import try_import
 with try_import() as imports_successful:
     from opentelemetry import trace
 
-    from pydantic_evals import Case, Dataset
-    from pydantic_evals.evaluators import EqualsExpected, Evaluator, EvaluatorContext
-    from pydantic_evals.evaluators.evaluator import EvaluationReason, EvaluatorOutput
-    from pydantic_evals.evaluators.report_evaluator import ReportEvaluator, ReportEvaluatorContext
-    from pydantic_evals.pytest import (
-        _EVALUATE_KWARGS,  # pyright: ignore[reportPrivateUsage]
-        assert_evaluation_passes,
-        assert_evaluation_passes_sync,
-    )
-    from pydantic_evals.reporting import EvaluationReport
-    from pydantic_evals.reporting.analyses import ReportAnalysis
-
-    @dataclass
-    class _RaisingEvaluator(Evaluator[object, object, object]):
-        def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> bool:
-            raise RuntimeError('evaluator boom')
-
-    @dataclass
-    class _RaisingReportEvaluator(ReportEvaluator[object, object, object]):
-        def evaluate(self, ctx: ReportEvaluatorContext[object, object, object]) -> ReportAnalysis:
-            raise RuntimeError('report evaluator boom')
-
-    @dataclass
-    class _FailWithReason(Evaluator[object, object, object]):
-        def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> EvaluationReason:
-            return EvaluationReason(value=False, reason='because reasons')
-
-    @dataclass
-    class _ThreePassesOrOneFailure(Evaluator[str, str, None]):
-        """Three passing assertions for the input `'many'`, and one failing assertion for any other."""
-
-        def evaluate(self, ctx: EvaluatorContext[str, str, None]) -> EvaluatorOutput:
-            if ctx.inputs == 'many':
-                return {'a': True, 'b': True, 'c': True}
-            return {'x': False}
+    from pydantic_evals import Dataset
+    from pydantic_evals.pytest import _EVALUATE_KWARGS  # pyright: ignore[reportPrivateUsage]
 
 
 pytest_plugins = ['pytester']
@@ -61,235 +27,10 @@ pytest_plugins = ['pytester']
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='pydantic-evals not installed')
 
 
-def _passing_dataset() -> Dataset[str, str, None]:
-    return Dataset[str, str, None](
-        name='uppercase',
-        cases=[Case(inputs='hello', expected_output='HELLO')],
-        evaluators=[EqualsExpected()],
-    )
-
-
-def test_assert_evaluation_passes_sync_returns_report() -> None:
-    report = assert_evaluation_passes_sync(_passing_dataset(), str.upper)
-
-    assert report.name == 'upper'
-
-
-async def test_assert_evaluation_passes_returns_report() -> None:
-    async def upper(text: str) -> str:
-        return text.upper()
-
-    report = await assert_evaluation_passes(_passing_dataset(), upper)
-
-    assert report.name == 'upper'
-
-
-def test_assert_evaluation_passes_sync_invokes_report_check() -> None:
-    seen: list[EvaluationReport[str, str, None]] = []
-    assert_evaluation_passes_sync(_passing_dataset(), str.upper, report_check=seen.append)
-
-    assert len(seen) == 1
-    assert seen[0].name == 'upper'
-
-
-def test_assert_evaluation_passes_sync_fails_on_task_failures() -> None:
-    def failing_task(text: str) -> str:
-        raise ValueError('task boom')
-
-    with pytest.raises(pytest.fail.Exception, match='1 task failure'):
-        assert_evaluation_passes_sync(_passing_dataset(), failing_task)
-
-
-def test_assert_evaluation_passes_sync_fails_on_evaluator_failures() -> None:
-    dataset = Dataset[str, str, None](
-        name='eval-fail',
-        cases=[Case(inputs='hello', expected_output='HELLO')],
-        evaluators=[EqualsExpected(), _RaisingEvaluator()],
-    )
-
-    with pytest.raises(pytest.fail.Exception, match='1 evaluator failure'):
-        assert_evaluation_passes_sync(dataset, str.upper)
-
-
-def test_assert_evaluation_passes_sync_fails_on_report_evaluator_failures() -> None:
-    dataset = Dataset[str, str, None](
-        name='report-eval-fail',
-        cases=[Case(inputs='hello', expected_output='HELLO')],
-        evaluators=[EqualsExpected()],
-        report_evaluators=[_RaisingReportEvaluator()],
-    )
-
-    with pytest.raises(pytest.fail.Exception, match='1 report evaluator failure'):
-        assert_evaluation_passes_sync(dataset, str.upper)
-
-
-def test_assert_evaluation_passes_sync_requires_assertions() -> None:
-    dataset = Dataset[str, str, None](name='no-evaluators', cases=[Case(inputs='hello')])
-
-    with pytest.raises(pytest.fail.Exception, match='no assertions were produced'):
-        assert_evaluation_passes_sync(dataset, str.upper)
-
-
-def test_assert_evaluation_passes_sync_ignores_missing_assertions_when_disabled() -> None:
-    """With no assertions there's no pass rate to check, so `require_assertions=False` alone lets the run pass."""
-    dataset = Dataset[str, str, None](name='no-evaluators', cases=[Case(inputs='hello')])
-
-    report = assert_evaluation_passes_sync(dataset, str.upper, require_assertions=False)
-
-    assert report.name == 'upper'
-
-
-def test_assert_evaluation_passes_sync_reports_failed_assertion_count() -> None:
-    dataset = Dataset[str, str, None](
-        name='wrong',
-        cases=[Case(name='basic', inputs='hello', expected_output='NOPE')],
-        evaluators=[EqualsExpected()],
-    )
-
-    with pytest.raises(pytest.fail.Exception, match='1 failed assertion'):
-        assert_evaluation_passes_sync(dataset, str.upper)
-
-
-def test_assert_evaluation_passes_sync_includes_assertion_reason() -> None:
-    dataset = Dataset[str, str, None](
-        name='reasoned',
-        cases=[Case(name='basic', inputs='hello')],
-        evaluators=[_FailWithReason()],
-    )
-
-    with pytest.raises(pytest.fail.Exception, match='basic: _FailWithReason - because reasons'):
-        assert_evaluation_passes_sync(dataset, str.upper)
-
-
-def test_assert_evaluation_passes_sync_truncates_failed_assertions() -> None:
-    dataset = Dataset[str, str, None](
-        name='many-wrong',
-        cases=[Case(name=f'case-{i}', inputs='hello', expected_output='NOPE') for i in range(12)],
-        evaluators=[EqualsExpected()],
-    )
-
-    with pytest.raises(pytest.fail.Exception, match='2 more'):
-        assert_evaluation_passes_sync(dataset, str.upper, max_concurrency=1)
-
-
-def _failing_task(text: str) -> str:
-    raise ValueError('task boom')
-
-
-def _evaluator_failure_dataset() -> Dataset[str, str, None]:
-    return Dataset[str, str, None](
-        name='eval-fail',
-        cases=[Case(inputs='hello', expected_output='HELLO')],
-        evaluators=[EqualsExpected(), _RaisingEvaluator()],
-    )
-
-
-def _report_evaluator_failure_dataset() -> Dataset[str, str, None]:
-    return Dataset[str, str, None](
-        name='report-eval-fail',
-        cases=[Case(inputs='hello', expected_output='HELLO')],
-        evaluators=[EqualsExpected()],
-        report_evaluators=[_RaisingReportEvaluator()],
-    )
-
-
-def test_assert_evaluation_passes_sync_allows_task_failures_when_disabled() -> None:
-    report = assert_evaluation_passes_sync(
-        _passing_dataset(),
-        _failing_task,
-        fail_on_task_failures=False,
-        require_assertions=False,
-        min_assertion_pass_rate=None,
-    )
-
-    assert len(report.failures) == 1
-
-
-def test_assert_evaluation_passes_sync_allows_evaluator_failures_when_disabled() -> None:
-    report = assert_evaluation_passes_sync(_evaluator_failure_dataset(), str.upper, fail_on_evaluator_failures=False)
-
-    assert len(report.cases[0].evaluator_failures) == 1
-
-
-def test_assert_evaluation_passes_sync_allows_report_evaluator_failures_when_disabled() -> None:
-    report = assert_evaluation_passes_sync(
-        _report_evaluator_failure_dataset(), str.upper, fail_on_report_evaluator_failures=False
-    )
-
-    assert len(report.report_evaluator_failures) == 1
-
-
-async def test_assert_evaluation_passes_fails_on_failing_dataset() -> None:
-    dataset = Dataset[str, str, None](
-        name='wrong',
-        cases=[Case(name='basic', inputs='hello', expected_output='NOPE')],
-        evaluators=[EqualsExpected()],
-    )
-
-    async def upper(text: str) -> str:
-        return text.upper()
-
-    with pytest.raises(pytest.fail.Exception, match='1 failed assertion'):
-        await assert_evaluation_passes(dataset, upper)
-
-
-async def test_assert_evaluation_passes_invokes_report_check() -> None:
-    seen: list[EvaluationReport[str, str, None]] = []
-
-    async def upper(text: str) -> str:
-        return text.upper()
-
-    await assert_evaluation_passes(_passing_dataset(), upper, report_check=seen.append)
-
-    assert len(seen) == 1
-    assert seen[0].name == 'upper'
-
-
-def test_assert_evaluation_passes_sync_omits_reasons_when_disabled() -> None:
-    dataset = Dataset[str, str, None](
-        name='reasoned',
-        cases=[Case(name='basic', inputs='hello')],
-        evaluators=[_FailWithReason()],
-    )
-
-    with pytest.raises(pytest.fail.Exception, match='basic: _FailWithReason') as exc_info:
-        assert_evaluation_passes_sync(dataset, str.upper, include_reasons=False)
-
-    assert 'because reasons' not in str(exc_info.value)
-
-
-@pytest.mark.parametrize('repeat', [1, 2])
-def test_assert_evaluation_passes_sync_weighs_every_assertion_once(repeat: int) -> None:
-    """The pass rate is the share of all assertions that passed, so `repeat` doesn't change it: 3 of 4 here."""
-    dataset = Dataset[str, str, None](
-        name='weights',
-        cases=[Case(name='many', inputs='many'), Case(name='one', inputs='one')],
-        evaluators=[_ThreePassesOrOneFailure()],
-    )
-
-    assert_evaluation_passes_sync(dataset, str.upper, min_assertion_pass_rate=0.75, repeat=repeat)
-    with pytest.raises(pytest.fail.Exception, match=r'assertion pass rate 0\.75 is below required 0\.80'):
-        assert_evaluation_passes_sync(dataset, str.upper, min_assertion_pass_rate=0.8, repeat=repeat)
-
-
 def test_eval_mark_accepts_every_dataset_evaluate_argument() -> None:
     """The marker passes `Dataset.evaluate`'s keyword arguments through, so a new one must be added here too."""
     parameters = set(inspect.signature(Dataset.evaluate).parameters) - {'self', 'task'}
     assert _EVALUATE_KWARGS == parameters
-    for helper in (assert_evaluation_passes, assert_evaluation_passes_sync):
-        assert parameters <= set(inspect.signature(helper).parameters)
-
-
-def test_invalid_min_assertion_pass_rate_raises() -> None:
-    calls: list[str] = []
-
-    def task(text: str) -> str:  # pragma: no cover
-        calls.append(text)
-        return text
-
-    with pytest.raises(ValueError, match=r'`min_assertion_pass_rate` must be between 0 and 1\.'):
-        assert_evaluation_passes_sync(_passing_dataset(), task, min_assertion_pass_rate=2.0)
-    assert calls == []
 
 
 _DATASET_HEADER = """\
@@ -369,7 +110,7 @@ def test_eval_mark_reports_failed_assertions(pytester: pytest.Pytester) -> None:
     result.stdout.fnmatch_lines(
         [
             "*Evaluation 'test_uppercase' failed its pass criteria:*",
-            '*assertion pass rate 0.00 is below required 1.00*',
+            '*0/1 assertions passed, below the required pass rate of 1.0*',
             '*basic: EqualsExpected*',
         ]
     )

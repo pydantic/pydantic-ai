@@ -1847,7 +1847,8 @@ def _assertion_problems(
     if min_assertion_pass_rate is None or pass_rate >= min_assertion_pass_rate:
         return []
     return [
-        f'assertion pass rate {pass_rate:.2f} is below required {min_assertion_pass_rate:.2f}',
+        f'{len(outcomes) - n_failed}/{len(outcomes)} assertions passed, '
+        f'below the required pass rate of {min_assertion_pass_rate}',
         # A pass rate below the minimum means at least one assertion failed.
         _pluralize(n_failed, 'failed assertion'),
     ]

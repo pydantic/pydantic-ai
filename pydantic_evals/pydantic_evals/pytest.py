@@ -1,4 +1,7 @@
-"""Pytest integration for Pydantic Evals."""
+"""Pytest plugin for Pydantic Evals, adding the `pytest.mark.eval` marker.
+
+Enable it with `pytest_plugins = ['pydantic_evals.pytest']` or `-p pydantic_evals.pytest`.
+"""
 
 from __future__ import annotations
 
@@ -14,17 +17,14 @@ import pytest
 from typing_extensions import TypedDict, TypeVar
 
 from ._utils import check_min_assertion_pass_rate, get_event_loop
-from .dataset import Case, Dataset
+from .dataset import Dataset
 from .reporting import EvaluationReport
 
 if TYPE_CHECKING:
     from _pytest.terminal import TerminalReporter
 
-    from pydantic_ai.retries import RetryConfig
 
-    from .lifecycle import CaseLifecycle
-
-__all__ = ('assert_evaluation_passes', 'assert_evaluation_passes_sync')
+__all__ = ()
 
 InputsT = TypeVar('InputsT', default=Any)
 OutputT = TypeVar('OutputT', default=Any)
@@ -133,200 +133,6 @@ class _EvalMarkConfig:
     test_config: _EvaluationTestConfig
     evaluate_kwargs: dict[str, Any]
     task_factory: bool
-
-
-async def assert_evaluation_passes(
-    dataset: Dataset[InputsT, OutputT, MetadataT],
-    task: EvalTask[InputsT, OutputT],
-    *,
-    min_assertion_pass_rate: float | None = 1.0,
-    require_assertions: bool = True,
-    fail_on_task_failures: bool = True,
-    fail_on_evaluator_failures: bool = True,
-    fail_on_report_evaluator_failures: bool = True,
-    include_input: bool = False,
-    include_metadata: bool = False,
-    include_output: bool = True,
-    include_expected_output: bool = True,
-    include_reasons: bool = True,
-    include_error_stacktrace: bool = False,
-    report_check: ReportCheck[InputsT, OutputT, MetadataT] | None = None,
-    name: str | None = None,
-    max_concurrency: int | None = None,
-    progress: bool = False,
-    retry_task: RetryConfig | None = None,
-    retry_evaluators: RetryConfig | None = None,
-    task_name: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    repeat: int = 1,
-    lifecycle: (
-        type[CaseLifecycle[InputsT, OutputT, MetadataT]]
-        | Callable[[Case[InputsT, OutputT, MetadataT]], CaseLifecycle[InputsT, OutputT, MetadataT]]
-        | None
-    ) = None,
-    task_timeout: float | None = None,
-) -> EvaluationReport[InputsT, OutputT, MetadataT]:
-    """Run an evaluation and fail the current pytest test if the report does not satisfy the criteria.
-
-    Args:
-        dataset: The dataset to evaluate.
-        task: The task to evaluate each case with, as for [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        min_assertion_pass_rate: The share of assertions, from 0 to 1, that must pass. Defaults to all of them.
-            `None` skips the check. A run without assertions has no pass rate to check, so `require_assertions`
-            alone decides whether it fails.
-        require_assertions: Whether the run fails when the evaluators produce no assertions.
-        fail_on_task_failures: Whether the run fails when the task raises on any case.
-        fail_on_evaluator_failures: Whether the run fails when a case evaluator raises.
-        fail_on_report_evaluator_failures: Whether the run fails when a report evaluator raises.
-        include_input: Whether the report in the failure message shows each case's inputs.
-        include_metadata: Whether the report in the failure message shows each case's metadata.
-        include_output: Whether the report in the failure message shows each case's output.
-        include_expected_output: Whether the report in the failure message shows each case's expected output.
-        include_reasons: Whether the failure message shows the reasons assertions give.
-        include_error_stacktrace: Whether the report in the failure message shows task failures' stack traces.
-        report_check: A function that's called with the report once the criteria above pass, for checks of your
-            own; it fails the test by raising, for example with `assert`.
-        name: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        max_concurrency: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        progress: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate]; off by default here.
-        retry_task: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        retry_evaluators: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        task_name: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        metadata: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        repeat: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        lifecycle: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        task_timeout: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-
-    Returns:
-        The evaluation report, when it meets the criteria.
-    """
-    # Built before evaluating, so invalid criteria raise without running the dataset.
-    config = _EvaluationTestConfig(
-        min_assertion_pass_rate=min_assertion_pass_rate,
-        require_assertions=require_assertions,
-        fail_on_task_failures=fail_on_task_failures,
-        fail_on_evaluator_failures=fail_on_evaluator_failures,
-        fail_on_report_evaluator_failures=fail_on_report_evaluator_failures,
-        include_input=include_input,
-        include_metadata=include_metadata,
-        include_output=include_output,
-        include_expected_output=include_expected_output,
-        include_reasons=include_reasons,
-        include_error_stacktrace=include_error_stacktrace,
-        report_check=report_check,
-    )
-    report = await dataset.evaluate(
-        task,
-        name=name,
-        max_concurrency=max_concurrency,
-        progress=progress,
-        retry_task=retry_task,
-        retry_evaluators=retry_evaluators,
-        task_name=task_name,
-        metadata=metadata,
-        repeat=repeat,
-        lifecycle=lifecycle,
-        task_timeout=task_timeout,
-    )
-    _assert_report_passes(report, config)
-    return report
-
-
-def assert_evaluation_passes_sync(
-    dataset: Dataset[InputsT, OutputT, MetadataT],
-    task: EvalTask[InputsT, OutputT],
-    *,
-    min_assertion_pass_rate: float | None = 1.0,
-    require_assertions: bool = True,
-    fail_on_task_failures: bool = True,
-    fail_on_evaluator_failures: bool = True,
-    fail_on_report_evaluator_failures: bool = True,
-    include_input: bool = False,
-    include_metadata: bool = False,
-    include_output: bool = True,
-    include_expected_output: bool = True,
-    include_reasons: bool = True,
-    include_error_stacktrace: bool = False,
-    report_check: ReportCheck[InputsT, OutputT, MetadataT] | None = None,
-    name: str | None = None,
-    max_concurrency: int | None = None,
-    progress: bool = False,
-    retry_task: RetryConfig | None = None,
-    retry_evaluators: RetryConfig | None = None,
-    task_name: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    repeat: int = 1,
-    lifecycle: (
-        type[CaseLifecycle[InputsT, OutputT, MetadataT]]
-        | Callable[[Case[InputsT, OutputT, MetadataT]], CaseLifecycle[InputsT, OutputT, MetadataT]]
-        | None
-    ) = None,
-    task_timeout: float | None = None,
-) -> EvaluationReport[InputsT, OutputT, MetadataT]:
-    """Run an evaluation synchronously and fail the current pytest test if the report does not satisfy the criteria.
-
-    Args:
-        dataset: The dataset to evaluate.
-        task: The task to evaluate each case with, as for [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        min_assertion_pass_rate: The share of assertions, from 0 to 1, that must pass. Defaults to all of them.
-            `None` skips the check. A run without assertions has no pass rate to check, so `require_assertions`
-            alone decides whether it fails.
-        require_assertions: Whether the run fails when the evaluators produce no assertions.
-        fail_on_task_failures: Whether the run fails when the task raises on any case.
-        fail_on_evaluator_failures: Whether the run fails when a case evaluator raises.
-        fail_on_report_evaluator_failures: Whether the run fails when a report evaluator raises.
-        include_input: Whether the report in the failure message shows each case's inputs.
-        include_metadata: Whether the report in the failure message shows each case's metadata.
-        include_output: Whether the report in the failure message shows each case's output.
-        include_expected_output: Whether the report in the failure message shows each case's expected output.
-        include_reasons: Whether the failure message shows the reasons assertions give.
-        include_error_stacktrace: Whether the report in the failure message shows task failures' stack traces.
-        report_check: A function that's called with the report once the criteria above pass, for checks of your
-            own; it fails the test by raising, for example with `assert`.
-        name: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        max_concurrency: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        progress: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate]; off by default here.
-        retry_task: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        retry_evaluators: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        task_name: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        metadata: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        repeat: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        lifecycle: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-        task_timeout: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
-
-    Returns:
-        The evaluation report, when it meets the criteria.
-    """
-    # Built before evaluating, so invalid criteria raise without running the dataset.
-    config = _EvaluationTestConfig(
-        min_assertion_pass_rate=min_assertion_pass_rate,
-        require_assertions=require_assertions,
-        fail_on_task_failures=fail_on_task_failures,
-        fail_on_evaluator_failures=fail_on_evaluator_failures,
-        fail_on_report_evaluator_failures=fail_on_report_evaluator_failures,
-        include_input=include_input,
-        include_metadata=include_metadata,
-        include_output=include_output,
-        include_expected_output=include_expected_output,
-        include_reasons=include_reasons,
-        include_error_stacktrace=include_error_stacktrace,
-        report_check=report_check,
-    )
-    report = dataset.evaluate_sync(
-        task,
-        name=name,
-        max_concurrency=max_concurrency,
-        progress=progress,
-        retry_task=retry_task,
-        retry_evaluators=retry_evaluators,
-        task_name=task_name,
-        metadata=metadata,
-        repeat=repeat,
-        lifecycle=lifecycle,
-        task_timeout=task_timeout,
-    )
-    _assert_report_passes(report, config)
-    return report
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

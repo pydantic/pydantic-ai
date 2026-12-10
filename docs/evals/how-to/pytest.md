@@ -58,35 +58,6 @@ load its cases from a file.
 Its keyword arguments adjust these criteria, for example `report.assert_passed(min_assertion_pass_rate=0.95)`. Call
 [`report.print()`][pydantic_evals.reporting.EvaluationReport.print] before it to see the full report.
 
-## Helper Functions
-
-[`assert_evaluation_passes()`][pydantic_evals.pytest.assert_evaluation_passes] and
-[`assert_evaluation_passes_sync()`][pydantic_evals.pytest.assert_evaluation_passes_sync] run the evaluation and check
-the report in one call, also without enabling the plugin. Compared to `assert_passed()`, their failure message includes
-the rendered report and no traceback, and `report_check` runs checks of your own. They need
-`pip install 'pydantic-evals[pytest]'`.
-
-```python
-import pytest
-
-from pydantic_evals import Case, Dataset
-from pydantic_evals.evaluators import EqualsExpected
-from pydantic_evals.pytest import assert_evaluation_passes
-
-dataset = Dataset(
-    name='uppercase',
-    cases=[
-        Case(name='basic', inputs='hello', expected_output='HELLO'),
-    ],
-    evaluators=[EqualsExpected()],
-)
-
-
-@pytest.mark.anyio
-async def test_uppercase_eval():
-    await assert_evaluation_passes(dataset, str.upper)
-```
-
 ## Use the `eval` Marker
 
 The optional plugin adds `pytest.mark.eval` to run a dataset as a test and show its report in pytest's terminal summary.
@@ -189,9 +160,9 @@ async def test_uppercase(text: str) -> str:
 
 By default every assertion must pass, and a run whose evaluators produce no assertions fails. Pass
 `require_assertions=False` to let such a run pass: without assertions there's no pass rate to check.
-The `fail_on_*` arguments control whether task, evaluator and report evaluator failures fail the test, and the
-`include_*` arguments control what the report shows. See
-[`assert_evaluation_passes`][pydantic_evals.pytest.assert_evaluation_passes] for each criterion.
+These criteria are the ones [`assert_passed()`][pydantic_evals.reporting.EvaluationReport.assert_passed] takes:
+`min_assertion_pass_rate`, `require_assertions` and the `fail_on_*` arguments, which control whether task, evaluator and
+report evaluator failures fail the test. The `include_*` arguments control what the report shows.
 
 Every [`Dataset.evaluate()`][pydantic_evals.dataset.Dataset.evaluate] keyword argument except the task can be passed
 through the marker, such as `max_concurrency`, `repeat`, `retry_task` and `task_timeout`. The assertion pass rate
