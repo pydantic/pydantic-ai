@@ -290,16 +290,19 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
     elif isinstance(obj, WorkspaceCall) and not obj.destination:
         # Only `move` and `copy` set it, so every other workspace call keeps the key it had before the field existed.
         excluded_fields |= {'destination'}
+    return excluded_fields | _unset_newer_fields(obj)
+
+
+def _unset_newer_fields(obj: object) -> frozenset[str]:
+    """Fields added after keys were first computed, left out while unset so keys stay what they were before them."""
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
-        # Left out while unset, for the same reason: keys stay what they were before the field was added.
-        excluded_fields |= {'pricing_provider'}
+        return frozenset({'pricing_provider'})
     if isinstance(obj, ToolDefinition) and obj.annotations is None:
-        # Left out while unset, so keys stay what they were before the field was added.
-        excluded_fields |= {'annotations'}
+        return frozenset({'annotations'})
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
-        # Same: unanswered returns keep the key they had before the field was added.
-        excluded_fields |= {'answered_by'}
-    return excluded_fields
+        # Unanswered returns keep the key they had before the field was added.
+        return frozenset({'answered_by'})
+    return frozenset()
 
 
 def _strip_cache_excluded_fields(
