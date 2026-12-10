@@ -949,9 +949,8 @@ def _record_approval_decision(span: Span, *, tool_name: str, tool_call_id: str, 
 
     A deferral raised during execution is recorded on that run's span (see `_record_deferral`);
     this event is the answer, recorded when the decision is applied, so its timestamp is the
-    time the decision took effect for this call. Only the decision is recorded — never who
-    made it: `DeferredToolResults.answered_by` is deliberately not read here, as telemetry
-    spans carry no user identity.
+    time the decision took effect for this call. Only the decision is recorded here; who
+    answered is recorded separately, by the `pydantic_ai.approval.answered_by` span attribute.
     """
     if not span.is_recording():
         return
