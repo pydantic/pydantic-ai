@@ -67,6 +67,7 @@ from pydantic_ai import (
 from pydantic_ai.capabilities import (
     Capability,
     HandleDeferredToolCalls,
+    Hooks,
     IncludeToolReturnSchemas,
     Instrumentation,
     PrepareTools,
@@ -91,6 +92,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import (
     DeferredToolCallResult,
@@ -2801,6 +2803,99 @@ def test_deferred_tool_denial_not_recorded_without_instrumentation():
         for event in span.events
         if event.name == 'pydantic_ai.tool.approval_decision'
     ] == []
+
+
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
+def test_deferred_tool_denial_not_recorded_when_context_names_another_run():
+    """An instrumented denial is not recorded when the current context names another run."""
+    from opentelemetry.baggage import set_baggage
+    from opentelemetry.context import attach, detach
+
+    exporter = InMemorySpanExporter()
+    executed: list[bool] = []
+    hooks = Hooks()
+
+    @hooks.on.run
+    async def replace_run_identifier(ctx: RunContext[Any], *, handler: Any) -> AgentRunResult[Any]:
+        token = attach(set_baggage('gen_ai.agent.call.id', 'another-run'))
+        try:
+            return await handler()
+        finally:
+            detach(token)
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('Done!')])
+
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    agent = Agent(
+        FunctionModel(llm),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[Instrumentation(settings=InstrumentationSettings(tracer_provider=tracer_provider)), hooks],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        executed.append(True)
+        return x * 42
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    exporter.clear()
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied()}),
+    )
+    assert result.output == 'Done!'
+    assert executed == []
+    assert any(
+        (span.attributes or {}).get('gen_ai.operation.name') == 'invoke_agent' for span in exporter.get_finished_spans()
+    )
+    assert [
+        event.name
+        for span in exporter.get_finished_spans()
+        for event in span.events
+        if event.name == 'pydantic_ai.tool.approval_decision'
+    ] == []
+
+
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
+def test_deferred_tool_denial_not_recorded_when_span_is_not_recording():
+    """With a sampler that drops the run span, a denial still applies and records no event."""
+    exporter = InMemorySpanExporter()
+    executed: list[bool] = []
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('Done!')])
+
+    tracer_provider = TracerProvider(sampler=ALWAYS_OFF)
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    agent = Agent(
+        FunctionModel(llm),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[Instrumentation(settings=InstrumentationSettings(tracer_provider=tracer_provider))],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        executed.append(True)
+        return x * 42
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied()}),
+    )
+    assert result.output == 'Done!'
+    assert executed == []
+    assert exporter.get_finished_spans() == ()
 
 
 @pytest.mark.parametrize('approval', [None, 'yes'])
