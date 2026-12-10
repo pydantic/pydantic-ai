@@ -24,6 +24,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.exceptions import (
     ApprovalRequired,
+    CallDeferred,
     ModelAPIError,
     ModelRetry,
     SkipToolExecution,
@@ -1349,8 +1350,8 @@ steer: decide\
             replay: Replay
 
             async def call_tool(
-                self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
-            ) -> Any:
+                self, name: str, tool_args: dict[str, object], ctx: RunContext[object], tool: ToolsetTool[object]
+            ) -> object:
                 if self.replay.replaying:
                     self.replay.replayed.append(ctx.tool_call_id or '')
                     return self.replay.recorded[ctx.tool_call_id or '']
@@ -1500,6 +1501,31 @@ steer: decide\
         result = await parent.run('go')
         assert isinstance(result.output, DeferredToolRequests)
         assert [call.tool_call_id for call in result.output.approvals] == ['held']
+        assert _delegate_returns(result) == ['W']
+
+    async def test_a_delegation_another_capability_defers_does_not_use_a_max_calls_slot(self) -> None:
+        @dataclass
+        class DeferFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'deferred':
+                    raise CallDeferred()
+                return args
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        parent: Agent[object, str | DeferredToolRequests] = Agent(
+            _delegate_in_one_response('worker', ['deferred', 'run']),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                SubAgents(agents=[SubAgent(worker, max_calls=1)]),
+                DeferFirst(),
+                PrepareTools(_one_at_a_time),
+            ],
+        )
+        result = await parent.run('go')
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.calls] == ['deferred']
         assert _delegate_returns(result) == ['W']
 
     async def test_a_delegation_that_forwards_its_childs_deferred_calls_keeps_its_max_calls_slot(self) -> None:

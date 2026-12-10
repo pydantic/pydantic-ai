@@ -942,7 +942,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         to a delegate without `max_calls`, or one the tool will refuse for an unknown delegate or a model key off its
         menu, costs nothing.
 
-        A charged delegation that never started gives its slot back: one another capability skipped or held for
+        A charged delegation that never started gives its slot back: one another capability skipped, deferred or held for
         approval, and one the tool refused or a listener vetoed. That's decided from what the call returns or raises,
         which a durable engine records, so a replay refunds the same calls as the original run.
         """
@@ -960,6 +960,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         except ApprovalRequired as exc:
             if not _defers_child_calls(exc):
                 charge.refund()
+            raise
+        except CallDeferred:
+            charge.refund()
             raise
         finally:
             _charge.reset(token)
