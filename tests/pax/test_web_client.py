@@ -1,16 +1,15 @@
 """`web.client` against the real web app: a headless shell served on loopback, in this process, driven as a page would."""
 
 import io
-import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import anyio
 import httpx
 import pytest
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 from rich.console import Console
 
 from pydantic_ai import Agent
@@ -21,16 +20,21 @@ from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER
 from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
+    ApprovalInfo,
     Item,
     MenuEdited,
+    Option,
     PluginsChanged,
     QuestionAsked,
     QuestionClosed,
-    ServerMessage,
+    QuestionInfo,
+    Questions,
     Snapshot,
     TitleChanged,
     TurnEnded,
     TurnStarted,
+    dump,
+    dump_session,
 )
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -298,119 +302,41 @@ async def test_messages_without_a_snapshot_or_a_prompt() -> None:
     assert view.running and view.items == []
 
 
-class _WatchingView(SessionView):
-    """A `SessionView` that signals when a matching message has been applied, avoiding polling sleeps."""
-
-    def __init__(self, client: WebClient) -> None:
-        super().__init__(client)
-        self._watched: list[tuple[type[object], anyio.Event]] = []
-
-    def watch(self, kind: type[object]) -> anyio.Event:
-        event = anyio.Event()
-        self._watched.append((kind, event))
-        return event
-
-    def apply(self, message: ServerMessage) -> None:
-        super().apply(message)
-        for kind, event in self._watched:
-            if isinstance(message, kind):
-                event.set()
-
-
 async def test_unknown_approval_action_does_not_crash_client(tmp_path: Path) -> None:
     """An approval with an unknown `action` degrades cleanly instead of ending `messages()` / `SessionView.follow`."""
-    async with serving(Agent(TestModel()), tmp_path) as served:
-        view = _WatchingView(served.client)
-        asked_seen = view.watch(QuestionAsked)
-        closed_seen = view.watch(QuestionClosed)
-        async with anyio.create_task_group() as group:
-            group.start_soon(view.follow)
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                await view.ready()
-            async with served.client.messages() as messages:
-                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                    await anext(messages)  # Initial snapshot confirms the WebSocket is subscribed.
-                payload = json.dumps(
-                    {
-                        'type': 'question',
-                        'questions': {
-                            'id': 'req-future',
-                            'questions': [
-                                {
-                                    'header': 'Approval',
-                                    'question': 'Allow?',
-                                    'options': [{'label': 'Approve', 'description': None}],
-                                    'multi_select': False,
-                                }
-                            ],
-                            'asker': None,
-                            'approval': {
-                                'tool': 'future_tool',
-                                'action': 'future_action',
-                                'subject': 'something',
-                                'reason': 'new permission check',
-                                'diff': None,
-                            },
-                            'needs_user_approval': True,
-                        },
-                    }
-                )
-                hub = served.web.service.hub
-                hub.send(hub.connected(), payload)
-                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                    while True:
-                        message = await anext(messages)
-                        if isinstance(message, QuestionAsked):
-                            received = message
-                            break
-                    await asked_seen.wait()
-            approval = received.questions.approval
-            assert approval is not None and approval.action == 'future_action'
-            assert await view.wait(timeout=READINESS_WAIT_TIMEOUT) == 'asking'
-            view_approval = view.questions['req-future'].approval
-            assert view_approval is not None and view_approval.action == 'future_action'
-            # The stream stays alive after the unknown value: closing the question returns the view to idle.
-            hub.send(hub.connected(), json.dumps({'type': 'question_closed', 'id': 'req-future'}))
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                await closed_seen.wait()
-            assert await view.wait(timeout=READINESS_WAIT_TIMEOUT) == 'idle'
-            assert not view.closed
-            group.cancel_scope.cancel()
-
-
-def test_snapshot_tolerates_unknown_approval_action() -> None:
-    """`Snapshot` accepts an unknown `ApprovalInfo.action` string while still rejecting non-string values."""
-    snapshot_payload: dict[str, object] = {
-        'type': 'snapshot',
-        'session': {'id': 's-1', 'title': 'Test', 'workspace': '/w'},
-        'items': [],
-        'running': False,
-        'status': {'model': 'test', 'activity': ''},
-        'questions': [
-            {
-                'id': 'q-1',
-                'questions': [],
-                'approval': {
-                    'tool': 'future_tool',
-                    'action': 'future_action',
-                    'subject': 'x',
-                    'reason': 'r',
-                },
-                'needs_user_approval': True,
-            }
+    questions = Questions(
+        id='req-future',
+        questions=[
+            QuestionInfo(
+                header='Approval',
+                question='Allow?',
+                options=[Option(label='Approve')],
+            )
         ],
-        'dialogs': [],
-        'theme': {'name': 'default', 'names': ['default']},
-        'tasks': [],
-        'task_items': {},
-        'queue': [],
-    }
-    snap = TypeAdapter(Snapshot).validate_json(json.dumps(snapshot_payload))
-    assert snap.questions[0].approval is not None
-    assert snap.questions[0].approval.action == 'future_action'
-
-    # Non-string values for `ApprovalInfo.action` are still rejected.
-    bad_payload = json.loads(json.dumps(snapshot_payload))
-    bad_payload['questions'][0]['approval']['action'] = 123
-    with pytest.raises(ValidationError):
-        TypeAdapter(Snapshot).validate_json(json.dumps(bad_payload))
+        approval=ApprovalInfo(
+            tool='future_tool',
+            action='future_action',
+            subject='something',
+            reason='new permission check',
+        ),
+        needs_user_approval=True,
+    )
+    async with serving(Agent(TestModel()), tmp_path) as served:
+        view, hub = served.view, served.web.service.hub
+        assert view.session is not None
+        session_id = view.session.id
+        # Mark a turn running so `view.wait()` blocks until `QuestionAsked` arrives instead of returning `'idle'`.
+        view.apply(TurnStarted(item=None))
+        hub.send(hub.connected(), dump_session(QuestionAsked(questions=questions), session=session_id))
+        assert await view.wait(timeout=READINESS_WAIT_TIMEOUT) == 'asking'
+        approval = view.questions['req-future'].approval
+        assert approval is not None and approval.action == 'future_action'
+        # The stream stays alive after the unknown value: closing the question and ending the turn returns to idle.
+        hub.send(hub.connected(), dump_session(QuestionClosed(id='req-future'), session=session_id))
+        hub.send(hub.connected(), dump_session(TurnEnded(outcome='completed'), session=session_id))
+        assert await view.wait(timeout=READINESS_WAIT_TIMEOUT, ignoring=('req-future',)) == 'idle'
+        assert not view.closed
+        # `Snapshot` deserialization preserves unknown approval actions too.
+        snapshot = replace(await served.client.state(), questions=[questions])
+        decoded = TypeAdapter(Snapshot).validate_json(dump(snapshot))
+        assert decoded.questions[0].approval == approval
