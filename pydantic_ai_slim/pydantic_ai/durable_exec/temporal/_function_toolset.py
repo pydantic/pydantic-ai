@@ -9,7 +9,6 @@ from temporalio import activity, workflow
 from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import FunctionToolset, ToolsetTool
-from pydantic_ai._egress import restore_run_egress_proxy
 from pydantic_ai.durable_exec._engine_support import dump_json_function_args
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
@@ -24,7 +23,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 
 from ._activity_execution import execute_activity
-from ._run_context import TemporalRunContext, deserialize_run_context
+from ._run_context import TemporalRunContext, activity_run_context
 from ._toolset import (
     CallToolParams,
     call_tool_in_activity,
@@ -66,8 +65,7 @@ def temporalize_function_toolset(
 ) -> DurableFunctionToolset[AgentDepsT]:
     async def call_tool_activity(params: CallToolParams, deps: AgentDepsT) -> CallToolResult:
         async with heartbeating():
-            ctx = deserialize_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent)
-            with restore_run_egress_proxy(ctx):
+            with activity_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent) as ctx:
                 try:
                     if params.tool_def is not None:
                         # Rebuild the tool from the definition the workflow prepared, so a tool's `prepare`

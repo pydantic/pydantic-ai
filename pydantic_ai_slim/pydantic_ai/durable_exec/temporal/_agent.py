@@ -25,7 +25,7 @@ from pydantic_ai import (
     models,
     usage as _usage,
 )
-from pydantic_ai._egress import check_construction_egress, restore_run_egress_proxy
+from pydantic_ai._egress import check_construction_egress
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import (
     AbstractAgent,
@@ -72,7 +72,7 @@ from ._durability import serialization_user_error
 from ._model import TemporalModel, TemporalProviderFactory
 from ._run_context import (
     TemporalRunContext,
-    deserialize_run_context,
+    activity_run_context,
 )
 from ._spec import TEMPORAL_ENGINE_SPEC
 from ._toolset import (
@@ -247,17 +247,16 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             # and that only ends up calling `event_stream_handler` if it is set.
             assert self.event_stream_handler is not None
 
-            run_context = deserialize_run_context(
+            with activity_run_context(
                 self.run_context_type,
                 params.serialized_run_context,
                 deps=deps,
                 agent=self.wrapped,
-            )
+            ) as run_context:
 
-            async def streamed_response():
-                yield params.event
+                async def streamed_response():
+                    yield params.event
 
-            with restore_run_egress_proxy(run_context):
                 await self.event_stream_handler(run_context, streamed_response())
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
