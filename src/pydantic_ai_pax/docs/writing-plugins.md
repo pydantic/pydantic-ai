@@ -200,7 +200,10 @@ the prompt refuses the fork, and `on_turn_end` runs when the fork finishes.
 Codex token-refresh failures show `/login openai-codex` recovery advice, including
 when the SDK wraps them as connection errors. This changes only the terminal
 message: `TurnEnd.error` still contains the original exception and its chain.
-Headless runs show the same advice on stderr and exit with code 1.
+Headless runs show the same advice on stderr and exit with code 1. Other
+connection failures similarly append the model, transport phase, and underlying
+transport cause to the terminal and stderr message while leaving `TurnEnd.error`
+unchanged.
 
 ### Hook into the agent run: return a `Hooks` capability
 
