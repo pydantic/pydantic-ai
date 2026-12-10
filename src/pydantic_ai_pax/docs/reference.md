@@ -2559,7 +2559,8 @@ replace builtins and plugin spinners of the same name. Intervals are clamped to
 0.02-1 seconds and frames to 40 characters, padded to one width so the title does
 not shift. Edits apply on the next frame. `/spinner` lists any entry it skipped
 and why. A saved name that no longer exists, such as a removed plugin's, shows
-`working`. Plugins add spinners from `get_spinners` (see `PLUGINS.md`).
+`working`. Plugins add spinners from
+[`get_spinners`](writing-plugins.md#offer-a-spinner-get_spinners).
 
 ## The agent
 
@@ -3428,7 +3429,8 @@ A custom agent can opt in by adding `PaxDocs()` from `pydantic_ai_pax.pax_docs`
 to its capabilities. Existing agents using `ClaiDocs` or `customization_guide()`
 keep the `clai_customization` capability and its `read_clai_docs` and
 `search_clai_docs` tools. New sessions advertise only Pax docs tools. Resuming a session that loaded the old capability restores its tools.
-See [PLUGINS.md](../PLUGINS.md) for the plugin contract.
+See [PLUGINS.md](../PLUGINS.md) for the plugin contract and the
+[plugin authoring guide](writing-plugins.md) for writing one.
 
 ## Sessions
 
@@ -4287,7 +4289,8 @@ many sessions run at once.
   there is none, as for `pax --web` started from a script or service, the command
   fails with an error saying to enter it in a terminal, and names the page's
   equivalent when there is one, such as `/model` or `/keys`. `/login openai-codex`
-  and a plugin's `read_line` prompt (see `PLUGINS.md`) ask in the page instead.
+  and a plugin's [`read_line`](writing-plugins.md#ask-for-one-line-under-printed-output-read_line)
+  prompt ask in the page instead.
 - **Quitting.** Ctrl+C in the terminal that runs `pax --web` quits Pax and ends
   every session.
 

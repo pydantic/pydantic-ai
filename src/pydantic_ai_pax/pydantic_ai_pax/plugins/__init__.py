@@ -1447,7 +1447,8 @@ class PluginHost(Generic[DepsT]):
         `requires` names the features a setting's saved value depends on, such as
         `{'sub_agents': ['stock-bound-delegation']}`. Pax stores the tags beside the declaration
         whenever the settings are saved, and a build missing a feature ignores that setting and uses
-        its default. Keys are the saved names (aliases included); see `PLUGINS.md`.
+        its default. Keys are the saved names (aliases included); see "Settings that need a feature"
+        in `docs/writing-plugins.md`.
         """
         if requires is not None:
             self._requirements = _validate_requires(model, requires)

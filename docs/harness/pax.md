@@ -587,6 +587,8 @@ covers everything in detail:
 - [Plugins and integrations](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#plugins-and-integrations):
   MCP, notifications, herdr, Agent of Empires, and telemetry
 - [The plugin guide](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/PLUGINS.md):
+  installing, managing, and the built-in plugins
+- [Writing plugins](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/writing-plugins.md):
   every plugin method, event, and rule
 
 The screenshots are real Pax sessions. Every shot but the hero at the top uses a scripted model
