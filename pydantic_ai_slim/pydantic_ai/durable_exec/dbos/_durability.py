@@ -500,9 +500,11 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         # Probed here, before the run installs its dispatchers, as `_dispatches_wrapped_capability_operations_in_run`
         # is asked then and can't await: no hook can dispatch before that. The run resolves its capabilities'
-        # `for_run` concurrently, so a sibling's could start a step during the probe; `_patch_once` then takes the
-        # unpatched branch and records nothing, which recovery reproduces
-        # (`test_dbos_wrapped_capability_operations_dispatch_behind_a_patch[probe interrupted]`).
+        # `for_run` concurrently, so a sibling's could start a DBOS step during the probe; `_patch_once` then takes the
+        # unpatched branch and records nothing
+        # (`test_dbos_wrapped_capability_operations_dispatch_behind_a_patch[probe interrupted]`). Whether that happens
+        # depends on scheduling, so recovering such a run can take the other branch than the original did. That needs
+        # a sibling `for_run` that starts a DBOS step of its own after an await.
         if self._stand_in_capability_ids and self.in_durable_context:
             await patch_wrapped_capability_operations()
         return await super().for_run(ctx)
