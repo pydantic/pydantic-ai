@@ -839,7 +839,7 @@ async def test_a_listed_account_is_never_offered_a_move(tmp_path: Path) -> None:
         save_codex_credentials(account=name, value=CODEX)
 
     async def sign_in(target: str, dialogs: Dialogs) -> str:
-        raise AssertionError(target)
+        raise AssertionError(target)  # pragma: no cover
 
     menu = accounts_settings_menu(store, sign_in=sign_in, plugins=dict, forget=print, listed=LISTED.accounts)
     offered: dict[str, list[str]] = {}

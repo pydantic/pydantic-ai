@@ -62,7 +62,6 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, PluginHost, load_plugin
-from pydantic_ai_pax.runtime import session as session_module
 from pydantic_ai_pax.runtime.session import (
     Continuation,
     ConversationWorkspace,
@@ -1238,12 +1237,14 @@ async def test_the_selection_fallback_leaves_models_off_the_selection_alone() ->
     fallback = SelectionFallback[None]('test')
     assert fallback.get_model() is None
     model = TestModel()
-    assert session_module._unwrapped(WrapperModel(model)) is model  # pyright: ignore[reportPrivateUsage]
     response = ModelResponse(parts=[])
     after = await fallback.after_model_request(
         RunContext(deps=None, model=TestModel(), usage=RunUsage()),
         request_context=ModelRequestContext(
-            model=model, messages=[], model_settings=None, model_request_parameters=ModelRequestParameters()
+            model=WrapperModel(model),
+            messages=[],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(),
         ),
         response=response,
     )
@@ -1253,7 +1254,7 @@ async def test_the_selection_fallback_leaves_models_off_the_selection_alone() ->
 def test_a_conversation_workspace_runs_shell_lines_locally_by_default() -> None:
     class Sometimes(ConversationWorkspace[None]):
         def supplies(self, messages: Sequence[ModelMessage]) -> bool:
-            return False
+            raise NotImplementedError
 
     assert Sometimes().shell_line_workspace([]) is None
 

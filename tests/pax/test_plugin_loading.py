@@ -1064,10 +1064,10 @@ async def test_served_toolsets_have_no_id_and_loaded_tools_bring_no_instructions
 
 def test_appended_instructions_mark_parts_and_functions_to_append() -> None:
     def later(ctx: RunContext[None]) -> str:
-        return 'later'
+        raise NotImplementedError
 
     def per_run(ctx: RunContext[None]) -> None:
-        return None
+        raise NotImplementedError
 
     wrapped = Capability[None](instructions=[InstructionPart('part'), later])
     collected = AppendedInstructions(wrapped, key='plugin:x')._collect_instructions()  # pyright: ignore[reportPrivateUsage]

@@ -145,8 +145,8 @@ async def test_model_picker_opens_the_decision_menu(tmp_path: Path, monkeypatch:
 
 async def test_a_valid_typed_name_is_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     context, _ = make_context(tmp_path)
-    feed(monkeypatch, 'decision_menu', *[Key.DOWN] * 4, Key.ENTER, *'openai:gpt-5', Key.ENTER)
+    feed(monkeypatch, 'decision_menu', *[Key.DOWN] * 4, Key.ENTER, *'my-model', Key.ENTER)
     for module in ('dialogs', 'field_menu', 'model_menu'):
         monkeypatch.setattr(f'pydantic_ai_pax.ui.menus.{module}.menu_key', lambda: Key.ESCAPE)
-    await open_decision_menu(context)
-    assert context.store.load().decision_model == 'system-one:openai:gpt-5'
+    assert await open_decision_menu(context) == 'Saved run.decision_model. Applies at next start or /reload.'
+    assert context.store.load().decision_model == 'system-one:my-model'
