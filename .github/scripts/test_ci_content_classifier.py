@@ -450,7 +450,7 @@ def test_agent_data_uses_content_only_route(tmp_path: Path, changed_files: list[
         ('pydantic_ai_slim/pydantic_ai/ui/__init__.py', 'false'),
         ('pydantic_ai_slim/pydantic_ai/realtime/__init__.py', 'false'),
         ('pydantic_ai_slim/pydantic_ai/common_tools/webfetch.py', 'false'),
-        ('pydantic_ai_slim/pydantic_ai/_ssrf.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/_ssrf.py', 'true'),
         ('pydantic_ai_slim/pydantic_ai/retries.py', 'false'),
         ('pydantic_ai_slim/pydantic_ai/new_module.py', 'true'),
         ('pydantic_evals/pydantic_evals/evaluators/llm_as_a_judge.py', 'false'),

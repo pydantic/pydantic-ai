@@ -97,8 +97,8 @@ at or above `media_threshold_bytes` (64 KiB by default) are externalized like st
   branches use, including the branches it left.
 - `PostgresConversationStore(pool, table='step_persistence')`, or with `connection=` in place of `pool`: tables `{table}_conv_records`,
   `{table}_conv_entries`, `{table}_conv_messages`, and `{table}_conv_branches`, which don't clash with `PostgresStepStore`'s, so the two
-  can share a prefix. Saves and deletes work as for SQLite. A save that continues from an entry a
-  concurrent delete is removing raises `ConversationConflict`; a message the delete is removing is written again.
+  can share a prefix. Saves and deletes work as for SQLite. A save, branch or fork that continues from
+  an entry a concurrent delete is removing raises `ConversationConflict`; a message the delete is removing is written again.
   On a pool, each write sets `READ COMMITTED` itself, so a race with another write raises `ConversationConflict` or
   succeeds even on a pool that defaults to a stricter isolation level, where it would fail with a serialization error.
 - `MongoConversationStore(client= or db_url=, database=...)`: collections `conversation_records`,
