@@ -53,6 +53,7 @@ async def test_google_request_settings(allow_model_requests: None):
     assert body['generationConfig'] == snapshot({'topK': 40.0, 'responseModalities': ['TEXT']})
     assert body['labels'] == snapshot({'team': 'analytics'})
     assert 'serviceTier' not in body
+    assert not _ROUTING_HEADERS.keys() & request.headers.keys()
     assert request.extensions['timeout'] == snapshot({'connect': 10.0, 'read': 10.0, 'write': 10.0, 'pool': 10.0})
     assert request.headers['x-extra'] == 'value'
 
