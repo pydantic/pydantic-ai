@@ -106,7 +106,10 @@ def recording_approver(asked: list[PermissionRequest]) -> Approver:
 
 
 def runtime(
-    tmp_path: Path, agent: Agent[None, str], plugins: Sequence[AgentCapability[None]] = ()
+    tmp_path: Path,
+    agent: Agent[None, str],
+    plugins: Sequence[AgentCapability[None]] = (),
+    settings: Settings | None = None,
 ) -> tuple[SessionRuntime[None, str], io.StringIO]:
     output = io.StringIO()
     shell = create_shell(
@@ -115,7 +118,7 @@ def runtime(
         plugins=plugins,
         usage_limits=None,
         console=Console(file=output, force_terminal=False, width=200),
-        settings=Settings(model=None, code_mode=False),
+        settings=settings or Settings(model=None, code_mode=False),
         store=None,
         builtin_plugins=(),
         project=ProjectSettings(),
@@ -871,7 +874,7 @@ async def test_full_or_a_glob_left_out_of_rule_files_lets_an_edit_run(
 
 async def test_a_session_no_one_can_be_asked_in_denies_a_rule_file_edit(tmp_path: Path, config_home: Path) -> None:
     agent = Agent(calling(write('AGENTS.md')), deps_type=type(None), capabilities=[FileSystem[None]()])
-    shell, output = runtime(tmp_path, agent)
+    shell, output = runtime(tmp_path, agent, settings=Settings(model=None, code_mode=False, rule_files=['*.md']))
     shell.send_input('/permissions auto')
     shell.send_input('add a rule')
     shell.send_input('/exit')
@@ -880,6 +883,17 @@ async def test_a_session_no_one_can_be_asked_in_denies_a_rule_file_edit(tmp_path
     said = re.sub(r'\x1b\[[0-9;]*m', '', output.getvalue())
     assert f'Tool said: {RULE_FILE_UNANSWERED.format(paths="AGENTS.md")}' in said
     assert not (tmp_path / 'AGENTS.md').exists()
+
+
+async def test_the_run_rule_files_setting_reaches_the_session(tmp_path: Path, config_home: Path) -> None:
+    """An edit of a file `run.rule_files` leaves out runs in `auto`, even with no one to ask."""
+    agent = Agent(calling(write('AGENTS.md')), deps_type=type(None), capabilities=[FileSystem[None]()])
+    shell, _ = runtime(tmp_path, agent, settings=Settings(model=None, code_mode=False, rule_files=['.agents/skills']))
+    shell.send_input('/permissions auto')
+    shell.send_input('add a rule')
+    shell.send_input('/exit')
+    assert await shell.run() == 'exit'
+    assert (tmp_path / 'AGENTS.md').read_text() == '{}'
 
 
 @pytest.mark.parametrize(
