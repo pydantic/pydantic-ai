@@ -82,6 +82,7 @@ class Status:
     """When the oldest queued input was entered; its wait shows in whole minutes once it reaches one."""
     _text_response: ModelResponse | None = field(default=None, init=False, repr=False)
     _streamed_text: bool = field(default=False, init=False, repr=False)
+    _seen_native_calls: set[str] = field(default_factory=set[str], init=False, repr=False)
     model: str = 'agent default'
     workspace: str = ''
     """The session's working directory; hidden while empty."""
@@ -150,6 +151,7 @@ class Status:
         self.last_text_at = None
         self._text_response = None
         self._streamed_text = False
+        self._seen_native_calls.clear()
 
     def restore_text_age(self, messages: Sequence[ModelMessage], *, keep_live: bool = True) -> None:
         """Restore from the last textual response's local receipt time, retaining an observed live delta time.
@@ -208,10 +210,12 @@ class Status:
             self.streamed_chars += len(part.args_as_json_str())
             self.activity = f'tool: {part.tool_name}'
         elif isinstance(part, NativeToolCallPart):
-            if isinstance(part.args, str):
-                self.streamed_chars += len(part.args)
-            elif part.args is not None:
-                self.streamed_chars += len(part.args_as_json_str())
+            if part.tool_call_id not in self._seen_native_calls:
+                self._seen_native_calls.add(part.tool_call_id)
+                if isinstance(part.args, str):
+                    self.streamed_chars += len(part.args)
+                elif part.args is not None:
+                    self.streamed_chars += len(part.args_as_json_str())
             self.activity = f'tool: {native_call(part).tool_name}'
 
     def observe(self, event: AgentStreamEvent) -> None:
@@ -227,6 +231,7 @@ class Status:
             elif isinstance(delta, ToolCallPartDelta) and isinstance(delta.args_delta, str):
                 self.streamed_chars += len(delta.args_delta)
         elif isinstance(event, FunctionToolCallEvent):
+            self._seen_native_calls.discard(event.part.tool_call_id)
             self.activity = f'running: {event.part.tool_name}'
         elif isinstance(event, FunctionToolResultEvent):
             self.activity = 'working'

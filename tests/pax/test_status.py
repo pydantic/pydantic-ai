@@ -32,6 +32,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
+    NativeToolSearchCallPart,
     TextPart,
     ToolCallPart,
     ToolCallPartDelta,
@@ -458,22 +459,15 @@ def test_native_tool_status_transitions() -> None:
     search = NativeToolCallPart('web_search', {'query': 'pydantic ai'}, 'ws1', provider_name='anthropic')
     status.observe(PartStartEvent(index=0, part=search))
     assert status.activity == 'tool: web_search (anthropic)'
-    expected_chars = len(search.args_as_json_str())
-    assert status.streamed_chars == expected_chars
-
-    delta = '{"extra":"1"}'
-    status.observe(PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta=delta)))
-    assert status.streamed_chars == expected_chars + len(delta)
+    assert status.streamed_chars == len(search.args_as_json_str())
 
     status.observe(PartEndEvent(index=0, part=search))
     assert status.activity == 'running: web_search (anthropic)'
-    assert status.streamed_chars == expected_chars + len(delta)
 
     status.observe(
         PartStartEvent(index=1, part=NativeToolReturnPart('web_search', [], 'ws1', provider_name='anthropic'))
     )
     assert status.activity == 'working'
-    assert status.streamed_chars == expected_chars + len(delta)
 
     mcp = NativeToolCallPart(
         'mcp_server:linear',
@@ -509,6 +503,27 @@ def test_native_tool_status_transitions() -> None:
     )
     assert partial_status.activity == 'tool: web_search (anthropic)'
     assert partial_status.streamed_chars == len(partial_args)
+
+    replaced_status = Status()
+    replaced_start = NativeToolSearchCallPart(args=None, tool_call_id='ts1', provider_name='anthropic')
+    replaced_status.observe(PartStartEvent(index=0, part=replaced_start))
+    assert replaced_status.activity == 'tool: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == 0
+
+    replaced_delta = '{"query":"weather"}'
+    replaced_status.observe(PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta=replaced_delta)))
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_final = NativeToolSearchCallPart(
+        args={'queries': ['weather']}, tool_call_id='ts1', provider_name='anthropic'
+    )
+    replaced_status.observe(PartStartEvent(index=0, part=replaced_final))
+    assert replaced_status.activity == 'tool: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_status.observe(PartEndEvent(index=0, part=replaced_final))
+    assert replaced_status.activity == 'running: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta)
 
     code = NativeToolCallPart('code_execution', {'code': 'print(1)'}, 'c1')
     status.observe(PartStartEvent(index=4, part=code))
