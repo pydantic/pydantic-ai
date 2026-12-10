@@ -159,7 +159,7 @@ def folder_lowered_paths() -> dict[str, Authority]:
 def run_folder_authority() -> Authority:
     """The `authority` the running session gives its folder's files; `'operator'` outside a session's run.
 
-    For a workspace made from the session's folder, such as a `/sandbox` copy of it, which takes the folder's trust.
+    For a workspace made from the session's folder, such as a `/workspace` copy of it, which takes the folder's trust.
     """
     folder = _FOLDER_AUTHORITY.get()
     return 'operator' if folder is None else folder[1]
@@ -1137,7 +1137,7 @@ class Session(Generic[DepsT, OutputT]):
         `None` gives the folder's files `'operator'` authority, for a host that decides that itself.
         """
         self.folder_trust: WorkspaceTrust | None = None
-        """The saved trust in `workspace` for what Pax derives from it, such as a `/sandbox` copy, when `trust` is `None`."""
+        """The saved trust in `workspace` for what Pax derives from it, such as a `/workspace` copy, when `trust` is `None`."""
         self.untrusted_paths: Callable[[], Sequence[str]] = lambda: ()
         """The `workspace.untrusted_paths` setting: paths, beside the defaults and git submodules, lowered to `'none'`."""
         self.global_instruction_files: Callable[[], Sequence[str]] = lambda: ()
