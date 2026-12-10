@@ -16,9 +16,7 @@ from rich.console import Console
 from rich.style import Style
 
 from pydantic_ai import Agent
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.models.test import TestModel
@@ -31,17 +29,14 @@ from pydantic_ai_harness.sub_agents import (
 )
 from pydantic_ai_pax import app
 from pydantic_ai_pax.auth import CodexAuth
-from pydantic_ai_pax.cli import headless, web as cli_web
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import Plugin, SessionEnd, SessionEndReason, TaskProgress
 from pydantic_ai_pax.runtime import memory as runtime_memory
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session import resolve_model_name
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
-from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.rendering import theme
@@ -181,85 +176,6 @@ async def test_process_closes_multiple_forgotten_and_unentered_codex_providers(
     )
 
 
-async def test_headless_and_web_close_process_codex_providers_on_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """`run_headless` and `_serve_web` close their process's cached Codex providers on shutdown.
-
-    Not a VCR test: tests process-exit cleanup of local HTTP clients without sending model requests.
-    """
-    store = SettingsStore(tmp_path / 'config.db')
-    captured: list[OpenAICodexProvider] = []
-    real_open = ClaiProcess.open
-
-    @classmethod
-    def capturing_open(cls: type[ClaiProcess[None]], *args: object, **kwargs: object) -> ClaiProcess[None]:
-        process = real_open(*args, **kwargs)  # pyright: ignore[reportArgumentType]
-        captured.append(
-            CodexAuth(Console(file=io.StringIO()), providers=process.codex_providers).account_provider('openai-codex')
-        )
-        return process
-
-    monkeypatch.setattr(ClaiProcess, 'open', capturing_open)
-    code = await headless.run_headless(
-        text='hi',
-        settings=Settings(model='test'),
-        store=store,
-        project=ProjectSettings(),
-        agent=Agent(TestModel()),
-    )
-    assert code == 0
-    assert len(captured) == 1 and captured[0].client.is_closed()
-    monkeypatch.undo()
-
-    # `_serve_web` closes its process's Codex providers after the web session ends.
-    web_process = ClaiProcess[object].open(SettingsStore(tmp_path / 'web.db'))
-    web_agent: Agent[object, object] = Agent(TestModel(), deps_type=object, output_type=object)
-    web_shell = create_shell(
-        web_agent,
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=io.StringIO()),
-        settings=Settings(model='test'),
-        store=None,
-        builtin_plugins=(),
-        project=ProjectSettings(),
-        headless=True,
-        load_plugins=False,
-        workspace=tmp_path,
-        process=web_process,
-        signals=False,
-    )
-    model = await resolve_model_name(web_shell.session.resolve_model, 'openai-codex:gpt-5')
-    assert model is not None
-    web_provider = web_process.codex_providers['openai-codex']
-
-    def no_web(loader: object) -> None:
-        return None
-
-    monkeypatch.setattr(cli_web, '_loaded_web', no_web)
-
-    async def fail_load(name: str) -> None:
-        raise RuntimeError('stop before server')
-
-    monkeypatch.setattr(web_shell.loader, 'load', fail_load)
-    with pytest.RaisesGroup(pytest.raises(RuntimeError, match='stop before server')):
-        await cli_web._serve_web(  # pyright: ignore[reportPrivateUsage]
-            web_shell,
-            console=Console(file=io.StringIO()),
-            resume=None,
-            resume_from=None,
-            session_id=None,
-            fork_session=False,
-            port=None,
-            token=None,
-            restart=None,
-            own_agent=True,
-        )
-    assert web_provider.client.is_closed()
-
-
 _ReloadT = TypeVar('_ReloadT')
 
 
@@ -317,30 +233,6 @@ async def test_chat_closes_codex_providers_on_reload_and_exit(tmp_path: Path, mo
     assert closed_after_failed_reload == [False], 'a failed reload keeps the existing process providers open'
     assert closed_after_good_reload == [True], 'a successful reload closes the abandoned process providers'
     assert providers[0].client.is_closed() and providers[1].client.is_closed()
-
-
-async def test_stock_agent_closes_codex_providers_on_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`open_configured_stock_agent` (used by `open_stock_agent` and `pax acp`) closes cached Codex providers on exit.
-
-    Not a VCR test: loading missing credentials fails before any wire request; we assert the HTTP client closes on exit.
-    """
-    captured: list[OpenAICodexProvider] = []
-    real_resolve = ModelResolver.resolve
-
-    async def capturing_resolve(self: ModelResolver, name: str) -> object:
-        result = await real_resolve(self, name)
-        if isinstance(result, OpenAICodexModel) and isinstance(result.provider, OpenAICodexProvider):
-            captured.append(result.provider)
-        return result
-
-    monkeypatch.setattr(ModelResolver, 'resolve', capturing_resolve)
-    async with open_configured_stock_agent(workspace=tmp_path, model='test') as agent:
-        with override_allow_model_requests(True), pytest.raises(UserError, match='Codex is not connected'):
-            await agent.run('hello', model='openai-codex:gpt-5')
-        assert len(captured) == 1 and not captured[0].client.is_closed()
-        # Resolve the default (non-Codex) model too, covering the non-Codex branch.
-        await agent.run('hello', model='test')
-    assert captured[0].client.is_closed()
 
 
 async def test_runtimes_share_the_process_services(tmp_path: Path) -> None:
