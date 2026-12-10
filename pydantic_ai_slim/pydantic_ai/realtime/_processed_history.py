@@ -83,10 +83,34 @@ class ProcessedHistory:
     def view(self, raw: Sequence[ModelMessage]) -> list[ModelMessage]:
         """`raw`, a history the core built, as the processors last left it: their output, then what they haven't seen.
 
-        A tool's result recorded after the response that called it was processed comes after the output, not right
-        after the call: until the processors run again, which put it back in place (see `start_run`).
+        A message recorded ahead of ones the processors saw (a tool's result, after the response that called it) goes
+        right after the message it follows, where the processors passed that one through, so a result still follows
+        its call. Where they rebuilt it, the message comes after their output, until they run again and put it in place
+        (see `start_run`).
         """
-        return [*self._latest.messages, *self._latest.unseen(raw)]
+        latest = self._latest
+        last_seen = max((index for index, message in enumerate(raw) if latest.covers_message(message)), default=-1)
+        positions = {id(message): index for index, message in enumerate(latest.messages)}
+        following: dict[int, list[ModelMessage]] = {}
+        after: list[ModelMessage] = []
+        anchor: int | None = None
+        for index, message in enumerate(raw):
+            if latest.covers_message(message):
+                anchor = positions.get(id(message))
+            elif index < last_seen and anchor is not None:
+                following.setdefault(anchor, []).append(message)
+            else:
+                after.append(message)
+        if not following:
+            return [*latest.messages, *after]
+        return [
+            *(
+                placed
+                for index, message in enumerate(latest.messages)
+                for placed in (message, *following.get(index, ()))
+            ),
+            *after,
+        ]
 
     def start_run(self, raw: list[ModelMessage]) -> ProcessingRun | None:
         """Start a run over the core's history `raw`, or return `None` if there's nothing new to process."""
@@ -124,6 +148,8 @@ class ProcessedHistory:
 
     def _swap(self, old: ModelMessage, new: ModelMessage | None) -> bool:
         in_base = self._base.covers_message(old)
+        # The latest run had `old` itself if the run before passed it through, or hadn't seen it.
+        latest_run_had_it = not in_base or any(message is old for message in self._base.messages)
         if in_base:
             self._base = self._base.swapped(old, new)
         latest = self._latest
@@ -132,7 +158,7 @@ class ProcessedHistory:
             return False
         passed_through = any(message is old for message in latest.messages)
         self._latest = latest.swapped(old, new)
-        if passed_through or in_base:
+        if passed_through or not latest_run_had_it:
             # Swapped in the output too; or, for a message an earlier run rebuilt, its version stands, as running every
             # run since again isn't worth a late change to one message (a cut, or retained audio evicted).
             return False

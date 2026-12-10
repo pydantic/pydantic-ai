@@ -13493,6 +13493,24 @@ def test_processed_history_reprocesses_a_message_recorded_ahead_of_processed_one
     assert run.messages == recorded
 
 
+def test_processed_history_puts_a_late_tool_result_after_its_passed_through_call() -> None:
+    """Until the processors run again, a tool's result recorded late follows its call, where they passed the call through.
+
+    So a history read meanwhile still has each result right after its call, as a standard run's history must.
+    """
+    seed, call, later = _request('seed'), _response('call'), _request('later')
+    history = ProcessedHistory([seed])
+    run = history.start_run([seed, call, later])
+    assert run is not None
+    summary = _request('summary')
+    history.finish_run(run, [seed, call, later, summary])
+
+    result = _request('result')
+    assert history.view([seed, call, result, later]) == [seed, call, result, later, summary]
+    reply = _response('reply')
+    assert history.view([seed, call, result, later, reply]) == [seed, call, result, later, summary, reply]
+
+
 def test_processed_history_takes_swaps_made_during_a_run() -> None:
     """A message swapped while the processors run is swapped in their output, or processed again if they rebuilt it."""
     seed, reply = _request('seed'), _response('reply')
@@ -13533,6 +13551,29 @@ def test_processed_history_leaves_a_message_an_earlier_run_rebuilt_as_it_made_it
     assert history.swapped(first, cut) is False
     assert history.view([seed, cut, second]) == [seed, rebuilt, second]
     assert history.start_run([seed, cut, second]) is None
+
+
+def test_processed_history_reruns_when_the_latest_run_rebuilt_what_the_run_before_passed_through() -> None:
+    """A late change to a message the latest run rebuilt runs it again, even if a run before passed the message through.
+
+    A processor that rewrites messages once they've aged (a sliding window, say) rebuilds them in a later run.
+    """
+    seed, first, second = _request('seed'), _response('first'), _response('second')
+    history = ProcessedHistory([seed])
+    run = history.start_run([seed, first])
+    assert run is not None
+    history.finish_run(run, run.messages)
+    run = history.start_run([seed, first, second])
+    assert run is not None
+    assert run.messages == [seed, first, second]
+    summary = _request('summary')
+    history.finish_run(run, [seed, summary, second])
+
+    cut = replace(first, state='interrupted')
+    assert history.swapped(first, cut) is True
+    run = history.start_run([seed, cut, second])
+    assert run is not None
+    assert run.messages == [seed, cut, second]
 
 
 def test_processed_history_follows_a_message_taken_out() -> None:

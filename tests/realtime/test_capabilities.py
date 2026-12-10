@@ -1393,12 +1393,9 @@ async def test_a_processors_copy_of_a_change_the_provider_later_refused_is_not_r
     assert isinstance(replayed[0], ModelResponse) and isinstance(replayed[1], ModelResponse)
     resent = replayed[2]
     assert isinstance(resent, ModelRequest) and len(replayed) == 3
-    assert resent.parts == [
-        UserPromptPart(
-            wrap(SYSTEM_TAG, '<pyai:context id="agent:mood">\nBe calm.\n</pyai:context>'),
-            timestamp=resent.parts[0].timestamp,
-        )
-    ]
+    (part,) = resent.parts
+    assert isinstance(part, UserPromptPart)
+    assert part.content == wrap(SYSTEM_TAG, '<pyai:context id="agent:mood">\nBe calm.\n</pyai:context>')
 
 
 async def test_a_processors_copy_of_an_instruction_change_is_still_the_change() -> None:
