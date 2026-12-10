@@ -64,7 +64,7 @@ from pydantic_ai._parts_manager import (
     tool_part_kinds,
     ui_visibility_stamps,
 )
-from pydantic_ai._tool_execution import last_response_index, process_tool_calls
+from pydantic_ai._tool_execution import last_response_index, pending_output, process_tool_calls
 from pydantic_ai._utils import (
     ScopedTask,
     aclose_if_supported,
@@ -109,7 +109,7 @@ from . import (
 )
 from ._appended_messages import AppendedMessages
 from ._cancel import RunCancellation
-from ._capability_loads import deferred_capability_ids, keep_loaded_state
+from ._capability_loads import deferred_capability_ids, keep_loaded_state, keep_lowered_instructions
 from ._capability_parts import has_capability_parts
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
@@ -133,6 +133,7 @@ from ._instructions import (
     loaded_part_capability_id,
     lowered_block_id,
     recorded_prefix,
+    restate_loaded_instructions,
     update_instruction_history,
     update_loaded_instruction_history,
     update_lowered_instruction_history,
@@ -253,6 +254,13 @@ or image output it comes from the text or image the model returns in the same re
 Under `'graceful'` and `'exhaustive'`, a structured output (`NativeOutput`/`PromptedOutput` text, or an
 image) returned alongside function tool calls does *not* end the run early: the function tools run and
 the run continues, so their results can inform the model's eventual output. Only `'early'` skips them.
+
+Under every strategy, an output tool result doesn't end the run while `'drain'` work in
+[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] runs or content is queued for the model: it's refused,
+and the model gives its output again once it has that work's result or content. Under `'graceful'` and
+`'exhaustive'` that includes work a function tool in the same response started; under `'early'` those tools run
+only if the output is refused or fails, as with any failed output. See
+[Output while work or messages are pending](../output.md#output-while-work-is-pending).
 
 The default changed from `'early'` to `'graceful'` in v2. Set `end_strategy='early'` to keep the v1
 behavior where the run ends the instant an output tool succeeds.
@@ -1265,9 +1273,9 @@ def _compaction_timestamp(holder: _messages.ModelMessage, step_request: _message
 
 
 def _is_empty_summary(part: _messages.CompactionPart) -> bool:
-    """Whether `part` stands for nothing: it has neither a summary nor a provider's encrypted content."""
+    """Whether `part` stands for nothing: it has neither a summary (or a truncation's note) nor encrypted content."""
     has_summary = bool(part.content and part.content.strip())
-    return not has_summary and not (part.provider_details and 'encrypted_content' in part.provider_details)
+    return not has_summary and not part.encrypted_content
 
 
 def _default_kept_from(
@@ -1307,18 +1315,23 @@ def _keep_capability_loads(
     Whichever capability compacted. Returns the compacted history with the records, and where its kept messages start
     now: the records go ahead of them, or, after a provider's compaction response and the requests following it, into
     them, which ends the kept tail after them.
+
+    The instructions of a load recorded again are stated with it, and the blocks below `'operator'` authority the
+    compaction dropped are stated after it: the step's own were recorded before the attempt compacted, so the request
+    would otherwise go without them (#16742).
     """
     messages = keep_loaded_state(
         original, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(run_context)
     )
-    if messages is compacted:
-        return compacted, kept_from
-    inserted = len(messages) - len(compacted)
-    index = next(
-        (index for index, (new, old) in enumerate(zip(messages, compacted)) if new is not old),
-        len(compacted),
-    )
-    return messages, (kept_from + inserted if index <= kept_from else index + inserted)
+    messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
+    if messages is not compacted:
+        inserted = len(messages) - len(compacted)
+        index = next(
+            (index for index, (new, old) in enumerate(zip(messages, compacted)) if new is not old),
+            len(compacted),
+        )
+        kept_from = kept_from + inserted if index <= kept_from else index + inserted
+    return restate_loaded_instructions(original, messages), kept_from
 
 
 def _latest_context_tokens(messages: Sequence[_messages.ModelMessage]) -> int | None:
@@ -1969,6 +1982,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             last_model_response,
             tool_call_results=tool_call_results,
             tool_call_metadata=deferred_tool_results.metadata or None,
+            tool_call_answered_by=deferred_tool_results.answered_by or None,
             user_prompt=self.user_prompt,
         )
 
@@ -5913,6 +5927,11 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     tool_call_results: dict[str, DeferredToolResult | Literal['skip']] | None = None
     tool_call_metadata: dict[str, dict[str, Any]] | None = None
     """Metadata for deferred tool calls, keyed by `tool_call_id`."""
+    tool_call_answered_by: dict[str, str] | None = field(default=None, kw_only=True)
+    """Who answered each deferred tool call, keyed by `tool_call_id`.
+
+    Keyword-only, so the positional parameters that predate it keep their positions.
+    """
     user_prompt: str | Sequence[_messages.UserContent] | None = None
     """Optional user prompt to include alongside tool call results.
 
@@ -6314,6 +6333,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                     tool_calls=self._unanswered(tool_calls),
                     tool_call_results=self.tool_call_results,
                     tool_call_metadata=self.tool_call_metadata,
+                    tool_call_answered_by=self.tool_call_answered_by,
                     final_result=final_result,
                     ctx=ctx,
                     output_parts=output_parts,
@@ -7136,6 +7156,13 @@ class _GraphOutputSubmitter(Generic[DepsT]):
             raise exceptions.UserError(f'Tool call {tool_call_id!r} already submitted an output with `submit_output`.')
         # Recorded before processing, so a concurrent second submission from the same call is refused too.
         submission = submissions[tool_call_id] = _output.OutputSubmission()
+        if (pending := await pending_output(self.ctx.deps, ctx)) is not None:
+            # Not processed, so an output function with side effects doesn't run for an output that isn't used.
+            # The tool returns as usual, and its return is replaced by the refusal.
+            submission.status = 'refused'
+            submission.refusal = pending.refusal(None)
+            submission.refused_for = pending.refused_for
+            return
 
         target = _output.output_submission_targets(self.ctx.deps.output_schema).get(tool_name)
         try:

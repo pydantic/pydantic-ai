@@ -4166,8 +4166,14 @@ async def test_load_capability_is_delivered_with_a_message_that_continues_the_ru
         [
             ['UserPromptPart', 'InstructionBaselinePart'],
             ['ToolCallPart', 'ToolCallPart'],
-            ['ToolReturnPart', 'ToolReturnPart'],
-            ['UserPromptPart', 'CapabilityLoadDeltaPart', 'ToolAvailabilityDeltaPart', 'InstructionDeltaPart'],
+            [
+                'ToolReturnPart',
+                'ToolReturnPart',
+                'UserPromptPart',
+                'CapabilityLoadDeltaPart',
+                'ToolAvailabilityDeltaPart',
+                'InstructionDeltaPart',
+            ],
             ['ToolCallPart'],
             ['ToolReturnPart'],
         ]

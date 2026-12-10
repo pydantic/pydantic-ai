@@ -44,6 +44,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/scripts/publish_pr_review_checks.py
+            .github/scripts/review_areas.py
             .github/scripts/pr_gates.py
             .github/scripts/check_api_compatibility.py
             .github/scripts/requirements.txt
@@ -246,6 +247,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/scripts/publish_pr_review_checks.py
+            .github/scripts/review_areas.py
             .github/scripts/pr_gates.py
             .github/scripts/check_api_compatibility.py
             .github/scripts/requirements.txt

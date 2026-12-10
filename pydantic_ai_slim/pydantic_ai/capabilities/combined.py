@@ -317,6 +317,12 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 return False
         return True
 
+    async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
+        for capability in self._dispatch:
+            if not await capability._refuses_output_while_pending(ctx):
+                return False
+        return True
+
     @property
     def _can_supply_model(self) -> bool:
         return any(not is_deferred(c) and c._can_supply_model for c in self._dispatch)
