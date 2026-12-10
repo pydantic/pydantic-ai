@@ -2934,7 +2934,7 @@ jobs:
           # a change reaches `pydantic-ai-pax` (on every `main` push that runs the matrix), and never on tags.
           # `test-pax-web` also follows its workflow, `pyproject.toml`, and `uv.lock`; it runs on tags.
           # A `pydantic-ai-harness`-only change runs `docs-only` exactly when it changes documentation.
-          # A `main` push that reuses the merge group's results runs `quality` and skips the rest.
+          # A `main` push that reuses the merge group's results skips the jobs gated on `reuse`.
           allowed-skips: >-
             ${{
               needs.classify.outputs.content_only == 'true'
