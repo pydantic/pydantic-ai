@@ -15,9 +15,10 @@ from pydantic_ai.capabilities import Capability
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import Model
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel, StreamFunctionDef
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai_harness.sub_agents import DelegationTasks, SubAgents, TaskControl
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.config import PluginSettings, Settings
@@ -27,6 +28,7 @@ from pydantic_ai_pax.models.model_options import effort_control
 from pydantic_ai_pax.models.model_settings import GLM_REASONING_EFFORTS
 from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.runtime.prompt_overrides import parse_prompt_overrides
+from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
 
@@ -914,3 +916,49 @@ async def test_stock_single_model_override_does_not_fall_back_to_session(tmp_pat
         assert attempts == ['anthropic:claude-opus-4-6']
     finally:
         await shell.close('exit')
+
+
+async def test_delegated_task_in_override_turn_keeps_session_selection_fallback() -> None:
+    # A one-model override naming a selection model: the parent step stays on that model (no fallback onto
+    # the rest of the selection), but a task it delegates inherits the model under a child id, where the
+    # override no longer marks the run, so the task keeps the selection's fallback (douwebot #17124).
+    attempts: list[tuple[str, str]] = []
+
+    async def stream_first(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        attempts.append(('first', _last_prompt_text(messages)))
+        yield 'first done'
+
+    async def stream_second(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        prompt = _last_prompt_text(messages)
+        attempts.append(('second', prompt))
+        if 'child task' in prompt:
+            raise ModelHTTPError(status_code=503, model_name='b:second', body='down')
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            yield 'parent done'
+        else:
+            yield {
+                0: DeltaToolCall(
+                    name='delegate_task',
+                    json_args='{"agent_name": "self", "task": "child task"}',
+                    tool_call_id='delegate',
+                )
+            }
+
+    handlers = {'a:first': stream_first, 'b:second': stream_second}
+    session = Session(create_stock_agent(TestModel()), deps=None)
+    session.resolve_model = lambda name: FunctionModel(stream_function=handlers[name], model_name=name)
+    session.expand_model = lambda name: ['a:first', 'b:second'] if name == 'chain:pair' else [name]
+    session.model = 'chain:pair'
+    session.plugins = (SubAgents[None](include_self=True, agent_folders=None, task_control=TaskControl()),)
+    async with DelegationTasks().opened() as session.delegations:
+        result = await session.prompt('delegate please', model='b:second')
+    assert result.output == 'parent done', result.output
+    assert attempts == [
+        ('second', 'delegate please'),
+        ('second', 'child task'),
+        ('first', 'child task'),
+        ('second', 'delegate please'),
+    ]
+    (record,) = session.delegations.records.values()
+    assert record.outcome == 'ok' and record.output == 'first done'
+    await session.close_models()

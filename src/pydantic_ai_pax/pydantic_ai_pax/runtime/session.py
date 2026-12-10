@@ -640,7 +640,7 @@ class SelectionFallback(ModelFallback[DepsT]):
     selection: frozenset[str]
     _ran_as: list[tuple[weakref.ref[Model], str]] = field(repr=False)
     """The models the selection's steps ran on, with the name each ran as, shared by every run of the agent."""
-    _judged_step: int | None = field(repr=False)
+    _judged_step: tuple[int, str | None] | None = field(repr=False)
     _on_selection: bool = field(repr=False)
 
     def __init__(self, *models: str) -> None:
@@ -670,17 +670,21 @@ class SelectionFallback(ModelFallback[DepsT]):
     ) -> ModelRequestContext:
         known = self._ran_as_name(request_context.model)
         name = request_context.model_id or known
-        if self._judged_step != ctx.run_step:
-            self._judged_step = ctx.run_step
+        # Keyed on the child too: a delegated task's steps restart at 1, so its first step must judge
+        # afresh instead of inheriting the parent step's verdict at the same run_step.
+        judged = (ctx.run_step, DelegationTasks.child_id())
+        if self._judged_step != judged:
+            self._judged_step = judged
             self._on_selection = name in self.selection and not self._parent_override(name)
+        if known is None and name is not None:
+            # Recorded even off-selection: a delegated task inherits this instance and is named by it.
+            self._ran_as[:] = [(ref, ran_as) for ref, ran_as in self._ran_as if ref() is not None]
+            self._ran_as.append((weakref.ref(_unwrapped(request_context.model)), name))
         if not self._on_selection or name is None:
             return request_context
         if request_context.model_id is None:
             # A model passed as an instance, as a delegated task inherits it: named so core skips it when moving on.
             request_context = replace(request_context, model_id=name)
-        if known is None:
-            self._ran_as[:] = [(ref, ran_as) for ref, ran_as in self._ran_as if ref() is not None]
-            self._ran_as.append((weakref.ref(_unwrapped(request_context.model)), name))
         return await super().prepare_model_request(ctx, request_context)
 
     async def on_model_request_error(
