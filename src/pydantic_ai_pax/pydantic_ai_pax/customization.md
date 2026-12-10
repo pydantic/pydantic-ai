@@ -771,7 +771,7 @@ ValueError.
 
 `/effort` shows the active effort and supported values.
 `/effort high` saves it for that model; `/effort reset` removes it. Remove custom parameters overriding effort via `/model settings` first. `/effort` and `/fast` run mid-turn.
-`$PROVIDER:MODEL[+EFFORT]` or bare `+EFFORT` applies to that turn only; the session model and saved settings stay unchanged; code spans are ignored; a prompt of only such words and no image is refused.
+`$PROVIDER:MODEL[+EFFORT]` or bare `+EFFORT` (first or last word, unless a `$MODEL` word is also present) applies to that turn only; the session model and saved settings stay unchanged; code spans are ignored; a prompt of only such words and no image is refused; a known provider's model word without usable credentials fails the turn.
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs

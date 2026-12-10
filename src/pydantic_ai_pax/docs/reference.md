@@ -1039,14 +1039,17 @@ control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
 model's next request.
 
 To override the model or effort for one turn without changing the session model or saved settings,
-include `$PROVIDER[@PROFILE]:MODEL`, `$chain:NAME`, `$MODEL+EFFORT`, or a bare `+EFFORT` anywhere
-in a prompt (interactive or headless). At most one model word and one effort word apply per
-prompt; the matched words are stripped from the text sent to the model, and in interactive mode a
-muted line notes which model and effort the turn ran on (headless turns print no notice). A word
-is treated as an override only when the model resolves through Pax's resolver and any effort is
-one of the target model's supported values; words inside code spans are ignored, and a prompt
-made only of override words (with no image) is refused. Everything else (such as `$PATH`, `$5`,
-`+1`, or extra override words) stays untouched in the prompt. Headless prompts need single
+include `$PROVIDER[@PROFILE]:MODEL`, `$chain:NAME`, `$MODEL+EFFORT`, or a bare `+EFFORT`
+in a prompt (interactive or headless); a bare `+EFFORT` counts only as the first or last word of
+the prompt unless a `$MODEL` word is also present. At most one model word and one effort word
+apply per prompt; the matched words are stripped from the text sent to the model, and in
+interactive mode a muted line notes which model and effort the turn ran on (headless turns print
+no notice). A word is treated as an override only when the model resolves through Pax's resolver
+and any effort is one of the target model's supported values; words inside code spans are ignored,
+and a prompt made only of override words (with no image) is refused. A `$PROVIDER:MODEL` word for
+a provider Pax knows whose credentials are missing or whose account is signed out fails the turn
+instead of passing through. Everything else (such as `$PATH`, `$5`, `+1`, or extra override words)
+stays untouched in the prompt. Headless prompts need single
 quotes: `pax -p '$anthropic:claude-opus-4-6 explain'`; double quotes let the shell expand
 `$anthropic` to an empty string, so the turn silently runs on the session model with
 `:claude-opus-4-6 explain` as the prompt.
