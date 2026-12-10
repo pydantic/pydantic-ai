@@ -793,9 +793,9 @@ job's image: on another one it never finds the key and downloads the whole envir
 Edit the variable under **Settings → Secrets and variables → Actions → Variables**. The next
 scheduled run reads the new value without a pull request.
 
-# Code owners review dependency, CI config and durable runtime changes
+# Code owners review dependency, CI config, durable runtime and agent instruction changes
 
-`.github/CODEOWNERS` owns three scopes:
+`.github/CODEOWNERS` owns four scopes:
 
 - **Dependency and build config**, owned by `@DouweM`, `@adtyavrdhn`, `@mpfaffenberger` and
   `@dsfaccini`: every `pyproject.toml` and `uv.lock`, `.pre-commit-config.yaml` and `Makefile`.
@@ -808,6 +808,11 @@ scheduled run reads the new value without a pull request.
   `SubAgents` code that runs a delegated agent run inside a durable unit. Other capabilities that
   use `@durable_operation` or check for durable execution stay outside this scope. `CODEOWNERS`
   lists the exact paths.
+- **Agent instructions and config**, owned by `@dsfaccini`: every `CLAUDE.md` and `AGENTS.md`, and
+  everything under `agent_docs/`, `.agents/`, `.claude/`, `.gemini/` and `.macroscope/`. These
+  lines follow the other scopes, so every such file requests `@dsfaccini`. A file inside another
+  scope keeps that scope's owners too: when you add an agent file to a scope `@dsfaccini` does not
+  own, add a line after these that names both, as the durable runtime's lines do.
 
 GitHub requests a review from the owners of each path a PR changes. That request is not a merge
 gate. The `main` ruleset has no `pull_request` rule, so it does not require code-owner review, and

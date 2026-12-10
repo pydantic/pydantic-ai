@@ -32,6 +32,19 @@ uv.lock                   @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
 /src/pydantic_ai_harness/pydantic_ai_harness/sub_agents/_capability.py  @DouweM @adtyavrdhn
 /src/pydantic_ai_harness/pydantic_ai_harness/sub_agents/_toolset.py     @DouweM @adtyavrdhn
 
+# Agent instructions and config, after the scopes above because the last matching pattern wins
+CLAUDE.md                 @dsfaccini
+AGENTS.md                 @dsfaccini
+/agent_docs/              @dsfaccini
+/.agents/                 @dsfaccini
+/.claude/                 @dsfaccini
+/.gemini/                 @dsfaccini
+/.macroscope/             @dsfaccini
+
+# Agent instructions inside a scope above that `@dsfaccini` does not own keep that scope's owners
+/pydantic_ai_slim/pydantic_ai/durable_exec/**/CLAUDE.md                @DouweM @adtyavrdhn @dsfaccini
+/pydantic_ai_slim/pydantic_ai/durable_exec/**/AGENTS.md                @DouweM @adtyavrdhn @dsfaccini
+
 # This file, after `/.github/` because the last matching pattern wins.
 # The durable owners review it too, so no PR drops them from a path unseen.
 /.github/CODEOWNERS       @DouweM @adtyavrdhn @dsfaccini
