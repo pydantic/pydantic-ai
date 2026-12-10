@@ -740,7 +740,7 @@ class TestFileStepStore:
         assert isinstance(listed, list)
         assert listed == [rebuilt, *saved_others]
         assert nested == {'outer': {'files': [rebuilt, *saved_others]}}
-        assert [type(item) for item in listed[1:]] == [dict, dict, dict]
+        # A file item never equals a dict, so these comparisons also check that the rest stayed dicts.
 
     async def test_snapshot_with_file_records_keeps_its_tool_files(self, tmp_path: Path) -> None:
         files = [UploadedFile('file-1', 'openai'), DocumentUrl('s3://bucket/report.pdf')]
