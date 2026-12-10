@@ -12,7 +12,6 @@ from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, n
 from contextvars import ContextVar
 from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
-from datetime import datetime
 from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path
@@ -43,23 +42,18 @@ from pydantic_ai.messages import (
     BinaryContent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
-    FunctionToolResultEvent,
     ModelMessage,
     ModelRequest,
-    ModelRequestPart,
     ModelResponse,
-    ToolResultEvent,
-    ToolReturnPart,
     UserContent,
     UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext, infer_model
-from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.tools import DeferredToolRequests
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
 from pydantic_ai_harness.step_persistence import (
@@ -96,7 +90,7 @@ from pydantic_ai_pax.runtime.pending_deferred import (
     PendingDeferred,
     PendingDeferredStore,
     pending_notice,
-    resolve_pending_deferred,
+    unanswered_deferred_results,
 )
 from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
@@ -1167,7 +1161,6 @@ class Session(Generic[DepsT, OutputT]):
         )
         self._pending_deferred: DeferredToolRequests | None = None
         self._tracking_deferred = False
-        self._awaiting_deferred = False
         self._auxiliary_usage: dict[str, AuxiliaryUsage] = {}
         self._auxiliary_lock = Lock()
         self.repl_states: ReplStates | None = (
@@ -2108,62 +2101,6 @@ class Session(Generic[DepsT, OutputT]):
         self._unsaved_turn = False
         self._messages = accepted
 
-    async def _context_model(self, models: Sequence[str]) -> Model:
-        """Model for resolving pending deferred requests before `agent.run` starts."""
-        if models:
-            resolved = await self._session_model(models[0])
-            return resolved if resolved is not None else infer_model(models[0])
-        if isinstance(self.agent.model, Model):
-            return self.agent.model
-        if isinstance(self.agent.model, str):
-            return infer_model(self.agent.model)
-        return TestModel()
-
-    async def _resolve_pending(
-        self,
-        pending: DeferredToolRequests,
-        *,
-        previous: Sequence[ModelMessage],
-        run_id: str,
-        capabilities: Sequence[AgentCapability[DepsT]],
-        models: Sequence[str],
-    ) -> DeferredToolResults:
-        ctx = RunContext(
-            deps=self.deps,
-            model=await self._context_model(models),
-            usage=RunUsage(),
-            messages=list(previous),
-            run_id=run_id,
-            conversation_id=self.summary.id,
-        )
-        all_capabilities = [*(agent_capabilities(self.agent) or ()), *capabilities]
-        return await resolve_pending_deferred(pending, all_capabilities, ctx, emit=self.on_stream_event)
-
-    async def _prepare_prompt_run(
-        self,
-        pending: DeferredToolRequests | None,
-        *,
-        text: str | None,
-        previous: Sequence[ModelMessage],
-        run_id: str,
-    ) -> tuple[
-        DeferredToolResults | None,
-        tuple[Sequence[str], str | None, list[AgentCapability[DepsT]], Literal['new'] | None] | None,
-    ]:
-        """Resolve pending deferred calls before persisting a new turn, leaving SQLite intact if cancelled."""
-        if pending is None:
-            return None, None
-        try:
-            models = await self._models()
-            run_model, capabilities, workspace = await self._bind_prompt(text, previous, models)
-            deferred_results = await self._resolve_pending(
-                pending, previous=previous, run_id=run_id, capabilities=capabilities, models=models
-            )
-        except get_cancelled_exc_class():
-            self._messages = interrupted_history(previous)
-            raise
-        return deferred_results, (models, run_model, capabilities, workspace)
-
     async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:
         """Execute the complete native agent loop, including tool calls."""
         if self._running:
@@ -2171,17 +2108,15 @@ class Session(Generic[DepsT, OutputT]):
         content = self._prompt_content(text, images)
         submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
         pending, self._pending_deferred = self._pending_deferred, None
+        deferred_results = unanswered_deferred_results(pending) if pending is not None and content is not None else None
         self._running = self._in_turn = True
         self._accepting_steering = True
         with session_context(self.summary.id), self._folder_authority():
             try:
                 previous = self._messages
                 run_id = str(uuid4())
-                deferred_results, prebound = await self._prepare_prompt_run(
-                    pending, text=text, previous=previous, run_id=run_id
-                )
-                if self.pending_deferred_store is not None:
-                    await self.pending_deferred_store.delete(self.summary.id)
+                if pending is None or content is not None:
+                    await self._clear_pending_deferred()
                 await self._save_running_turn(
                     run_id=run_id, text=text, previous=previous, submitted=() if deferred_results else submitted
                 )
@@ -2193,11 +2128,9 @@ class Session(Generic[DepsT, OutputT]):
                         # The first save titles a new conversation. Inside the handlers below, so a
                         # failed or cancelled observer still finalizes the `running` head saved above.
                         await self._publish()
-                        models, run_model, capabilities, workspace = (
-                            prebound if prebound is not None else await self._bind_models_and_prompt(text, previous)
-                        )
+                        models = await self._models()
+                        run_model, capabilities, workspace = await self._bind_prompt(text, previous, models)
                         self._tracking_deferred = True
-                        self._awaiting_deferred = False
                         result = await self.agent.run(
                             content,
                             deps=self.deps,
@@ -2218,6 +2151,7 @@ class Session(Generic[DepsT, OutputT]):
                         )
                         self._accepting_steering = False
                         self._messages = result.all_messages()
+                        await self._clear_pending_deferred()
                         await self._save_completed_turn()
                         return result
                     except get_cancelled_exc_class() as cancelled:
@@ -2243,7 +2177,7 @@ class Session(Generic[DepsT, OutputT]):
                             await self._save_turn(outcome='failed')
                         raise
             finally:
-                self._tracking_deferred = self._awaiting_deferred = False
+                self._tracking_deferred = False
                 self._accepting_steering = False
                 self.unread_steering = self._unread_steering()
                 self._run_context = self._last_context = None
@@ -2252,13 +2186,6 @@ class Session(Generic[DepsT, OutputT]):
                 await self._end_turn_models()
                 # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
                 release_freed_memory_soon()
-
-    async def _bind_models_and_prompt(
-        self, text: str | None, previous: Sequence[ModelMessage]
-    ) -> tuple[Sequence[str], str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
-        models = await self._models()
-        run_model, capabilities, workspace = await self._bind_prompt(text, previous, models)
-        return models, run_model, capabilities, workspace
 
     async def _clear_pending_deferred(self) -> None:
         if self.pending_deferred_store is not None:
@@ -2319,7 +2246,6 @@ class Session(Generic[DepsT, OutputT]):
         `on_usage` hears of each new response, `on_context_usage` of the context size, `on_stream_event` of each event.
         """
         reported: ModelResponse | None = None
-        tracker = _StepDeferredTracker()
         async for event in events:
             latest = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
             if self.on_usage is not None and latest is not None and latest is not reported:
@@ -2328,81 +2254,19 @@ class Session(Generic[DepsT, OutputT]):
             if self.on_context_usage is not None:
                 _report_context_usage(ctx.messages, self.on_context_usage)
             if self._tracking_deferred and self.pending_deferred_store is not None:
-                await self._record_deferred(ctx, event, latest, tracker)
+                await self._record_deferred(ctx, event)
             if self.on_stream_event is not None:
                 await self.on_stream_event(event)
             yield event
         self._accepting_steering = False
         self._run_context = None
 
-    async def _record_deferred(
-        self,
-        ctx: RunContext[DepsT],
-        event: AgentStreamEvent,
-        latest: ModelResponse | None,
-        tracker: '_StepDeferredTracker',
-    ) -> None:
-        """Checkpoint pending deferred requests (with completed sibling returns) and clear them once answered."""
+    async def _record_deferred(self, ctx: RunContext[DepsT], event: AgentStreamEvent) -> None:
+        """Checkpoint pending deferred requests at `DeferredToolRequestsEvent` and clear them once answered."""
         assert self.pending_deferred_store is not None
-        tracker.advance(latest, ctx.messages)
-        if isinstance(event, ToolResultEvent):
-            tracker.record_result(event)
-        elif isinstance(event, DeferredToolRequestsEvent) and ctx.run_id is not None:
-            self._awaiting_deferred = True
-            pause_messages = tracker.pause_messages(ctx.messages, run_id=ctx.run_id, conversation_id=self.summary.id)
+        if isinstance(event, DeferredToolRequestsEvent) and ctx.run_id is not None:
             await self.pending_deferred_store.save(
-                self.summary.id, run_id=ctx.run_id, requests=event.requests, messages=pause_messages
+                self.summary.id, run_id=ctx.run_id, requests=event.requests, messages=ctx.messages
             )
         elif isinstance(event, DeferredToolResultsEvent):
-            self._awaiting_deferred = False
             await self.pending_deferred_store.delete(self.summary.id)
-
-
-class _StepDeferredTracker:
-    """Collects completed sibling tool returns for the current model response before a deferred pause."""
-
-    def __init__(self) -> None:
-        self._response_key: tuple[int, tuple[str, ...], datetime] | None = None
-        self._call_ids: set[str] = set()
-        self._seen_ids: set[str] = set()
-        self._parts: list[ModelRequestPart] = []
-
-    def advance(self, latest: ModelResponse | None, messages: Sequence[ModelMessage]) -> None:
-        if latest is None:
-            return
-        index = next((i for i in range(len(messages) - 1, -1, -1) if messages[i] is latest), len(messages))
-        key = (index, tuple(call.tool_call_id for call in latest.tool_calls), latest.timestamp)
-        if key == self._response_key:
-            return
-        self._response_key = key
-        self._parts.clear()
-        self._call_ids = {call.tool_call_id for call in latest.tool_calls}
-        self._seen_ids = _returned_ids_after(messages, index)
-
-    def record_result(self, event: ToolResultEvent) -> None:
-        call_id = event.tool_call_id
-        if call_id not in self._call_ids or call_id in self._seen_ids:
-            return
-        self._seen_ids.add(call_id)
-        self._parts.append(event.part)
-        if isinstance(event, FunctionToolResultEvent) and event.content is not None:
-            self._parts.append(UserPromptPart(event.content))
-
-    def pause_messages(
-        self, messages: Sequence[ModelMessage], *, run_id: str, conversation_id: str
-    ) -> list[ModelMessage]:
-        captured = list(messages)
-        if self._parts:
-            captured.append(ModelRequest(parts=list(self._parts), run_id=run_id, conversation_id=conversation_id))
-        return captured
-
-
-def _returned_ids_after(messages: Sequence[ModelMessage], index: int) -> set[str]:
-    """Tool call IDs already returned in requests following `messages[index]`."""
-    return {
-        part.tool_call_id
-        for message in messages[index + 1 :]
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    }

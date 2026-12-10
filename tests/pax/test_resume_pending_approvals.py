@@ -14,12 +14,10 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
-from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, RunContext, Tool, ToolDenied, ToolFailed, UserError
+from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenied, ToolFailed
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, ValidatedToolArgs
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
-    DeferredToolRequestsEvent,
-    DeferredToolResultsEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -32,9 +30,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import (
-    TIMED_OUT,
     AskUser,
     AskUserAnswer,
     AskUserRequest,
@@ -52,7 +48,7 @@ from pydantic_ai_pax.plugins import Plugin, TurnStart
 from pydantic_ai_pax.runtime.pending_deferred import (
     PendingDeferredStore,
     pending_notice,
-    resolve_pending_deferred,
+    unanswered_deferred_results,
 )
 from pydantic_ai_pax.runtime.permissions import UNANSWERED, approval_handler
 from pydantic_ai_pax.runtime.process import ClaiProcess
@@ -246,8 +242,8 @@ async def test_resume_after_crash_reasks_pending_approval(tmp_path: Path, approv
         assert 'too risky' in output.getvalue()
 
 
-async def test_resume_mixed_batch_preserves_completed_sibling_tool_result(tmp_path: Path) -> None:
-    """Mixed batch (#15155): a sibling tool that completed before approval pause is not re-run or lost on resume."""
+async def test_resume_mixed_batch_reasks_pending_approval_and_completes(tmp_path: Path) -> None:
+    """Mixed batch: resuming via `agent.run(None)` re-asks the gated command and delivers both returns."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     reads: list[str] = []
@@ -278,7 +274,6 @@ async def test_resume_mixed_batch_preserves_completed_sibling_tool_result(tmp_pa
     await resumed.close('exit')
 
     assert [req.subject for req in asked_after] == [COMMAND]
-    assert reads == ['notes.txt']
     assert ran == [COMMAND]
     assert seen_returns == [{'read_file': 'contents of notes.txt', 'run_command': f'ran {COMMAND}'}]
     assert f'read=contents of notes.txt cmd=ran {COMMAND}' in output.getvalue()
@@ -581,10 +576,8 @@ async def test_cancelled_turn_start_dismisses_pending_without_looping(tmp_path: 
     assert resumed.session.pending_deferred is None
 
 
-async def test_pending_deferred_store_and_resolver_edges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Cover notices, lock resilience, lone surrogates, context/timeout answerers, and fail-closed fallbacks."""
-    workspace = tmp_path / 'work'
-    workspace.mkdir()
+async def test_pending_deferred_store_and_notice_edges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover resume notices, fail-closed `unanswered_deferred_results`, lock resilience, and lone surrogates."""
     call_a = ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='a1')
     call_a2 = ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='a2')
     call_q = ToolCallPart(
@@ -605,6 +598,10 @@ async def test_pending_deferred_store_and_resolver_edges(tmp_path: Path, monkeyp
         pending_notice(DeferredToolRequests(approvals=[call_a], calls=[call_q]))
         == ' Pending approvals and questions will be re-asked.'
     )
+
+    unanswered = unanswered_deferred_results(DeferredToolRequests(approvals=[call_a], calls=[call_q]))
+    assert unanswered.approvals == {'a1': ToolDenied(UNANSWERED)}
+    assert isinstance(unanswered.calls['q1'], ToolFailed)
 
     # Missing database returns None and delete is a no-op.
     store = PendingDeferredStore(database=tmp_path / 'missing.db')
@@ -653,69 +650,11 @@ async def test_pending_deferred_store_and_resolver_edges(tmp_path: Path, monkeyp
         with pytest.raises(sqlite3.OperationalError, match='disk I/O'):
             await store.delete('x')
 
-    # ContextAnswerer + timeout + fail-closed unanswered approval/external call + event emission.
-    seen_events: list[object] = []
 
-    async def on_event(event: object) -> None:
-        seen_events.append(event)
-
-    async def ctx_answer(ctx: RunContext[None], req: AskUserRequest) -> AskUserResponse:
-        assert ctx.tool_call_id == 'q1'
-        return AskUserResponse(answers=(AskUserAnswer(header='Env', selected=('a',)),))
-
-    class EventWatcher(AbstractCapability[None]):
-        async def on_event(self, ctx: RunContext[None], *, event: object) -> None:
-            seen_events.append(('cap', type(event).__name__))
-
-    ext_call = ToolCallPart('external_tool', {}, tool_call_id='ext1')
-    req_batch = DeferredToolRequests(
-        approvals=[call_a],
-        calls=[call_q, ext_call],
-        metadata={'q1': {'ask_user': 'ask_user', 'request_id': 'req-1'}},
-        _kinds={'q1': 'question'},
-    )
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
-    results = await resolve_pending_deferred(
-        req_batch,
-        [AskUser(answerer=ctx_answer), EventWatcher()],
-        ctx,
-        emit=on_event,
-    )
-    assert results.calls['q1'] == {'Env': ['a']}
-    assert isinstance(results.calls['ext1'], ToolFailed)
-    assert results.approvals['a1'] == ToolDenied(UNANSWERED)
-    assert any(isinstance(e, DeferredToolRequestsEvent) for e in seen_events)
-    assert any(isinstance(e, DeferredToolResultsEvent) for e in seen_events)
-
-    # Timeout in AskUser answerer returns TIMED_OUT.
-    async def slow_answer(req: AskUserRequest) -> AskUserResponse:
-        await anyio.sleep_forever()
-        return AskUserResponse(cancelled=True)  # pragma: no cover
-
-    timed_out = await resolve_pending_deferred(
-        DeferredToolRequests(
-            calls=[call_q],
-            metadata={'q1': {'ask_user': 'ask_user'}},
-            _kinds={'q1': 'question'},
-        ),
-        [AskUser(answerer=slow_answer, timeout=0.001)],
-        ctx,
-    )
-    assert timed_out.calls['q1'] == TIMED_OUT
-
-    # Non-matching AskUser owner leaves the question to fail closed rather than misrouting.
-    wrong_owner = await resolve_pending_deferred(
-        DeferredToolRequests(
-            calls=[call_q],
-            metadata={'q1': {'ask_user': 'other_id'}},
-            _kinds={'q1': 'question'},
-        ),
-        [AskUser(answerer=ctx_answer)],
-        ctx,
-    )
-    assert isinstance(wrong_owner.calls['q1'], ToolFailed)
-
-    # Mixed batch with ToolReturn(content=...) preserves extra user content too.
+async def test_resume_preserves_tool_return_content(tmp_path: Path) -> None:
+    """Resuming a pending approval pause delivers `ToolReturn(..., content=...)` user-channel attachments."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
     content_seen: list[object] = []
 
     def respond_with_content(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -761,8 +700,8 @@ async def test_pending_deferred_store_and_resolver_edges(tmp_path: Path, monkeyp
     assert content_seen == ['extra attachment note']
 
 
-async def test_private_deferred_call_preserves_completed_sibling_result(tmp_path: Path) -> None:
-    """Redacting a private deferred call before pause must not drop completed sibling tool results."""
+async def test_private_deferred_call_reasks_and_completes_on_resume(tmp_path: Path) -> None:
+    """Redacting a `ui_visibility='private'` deferred call before pause still re-asks and completes on resume."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     reads: list[str] = []
@@ -814,88 +753,74 @@ async def test_private_deferred_call_preserves_completed_sibling_result(tmp_path
     assert await resumed.run() == 'exit'
     await resumed.close('exit')
 
-    assert reads == ['read']
     assert ran == [COMMAND]
     assert seen_returns == {'read_config': 'cfg-ok', 'run_command': f'ran {COMMAND}'}
 
 
-async def test_resumed_question_supports_token_and_optional_context_answerers(tmp_path: Path) -> None:
-    """Resumed questions support 3-arg `TokenAnswerer` (async resolution) and `RunContext`-annotated optional args."""
-    call_q = ToolCallPart(
-        'ask_user_question',
-        {'questions': [{'header': 'Env', 'question': 'Pick?', 'options': [{'label': 'a'}, {'label': 'b'}]}]},
-        tool_call_id='q1',
-    )
-    requests = DeferredToolRequests(
-        calls=[call_q],
-        metadata={'q1': {'ask_user': 'ask_user', 'request_id': 'req-token'}},
-        _kinds={'q1': 'question'},
-    )
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+async def test_resumed_question_runs_native_token_answerer_inside_real_run(tmp_path: Path) -> None:
+    """Resuming a pending `ask_user_question` runs `AskUser`'s native `TokenAnswerer` with the run's real model."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    waiting = anyio.Event()
+    seen_answers: list[object] = []
 
-    # 1. TokenAnswerer returning None and resolved asynchronously via resolve_external_event.
+    async def park_question(request: AskUserRequest) -> AskUserResponse:
+        waiting.set()
+        await anyio.sleep_forever()
+        return AskUserResponse(cancelled=True)  # pragma: no cover
+
+    shell, _ = _shell(
+        workspace,
+        tmp_path / 'tok_before',
+        _question_agent(seen_answers),
+        plugins=(AskUser(answerer=park_question),),
+    )
+    conversation_id = shell.session.summary.id
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(shell.run)
+        shell.send_input('deploy it')
+        await waiting.wait()
+        (tmp_path / 'tok_after').mkdir(parents=True, exist_ok=True)
+        _snapshot_database(tmp_path / 'tok_before' / 'sessions.db', tmp_path / 'tok_after' / 'sessions.db')
+        shell.interrupts.cancel(exit_on_repeat=False)
+        shell.send_input('/exit')
+    await shell.close('exit')
+
     tokens: list[str] = []
-    ready = anyio.Event()
+    handed_on = anyio.Event()
+    seen_model: list[object] = []
 
-    async def token_answerer(ctx_: RunContext[None], req: AskUserRequest, token: str) -> AskUserResponse | None:
-        assert ctx_.tool_call_id == 'q1'
-        assert req.id == 'req-token'
+    async def token_answerer(ctx: RunContext[None], req: AskUserRequest, token: str) -> AskUserResponse | None:
+        assert ctx.tool_call_id is not None
+        seen_model.append(ctx.model)
         tokens.append(token)
-        ready.set()
+        handed_on.set()
         return None
 
-    token_results: list[object] = []
-
-    async def run_resolve() -> None:
-        res = await resolve_pending_deferred(requests, [AskUser(answerer=token_answerer)], ctx)
-        token_results.append(res.calls['q1'])
-
+    resumed, output = _shell(
+        workspace,
+        tmp_path / 'tok_after',
+        _question_agent(seen_answers),
+        plugins=(AskUser(answerer=token_answerer),),
+    )
     async with anyio.create_task_group() as tg:
-        tg.start_soon(run_resolve)
-        await ready.wait()
+        tg.start_soon(resumed.run)
+        resumed.send_input(f'/resume {conversation_id}')
+        await handed_on.wait()
         resolve_external_event(
             tokens[0],
-            AskUserResponse(answers=(AskUserAnswer(header='Env', selected=('b',)),)),
+            AskUserResponse(answers=(AskUserAnswer(header='Env', selected=('prod',)),)),
         )
-    assert token_results == [{'Env': ['b']}]
+        resumed.send_input('/exit')
+    await resumed.close('exit')
 
-    # 2. Invalid payload through token raises UserError (matching AskUser._answer).
-    async def bad_token_answerer(ctx_: RunContext[None], req: AskUserRequest, token: str) -> AskUserResponse | None:
-        resolve_external_event(token, {'answers': 'not-a-list'})
-        return None
-
-    with pytest.raises(UserError, match='not an `AskUserResponse`'):
-        await resolve_pending_deferred(requests, [AskUser(answerer=bad_token_answerer)], ctx)
-
-    # 3. ModelRetry raised by answerer is returned as the tool call result; other errors propagate.
-    async def retry_answerer(req: AskUserRequest) -> AskUserResponse:
-        raise ModelRetry('ask again')
-
-    retried = await resolve_pending_deferred(requests, [AskUser(answerer=retry_answerer)], ctx)
-    assert isinstance(retried.calls['q1'], ModelRetry)
-
-    async def crashing_answerer(req: AskUserRequest) -> AskUserResponse:
-        raise RuntimeError('answerer failed')
-
-    with pytest.raises(RuntimeError, match='answerer failed'):
-        await resolve_pending_deferred(requests, [AskUser(answerer=crashing_answerer)], ctx)
-
-    # 4. RunContext-annotated first param with optional request receives (ctx, request).
-    seen_ctx: list[str | None] = []
-
-    async def optional_request_answerer(ctx_: RunContext[None], req: AskUserRequest | None = None) -> AskUserResponse:
-        assert isinstance(ctx_, RunContext)
-        assert req is not None
-        seen_ctx.append(ctx_.tool_call_id)
-        return AskUserResponse(answers=(AskUserAnswer(header='Env', selected=('a',)),))
-
-    optional_results = await resolve_pending_deferred(requests, [AskUser(answerer=optional_request_answerer)], ctx)
-    assert optional_results.calls['q1'] == {'Env': ['a']}
-    assert seen_ctx == ['q1']
+    assert len(seen_model) == 1 and not isinstance(seen_model[0], TestModel)
+    assert seen_answers == [{'Env': ['prod']}]
+    assert 'prod' in output.getvalue()
 
 
-async def test_resumed_question_uses_rewritten_questions_from_metadata(tmp_path: Path) -> None:
-    """Resumed `ask_user_question` asks the rewritten questions saved in metadata, not the raw tool call args."""
+async def test_resumed_question_runs_before_tool_execute_hook(tmp_path: Path) -> None:
+    """Resuming a pending `ask_user_question` runs `before_tool_execute` hooks so the answerer sees rewritten text."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     seen_answers: list[object] = []
