@@ -281,10 +281,17 @@ async def test_delete_removes_run_data_but_not_other_conversations(tmp_path: Pat
     first = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])
     second = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])
     steps = SqliteStepStore(database=store.database)
-    shared = ModelRequest(parts=[UserPromptPart('shared instructions')])
+    shared_instructions = 'Shared system instructions. ' * 100
+    unique_instructions = 'First conversation only instructions. ' * 100
+    shared = ModelRequest(parts=[UserPromptPart('shared instructions')], instructions=shared_instructions)
     histories: dict[str, list[ModelMessage]] = {}
     for record in (first, second):
-        histories[record.id] = [shared, ModelResponse(parts=[TextPart(f'only in {record.id}')])]
+        extra = (
+            [ModelRequest(parts=[UserPromptPart('only first')], instructions=unique_instructions)]
+            if record.id == first.id
+            else []
+        )
+        histories[record.id] = [shared, *extra, ModelResponse(parts=[TextPart(f'only in {record.id}')])]
         await steps.register_run(RunRecord(run_id=record.id, conversation_id=record.id))
         await steps.append_event(StepEvent(run_id=record.id, kind='run_started', step_index=0))
         await steps.save_snapshot(ContinuableSnapshot(run_id=record.id, step_index=0, messages=histories[record.id]))
@@ -295,12 +302,22 @@ async def test_delete_removes_run_data_but_not_other_conversations(tmp_path: Pat
     kept = await steps.latest_snapshot(run_id=second.id)
     assert kept is not None
     assert kept.messages == histories[second.id]
-    # The deleted conversation's messages go with it; the one both stored stays for the other.
+    # The deleted conversation's messages and unique instructions go with it; shared ones stay for the other.
     with closing(sqlite3.connect(store.database)) as conn:
         stored = [row[0] for row in conn.execute('SELECT message FROM snapshot_messages')]
+        stored_insts = [row[0] for row in conn.execute('SELECT instructions FROM snapshot_instructions')]
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert len(stored) == 2
     assert not any(f'only in {first.id}' in message for message in stored)
+    assert len(stored_insts) == 1
+    assert 'First conversation only' not in stored_insts[0]
+    assert 'media' not in tables
     assert len(await store.listing()) == 1
+    # Deleting the last conversation referencing the shared instructions removes them too.
+    await store.delete(source=second)
+    with closing(sqlite3.connect(store.database)) as conn:
+        assert conn.execute('SELECT COUNT(*) FROM snapshot_instructions').fetchone()[0] == 0
+        assert conn.execute('SELECT COUNT(*) FROM snapshot_message_instructions').fetchone()[0] == 0
 
 
 async def test_stale_naming_usage_is_still_accounted(tmp_path: Path) -> None:
