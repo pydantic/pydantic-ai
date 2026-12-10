@@ -162,7 +162,6 @@ from pydantic_ai_pax.ui.menus.theme_picker import theme_command
 from pydantic_ai_pax.ui.menus.update_menu import update_menu
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.input_history import input_history
-from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptRewind
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
@@ -1435,7 +1434,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Capture only after an explicit action; the editor remains the sole input reader."""
         if self.editor is None:
             raise ValueError('Key testing needs the terminal composer.')
-        self.editor.key_test = KeyTest()
+        self.editor.calibration.start()
 
     async def input_command(self, args: list[str]) -> str:
         """Open setup, or explicitly start safe key capture after the command releases the screen."""
@@ -1841,9 +1840,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.status.status_segments = tuple(self.loader.status_segments())
 
     def _live_segment(self) -> str:
-        """How many sessions are live in this Pax, shown in the terminal once the browser opened others."""
-        live = len(self.process.live.listing())
-        return f'{live} live' if self.terminal is not None and live > 1 else ''
+        """How many sessions are live in this Pax, and how many other ones wait on the user."""
+        sessions = self.process.live.listing()
+        if self.terminal is None or len(sessions) <= 1:
+            return ''
+        waiting = sum(session.id != self.live_session.id and session.waiting_for is not None for session in sessions)
+        return f'{len(sessions)} live · {waiting} waiting' if waiting else f'{len(sessions)} live'
 
     async def _rewind(self) -> None:
         assert self.editor is not None

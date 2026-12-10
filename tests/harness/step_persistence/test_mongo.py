@@ -9,6 +9,7 @@ The store uses only the async collection surface `mongomock-motor` provides
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import UTC, datetime, timedelta, timezone
 
@@ -334,7 +335,14 @@ class TestMongoStepStoreProtocol:
         await store.register_run(RunRecord(run_id='r1'))
         msgs: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='x')])]
         await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=msgs))
+        saved_doc = await client['t']['snapshots'].find_one({'run_id': 'r1'})
+        assert saved_doc is not None
         await client['t']['snapshots'].update_one({'run_id': 'r1'}, {'$set': {'timestamp': 123}})
+        with pytest.raises(ValueError, match='snapshot document has wrong types'):
+            await store.latest_snapshot(run_id='r1')
+        await client['t']['snapshots'].update_one(
+            {'run_id': 'r1'}, {'$set': {'timestamp': saved_doc['timestamp'], 'messages': 123}}
+        )
         with pytest.raises(ValueError, match='snapshot document has wrong types'):
             await store.latest_snapshot(run_id='r1')
 
@@ -669,3 +677,59 @@ class TestMongoStepStoreStoresEachMessageOnce:
             await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=step, messages=history))
 
         assert [s.messages for s in await store.list_snapshots(run_id='r1')] == histories
+
+    async def test_repeated_instructions_are_stored_once_outside_media_and_verified(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = _mock_client()
+        store = MongoStepStore(client=client, database='t')
+        instructions = 'Follow the rules. ' * 500
+        history: list[ModelMessage] = []
+        for turn in range(20):
+            history += [
+                ModelRequest(parts=[UserPromptPart(content=f'question {turn}')], instructions=instructions),
+                ModelResponse(parts=[TextPart(content=f'answer {turn}')]),
+            ]
+        history.append(ModelRequest(parts=[UserPromptPart(content='short')], instructions='Be brief.'))
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
+
+        # Messages and instructions live in separate collections; nothing written to `media`.
+        assert await client['t']['snapshot_messages'].count_documents({}) == len(history)
+        assert await client['t']['snapshot_instructions'].count_documents({}) == 1
+        assert await client['t']['media'].count_documents({}) == 0
+        snap = await store.latest_snapshot(run_id='r1')
+        assert snap is not None
+        assert snap.messages == history
+        assert [s.messages for s in await store.list_snapshots(run_id='r1')] == [history]
+
+        # Tampering with the stored instructions document fails the SHA-256 digest check.
+        await client['t']['snapshot_instructions'].update_many(
+            {},
+            {'$set': {'instructions': json.dumps('Tampered instructions.')}},
+        )
+        with pytest.raises(ValueError, match='digest mismatch'):
+            await store.latest_snapshot(run_id='r1')
+        with caplog.at_level(logging.WARNING):
+            assert await store.list_snapshots(run_id='r1') == []
+        assert any('unparsable' in record.message for record in caplog.records)
+
+        # Non-string instruction document is treated as missing.
+        await client['t']['snapshot_instructions'].update_many({}, {'$set': {'instructions': 42}})
+        with pytest.raises(ValueError, match='missing stored instructions'):
+            await store.latest_snapshot(run_id='r1')
+
+    async def test_corrupt_refs_document_skips_only_that_snapshot_in_list(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = _mock_client()
+        store = MongoStepStore(client=client, database='t', media_store=None)
+        good = growing_histories(1)[0]
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=good))
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=good))
+        await client['t']['snapshots'].update_one({'run_id': 'r1', 'step_index': 0}, {'$set': {'messages': '{corrupt'}})
+
+        with caplog.at_level(logging.WARNING):
+            listed = await store.list_snapshots(run_id='r1')
+        assert [s.step_index for s in listed] == [1]
+        assert [s.messages for s in listed] == [good]
+        assert any('unparsable' in record.message for record in caplog.records)

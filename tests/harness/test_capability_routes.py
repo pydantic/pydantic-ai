@@ -25,7 +25,7 @@ from _pytest.mark import ParameterSet
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, PrepareTools
-from pydantic_ai.messages import CapabilitySource, ModelMessagesTypeAdapter
+from pydantic_ai.messages import CapabilitySource, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import BackgroundTools, CodeMode, SubAgent, SubAgents, ToolBridge
@@ -153,9 +153,15 @@ async def _through(
         agent = Agent(script.model, deps_type=type(None), capabilities=[*capabilities, observer])
         protocol: Literal['vercel', 'agui'] = 'vercel' if route == 'vercel_ai' else 'agui'
         first = (await run_through_ui(protocol, agent, 'go')).all_messages()
-        # The client sends the whole conversation back, and the server keeps the history it stored.
-        second = await run_through_ui(protocol, agent, 'next', message_history=first)
-        return RouteRun(second.all_messages()[: len(first)], tools_ran(calls, observer))
+        # The client sends the whole conversation back, and the server keeps the history it stored, up to the second
+        # prompt's request: one with a compaction ahead of the prompt's is stored as one request with it.
+        second = (await run_through_ui(protocol, agent, 'next', message_history=first)).all_messages()
+        prompts = [
+            i
+            for i, message in enumerate(second)
+            if isinstance(message, ModelRequest) and any(isinstance(part, UserPromptPart) for part in message.parts)
+        ]
+        return RouteRun(second[: prompts[-1]], tools_ran(calls, observer))
     if route == 'sub_agent':
         child = Agent(script.model, deps_type=type(None), name='child', capabilities=[observer])
         parent = Agent(
