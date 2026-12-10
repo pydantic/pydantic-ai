@@ -295,6 +295,31 @@ class TestSnapshotHistorySource:
             *([cleared_call], [other_cleared_result], [*reply.parts], [*final.parts]),
         ]
 
+    async def test_a_reply_that_repeats_an_edited_message_stays_in_the_record(self) -> None:
+        """A snapshot that edits the newest messages can also add one whose text they already hold."""
+        store = InMemoryStepStore()
+        prompt, text = _user('look it up'), TextPart('looking')
+        call = ToolCallPart('lookup', {'bird': 'kestrel'}, tool_call_id='c1')
+        cleared_call = ToolCallPart('lookup', {}, tool_call_id='c1')
+        result = ToolReturnPart('lookup', 'the KESTREL', tool_call_id='c1')
+        cleared_result = ToolReturnPart('lookup', '[cleared]', tool_call_id='c1')
+        await _seed_run(
+            store,
+            'r1',
+            [prompt, ModelResponse(parts=[text, call]), ModelRequest(parts=[result])],
+            [
+                prompt,
+                ModelResponse(parts=[text, cleared_call]),
+                ModelRequest(parts=[cleared_result]),
+                ModelResponse(parts=[text]),
+            ],
+        )
+
+        history = await SnapshotHistorySource(store).run_history(run_id='r1')
+        assert [message.parts for message in history] == [
+            *([*prompt.parts], [text, call], [result], [cleared_call], [cleared_result], [text]),
+        ]
+
     async def test_a_message_repeated_after_a_compaction_keeps_its_position(self) -> None:
         store = InMemoryStepStore()
         prompt, reply, latest, final = _user('start'), _reply('working'), _reply('nearly'), _reply('done')

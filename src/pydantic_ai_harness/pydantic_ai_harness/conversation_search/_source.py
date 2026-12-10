@@ -25,6 +25,7 @@ A `SearchableHistorySource` is the alternative: it searches its own index and re
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol, runtime_checkable
@@ -220,31 +221,42 @@ def _kept_tail(record: list[str], snapshot: list[str]) -> tuple[int, int, int]:
     return record_end, snapshot_end, length
 
 
-def _part_hashes(message: ModelMessage) -> set[str]:
-    """Return a hash of each part of `message`, without the instruction bookkeeping `message_hash` leaves out."""
-    if isinstance(message, ModelRequest):
-        return {
-            message_hash(ModelRequest(parts=[part]))
-            for part in message.parts
-            if not isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
-        }
-    return {message_hash(ModelResponse(parts=[part])) for part in message.parts}
+def _part_hashes(messages: Sequence[ModelMessage]) -> Counter[str]:
+    """Count the parts of `messages` by hash."""
+    hashes: Counter[str] = Counter()
+    for message in messages:
+        if isinstance(message, ModelRequest):
+            hashes.update(message_hash(ModelRequest(parts=[part])) for part in message.parts)
+        else:
+            hashes.update(message_hash(ModelResponse(parts=[part])) for part in message.parts)
+    return hashes
 
 
-def _without_held_parts(messages: Sequence[ModelMessage], held: set[str]) -> list[ModelMessage]:
-    """*messages* without the parts whose hashes are in `held`, and without the messages that leaves empty.
+def _without_held_parts(messages: Sequence[ModelMessage], held: Counter[str]) -> list[ModelMessage]:
+    """*messages* without the parts `held` counts, and without the messages that leaves empty.
 
-    Compared by part, since compaction regroups the parts of requests and edits one part next to others.
+    Compared by part, since compaction regroups the parts of requests and edits one part next to others. A part that
+    `messages` repeats more often than `held` counts stays.
     """
+    unmatched = Counter(held)
+
+    def is_new(part: ModelMessage) -> bool:
+        key = message_hash(part)
+        unmatched[key] -= 1
+        return unmatched[key] < 0
+
     out: list[ModelMessage] = []
     for message in messages:
-        if _part_hashes(message) <= held:
-            continue
         if isinstance(message, ModelRequest):
-            kept = [part for part in message.parts if held.isdisjoint(_part_hashes(ModelRequest(parts=[part])))]
-            out.append(replace(message, parts=kept))
-        else:
-            kept = [part for part in message.parts if held.isdisjoint(_part_hashes(ModelResponse(parts=[part])))]
+            kept = [
+                part
+                for part in message.parts
+                if isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
+                or is_new(ModelRequest(parts=[part]))
+            ]
+            if not all(isinstance(part, InstructionDeltaPart | InstructionBaselinePart) for part in kept):
+                out.append(replace(message, parts=kept))
+        elif kept := [part for part in message.parts if is_new(ModelResponse(parts=[part]))]:
             out.append(replace(message, parts=kept))
     return out
 
@@ -327,23 +339,26 @@ class SnapshotHistorySource:
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
         """Union one run's snapshots into its durable message record."""
         record: list[ModelMessage] = []
-        recorded: set[str] = set()
+        record_hashes: list[str] = []
+        recorded_parts: Counter[str] = Counter()
         for snapshot in await self._store.list_snapshots(run_id=run_id):
             messages = without_compaction_artifacts(snapshot.messages)
-            record_end, snapshot_end, length = _kept_tail(
-                [message_hash(message) for message in record], [message_hash(message) for message in messages]
-            )
+            hashes = [message_hash(message) for message in messages]
+            record_end, snapshot_end, length = _kept_tail(record_hashes, hashes)
+            record_start, snapshot_start = record_end - length, snapshot_end - length
             # Ahead of the tail, a snapshot only holds what a compaction kept or wrote, so a part
-            # the record already has there is the same one, not a repeat.
-            added = _without_held_parts(messages[: snapshot_end - length], recorded)
-            # Keep the later copies of the tail: they carry what core added after the
-            # earlier snapshot, such as an instruction change, which the hash leaves out.
-            tail = messages[snapshot_end - length : snapshot_end]
-            new = messages[snapshot_end:]
+            # the record already has is the same one, not a repeat.
+            added = _without_held_parts(messages[:snapshot_start], recorded_parts)
+            new, new_hashes = messages[snapshot_end:], hashes[snapshot_end:]
             # A compaction edited or dropped these, so `new` can open with edited copies of them.
             if replaced := record[record_end:]:
-                new = _without_held_parts(new, {key for message in replaced for key in _part_hashes(message)})
-            record[record_end - length : record_end] = [*added, *tail]
+                new = _without_held_parts(new, _part_hashes(replaced))
+                new_hashes = [message_hash(message) for message in new]
+            # Keep the later copies of the tail: they carry what core added after the
+            # earlier snapshot, such as an instruction change, which the hash leaves out.
+            record[record_start:record_end] = [*added, *messages[snapshot_start:snapshot_end]]
+            record_hashes[record_start:record_start] = [message_hash(message) for message in added]
             record.extend(new)
-            recorded.update(*map(_part_hashes, [*added, *new]))
+            record_hashes.extend(new_hashes)
+            recorded_parts.update(_part_hashes([*added, *new]))
         return record
