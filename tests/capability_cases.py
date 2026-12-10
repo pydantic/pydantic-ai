@@ -25,7 +25,7 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, TypeGuard
+from typing import Any, Literal, TypeGuard, get_args
 from unittest.mock import patch
 
 from pydantic_ai.capabilities import (
@@ -33,6 +33,7 @@ from pydantic_ai.capabilities import (
     Caching,
     Citations,
     CombinedCapability,
+    CompactionThreshold,
     DynamicCapability,
     FileUnderstanding,
     HandleDeferredToolCalls,
@@ -41,6 +42,7 @@ from pydantic_ai.capabilities import (
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
+    ModelInstructions,
     NativeCompaction,
     NativeTool,
     PrefixTools,
@@ -436,6 +438,12 @@ def _check_native_compaction(merged: NativeCompaction) -> None:
     assert merged.focus_as_system_prompt is True, 'a scalar takes the later value'
 
 
+def _check_compaction_threshold(merged: CompactionThreshold) -> None:
+    assert (merged.fraction, merged.tokens, merged.context_window) == (None, 1000, None), (
+        'the later threshold replaces the earlier one whole'
+    )
+
+
 def _check_thread_executor(merged: UseThreadExecutor) -> None:
     assert merged.executor is _SECOND_EXECUTOR, 'the executor that would have shadowed the other'
 
@@ -566,6 +574,16 @@ CASES: dict[str, CapabilityCase] = {
             _check_native_compaction,
         )
     ),
+    'CompactionThreshold': CapabilityCase(
+        Combines(
+            'an agent compacts past one threshold, and a `fraction` and `tokens` from two would conflict',
+            # A window of its own, so it runs on a model whose window isn't known without warning.
+            lambda: (CompactionThreshold(fraction=0.5, context_window=1000), CompactionThreshold(tokens=1000)),
+            _check_compaction_threshold,
+        ),
+        # A window of its own: the suites that build every case run it on models whose window isn't known.
+        build=lambda _: CompactionThreshold(tokens=1000),
+    ),
     'UseThreadExecutor': CapabilityCase(
         Combines(
             'exactly one executor is in effect; nesting already made this last-wins implicitly',
@@ -573,6 +591,13 @@ CASES: dict[str, CapabilityCase] = {
             _check_thread_executor,
         ),
         build=lambda _: UseThreadExecutor(ThreadPoolExecutor(max_workers=1)),
+    ),
+    'ModelInstructions': CapabilityCase(
+        Narrows(
+            'one block per id; merging two mappings would let one shadow the other, so two that differ need their own ids',
+            lambda cls: (cls({'*': 'One.'}), cls({'*': 'Two.'})),
+        ),
+        build=lambda _: ModelInstructions({'*': 'Instructions for every model.'}),
     ),
     # -- Several of these is the normal case, so they stay anonymous. --
     'Capability': CapabilityCase(Anonymous('a generic bundle; several per agent is the usual shape')),
@@ -753,10 +778,6 @@ _SKILLS_ID = (
 _NO_DEFAULT_ID = f'it declares no default id, but its toolset has a fixed one: {_ISSUES}9233'
 _USERS_TOOLSET = 'its toolset is one the user built, which keeps the id the user gave it'
 _WRAPPED_TOOLSET = "it wraps another capability, whose toolset keeps that capability's id"
-_NO_DURABLE_TOOLSET_ID = (
-    'it declares a default id, but its toolset has none; it refuses durable agents, so no durable unit is '
-    f'named after it: {_ISSUES}13968'
-)
 
 UNSET_ID = Contract(
     'unset_id',
@@ -788,7 +809,6 @@ UNSET_ID = Contract(
         'FileSystem': Exempt(_NO_DEFAULT_ID),
         'Shell': Exempt(_NO_DEFAULT_ID),
         'BrowserUse': Exempt(_NO_DEFAULT_ID),
-        'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'Skills': Exempt(_SKILLS_ID),
     },
 )
@@ -805,7 +825,6 @@ CUSTOM_ID = Contract(
         'ConversationSearch': Exempt(_SEPARATE_TOOLSET_ID),
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
         'Planning': Exempt(f'its toolset hardcodes the id `planning`: {_ISSUES}13968'),
-        'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'MCP': Exempt(_USERS_TOOLSET),
         'Toolset': Exempt(_USERS_TOOLSET),
         'PrefixTools': Exempt(_WRAPPED_TOOLSET),
@@ -814,6 +833,29 @@ CUSTOM_ID = Contract(
 )
 """A capability built with a custom `id` gives it to every toolset it builds, so two with distinct ids never
 share a toolset id, which a durable engine names its units after."""
+
+TOOLSET_ID = Contract(
+    'toolset_id',
+    applies=_buildable,
+    exempt={
+        'MCP': Exempt(_USERS_TOOLSET),
+        'Toolset': Exempt(_USERS_TOOLSET),
+        'PrefixTools': Exempt(_WRAPPED_TOOLSET),
+        'Capability': Exempt(
+            "a bundle of the toolsets and tools the user passes it, which take the id the user gives it; it's "
+            'anonymous, since several per agent is the usual shape'
+        ),
+        'DynamicCapability': Exempt(
+            'the capability its function returns builds the toolset, and is a case of its own; one per capability '
+            'function, so it has no id of its own to give its toolset'
+        ),
+    },
+)
+"""Built with its defaults, every leaf toolset a capability builds has an `id` of its own, the capability's by
+default, since a durable engine names its units after it and Temporal refuses an agent with an id-less leaf.
+
+A hostname-derived MCP id doesn't count: Temporal only names activities after an id that was chosen.
+"""
 
 COMBINE_FIXED_POINT = Contract(
     'combine_fixed_point',
@@ -896,31 +938,132 @@ system message in the history it's handed for the application's, so the second p
 into the history itself: the contract's agent has no system prompt, so the application wrote none.
 """
 
-DURABLE_DBOS = Contract('durable_dbos', applies=lambda _, case: case.calls is not None)
+Engine = Literal[
+    'dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet'
+]
+"""A durable execution engine, core or Harness."""
+
+ENGINES: tuple[Engine, ...] = get_args(Engine)
+
+ENGINE_CAPABILITIES: Mapping[Engine, str] = {
+    'dbos': 'DBOSDurability',
+    'temporal': 'TemporalDurability',
+    'prefect': 'PrefectDurability',
+    'aws_lambda': 'AWSLambdaDurability',
+    'absurd': 'AbsurdDurability',
+    'pgtask': 'PGTaskDurability',
+    'azure_durable_task': 'AzureDurableTaskDurability',
+    'render': 'RenderWorkflows',
+    'hatchet': 'HatchetDurability',
+}
+"""The durability capability of each engine: every public `BaseDurabilityCapability` must be one of them."""
+
+SupportLevel = Literal['supported', 'limited', 'refused', 'broken', 'untested']
+
+
+@dataclass(frozen=True)
+class Support:
+    """How a durable engine runs something: a case's calls here, a workspace backend's calls in W1.
+
+    - `supported`: a suite runs it under the engine and checks what the engine records.
+    - `limited`: the same, and `reason` names the limit.
+    - `refused`: the engine raises, matching the `raises` regex, and the suite checks it does.
+    - `broken`: the engine runs it and gets it wrong. `issue` tracks the bug, and the suite checks it still
+      reproduces, so the cell fails once the bug is fixed.
+    - `untested`: no suite runs it under the engine yet; `issue` tracks adding one.
+    """
+
+    level: SupportLevel
+    reason: str = ''
+    raises: str | None = None
+    issue: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.level != 'supported' and not self.reason:
+            raise ValueError(f'a `{self.level}` cell needs a `reason`')
+        if (self.level == 'refused') != (self.raises is not None):
+            raise ValueError('a `refused` cell, and only one, names what the engine raises in `raises`')
+        if self.level in ('broken', 'untested') and self.issue is None:
+            raise ValueError(f'a `{self.level}` cell needs the `issue` that tracks it')
+
+    @property
+    def exempt(self) -> Exempt:
+        """Why a suite exempts the cell from its contract: the engine doesn't run it right."""
+        return Exempt(self.reason if self.issue is None else f'{self.reason}: {_ISSUES}{self.issue}')
+
+
+UNTESTED_ENGINES_ISSUE = 12291
+"""Tracks running the cases under every engine, and enforcing what each cell says."""
+
+SUITE_ENGINES: tuple[Engine, ...] = ('dbos', 'temporal')
+"""The engines a suite runs every case with `calls` under: a cell `ENGINE_SUPPORT` doesn't list is `supported`
+there, and `untested` under the others."""
+
+ENGINE_SUPPORT: Mapping[str, Mapping[Engine, Support]] = {
+    'BrowserUse': {
+        'dbos': Support(
+            'broken',
+            "its browser agent's model requests don't run in DBOS steps, so recovery sends them again",
+            issue=14885,
+        ),
+        'temporal': Support(
+            'refused',
+            "without `llm`, `BrowserUse.durable_unsupported_reason` refuses Temporal: an activity has no run's model",
+            raises=r'`BrowserUse` does not support durable execution with',
+        ),
+    },
+    'CompactOnRequest': {
+        'temporal': Support(
+            'broken',
+            'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time',
+            issue=14403,
+        )
+    },
+    'Timers': {
+        engine: Support(
+            'refused',
+            'in-process timers cannot survive replay or worker restart',
+            raises=r'`Timers` does not support durable execution with',
+        )
+        for engine in ENGINES
+    },
+}
+"""The cells of the engine x case table that differ from the default `engine_support` gives, by case name."""
+
+
+def engine_support(name: str, engine: Engine) -> Support:
+    """How `engine` runs the calls of the case of `name`."""
+    if (cell := ENGINE_SUPPORT.get(name, {}).get(engine)) is not None:
+        return cell
+    if engine in SUITE_ENGINES:
+        return Support('supported')
+    return Support('untested', f'no suite runs the cases under {engine} yet', issue=UNTESTED_ENGINES_ISSUE)
+
+
+def _not_run_right(engine: Engine) -> dict[str, Exempt]:
+    """The cases `engine` refuses or gets wrong, which its suite's contract exempts."""
+    return {
+        name: cell.exempt
+        for name, cells in ENGINE_SUPPORT.items()
+        if (cell := cells.get(engine)) is not None and cell.level in ('refused', 'broken')
+    }
+
+
+DURABLE_DBOS = Contract('durable_dbos', applies=lambda _, case: case.calls is not None, exempt=_not_run_right('dbos'))
 """D1: in a DBOS workflow, a case's calls record the steps its `durable_steps.dbos` lists, and re-executing the
 workflow from after its last step, as recovering a committed run does, makes none of their requests again.
 
 DBOS runs a function tool in workflow code, so a request the tool makes outside a `durable_operation` or a
-workspace call is made again on every recovery.
+workspace call is made again on every recovery. Its exemptions are the cells `ENGINE_SUPPORT` marks `refused` or
+`broken` under DBOS.
 """
 
 DURABLE_TEMPORAL = Contract(
-    'durable_temporal',
-    applies=lambda _, case: case.calls is not None,
-    exempt={
-        'BrowserUse': Exempt(
-            'it needs `browser_use`, which only the browser-use CI job installs, and that job runs no durable suite'
-        ),
-        'PydanticAIDocs': Exempt(
-            f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
-        ),
-        'CompactOnRequest': Exempt(
-            f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
-        ),
-    },
+    'durable_temporal', applies=lambda _, case: case.calls is not None, exempt=_not_run_right('temporal')
 )
 """D1: in a Temporal workflow, a case's calls schedule the activities its `durable_steps.temporal` lists, and a
-`Replayer` replays the recorded history equal, without a request.
+`Replayer` replays the recorded history equal, without a request. Its exemptions are the cells `ENGINE_SUPPORT`
+marks `refused` or `broken` under Temporal.
 
 Temporal runs a function tool in an activity named after its toolset's `id`, so an agent with an id-less toolset is
 refused, and what replays is the workflow code around it: hooks, instructions and workflow-side tools.
@@ -938,6 +1081,7 @@ CONTRACTS = (
     RENAMED,
     UNSET_ID,
     CUSTOM_ID,
+    TOOLSET_ID,
     COMBINE_FIXED_POINT,
     FORWARDS_USAGE,
     WORKSPACE_FROM_FUNCTION,

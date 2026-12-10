@@ -10,7 +10,7 @@ from typing import Annotated, Any
 
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import (
     Agent,
@@ -23,7 +23,13 @@ from pydantic_ai import (
     UnexpectedModelBehavior,
     UserError,
 )
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
@@ -107,7 +113,11 @@ def test_partially_described_choices_describe_only_what_was_described():
 
 
 def test_whole_number_keys_are_an_integer_schema():
-    """Whole numbers keep their type on the wire, so the model picks the number itself, described or not."""
+    """Whole numbers keep their type on the wire, so the model picks the number itself, described or not.
+
+    Not a VCR test, like the whole-number tests below: the schema and the validation of a pick are built locally, and a
+    `FunctionModel` stands in for the provider, so there is no exchange a cassette could capture.
+    """
     urgency = Choices({0: 'It can wait.', 1: 'Handle it today.', 2: 'Money is at risk.'}, description='How urgent?')
     assert output_tool(urgency)['parameters']['properties']['response'] == snapshot(
         {
@@ -386,6 +396,77 @@ def test_choices_works_as_a_tool_parameter():
     )
 
 
+OUTCOME = Choices({200: 'It worked.', 404: 'There is nothing there.'}, description='What happened.')
+
+
+class Probe(BaseModel):
+    status: Annotated[int, OUTCOME]
+
+
+def test_whole_number_choices_work_as_an_annotated_model_field():
+    assert Probe.model_json_schema()['properties']['status'] == snapshot(
+        {
+            'anyOf': [
+                {'const': 200, 'description': 'It worked.'},
+                {'const': 404, 'description': 'There is nothing there.'},
+            ],
+            'description': 'What happened.',
+            'title': 'Status',
+            'type': 'integer',
+        }
+    )
+    assert Probe(status=404).status == 404
+    with pytest.raises(ValidationError):
+        Probe(status=500)
+
+
+def test_whole_number_choices_work_as_an_annotated_tool_parameter():
+    captured: dict[str, Any] = {}
+    recorded: list[int] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not captured:
+            captured.update(info.function_tools[0].parameters_json_schema)
+            return ModelResponse(parts=[ToolCallPart('record', {'status': 500}, tool_call_id='off-list')])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('record', {'status': 404}, tool_call_id='on-list')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), output_type=str)
+
+    @agent.tool_plain
+    def record(status: Annotated[int, OUTCOME]) -> str:
+        recorded.append(status)
+        return f'recorded {status}'
+
+    result = agent.run_sync('x')
+    returns = {
+        part.tool_call_id: part.content
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    assert returns == snapshot(
+        {
+            'off-list': [
+                {'type': 'literal_error', 'loc': ['status'], 'msg': 'Input should be 200 or 404', 'input': 500}
+            ],
+            'on-list': 'recorded 404',
+        }
+    )
+    assert recorded == [404]
+    assert captured['properties']['status'] == snapshot(
+        {
+            'anyOf': [
+                {'const': 200, 'description': 'It worked.'},
+                {'const': 404, 'description': 'There is nothing there.'},
+            ],
+            'description': 'What happened.',
+            'type': 'integer',
+        }
+    )
+
+
 def test_name_and_description_name_the_picked_field_not_the_tool():
     """`ToolOutput`'s own `name`/`description` describe the tool around the set, and take precedence."""
     schema = output_tool(
@@ -428,6 +509,10 @@ def test_choices_construction_is_checked():
 
     with pytest.raises(UserError, match=re.escape('all strings or all whole numbers, but got [True, False].')):
         Choices([True, False])
+
+    # A list is checked before its keys go into a dict, where `True` would merge into the `1` beside it.
+    with pytest.raises(UserError, match=re.escape('all strings or all whole numbers, but got [1, True].')):
+        Choices([1, True])
 
     with pytest.raises(UserError, match='requires some'):
         Choice('The Login button.', value=Screen(clicks=[]).click)
