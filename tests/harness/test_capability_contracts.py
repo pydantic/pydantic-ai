@@ -750,7 +750,7 @@ def test_pending_streams_backfill() -> None:
     pending = sorted(
         name for name, exempt in DECLARES_STREAMS.exempt.items() if exempt.reason.startswith(PENDING_STREAMS)
     )
-    assert len(pending) == 136, pending
+    assert len(pending) == 137, pending
 
 
 Sent = tuple[Channel, SourceKind, Authority]

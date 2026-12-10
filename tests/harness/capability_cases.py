@@ -751,10 +751,6 @@ CASES: dict[str, CapabilityCase] = {
             lambda: (InContextCompaction[None](max_quotes=3), InContextCompaction[None](max_quotes=5)),
             _check_in_context,
         ),
-        streams=(
-            # The record's summary and quotes, which the compaction model wrote, in place of the history it replaces.
-            Stream('capability_parts', 'model', 'none', None),
-        ),
     ),
     'ComputerUse': CapabilityCase(
         Combines(

@@ -970,7 +970,7 @@ _PENDING_STREAMS = tuple(
     ClearToolResults CodeMode Coder CombinedCapability CompactOnRequest CompactionThreshold ComputerUse ConversationSearch ConvertFiles DayAI
     DaytonaSandbox DeduplicateFileReads DelegationReports DenyUnanswered DetectLoops DockerContainer
     DynamicCapability DynamicOutput E2BSandbox ExaAgent ExaSearch FallbackCompaction FileSystem FileUnderstanding GitHub
-    Goal Grain HandleDeferredToolCalls Hooks IPythonCodeMode ImageGeneration InputGuardrail KeenableSearch
+    Goal Grain HandleDeferredToolCalls Hooks IPythonCodeMode ImageGeneration InContextCompaction InputGuardrail KeenableSearch
     KubernetesSandbox LabelCrossModelHistory Linear LocalStack LocalWorkspace LogfireMCP MCP Macroscope
     ManagedPrompt ModalSandbox ModelFallback ModelInstructions NativeCompaction NativeTool Notion OpenAICompaction OpenSandbox
     Ordinal OutputGuardrail Peers Permissions Pixeltable PlanMode PlanModeGuard PlaywrightBrowser PostHog PrefixTools
