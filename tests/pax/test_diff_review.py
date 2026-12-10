@@ -1306,6 +1306,51 @@ async def test_snapshot_size_budget_caps_tracked_files_and_total_bytes(
         assert check.returncode != 0
 
 
+async def test_stat_dirty_unchanged_oversized_tracked_file_is_not_flagged(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Touching a tracked file past the byte cap without changing content does not produce a `Too large` row."""
+    big = repo / 'big.bin'
+    big.write_bytes(b'X' * 200)
+    git(repo, 'add', 'big.bin')
+    git(repo, 'commit', '-q', '-m', 'add big tracked file')
+
+    st = big.stat()
+    os.utime(big, (st.st_atime + 5, st.st_mtime + 5))
+
+    monkeypatch.setattr(module, 'MAX_UNTRACKED_BYTES', 64)
+    bundle = await load_review_bundle(repo, conversation_id='stat-big-1', persistent=True)
+    assert bundle.uncommitted.files == ()
+    assert bundle.all.files == ()
+
+    # Checkpointing and touching mtime again keeps `since_review` clean too.
+    await save_checkpoint(repo, conversation_id='stat-big-1', persistent=True, tree_oid=bundle.snapshot_oid)
+    os.utime(big, (st.st_atime + 10, st.st_mtime + 10))
+    after_touch = await load_review_bundle(repo, conversation_id='stat-big-1', persistent=True)
+    assert after_touch.uncommitted.files == ()
+    assert after_touch.since_review.files == ()
+
+    # A real edit to the oversized tracked file is still capped as `Too large to diff.`.
+    big.write_bytes(b'Y' * 200)
+    edited = await load_review_bundle(repo, conversation_id='stat-big-1', persistent=True)
+    assert [(f.path, f.note, f.hides_content) for f in edited.uncommitted.files] == [
+        ('big.bin', 'Too large to diff.', True)
+    ]
+
+    # Stat-dirty unchanged tracked files do not consume `MAX_SNAPSHOT_BYTES` ahead of a real edit.
+    big.write_bytes(b'X' * 200)
+    pad = repo / 'a_pad.bin'
+    pad.write_bytes(b'P' * 50)
+    git(repo, 'add', 'a_pad.bin')
+    git(repo, 'commit', '-q', '-m', 'add pad')
+    pad_st = pad.stat()
+    os.utime(pad, (pad_st.st_atime + 5, pad_st.st_mtime + 5))
+    (repo / 'z_real.txt').write_text('small edit\n')
+    monkeypatch.setattr(module, 'MAX_SNAPSHOT_BYTES', 40)
+    budgeted = await load_review_bundle(repo, conversation_id='stat-big-2', persistent=True)
+    assert [(f.path, f.hides_content) for f in budgeted.uncommitted.files] == [('z_real.txt', False)]
+
+
 async def test_isolated_diffs_ignore_replacement_refs(repo: Path) -> None:
     """`refs/replace/` blob substitutions do not alter isolated `/diffs` output."""
     (repo / 'a.py').write_text('def a():\n    return 2\n')

@@ -580,6 +580,26 @@ async def _clear_index_flags(
         await to_thread.run_sync(partial(os.utime, index, ns=times))
 
 
+async def _refresh_index(root: Path, filter_args: Sequence[str], *, index: Path, has_entries: bool) -> None:
+    """Refresh stat cache on temporary `index` without running filters, preserving its mtime for racy-git checks."""
+    if not has_entries:
+        return
+    times = await to_thread.run_sync(_stat_times, index)
+    await git_diff.run_git(
+        root,
+        *filter_args,
+        'update-index',
+        '-q',
+        '--ignore-submodules',
+        '--unmerged',
+        '--ignore-missing',
+        '--refresh',
+        index=index,
+        isolated=True,
+    )
+    await to_thread.run_sync(partial(os.utime, index, ns=times))
+
+
 async def _dirty_tracked_statuses(
     root: Path, filter_args: Sequence[str], *, index: Path | None = None
 ) -> dict[bytes, FileStatus]:
@@ -764,6 +784,7 @@ async def _snapshot_working_tree(
     async with git_diff.temp_index(root, intent_to_add=False, isolated=True) as index:
         prev_oids, assume_only, skip_only, both_flagged = await _inspect_index(root, index)
         await _clear_index_flags(root, index, assume_only=assume_only, skip_only=skip_only, both_flagged=both_flagged)
+        await _refresh_index(root, filter_args, index=index, has_entries=bool(prev_oids))
         candidates: dict[bytes, FileStatus] = {
             **(await _dirty_tracked_statuses(root, filter_args, index=index)),
             **dict.fromkeys(untracked, 'A'),
