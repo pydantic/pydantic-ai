@@ -203,6 +203,9 @@ RESERVED_FLAGS = frozenset(
         '--disable-extensions',
         '--disable-extensions-except',
         '--load-extension',
+        '--disable-quic',
+        '--enable-quic',
+        '--origin-to-force-quic-on',
         # These open pages before the egress guard is attached, or move the run off the profile it was given.
         '--app',
         '--incognito',

@@ -2126,6 +2126,8 @@ class TestCDPBrowserProfile:
             CDPBrowser(extra_args=['--single-process'])
         with pytest.raises(UserError, match=r'`extra_args` cannot set --profile-directory'):
             CDPBrowser(extra_args=['--profile-directory=Work'])
+        with pytest.raises(UserError, match=r'`extra_args` cannot set --enable-quic, --origin-to-force-quic-on'):
+            CDPBrowser(extra_args=['--enable-quic', '--origin-to-force-quic-on=example.com:443'])
 
     async def test_a_headless_run_does_not_attach_to_a_headed_chrome(self, chrome: FakeChrome, tmp_path: Path):
         profile = tmp_path / 'shared'
