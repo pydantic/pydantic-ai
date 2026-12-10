@@ -158,7 +158,6 @@ _REALTIME_UNCALLED_HOOKS: tuple[str, ...] = (
     'after_node_run',
     'wrap_node_run',
     'on_node_run_error',
-    'process_history',
     'before_model_request',
     'prepare_model_request',
     'after_model_request',
@@ -559,6 +558,21 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         The agent only retries a context overflow with compaction, and primes streamed requests for it, when one can.
         """
         return self._has_compact_history
+
+    def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether a `handle_deferred_tool_calls` hook can run in this run: one is overridden and, if deferred, loaded.
+
+        `run_stream()` doesn't end the run on a deferred tool call when one can, so the call reaches the handlers first.
+        """
+        return type(self).handle_deferred_tool_calls is not AbstractCapability.handle_deferred_tool_calls
+
+    async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether `run_stream()` may give a deferred tool call it streamed to the handlers instead of ending the run on it.
+
+        Asked only when a handler can run. A durability capability answers `False` for a run its engine recorded
+        while `run_stream()` ended there, so the run replays as recorded.
+        """
+        return True
 
     @property
     def has_wrap_run_event_stream(self) -> bool:
@@ -1385,6 +1399,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         so it gets the messages the capabilities ahead of it left, and the capabilities after it get its result.
         Every attempt of the step, such as each model [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] tries,
         is sent the same processed history, and the next step processes the history again, as it then stands.
+        A [realtime session](../realtime/capabilities.md#processing-seeded-history), which has no request steps, runs
+        it once over the history it's seeded with, before it connects.
 
         Compaction has a hook of its own,
         [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history], which runs per attempt,

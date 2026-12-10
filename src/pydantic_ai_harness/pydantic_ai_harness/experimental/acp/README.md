@@ -187,7 +187,7 @@ The lifecycle the client sees is `pending` (awaiting approval) -> `in_progress` 
 
 ## Rich tool rendering
 
-By default the adapter recognizes the harness `FileSystem` and `Shell` tool calls by name and annotates them with an ACP `kind` (`read`/`edit`/`search`/`execute`), the file `locations` they touch, and an inline diff for edits, so the editor renders click-to-file links and diff views instead of opaque JSON. Pass `tool_presenter` to add rendering for your own tools (optionally with `chain_presenters` ahead of the default), or `lambda _call: None` to disable it.
+By default the adapter recognizes the harness `FileSystem` and `Shell` tool calls by name and annotates them with a descriptive `title` (such as the command text for shell calls, `Read <path>`, `Edit <path>`, or `Search '<pattern>'`), an ACP `kind` (`read`/`edit`/`search`/`execute`), the file `locations` they touch, and an inline diff for edits, so the editor renders readable labels, click-to-file links, and diff views instead of bare tool names and opaque JSON. Tool completions include bounded text `content` alongside `raw_output` without overwriting start-time diffs. When the client advertises `_meta.terminal_output`, `execute` tool calls register a display-only terminal (`terminal_info`), stream live `Shell` output (`CommandOutputEvent`) via `terminal_output`, and close with `terminal_exit`. Pass `tool_presenter` to add rendering for your own tools (optionally with `chain_presenters` ahead of the default), or `lambda _call: None` to disable it.
 
 ## MCP servers
 
