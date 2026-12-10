@@ -29,7 +29,7 @@ from pydantic import JsonValue
 
 from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai._egress import set_current_egress_proxy
-from pydantic_ai.capabilities import AbstractCapability, EgressProxy
+from pydantic_ai.capabilities import AbstractCapability, Egress, EgressProxy
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -219,6 +219,17 @@ class TestCDPBrowser:
 
         assert len(chrome.launches) == 1
         assert len(refused) == 1 and 'already bound to a different egress proxy' in refused[0]
+
+    async def test_a_browser_started_by_the_agent_context_refuses_a_run_under_egress(self, chrome: FakeChrome):
+        """`async with agent:` launches outside any run, so the shared Chrome has no run-level `Egress` route."""
+        agent = Agent(
+            calls_then_reply({'method': 'Page.captureScreenshot'}),
+            capabilities=[Egress('http://127.0.0.1:4750'), CDPBrowser(session_scope='agent')],
+        )
+        async with agent:
+            assert not any(arg.startswith('--host-resolver-rules=') for arg in chrome.launches[0])
+            with pytest.raises(UserError, match='already bound to a different egress proxy'):
+                await agent.run('hi')
 
     async def test_chrome_launches_with_the_guard_preferences(self, chrome: FakeChrome):
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')

@@ -377,6 +377,10 @@ write field values. An uninstrumented run leaves them untraced regardless of `Ag
   on an agent that serves a single user. With a `user_data_dir` another capability's Chrome already uses, it opens a
   tab of its own in that Chrome rather than launching a second one on the profile.
 
+A shared Chrome keeps the egress route of the run that launched it, and a run under another `Egress` or `proxy=`
+raises `UserError`. A Chrome started by `async with agent:` launches without the run's `Egress`, so a run under
+`Egress` then raises `UserError`: pass `proxy=` to `CDPBrowser`, or use `defer_loading=True`.
+
 ```python
 from pydantic_ai import Agent
 from pydantic_ai_harness import CDPBrowser

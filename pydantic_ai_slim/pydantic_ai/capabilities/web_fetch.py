@@ -56,10 +56,8 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
     proxy: EgressProxyParam
     """The proxy local fetches go through: a proxy, a proxy URL, `False` to connect directly, or `None` to use the run's.
 
-    Requires `local=True`: provider-native web fetch runs on the model provider's servers, where no local proxy
-    applies. Pass `native=False` too when every fetch must go through the proxy, since the native tool removes the
-    local one on a model that supports it. Native-only fetching with a proxy raises `UserError` rather than
-    fetching where the proxy cannot see it.
+    An explicit `proxy=` requires `native=False` and `local=True`. Under run-level `Egress`, pass them too when every
+    fetch must go through the proxy.
     """
 
     id: str | None = 'web_fetch'
