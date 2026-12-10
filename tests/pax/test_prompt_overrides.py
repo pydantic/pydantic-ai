@@ -150,6 +150,10 @@ def _recording_shell(
         ('$vllm:glm-5.3+high solve', 'vllm:glm-5.3', 'high', 'solve'),
         ('explain this +high', None, 'high', 'explain this'),
         ('+minimal explain this', None, 'minimal', 'explain this'),
+        # A bare `+EFFORT` only counts at the start or end of the prompt; mid-prompt it is text.
+        ('explain +high this', None, None, 'explain +high this'),
+        ('$anthropic:claude-opus-4-6 explain +max this', 'anthropic:claude-opus-4-6', 'max', 'explain this'),
+        ('+$anthropic:claude-opus-4-6 explain', None, None, '+$anthropic:claude-opus-4-6 explain'),
         ('$anthropic:claude-opus-4-6 +max explain', 'anthropic:claude-opus-4-6', 'max', 'explain'),
         ('+max $anthropic:claude-opus-4-6 explain', 'anthropic:claude-opus-4-6', 'max', 'explain'),
         # Extra candidates stay as text; first resolvable wins.
@@ -160,7 +164,7 @@ def _recording_shell(
             None,
             'compare and $anthropic:claude-opus-4-6',
         ),
-        ('+1 +high +low explain', None, 'high', '+1 +low explain'),
+        ('+1 +high +low', None, 'low', '+1 +high'),
         ('$openai:gpt-5+high +low explain', 'openai:gpt-5', 'high', '+low explain'),
         # Effort validated against target model, not session model.
         ('+xhigh $openai:gpt-5 explain', 'openai:gpt-5', None, '+xhigh explain'),
@@ -197,6 +201,7 @@ async def test_parse_prompt_overrides(
     expected_effort: str | None,
     expected_text: str,
 ) -> None:
+    # No VCR test applies: parsing only strips override words from the prompt and never makes a request.
     shell, _, _, _ = _recording_shell(tmp_path, session_model='openai:gpt-5')
     try:
         parsed = await parse_prompt_overrides(
@@ -339,6 +344,7 @@ async def test_parse_edge_cases_cleanup_and_core_probe(tmp_path: Path, monkeypat
 
 
 async def test_url_valued_inline_model_stays_text(tmp_path: Path) -> None:
+    # No VCR test applies: the URL-shaped names are rejected before any request is made.
     # URL-shaped name must not resolve inline, even via core probe / HF.
     shell, _, _, _ = _recording_shell(tmp_path, session_model='openai:gpt-5')
     try:
@@ -493,7 +499,7 @@ async def test_inline_effort_refused_when_custom_params_override_it(tmp_path: Pa
     store.save_model_settings('openai:gpt-5', {'custom_params': {'reasoning.effort': 'low'}})
     shell, buf, calls, _ = _recording_shell(tmp_path, session_model='openai:gpt-5', store=store)
     try:
-        ended = await shell.run_turn(TurnStart(text='think hard +high'))
+        ended = await shell.run_turn(TurnStart(text='+high think hard'))
         assert ended.outcome == 'failed'
         assert isinstance(ended.error, InlineEffortError)
         assert str(ended.error) == (
@@ -502,7 +508,7 @@ async def test_inline_effort_refused_when_custom_params_override_it(tmp_path: Pa
         )
         assert 'reasoning.effort="low"' in buf.getvalue()
         assert calls == []
-        assert ended.text == 'think hard +high'
+        assert ended.text == '+high think hard'
     finally:
         await shell.close('exit')
 
@@ -949,9 +955,9 @@ async def test_lone_override_word_refuses_turn_and_sends_nothing(tmp_path: Path)
         assert buf.getvalue().count('Add a prompt after `$MODEL`/`+EFFORT`.') == 3
         # History holds no empty user turn, and the next prompt still runs.
         assert not any(
-            isinstance(part, UserPromptPart) and part.content == ''
+            part.content == ''
             for message in shell.session.messages
-            for part in getattr(message, 'parts', [])
+            for part in message.parts
             if isinstance(part, UserPromptPart)
         )
         ended = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 hello'))
@@ -986,6 +992,7 @@ async def test_lone_override_word_with_image_runs_on_override_model(tmp_path: Pa
 
 
 async def test_override_words_in_code_spans_are_ignored(tmp_path: Path) -> None:
+    # No VCR test applies: parsing only strips override words from the prompt and never makes a request.
     shell, _, _, _ = _recording_shell(tmp_path, session_model='openai:gpt-5')
     try:
         prompt = 'explain this diff:\n```diff\n+high\n```'

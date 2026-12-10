@@ -131,7 +131,16 @@ async def parse_prompt_overrides(
         removed.append(span)
     if (
         effort is None
-        and (bare := _find_effort_override(tokens, settings_as=settings_model(model or session_model))) is not None
+        and (
+            bare := _find_effort_override(
+                tokens,
+                settings_as=settings_model(model or session_model),
+                # With a `$MODEL` override the prompt already carries an explicit override word, so
+                # a bare `+EFFORT` may sit anywhere; alone, it must be the first or last word.
+                edge_only=model is None,
+            )
+        )
+        is not None
     ):
         effort_key, effort, span = bare
         removed.append(span)
@@ -145,7 +154,7 @@ async def parse_prompt_overrides(
                 effort=effort,
                 saved_settings=saved_settings(model or session_model),
             )
-        except BaseException:
+        except PromptOverrideError:
             await _close_models(resolved_models.values())
             raise
     stripped = _strip_spans(text, removed)
@@ -182,12 +191,20 @@ async def _find_model_override(
     return None
 
 
-def _find_effort_override(tokens: Sequence[_Token], *, settings_as: str) -> tuple[str, str, _Span] | None:
+def _find_effort_override(
+    tokens: Sequence[_Token], *, settings_as: str, edge_only: bool = False
+) -> tuple[str, str, _Span] | None:
     control = _effort_control(settings_as)
     if control is None:
         return None
     key, choices = control
+    # With `edge_only` a bare `+EFFORT` counts only as the first or last token: people type it at
+    # an edge of the prompt, and mid-prompt a `+low` is just as likely pasted text (a diff hunk,
+    # a version pin) as an instruction. A `$MODEL+EFFORT` word is unambiguous and stays valid anywhere.
+    edge_tokens = {tokens[0], tokens[-1]} if tokens and edge_only else None
     for start, end, word in tokens:
+        if edge_tokens is not None and (start, end, word) not in edge_tokens:
+            continue
         if word.startswith('+') and word[1:] in choices:
             return key, word[1:], (start, end)
     return None
@@ -310,14 +327,13 @@ async def _probe_member(member: str, *, resolve_model: ModelNameResolver) -> Mod
         built = await resolve_model_name(resolve_model, member)
     except UserError as exc:
         # Resolvers raise `UserError` both for names they do not own and for names they do own
-        # whose build fails (a signed-out account, a missing chain member). Only the latter is
-        # surfaced, and only for a known provider: an `Unknown model` miss on a known provider
-        # still falls through to the core probe, and an unknown provider stays text.
-        if known and 'unknown model' not in str(exc).lower():
+        # whose build fails (a signed-out account, a missing chain member). Ownership is decided
+        # structurally: for a known provider the resolver only raises `UserError` when it owns the
+        # name, so any failure is a build error; for an unknown provider the resolver cannot own
+        # it, so it is a whole-candidate miss. Never read the message text to tell the two apart.
+        if known:
             raise ModelBuildError(str(exc)) from exc
-        if not known:
-            raise  # resolver does not own an unknown provider's name: whole-candidate miss
-        built = None  # known provider, resolver miss: fall through to the core probe below
+        raise  # resolver does not own an unknown provider's name: whole-candidate miss
     if built is not None:
         return built
     if not known:

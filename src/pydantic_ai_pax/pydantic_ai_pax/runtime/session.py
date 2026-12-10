@@ -271,22 +271,14 @@ def _would_flatten_group(capabilities: Sequence[AgentCapability[DepsT]]) -> bool
 def _refuse_override_if_group(base_agent: object, plugins: Sequence[AgentCapability[DepsT]]) -> None:
     """Refuse an override turn whose run's only capability is a sole workspace-supplying group.
 
-    Mirrors `_apply_override_selection`'s refusal, evaluated before any turn state is saved. A stock
-    agent binds its plugins into `self.agent` and runs with no run-level capabilities, so an override
-    never appends beside the group there.
+    Evaluated before any turn state is saved. A stock agent binds its plugins into `self.agent`
+    and runs with no run-level capabilities, so an override never appends beside the group there.
     """
-    if isinstance(base_agent, StockAgent) or len(plugins) != 1 or not isinstance(plugins[0], AbstractCapability):
+    if isinstance(base_agent, StockAgent) or not _would_flatten_group(plugins) or not _group_supplies(plugins[0]):
         return
-    sole = cast('AbstractCapability[DepsT]', plugins[0])
-    if (
-        isinstance(sole, CombinedCapability)
-        and type(sole) is not CombinedCapability
-        and not sole.defer_loading
-        and _group_supplies(sole)
-    ):
-        raise UserError(
-            "Per-prompt model overrides aren't available with this agent's capabilities; use `/model` for this turn."
-        )
+    raise UserError(
+        "Per-prompt model overrides aren't available with this agent's capabilities; use `/model` for this turn."
+    )
 
 
 def _group_supplies(capability: AbstractCapability[DepsT]) -> bool:
@@ -1879,10 +1871,9 @@ class Session(Generic[DepsT, OutputT]):
     ) -> tuple[str, list[AgentCapability[DepsT]]]:
         """Swap run-level model resolution and fallback for a one-turn override without rebinding `self.agent`.
 
-        Refuses (with `UserError`) when the run's only capability is a group subclass that supplies
-        the workspace itself: appending the override beside it would make core flatten it and drop
-        its `get_workspace` override (#16708), so the turn is refused instead (see `_bind`/`_bind_prompt`).
-        Preserving the group while composing is core's job (#16708).
+        `prompt()` refuses the turn ahead of `_bind_prompt` when the run's only capability is a
+        workspace-supplying group (see `_refuse_override_if_group`), so appending beside one
+        cannot happen here. Preserving the group while composing is core's job (#16708).
         """
         additions: list[AgentCapability[DepsT]] = []
         if not isinstance(self._base_agent, StockAgent):
@@ -1894,20 +1885,6 @@ class Session(Generic[DepsT, OutputT]):
         if not additions:
             return override_models[0], capabilities
         base = [*self.plugins] if not isinstance(self._base_agent, StockAgent) else capabilities
-        if (
-            len(base) == 1
-            and isinstance(base[0], AbstractCapability)
-            and isinstance(base[0], CombinedCapability)
-            and type(base[0]) is not CombinedCapability
-            and not cast('AbstractCapability[DepsT]', base[0]).defer_loading
-            and _group_supplies(cast('AbstractCapability[DepsT]', base[0]))
-        ):
-            # Appending beside a sole workspace-supplying group makes core flatten it, dropping its
-            # `get_workspace` override (#16708). Refuse the override turn rather than run it flattened;
-            # a plain turn already behaves this way for the same reason w.r.t. `_FallbackWrapUp`.
-            raise UserError(
-                "Per-prompt model overrides aren't available with this agent's capabilities; use `/model` for this turn."
-            )
         return override_models[0], [*base, *additions]
 
     def _per_run_capabilities(self, *, model_defaults: FamilyDefaults | None = None) -> list[AgentCapability[DepsT]]:
