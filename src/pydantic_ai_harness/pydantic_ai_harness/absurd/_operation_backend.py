@@ -30,10 +30,13 @@ from .._retry_after import (
 )
 from ._context import current_async_task_context
 
-# A tool-call checkpoint holds the raw return value; a `ToolReturn` or a result carrying `side_effects` has no raw
-# form, so it goes under this key.
+# A tool-call checkpoint holds the raw return value; a `ToolReturn`, a result carrying `side_effects`, or one holding
+# file items, whose record of them a raw value has no room for, has no raw form, so it goes under this key.
 _ENVELOPE_KEY = '__pydantic_ai_harness_absurd_tool_result__'
 _RAW_RESULT_KINDS = frozenset({'tool_return', 'tool_content_result'})
+# The record of the file items a tool result's content held, which loading it needs to tell them from data shaped like
+# them. A raw checkpoint has none, so it loads with an empty one: file-shaped data in it stays data.
+_FILE_DIGESTS_KEY = 'content_file_digests'
 # Control flow (`ModelRetry`, `CallDeferred`, ...) is checkpointed whole, under a key of its own, so a replay serves
 # the recorded outcome instead of running the call, and its I/O, again. A tool's own return value shaped like this is
 # enveloped, so it reads back as itself. One case reads back as control flow: a task in flight across this change whose
@@ -80,6 +83,7 @@ def _to_checkpoint(payload: dict[str, object]) -> object:
         or _is_control_flow(result)
         or is_recorded_failure(result)
         or payload.get('side_effects') is not None
+        or payload.get(_FILE_DIGESTS_KEY)
         or (payload['kind'] == 'tool_return' and _is_tool_return_object(result))
     ):
         return {_ENVELOPE_KEY: payload}
@@ -95,8 +99,8 @@ def _from_checkpoint(stored: object) -> object:
         return stored[_ENVELOPE_KEY]
     if _is_tool_return_object(stored):
         # A raw dict whose `kind` would otherwise be decoded as a `ToolReturn`.
-        return {'kind': 'tool_content_result', 'result': stored}
-    return {'kind': 'tool_return', 'result': stored}
+        return {'kind': 'tool_content_result', 'result': stored, _FILE_DIGESTS_KEY: []}
+    return {'kind': 'tool_return', 'result': stored, _FILE_DIGESTS_KEY: []}
 
 
 def _retry_delay_seconds(strategy: object, attempt: int) -> float:
