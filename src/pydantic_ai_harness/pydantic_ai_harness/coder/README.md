@@ -173,7 +173,9 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
 
 Then capabilities that shape the run without adding tools:
 
-6. [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`(max_fraction=0.7)`.
+6. A private [`CompactionThreshold`](https://pydantic.dev/docs/ai/capabilities/compaction/#compacting-past-a-size-threshold)
+   at 70% of the model's context window, or of 200,000 tokens when the model's window is unknown, and
+   [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`()`, the only capability it compacts with: a summarizer bound next to `Coder` keeps its own threshold.
 7. A private [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) specialization that spills any tool result over 64,000 characters
    to a file in the run's workspace, under `.pydantic-ai-harness/tool-output/`. The model gets a marker naming the
    file and a preview of its start and end, and reads the rest with `read_file` and searches it with `grep`; the marker
@@ -415,7 +417,7 @@ agent = Agent(
     capabilities=[
         LocalWorkspace('.'),
         Coder(detect_loops=DetectLoops(action='error')),
-        SummarizingCompaction(max_fraction=0.8),
+        SummarizingCompaction(),
     ],
 )
 ```
@@ -431,7 +433,7 @@ the model should plan around its budget.
 
 | | `Coder()` | Pax | Why `Coder` differs |
 |---|---|---|---|
-| Compaction | `ClearToolResults(max_fraction=0.7)` | adds `FallbackCompaction` over `SummarizingCompaction` then `SlidingWindowCompaction`, at 85% of the window | Summaries are model requests a library shouldn't spend unasked. |
+| Compaction | `ClearToolResults()`, at 70% of the window | adds `FallbackCompaction` over `SummarizingCompaction` then `SlidingWindowCompaction`, at 85% of the window | Summaries are model requests a library shouldn't spend unasked. |
 | `unrestricted_filesystem` | `False` | `True` | Pax runs on your machine for you; `Coder` also runs in sandboxes and servers. |
 | `agent_folders` | `None` | `agents`, in the project's and your home's `.agents`, `.claude` and `.codex` | Delegates a repository defines load only when you opt in. |
 | `task_control` | `None` | `TaskControl()` | Background tasks add tools and need a host to steer them. |
@@ -442,7 +444,7 @@ To compact like Pax, bind the chain next to `Coder`:
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import CompactionThreshold, LocalWorkspace
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -457,12 +459,12 @@ agent = Agent(
     capabilities=[
         LocalWorkspace('.'),
         Coder(),
+        CompactionThreshold(fraction=0.85),
         FallbackCompaction(
             fallback_chain=[
-                SummarizingCompaction(max_messages=1, keep_tokens=50_000),
-                SlidingWindowCompaction(max_messages=1, keep_tokens=50_000),
+                SummarizingCompaction(keep_tokens=50_000),
+                SlidingWindowCompaction(keep_tokens=50_000),
             ],
-            max_fraction=0.85,
             fallback_on=(ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded, UnexpectedModelBehavior),
         ),
     ],

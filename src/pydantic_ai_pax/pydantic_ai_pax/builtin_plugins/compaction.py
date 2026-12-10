@@ -26,7 +26,7 @@ from pydantic import (
 )
 
 from pydantic_ai import ModelMessage, ModelRequestContext, ModelResponse, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, on_event
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CompactionThreshold, on_event
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -36,7 +36,6 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.models import Model
 from pydantic_ai_harness.compaction import (
-    CompactionStrategy,
     ContextUsageMeasuredEvent,
     FallbackCompaction,
     RelevanceCompaction,
@@ -47,6 +46,7 @@ from pydantic_ai_harness.compaction import (
     estimate_context_tokens,
     estimate_message_tokens,
 )
+from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource, SnapshotStore
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.models.decision_model import decision_model
@@ -320,9 +320,10 @@ def build_chain(
 ) -> FallbackCompaction[None]:
     """Code Puppy's chain: summarise, and truncate when the summary fails or blows the usage limit.
 
-    It triggers at `threshold_tokens` when set, else at `threshold` of the window. With a decision model
-    as `judge`, `RelevanceCompaction` runs first, reducing steps with the summarizer (or, for `truncation`,
-    by cutting their tool results). With `explicit`, for `/compact`, a summary the model got wrong
+    It compacts when compaction is requested: `build_threshold` requests it at `threshold_tokens` when
+    set, else at `threshold` of the window. With a decision model as `judge`, `RelevanceCompaction` runs
+    first, reducing steps with the summarizer (or, for `truncation`, by cutting their tool results) down
+    to half the threshold. With `explicit`, for `/compact`, a summary the model got wrong
     (`UnexpectedModelBehavior`) is raised rather than truncated, so the user sees why their compaction
     didn't summarize. `/compact` passes no `judge`: `RelevanceCompaction` keeps a history that already
     fits its target, which would leave `/compact` nothing to do below the threshold.
@@ -330,39 +331,50 @@ def build_chain(
     fallback_on: tuple[type[Exception], ...] = (ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded)
     if not explicit:
         fallback_on = (*fallback_on, UnexpectedModelBehavior)
-    sliding: SlidingWindowCompaction[None] = SlidingWindowCompaction(
-        max_messages=1, keep_tokens=config.protected_tokens
-    )
+    sliding: SlidingWindowCompaction[None] = SlidingWindowCompaction(keep_tokens=config.protected_tokens)
     max_tokens = config.threshold_tokens
     max_fraction = config.threshold if max_tokens is None else None
     summarizer: SummarizingCompaction[None] | None = None
     if config.strategy == 'summarization':
         summarizer = SummarizingCompaction(
             model=config.summarization_model,
-            max_messages=1,
             keep_tokens=config.protected_tokens,
             summarization_capabilities=summarization_capabilities,
         )
-    chain: list[CompactionStrategy[None]] = [] if summarizer is None else [summarizer]
+    chain: list[AbstractCapability[None]] = [] if summarizer is None else [summarizer]
     if judge is not None:
         relevance = RelevanceCompaction[None](
             judge,
             summarizer=summarizer,
-            max_tokens=max_tokens,
-            max_fraction=max_fraction,
+            target_tokens=None if max_tokens is None else max(1, max_tokens // 2),
+            target_fraction=None if max_fraction is None else max_fraction / 2,
             context_window=config.context_window,
             keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
             judge_capabilities=judge_capabilities,
         )
         chain = [relevance, *chain]
+    background = config.background_compaction and summarizer is not None
     return FallbackCompaction(
         fallback_chain=[*chain, sliding],
-        max_tokens=max_tokens,
-        max_fraction=max_fraction,
-        context_window=config.context_window,
+        # Only what the background summary starts at a share of: `build_threshold` triggers compaction.
+        max_tokens=max_tokens if background else None,
+        max_fraction=max_fraction if background else None,
+        context_window=config.context_window if background else None,
         fallback_on=fallback_on,
-        background_start=config.background_start if config.background_compaction and summarizer else None,
+        background_start=config.background_start if background else None,
     )
+
+
+def build_threshold(config: CompactionSettings) -> CompactionThreshold | FallbackWindowThreshold:
+    """Request compaction at `threshold_tokens` when set, else at `threshold` of the window.
+
+    The window is `context_window` when set, else the model's, or 200k for a model that doesn't know its own.
+    """
+    if config.threshold_tokens is not None:
+        return CompactionThreshold(tokens=config.threshold_tokens)
+    if config.context_window is not None:
+        return CompactionThreshold(fraction=config.threshold, context_window=config.context_window)
+    return FallbackWindowThreshold(fraction=config.threshold)
 
 
 @dataclass
@@ -437,8 +449,9 @@ class CompactionPlugin(Plugin[CompactionSettings]):
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (
+            build_threshold(self.settings),
             self.chain,
-            ReportContextUsage(context_window=self.settings.context_window),
+            ReportContextUsage(context_window=self.settings.context_window, measure_after_compaction=True),
             _ContextGauge(
                 status=self.host.status,
                 threshold=self.settings.threshold,

@@ -9,9 +9,7 @@ shapes. The final test asserts the live repository is clean.
 from __future__ import annotations
 
 import json
-import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -60,92 +58,6 @@ from agentic_workflow_guard import (
 REPO_ROOT = Path(__file__).parent.parent.parent
 WORKFLOWS_DIR = REPO_ROOT / '.github' / 'workflows'
 
-
-def test_ci_review_compiled_membership_admits_installed_app_without_widening_roles():
-    lock = yaml.safe_load((WORKFLOWS_DIR / 'pydantic-ai-pr-review.lock.yml').read_text(encoding='utf-8'))
-    steps = lock['jobs']['pre_activation']['steps']
-    check_membership = next(step for step in steps if step.get('id') == 'check_membership')
-
-    assert check_membership['env'] == {
-        'GH_AW_REQUIRED_ROLES': 'admin,maintainer,write',
-        'GH_AW_ALLOWED_BOTS': 'pydantic-docs',
-    }
-
-
-@pytest.mark.parametrize(
-    'body,commit_id,expected',
-    [
-        ('<!-- gh-aw-workflow-call-id: pydantic/pydantic-ai/pydantic-ai-pr-review -->', 'current-head', 1),
-        ('[gh-aw-workflow-call-id]: # "pydantic%2Fpydantic-ai%2Fpydantic-ai-pr-review"', 'current-head', 1),
-        ('<!-- gh-aw-workflow-call-id: pydantic/pydantic-ai/pydantic-ai-ui-security-review -->', 'current-head', 0),
-        ('[gh-aw-workflow-call-id]: # "pydantic%2Fpydantic-ai%2Fpydantic-ai-ui-security-review"', 'current-head', 0),
-        ('<!-- gh-aw-workflow-call-id: pydantic/pydantic-ai/pydantic-ai-pr-review -->', 'older-head', 0),
-        ('[gh-aw-workflow-call-id]: # "pydantic%2Fpydantic-ai%2Fpydantic-ai-pr-review"', 'older-head', 0),
-        ('No findings.', 'current-head', 0),
-        (None, 'current-head', 0),
-    ],
-)
-def test_ci_review_deduplicates_both_footer_formats(body: str | None, commit_id: str, expected: int):
-    lock = yaml.safe_load((WORKFLOWS_DIR / 'pydantic-ai-pr-review.lock.yml').read_text(encoding='utf-8'))
-    gate = next(step for step in lock['jobs']['eligibility']['steps'] if step.get('id') == 'gate')
-    query = re.search(
-        r"""jq --arg sha "\$HEAD_SHA" --arg caller "\$REVIEW_CALL_ID" '(.+?)'\)""", gate['run'], re.DOTALL
-    )
-    assert query is not None
-    caller = gate['env']['REVIEW_CALL_ID'].replace('${{ github.repository }}', 'pydantic/pydantic-ai')
-    # `$REVIEWS`: every page of reviews, already flattened by `jq 'add // []'`.
-    reviews: list[dict[str, object]] = [
-        {'commit_id': commit_id, 'body': body, 'user': {'login': 'github-actions[bot]'}},
-        {'commit_id': 'current-head', 'body': 'Another review from the same bot.'},
-    ]
-    # Exercise the compiled jq program with its production interpreter.
-    result = subprocess.run(
-        ['jq', '--arg', 'sha', 'current-head', '--arg', 'caller', caller, query.group(1)],
-        input=json.dumps(reviews),
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    assert int(result.stdout) == expected
-
-
-def test_ci_review_stale_preflight_writes_noop_before_safe_outputs_setup(tmp_path: Path):
-    """The host preflight runs before safe-output setup, outside the model/VCR path."""
-    lock = yaml.safe_load((WORKFLOWS_DIR / 'pydantic-ai-pr-review.lock.yml').read_text(encoding='utf-8'))
-    steps = lock['jobs']['agent']['steps']
-    preflight = next(step for step in steps if step.get('name') == 'Skip a PR that closed or moved on while queued')
-    prepare = next(step for step in steps if step.get('name') == 'Prepare Safe Outputs Directories')
-    safe_outputs = tmp_path / 'gh-aw' / 'safeoutputs' / 'outputs.jsonl'
-    assert not safe_outputs.parent.exists()
-
-    gh = tmp_path / 'gh'
-    gh.write_text('#!/bin/sh\nprintf "closed at new-head\\n"\n', encoding='utf-8')
-    gh.chmod(0o755)
-    search_path = os.environ['PATH']
-    env: dict[str, str] = {
-        **os.environ,
-        'PATH': f'{tmp_path}:{search_path}',
-        'RUNNER_TEMP': str(tmp_path),
-        'SAFE_OUTPUTS': str(safe_outputs),
-        'PR': 'repos/pydantic/pydantic-ai/pulls/10450',
-        'HEAD_SHA': 'old-head',
-        'GITHUB_STEP_SUMMARY': str(tmp_path / 'summary.md'),
-        'GITHUB_OUTPUT': str(tmp_path / 'github-output'),
-    }
-    result = subprocess.run(['bash', '-c', preflight['run']], env=env, text=True, capture_output=True, check=True)
-    assert safe_outputs.exists(), result.stdout + result.stderr
-    original = safe_outputs.read_bytes()
-    assert json.loads(original) == {
-        'type': 'noop',
-        'message': 'Not reviewing old-head: the PR is now closed at new-head.',
-    }
-    # Gates `Check out the PR head`.
-    assert (tmp_path / 'github-output').read_text(encoding='utf-8') == 'skipped=true\n'
-
-    subprocess.run(['bash', '-c', prepare['run']], env=env, check=True)
-    assert safe_outputs.read_bytes() == original
-
-
 _AGENT_SETUP_STEPS = [
     'Setup Python',
     'Setup uv',
@@ -155,82 +67,6 @@ _AGENT_SETUP_STEPS = [
     'Install repository workflow policy',
     'Install tools for AWF sandbox (ripgrep)',
 ]
-
-
-def test_ci_review_checks_out_the_pr_after_every_setup_step():
-    """The agent job starts on the default branch, then checks out the PR head and restores agent config from base."""
-    lock = yaml.safe_load((WORKFLOWS_DIR / 'pydantic-ai-pr-review.lock.yml').read_text(encoding='utf-8'))
-    steps = lock['jobs']['agent']['steps']
-    checkouts = [step['with']['ref'] for step in steps if step.get('uses', '').startswith('actions/checkout@')]
-    names = [step.get('name') for step in steps]
-    head = names.index('Check out the PR head')
-
-    assert all(names.index(name) < head for name in _AGENT_SETUP_STEPS)
-    assert checkouts == ['${{ github.event.repository.default_branch }}']
-    assert names[head : head + 3] == [
-        'Check out the PR head',
-        'Restore agent config folders from base branch',
-        'Gather PR review context',
-    ]
-    assert steps[head + 1]['if'] == "steps.stale-pr.outputs.skipped != 'true'"
-    assert steps[head + 1]['env'] == {
-        'BASE': "${{ github.event.pull_request.base.sha || format('origin/{0}', github.event.repository.default_branch) }}"
-    }
-
-
-def test_ci_review_restores_agent_config_from_base(tmp_path: Path):
-    """The base's agent config replaces the PR head's. Other files keep the head's content."""
-    lock = yaml.safe_load((WORKFLOWS_DIR / 'pydantic-ai-pr-review.lock.yml').read_text(encoding='utf-8'))
-    restore = next(
-        step
-        for step in lock['jobs']['agent']['steps']
-        if step.get('name') == 'Restore agent config folders from base branch'
-    )
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-
-    def git(*args: str) -> str:
-        identity = ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false']
-        return subprocess.run(['git', *identity, *args], cwd=repo, text=True, capture_output=True, check=True).stdout
-
-    git('init', '--quiet')
-    _write(repo / 'AGENTS.md', 'base')
-    _write(repo / '.agents' / 'skills' / 'a.md', 'base')
-    _write(repo / '.github' / 'scripts' / 'a.py', 'base')
-    _write(repo / 'agent_docs' / 'index.md', 'base')
-    git('add', '--all')
-    git('commit', '--quiet', '-m', 'base')
-    base = git('rev-parse', 'HEAD').strip()
-
-    git('rm', '--quiet', '-r', 'AGENTS.md', '.github')
-    _write(repo / 'AGENTS.md' / 'a.md', 'head')
-    _write(repo / '.agents' / 'skills' / 'a.md', 'head')
-    _write(repo / '.agents' / 'skills' / 'b.md', 'head')
-    _write(repo / '.pydantic-ai' / 'skills' / 'head.md', 'head')
-    _write(repo / '.mcp.json', '{}')
-    _write(repo / 'agent_docs' / 'index.md', 'head')
-    (repo / '.github').symlink_to('agent_docs')
-    git('add', '--all')
-    git('commit', '--quiet', '-m', 'head')
-    head = git('rev-parse', 'HEAD').strip()
-    _write(repo / '.pydantic-ai' / 'skills' / 'inline.md', 'inline')
-
-    subprocess.run(['bash', '-c', restore['run']], cwd=repo, env={**os.environ, 'BASE': base}, check=True)
-
-    files = {
-        path.relative_to(repo).as_posix(): path.read_text(encoding='utf-8')
-        for path in repo.rglob('*')
-        if path.is_file() and '.git' not in path.relative_to(repo).parts
-    }
-    assert files == {
-        'AGENTS.md': 'base',
-        '.agents/skills/a.md': 'base',
-        '.github/scripts/a.py': 'base',
-        '.pydantic-ai/skills/inline.md': 'inline',
-        'agent_docs/index.md': 'head',
-    }
-    assert not (repo / '.github').is_symlink()
-    assert git('rev-parse', 'HEAD').strip() == head
 
 
 def _write(path: Path, text: str) -> Path:
@@ -1036,7 +872,7 @@ def _setup_checkout_message(tmp_path: Path, events: object, steps: list[dict[str
 
 def test_agent_setup_checkout_rejects_node_setup_after_the_pr_branch(tmp_path: Path):
     """`Setup Node.js` runs before any pull request checkout."""
-    events, steps = _agent_steps('pydantic-ai-pr-review.lock.yml')
+    events, steps = _agent_steps('pydantic-ai-bug-hunter.lock.yml')
     assert _setup_checkout_message(tmp_path, events, steps) is None
 
     steps.insert(_step_index(steps, 'Setup Node.js'), _CHECKOUT_PR_BRANCH_STEP)
@@ -1049,19 +885,17 @@ def test_agent_setup_checkout_rejects_node_setup_after_the_pr_branch(tmp_path: P
 
 def test_agent_setup_checkout_rejects_uv_setup_on_the_event_commit(tmp_path: Path):
     """`Setup uv` and `Setup Python` run on the default branch, not on the commit a pull request event runs on."""
-    events, steps = _agent_steps('pydantic-ai-pr-review.lock.yml')
+    _, steps = _agent_steps('pydantic-ai-bug-hunter.lock.yml')
     checkout = steps[_step_index(steps, 'Checkout repository (gh-aw default)')]
     checkout['with'] = {'persist-credentials': False, 'fetch-depth': 0}
-    message = _setup_checkout_message(tmp_path, events, steps)
+    message = _setup_checkout_message(tmp_path, ['pull_request'], steps)
     assert message is not None
     assert 'after `Checkout repository (gh-aw default)` puts pull request content' in message
     assert '`Setup Python`, `Setup uv`, ' in message
     assert '`Setup Node.js`' in message
 
 
-@pytest.mark.parametrize(
-    'lock_name', sorted(path.name for path in WORKFLOWS_DIR.glob('*.lock.yml') if 'pr-review' not in path.name)
-)
+@pytest.mark.parametrize('lock_name', sorted(path.name for path in WORKFLOWS_DIR.glob('*.lock.yml')))
 def test_agent_setup_checkout_rejects_the_pr_branch_in_every_workflow(tmp_path: Path, lock_name: str):
     events, steps = _agent_steps(lock_name)
     assert _setup_checkout_message(tmp_path, events, steps) is None
@@ -1074,9 +908,10 @@ def test_agent_setup_checkout_rejects_the_pr_branch_in_every_workflow(tmp_path: 
 
 @pytest.mark.parametrize('name', _AGENT_SETUP_STEPS)
 def test_agent_setup_checkout_rejects_each_setup_step_after_the_pr_head(tmp_path: Path, name: str):
-    events, steps = _agent_steps('pydantic-ai-pr-review.lock.yml')
+    events, steps = _agent_steps('pydantic-ai-bug-hunter.lock.yml')
     moved = steps.pop(_step_index(steps, name))
-    steps.insert(_step_index(steps, 'Check out the PR head') + 1, moved)
+    execution = next(index for index, step in enumerate(steps) if step.get('id') == 'agentic_execution')
+    steps[execution:execution] = [{'name': 'Check out the PR head', 'run': 'git checkout --detach "$HEAD_SHA"'}, moved]
     message = _setup_checkout_message(tmp_path, events, steps)
     assert message is not None
     assert f'in the workspace: `{name}`. Check out' in message
@@ -1310,12 +1145,20 @@ def test_each_workflow_exports_primary_and_detector_telemetry(lock: Path):
     workflow = yaml.safe_load(lock.read_text(encoding='utf-8'))
     assert workflow['env']['OTEL_EXPORTER_OTLP_ENDPOINT']
     assert workflow['env']['OTEL_EXPORTER_OTLP_HEADERS']
+    detector_tools = next(step for step in workflow['jobs']['detection']['steps'] if step.get('id') == 'detector_tools')
+    assert detector_tools['with']['vibe'] == "${{ contains(vars.PR_REVIEW_MODEL_CHAIN, '\"mistral/') }}"
     detector = next(
         step for step in workflow['jobs']['detection']['steps'] if step.get('id') == 'detection_agentic_execution'
     )
     assert 'gh_aw_opencode_detect.py' in detector['run']
     assert detector['env']['OPENCODE_API_KEY'] == '${{ secrets.OPENCODE_API_KEY }}'
+    assert detector['env']['OPENCODE_API_KEY_2'] == '${{ secrets.OPENCODE_API_KEY_2 }}'
     assert detector['env']['ZAI_API_KEY'] == '${{ secrets.ZAI_API_KEY }}'
+    assert detector['env']['MISTRAL_API_KEY'] == '${{ secrets.MISTRAL_API_KEY }}'
+    assert detector['env']['MISTRAL_API_KEY_2'] == '${{ secrets.MISTRAL_API_KEY_2 }}'
+    assert detector['env']['PR_REVIEW_MODEL_CHAIN'] == '${{ vars.PR_REVIEW_MODEL_CHAIN }}'
+    assert detector['env']['LOGFIRE_TOKEN'] == '${{ secrets.LOGFIRE_TOKEN }}'
+    assert detector['env']['LOGFIRE_URL'] == '${{ vars.LOGFIRE_URL }}'
     assert 'DEEPINFRA_API_KEY' not in detector['env']
     assert detector['continue-on-error'] is True
     reporter = next(

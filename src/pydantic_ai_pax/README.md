@@ -34,11 +34,15 @@ Pax is batteries included, and most of what it ships is the Harness's
   rough edges of real tool use
 
 Pax adds what a terminal session needs around that: the TUI and its plugins, sessions you can resume, and
-model and account switching. Two things it does not do by default are worth knowing. **Pax runs the agent's
-actions without asking you first**; [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/) is the capability that adds an
-approval step when you compose an agent yourself. And Pax works in the directory you started it in until
-you run [`/sandbox`](https://pydantic.dev/docs/ai/pax/#sandboxes), which starts a conversation somewhere isolated instead: a micro-VM
-on your own machine with [smol](https://pydantic.dev/docs/ai/harness/smol-sandbox/), or a cloud sandbox with [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/).
+model and account switching. Two defaults are worth knowing. **Pax runs in `/permissions auto` by default**
+(backed by harness [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/)): file edits and most
+commands run without asking, while commands that delete, push, rewrite history, use `sudo`, reach the
+network, or install packages, and changes to Pax's own settings, ask first (a convenience rather than a
+sandbox; `/permissions read-only` asks before every file write and command, and `/permissions full` runs
+everything without asking). And Pax works in the directory you started it in until you run
+[`/workspace`](https://pydantic.dev/docs/ai/pax/#sandboxes), which starts a conversation somewhere isolated
+instead: a micro-VM on your own machine with [smol](https://pydantic.dev/docs/ai/harness/smol-sandbox/), or
+a cloud sandbox with [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/).
 
 
 Everything in Pax is a plugin, the coding agent included, so you can add tools,
@@ -55,12 +59,13 @@ loads that agent on its own without Pax's plugins, unless you name some with `-x
 ## Why Pax
 
 - **Your agent, in a coding terminal.** `pax --agent my_module:agent` runs an agent you wrote,
-  with Pax's sessions and models around it. When it behaves, deploy the same object.
+  with Pax's sessions and models around it; its file and shell tools use the workspace it brings.
+  When it behaves, deploy the same object.
 - **Everything is a plugin, the coding agent included.** Add tools, commands and menus without
   forking anything, or swap any piece out. Sandboxes and workspaces are plugins too.
 - **Any model, any account.** Switch models mid-conversation, sign in to several accounts, and
   let a fallback chain move on to the next model when one fails with an error.
-- **Run it in a sandbox.** `/sandbox` starts a conversation inside a micro-VM on your machine or
+- **Run it in a sandbox.** `/workspace` starts a conversation inside a micro-VM on your machine or
   a hosted sandbox, with the same file and shell tools either way.
 - **Fewer model turns with code mode.** The model calls many tools from one Python snippet
   instead of one per turn, and Pax runs each statement as the model writes it. Turn on
@@ -69,8 +74,11 @@ loads that agent on its own without Pax's plugins, unless you name some with `-x
   rewind it to an earlier prompt. `pax --resume-claude` and `pax --resume-codex` continue a
   Claude Code or Codex session, tool calls and sub-agents included, on any model.
 
-Pax runs commands and edits files as you, with no sandbox and no approval step. Run it in a
-project you trust, or put it in a [sandbox](#sandboxes).
+Pax runs commands and edits files as you, outside any sandbox: by default,
+[`/permissions auto`](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions)
+asks before commands that delete, push, rewrite history, use `sudo`, reach the network, or install
+packages, and before changes to Pax's own settings, a convenience rather than a sandbox. Run it in a
+project you trust, or in a [sandbox](#sandboxes).
 
 ## Pydantic AI, the harness SDK, `Coder`, and Pax
 
@@ -108,7 +116,7 @@ a little longer installing so the first start is quicker; `/update now` always i
 Pax comes with the OpenAI, Anthropic, and Google SDKs. Every other model provider has a Pax
 extra of the same name as its `pydantic-ai-slim` extra, such as `bedrock`, `groq`, or `typesafe`
 (TypeSafe's Jev), and `/model` tells you which one when you pick the model. `all` installs every
-provider and every `/sandbox` provider but `local`:
+provider and every `/workspace` provider but `local`:
 
 ```bash
 uv tool install 'pydantic-ai-pax[groq]'
@@ -237,7 +245,7 @@ export EXA_API_KEY=...
 
 Plugins are Python code that runs as you, so only install ones you trust.
 
-To write your own, read the [plugin guide](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/PLUGINS.md).
+To write your own, read the [plugin authoring guide](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/writing-plugins.md).
 Or ask Pax: it has a guide to its own plugin API, so you can ask it to "make a plugin
 that adds a `/standup` command".
 
@@ -275,7 +283,7 @@ remember-my-choice option. It never approves tools: approvals require explicitly
 ### Run a shell command: `!`
 
 Start a line with `!` to run it as a shell command, without asking the model. The command and
-its output are saved, so the model sees them on your next prompt. In a `/sandbox` conversation it runs in
+its output are saved, so the model sees them on your next prompt. In a `/workspace` conversation it runs in
 the sandbox. Use `!!` for interactive programs, such as `!!python`, to give them the whole terminal.
 
 ![Running git log and the project's CLI with !](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/shell.png)
@@ -383,19 +391,19 @@ and the session to resume if you want to continue it.
 
 ## Sandboxes
 
-By default Pax works in the directory you started it in, as you. `/sandbox` starts a new
+By default Pax works in the directory you started it in, as you. `/workspace` starts a new
 conversation somewhere else instead: a micro-VM on your own machine, with [smol](https://pydantic.dev/docs/ai/harness/smol-sandbox/) or [BoxLite](https://pydantic.dev/docs/ai/harness/boxlite-sandbox/), or
 a hosted sandbox with [E2B](https://pydantic.dev/docs/ai/harness/e2b-sandbox/), [boxd](https://pydantic.dev/docs/ai/harness/boxd-sandbox/), [Daytona](https://pydantic.dev/docs/ai/harness/daytona-sandbox/), [OpenSandbox](https://pydantic.dev/docs/ai/harness/opensandbox-sandbox/), [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/), [Render](https://pydantic.dev/docs/ai/harness/render-sandbox/), [Sprites](https://pydantic.dev/docs/ai/harness/sprites-sandbox/) or [Kubernetes](https://pydantic.dev/docs/ai/harness/kubernetes-sandbox/). The file and shell tools are the same either way, and `!`
 runs your command inside the sandbox rather than on your machine.
 
-The sandbox stands in for the launch directory for that conversation, and `/sandbox delete`
+The sandbox stands in for the launch directory for that conversation, and `/workspace delete`
 removes it when you are done. A conversation stays in the sandbox its first turn ran in, and
 forked, resumed and background copies open that same sandbox.
 
-The sandbox's files take the folder trust of the folder you ran `/sandbox` from: in an untrusted
+The sandbox's files take the folder trust of the folder you ran `/workspace` from: in an untrusted
 folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
 its agent folders are not loaded, as they would not be on this machine. Once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the rest of that
-conversation, including resumes and forks; `/trust no` lowers it, and a new `/sandbox` picks up the new decision.
+conversation, including resumes and forks; `/trust no` lowers it, and a new `/workspace` picks up the new decision.
 
 The sandbox gets your branch, its unpushed commits and your uncommitted changes, untracked files
 included. Your own checkout is not changed: the uncommitted files go into a commit made with a
@@ -412,10 +420,10 @@ If your origin is not on GitHub, pushing from the sandbox needs credentials the 
 have. For what a sandboxed workspace can and cannot reach, and for
 running your own agent the same way, see [the workspace docs](https://pydantic.dev/docs/ai/core-concepts/workspace/#run-it-in-a-sandbox).
 
-On Linux, `/sandbox bubblewrap` is the lighter option: it keeps your conversations where they are and
+On Linux, `/workspace bubblewrap` is the lighter option: it keeps your conversations where they are and
 runs the agent's commands and file tools in a [bubblewrap](https://pydantic.dev/docs/ai/harness/bubblewrap-sandbox/) wrapper around the folder,
 where they can write only inside it. It needs the `bwrap` command, and is best effort, not a security
-boundary: commands still run as you, can read your files, and share your network. `/sandbox bubblewrap off`
+boundary: commands still run as you, can read your files, and share your network. `/workspace bubblewrap off`
 turns it off. In `/permissions auto`, the status row says `auto mode (no sandbox)` while neither is in place.
 
 ## Models and accounts
@@ -517,8 +525,9 @@ closes; it stays saved, so click it to pick it up again. See
 ## Pax in your own code
 
 - `pax "Explain this repository"` (or `pax -p ...`) runs one prompt and prints only the answer, as JSON when the output is not a string.
-- `pax --agent my_module:agent` chats with your own Pydantic AI agent, or with an
-  [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) file (`pax --agent agent.yml`); add `--web` to chat with it in your browser.
+- `pax --agent my_module:agent` chats with your own Pydantic AI agent, with the agent and deps a
+  factory function returns, or with an [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) file (`pax --agent agent.yml`);
+  add `--web` to chat with it in your browser.
 - `pax acp` serves Pax's coding agent to an editor such as Zed over the Agent Client Protocol.
 - `open_stock_agent(...)` gives your Python code Pax's coding agent, without the terminal.
 - `chat(agent, deps=...)` opens the Pax terminal on any agent.
@@ -588,6 +597,8 @@ covers everything in detail:
 - [Plugins and integrations](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#plugins-and-integrations):
   MCP, notifications, herdr, Agent of Empires, and telemetry
 - [The plugin guide](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/PLUGINS.md):
+  installing, managing, and the built-in plugins
+- [Writing plugins](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/writing-plugins.md):
   every plugin method, event, and rule
 
 The screenshots are real Pax sessions. Every shot but the hero at the top uses a scripted model
