@@ -7,8 +7,9 @@ launcher's process group) and returns once the wrapper is running. The wrapper p
 command's output to log files next to it, and publishes the exit code when the command ends.
 Each job's files live in one owner-only directory below `.pydantic-ai-harness/shell` in the
 workspace's working directory, never on the host unless the workspace is the host. Status and output are read, and the process group
-is signalled, through the same workspace. A `'windows'` workspace has none of these tools: `_powershell.py` does the same in
-PowerShell there.
+is signalled, through the same workspace. The wrapper's start time is recorded too, so that once its status stops
+changing, a PID or process group ID taken over by an unrelated process is not mistaken for the job's.
+A `'windows'` workspace has none of these tools: `_powershell.py` does the same in PowerShell there.
 """
 
 from __future__ import annotations
@@ -16,17 +17,20 @@ from __future__ import annotations
 import base64
 import heapq
 import json
+import re
 import shlex
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import AnyStr
+from typing import AnyStr, Literal
 
 import anyio
 
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.workspaces import Workspace, WorkspaceCommand, WorkspaceError
+from pydantic_ai_harness._workspace import METADATA_DIR
 from pydantic_ai_harness.shell import _powershell
+from pydantic_ai_harness.shell._events import CommandFinishedEvent
 from pydantic_ai_harness.shell._limits import LIMIT_FUNCTION
 from pydantic_ai_harness.shell._policy import run_model_command
 
@@ -44,6 +48,9 @@ _LOG_CHECK_INTERVAL = 1.0
 
 `sleep 1` stands in where `sleep` takes only whole seconds.
 """
+
+LOST = 'its process is gone without leaving an exit code (killed, or the workspace restarted)'
+"""How a job is described once `Job.alive` finds none of its processes left while its status says it is running."""
 
 POLL_MIN = 0.05
 POLL_MAX = 1.0
@@ -169,6 +176,41 @@ handling is in place, is lost. `Job.kill` therefore creates the job's `stop` fil
 signalling, and the subshell checks for it once a signal would end it.
 """
 
+_IDENTITY_FUNCTION = """identity() {
+  if { read -r boot < /proc/sys/kernel/random/boot_id && read -r stat < "/proc/$1/stat"; } 2> /dev/null; then
+    stat=${stat##*) }
+    set -- "$1" $stat
+    echo "$1 $boot ${21}"
+  elif start=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2> /dev/null) && [ -n "$start" ]; then
+    echo "$1 $start"
+  fi
+}"""
+"""Print what tells process `$1` apart from any later process given the same PID, or nothing when it is gone.
+
+That is its start time: from `/proc` with the boot ID, in clock ticks since boot (field 22 of `stat`, read after
+the command name, which can hold spaces), else from `ps`, to the second, in a fixed locale and time zone so a
+command's `env` can't change how it is written. A workspace with neither prints nothing at launch, and its jobs
+are then only checked for having any process left.
+"""
+
+_ALIVE_SCRIPT = f"""{_IDENTITY_FUNCTION}
+IFS= read -r recorded 2> /dev/null < "$3"
+if [ -z "$recorded" ]; then
+  kill -s 0 -- "$2" 2> /dev/null
+elif [ "$(identity "$1")" = "$recorded" ]; then
+  true
+else
+  case $2 in -*) [ -z "$(identity "${{2#-}}")" ] && kill -s 0 -- "$2" 2> /dev/null ;; *) false ;; esac
+fi && echo alive || echo gone
+"""
+"""Print whether the job with wrapper `$1`, signal target `$2` and identity file `$3` still has a process of its own.
+
+It does while its wrapper is the process the launcher recorded, or, once the wrapper is gone, while its process
+group has members and no leader: a group ID is not given to a new group while a member of the old one is left, so a
+group that outlived its leader is still the job's. A group whose ID now names a leader that is not the wrapper
+belongs to someone else. Without a recorded identity, any process answering signal `0` counts.
+"""
+
 _SIGNAL_SCRIPT = 'true 2> /dev/null > "$3"; kill -s "$1" -- "$2"'
 """Send signal `$1` to `$2`, first creating the stop file `$3` the wrapper checks before starting the command.
 
@@ -211,8 +253,8 @@ _CLAIMED = 'claimed'
 was lost. A word rather than an exit status, as a shell that cannot start the launcher exits 126 itself, such as
 for a command longer than the operating system takes as one argument.
 """
-
-_LAUNCHER = f"""missing=
+_LAUNCHER = f"""{_IDENTITY_FUNCTION}
+missing=
 for tool in {' '.join(_REQUIRED_TOOLS)}; do command -v "$tool" > /dev/null 2>&1 || missing="$missing $tool"; done
 if [ -n "$missing" ]; then echo $missing; exit {_MISSING_TOOLS}; fi
 if [ "$exclusive" = 1 ]; then
@@ -230,6 +272,7 @@ else
   if [ "$(ps -o pgid= -p $$ 2> /dev/null | tr -d ' ')" = "$$" ]; then group=$$; fi
 fi
 while [ ! -e "$dir/status.json" ]; do sleep 0.1 2> /dev/null || sleep 1; done
+identity "$pid" > "$dir/identity"
 : > "$dir/launch.ready"
 echo "$pid $group" > "$dir/handle"
 echo "$pid $group"
@@ -248,6 +291,8 @@ directory exists already.
 
 Before returning, the launcher waits for the wrapper to publish its status after `setsid`
 has detached it: some workspaces kill the launching process group as soon as it exits.
+While the wrapper waits for `launch.ready`, so is certainly running, the launcher records
+its identity (see `_IDENTITY_FUNCTION`), which `Job.alive` checks before trusting the PID.
 The workspace run is bounded by `CONTROL_TIMEOUT`. `sleep 1` stands in where `sleep`
 takes only whole seconds.
 
@@ -389,14 +434,17 @@ class Job:
         """The job launched into `directory`, from its `handle` file, or `None` when there is none."""
         try:
             handle = workspace.paths.join(directory, 'handle')
-            fields = (await workspace.read_bytes(handle)).decode(errors='replace').split()
+            text = _decode_metadata(await workspace.read_bytes(handle))
         except WorkspaceError:
             raise
         except OSError:  # missing, a directory, or unreadable: no job to attach to
             return None
-        if len(fields) != 2 or not fields[0].isdigit():
+        if text is None:
             return None
-        pgid = int(fields[1]) if fields[1].isdigit() else None
+        fields = text.split()
+        if len(fields) != 2 or not (fields[0].isascii() and fields[0].isdigit()):
+            return None
+        pgid = int(fields[1]) if (fields[1].isascii() and fields[1].isdigit()) else None
         return cls(workspace=workspace, directory=directory, pid=int(fields[0]), pgid=pgid, combined=combined)
 
     @property
@@ -428,38 +476,19 @@ class Job:
         """`status.json` as the wrapper published it, or `None` before the first publication."""
         if self._final_status is not None:
             return self._final_status
-        attempts = 1
-        while True:
-            try:
-                text = (await self.workspace.read_bytes(self.status_path)).decode('utf-8', errors='replace')
-                break
-            except FileNotFoundError:
-                return None
-            # Before `PermissionError`: a `WorkspaceError` subclassing it is a backend failure, not a sharing violation.
-            except WorkspaceError:
-                raise
-            except PermissionError:
-                if self.workspace.platform != 'windows' or attempts == _STATUS_READ_ATTEMPTS:
-                    raise
-            attempts += 1
-            await anyio.sleep(_STATUS_READ_DELAY)
-        try:
-            exit_code = json.loads(text)['exit_code']
-        except (ValueError, KeyError, TypeError):
-            exit_code = None
+        data = await _read_status_bytes(self.workspace, self.status_path)
+        text = None if data is None else _decode_metadata(data)
+        if text is None:
+            return None
         # A published exit code never changes; reuse it during drain and final rendering.
-        if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        if _parse_exit_code(text) is not None:
             self._final_status = text
         return text
 
     async def status(self) -> tuple[bool, int | None]:
         """`(running, exit_code)`; a job whose status is not yet published counts as running."""
-        text = await self.status_text()
-        try:
-            exit_code = json.loads(text)['exit_code'] if text is not None else None
-        except (ValueError, KeyError, TypeError):
-            exit_code = None
-        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        exit_code = _parse_exit_code(await self.status_text())
+        if exit_code is None:
             return True, None
         return False, exit_code
 
@@ -510,32 +539,75 @@ class Job:
         cut = past_secrets(data, pad, secrets)
         return start - pad + cut, data[cut:]
 
-    async def kill(self) -> None:
-        """Stop the job's process group: `SIGTERM`, then `SIGKILL` if it is still running after the grace period."""
+    async def alive(self) -> bool:
+        """Whether a process the job launched is left, so its PID and process group are still its own to signal.
+
+        `status.json` alone can't tell: a wrapper killed with its group, or by a workspace restart, never
+        publishes an exit code, and after a restart its PID and group ID can belong to an unrelated process.
+        See `_ALIVE_SCRIPT`. Not checked on a `'windows'` workspace, whose jobs always count as alive.
+        """
+        if self.workspace.platform == 'windows':
+            return True
+        result = await self.workspace.run(
+            [
+                'sh',
+                '-c',
+                _ALIVE_SCRIPT,
+                'alive',
+                str(self.pid),
+                self._target,
+                self.workspace.paths.join(self.directory, 'identity'),
+            ],
+            timeout=CONTROL_TIMEOUT,
+        )
+        answer = result.stdout.strip()
+        if result.exit_code != 0 or answer not in ('alive', 'gone'):
+            raise WorkspaceError(result.stderr.strip() or f'Unable to check whether job {self.pid} is running.')
+        return answer == 'alive'
+
+    async def lost(self) -> bool:
+        """Whether the job's processes are gone without publishing an exit code."""
+        if not (await self.status())[0]:
+            return False
+        # The wrapper publishes its exit code before it exits, so only a status read after finding it gone is final.
+        return not await self.alive() and (await self.status())[0]
+
+    async def kill(self) -> bool:
+        """Stop the job's process group: `SIGTERM`, then `SIGKILL` if it is still running after the grace period.
+
+        Returns `False`, signalling nothing, when no process of the job is left (see `alive`).
+        """
         if self.workspace.platform == 'windows':
             await self._kill_tree()
-            return
-        if not await self._signal('TERM'):
-            return
+            return True
+        if not await self.alive():
+            return False
+        await self._signal('TERM')
         if self.pgid is None:
-            return
+            return True
         # The wrapper's status says nothing about children left in its process group.
         # When it is already finished, avoid waiting a grace period for zombie members.
         if not (await self.status())[0]:
             if await self._signal('0'):
                 await self._signal('KILL')
-            return
+            return True
         # The grace period is counted in the time slept, not read from a clock, so a durable engine that
         # records each signal replays the same ones (as `run_persistent_command`'s foreground wait).
         interval = POLL_MIN
         waited = 0.0
         while waited < _KILL_GRACE_PERIOD:
             if not await self._signal('0'):
-                return
+                return True
             await anyio.sleep(interval)
             waited += interval
             interval = min(interval * 2, POLL_MAX)
         await self._signal('KILL')
+        return True
+
+    @property
+    def _target(self) -> str:
+        """What `kill` is given: the process group, or the wrapper's PID when the group isn't the job's."""
+        return f'-{self.pgid}' if self.pgid is not None else str(self.pid)
 
     async def _kill_tree(self) -> None:
         """End the wrapper's process tree with `taskkill`, publishing the exit code the wrapper no longer can."""
@@ -551,9 +623,8 @@ class Job:
         reporting a job stopped that may still be running, unless `_ZOMBIE_GROUP_SCRIPT` finds
         the group holds only zombies.
         """
-        target = f'-{self.pgid}' if self.pgid is not None else str(self.pid)
         result = await self.workspace.run(
-            ['sh', '-c', _SIGNAL_SCRIPT, 'kill', name, target, self.workspace.paths.join(self.directory, 'stop')],
+            ['sh', '-c', _SIGNAL_SCRIPT, 'kill', name, self._target, self.workspace.paths.join(self.directory, 'stop')],
             timeout=CONTROL_TIMEOUT,
         )
         if result.exit_code == 0:
@@ -574,6 +645,185 @@ class Job:
             await self.workspace.remove(self.directory)
         except FileNotFoundError:
             pass
+
+
+CommandState = Literal['running', 'finished', 'lost', 'unknown']
+"""Observed lifecycle state of a detached shell job."""
+
+_StatusRead = Literal['finished', 'pending', 'missing', 'error']
+
+
+@dataclass(frozen=True, kw_only=True)
+class CommandStatus:
+    """Structured observation of one detached shell job."""
+
+    state: CommandState
+    exit_code: int | None = None
+
+
+JOB_ID_PATTERN = re.compile(r'[0-9a-f]{32}')
+"""Harness shell job directory name: 32 lowercase hex characters (`uuid4().hex` or truncated SHA-256)."""
+
+
+def _is_workspace_shell_status(workspace: Workspace, status_path: str) -> bool:
+    """Whether `status_path` normalizes to `<root>/.pydantic-ai-harness/shell/<job_id>/status.json` in `workspace`."""
+    if '\x00' in status_path:
+        return False
+    paths = workspace.paths
+    norm = paths.normpath(status_path)
+    if (
+        not paths.isabs(norm)
+        or norm.startswith(('\\\\', '//'))
+        or (workspace.platform == 'windows' and not paths.splitdrive(norm)[0])
+    ):
+        return False
+    job_dir = paths.dirname(norm)
+    shell_dir = paths.dirname(job_dir)
+    meta_dir = paths.dirname(shell_dir)
+    if (
+        paths.normcase(paths.basename(norm)) != 'status.json'
+        or JOB_ID_PATTERN.fullmatch(paths.basename(job_dir)) is None
+        or paths.normcase(paths.basename(shell_dir)) != 'shell'
+        or paths.normcase(paths.basename(meta_dir)) != paths.normcase(METADATA_DIR)
+    ):
+        return False
+    if (ref := workspace.ref) is not None and ref.provider in ('local', 'windows'):
+        return paths.normcase(paths.dirname(meta_dir)) == paths.normcase(paths.normpath(ref.id))
+    return True
+
+
+@dataclass(kw_only=True)
+class CommandHandle:
+    """Observe one detached shell job's status through `Job.status()` and `Job.alive()`."""
+
+    workspace: Workspace
+    status_path: str
+    _directory: str = field(init=False, repr=False, compare=False)
+    _job: Job | None = field(default=None, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.status_path = self.workspace.paths.normpath(self.status_path)
+        self._directory = self.workspace.paths.dirname(self.status_path)
+
+    @classmethod
+    def from_event(cls, workspace: Workspace, event: CommandFinishedEvent) -> CommandHandle | None:
+        """Build an observation handle for the detached job named by `event` in `workspace`.
+
+        Returns `None` when `event.status_path` does not name a shell job status file inside `workspace`.
+        """
+        if not _is_workspace_shell_status(workspace, event.status_path):
+            return None
+        return cls(workspace=workspace, status_path=event.status_path)
+
+    @property
+    def directory(self) -> str:
+        """The job's directory inside `workspace`."""
+        return self._directory
+
+    async def status(self, *, timeout: float = CONTROL_TIMEOUT) -> CommandStatus:
+        """Probe the job and return `running`, `finished`, `lost`, or `unknown`.
+
+        A failed or timed-out probe returns `state='unknown'` rather than reporting a finished or lost job.
+        """
+        result = CommandStatus(state='unknown')
+        with anyio.move_on_after(timeout):
+            try:
+                result = await self._probe()
+            except (WorkspaceError, OSError, ValueError):
+                return CommandStatus(state='unknown')
+        return result
+
+    async def _probe(self) -> CommandStatus:
+        exit_code, read_state = await self._read_exit_code()
+        if read_state == 'finished':
+            return CommandStatus(state='finished', exit_code=exit_code)
+        if read_state == 'error':
+            return CommandStatus(state='unknown')
+
+        if self._job is None and (fallback := await self._attach_or_fallback(read_state)) is not None:
+            return fallback
+        assert self._job is not None
+
+        if self.workspace.platform == 'windows':
+            # `Job.alive()` always returns `True` on Windows, so pending liveness cannot be established.
+            return CommandStatus(state='unknown')
+
+        if await self._job.alive():
+            return CommandStatus(state='running')
+        # The wrapper publishes its exit code before exiting, so re-read `status.json` to resolve completion races.
+        running, exit_code = await self._job.status()
+        if not running:
+            return CommandStatus(state='finished', exit_code=exit_code)
+        return CommandStatus(state='lost')
+
+    async def _attach_or_fallback(self, read_state: _StatusRead) -> CommandStatus | None:
+        self._job = await Job.attach(self.workspace, self._directory, combined=True)
+        if self._job is not None:
+            return None
+        if read_state == 'missing':
+            return CommandStatus(state='lost')
+        exit_code, recheck = await self._read_exit_code()
+        if recheck == 'finished':
+            return CommandStatus(state='finished', exit_code=exit_code)
+        return CommandStatus(state='unknown')
+
+    async def _read_exit_code(self) -> tuple[int | None, _StatusRead]:
+        data = await _read_status_bytes(self.workspace, self.status_path)
+        if data is None:
+            return None, 'missing'
+        if (text := _decode_metadata(data)) is None:
+            return None, 'error'
+        return _parse_status(text)
+
+
+_MAX_METADATA_BYTES = 4096
+"""Upper bound on job metadata files (`status.json`, `handle`) decoded in memory (valid files are < 64 bytes)."""
+
+
+def _decode_metadata(data: bytes) -> str | None:
+    """Decode bounded job metadata bytes as UTF-8, returning `None` if `data` exceeds `_MAX_METADATA_BYTES`."""
+    if len(data) > _MAX_METADATA_BYTES:
+        return None
+    return data.decode('utf-8', errors='replace')
+
+
+async def _read_status_bytes(workspace: Workspace, status_path: str) -> bytes | None:
+    """Read `status_path`, returning `None` when absent and retrying Windows sharing violations."""
+    attempts = 1
+    while True:
+        try:
+            return await workspace.read_bytes(status_path)
+        except FileNotFoundError:
+            return None
+        # Before `PermissionError`: a `WorkspaceError` subclassing it is a backend failure, not a sharing violation.
+        except WorkspaceError:
+            raise
+        except PermissionError:
+            if workspace.platform != 'windows' or attempts == _STATUS_READ_ATTEMPTS:
+                raise
+        attempts += 1
+        await anyio.sleep(_STATUS_READ_DELAY)
+
+
+def _parse_status(text: str) -> tuple[int | None, Literal['finished', 'pending', 'error']]:
+    """Parse `status.json` into `(exit_code, state)`, rejecting malformed JSON."""
+    try:
+        exit_code = json.loads(text)['exit_code']
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None, 'error'
+    if exit_code is None:
+        return None, 'pending'
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        return exit_code, 'finished'
+    return None, 'error'
+
+
+def _parse_exit_code(text: str | None) -> int | None:
+    """The integer `exit_code` published in `text`, or `None` while pending or malformed."""
+    if text is None:
+        return None
+    exit_code, _ = _parse_status(text)
+    return exit_code
 
 
 def secret_spans(data: AnyStr, secrets: Sequence[AnyStr], start: int = 0) -> Iterator[tuple[int, int, int]]:

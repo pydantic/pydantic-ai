@@ -271,6 +271,16 @@ file: there is no tool to write to a running command's input.
 
 Background commands and the `shell` tool keep their status and output in files, which needs `mv` and `base64` on the workspace's `PATH`. Without them the call fails at once and names the missing tool.
 
+A command whose processes are gone without recording an exit code, because they
+were killed with `SIGKILL` or the workspace restarted, is reported as
+`[status: lost; ...]`, and `stop_command` signals nothing for it. Before
+signalling a command, Shell checks that its PID still names the process it
+started, by start time (from `/proc`, or `ps` where there is no `/proc`), so a
+process that took over the ID after a workspace restart is not signalled. A
+job started by an earlier version of Shell has no start time recorded, so it is
+only checked for having a process left. A `'windows'` workspace's jobs are never reported
+lost.
+
 ## Persistent commands
 
 Name `shell` in `tools` to register the persistent tool instead of the four
@@ -286,7 +296,7 @@ Shell(tools=['shell'])
 small supervisor that writes its combined output to a log and its exit status to
 a JSON file (`{"pid": ..., "exit_code": ...}`, `exit_code` null while it runs).
 The tool returns the PID and both paths, so the model reads progress with its
-file tools and stops the command with the `kill` command the result names.
+file tools and stops the command with the `kill` command the result names. A command whose processes are gone without an exit code is reported as lost in place of a `kill` command, and a foreground call stops waiting for it.
 
 - **Foreground** waits up to `timeout` seconds (default `default_timeout`, at
   most 270) for the command to exit, then returns the tail of the log followed
@@ -331,6 +341,56 @@ command text and output, so treat them as untrusted when rendering. They add no
 telemetry spans; core already traces the tool call. `total_lines` is the
 deprecated name of `line_count`; it still reads, with a warning, and a payload
 saved under it still loads.
+
+To observe whether a detached job is still running without parsing tool output
+or scanning the workspace, build a `CommandHandle` from the workspace and
+`CommandFinishedEvent` (`CommandHandle.from_event(workspace, event)`), which
+returns `None` if `event.status_path` is not a shell job inside `workspace`, and
+await `handle.status()`. It returns a `CommandStatus` whose `state`
+(`CommandState`) is one of `'running'`, `'finished'`, `'lost'`, or `'unknown'`,
+plus `exit_code` when finished.
+
+`status()` delegates to the same status read and liveness check as `check_command`,
+`stop_command`, and `shell`: it reads `status.json` first, checks liveness when `exit_code`
+is still null, re-reads `status.json` after a negative check to resolve completion races, and
+returns `'unknown'` when a probe fails, times out, or encounters missing or invalid job
+metadata. The same liveness limits apply: jobs without a recorded start-time identity fall
+back to `kill -0` on POSIX, and a `'windows'` workspace's pending jobs report
+`'unknown'` until an exit code is published (or `'lost'` once their files are gone).
+
+```python {names="defined"}
+from collections.abc import AsyncIterable
+
+from pydantic_ai import Agent, AgentStreamEvent, RunContext
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness.shell import CommandFinishedEvent, CommandHandle, Shell
+
+handles: dict[tuple[object, str], CommandHandle] = {}
+
+
+async def track_background(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+    async for event in events:
+        if (
+            isinstance(event, CommandFinishedEvent)
+            and event.exit_code is None
+            and ctx.workspace.ref is not None
+            and (handle := CommandHandle.from_event(ctx.workspace, event)) is not None
+        ):
+            handles[(ctx.workspace.ref, handle.directory)] = handle
+
+
+agent = Agent(
+    'anthropic:claude-opus-5-5',
+    capabilities=[LocalWorkspace('.'), Shell(tools=['shell'])],
+)
+
+
+async def main() -> None:
+    await agent.run('Start a local dev server in the background.', event_stream_handler=track_background)
+    for handle in handles.values():
+        status = await handle.status()
+        print(handle.directory, status.state, status.exit_code)
+```
 
 ## Working directory
 

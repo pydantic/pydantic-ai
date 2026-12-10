@@ -13,6 +13,7 @@ from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import DepsT
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
+from pydantic_ai_pax.runtime.background_commands import BackgroundCommandStore
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
 from pydantic_ai_pax.runtime.session import step_store
 from pydantic_ai_pax.runtime.session_naming import SessionNamer
@@ -46,6 +47,8 @@ class ClaiProcess(Generic[DepsT]):
     """The native Codex provider per account, shared by every session's `ModelResolver`, so each refreshes once."""
     trusts: dict[Path, WorkspaceTrust] = field(default_factory=dict[Path, WorkspaceTrust])
     """Shared folder trust per `TrustScope.key`, accessed on the event loop so every live session in scope shares it."""
+    background_commands: BackgroundCommandStore = field(default_factory=BackgroundCommandStore)
+    """Conversation-owned detached shell jobs observed across live sessions in this process."""
     _trust_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
     """Serializes async store reads and writes across `resolve_trust`, `decide_trust`, and `run_trust_command`."""
 
@@ -121,11 +124,17 @@ class ClaiProcess(Generic[DepsT]):
         conversations = SqliteSessionStore(database=store.path.with_name('sessions.db'))
         plugins = ProcessPlugins[DepsT](store=store, builtin=builtin_plugins, only=only_plugins, launch=launch_plugins)
         plugins.live = live = LiveRuntimes(conversations=conversations)
+        background_commands = BackgroundCommandStore()
         return cls(
             store=store,
             conversations=conversations,
-            tasks=TaskRouter(directory=Path(f'{conversations.database}.tasks'), step_store=step_store(conversations)),
+            tasks=TaskRouter(
+                directory=Path(f'{conversations.database}.tasks'),
+                step_store=step_store(conversations),
+                on_shell_command=background_commands.record,
+            ),
             namer=SessionNamer(store=conversations),
             plugins=plugins,
             live=live,
+            background_commands=background_commands,
         )

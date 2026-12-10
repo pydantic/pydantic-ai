@@ -43,6 +43,14 @@ LINK_MARK = '↗'
 
 
 @dataclass(frozen=True, kw_only=True)
+class BackgroundCommandCounts:
+    """Observed counts of owned background shell jobs for the current conversation."""
+
+    running: int = 0
+    unknown: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
 class StatusLink:
     """A status-row fragment that opens `url` when clicked; the row shows `text` followed by `LINK_MARK`."""
 
@@ -80,6 +88,8 @@ class Status:
     queued: Callable[[], int] = lambda: 0
     queued_at: Callable[[], float | None] = lambda: None
     """When the oldest queued input was entered; its wait shows in whole minutes once it reaches one."""
+    background_commands: Callable[[], BackgroundCommandCounts] = BackgroundCommandCounts
+    """Live and unknown background shell command counts owned by this conversation and its descendants."""
     _text_response: ModelResponse | None = field(default=None, init=False, repr=False)
     _streamed_text: bool = field(default=False, init=False, repr=False)
     _seen_native_calls: set[str] = field(default_factory=set[str], init=False, repr=False)
@@ -126,6 +136,7 @@ class Status:
         ('hide', 'queued'),
         ('hide', 'updates'),
         ('hide', 'live'),
+        ('hide', 'background_commands'),
         ('hide', 'workspace'),
         ('hide', 'plugins'),
         ('hide', 'permissions'),
@@ -299,6 +310,7 @@ class Status:
             'output': [(theme.LITHIUM, output), (theme.MUTED, f' {output_label}')],
             'cost': [(theme.MUTED, cost)],
             'activity': activity,
+            'background_commands': _background_command_fragments(self.background_commands()),
             'plugins': self._plugin_fragments(),
             'updates': [(theme.MUTED, self.updates())],
             'live': [(theme.MUTED, self.live())],
@@ -474,6 +486,17 @@ def _permission_fragments(
     if mode == 'auto' and unwrapped():
         return [(theme.MUTED, f'{_PERMISSION_LABELS[mode]} (no sandbox)')]
     return [(theme.WARNING if mode == 'full' else theme.MUTED, _PERMISSION_LABELS[mode])]
+
+
+def _background_command_fragments(counts: BackgroundCommandCounts) -> list[tuple[str, str]]:
+    """Live background command count, highlighting unprobed or failed-probe jobs without reporting zero."""
+    if not counts.running and not counts.unknown:
+        return []
+    if not counts.unknown:
+        return [(theme.MUTED, f'bg cmds: {counts.running}')]
+    if not counts.running:
+        return [(theme.MUTED, 'bg cmds: '), (theme.WARNING, f'{counts.unknown}?')]
+    return [(theme.MUTED, f'bg cmds: {counts.running}'), (theme.WARNING, f'+{counts.unknown}?')]
 
 
 def _workspace_with_trust(path: str, trust: list[tuple[str, str]]) -> list[tuple[str, str]]:

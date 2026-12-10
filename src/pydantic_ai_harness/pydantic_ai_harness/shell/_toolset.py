@@ -6,7 +6,6 @@ import fnmatch
 import hashlib
 import os
 import posixpath
-import re
 import shlex
 import uuid
 import weakref
@@ -26,7 +25,7 @@ from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, W
 from pydantic_ai_harness._output import truncate_tail
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
-from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans
+from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, JOB_ID_PATTERN, LOST, Job, past_secrets, secret_spans
 from pydantic_ai_harness.shell._limits import (
     JOB_DIR_CLEANUP_DENIED,
     format_exit_code,
@@ -51,8 +50,7 @@ _OUTPUT_BYTES_PER_CHAR = 4
 """UTF-8 bytes per character at most: reading `4 * max_output_chars` bytes of a log keeps every character the cap keeps."""
 
 
-_COMMAND_ID = re.compile(r'[0-9a-f]{32}')
-"""A background command's ID: the name of its job directory."""
+_LOST_STATUS = f'[status: lost; {LOST}]'
 
 # The `persist_cwd` wrapper around a `run_command` command, run as `/bin/sh -c _PERSIST_CWD sh STATE STAGED START MARKER
 # LOST COMMAND`. The command runs through `eval` in this shell, as it would run on its own: `$$`, traps, `cd -` and
@@ -431,7 +429,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
 
     async def _job(self, ctx: RunContext[AgentDepsT], command_id: str) -> Job | None:
         """The background command `command_id` names in the workspace, started by this run or an earlier one."""
-        if not _COMMAND_ID.fullmatch(command_id):
+        if not JOB_ID_PATTERN.fullmatch(command_id):
             return None
         directory = ctx.workspace.paths.join(await self._jobs_base(ctx), command_id)
         return await Job.attach(ctx.workspace, directory, combined=False)
@@ -648,12 +646,15 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             return f'[Error: unknown command ID {command_id!r}]'
 
         running, exit_code = await job.status()
+        lost = False
+        if running and not await job.alive():
+            # The wrapper publishes its exit code before it exits, so only a status read after finding it gone is final.
+            running, exit_code = await job.status()
+            lost = running
         stdout, stderr = await self._read_bg_output(job)
 
-        parts = [
-            _labelled(stdout, stderr, empty='(no output yet)'),
-            f'[status: {"running" if running else "finished"}]',
-        ]
+        status = _LOST_STATUS if lost else f'[status: {"running" if running else "finished"}]'
+        parts = [_labelled(stdout, stderr, empty='(no output yet)'), status]
         if exit_code is not None:
             parts.append(format_exit_code(exit_code, self._max_file_bytes))
         return '\n'.join(parts)
@@ -674,16 +675,19 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             return f'[Error: unknown command ID {command_id!r}]'
 
         running, exit_code = await job.status()
+        killed = False
         if running or job.pgid is not None:
             # The wrapper can publish a finished status while children still occupy its group.
             with anyio.CancelScope(shield=True):
-                await job.kill()
+                killed = await job.kill()
                 # A group that ignored SIGTERM is killed with SIGKILL, which its wrapper cannot
                 # outlive to publish a status: the command is stopped, with no exit code to report.
-                _, exit_code = await job.status()
+                running, exit_code = await job.status()
+        # Nothing was left to stop, and it went without publishing an exit code.
+        lost = running and not killed
 
         stdout, stderr = await self._read_bg_output(job)
-        parts = [_labelled(stdout, stderr, empty='(no output)'), '[stopped]']
+        parts = [_labelled(stdout, stderr, empty='(no output)'), _LOST_STATUS if lost else '[stopped]']
         if exit_code is not None:
             parts.append(format_exit_code(exit_code, self._max_file_bytes))
         try:

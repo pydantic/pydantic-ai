@@ -48,6 +48,7 @@ FooterField = Literal[
     'output',
     'cost',
     'activity',
+    'background_commands',
     'plugins',
     'updates',
     'live',
@@ -55,7 +56,9 @@ FooterField = Literal[
     'assistant_age',
 ]
 FOOTER_FIELDS: tuple[FooterField, ...] = get_args(FooterField)
-DEFAULT_FOOTER_FIELDS: tuple[FooterField, ...] = tuple(name for name in FOOTER_FIELDS if name != 'assistant_age')
+DEFAULT_FOOTER_FIELDS: tuple[FooterField, ...] = tuple(
+    name for name in FOOTER_FIELDS if name not in ('background_commands', 'assistant_age')
+)
 PermissionMode = Literal['full', 'auto', 'read-only']
 """harness `PermissionMode`, spelled out so reading settings imports no harness code."""
 PERMISSION_MODES: tuple[PermissionMode, ...] = get_args(PermissionMode)
@@ -329,7 +332,7 @@ class Settings(BaseModel):
         default=list(DEFAULT_FOOTER_FIELDS),
         description=(
             'Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. '
-            'Use /set to configure the layout or reset it. assistant_age is off by default.'
+            'Use /set to configure the layout or reset it. background_commands and assistant_age are off by default.'
         ),
     )
     diff_blocks: bool = Field(

@@ -55,7 +55,7 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING, FooterSource, footer_settings_menu
 from pydantic_ai_pax.ui.menus.set_menu import settings_menu
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.status import TEXT_TIME, Status, StatusLine
+from pydantic_ai_pax.ui.rendering.status import TEXT_TIME, BackgroundCommandCounts, Status, StatusLine
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs
 from tests.pax.test_live_prompt import editor
 
@@ -119,7 +119,18 @@ def test_queued_shows_the_oldest_wait_after_a_minute() -> None:
 
 
 async def test_conditional_fields_empty_layout_and_narrow_terminal() -> None:
-    status = Status(fields=lambda: ['cost', 'workspace', 'plugins', 'updates', 'live', 'queued', 'assistant_age'])
+    status = Status(
+        fields=lambda: [
+            'cost',
+            'workspace',
+            'background_commands',
+            'plugins',
+            'updates',
+            'live',
+            'queued',
+            'assistant_age',
+        ]
+    )
     assert status.text() == ''
     status.fields = lambda: []
     assert status.text() == '' and status.toolbar() == []
@@ -151,6 +162,44 @@ def test_the_footer_shows_the_permission_mode_it_reads_on_each_paint() -> None:
     status.context_tokens, status.context_window = 61_000, 1_000_000
     assert ''.join(text for _, text in status.toolbar(width=60)) == 'opus | read-only | context: 61k/1m tokens | ready'
     assert ''.join(text for _, text in status.toolbar(width=45)) == 'opus | context: 61k/1m tokens | ready'
+
+
+def test_the_footer_renders_background_command_states_and_keeps_them_across_subagent_focus() -> None:
+    counts = [BackgroundCommandCounts()]
+    shown: list[FooterField] = ['model', 'activity', 'background_commands']
+    status = Status(fields=lambda: shown, model='opus', background_commands=lambda: counts[0])
+    assert status.text() == 'opus | ready'
+
+    counts[0] = BackgroundCommandCounts(running=2)
+    assert status.text() == 'opus | ready | bg cmds: 2'
+    assert (theme.MUTED, 'bg cmds: 2') in status.toolbar()
+
+    counts[0] = BackgroundCommandCounts(unknown=1)
+    assert status.text() == 'opus | ready | bg cmds: 1?'
+    assert (theme.WARNING, '1?') in status.toolbar()
+
+    counts[0] = BackgroundCommandCounts(running=2, unknown=1)
+    assert status.text() == 'opus | ready | bg cmds: 2+1?'
+    assert (theme.MUTED, 'bg cmds: 2') in status.toolbar()
+    assert (theme.WARNING, '+1?') in status.toolbar()
+
+    # Focused sub-agent figures do not shadow the conversation's background command count.
+    status.subagent = lambda: Status(agent='worker [12345678]', model='sonnet', activity='working')
+    assert status.text() == 'sonnet | working (worker [12345678]) | bg cmds: 2+1?'
+
+    # Narrow terminal hides background_commands after live and before workspace.
+    status.subagent = lambda: None
+    counts[0] = BackgroundCommandCounts(running=2)
+    shown[:] = ['model', 'workspace', 'context', 'activity', 'background_commands', 'live']
+    status.workspace = '/work/project'
+    status.context_tokens, status.context_window = 10_000, 100_000
+    status.live = lambda: '2 live'
+    assert ''.join(text for _, text in status.toolbar(width=68)) == (
+        'opus | …/project | context: 10k/100k tokens | ready | bg cmds: 2'
+    )
+    assert ''.join(text for _, text in status.toolbar(width=58)) == (
+        'opus | …/project | context: 10k/100k tokens | ready'
+    )
 
 
 DEEP = '/home/dev/work/clients/acme/services/billing/jsonrc'

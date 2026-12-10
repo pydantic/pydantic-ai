@@ -40,8 +40,10 @@ from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.plan_mode import plan_approval_ask
+from pydantic_ai_harness.shell import CommandFinishedEvent
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskQuestionAskedEvent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer, terminal_plan_approver
@@ -100,6 +102,7 @@ from pydantic_ai_pax.plugins.loader import PluginError, SessionPlugins
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime import image_codec
+from pydantic_ai_pax.runtime.background_commands import BackgroundCommandObserver
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
 from pydantic_ai_pax.runtime.footer_activity import FooterActivity
 from pydantic_ai_pax.runtime.forks import Forks
@@ -435,16 +438,10 @@ def create_shell(
 
     session_settings = SessionSettings(session=session, console=console, settings=settings)
 
-    def apply_setting(key: str, settings: Settings) -> None:
-        session_settings(key, settings)
-        # A model chosen outside the prompt, as from the web UI, shows at once, not at the next read; a running
-        # turn holds the change, and its model, until it ends.
-        shell.show_model()
-
     context = CommandContext(
         settings=settings,
         store=store,
-        apply_setting=apply_setting,
+        apply_setting=lambda key, updated: shell.apply_setting(key, updated),
         project=project,
         settings_for=settings_for,
         workspace=lambda: Path(session.workspace),
@@ -808,9 +805,15 @@ def create_shell(
         spinners=spinners,
         updates=updates,
     )
-    footer.on_switch = shell.plan_mode.reset
+
+    def on_switch() -> None:
+        shell.plan_mode.reset()
+        shell.background_commands.wake()
+
+    footer.on_switch = on_switch
 
     async def on_delete(event: ConversationDeleted) -> None:
+        process.background_commands.drop(event.conversation_id)
         await shell.plan_mode.clear_conversation(event.conversation_id)
         await loader.fire(event)
 
@@ -1042,6 +1045,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Whether the terminal redraws this session to show it; see `redrawn`."""
     forks: Forks[DepsT, OutputT] = field(init=False)
     tasks: Tasks = field(init=False)
+    background_commands: BackgroundCommandObserver = field(init=False)
     plan_mode: SessionPlanMode[DepsT] = field(init=False)
     """Per-session plan-mode toggle (`/plan` and `Shift+Tab`), off by default."""
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
@@ -1157,6 +1161,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Count this session among the process's live sessions, as again after a failed `/reload`; `close` leaves them."""
         self.sessions.join()
         self.tasks.join()
+        self.background_commands.join()
         self.process.live.add(self)
 
     async def close(self, reason: SessionEndReason) -> None:
@@ -1190,6 +1195,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         finally:
             self.sessions.close()
             self.tasks.close()
+            self.background_commands.close()
             self.process.live.remove(self)
 
     @contextmanager
@@ -1264,6 +1270,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             task_renderers=self.loader.task_renderers,
         )
         self.status.subagent = self.tasks.focused
+        self.background_commands = BackgroundCommandObserver(
+            store=self.process.background_commands,
+            conversation_id=lambda: self.session.summary.id,
+            enabled=lambda: 'background_commands' in self.context.settings.footer_fields,
+            on_change=self._background_commands_changed,
+        )
+        self.status.background_commands = self.background_commands.counts
+        self.session.on_shell_command = self._observe_shell_command
 
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
         def runnable() -> list[QueuedPrompt]:
@@ -1317,9 +1331,26 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self._plan_approvals = HandleDeferredToolCalls[DepsT](plan_approval_ask(terminal_plan_approver(answerer)))
         return self._plan_approvals
 
+    def apply_setting(self, key: str, updated: Settings) -> None:
+        """Apply a changed setting to the session and refresh dependent footer state."""
+        self.session_settings(key, updated)
+        if key == 'display.footer_fields':
+            self.background_commands.wake()
+        # A model chosen outside the prompt, as from the web UI, shows at once, not at the next read; a running
+        # turn holds the change, and its model, until it ends.
+        self.show_model()
+
     def refresh_cost(self) -> None:
         """Update the footer cost from the retained history and recorded auxiliary usage."""
         _refresh_status_cost(self.status, self.session.messages, self.session)
+
+    def _observe_shell_command(self, workspace: Workspace, event: CommandFinishedEvent) -> None:
+        self.process.background_commands.record(self.session.summary.id, workspace, event)
+
+    def _background_commands_changed(self) -> None:
+        if self.editor is not None:
+            self.editor.paint()
+        self.live_session.changed()
 
     def run_plugins(self) -> tuple[AgentCapability[DepsT], ...]:
         """Capabilities bound to the next run: supplied, plugin-registered (guarded), plan mode and its terminal approval fallback, permissions, UI hooks, strict mode off, then speculation.
@@ -1622,7 +1653,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         try:
             # Commands and turns run here: a process-scoped plugin's host follows this session meanwhile.
             with handling(self.loader.live_session):
-                async with self.process.tasks.opened(view=self.tasks) as owner:
+                async with self.process.tasks.opened(view=self.tasks) as owner, self.background_commands.opened():
                     if isinstance(self.agent, StockAgent):
                         self.session.delegations = owner
                     # Reports a task left while no Pax ran are known once the owner opened.
