@@ -1295,7 +1295,7 @@ async def test_history_processor_failing_as_the_session_closes_goes_through_on_r
         raise RuntimeError('history rejected')
 
     @hooks.on.run_error
-    async def record(ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[Any]:
+    async def record(ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[str]:
         errors.append(error)
         raise error
 
