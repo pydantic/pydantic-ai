@@ -481,9 +481,14 @@ _ERROR_BODY_ADAPTER = TypeAdapter(dict[str, object])
 
 
 def _error_field(body: object, name: str) -> str | None:
-    """Return `error.<name>` of a decoded error body, or `None` when it has none."""
+    """Return `error.<name>` (wrapped) or `<name>` (unwrapped) of a decoded error body, or `None`.
+
+    Anthropic SDK errors and raw HTTP JSON keep the `{"error": {...}}` envelope, whereas
+    `AsyncOpenAI._make_status_error` unwraps `body["error"]` before attaching `body` to `ModelHTTPError`.
+    """
     try:
-        error = _ERROR_BODY_ADAPTER.validate_python(_ERROR_BODY_ADAPTER.validate_python(body).get('error'))
+        parsed = _ERROR_BODY_ADAPTER.validate_python(body)
+        error = _ERROR_BODY_ADAPTER.validate_python(parsed['error']) if 'error' in parsed else parsed
     except ValidationError:
         return None
     value = error.get(name)

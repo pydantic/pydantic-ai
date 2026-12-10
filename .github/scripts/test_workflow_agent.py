@@ -503,7 +503,8 @@ async def test_workflow_finished_names_the_provider_failure(capfire: CaptureLogf
         raise ModelHTTPError(
             402,
             'deepseek-v4.1-flash-fast',
-            {'error': {'code': 'key_budget_exceeded', 'message': 'Key budget exceeded'}},
+            # `AsyncOpenAI._make_status_error` unwraps `{"error": {...}}` before attaching `body` to `ModelHTTPError`.
+            {'code': 'key_budget_exceeded', 'message': 'Key budget exceeded', 'type': 'api_error'},
         )
 
     agent = workflow.build_agent()

@@ -3767,19 +3767,35 @@ def _zai_429_body(code: str | int) -> dict[str, object]:
         (ModelHTTPError(429, 'glm-5.3-flash', _zai_429_body('9999')), 'rate_limit', 429),
         (
             ModelHTTPError(
-                402, 'deepseek-v4.1-flash-fast', {'error': {'code': 'key_budget_exceeded', 'type': 'api_error'}}
+                403, 'deepseek-v4.1-flash-fast', {'type': 'max_cache_misses_exceeded', 'message': 'Cache misses'}
             ),
+            'cache_miss_limit',
+            403,
+        ),
+        (
+            ModelHTTPError(402, 'deepseek-v4.1-flash-fast', {'code': 'key_budget_exceeded', 'type': 'api_error'}),
+            'plan_limit',
+            402,
+        ),
+        (
+            ModelHTTPError(402, 'deepseek-v4.1-flash-fast', {'code': 'insufficient_credits', 'type': 'api_error'}),
             'plan_limit',
             402,
         ),
         (
             ModelHTTPError(
-                402, 'deepseek-v4.1-flash-fast', {'error': {'code': 'insufficient_credits', 'type': 'api_error'}}
+                402, 'deepseek-v4.1-flash-fast', {'error': {'code': 'key_daily_budget_exceeded', 'type': 'api_error'}}
             ),
             'plan_limit',
             402,
         ),
         (ModelHTTPError(402, 'test-model', {'error': {'type': 'payment_required_error'}}), 'other', 402),
+        (ModelHTTPError(402, 'test-model', {'type': 'payment_required_error'}), 'other', 402),
+        (
+            ModelHTTPError(403, 'test-model', {'type': 'max_cache_misses_exceeded', 'error': 'not-a-dict'}),
+            'authentication',
+            403,
+        ),
         (UsageLimitExceeded('request limit'), 'request_limit', None),
         (shim.RunTimeLimitExceeded(), 'time_limit', None),
         (TimeoutError(), 'timeout', None),
