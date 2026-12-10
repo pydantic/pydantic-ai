@@ -1776,7 +1776,8 @@ class Session(Generic[DepsT, OutputT]):
     ) -> tuple[str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
-        The `workspace` is `'new'` when `previous` last worked in another local directory. With `usage_limits`
+        The `workspace` is `'new'` when `previous` last worked in another local directory than Pax's workspace, or,
+        for an `--agent` agent, than `agent_folder`, where its `LocalWorkspace('.')` is pinned. With `usage_limits`
         (`run.request_limit`), the last request the limits allow answers instead of raising — except when the
         sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending the fallback
         would make core flatten its overrides (#16708).
@@ -1791,7 +1792,12 @@ class Session(Generic[DepsT, OutputT]):
                 )
             )
         workspace: Literal['new'] | None = None
-        if await self._add_local_workspace(capabilities) and _stale_local_workspace(previous, self.workspace):
+        folder: str | None = None
+        if await self._add_local_workspace(capabilities):
+            folder = self.workspace
+        elif self.agent_folder is not None and _supplies_workspace(self.configured_capabilities, include_dynamic=False):
+            folder = str(self.agent_folder)
+        if folder is not None and _stale_local_workspace(previous, folder):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
         if self.usage_limits is not None and not _would_flatten_group(capabilities):

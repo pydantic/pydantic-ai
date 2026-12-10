@@ -225,7 +225,8 @@ Windows, `NO_COLOR`, or `PAX_NO_SPLASH=1` (or `CLAI_NO_SPLASH=1`).
 Pax file tools can access paths outside the workspace, including `/tmp`, and do
 not protect secret files or repository metadata. OS permissions still apply.
 Pax attaches the launch directory as the agent's workspace, so relative paths
-and commands start there. A plugin or agent capability that supplies its own
+and commands start there; an agent you pass with `--agent` uses only the workspace it brings
+(see [Your own agent](#your-own-agent)). A plugin or agent capability that supplies its own
 workspace, such as a sandbox, takes the launch directory's place; a capability
 function that supplies none leaves the launch directory in use. Commands get
 Pax's environment minus LLM provider API keys. To keep the file tools inside the
@@ -4871,8 +4872,8 @@ supplies, such as `capabilities=[LocalWorkspace('.')]` for the folder you start 
 without one runs with none. Earlier versions gave every agent the session's folder when it had no
 workspace; to keep that, add `LocalWorkspace('.')` to the agent (or `LocalWorkspace: '.'` under a
 spec's `capabilities`). `LocalWorkspace('.')` pins its root when Pax imports the agent, so `--worktree`
-and `--resume` move the session but not the agent's tools, which stay in the launch directory. To work in
-a worktree, start Pax inside it.
+and `--resume` move the session but not the agent's tools, which stay in the launch directory, also when a
+resumed conversation last worked in another folder. To work in a worktree, start Pax inside it.
 
 If your agent pairs [`LocalWorkspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/)
 with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
