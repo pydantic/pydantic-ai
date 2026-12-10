@@ -84,7 +84,10 @@ DEFER_LOADING_FEATURE = 'mcp-defer-loading'
 
 
 def _requires(settings: MCPSettings) -> dict[str, list[str]]:
-    """Tag servers saved with the on-demand keys: a build without them drops the servers instead of failing."""
+    """Tag servers saved with the on-demand keys: a build without them drops the servers instead of failing.
+
+    `host.save_settings` writes both keys for every server, so it leaves only an empty `servers` untagged.
+    """
     if any({'defer_loading', 'description'} & server.model_fields_set for server in settings.servers.values()):
         return {'servers': [DEFER_LOADING_FEATURE]}
     return {}
