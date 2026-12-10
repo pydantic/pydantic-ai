@@ -297,6 +297,17 @@ def _output(result: pytest.RunResult) -> str:
     return result.stdout.str() + result.stderr.str()
 
 
+def test_plugin_does_nothing_until_a_suite_enables_it(pytester: pytest.Pytester) -> None:
+    """Installing `pydantic-evals` doesn't load the plugin: without `-p` or `pytest_plugins`, the marker does nothing."""
+    pytester.makepyfile(_with_dataset(_UPPERCASE_TEST))
+
+    result = pytester.runpytest('-p', 'no:pretty')
+
+    result.assert_outcomes(errors=1)
+    result.stdout.fnmatch_lines(["*fixture 'text' not found*"])
+    assert 'Pydantic Evals' not in result.stdout.str()
+
+
 def test_eval_mark_uses_function_as_task(pytester: pytest.Pytester) -> None:
     pytester.makepyfile(_with_dataset(_UPPERCASE_TEST))
 
