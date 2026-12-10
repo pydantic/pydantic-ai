@@ -485,10 +485,10 @@ class TranscriptBuffer:
         self._lines = 0
         self._row_cache: OrderedDict[MarkdownBlock, int] = OrderedDict()
         self._cached_rows = 0
-        self._paint: int | None = None
-        """Generation of the paint in progress; blocks stamped with it are not evicted mid-paint."""
-        self._paint_reads: dict[MarkdownBlock, int] = {}
-        """Blocks read by the current paint, stamped with its generation."""
+        self._paint_depth = 0
+        """Paint scopes in progress; nested scopes share the outermost paint's reads."""
+        self._paint_reads: set[MarkdownBlock] = set()
+        """Blocks read since the outermost paint opened; not evicted until it closes."""
         self.changed: Callable[[], None] = _ignore
         """Asks for a frame once a Markdown part changes; the surface showing the transcript sets it."""
         self._pending = ''
@@ -523,8 +523,8 @@ class TranscriptBuffer:
         vars(transcript).setdefault('changed', _ignore)
         transcript._row_cache = OrderedDict()
         transcript._cached_rows = 0
-        transcript._paint = None
-        transcript._paint_reads = {}
+        transcript._paint_depth = 0
+        transcript._paint_reads = set()
         for index, item in enumerate(transcript._items):
             # StringIO is a stable dependency type across Pax reloads.
             if isinstance(item, io.StringIO):
@@ -561,8 +561,8 @@ class TranscriptBuffer:
         if count > 0:
             self._row_cache[block] = count
             self._cached_rows += count
-        if self._paint is not None:
-            self._paint_reads[block] = self._paint
+        if self._paint_depth:
+            self._paint_reads.add(block)
             return
         # Keep the block just read even if it alone exceeds the budget (its source already
         # bounds its rows), so repeated paints don't re-render it; evict everything older.
@@ -573,41 +573,39 @@ class TranscriptBuffer:
 
     @contextmanager
     def painting(self) -> Generator[None]:
-        """One paint: reads stamp their generation and never evict each other mid-paint.
+        """One paint: blocks it reads are not evicted until the outermost scope closes.
 
-        Trimming runs at the end, and only drops blocks no paint read, so the visible
-        blocks stay cached across the `rows()`/`continued()` pair and the next paint.
-        Outside a paint, the last-read block alone may exceed the budget. Inside one,
-        the blocks just read may: the panel is bounded by its height, so at most a
+        Nested scopes share the outermost paint's reads, so a read inside `window()` or
+        `joins()` still protects the block when `PromptSurface._paint` trims. Trimming
+        runs when the depth returns to zero, and only drops blocks no paint read, so the
+        visible blocks stay cached across the `rows()`/`continued()` pair and the next
+        paint. Outside a paint, the last-read block alone may exceed the budget. Inside
+        one, the blocks just read may: the panel is bounded by its height, so at most a
         frame's worth of oversized blocks is retained.
         """
-        outer = self._paint
-        generation = (outer or 0) + 1
-        self._paint = generation
+        self._paint_depth += 1
         try:
             yield
         finally:
-            self._paint = outer
-            if outer is None:
-                self._trim_paint_cache(generation)
-            else:
-                self._paint_reads = {b: g for b, g in self._paint_reads.items() if g == outer}
+            self._paint_depth -= 1
+            if self._paint_depth == 0:
+                self._trim_paint_cache()
 
-    def _trim_paint_cache(self, generation: int) -> None:
+    def _trim_paint_cache(self) -> None:
         """Drop blocks no paint read until the budget holds or only just-read blocks remain."""
         for block in list(self._row_cache):
             if self._cached_rows <= self.max_lines:
                 break
-            if self._paint_reads.get(block) == generation:
+            if block in self._paint_reads:
                 continue
             self._cached_rows -= self._row_cache.pop(block)
             block.drop_rows()
-        self._paint_reads = {}
+        self._paint_reads = set()
 
     def _evict_cache(self, item: _Item) -> None:
         if isinstance(item, MarkdownBlock):
             self._cached_rows -= self._row_cache.pop(item, 0)
-            self._paint_reads.pop(item, None)
+            self._paint_reads.discard(item)
             item.drop_rows()
 
     def _watch(self, block: MarkdownBlock, *, item: int) -> Callable[[], None]:
@@ -723,7 +721,7 @@ class TranscriptBuffer:
             if block is not kept:
                 self._evict_cache(block)
         if kept is not None:
-            self._paint_reads.pop(kept, None)
+            self._paint_reads.discard(kept)
         self._first = self.end - (kept is not None)
         self._items.clear()
         self._chars = self._lines = 0

@@ -835,14 +835,63 @@ def test_paint_reads_do_not_evict_each_other_and_trim_after_the_paint() -> None:
     assert calls == [0, 2, 1]
     assert window == ['a1', 'a2', 'a3', 'b1', 'b2', 'b3', '']
     assert joins == (False,) * 8
-    # The next paint reads both visible blocks from cache; `joins()` also looks
-    # one row past the window, so the trimmed oldest block renders once there.
+    # Visible blocks are cache hits on later paints. Walking up still probes
+    # item 0 once per paint, so the block trimmed after the first paint renders
+    # once per following paint; the visible blocks never re-render.
     assert view.window(width=40, height=7) == window
     assert view.joins() == joins
-    # Visible blocks came from cache; the one look-ahead render (the trimmed
-    # oldest block, item 0) is the only new call, and it lags its trim by a paint.
     assert calls == [0, 2, 1, 0]
     assert _cached_rows(buffer) == 6
+
+
+def test_nested_paint_reads_survive_the_outer_trim() -> None:
+    buffer = TranscriptBuffer(max_lines=4, max_chars=10_000)
+    calls: list[int] = []
+    _expandable_block(buffer, summary='old\n', expanded_text='o1\no2\no3\n', calls=calls, index=0, width=40)
+    _expandable_block(buffer, summary='s\n', expanded_text='a1\na2\na3\n', calls=calls, index=1, width=40)
+    _expandable_block(buffer, summary='s\n', expanded_text='b1\nb2\nb3\n', calls=calls, index=2, width=40)
+    assert buffer.toggle_details() is True
+    assert [Text.from_ansi(row).plain for row in buffer.rows(0, width=40)] == ['o1', 'o2', 'o3']
+    assert calls == [0]
+
+    view = TranscriptView(buffer)
+    # The surface wraps the whole paint; `window()`/`joins()` nest inside it. Their
+    # reads must survive the outer trim, or every following paint re-renders.
+    for _ in range(2):
+        with buffer.painting():
+            window = view.window(width=40, height=7)
+            joins = view.joins()
+        assert window == ['a1', 'a2', 'a3', 'b1', 'b2', 'b3', '']
+        assert joins == (False,) * 8
+    # Nested reads survive the outer trim: all three blocks, including the one
+    # the view only probes while walking up, stay cached across both paints.
+    assert calls == [0, 2, 1]
+    assert _cached_rows(buffer) == 9
+
+
+def test_paint_keeps_an_oversized_visible_block_cached_across_paints() -> None:
+    buffer = TranscriptBuffer(max_lines=4, max_chars=10_000)
+    calls: list[int] = []
+    _expandable_block(buffer, summary='old\n', expanded_text='o1\no2\no3\n', calls=calls, index=0, width=40)
+    _expandable_block(
+        buffer,
+        summary='s\n',
+        expanded_text='b1\nb2\nb3\nb4\nb5\nb6\n',
+        calls=calls,
+        index=1,
+        width=40,
+    )
+    assert buffer.toggle_details() is True
+    assert [Text.from_ansi(row).plain for row in buffer.rows(0, width=40)] == ['o1', 'o2', 'o3']
+    assert calls == [0]
+
+    view = TranscriptView(buffer)
+    for _ in range(2):
+        with buffer.painting():
+            window = view.window(width=40, height=3)
+            view.joins()
+        assert window == ['b5', 'b6', '']
+        assert calls == [0, 1]
 
 
 def test_transcript_eviction_releases_an_evicted_blocks_cache() -> None:
