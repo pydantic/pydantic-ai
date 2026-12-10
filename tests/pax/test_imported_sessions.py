@@ -1375,7 +1375,8 @@ async def test_resume_browser_lists_imports_beside_saved_sessions(
     native_id = service.session.summary.id
     await service.session.clear()
     # Older than the Pax session, so the browser lists it first.
-    os.utime(claude_session(tmp_path), (2_000, 2_000))
+    claude_path = claude_session(tmp_path)
+    os.utime(claude_path, (2_000, 2_000))
     os.utime(codex_session(tmp_path / 'other'), (1_000, 1_000))
     seen: list[list[str]] = []
 
@@ -1394,7 +1395,7 @@ async def test_resume_browser_lists_imports_beside_saved_sessions(
     assert await service.command([]) == ''
     assert seen[0][0] == 'A Pax session'
     imported_id = service.session.summary.id
-    assert service.session.messages == claude_code_sessions.messages(claude_session(tmp_path))
+    assert service.session.messages == claude_code_sessions.messages(claude_path)
     assert len(await store.listing()) == 2
 
     # A Claude Code session not imported yet, which only the scan of every agent finds.
@@ -1435,11 +1436,11 @@ async def test_resume_browser_lists_imports_beside_saved_sessions(
     await service.session.clear()
     assert await service.command(['claude']) == ''
     assert service.session.conversation_id == imported_id
-    assert service.session.messages == claude_code_sessions.messages(claude_session(tmp_path))
+    assert service.session.messages == claude_code_sessions.messages(claude_path)
     await service.session.clear()
     assert await service.command([]) == ''
     assert service.session.conversation_id == imported_id
-    assert service.session.messages == claude_code_sessions.messages(claude_session(tmp_path))
+    assert service.session.messages == claude_code_sessions.messages(claude_path)
 
 
 async def test_resume_browser_leaves_imports_out_when_turned_off(
