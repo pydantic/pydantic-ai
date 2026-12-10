@@ -121,7 +121,12 @@ from pydantic_ai_pax.runtime.plan_mode import (
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
-from pydantic_ai_pax.runtime.prompt_overrides import PromptOverrideError, PromptOverrides, parse_prompt_overrides
+from pydantic_ai_pax.runtime.prompt_overrides import (
+    InlineEffortError,
+    PromptOverrideError,
+    PromptOverrides,
+    parse_prompt_overrides,
+)
 from pydantic_ai_pax.runtime.question_status import QuestionStatus
 from pydantic_ai_pax.runtime.session import (
     FamilyDefaults,
@@ -2152,6 +2157,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     saved_settings=self.context.store.model_settings,
                 )
             )
+        except InlineEffortError as exc:
+            self._report_effort_error(exc, session_model)
+            return TurnEnd(text=start.text, outcome='failed', error=exc)
         except PromptOverrideError as exc:
             self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             self.console.print()
@@ -2194,6 +2202,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             )
         finally:
             await override.close()
+
+    def _report_effort_error(self, exc: InlineEffortError, session_model: str) -> None:
+        """Report a refused inline effort: invalid saved settings get the friendly settings failure."""
+        invalid = exc.__cause__ if isinstance(exc.__cause__, ValidationError) else None
+        if invalid is not None:
+            self._report_invalid_model_settings(exc.model or session_model, invalid)
+        else:
+            self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
+            self.console.print()
 
     def _report_invalid_model_settings(self, model: str, exc: ValidationError) -> None:
         self.console.print(

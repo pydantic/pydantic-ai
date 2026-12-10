@@ -1,6 +1,5 @@
 """Per-prompt `$MODEL`, `$MODEL+EFFORT`, and `+EFFORT` one-turn overrides."""
 
-import asyncio
 from collections.abc import AsyncIterator, Sequence
 from io import StringIO
 from pathlib import Path
@@ -24,7 +23,7 @@ from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import TurnStart
+from pydantic_ai_pax.plugins import TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.prompt_overrides import InlineEffortError, PromptOverrideError, parse_prompt_overrides
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -306,19 +305,27 @@ async def test_parse_edge_cases_cleanup_and_core_probe(tmp_path: Path, monkeypat
             await anyio.sleep_forever()
             return name  # pragma: no cover
 
-        task = asyncio.create_task(
-            parse_prompt_overrides(
-                '$chain:cancel hi',
-                session_model='test',
-                expand_model=lambda _: ['p:1', 'p:2'],
-                resolve_model=slow_resolve,
-                settings_model=lambda name: name,
-            )
-        )
-        await hit_second.wait()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        cancelled = False
+
+        async def parse_cancelled() -> None:
+            nonlocal cancelled
+            try:
+                await parse_prompt_overrides(
+                    '$chain:cancel hi',
+                    session_model='test',
+                    expand_model=lambda _: ['p:1', 'p:2'],
+                    resolve_model=slow_resolve,
+                    settings_model=lambda name: name,
+                )
+            except BaseException:
+                cancelled = True
+                raise
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(parse_cancelled)
+            await hit_second.wait()
+            tg.cancel_scope.cancel()
+        assert cancelled
         assert cancel_first.enters == 1 and cancel_first.exits == 1
     finally:
         await shell.close('exit')
@@ -556,11 +563,21 @@ async def test_override_restores_on_failure_and_cancellation(tmp_path: Path) -> 
         assert shell.status.model == 'openai:gpt-5'
         assert built[-1].enters == 1 and built[-1].exits == 1
 
-        task = asyncio.create_task(shell.run_turn(TurnStart(text='$openai:gpt-5.2+xhigh hang')))
-        await started.wait()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        hang_cancelled = False
+
+        async def run_hang() -> None:
+            nonlocal hang_cancelled
+            try:
+                await shell.run_turn(TurnStart(text='$openai:gpt-5.2+xhigh hang'))
+            except BaseException:
+                hang_cancelled = True
+                raise
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_hang)
+            await started.wait()
+            tg.cancel_scope.cancel()
+        assert hang_cancelled
         assert shell.session.model == 'openai:gpt-5'
         assert shell.status.model == 'openai:gpt-5'
         assert built[-1].enters == 1 and built[-1].exits == 1
@@ -600,11 +617,18 @@ async def test_mid_turn_model_change_survives_override_turn(tmp_path: Path) -> N
     shell.session.resolve_model = resolve
     try:
         shell.show_model()
-        task = asyncio.create_task(shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 slow')))
-        await started.wait()
-        shell.context.set_setting(['model', 'openai:gpt-5.2'])
-        release.set()
-        ended = await task
+        ended: TurnEnd | None = None
+
+        async def run_slow() -> None:
+            nonlocal ended
+            ended = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 slow'))
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_slow)
+            await started.wait()
+            shell.context.set_setting(['model', 'openai:gpt-5.2'])
+            release.set()
+        assert ended is not None
         assert ended.outcome == 'completed'
         assert shell.session.model == 'openai:gpt-5.2'
         assert shell.status.model == 'openai:gpt-5.2'
@@ -889,6 +913,15 @@ async def test_invalid_saved_settings_on_override_model_closes_resolved_model(tm
         assert ended.outcome == 'failed'
         assert calls == []
         assert 'Invalid saved model settings for anthropic:claude-opus-4-6' in buf.getvalue()
+        assert len(built) == before + 1
+        assert built[-1].enters == 1 and built[-1].exits == 1
+        # Same invalid settings with an inline effort: `_check_effort_override`'s `model_validate`
+        # used to escape as a bare `ValidationError`; now it is the friendly failure, model closed.
+        before = len(built)
+        effort_ended = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6+max hello'))
+        assert effort_ended.outcome == 'failed'
+        assert calls == []
+        assert buf.getvalue().count('Invalid saved model settings for anthropic:claude-opus-4-6') == 2
         assert len(built) == before + 1
         assert built[-1].enters == 1 and built[-1].exits == 1
     finally:

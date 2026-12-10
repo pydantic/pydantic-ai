@@ -6,7 +6,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 
 from anyio import move_on_after, to_thread
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, infer_model
@@ -33,6 +33,10 @@ class PromptOverrideError(ValueError):
 
 class InlineEffortError(PromptOverrideError):
     """The prompt's effort override conflicts with the target model's saved settings."""
+
+    def __init__(self, message: str, *, model: str | None = None) -> None:
+        super().__init__(message)
+        self.model = model
 
 
 @dataclass(kw_only=True)
@@ -211,13 +215,18 @@ def _check_effort_override(
                 f'Custom {rendered} overrides effort for {target}. '
                 'Remove it with /model settings before using a `+EFFORT` word.'
             )
-    form = ModelSettingsForm.model_validate(
-        {
-            **{key: value for key, value in saved_settings.items() if key in ModelSettingsForm.model_fields},
-            effort_key: effort,
-        },
-        extra='ignore',
-    )
+    try:
+        form = ModelSettingsForm.model_validate(
+            {
+                **{key: value for key, value in saved_settings.items() if key in ModelSettingsForm.model_fields},
+                effort_key: effort,
+            },
+            extra='ignore',
+        )
+    except ValidationError as exc:
+        # Invalid saved settings (e.g. a negative `max_tokens`): route them to the same friendly
+        # reporting `_run_turn` uses for `live_model_overrides`, instead of escaping as a turn crash.
+        raise InlineEffortError(f'Invalid saved model settings for {target}: {exc}', model=target) from exc
     try:
         validate_model_options(model=target, form=form)
     except ValueError as exc:
