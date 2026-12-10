@@ -201,6 +201,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
                 },
                 default='status',
                 usage='Usage: /posthog [login | logout | status]; change settings with /plugins configure posthog',
+                during_turn=True,
             ),
         )
 

@@ -30,7 +30,7 @@ from pydantic_graph.basenode import NodeRunEndT
 from . import _output, exceptions, messages as _messages, result
 from ._deferred import jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
-from ._enqueue import within_ceiling
+from ._enqueue import run_queue, within_ceiling
 from ._tool_status import (
     DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
     FINAL_RESULT_PROCESSED,
@@ -40,6 +40,7 @@ from ._tool_status import (
     OUTPUT_VALIDATION_FAILED,
     RETRY_WINS,
     TOOL_SKIPPED_FINAL_ALREADY_PROCESSED,
+    pending_output_refusal,
 )
 from .exceptions import ToolFailedError, ToolRetryError
 from .tools import (
@@ -52,6 +53,7 @@ from .tools import (
 
 if TYPE_CHECKING:
     from ._agent_graph import GraphAgentDeps, GraphAgentState
+    from ._run_context import RunContext
 
 DepsT = TypeVar('DepsT')
 TaskResultT = TypeVar('TaskResultT')
@@ -303,6 +305,37 @@ def output_tool_retries_exceeded(
     return wrapped
 
 
+@dataclasses.dataclass(frozen=True)
+class PendingOutput:
+    """What an output can't be used without: `'drain'` work still running, or content queued for the model."""
+
+    work: int
+    queued: bool
+    refused_for: frozenset[str] | None
+    """The pending work's IDs when nothing was queued, for the registry's hold (`InFlightRegistry._record_refusal`)."""
+
+    def refusal(self, tool_name: str | None) -> str:
+        return pending_output_refusal(self.work, queued=self.queued, tool_name=tool_name)
+
+
+async def pending_output(deps: GraphAgentDeps[Any, Any], run_context: RunContext[Any]) -> PendingOutput | None:
+    """What an output made now would be made without, if anything, so it isn't used, under every `end_strategy`.
+
+    `None` when nothing is pending, or when a durable engine that recorded this run accepting the output replays it
+    that way. Otherwise the queued content is released to reach the model with the next request, `'when_idle'`
+    content too, since the run would otherwise have ended here.
+    """
+    draining = deps.in_flight._draining()  # pyright: ignore[reportPrivateUsage]
+    queue = run_queue(run_context)
+    if not draining and not queue:
+        return None
+    if not await deps.root_capability._refuses_output_while_pending(run_context):  # pyright: ignore[reportPrivateUsage]
+        return None
+    queued = bool(queue)
+    queue.release_when_idle()
+    return PendingOutput(len(draining), queued, None if queued else frozenset(work.id for work in draining))
+
+
 @dataclasses.dataclass
 class _OutputCallResult(Generic[NodeRunEndT]):
     """Result of validating and executing one output tool call.
@@ -485,6 +518,7 @@ async def process_tool_calls(
     tool_calls: list[_messages.ToolCallPart],
     tool_call_results: dict[str, DeferredToolResult | Literal['skip']] | None,
     tool_call_metadata: dict[str, dict[str, Any]] | None,
+    tool_call_answered_by: dict[str, str] | None,
     final_result: result.FinalResult[NodeRunEndT] | None,
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     output_parts: list[_messages.ModelRequestPart],
@@ -517,6 +551,9 @@ async def process_tool_calls(
     by `Agent.run_stream` (the streamed output is already committed) or under `'early'`
     (function tools never run alongside a successful output).
 
+    Under every strategy, a final output tool result is then refused while `'drain'` work runs or content is
+    queued for the model (`_refuse_output_while_pending`).
+
     Deferred tools (`external`, `unapproved`) without supplied results are collected during
     the walk and resolved as a single batch at the end of the step.
 
@@ -539,6 +576,7 @@ async def process_tool_calls(
         tool_calls=tool_calls,
         tool_call_results=tool_call_results,
         tool_call_metadata=tool_call_metadata,
+        tool_call_answered_by=tool_call_answered_by,
         ctx=ctx,
         output_parts=output_parts,
         final_result=final_result,
@@ -570,6 +608,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     output_parts: list[_messages.ModelRequestPart]
     final_result: result.FinalResult[NodeRunEndT] | None
+    tool_call_answered_by: dict[str, str] | None
 
     # Derived from the inputs in `__post_init__`.
     call_kinds: list[ToolDefinitionKind | Literal['unknown']] = dataclasses.field(init=False)
@@ -598,6 +637,14 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     # `submission_exhausted`: the first `RunContext.submit_output` (by emission order) that ran out of
     # output retries, raised once the strategy has run if no output became the final result.
     submission_exhausted: exceptions.UnexpectedModelBehavior | None = dataclasses.field(default=None, init=False)
+    # `refused_for`: the work an output was refused for in this step with nothing queued, for the registry's hold
+    # (`InFlightRegistry._record_refusal`); `None` if no output was refused, or one was for queued content.
+    refused_for: frozenset[str] | None = dataclasses.field(default=None, init=False)
+    # `refused_submissions`: the returns of tool calls whose `RunContext.submit_output` was refused, with the refusal
+    # that replaces their content.
+    refused_submissions: list[tuple[_messages.ToolReturnPart, str]] = dataclasses.field(
+        default_factory=list[tuple[_messages.ToolReturnPart, str]], init=False
+    )
     deferred_calls: dict[_DeferredBucket, list[_messages.ToolCallPart]] = dataclasses.field(init=False)
     deferred_metadata: dict[str, dict[str, Any]] = dataclasses.field(init=False)
     deferred_validated_args: dict[str, dict[str, Any]] = dataclasses.field(init=False)
@@ -699,6 +746,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             self._raise_if_submission_exhausted()
 
             self._apply_retry_wins()
+            # Before the deferred calls are closed for the final result, so a refused output leaves them pending.
+            await self._refuse_output_while_pending()
             async with aclosing(self._finalize_deferred()) as events:
                 async for event in events:
                     yield event
@@ -707,6 +756,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             if self.final_result is not None and not isinstance(self.final_result.output, DeferredToolRequests):
                 self._apply_retry_wins()
             self._raise_if_submission_exhausted()
+            # After the deferred calls are resolved, so a tool a handler approved inline that submitted is covered.
+            for part, refusal in self.refused_submissions:
+                self.output_parts[self.output_parts.index(part)] = dataclasses.replace(part, content=refusal)
+            await self._refuse_output_while_pending()
+            self.ctx.deps.in_flight._record_refusal(self.refused_for)  # pyright: ignore[reportPrivateUsage]
         finally:
             # Each submission is taken by the call that made it. Drop any a call made without settling
             # (it raised, or a sibling did), so a later step can't mistake them for its own. Not done
@@ -724,7 +778,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
     # --- Output tool helpers ------------------------------------------------
 
-    def _status_part(self, call: _messages.ToolCallPart, content: str) -> _messages.ToolReturnPart:
+    def _status_part(
+        self, call: _messages.ToolCallPart, content: str, *, outcome: Literal['success', 'skipped'] = 'success'
+    ) -> _messages.ToolReturnPart:
         """Build a status `ToolReturnPart` for an output tool call (success or skip). No side effects."""
         return _messages.ToolReturnPart(
             tool_name=call.tool_name,
@@ -732,6 +788,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             tool_call_id=call.tool_call_id,
             tool_kind=call.tool_kind,
             ui_visibility=call.ui_visibility,
+            outcome=outcome,
         )
 
     def _record_output_part(
@@ -755,6 +812,17 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         rather than raised inline so the caller can decide whether to re-raise (no other output
         produced a valid result) or absorb it as a skip.
         """
+        if (pending := await self._pending(call)) is not None:
+            # Refused before it runs, so an output function with side effects doesn't run for an output not used.
+            refusal = _output.build_retried_tool_return(
+                exceptions.ModelRetry(pending.refusal(call.tool_name)),
+                tool_name=call.tool_name,
+                tool_call_id=call.tool_call_id,
+                tool_kind=call.tool_kind,
+                ui_visibility=call.ui_visibility,
+                cause='unavailable_tool',
+            )
+            return _OutputCallResult(call=call, retry_part=refusal)
         max_output_retries = self.ctx.deps.max_output_retries
         try:
             validated = await self.tool_manager.validate_output_tool_call(call, schema=self.schema)
@@ -811,11 +879,12 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             for event in self._emit_winning_output(call):
                 yield event
         elif self.final_result is not None:
-            part = self._status_part(call, OUTPUT_SKIPPED_FINAL_ALREADY_PROCESSED)
+            part = self._status_part(call, OUTPUT_SKIPPED_FINAL_ALREADY_PROCESSED, outcome='skipped')
             for event in self._record_output_part(call, part, args_valid=None):
                 yield event
         else:
-            r = await self._run_output_tool_call(call)
+            async with self.tool_manager.acquire_tool_call_capacity(call.tool_name):
+                r = await self._run_output_tool_call(call)
             if r.raise_exc is not None:
                 self.ctx.state.output_retries_used += self.output_retries_increment
                 self.ctx.state.check_incomplete_tool_call()  # pragma: lax no cover
@@ -865,6 +934,13 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             return
         if submission.exhausted is not None and self.submission_exhausted is None:
             self.submission_exhausted = submission.exhausted
+        if submission.status == 'refused':
+            if isinstance(part, _messages.ToolReturnPart) and part.outcome == 'success':
+                assert submission.refusal is not None
+                self.refused_submissions.append((part, submission.refusal))
+                if submission.refused_for is not None:
+                    self.refused_for = submission.refused_for
+            return
         if submission.status != 'accepted':
             return
         if not (isinstance(part, _messages.ToolReturnPart) and part.outcome == 'success'):
@@ -875,6 +951,29 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             self.final_result = result.FinalResult(submission.output, call.tool_name, call.tool_call_id)
             # Tracked like an output tool's status part, so retry-wins can replace it.
             self.winning_output_part = part
+
+    def _raise_if_cut_off(self, validated: ValidatedToolCall[DepsT]) -> None:
+        """Raise `IncompleteToolCall` for a function tool call whose arguments the token limit cut off.
+
+        Re-prompting the model with the same token limit would only cut the arguments off again, so the call isn't
+        retried, as an output tool call isn't. When the response also has a final result, or an output tool call whose
+        arguments are valid, the call is retried as before instead, so a response with a valid output doesn't fail the
+        run. (`'exhaustive'` validates function tool calls before it runs any output tool, so the final result isn't
+        known yet then.) The output tool calls are only validated once the call is known to be cut off, so a response
+        that isn't doesn't run the output type's validators an extra time. Their validity is an approximation: the
+        capabilities' output validate hooks don't run, so an output tool call a hook would have repaired counts as
+        invalid here, and the run raises instead of retrying the cut-off call.
+        """
+        if (
+            not validated.args_valid
+            and self.final_result is None
+            and self.ctx.state.is_incomplete_tool_call(validated.call)
+            and not any(
+                self.tool_manager._output_tool_call_args_valid(self.tool_calls[i])  # pyright: ignore[reportPrivateUsage]
+                for i in self.output_indices
+            )
+        ):
+            raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.ctx.state.last_max_tokens))
 
     def _skip_function_call(self, call: _messages.ToolCallPart) -> Iterator[_messages.HandleResponseEvent]:
         """Record a 'not executed' stub for a call skipped because a final result was already processed.
@@ -888,6 +987,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             content=TOOL_SKIPPED_FINAL_ALREADY_PROCESSED,
             tool_call_id=call.tool_call_id,
             ui_visibility=call.ui_visibility,
+            outcome='skipped',
         )
         self.output_parts.append(part)
         yield _messages.FunctionToolCallEvent(call)
@@ -918,13 +1018,19 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             try:
                 if isinstance(deferred_result, ToolApproved):
                     metadata = self.tool_call_metadata.get(call.tool_call_id) if self.tool_call_metadata else None
-                    validated = await self._validate_approved_call(call, approved=deferred_result, metadata=metadata)
+                    validated = await self._validate_approved_call(
+                        call,
+                        approved=deferred_result,
+                        metadata=metadata,
+                        answered_by=(self.tool_call_answered_by or {}).get(call.tool_call_id),
+                    )
                 else:
                     validated = await self.tool_manager.validate_tool_call(call)
             except exceptions.UnexpectedModelBehavior:
                 self.ctx.state.check_incomplete_tool_call()
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
+            self._raise_if_cut_off(validated)
             validated_calls[call.tool_call_id] = validated
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
@@ -934,6 +1040,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         *,
         approved: ToolApproved,
         metadata: dict[str, Any] | None,
+        answered_by: str | None,
     ) -> ValidatedToolCall[DepsT]:
         """Validate an approved tool call, applying any handler-supplied `override_args`.
 
@@ -942,7 +1049,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         validate_call = call
         if approved.override_args is not None:
             validate_call = dataclasses.replace(call, args=approved.override_args)
-        return await self.tool_manager.validate_tool_call(validate_call, approved=True, metadata=metadata)
+        validated = await self.tool_manager.validate_tool_call(validate_call, approved=True, metadata=metadata)
+        if answered_by is None:
+            return validated
+        # Carried on the call's context for the `execute_tool` span, which a denied call never opens.
+        return dataclasses.replace(validated, ctx=dataclasses.replace(validated.ctx, _answered_by=answered_by))
 
     async def _run_function_calls(
         self, calls: list[_messages.ToolCallPart]
@@ -1215,13 +1326,25 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         for index in segment:
             call = tool_calls[index]
             tasks_by_index[index] = asyncio.create_task(
-                self._call_tool(
+                self._call_tool_with_capacity(
+                    call.tool_name,
                     validated_calls.get(call.tool_call_id, call),
                     tool_call_result=tool_call_results.get(call.tool_call_id),
                 ),
                 name=call.tool_name,
             )
         return tasks_by_index
+
+    async def _call_tool_with_capacity(
+        self,
+        tool_name: str,
+        call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
+        *,
+        tool_call_result: DeferredToolResult | None,
+    ) -> _FunctionCallResult:
+        """Call a tool once the run's tool-concurrency limit has room for it."""
+        async with self.tool_manager.acquire_tool_call_capacity(tool_name):
+            return await self._call_tool(call, tool_call_result=tool_call_result)
 
     def _settle_call(
         self,
@@ -1336,6 +1459,61 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         self.output_parts[idx] = dataclasses.replace(self.winning_output_part, content=RETRY_WINS)
         self.final_result = None
 
+    async def _pending(self, call: _messages.ToolCallPart | None = None) -> PendingOutput | None:
+        """What an output can't be used without right now; `None` for an output `run_stream()` already committed.
+
+        With `call`, checked for that output tool call as it runs, so alongside its siblings: the context carries its
+        `tool_call_id`, which tells a durable engine that its tool steps may still be starting.
+        """
+        if self.final_result_was_set_externally:
+            return None
+        run_context = self.tool_manager.ctx
+        assert run_context is not None  # A step's tool manager is always bound to the run.
+        if call is not None:
+            run_context = dataclasses.replace(run_context, tool_call_id=call.tool_call_id)
+        pending = await pending_output(self.ctx.deps, run_context)
+        if pending is not None and pending.refused_for is not None:
+            self.refused_for = pending.refused_for
+        return pending
+
+    async def _refuse_output_while_pending(self) -> None:
+        """Refuse the winning output if work the run waits for was started, or content queued, after it was made.
+
+        An output tool call is refused before it runs when that's already the case (`_run_output_tool_call`). This
+        catches the rest: work a sibling call in the same response started, and an output a function tool submitted
+        with `RunContext.submit_output`. The model gets a free `'unavailable_tool'` retry, as a sibling's retry wins
+        over the output (retry-wins). A submitting function's return is kept, with its content replaced as
+        retry-wins does, so it isn't presented as a call to make again.
+
+        The first refusal goes back at once, so the model can do something else meanwhile. The registry holds the
+        request after a second refusal in a row for work still pending (`InFlightRegistry._record_refusal`), as
+        refusals are free and repeating them would be an unbounded retry loop.
+        Doesn't apply to an output `run_stream()` already committed, which checks before committing.
+        """
+        if self.final_result is None or isinstance(self.final_result.output, DeferredToolRequests):
+            return
+        if (pending := await self._pending()) is None:
+            return
+        part = self.winning_output_part
+        assert part is not None
+        submitted = all(self.tool_calls[i].tool_call_id != part.tool_call_id for i in self.output_indices)
+        message = pending.refusal(None if submitted else part.tool_name)
+        refusal = (
+            dataclasses.replace(part, content=message)
+            if submitted
+            else _output.build_retried_tool_return(
+                exceptions.ModelRetry(message),
+                tool_name=part.tool_name,
+                tool_call_id=part.tool_call_id,
+                tool_kind=part.tool_kind,
+                ui_visibility=part.ui_visibility,
+                cause='unavailable_tool',
+            )
+        )
+        self.output_parts[self.output_parts.index(part)] = refusal
+        self.winning_output_part = refusal
+        self.final_result = None
+
     async def _finalize_deferred(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Stub, collect, or inline-resolve deferred (`external`/`unapproved`) tool calls."""
         # Collect deferred calls (unless they were already included in the run because results were provided).
@@ -1378,6 +1556,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 content=DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
                 tool_call_id=call.tool_call_id,
                 ui_visibility=call.ui_visibility,
+                outcome='skipped',
             )
             self.output_parts.append(part)
             yield _messages.FunctionToolResultEvent(part)
@@ -1402,6 +1581,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 self.ctx.state.check_incomplete_tool_call()
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
+            self._raise_if_cut_off(validated)
 
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
@@ -1560,7 +1740,10 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             call_metadata = handler_results.metadata.get(call.tool_call_id)
             try:
                 handler_validated_calls[call.tool_call_id] = await self._validate_approved_call(
-                    call, approved=handler_result, metadata=call_metadata
+                    call,
+                    approved=handler_result,
+                    metadata=call_metadata,
+                    answered_by=handler_results.answered_by.get(call.tool_call_id),
                 )
             except exceptions.UnexpectedModelBehavior:  # pragma: no cover
                 # Defensive: only reached if the handler's override_args fail validation after
@@ -1770,15 +1953,16 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
     ) -> tuple[int, _ToolCallPayload[NodeRunEndT]]:
         """Run one output or function call, returning its deferral instead of raising it."""
         call = self.tool_calls[index]
-        if self.call_kinds[index] == 'output':
-            return index, await self._run_output_tool_call(call)
-        try:
-            return index, await self._call_tool(
-                validated_calls.get(call.tool_call_id, call),
-                tool_call_result=self.calls_to_run_results.get(call.tool_call_id),
-            )
-        except (exceptions.CallDeferred, exceptions.ApprovalRequired) as e:
-            return index, e
+        async with self.tool_manager.acquire_tool_call_capacity(call.tool_name):
+            if self.call_kinds[index] == 'output':
+                return index, await self._run_output_tool_call(call)
+            try:
+                return index, await self._call_tool(
+                    validated_calls.get(call.tool_call_id, call),
+                    tool_call_result=self.calls_to_run_results.get(call.tool_call_id),
+                )
+            except (exceptions.CallDeferred, exceptions.ApprovalRequired) as e:
+                return index, e
 
     def _settle_payload(
         self,
