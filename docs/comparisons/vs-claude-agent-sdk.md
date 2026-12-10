@@ -4,6 +4,13 @@ The Claude Agent SDK gives you the agent loop behind Claude Code: a Python packa
 
 Pydantic AI is one part of a stack: the [Harness SDK](https://pydantic.dev/docs/ai/harness/) for capabilities and complete agents, [Pax](../harness/pax.md) to run any of your agents in a coding terminal, [Pydantic Evals](../evals.md) for evaluation, [Pydantic Graph](../graph.md) for graph-based workflows, [Pydantic Logfire](https://pydantic.dev/logfire) for observability, and [Pydantic](https://pydantic.dev/docs/validation/latest/get-started/) itself for validation. The tables below cover the whole of it.
 
+**Pydantic AI is also batteries included.** [Pax](../harness/pax.md) is a complete coding agent you can run today,
+`uvx pydantic-ai-pax`, built on the Harness's [`Coder`](../harness/coder.md), which bundles file tools, a shell,
+[sub-agents](../harness/subagents.md) and context [compaction](../harness/compaction.md), with Pax adding per-action
+[permissions](../harness/permissions.md) and a [sandbox](../harness/pax.md#sandboxes) when you want commands off your
+machine. So the choice is not a ready-made agent against a toolkit: it is two ready-made agents, where ours is
+assembled from pieces you can read, replace or use one at a time.
+
 **Already built on the Claude Agent SDK?** The [`migrating-claude-agent-sdk-to-pydantic-ai`](../framework-migration.md) skill ports an existing application to Pydantic AI one working path at a time, preserving behavior rather than translating API names.
 
 ## Framework

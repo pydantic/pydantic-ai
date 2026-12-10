@@ -18,6 +18,7 @@ from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness.report_tool_errors import ReportToolErrors
 from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.cli.self_update import WebHandoff
 from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings, Settings
@@ -26,14 +27,14 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings, load_projec
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.pax_docs import LEGACY_CAPABILITY_ID, ClaiDocs, PaxDocs
 from pydantic_ai_pax.plugins import SessionEndReason
-from pydantic_ai_pax.plugins.loader import SessionPlugins
+from pydantic_ai_pax.plugins.loader import SessionPlugins, plugin_summary, plugin_tool_names
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.reloading import reload_clai
 from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
-from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail
+from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail, trust_folder
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
@@ -59,14 +60,16 @@ def create_agent(model: str | None = None) -> Agent[None, str]:
 def create_stock_agent(model: Model | str | None = None) -> StockAgent[None, str]:
     """Build the CLI-owned template; caller-supplied agents are never reconstructed.
 
-    It is named `clai2`, which its run spans carry and which Logfire Agent Control addresses it by.
+    It is named `pax`, which its run spans carry and which Logfire Agent Control addresses it by.
+    It binds harness `ReportToolErrors`, so an exception a plugin or MCP tool raises reaches the model
+    as a failed tool result instead of ending the turn.
     """
     return StockAgent(
         model,
         deps_type=type(None),
         output_type=str,
-        capabilities=[PaxDocs(), _resumed_docs],
-        name='clai2',
+        capabilities=[PaxDocs(), _resumed_docs, ReportToolErrors()],
+        name='pax',
     )
 
 
@@ -129,6 +132,7 @@ async def chat(
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
     on_resumable_exit: Callable[[str, Path], None] | None = None,
+    agent_folder: Path | None = None,
 ) -> None:
     """Start an asyncio terminal conversation with a caller-supplied agent.
 
@@ -155,6 +159,10 @@ async def chat(
     `/plugins add` load more. Nothing is saved for the plugins it leaves off.
     `on_resumable_exit` is called once as `chat` ends, also by an exception, with the ID and directory of the
     session the terminal showed last. It is not called for a session never saved, or when `/update` restarts Pax.
+    `agent_folder` is where the launch imported the agent, which a `LocalWorkspace('.')` it builds pins its root to; the
+    trust question is about that folder rather than the one `--resume` moved to. Set, Pax adds no
+    workspace of its own, so an agent without one runs with none and gets no trust question. `None` for the stock
+    agent and an agent you pass yourself.
     """
     # Before anything is drawn, as the CLI checks these before it starts.
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
@@ -182,6 +190,7 @@ async def chat(
         background=background,
         only_plugins=only_plugins,
         launch_plugins=launch_plugins,
+        agent_folder=agent_folder,
     )
     with (
         theme.use(lambda: shell.context.settings.theme, background=background.colour, reported=background.reported),
@@ -329,6 +338,7 @@ def _create_home_shell(
     background: TerminalBackground,
     only_plugins: Collection[str] | None,
     launch_plugins: Sequence[str],
+    agent_folder: Path | None,
 ) -> SessionRuntime[DepsT, OutputT]:
     """Build the session Pax starts with, under the launch banner, in colours for the terminal's `background`."""
     with (
@@ -356,6 +366,7 @@ def _create_home_shell(
             settings_for=settings_for,
             only_plugins=only_plugins,
             launch_plugins=launch_plugins,
+            agent_folder=agent_folder,
         )
 
 
@@ -373,11 +384,20 @@ async def _decide_trust(
     to ask, only its file names to say what answering No leaves untrusted.
     """
     trust = shell.session.trust
-    assert trust is not None, 'create_shell sets the trust of every session it builds'
-    if trust.decided or not (console.is_terminal and sys.stdin.isatty()):
+    if trust is None or trust.decided or not (console.is_terminal and sys.stdin.isatty()):
         return
     target, detail = await to_thread.run_sync(
-        lambda: (display_path(trust.scope.key), prompt_detail(trust, Path(shell.session.workspace)))
+        lambda: (
+            display_path(trust.scope.key),
+            prompt_detail(
+                trust,
+                trust_folder(
+                    shell.session.configured_capabilities,
+                    Path(shell.session.workspace),
+                    agent_folder=shell.session.agent_folder,
+                ),
+            ),
+        )
     )
     if ask is None:
         from pydantic_ai_pax.ui.menus.trust_prompt import ask_trust
@@ -517,6 +537,7 @@ def _reload_shell(
             transcript=transcript,
             load_plugins=load_plugins,
             workspace=Path(shell.session.workspace),
+            agent_folder=shell.session.agent_folder,
             settings_for=shell.context.settings_for,
             # The launch's limit, with what `/plugins enable` and `/plugins add` allowed since.
             only_plugins=shell.process.plugins.only,
@@ -588,6 +609,7 @@ def _opener(
             headless=True,
             load_plugins=load_plugins,
             workspace=directory or launched_in,
+            agent_folder=shell.session.agent_folder,
             process=shell.process,
             signals=False,
             settings_for=settings,
@@ -602,8 +624,8 @@ def _report_own_plugins(loader: SessionPlugins[DepsT], console: Console) -> None
     for entry in loader.entries():
         if entry.loaded is None or entry.declaration.factory in shipped:
             continue
-        tools = entry.loaded.tool_names()
-        offers = f'tools {", ".join(tools)}' if tools else entry.loaded.summary()
+        tools = plugin_tool_names(entry.loaded)
+        offers = f'tools {", ".join(tools)}' if tools else plugin_summary(entry.loaded)
         console.print(f'Plugin {entry.name}: {offers}', style=theme.color(theme.INFO), markup=False, highlight=False)
 
 

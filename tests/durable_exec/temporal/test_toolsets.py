@@ -50,6 +50,7 @@ from pydantic_ai.capabilities import (
     Capability,
     PrefixTools,
     Toolset,
+    ValidatedToolArgs,
 )
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -139,6 +140,7 @@ try:
 
     from pydantic_ai._mcp_compat import MCP_SDK_V2
     from pydantic_ai.mcp import MCPToolset
+    from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
     from tests.mcp_task_server import TASK_SERVER_UNAVAILABLE
 except ImportError:  # pragma: lax no cover
     pytest.skip('mcp not installed', allow_module_level=True)
@@ -348,6 +350,46 @@ async def test_temporal_mcp_get_tools_replay_deterministic(allow_model_requests:
         await replayer().replay_workflow(h2)
     finally:
         mcp_replay_holder['agent'] = warm
+
+
+class _AddUnits(AbstractCapability[Any]):
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        return {**args, 'units': 'metric'}
+
+
+mcp_app_agent = Agent(
+    mcp_app_model(),
+    name='mcp_app',
+    toolsets=[mcp_app_toolset()],
+    capabilities=[_AddUnits(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class McpAppWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await mcp_app_agent.run(prompt)).output
+
+
+async def test_mcp_app_tool_input_crosses_into_its_activity(client: Client):
+    """`tool_input` holds the model's arguments, not those a capability or `process_tool_call` added."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[McpAppWorkflow],
+        plugins=[AgentPlugin(mcp_app_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        output = await client.execute_workflow(
+            McpAppWorkflow.run,
+            args=['Weather?'],
+            id=f'{McpAppWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+    assert output == "{'city': 'a'}"
 
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
