@@ -804,14 +804,45 @@ def test_row_cache_drops_a_cleared_blocks_cache() -> None:
 def test_clear_drops_earlier_caches_and_keeps_the_current_block() -> None:
     keep_buf = TranscriptBuffer(max_lines=10, max_chars=10_000)
     _block(keep_buf, width=40).write('first\n')
-    _block(keep_buf, width=40).write('last\n')
+    _block(keep_buf, width=40).write('last\ntail\n')
     assert [Text.from_ansi(row).plain for row in keep_buf.rows(0, width=40)] == ['first']
-    assert [Text.from_ansi(row).plain for row in keep_buf.rows(1, width=40)] == ['last']
+    assert [Text.from_ansi(row).plain for row in keep_buf.rows(1, width=40)] == ['last', 'tail']
 
     keep_buf.clear(keep_current=True)
-    assert _cached_rows(keep_buf) == 1
+    # Only the kept block's two rows remain; keeping the evicted block instead would leave one.
+    assert _cached_rows(keep_buf) == 2
+    assert [Text.from_ansi(row).plain for row in keep_buf.rows(keep_buf.end - 1, width=40)] == ['last', 'tail']
     keep_buf.clear()
     assert _cached_rows(keep_buf) == 0
+
+
+def test_paint_reads_do_not_evict_each_other_and_trim_after_the_paint() -> None:
+    buffer = TranscriptBuffer(max_lines=4, max_chars=10_000)
+    calls: list[int] = []
+    _expandable_block(buffer, summary='old\n', expanded_text='o1\no2\no3\n', calls=calls, index=0, width=40)
+    _expandable_block(buffer, summary='s\n', expanded_text='a1\na2\na3\n', calls=calls, index=1, width=40)
+    _expandable_block(buffer, summary='s\n', expanded_text='b1\nb2\nb3\n', calls=calls, index=2, width=40)
+    assert buffer.toggle_details() is True
+    # Cache the oldest block first, so it is the LRU victim if a paint evicts mid-paint.
+    assert [Text.from_ansi(row).plain for row in buffer.rows(0, width=40)] == ['o1', 'o2', 'o3']
+    assert calls == [0]
+
+    view = TranscriptView(buffer)
+    window = view.window(width=40, height=7)
+    joins = view.joins()
+    # Both visible blocks rendered once each: the rows()/continued() pair neither
+    # evicted a block the same paint still needed nor re-rendered it.
+    assert calls == [0, 2, 1]
+    assert window == ['a1', 'a2', 'a3', 'b1', 'b2', 'b3', '']
+    assert joins == (False,) * 8
+    # The next paint reads both visible blocks from cache; `joins()` also looks
+    # one row past the window, so the trimmed oldest block renders once there.
+    assert view.window(width=40, height=7) == window
+    assert view.joins() == joins
+    # Visible blocks came from cache; the one look-ahead render (the trimmed
+    # oldest block, item 0) is the only new call, and it lags its trim by a paint.
+    assert calls == [0, 2, 1, 0]
+    assert _cached_rows(buffer) == 6
 
 
 def test_transcript_eviction_releases_an_evicted_blocks_cache() -> None:

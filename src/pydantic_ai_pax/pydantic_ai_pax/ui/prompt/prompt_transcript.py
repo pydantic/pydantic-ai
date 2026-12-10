@@ -485,6 +485,10 @@ class TranscriptBuffer:
         self._lines = 0
         self._row_cache: OrderedDict[MarkdownBlock, int] = OrderedDict()
         self._cached_rows = 0
+        self._paint: int | None = None
+        """Generation of the paint in progress; blocks stamped with it are not evicted mid-paint."""
+        self._paint_reads: dict[MarkdownBlock, int] = {}
+        """Blocks read by the current paint, stamped with its generation."""
         self.changed: Callable[[], None] = _ignore
         """Asks for a frame once a Markdown part changes; the surface showing the transcript sets it."""
         self._pending = ''
@@ -519,6 +523,8 @@ class TranscriptBuffer:
         vars(transcript).setdefault('changed', _ignore)
         transcript._row_cache = OrderedDict()
         transcript._cached_rows = 0
+        transcript._paint = None
+        transcript._paint_reads = {}
         for index, item in enumerate(transcript._items):
             # StringIO is a stable dependency type across Pax reloads.
             if isinstance(item, io.StringIO):
@@ -555,6 +561,9 @@ class TranscriptBuffer:
         if count > 0:
             self._row_cache[block] = count
             self._cached_rows += count
+        if self._paint is not None:
+            self._paint_reads[block] = self._paint
+            return
         # Keep the block just read even if it alone exceeds the budget (its source already
         # bounds its rows), so repeated paints don't re-render it; evict everything older.
         while self._cached_rows > self.max_lines and len(self._row_cache) > 1:
@@ -562,9 +571,43 @@ class TranscriptBuffer:
             self._cached_rows -= evicted_count
             evicted.drop_rows()
 
+    @contextmanager
+    def painting(self) -> Generator[None]:
+        """One paint: reads stamp their generation and never evict each other mid-paint.
+
+        Trimming runs at the end, and only drops blocks no paint read, so the visible
+        blocks stay cached across the `rows()`/`continued()` pair and the next paint.
+        Outside a paint, the last-read block alone may exceed the budget. Inside one,
+        the blocks just read may: the panel is bounded by its height, so at most a
+        frame's worth of oversized blocks is retained.
+        """
+        outer = self._paint
+        generation = (outer or 0) + 1
+        self._paint = generation
+        try:
+            yield
+        finally:
+            self._paint = outer
+            if outer is None:
+                self._trim_paint_cache(generation)
+            else:
+                self._paint_reads = {b: g for b, g in self._paint_reads.items() if g == outer}
+
+    def _trim_paint_cache(self, generation: int) -> None:
+        """Drop blocks no paint read until the budget holds or only just-read blocks remain."""
+        for block in list(self._row_cache):
+            if self._cached_rows <= self.max_lines:
+                break
+            if self._paint_reads.get(block) == generation:
+                continue
+            self._cached_rows -= self._row_cache.pop(block)
+            block.drop_rows()
+        self._paint_reads = {}
+
     def _evict_cache(self, item: _Item) -> None:
         if isinstance(item, MarkdownBlock):
             self._cached_rows -= self._row_cache.pop(item, 0)
+            self._paint_reads.pop(item, None)
             item.drop_rows()
 
     def _watch(self, block: MarkdownBlock, *, item: int) -> Callable[[], None]:
@@ -679,6 +722,8 @@ class TranscriptBuffer:
         for block in list(self._row_cache):
             if block is not kept:
                 self._evict_cache(block)
+        if kept is not None:
+            self._paint_reads.pop(kept, None)
         self._first = self.end - (kept is not None)
         self._items.clear()
         self._chars = self._lines = 0
@@ -741,7 +786,8 @@ class TranscriptBuffer:
     def printed(self, *, width: int) -> str:
         """Completed output not yet in the terminal's scrollback, unwrapped, with links; marks it printed."""
         start = max(self._first, self._printed)
-        text = ''.join(item.printed(width=width) for item in list(self._items)[start - self._first :])
+        with self.painting():
+            text = ''.join(item.printed(width=width) for item in list(self._items)[start - self._first :])
         self.mark_printed()
         return text
 
@@ -749,13 +795,14 @@ class TranscriptBuffer:
         """The last `height` rows, wrapped without performing any terminal IO."""
         limit = max(1, height)
         rows: list[str] = []
-        for item in reversed(self.ids()):
-            item_rows = self.rows(item, width=width)
-            need = limit - len(rows)
-            if len(item_rows) >= need:
-                rows.extend(reversed(item_rows[-need:]))
-                break
-            rows.extend(reversed(item_rows))
+        with self.painting():
+            for item in reversed(self.ids()):
+                item_rows = self.rows(item, width=width)
+                need = limit - len(rows)
+                if len(item_rows) >= need:
+                    rows.extend(reversed(item_rows[-need:]))
+                    break
+                rows.extend(reversed(item_rows))
         rows.reverse()
         decoder = TranscriptDecoder()
         decoder.style = self._decoder.style
