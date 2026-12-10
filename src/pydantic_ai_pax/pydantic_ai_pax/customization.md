@@ -450,40 +450,24 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset({'stock-bound-delegation'})
 ### Tag the setting
 
 A Plugin subclass declares tags on the class with `requires`. `Plugin.from_host` passes
-them to `host.settings(...)` automatically so requirements are recorded before the plugin
-is built. Keys are the saved names, aliases included:
+them to `host.settings(...)`, which records them before the plugin is built. Keys are the
+saved names, aliases included:
 
 ```python
 class Fancy(Plugin[Options]):
     requires = {'mode': ['fancy-mode']}
 ```
 
-When tags depend on the saved settings themselves, override `from_host` and pass
-`host.settings` a function that returns the tags for the settings it is given:
-
-```python
-def tags(options: Options) -> dict[str, list[str]]:
-    return {'mode': ['fancy-mode']} if options.mode == 'fancy' else {}
-
-
-class Fancy(Plugin[Options]):
-    @classmethod
-    def from_host(cls, host):
-        return cls(host, host.settings(Options, requires=tags))
-```
-
-Pax calls the function again for every later save, so a setting is tagged for the value being
-saved. A dict passed as `requires` is fixed until the plugin loads again: never compute one from
-the settings, because a later save would store the tags of the old values.
+When tags depend on the saved values, override `from_host` and pass a function of the settings,
+`host.settings(Options, requires=tags)`: every save calls it again. A dict is fixed at load.
 
 A capability class declared as module:Class has no Plugin subclass, so list its tags in
 CAPABILITY_REQUIREMENTS in config/features.py, keyed by the factory string.
 
-That is all. Writers attach the tags for you: host.save_settings, /plugins add, /plugins
-enable and disable, and the settings menus all store them beside the declaration, in a separate
-plugin_requirements table. Never put tags in the settings JSON or in PluginSettings: builds
-before this feature pass settings to the plugin and validate declarations strictly, so an
-unknown key would break their plugin loading.
+Writers attach the tags for you: host.save_settings, /plugins add, enable and disable, and the
+settings menus store them beside the declaration, in the plugin_requirements table. Never put
+tags in the settings JSON or in PluginSettings: builds before this feature pass settings to the
+plugin and validate declarations strictly, so an unknown key would break their plugin loading.
 
 ### What each build does with a tag
 
