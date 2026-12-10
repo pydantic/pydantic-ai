@@ -4,6 +4,9 @@ The activity's restored run context doesn't carry the run's capabilities, so the
 from the worker agent's tree. What the hook body enqueues there is recorded in the activity's result and queued by
 the workflow with the hook's own context, so it reaches the model with the group's authority, as in a run without
 durable execution. What the rebuilt capability's `for_run` would enqueue can't be recorded, so it's refused.
+
+`CombinedCapability.with_authority` lowers each child as well as the group, so the capability the activity rebuilds
+carries the group's authority itself.
 """
 
 from __future__ import annotations
