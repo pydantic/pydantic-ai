@@ -661,6 +661,50 @@ class TestRunSettings:
         assert ran == ['danger:1']
         assert seen == [{'openai_store': False}]
 
+    async def test_a_durable_review_does_not_record_the_runs_extra_headers(self) -> None:
+        """A run-level Authorization header reaches the reviewer model but not the recorded operation input."""
+        ran: list[str] = []
+        seen: list[object] = []
+        outer = _outer_model(_danger())
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not info.output_tools:
+                assert outer.function is not None
+                response = outer.function(messages, info)
+                assert isinstance(response, ModelResponse)
+                return response
+            seen.append(info.model_settings)
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+        model = FunctionModel(respond)
+        bound = RecordingDurability()
+        agent: Agent[None, str] = Agent(
+            model,
+            name='reviewed_headers',
+            deps_type=type(None),
+            capabilities=[_reviewer(model, id='shell-reviewer'), bound],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            ran.append(f'danger:{x!r}')
+            return 'danger ran'
+
+        await agent.run(
+            'go', model_settings={'extra_headers': {'Authorization': 'Bearer secret'}, 'openai_store': False}
+        )
+
+        assert ran == ['danger:1']
+        assert seen == [{'openai_store': False, 'extra_headers': {'Authorization': 'Bearer secret'}}]
+        # The cache key's args dict is the recorded operation input; its RunContext element is
+        # orchestration context, not journaled input.
+        review_inputs = [cache_key[1] for name, cache_key in bound.calls if name.endswith('.review')]
+        assert review_inputs
+        assert all(
+            'Bearer secret' not in repr(operation_input) and 'extra_headers' not in repr(operation_input)
+            for operation_input in review_inputs
+        )
+
 
 class TestReviewOneCall:
     async def test_review_answers_for_one_call_and_tools_empty_leaves_the_approval_flow_alone(self) -> None:

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Literal
+from typing import Literal, cast
 
 from pydantic_ai import Agent
 from pydantic_ai._framing import second_model_prompt
@@ -28,7 +29,7 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 
-from .._inherited_settings import inherit_run_model_settings, inherited_settings_adapter
+from .._inherited_settings import _NON_RECORDED_RUN_SETTINGS, inherit_run_model_settings, inherited_settings_adapter
 from .._judge import (
     TRANSCRIPT_FORMAT_NOTE,
     JudgeAnswer,
@@ -40,6 +41,11 @@ from .._judge import (
     tool_call_prompt,
 )
 from ..permissions._capability import marks_reviewer_approvals, person_only_request, reviewed_approval_metadata
+
+# Run-level `extra_headers` (often an Authorization credential) handed to a live review. It is
+# delivered by context variable, never as an operation argument, so the durable engine does not
+# record it in workflow state; a replay returns the recorded answer without re-asking.
+_REVIEW_EXTRA_HEADERS: ContextVar[dict[str, str] | None] = ContextVar('approval_reviewer_extra_headers', default=None)
 
 _REVIEWER_INSTRUCTIONS = """{question}
 
@@ -264,6 +270,12 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         """
         args = call.args_as_dict()
         inherited = inherit_run_model_settings(ctx.model_settings) if self.model is ctx.model else None
+        extra_headers: dict[str, str] | None = None
+        if inherited:
+            for key in _NON_RECORDED_RUN_SETTINGS:
+                if key in inherited:
+                    extra_headers = cast('dict[str, str]', inherited.pop(key))
+            inherited = inherited or None
         prompt = tool_call_prompt(
             ctx.messages,
             call.tool_name,
@@ -272,9 +284,13 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             conversation_window=self.conversation_window,
         )
         with judge_span(ctx, 'review tool approval', 'approval_reviewer', call, args) as span:
-            answer, confidence = await ask_claimed(
-                ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt, inherited)
-            )
+            token = _REVIEW_EXTRA_HEADERS.set(extra_headers)
+            try:
+                answer, confidence = await ask_claimed(
+                    ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt, inherited)
+                )
+            finally:
+                _REVIEW_EXTRA_HEADERS.reset(token)
             review = ApprovalReview(
                 tool_name=call.tool_name,
                 tool_call_id=call.tool_call_id,
@@ -301,12 +317,15 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         answer is reused instead of the model being asked, and paid for, again. The run's limits
         are raised by the request `_review_call` claimed, which is already counted in `usage`.
         """
+        settings: dict[str, object] | None = None
+        if inherited_settings or _REVIEW_EXTRA_HEADERS.get():
+            settings = dict(inherited_settings or {})
+            if headers := _REVIEW_EXTRA_HEADERS.get():
+                settings['extra_headers'] = headers
         with second_model_prompt():
             result = await self._reviewer.run(
                 prompt,
-                model_settings=inherited_settings_adapter().validate_python(inherited_settings)
-                if inherited_settings
-                else None,
+                model_settings=inherited_settings_adapter().validate_python(settings) if settings else None,
                 usage=ctx.usage,
                 usage_limits=claim_offset_limits(ctx.usage_limits),
             )
