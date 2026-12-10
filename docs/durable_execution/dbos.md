@@ -565,7 +565,7 @@ You can customize DBOS step behavior, such as retries, by passing [`StepConfig`]
 
 Besides the retry policy (`retries_allowed`, `max_attempts`, `interval_seconds` and `backoff_rate`), a `StepConfig` takes DBOS's other [step options](https://docs.dbos.dev/python/reference/decorators#step):
 
-- `should_retry`: a function that decides which errors are retried; see [Step Retries](#step-retries).
+- `should_retry`: a function that decides which errors are retried; see [Step Retries](#step-retries). It may be called more than once for the same error, so make it a pure function of the error.
 - `timeout_seconds`: DBOS cancels a step that runs longer than this and raises a `DBOSStepTimeoutError`. With `retries_allowed`, that error is retried like any other, and each attempt gets a fresh timeout. On a model step, the timeout covers the whole response, including streaming it and the event stream handler that consumes the stream inside the step.
 - `preemptible`: when `True`, DBOS cancels a running step when its workflow is cancelled, instead of letting it finish.
 

@@ -144,23 +144,20 @@ class _ShouldRetry:
 
     def __init__(self, user_should_retry: Callable[[BaseException], bool | Awaitable[bool]] | None) -> None:
         self._user_should_retry = user_should_retry
-        self._declined: dict[int, BaseException] = {}
-        """Errors `allows_retry` declined, which the model step re-raises into DBOS's retry loop, by `id`."""
 
     def __call__(self, error: BaseException) -> bool | Awaitable[bool]:
-        # DBOS asks about every error its retry loop catches, so an error the model step already declined
-        # is answered from that decision rather than by asking the user's `should_retry` again.
-        if self._declined.pop(id(error), None) is error or is_non_retryable(error):
+        if is_non_retryable(error):
             return False
         return True if self._user_should_retry is None else self._user_should_retry(error)
 
     async def allows_retry(self, error: BaseException) -> bool:
-        """Whether to attempt a model step again after `error`, for the model step to decide before DBOS does."""
+        """Whether to attempt a model step again after `error`, for the model step to decide before DBOS does.
+
+        An error this declines is re-raised into DBOS's retry loop, which asks `should_retry` about it again.
+        """
         retry = self(error)
         if inspect.isawaitable(retry):
-            retry = await retry
-        if not retry:
-            self._declined[id(error)] = error
+            return await retry
         return retry
 
 

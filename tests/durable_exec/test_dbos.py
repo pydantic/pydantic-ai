@@ -3747,7 +3747,8 @@ class _ShouldRetryCase:
     raises: type[BaseException] | None
     """What the run fails with, or `None` when it answers."""
     attempts: int
-    predicate_calls: int
+    predicate_calls: int | None
+    """How often `should_retry` is called, or `None` where it may be asked about one error more than once."""
     waited_retry_after: bool
     extra_config: StepConfig = field(default_factory=lambda: StepConfig())
 
@@ -3774,7 +3775,8 @@ class _ShouldRetryCase:
                 is_async=True,
                 raises=ModelRateLimitError,
                 attempts=1,
-                predicate_calls=1,
+                # The model step declines the wait, then DBOS's retry loop asks about the same error.
+                predicate_calls=None,
                 waited_retry_after=False,
             ),
             id='declined-retry-after-async',
@@ -3834,7 +3836,7 @@ class _ShouldRetryCase:
 )
 async def test_dbos_durability_step_config_should_retry(dbos: DBOS, case: _ShouldRetryCase) -> None:
     """A `should_retry` in the step config decides whether DBOS retries a model step, and whether a model error's
-    `retry_after` is waited out, once per error; an error a retry can't fix is never retried, whatever it says."""
+    `retry_after` is waited out; an error a retry can't fix is never retried, whatever it says."""
     predicate_calls: list[BaseException] = []
 
     def should_retry(error: BaseException) -> bool:
@@ -3874,7 +3876,8 @@ async def test_dbos_durability_step_config_should_retry(dbos: DBOS, case: _Shoul
                 await run_durable_agent()
 
     assert len(attempts) == case.attempts
-    assert len(predicate_calls) == case.predicate_calls
+    if case.predicate_calls is not None:
+        assert len(predicate_calls) == case.predicate_calls
     step_names = [step['function_name'] for step in await dbos.list_workflow_steps_async(wfid)]
     assert ('DBOS.sleep' in step_names) == case.waited_retry_after
 

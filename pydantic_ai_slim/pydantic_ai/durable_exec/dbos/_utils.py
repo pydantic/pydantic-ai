@@ -26,6 +26,8 @@ class StepConfig(TypedDict, total=False):
     further retries. Only consulted when `retries_allowed` is set. Under `DBOSDurability`, an error a retry can't fix
     ([`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS]) is still never retried, whatever this
     returns, and a model error's `retry_after` is only waited out when this allows a retry.
+
+    It may be called more than once for the same error, so make it a pure function of the error.
     """
 
     preemptible: bool
