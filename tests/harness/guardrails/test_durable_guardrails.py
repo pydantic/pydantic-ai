@@ -371,5 +371,7 @@ async def test_dbos_replays_a_verdict_after_the_chain_changes(
         'pydantic_ai.guardrail.direction': 'output',
         'pydantic_ai.guardrail.action': 'block',
         'pydantic_ai.guardrail.position': 1,
+        'pydantic_ai.capability.id': 'output',
+        'pydantic_ai.capability.namespace': 'guardrail',
         **named,
     }
