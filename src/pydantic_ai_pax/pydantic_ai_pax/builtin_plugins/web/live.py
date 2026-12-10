@@ -6,7 +6,7 @@ ones. One that never says which watches the default session, as every browser di
 
 import asyncio
 from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -37,6 +37,7 @@ from pydantic_ai_pax.runtime.permissions import (
     call_approval_question,
     decision,
     proposed_diff,
+    wait_for_approval,
 )
 from pydantic_ai_pax.runtime.plan_mode import plan_approval_decision, plan_approval_question
 
@@ -242,11 +243,12 @@ class BrowserAnswerer:
             questions=questions, request=request, answered=asyncio.get_running_loop().create_future(), session=session
         )
         self._open[request.id] = entry
-        self._publish(QuestionAsked(questions=questions), session)
         try:
-            if terminal is None:
-                return await entry.answered
-            return await self._race(entry.answered, terminal)
+            with wait_for_approval() if needs_user_approval else nullcontext():
+                self._publish(QuestionAsked(questions=questions), session)
+                if terminal is None:
+                    return await entry.answered
+                return await self._race(entry.answered, terminal)
         finally:
             del self._open[request.id]
             self._publish(QuestionClosed(id=request.id), session)

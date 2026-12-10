@@ -1743,8 +1743,8 @@ A `LiveSession` is one live session:
 | `running` | whether a turn runs in it now |
 | `busy` | whether it handles input now (a turn, a command, or the terminal's rewind) or has input queued; check it before replacing its history between turns |
 | `idle` | whether nothing runs or waits in it: no turn, command, queued input, background `/fork`, or delegated task, so closing or restarting it loses nothing |
-| `waiting_for` | the most recent open user wait's reason, or `None` when none is open; Pax tracks `ask_user` questions and deferred tool approvals automatically |
-| `wait_for_user(reason)` | mark a user wait, such as a custom confirmation dialog, until you call the idempotent function it returns; pair the call with `finally` so cancellation cannot leave a stale wait |
+| `waiting_for` | the most recent open user wait's reason, or `None` when none is open; Pax tracks `ask_user` questions and its built-in approval prompts automatically |
+| `wait_for_user(reason)` | mark a user wait, such as an approval dialog, until you call the idempotent function it returns; pair the call with `finally` so cancellation cannot leave a stale wait |
 | `setting(key)` | a Pax setting's value in it, as its `host.setting` reads it, with its own `model` and `run.*` |
 | `queued` | how many inputs wait for its running turn or command to end |
 | `queue` | those inputs, oldest first, each a `QueuedInput` with an `id` (stable while it waits, also when the terminal starts or stops showing the session) and its `text`; the same queue the terminal lists above its prompt. An input the terminal is editing (recalled with Up) keeps its place in the list but does not run until the edit ends, so the run takes the inputs around it; if nothing else is queued when the session goes idle, it leaves the queue and becomes the terminal's unsent draft |
@@ -1759,8 +1759,8 @@ A `LiveSession` is one live session:
 
 Process-scoped plugins can read `waiting_for` through `host.live.listing()`, `get(id)`, or
 `current()`. `host.live.subscribe()` notifies them when a wait starts or ends. Pax reports
-`ask_user` questions and deferred tool approvals automatically; a plugin can mark another user
-interaction without depending on a concrete runtime class:
+`ask_user` waits and its built-in approval prompts automatically; a plugin can mark another
+user interaction without depending on a concrete runtime class:
 
 ```python
 from collections.abc import Awaitable, Callable
@@ -1769,7 +1769,7 @@ from pydantic_ai_pax.plugins import LiveSession
 
 
 async def confirm_with_status(session: LiveSession, *, confirm: Callable[[], Awaitable[bool]]) -> bool:
-    finished = session.wait_for_user('a confirmation')
+    finished = session.wait_for_user('an approval')
     try:
         return await confirm()
     finally:

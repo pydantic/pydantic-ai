@@ -1138,6 +1138,41 @@ async def test_the_live_count_shows_a_hidden_session_waiting_on_an_approval(
     assert await desk.run(body) == 'exit'
 
 
+async def test_the_live_count_shows_a_terminal_only_hidden_session_waiting_on_an_approval(tmp_path: Path) -> None:
+    """Without the `web` plugin, a hidden session's terminal approval still reports a wait and clears on interrupt."""
+    ran: list[str] = []
+    ask_user = PluginSettings(id='ask_user', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu')
+    desk = Desk(
+        tmp_path,
+        agent=removing_agent(tmp_path, ran),
+        builtin=(RECORDER, ask_user),
+        settings=Settings(model=None, question_placement='composer'),
+    )
+    home, terminal = desk.home, desk.terminal
+
+    async def body() -> None:
+        b = await desk.live.new(workspace=desk.folder('b'))
+        other = desk.runtimes[b.id]
+        assert terminal.editor is not None
+        terminal.editor.clock = lambda: 0.0
+        home.send_input('/permissions auto')
+        home.send_input(f'/resume {b.conversation.conversation_id}')
+        await until(desk.live, lambda: terminal.shown is other and home.idle)
+        home.send_input('clean up')
+        await until(desk.live, lambda: home.live_session.waiting_for == 'a tool approval')
+        assert toolbar(other).endswith(' 2 live · 1 waiting')
+        assert any('2 live · 1 waiting' in line for line in desk.screen.lines())
+        assert home.live_session.interrupt()
+        await until(desk.live, lambda: home.idle)
+        assert ran == []
+        assert home.live_session.waiting_for is None
+        assert toolbar(other).endswith(' 2 live')
+        assert any('2 live' in line and 'waiting' not in line for line in desk.screen.lines())
+        b.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+
+
 async def test_showing_a_session_again_drops_its_approvals_focus(tmp_path: Path) -> None:
     """An approval focused with F2 loses focus when another session is shown, so Enter later cannot approve it unseen."""
     ran: list[str] = []
