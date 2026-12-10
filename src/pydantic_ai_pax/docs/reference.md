@@ -2841,7 +2841,9 @@ a sandbox. `full` lets these run too.
 
 The commands `auto` runs without asking reach the whole machine unless something wraps them, so the status row
 says `auto mode (no sandbox)` until a [`/workspace`](#sandboxes-workspace) conversation or, on Linux,
-[`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) does.
+[`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) does. To add your own pre-action check alongside
+`/permissions`, attach a `ToolGuardrail` plugin or a `before_tool` hook; see
+[Custom tool guardrails](../PLUGINS.md#custom-tool-guardrails).
 
 ### Plan mode
 

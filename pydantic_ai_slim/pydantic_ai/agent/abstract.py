@@ -235,16 +235,28 @@ class AgentRunEvents(
         """
         self._binding.cancellation.cancel()
 
-    def request_compaction(self, *, reason: _messages.CompactionReason = 'manual', focus: str | None = None) -> None:
+    def request_compaction(
+        self,
+        *,
+        reason: _messages.CompactionReason = 'manual',
+        focus: str | None = None,
+        capability: AbstractCapability[Any] | None = None,
+        fallback: bool = False,
+    ) -> None:
         """Ask for the message history to be compacted before the run's next model request attempt.
 
         See [`AgentRun.request_compaction`][pydantic_ai.run.AgentRun.request_compaction]. To compact before the
         run's first request, pass `compact=` to `run_stream_events()` instead.
 
+        A request made directly with `capability=` isn't kept in stored run state, so it's lost if the run is stored and
+        resumed before the next model request (for example across an approval wait). A threshold scoped with
+        `capability=` asks again after a restore, so it's unaffected.
+
         Raises:
-            UserError: If called before the first iteration has started the run, or after it has ended.
+            UserError: If called before the first iteration has started the run, or after it has ended, or if
+                `fallback` is set without `capability`.
         """
-        self._agent_run().request_compaction(reason=reason, focus=focus)
+        self._agent_run().request_compaction(reason=reason, focus=focus, capability=capability, fallback=fallback)
 
     def all_messages(self) -> list[_messages.ModelMessage]:
         """Return all messages from the run, including messages supplied as history.

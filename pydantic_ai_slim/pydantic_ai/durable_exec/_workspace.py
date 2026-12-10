@@ -416,9 +416,10 @@ class DurableWorkspace(WrapperWorkspace):
     def _run_context(self) -> RunContext[Any]:
         """The ambient run context when it is this workspace's run, else the run's own context.
 
-        The ambient context is set around `before_run` and model requests; elsewhere (tool hooks,
-        `after_run`, `result.workspace` after the run) and in another run that uses this run's
-        `result.workspace`, the run's own context serves, so the unit reaches this environment.
+        The ambient context is the run's for the whole run (see `get_current_run_context`), and a tool call's
+        own context while it is validated and executed, so hooks and tool bodies get the ambient branch. Outside
+        the run (`result.workspace` after it) and in another run that uses this run's `result.workspace`, the
+        run's own context serves, so the unit reaches this environment.
         """
         ambient = get_current_run_context()
         return ambient if ambient is not None and ambient.workspace is self else self._ctx
