@@ -73,7 +73,7 @@ with try_import() as imports_successful:
     )
     from huggingface_hub.errors import GenerationError, HfHubHTTPError, OverloadedError
 
-    from pydantic_ai.models.huggingface import HuggingFaceModel, _map_usage
+    from pydantic_ai.models.huggingface import HuggingFaceModel, _map_usage  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.providers.huggingface import HuggingFaceProvider
 
     MockChatCompletion = ChatCompletionOutput | Exception
@@ -1615,7 +1615,7 @@ def test_map_usage_reads_prompt_tokens_details_cached_tokens(
         usage: dict[str, Any] = {'prompt_tokens': 1986, 'completion_tokens': 5, 'total_tokens': 1991}
         if prompt_tokens_details is not None:
             usage['prompt_tokens_details'] = prompt_tokens_details
-        return ChatCompletionOutput.parse_obj(
+        return ChatCompletionOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
             {
                 'id': '123',
                 'model': 'hf-model',
@@ -1636,7 +1636,7 @@ def test_map_usage_reads_prompt_tokens_details_cached_tokens(
         usage: dict[str, Any] = {'prompt_tokens': 1986, 'completion_tokens': 5, 'total_tokens': 1991}
         if prompt_tokens_details is not None:
             usage['prompt_tokens_details'] = prompt_tokens_details
-        return ChatCompletionStreamOutput.parse_obj(
+        return ChatCompletionStreamOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
             {
                 'id': '123',
                 'model': 'hf-model',
@@ -1657,7 +1657,7 @@ def test_map_usage_reads_prompt_tokens_details_cached_tokens(
 
 def test_map_usage_without_usage_is_unmeasured():
     """A response carrying no usage object stays unmeasured rather than reporting zero tokens."""
-    response = ChatCompletionOutput.parse_obj(
+    response = ChatCompletionOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
         {
             'id': '123',
             'model': 'hf-model',

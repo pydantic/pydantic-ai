@@ -757,8 +757,8 @@ def _map_usage(response: ChatCompletionOutput | ChatCompletionStreamOutput) -> u
     # OpenAI-compatible routers do) leaves it as an extra attribute. Set the field only when it's a real count:
     # `UsageBase.__eq__` compares `__dict__` keys, so assigning `None` would also make usage without cache data
     # unequal to a `RequestUsage` that never set the field.
-    prompt_tokens_details = getattr(response_usage, 'prompt_tokens_details', None)
-    cached_tokens = prompt_tokens_details.get('cached_tokens') if isinstance(prompt_tokens_details, dict) else None
+    details: dict[str, object] | None = getattr(response_usage, 'prompt_tokens_details', None)
+    cached_tokens = details.get('cached_tokens') if isinstance(details, dict) else None
     if isinstance(cached_tokens, int):
         request_usage.cache_read_tokens = cached_tokens
     return request_usage
