@@ -16,19 +16,13 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    AgentCapability,
-    CombinedCapability,
-    DynamicCapability,
-    LocalWorkspace,
-)
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
-from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins import sandbox
@@ -40,12 +34,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, Transcript, TurnStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
-from pydantic_ai_pax.runtime.session import (
-    ConversationWorkspace,
-    agent_workspaces,
-    runs_unwrapped,
-    shell_line_workspace,
-)
+from pydantic_ai_pax.runtime.session import ConversationWorkspace, runs_unwrapped, shell_line_workspace
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.rendering.status import Status
 
@@ -58,12 +47,6 @@ shift
 exec "$@"
 """
 """Records its arguments, one per line, then runs the command after `--` as the wrapper would."""
-
-IN_SANDBOX = [
-    ModelRequest(parts=[UserPromptPart('go')]),
-    ModelResponse(parts=[TextPart('done')], workspace_ref=WorkspaceRef(provider='e2b', id='sbx-1')),
-]
-"""A conversation `/sandbox` moved into a hosted sandbox."""
 
 
 @pytest.fixture
@@ -159,83 +142,6 @@ async def test_a_capability_function_beside_it_keeps_the_folder_wrapped(folder: 
     await session.prompt('go')
     assert probe.layers == [[BubblewrapWorkspace, AuthorityWorkspace, LocalWorkspaceBackend]]
     assert bwrap_log.exists()
-
-
-async def test_an_agent_from_pax_agent_has_its_own_folder_wrapped(folder: Path, bwrap_log: Path) -> None:
-    """`--agent` adds no workspace, so bubblewrap wraps the agent's own `LocalWorkspace` at the folder it came from."""
-    probe = Probe()
-    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[LocalWorkspace(folder)])
-    loaded = load(folder, {'bubblewrap': True})
-    # The session runs elsewhere, as after `--resume`, so only the agent's own root is wrapped.
-    elsewhere = folder / '.worktrees' / 'task'
-    elsewhere.mkdir(parents=True)
-    session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=elsewhere)
-    session.agent_folder = folder
-    loaded.host.conversation = session
-    result = await session.prompt('go')
-    assert probe.layers == [[BubblewrapWorkspace, AuthorityWorkspace, LocalWorkspaceBackend]]
-    assert probe.refs == [result.response.workspace_ref] == [WorkspaceRef(provider='local', id=str(folder))]
-    assert bwrap_log.exists()
-
-
-@pytest.mark.parametrize('grouped', [False, True])
-async def test_an_agent_that_sandboxes_its_own_workspace_keeps_its_sandbox(
-    folder: Path, bwrap_log: Path, grouped: bool
-) -> None:
-    """Bubblewrap leaves the agent's own wrapper as it is, grouped or not, rather than wrap or promote its workspace."""
-    probe = Probe()
-    own = LocalWorkspace[None](folder)
-    sandboxed = BubblewrappedWorkspace[None](CombinedCapability([own]) if grouped else own, network=False)
-    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[sandboxed])
-    loaded = load(folder, {'bubblewrap': True})
-    session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=folder)
-    session.agent_folder = folder
-    loaded.host.conversation = session
-    await session.prompt('go')
-    assert probe.layers == [[BubblewrapWorkspace, LocalWorkspaceBackend]]
-    assert '--unshare-net' in bwrap_log.read_text(encoding='utf-8').splitlines()
-
-
-async def test_a_bare_fallback_beside_the_agents_sandbox_stays_behind_it(folder: Path, bwrap_log: Path) -> None:
-    """A bare workspace after the agent's sandboxed one isn't promoted, so the sandboxed one stays the default."""
-    probe = Probe()
-    restricted = BubblewrappedWorkspace[None](LocalWorkspace(folder, id='restricted'), network=False)
-    fallback = LocalWorkspace[None](folder, id='fallback')
-    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[restricted, fallback])
-    loaded = load(folder, {'bubblewrap': True})
-    assert not runs_unwrapped([restricted, fallback, *loaded.capabilities], [], agent_folder=folder)
-    # Nor after a capability function: its capability may supply the workspace, so the footer can't vouch for it.
-    sandboxing = DynamicCapability[None](lambda ctx: restricted)
-    assert agent_workspaces([sandboxing, fallback, *loaded.capabilities], folder) == []
-    assert runs_unwrapped([sandboxing, fallback, *loaded.capabilities], [], agent_folder=folder)
-    session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=folder)
-    session.agent_folder = folder
-    loaded.host.conversation = session
-    await session.prompt('go')
-    assert probe.layers == [[BubblewrapWorkspace, LocalWorkspaceBackend]]
-    assert '--unshare-net' in bwrap_log.read_text(encoding='utf-8').splitlines()
-
-
-@pytest.mark.parametrize(
-    ('on', 'at_folder', 'unwrapped'), [(True, True, False), (False, True, True), (True, False, True)]
-)
-def test_the_footer_of_an_agent_from_pax_agent(
-    folder: Path, tmp_path: Path, on: bool, at_folder: bool, unwrapped: bool
-) -> None:
-    """Bubblewrap reaches only the agent's workspace at the folder it came from; one elsewhere runs unwrapped.
-
-    Not a VCR test: pure footer decision logic, with no model request.
-    """
-    own = LocalWorkspace[None](folder if at_folder else tmp_path)
-    plugins = load(folder, {'bubblewrap': on}).capabilities
-    assert runs_unwrapped([own, *plugins], [], agent_folder=folder) is unwrapped
-    # Commands run in the hosted sandbox, whatever the agent's own workspace.
-    assert not runs_unwrapped([own, *plugins], IN_SANDBOX, agent_folder=folder)
-    assert agent_workspaces([own, *plugins], folder, IN_SANDBOX) == []
-    # An agent with no workspace runs no commands, and one that sandboxes its own, grouped or not, runs sandboxed.
-    assert not runs_unwrapped(plugins, [], agent_folder=folder)
-    for sandboxed in (BubblewrappedWorkspace[None](own), BubblewrappedWorkspace[None](CombinedCapability([own]))):
-        assert not runs_unwrapped([sandboxed, *plugins], [], agent_folder=folder)
 
 
 async def test_off_by_default(folder: Path, bwrap_log: Path) -> None:
@@ -482,7 +388,11 @@ def test_the_footer_says_when_auto_runs_without_a_sandbox(folder: Path, tmp_path
 
     assert footer(load(folder)) == 'auto mode (no sandbox)'
     assert footer(load(folder, {'bubblewrap': True})) == 'auto mode'
-    assert footer(load(folder), IN_SANDBOX) == 'auto mode'
+    in_sandbox = [
+        ModelRequest(parts=[UserPromptPart('go')]),
+        ModelResponse(parts=[TextPart('done')], workspace_ref=WorkspaceRef(provider='e2b', id='sbx-1')),
+    ]
+    assert footer(load(folder), in_sandbox) == 'auto mode'
 
 
 def test_the_footer_label() -> None:

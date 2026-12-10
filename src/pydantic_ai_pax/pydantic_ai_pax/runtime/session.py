@@ -86,12 +86,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
-from pydantic_ai_pax.runtime.workspace_trust import (
-    WorkspaceTrust,
-    local_workspace_roots,
-    registered_capabilities,
-    registered_local_workspaces,
-)
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, local_workspace_roots
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -357,16 +352,15 @@ def shell_line_workspace(
 
 def _conversation_workspaces(plugins: Sequence[AgentCapability[DepsT]]) -> list[ConversationWorkspace[DepsT]]:
     """The `ConversationWorkspace`s among `plugins` loaded up front, looking through plain wrappers, in order."""
+    leaves: list[AbstractCapability[DepsT]] = []
+    for plugin in plugins:
+        if isinstance(plugin, AbstractCapability):
+            cast('AbstractCapability[DepsT]', plugin).apply(leaves.append)
     return [
         supplier
-        for leaf in registered_capabilities(plugins)
+        for leaf in leaves
         if not leaf.defer_loading and isinstance(supplier := _workspace_leaf(leaf), ConversationWorkspace)
     ]
-
-
-def _conversation_supplies(configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]) -> bool:
-    """Whether a `ConversationWorkspace` supplies the workspace of a run continuing `messages`."""
-    return any(supplier.supplies(messages) for supplier in _conversation_workspaces(configured))
 
 
 def _local_wrappers(configured: Sequence[AgentCapability[DepsT]]) -> list['LocalWrapper[DepsT]']:
@@ -374,23 +368,12 @@ def _local_wrappers(configured: Sequence[AgentCapability[DepsT]]) -> list['Local
     return [wrapper for supplier in _conversation_workspaces(configured) if (wrapper := supplier.local_wrapper())]
 
 
-def runs_unwrapped(
-    configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage], *, agent_folder: Path | None = None
-) -> bool:
+def runs_unwrapped(configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]) -> bool:
     """Whether a run continuing `messages` runs its commands straight in the session's directory, as the footer says.
 
     True when Pax attaches the directory and nothing wraps it, and when only a capability function might
-    supply the workspace instead, since what it supplies is known only once the run starts. With `agent_folder`
-    (`--agent`), Pax attaches nothing: true when the agent's first workspace provider is a bare `LocalWorkspace`
-    that `agent_workspaces` leaves bare, or a capability function the agent keeps a bare one beside.
+    supply the workspace instead, since what it supplies is known only once the run starts.
     """
-    if agent_folder is not None:
-        if _conversation_supplies(configured, messages):
-            return False
-        at_folder = _workspaces_at(configured, agent_folder) if _local_wrappers(configured) else []
-        bare = [w for w in _bare_local_workspaces(configured) if not any(w is promoted for promoted in at_folder)]
-        first = _first_workspace_provider(configured)
-        return bool(bare) if isinstance(first, DynamicCapability) else any(first is workspace for workspace in bare)
     return not _supplies_workspace(configured, include_dynamic=False, messages=messages) and not _local_wrappers(
         configured
     )
@@ -754,99 +737,19 @@ def local_workspace(
         else (WindowsWorkspace[DepsT], _WindowsFallback[DepsT])
     )
     wrappers = _local_wrappers(configured)
+
+    def wrapped(capability: AbstractCapability[DepsT]) -> AbstractCapability[DepsT]:
+        for wrapper in wrappers:
+            capability = wrapper(capability)
+        return capability
+
     if _supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
-        fallback = _wrapped(
-            fallback_type(directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority),
-            wrappers,
+        fallback = wrapped(
+            fallback_type(directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority)
         )
         return DynamicCapability[DepsT](lambda ctx: fallback)
-    return _wrapped(local(directory, env=_command_env(), authority=authority, path_authority=path_authority), wrappers)
-
-
-def agent_workspaces(
-    configured: Sequence[AgentCapability[DepsT]],
-    folder: Path,
-    messages: Sequence[ModelMessage] = (),
-    *,
-    authority: Authority = 'operator',
-    path_authority: Mapping[str, Authority] | None = None,
-) -> list[AbstractCapability[DepsT]]:
-    """The agent's `LocalWorkspace`s rooted at `folder`, as Pax set up its own there, for an `--agent` run.
-
-    Each replaces the agent's own under its `id`, in order. One left at the default authority is Pax's pick, so it
-    gets `authority` and `path_authority` over its own; its `env` stays as the agent set it. Each is in what each
-    `ConversationWorkspace.local_wrapper` wraps it in, so `/sandbox bubblewrap` wraps it as it wrapped Pax's own.
-    Empty when a `ConversationWorkspace` supplies the workspace of a run continuing `messages`.
-    """
-    if _conversation_supplies(configured, messages):
-        return []
-    wrappers = _local_wrappers(configured)
-    return [
-        _wrapped(_as_pax_pick(workspace, authority, path_authority), wrappers)
-        for workspace in _workspaces_at(configured, folder)
-    ]
-
-
-def _as_pax_pick(
-    workspace: LocalWorkspace[DepsT], authority: Authority, path_authority: Mapping[str, Authority] | None
-) -> LocalWorkspace[DepsT]:
-    """`workspace` with Pax's trust for its folder, if it leaves `authority` at the default; else unchanged."""
-    if workspace.authority != 'operator':
-        return workspace
-    return replace(
-        workspace,
-        authority=authority,
-        path_authority={**(workspace.path_authority or {}), **(path_authority or {})} or None,
-    )
-
-
-def _workspaces_at(configured: Sequence[AgentCapability[DepsT]], folder: Path) -> list[LocalWorkspace[DepsT]]:
-    """The agent's bare `LocalWorkspace`s rooted at `folder`, with an `id` a run-level one replaces.
-
-    Empty unless the agent's first workspace provider is one of them: a run-level workspace is asked first, so
-    promoting any other would replace the workspace the agent selects by default.
-    """
-    at_folder = [
-        workspace
-        for workspace in _bare_local_workspaces(configured)
-        if workspace.id is not None and Path(os.path.normpath(workspace.working_dir)) == folder
-    ]
-    first = _first_workspace_provider(configured)
-    return at_folder if any(first is workspace for workspace in at_folder) else []
-
-
-def _first_workspace_provider(configured: Sequence[AgentCapability[DepsT]]) -> AbstractCapability[DepsT] | None:
-    """The leaf, loaded up front, the agent takes its workspace from by default: a capability function's counts."""
-    return next(
-        (
-            c
-            for c in registered_capabilities(configured)
-            if not c.defer_loading and _overrides_get_workspace(c, include_dynamic=True, messages=())
-        ),
-        None,
-    )
-
-
-def _bare_local_workspaces(configured: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
-    """The `LocalWorkspace`s registered as themselves, inside no wrapper: the agent sandboxed the rest its own way."""
-    enclosed: set[int] = set()
-    for capability in registered_capabilities(configured):
-        if isinstance(capability, WrapperCapability):
-            capability.wrapped.apply(lambda inner: enclosed.add(id(inner)))
-    return [
-        workspace
-        for registered_as, workspace in registered_local_workspaces(configured)
-        if registered_as is workspace and id(workspace) not in enclosed
-    ]
-
-
-def _wrapped(
-    capability: AbstractCapability[DepsT], wrappers: Sequence[LocalWrapper[DepsT]]
-) -> AbstractCapability[DepsT]:
-    for wrapper in wrappers:
-        capability = wrapper(capability)
-    return capability
+    return wrapped(local(directory, env=_command_env(), authority=authority, path_authority=path_authority))
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -1826,9 +1729,8 @@ class Session(Generic[DepsT, OutputT]):
     async def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
-        For an `--agent` agent, none is added: its own workspace at `agent_folder` is, wrapped, when a
-        `ConversationWorkspace.local_wrapper` wraps the folder. It reads `trust` once, for that workspace and for the run's
-        `folder_authority`, inside `_folder_authority`.
+        None for an `--agent` agent. It reads `trust` once, for that workspace and for the run's `folder_authority`,
+        inside `_folder_authority`.
         """
         configured = self.configured_capabilities
         authority = self._authority()
@@ -1842,25 +1744,13 @@ class Session(Generic[DepsT, OutputT]):
             )
         )
         set_folder_authority(self.workspace, authority, path_authority)
-        if (folder := self.agent_folder) is not None:
-            if folder != Path(self.workspace):
-                path_authority = await to_thread.run_sync(
-                    partial(
-                        workspace_path_authority,
-                        self.global_instruction_files(),
-                        self.untrusted_paths(),
-                        working_dir=folder,
-                        authority=authority,
-                    )
-                )
-            capabilities.extend(
-                agent_workspaces(configured, folder, self._messages, authority=authority, path_authority=path_authority)
-            )
+        if self.agent_folder is not None:
             return False
-        local = local_workspace(
-            configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
-        )
-        if local is None:
+        if (
+            local := local_workspace(
+                configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
+            )
+        ) is None:
             return False
         capabilities.append(local)
         return True
@@ -1884,10 +1774,9 @@ class Session(Generic[DepsT, OutputT]):
     ) -> tuple[str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
-        The `workspace` is `'new'` when `previous` last worked in a local directory that no `LocalWorkspace` of the run
-        has as its root, Pax's or one the agent brings, any local directory when only a capability function might
-        supply it. With `usage_limits`
-        (`run.request_limit`), the last request the limits allow answers instead of raising — except when the
+        The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
+        has as its root. With `usage_limits` (`run.request_limit`), the last request the limits allow answers instead
+        of raising — except when the
         sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending the fallback
         would make core flatten its overrides (#16708).
         """
@@ -1904,7 +1793,7 @@ class Session(Generic[DepsT, OutputT]):
         roots: set[str] | None = None
         if await self._add_local_workspace(capabilities):
             roots = {self.workspace}
-        elif self.agent_folder is not None and _first_workspace_provider(self.configured_capabilities) is not None:
+        elif self.agent_folder is not None and _supplies_workspace(self.configured_capabilities):
             roots = local_workspace_roots(self.configured_capabilities)
         if roots is not None and _stale_local_workspace(previous, roots):
             # A conversation resumed from another directory: work in this session's.

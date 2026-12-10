@@ -60,35 +60,21 @@ def folder_pax_picked(session_folder: Path, *, agent_folder: Path | None) -> Pat
     return session_folder if agent_folder is None else agent_folder
 
 
-def registered_capabilities(capabilities: Sequence[AgentCapability[DepsT]]) -> list[AbstractCapability[DepsT]]:
-    """What a run with `capabilities` registers: the leaves `apply` visits, in order; capability functions add none."""
+def _local_workspaces(capabilities: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
+    """Each `LocalWorkspace` a run with `capabilities` keeps, read through plain wrappers: the last one per `id`, as in core."""
     registered: list[AbstractCapability[DepsT]] = []
     for capability in capabilities:
         if isinstance(capability, AbstractCapability):
             capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
-    return registered
-
-
-def registered_local_workspaces(
-    capabilities: Sequence[AgentCapability[DepsT]],
-) -> list[tuple[AbstractCapability[DepsT], LocalWorkspace[DepsT]]]:
-    """Each `LocalWorkspace` a run with `capabilities` keeps, with the capability registered for it (itself or a wrapper).
-
-    Read through plain wrappers: the last one per `id`, as in core.
-    """
-    found: dict[object, tuple[AbstractCapability[DepsT], LocalWorkspace[DepsT]]] = {}
-    for outer in registered_capabilities(capabilities):
+    found: dict[object, LocalWorkspace[DepsT]] = {}
+    for outer in registered:
         inner = outer
         while isinstance(inner, WrapperCapability):
             inner = inner.wrapped
         if isinstance(inner, LocalWorkspace) and not inner.defer_loading:
             # Keyed by the registered capability's `id`, which a wrapper may set apart from its workspace's.
-            found[id(outer) if outer.id is None else outer.id] = (outer, inner)
+            found[id(outer) if outer.id is None else outer.id] = inner
     return list(found.values())
-
-
-def _local_workspaces(capabilities: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
-    return [workspace for _, workspace in registered_local_workspaces(capabilities)]
 
 
 def local_workspace_roots(capabilities: Sequence[AgentCapability[DepsT]]) -> set[str]:
@@ -122,14 +108,13 @@ def needs_folder_trust(
 ) -> bool:
     """Whether a run with these agent `capabilities` gets the "Trust this folder?" question for `launch_directory`.
 
-    Authority follows whoever chose the path. Pax asks only when it picked the folder: a `LocalWorkspace` whose root is
-    the launch directory (`'.'`, or a link into it) and that leaves its `authority` at `'operator'`, or no
+    Authority follows whoever chose the path. Pax asks only when it picked the folder: a `LocalWorkspace` whose
+    root is the launch directory (`'.'`, or a link into it) and that leaves its `authority` at `'operator'`, or no
     `LocalWorkspace` at all, as with the stock agent (today's question, also when another capability supplies the
-    workspace), unless `agent_folder` is set (`--agent`), as Pax then adds no workspace. A `LocalWorkspace` with any
-    other root, or one whose `authority` is lower than `'operator'`, is the agent code's choice, so it keeps the
-    authority it declares, with no question and no banner. For V1, a root other than the launch directory is what makes
-    a path "explicit", as an explicit `authority='operator'` can't be told from the default. With several
-    `LocalWorkspace`s Pax asks if any of them needs it.
+    workspace), unless `agent_folder` is set (`--agent`), as Pax then adds none. A `LocalWorkspace` with any other root, or one whose `authority` is lower than `'operator'`, is
+    the agent code's choice, so it keeps the authority it declares, with no question and no banner. For V1, a root
+    other than the launch directory is what makes a path "explicit", as an explicit `authority='operator'` can't be
+    told from the default. With several `LocalWorkspace`s Pax asks if any of them needs it.
     """
     local = _local_workspaces(capabilities)
     if not local:
