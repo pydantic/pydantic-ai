@@ -761,17 +761,12 @@ class MyService(Plugin):
 ```
 
 `/model add` then lists my-service:fast and my-service:smart, and any
-my-service:NAME works with /model add or /set model. resolve receives NAME
-without the prefix and runs in a worker thread before every run with that
-model, so it may read the keyring; raise UserError with setup instructions
-when it cannot build the model. The prefix starts with a lowercase letter,
-followed by lowercase letters, digits, and hyphens. A prefix Pydantic AI or
-Pax already runs, aliases like openai-chat included, is rejected with
-ValueError.
+my-service:NAME works with /model add or /set model. resolve gets NAME
+without the prefix and runs in a worker thread before each run with that
+model, so it may read the keyring; raise UserError with setup instructions if it cannot build. The prefix starts lowercase, then lowercase letters, digits and hyphens. A prefix Pydantic AI or Pax already runs, aliases like openai-chat included, are rejected.
 
-`/effort` shows the active effort and supported values.
-`/effort high` saves it for that model; `/effort reset` removes it. Remove custom parameters overriding effort via `/model settings` first. `/effort` and `/fast` run mid-turn.
-`$PROVIDER:MODEL[+EFFORT]` or bare `+EFFORT` (first or last word, unless a `$MODEL` word is also present) applies to that turn only; the session model and saved settings stay unchanged; code spans are ignored; a prompt of only such words and no image is refused; a known provider's model word without usable credentials fails the turn.
+`/effort` shows the active effort and values; `/effort high` saves one, `/effort reset` removes it. Drop effort-overriding custom parameters via `/model settings` first; both run mid-turn.
+`$PROVIDER:MODEL[+EFFORT]` or bare `+EFFORT` (at a prompt edge unless a `$MODEL` word is present) applies to that turn only; session model/settings unchanged; code spans ignored; a prompt of only such words, no image, is refused; a known-provider word lacking usable credentials fails the turn.
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs
