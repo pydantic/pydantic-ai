@@ -1024,7 +1024,8 @@ ENGINE_SUPPORT: Mapping[str, Mapping[Engine, Support]] = {
             'broken',
             "a plain `Agent` delegate's model requests don't run in DBOS steps, so recovery sends them again",
             issue=16919,
-        )
+        ),
+        'prefect': Support('supported'),
     },
     'Timers': {
         engine: Support(
