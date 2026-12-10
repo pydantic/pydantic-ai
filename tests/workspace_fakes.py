@@ -350,7 +350,8 @@ class InMemoryProvider:
         self.log.clear()
         self.crash_after_create = None
 
-    def _create(self) -> str:
+    def create_environment(self) -> str:
+        """Create an environment and return its ID, as a provider's create call does."""
         token = workspace_create_token() if self.named_creates else None
         if token is None:
             env_id = f'env-{len(self.environments) + 1}'
@@ -389,7 +390,7 @@ class ProviderBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem):
         provider = self._provider
         assert provider.in_unit is None or provider.in_unit(), 'the environment was reached outside a durable unit'
         if self._ref is None:
-            self._ref = WorkspaceRef(provider=provider.name, id=provider._create())  # pyright: ignore[reportPrivateUsage]
+            self._ref = WorkspaceRef(provider=provider.name, id=provider.create_environment())
         elif self._ref.id not in provider.environments:
             raise WorkspaceUnavailableError(f'environment {self._ref.id!r} does not exist')
         elif not self.attached:

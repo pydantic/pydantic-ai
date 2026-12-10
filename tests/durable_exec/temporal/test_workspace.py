@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import sys
 import uuid
+from dataclasses import dataclass
 from datetime import timedelta
 from importlib.machinery import ModuleSpec
 from typing import Any
@@ -52,6 +53,7 @@ try:
     from pydantic_ai.durable_exec.prefect import PrefectDurability
     from pydantic_ai.durable_exec.temporal import (
         AgentPlugin,
+        PydanticAIPayloadConverter,
         PydanticAIPlugin,
         TemporalDurability,
         _workflow_runner,  # pyright: ignore[reportPrivateUsage]
@@ -398,23 +400,95 @@ async def test_workflows_given_the_same_run_id_create_their_own_environments(cli
     assert len(named_provider.environments) == 2
 
 
-async def test_a_history_recorded_before_the_token_patch_replays_without_the_draw(
-    client: Client, monkeypatch: pytest.MonkeyPatch
+two_run_ids: list[str] = []
+"""The default `run_id` each `TwoRunsWorkflow` execution, replays included, gave its second run."""
+
+
+@workflow.defn
+class TwoRunsWorkflow:
+    """A run whose `ensure` may draw a token, then a run whose default `run_id` draws from the same random sequence."""
+
+    @workflow.run
+    async def run(self) -> list[str | None]:
+        first = (await token_agent.run('go', run_id='run-1')).workspace.ref
+        second = await token_agent.run('go')
+        two_run_ids.append(second.run_id)
+        return [first.id if first else None, second.run_id]
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_a_history_replays_with_the_draws_it_was_recorded_with(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
 ) -> None:
-    """Faking `workflow.patched` off for the token patch stands in for the code before the upgrade."""
+    """A history recorded before the patch replays without the token draw, so later draws keep their values.
+
+    The second run's default `run_id` comes from `workflow.uuid4()` after the first run's gated draw: a replay
+    that drew where the recording didn't would give it another ID. Faking `workflow.patched` off for the token
+    patch stands in for the code before the upgrade; both runs use the unsandboxed runner, so the replay can
+    report the IDs it computed.
+    """
     named_provider.reset()
-    real_patched = workflow.patched
-
-    def before_the_patch(patch_id: str) -> bool:
-        return patch_id != 'pydantic_ai:replay_stable_workspace_token' and real_patched(patch_id)
-
+    two_run_ids.clear()
     with monkeypatch.context() as patch:
-        patch.setattr(workflow, 'patched', before_the_patch)
-        created, history = await _execute_token(client, 'run-1', workflow_runner=UnsandboxedWorkflowRunner())
-    # Without a token the environment is named as before, and the history carries no marker for it.
-    assert created == 'env-1'
-    assert _patch_ids(history) == set()
+        if not patched:
+            real_patched = workflow.patched
 
-    replay = await Replayer(workflows=[TokenWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+            def before_the_patch(patch_id: str) -> bool:
+                return patch_id != 'pydantic_ai:replay_stable_workspace_token' and real_patched(patch_id)
+
+            patch.setattr(workflow, 'patched', before_the_patch)
+        async with Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[TwoRunsWorkflow],
+            plugins=[AgentPlugin(token_agent)],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            handle = await client.start_workflow(
+                TwoRunsWorkflow.run,
+                id=f'two-runs-{uuid.uuid4()}',
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=30),
+            )
+            created, run_id = await handle.result()
+            history = await handle.fetch_history()
+    assert _patch_ids(history) == ({'pydantic_ai:replay_stable_workspace_token'} if patched else set())
+    # Without a token the environment is named as before.
+    assert (created == 'env-1') is not patched
+
+    two_run_ids.clear()
+    replay = await Replayer(
+        workflows=[TwoRunsWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(history)
     assert replay.replay_failure is None
-    assert named_provider.log == ['create:env-1']
+    assert two_run_ids == [run_id]
+    # The replay ran no activity, so it created nothing.
+    assert len(named_provider.environments) == 2
+
+
+def test_a_workspace_call_without_a_create_token_crosses_as_before() -> None:
+    """The wire leaves `create_token` out when unset, so the input matches one recorded before the field existed."""
+
+    @dataclass(kw_only=True)
+    class WireBefore:
+        call: WorkspaceCall
+        ref: WorkspaceRef | None
+        serialized_run_context: Any
+
+    converter = PydanticAIPayloadConverter()
+    fields: dict[str, Any] = {
+        'call': WorkspaceCall(method='write_bytes', path='/remote/x', data=b'\x00\x01'),
+        'ref': WorkspaceRef(provider='fake', id='env-1'),
+        'serialized_run_context': {'run_id': 'r', 'loaded_capability_ids': {'a'}},
+    }
+    [payload] = converter.to_payloads([_WorkspaceCallWire(**fields)])
+    assert 'create_token' not in json.loads(payload.data)
+    [before] = converter.to_payloads([WireBefore(**fields)])
+    assert payload.data == before.data
+
+    # A payload recorded before the field existed still loads.
+    [loaded] = converter.from_payloads([before], [_WorkspaceCallWire])
+    assert loaded.create_token is None and loaded.call == fields['call'] and loaded.ref == fields['ref']
+
+    [with_token] = converter.to_payloads([_WorkspaceCallWire(**fields, create_token='token')])
+    assert json.loads(with_token.data)['create_token'] == 'token'

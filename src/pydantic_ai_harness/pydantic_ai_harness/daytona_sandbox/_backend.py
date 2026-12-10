@@ -649,14 +649,11 @@ class DaytonaSandboxBackend(
 
     async def _resume(self, sandbox: AsyncSandbox) -> AsyncSandbox:
         """Bring a sandbox an earlier create made to the started state."""
-        async with _mapped_errors('Could not start Daytona sandbox'):
-            if _in_idle_state(sandbox):
-                # A retry can come long after the attempt that created it, once Daytona stopped it
-                # while idle; start it again, as attaching does.
+        if sandbox.state != daytona.SandboxState.STARTED:
+            async with _mapped_errors('Could not start Daytona sandbox'):
+                # Started as attaching does, whatever its state: the SDK's `create` stops waiting for a slow
+                # start, and a retry can come long after, once Daytona stopped the idle sandbox or is stopping it.
                 await sandbox.start(timeout=_LIFECYCLE_TIMEOUT)
-            elif sandbox.state != daytona.SandboxState.STARTED:
-                # The SDK's `create` stops waiting for a slow start once the sandbox exists.
-                await sandbox.wait_for_sandbox_start(timeout=_LIFECYCLE_TIMEOUT)
         return sandbox
 
     async def _attach(self, client: AsyncDaytona, sandbox_id: str) -> AsyncSandbox:

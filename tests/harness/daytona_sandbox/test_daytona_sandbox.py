@@ -24,6 +24,7 @@ from pydantic_ai.workspaces import ReadOnlyWorkspace, Workspace, WorkspaceReadOn
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
+from pydantic_ai_harness.daytona_sandbox._backend import _LIFECYCLE_TIMEOUT  # pyright: ignore[reportPrivateUsage]
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._recording_durability import TokenDrawingDurability
@@ -446,19 +447,21 @@ async def test_a_retried_ensure_reuses_the_sandbox_a_crashed_attempt_created(fak
     assert len(durability.tokens) == 1
 
 
-@pytest.mark.parametrize('state', [daytona.SandboxState.STOPPED, daytona.SandboxState.ARCHIVED])
+@pytest.mark.parametrize(
+    'state', [daytona.SandboxState.STOPPED, daytona.SandboxState.ARCHIVED, daytona.SandboxState.STOPPING]
+)
 async def test_a_retry_starts_the_sandbox_daytona_stopped_since_the_crash(
     fake_daytona: FakeDaytona, state: daytona.SandboxState
 ) -> None:
     agent = _durable_agent(TokenDrawingDurability())
     await _crash_after_create(fake_daytona, agent)
     [sandbox] = fake_daytona.sandboxes
-    # A retry can come long after the crash, once Daytona stopped the idle sandbox.
+    # A retry can come long after the crash, once Daytona stopped the idle sandbox, or while it stops it.
     sandbox.state = state
 
     assert await _retry(agent) == WorkspaceRef(provider='daytona', id=sandbox.id)
     assert fake_daytona.sandboxes == [sandbox]
-    assert sandbox.start_calls == [60.0]
+    assert sandbox.start_calls == [_LIFECYCLE_TIMEOUT]
     assert sandbox.state == daytona.SandboxState.STARTED
 
 

@@ -200,9 +200,8 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
             return None
         # A cached task keyed by the run's ID and the flow run, like the run start time, so a flow retry hands
         # its `ensure` the token the first attempt drew, and another flow run with the same `run_id` draws its own.
-        run_id = ctx.run_id
-        assert run_id is not None
-        key = f'pydantic_ai:workspace_create_token:{len(run_id)}:{run_id}'
+        # The counter assumes runs in one flow that reuse an ID reach `ensure` in the same order on retry.
+        key = f'pydantic_ai:workspace_create_token:{ctx.run_id}'
         sequence = _next_flow_sequence(context, key)
 
         @task

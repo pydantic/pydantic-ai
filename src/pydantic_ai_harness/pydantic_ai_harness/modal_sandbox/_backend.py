@@ -1001,9 +1001,9 @@ def _create_failure(error: Exception) -> WorkspaceUnavailableError | None:
     import modal
 
     if isinstance(error, modal.exception.AlreadyExistsError):
-        # Sandboxes are named after the run, so an earlier attempt of this run holds the name, and
-        # the lookup that would reattach to it failed or timed out. Left unmapped, so a durable
-        # engine retries instead of ending the run.
+        # A durable `ensure` names its sandbox from its create token, which every attempt shares, so an
+        # earlier attempt holds the name, and the lookup that would reattach to it failed or timed out.
+        # Left unmapped, so a durable engine retries instead of ending the run.
         return None
     message = f'Could not start Modal sandbox: {error}'
     mapped = _translate(error, context=message, unavailable=message)

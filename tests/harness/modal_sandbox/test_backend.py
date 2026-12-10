@@ -884,8 +884,9 @@ class TestCreate:
         assert type(exc.value) is WorkspaceUnavailableError
 
     async def test_a_taken_name_that_cannot_be_reattached_is_left_for_a_retry(self, fake_modal: FakeModal) -> None:
-        # The backend names its sandboxes after the run, so another attempt of the run holds the name.
-        # Recovery found nothing to reattach to now; the next attempt reattaches or creates.
+        # Inside a durable `ensure` the name comes from its create token, so another attempt of it holds the
+        # name (outside one it is random, and taken only by chance). Recovery found nothing to reattach to
+        # now; the next attempt reattaches or creates.
         error = fake_modal.exception('AlreadyExistsError')('taken')
         fake_modal.create_error = error
         with pytest.raises(type(error)) as exc:

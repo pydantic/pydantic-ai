@@ -942,10 +942,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """A random token that every retry and replay of this point in the run gets again, or `None`.
 
         Drawn in workflow code for an `ensure` that may create an environment, and carried in its unit's
-        input, so a backend can name what it creates from it and a retried `ensure` finds it. Engines that
-        can record a random value override this, gated by their patch marker so a history recorded before
-        replays without the draw; an engine that returns a token must carry `WorkspaceCallParams.create_token`
-        across its workspace transport. `None` leaves the backend to name a new environment itself.
+        input, so a backend can name what it creates from it and a retried `ensure` finds it. Engines that can
+        record a random value override this. Engines that replay workflow code gate the draw by a patch marker,
+        so a history recorded before replays without it. An engine that returns a token must carry
+        `WorkspaceCallParams.create_token` across its workspace transport. `None` leaves the backend to name a
+        new environment itself.
         """
         return None
 

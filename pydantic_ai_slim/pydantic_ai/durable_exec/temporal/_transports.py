@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
 from pydantic import ConfigDict, Field, with_config
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._instrumentation import (
@@ -524,12 +525,14 @@ class _EventStreamHandlerTransport(
         return event_stream_handler_params(events, ctx)
 
 
-@dataclass(kw_only=True)
+# A Pydantic dataclass, unlike the other wires: the payload converter dumps by runtime type, and only a Pydantic
+# dataclass's own schema applies `exclude_if`, which leaves `create_token` out when unset so the input of a call
+# without a token is byte-identical to one recorded before the field existed.
+@pydantic_dataclass(kw_only=True)
 class _WorkspaceCallWire:
     call: WorkspaceCall
     ref: WorkspaceRef | None
     serialized_run_context: Any
-    # Left out when unset, so the input of a call without a token, recorded before it existed included, is unchanged.
     create_token: Annotated[str | None, Field(exclude_if=lambda token: token is None)] = None
 
 
