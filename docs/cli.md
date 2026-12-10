@@ -17,7 +17,7 @@ servers from a configuration file, running a custom agent, and reusing message h
 
 ## Moving to Pax {#moving-to-pax}
 
-`clai` and `clai web` are removed in Pydantic AI v3. Each flag and command, and its Pax equivalent:
+`clai` and `clai web` will be removed in Pydantic AI v3. Each flag and command, and its Pax equivalent:
 
 | `clai` | Pax |
 |--------|-----|
@@ -38,9 +38,9 @@ servers from a configuration file, running a custom agent, and reusing message h
 | `clai web -a`, `--agent` | `pax --agent module:variable --web` |
 | `clai web --port` | `pax --web --port PORT` |
 | `clai web -m` | `pax -m provider:model --web` (one model) |
-| `clai web --host` | `/plugins add web pydantic_ai_pax.builtin_plugins.web '{"host": "ADDRESS"}'` (one address) |
+| `clai web --host` | `/plugins add web pydantic_ai_pax.builtin_plugins.web '{"host": "ADDRESS"}'`: one interface's address, as `0.0.0.0` and `::` are refused. Anyone who reaches it with the token can run commands as you |
 | `clai web -t`, `-i`, repeated `-m`, `--html-source`, `--allowed-host` | Not supported |
-| `Agent.to_cli()` `prog_name`, `message_history`, `model`, `model_settings`, an active `override()` | Not supported: they keep running `clai`, and are removed with it in v3 |
+| `Agent.to_cli()` `prog_name`, `message_history`, `model`, `model_settings`, an active `override()` | Not supported: they keep running `clai`, and will be removed with it in v3; use `pydantic_ai_pax.chat(agent, deps=...)` with the model set in Pax |
 
 ## Installation
 
