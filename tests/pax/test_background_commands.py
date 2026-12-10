@@ -372,20 +372,22 @@ async def test_replay_deduplication_stale_probe_guard_and_forwarded_events(tmp_p
         assert await observer.refresh() == BackgroundCommandCounts(running=1)
         assert len(store.statuses('conv-1')) == 1
 
-        # Forwarded TaskProgressEvent unwraps cleanly via TaskRouter.observe too.
+        # Forwarded TaskProgressEvent unwraps and forwards `workspace` via TaskRouter.observe, and replays deduplicate.
+        assert workspace.ref is not None
+        assert set(store.statuses('conv-1')) == {(workspace.ref, str(job))}
         record = DelegationTask(id='t1', conversation_id='conv-1', agent_name='self', prompt='p', status='running')
         router = TaskRouter(directory=None, on_shell_command=store.record)
-        await router.observe(
-            DelegationTaskEvent(
-                task=record,
-                event=TaskProgressEvent(task_id='t1', agent_name='self', event=event),
-                workspace=workspace,
-            )
+        forwarded2 = DelegationTaskEvent(
+            task=record,
+            event=TaskProgressEvent(task_id='t1', agent_name='self', event=event2),
+            workspace=workspace,
         )
-        assert len(store.statuses('conv-1')) == 1
+        await router.observe(forwarded2)
+        assert set(store.statuses('conv-1')) == {(workspace.ref, str(job)), (workspace.ref, str(job2))}
+        await router.observe(forwarded2)
+        assert len(store.statuses('conv-1')) == 2
 
         # Finishing one of two jobs keeps the other tracked; finishing the last drops the conversation entry.
-        store.record('conv-1', workspace, event2)
         finished2 = CommandFinishedEvent(
             pid=event2.pid,
             output_path=event2.output_path,
@@ -394,7 +396,7 @@ async def test_replay_deduplication_stale_probe_guard_and_forwarded_events(tmp_p
             truncated=False,
         )
         assert store.record('conv-1', workspace, finished2) is False
-        assert len(store.statuses('conv-1')) == 1
+        assert set(store.statuses('conv-1')) == {(workspace.ref, str(job))}
 
         # If CommandFinishedEvent(exit_code=0) arrives mid-probe, the stale probe result cannot resurrect the job.
         backend.probe_started = anyio.Event()
