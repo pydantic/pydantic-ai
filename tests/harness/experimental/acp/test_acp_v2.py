@@ -1365,18 +1365,50 @@ class TestV2ModelsAndPersistence:
             async def load(self, session_id: str) -> StoredSession | None:
                 raise OSError('corrupt')
 
-        failing = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='ok')), session_store=_FailingStore())
+        seen_histories: list[list[ModelMessage]] = []
+
+        async def record_history(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen_histories.append(list(messages))
+            yield f'reply-{len(seen_histories)}'
+
+        failing = PydanticAIACPv2Agent(
+            Agent(FunctionModel(stream_function=record_history)), session_store=_FailingStore()
+        )
         client = V2WireClient()
         failing.on_connect(client)
         await failing.initialize(protocol_version=2, info=_CLIENT_INFO)
         with caplog.at_level(logging.ERROR):
             s = await failing.new_session(cwd='/ws')
-            await failing.prompt(session_id=s.session_id, prompt=[_v2_text('hi')])
+            first_receipt = await failing.prompt(
+                session_id=s.session_id, prompt=[_v2_text('turn 1')], idempotency_key='k1'
+            )
             idle = await client.wait_for_idle()
         assert idle.stop_reason == 'end_turn'
         assert 'failed to persist ACP v2 session' in caplog.text
+
+        # Resuming a resident session whose store save failed keeps committed history, replayable
+        # transcript, and idempotency keys instead of falling back to the behind store.
+        before_resume = len(client.updates)
+        await failing.resume_session(session_id=s.session_id, cwd='/ws', replay_from=v2_schema.ReplayFromStartVariant())
+        replayed = client.updates[before_resume:]
+        assert any(isinstance(u, v2_schema.UserMessageChunk) for u in replayed)
+        assert any(isinstance(u, v2_schema.AgentMessageChunk) for u in replayed)
+        assert replayed[-2:] == [v2_schema.SessionReplayComplete(), v2_schema.IdleSessionStateUpdate()]
+
+        # Retrying turn 1's idempotency_key after resume returns the original receipt without re-running.
+        dup_receipt = await failing.prompt(session_id=s.session_id, prompt=[_v2_text('turn 1')], idempotency_key='k1')
+        assert dup_receipt.message_id == first_receipt.message_id
+        assert len(seen_histories) == 1
+
+        # Turn 2 still receives turn 1 in message_history.
+        await failing.prompt(session_id=s.session_id, prompt=[_v2_text('turn 2')])
+        await client.wait_for_idle(count=3)
+        assert len(seen_histories) == 2
+        assert len(seen_histories[1]) > len(seen_histories[0])
+
+        # Non-resident resume consults the store and maps load failures to -32603.
         with pytest.raises(RequestError) as e_load:
-            await failing.resume_session(session_id=s.session_id, cwd='/ws')
+            await failing.resume_session(session_id='not-resident', cwd='/ws')
         assert e_load.value.code == -32603
 
     async def test_cross_protocol_persistence_preserves_both_transcripts(self) -> None:

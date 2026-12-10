@@ -470,12 +470,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         if stored is None:
             raise session_not_found(session_id)
         config = await self._build_config(session_id, cwd, mcp_servers)
-        # If a prompt arrived for an already-resident session while `load_stored_session` or
-        # `_build_config` awaited, reattach to that live session instead of replacing it with an
-        # older snapshot and orphaning the in-flight turn.
-        current = self._sessions.get(session_id)
-        if current is not None and any(not task.done() for task in current.queued_turns):
-            return self._reattach_live_state(current, config, cwd)
         state = V2SessionState(
             session_id=session_id,
             config=config,
@@ -491,32 +485,29 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         self, session_id: str, cwd: str, mcp_servers: V2McpServers
     ) -> tuple[V2SessionState[AgentDepsT], list[v2_schema.SessionUpdate]]:
         resident = self._sessions.get(session_id)
-        if resident is not None and any(not task.done() for task in resident.queued_turns):
-            # Keep an in-flight turn running when a client reattaches; rebuild config safely first
-            # for subsequent turns and clear workspace-relative remembered approvals.
+        if resident is not None:
+            # Keep resident history, transcript, and idempotency keys (which may be ahead of the
+            # store if a prior save failed or was cancelled); rebuild config safely first and clear
+            # workspace-relative remembered approvals.
             config = await self._build_config(session_id, cwd, mcp_servers)
             if self._sessions.get(session_id) is not resident:
                 raise session_not_found(session_id)
-            return self._reattach_live_state(resident, config, cwd)
-        if self._session_store is not None:
-            return await self._load_stored_resumed_state(self._session_store, session_id, cwd, mcp_servers)
-        if resident is None:
+            if any(not task.done() for task in resident.queued_turns):
+                return self._reattach_live_state(resident, config, cwd)
+            state = V2SessionState(
+                session_id=session_id,
+                config=config,
+                cwd=cwd,
+                history=list(resident.history),
+                transcript=list(resident.transcript),
+                v1_transcript=list(resident.v1_transcript),
+                model=resident.model,
+                idempotency_keys=dict(resident.idempotency_keys),
+            )
+            return state, list(resident.transcript)
+        if self._session_store is None:
             raise session_not_found(session_id)
-        config = await self._build_config(session_id, cwd, mcp_servers)
-        if self._sessions.get(session_id) is not resident:
-            raise session_not_found(session_id)
-        if any(not task.done() for task in resident.queued_turns):
-            return self._reattach_live_state(resident, config, cwd)
-        # Do not carry remembered `always_allow`/`always_reject` across a resume that rebuilds
-        # `cwd`/MCP config: default permission scopes are workspace-relative.
-        state = V2SessionState(
-            session_id=session_id,
-            config=config,
-            cwd=cwd,
-            history=list(resident.history),
-            model=resident.model,
-        )
-        return state, []
+        return await self._load_stored_resumed_state(self._session_store, session_id, cwd, mcp_servers)
 
     async def list_sessions(
         self,

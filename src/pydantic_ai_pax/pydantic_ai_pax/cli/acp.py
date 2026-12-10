@@ -220,6 +220,8 @@ async def open_acp_router(
             name=agent_name(),
             version=installed().version,
             session_config=lambda session: _session_config(session, store=store, global_file_paths=global_file_paths),
+            # Pass native v2_session_config so v2 `OtherMcpServer` entries reach `_session_config`'s
+            # stderr notice instead of being dropped by the v1 MCP bridge.
             v2_session_config=lambda session: _session_config(
                 session, store=store, global_file_paths=global_file_paths
             ),
