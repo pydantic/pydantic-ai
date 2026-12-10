@@ -83,9 +83,12 @@ async def test_session_compact_history_uses_agent_instructions_tools_settings_an
     native_model = _NativeCompactingModel(summary='auth decisions')
     agent = Agent(native_model, instructions='App rules.')
 
+    pings: list[None] = []
+
     @agent.tool_plain
     def ping() -> str:
-        return 'pong'  # pragma: no cover
+        pings.append(None)
+        return 'pong'
 
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     session = Session(agent, deps=None, conversations=store, workspace=tmp_path)
@@ -98,6 +101,9 @@ async def test_session_compact_history_uses_agent_instructions_tools_settings_an
         usage_changes += 1
 
     session.on_usage_changed = on_usage_changed
+    # Call the tool while the history is fresh so it is covered; TestModel only calls tools on a fresh history.
+    await session.prompt('call ping')
+    assert pings == [None]
     session.replace_messages(two_turns())
     conversation: Conversation = session
 
@@ -132,13 +138,8 @@ async def test_session_compact_history_leaves_history_untouched_when_not_compact
     await session.prompt('hello')
     before = session.messages
     before_revision = session.summary.revision
-    usage_changes = 0
-
-    def on_usage_changed() -> None:
-        nonlocal usage_changes
-        usage_changes += 1  # pragma: no cover
-
-    session.on_usage_changed = on_usage_changed
+    usage_calls: list[None] = []
+    session.on_usage_changed = lambda: usage_calls.append(None)
 
     result = await session.compact_history(capabilities=[NativeCompaction()])
 
@@ -146,7 +147,7 @@ async def test_session_compact_history_leaves_history_untouched_when_not_compact
     assert result.all_messages() == before
     assert session.messages == before
     assert session.summary.revision == before_revision
-    assert usage_changes == 0
+    assert usage_calls == []
 
 
 async def test_session_compact_history_guards_running_and_resolves_stock_agent_models() -> None:
