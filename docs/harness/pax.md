@@ -392,7 +392,7 @@ The sandbox stands in for the launch directory for that conversation, and `/work
 removes it when you are done. A conversation stays in the sandbox its first turn ran in, and
 forked, resumed and background copies open that same sandbox.
 
-A hosted sandbox doesn't live forever. Modal and Render sandboxes are terminated, with their files,
+Some hosted sandboxes have a lifetime. Modal and Render sandboxes are terminated, with their files,
 24 hours after they start. An E2B sandbox pauses after an hour, the longest E2B's Hobby plan allows:
 a turn still running then fails, and the next turn resumes the sandbox with its files.
 
