@@ -139,7 +139,7 @@ def _from_factory(path: str, attr: str, factory: Callable[[], object]) -> Import
     if (agent := _as_agent(result)) is not None:
         return _without_deps(path, agent)
     if (imported := _agent_and_deps(result)) is not None:
-        return _without_deps(path, imported.agent) if imported.deps is None else imported
+        return _without_deps(path, imported.agent, attr) if imported.deps is None else imported
     raise TypeError(
         f'--agent {path}: expected {attr!r} to return an Agent or an (agent, deps) tuple, got {type(result).__name__}'
     )
@@ -176,16 +176,19 @@ def _agent_and_deps(value: object) -> ImportedAgent | None:
     return ImportedAgent(agent=agent, deps=pair[1])
 
 
-def _without_deps(path: str, agent: AbstractAgent[object, object]) -> ImportedAgent:
+def _without_deps(path: str, agent: AbstractAgent[object, object], factory: str | None = None) -> ImportedAgent:
     """Refuse an agent whose `deps_type` needs deps, since none were supplied; it would fail mid-run otherwise.
 
-    A `deps_type` that admits `None`, such as `Deps | None`, runs with `deps=None`.
+    A `deps_type` that admits `None`, such as `Deps | None`, runs with `deps=None`. `factory` names the factory that
+    returned `(agent, None)`.
     """
     deps_type: object = agent.deps_type
     # Only a union's arguments say it admits `None`: `Callable[[str], None]` has `NoneType` among its own.
     optional = get_origin(deps_type) in (Union, UnionType) and NoneType in get_args(deps_type)
     if deps_type not in (None, NoneType, object, Any) and not optional:
         name = deps_type.__name__ if isinstance(deps_type, type) else str(deps_type)
+        if factory is not None:
+            raise TypeError(f'--agent {path}: {factory}() returned deps=None, but the agent needs deps of type {name}')
         raise TypeError(
             f'--agent {path}: the agent needs deps of type {name}; point --agent at a '
             'zero-argument function that returns (agent, deps) instead'

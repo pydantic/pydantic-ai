@@ -4855,7 +4855,8 @@ def make_reviewer() -> tuple[Agent[Deps], Deps]:
 ```
 
 With that in `my_agents.py`, `pax --agent my_agents:make_reviewer` runs the agent with
-those deps in the terminal and with `-p`; `--web` does not take deps yet. An agent named
+those deps in the terminal, with `-p` and with `--web`, where every browser session shares
+the one deps object the factory returned at launch. An agent named
 on its own runs with `deps=None`. One whose `deps_type` is `None`, `object`, `Any`, or a
 union that includes `None` (such as `Deps | None`) runs as is; any other `deps_type` is
 refused at launch, before any model request, naming the type.

@@ -201,7 +201,11 @@ def test_import_agent_reports_a_launch_directory_target_named_like_an_installed_
         (f'{_MODULE}:make_async', TypeError, "'make_async' is async; the factory must be a synchronous function"),
         (f'{_MODULE}:deps_agent', TypeError, 'the agent needs deps of type Deps'),
         (f'{_MODULE}:deps_agent_alone', TypeError, 'the agent needs deps of type Deps'),
-        (f'{_MODULE}:deps_agent_without_deps', TypeError, 'the agent needs deps of type Deps'),
+        (
+            f'{_MODULE}:deps_agent_without_deps',
+            TypeError,
+            r'deps_agent_without_deps\(\) returned deps=None, but the agent needs deps of type Deps$',
+        ),
         (f'{_MODULE}:listed_deps_agent', TypeError, r'the agent needs deps of type list\[.*Deps\]'),
         (f'{_MODULE}:callback_deps_agent', TypeError, r'the agent needs deps of type typing.Callable'),
         (f'{_MODULE}:either_deps_agent', TypeError, r'the agent needs deps of type int \| str'),
