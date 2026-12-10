@@ -13,10 +13,10 @@ originals, so reconciling what each snapshot carries forward against the
 accumulated history and excluding compaction artifacts recovers the durable record.
 Each snapshot is lined up with the messages that end the accumulated history, so
 byte-identical messages at distinct positions remain in the record, except where a
-snapshot that dropped messages also repeats an earlier one. A substrate that keeps an
-append-only entry log (the session-tree direction of pydantic/pydantic-ai#9001) can
-implement `HistorySource` directly via replay and replace the adapter without touching
-the search layer.
+snapshot that dropped messages also repeats an earlier reply that has no response ID.
+A substrate that keeps an append-only entry log (the session-tree direction of
+pydantic/pydantic-ai#9001) can implement `HistorySource` directly via replay and
+replace the adapter without touching the search layer.
 
 A `SearchableHistorySource` is the alternative: it searches its own index and returns
 `HistoryMatch`es, so the search layer loads and ranks nothing.
@@ -37,7 +37,6 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
-    ModelResponse,
     SystemPromptPart,
 )
 from pydantic_ai_harness._provenance import harness_origin
@@ -223,13 +222,17 @@ def _kept_tail(record: list[str], snapshot: list[str]) -> tuple[int, int, int]:
 
 
 def _part_hashes(messages: Sequence[ModelMessage]) -> Counter[str]:
-    """Count the parts of `messages` by hash."""
+    """Count the parts of `messages` by hash.
+
+    A response's part is hashed with the response it is from, such as its provider's response ID, which tells two
+    replies with the same text apart. Compaction keeps that. It can move a request's part to another request.
+    """
     hashes: Counter[str] = Counter()
     for message in messages:
         if isinstance(message, ModelRequest):
             hashes.update(message_hash(ModelRequest(parts=[part])) for part in message.parts)
         else:
-            hashes.update(message_hash(ModelResponse(parts=[part])) for part in message.parts)
+            hashes.update(message_hash(replace(message, parts=[part])) for part in message.parts)
     return hashes
 
 
@@ -241,8 +244,8 @@ def _without_held_parts(messages: Sequence[ModelMessage], held: Counter[str]) ->
     """
     unmatched = Counter(held)
 
-    def is_new(part: ModelMessage) -> bool:
-        key = message_hash(part)
+    def is_new(message: ModelMessage) -> bool:
+        key = message_hash(message)
         unmatched[key] -= 1
         return unmatched[key] < 0
 
@@ -257,7 +260,7 @@ def _without_held_parts(messages: Sequence[ModelMessage], held: Counter[str]) ->
             ]
             if not all(isinstance(part, InstructionDeltaPart | InstructionBaselinePart) for part in kept):
                 out.append(replace(message, parts=kept))
-        elif kept := [part for part in message.parts if is_new(ModelResponse(parts=[part]))]:
+        elif kept := [part for part in message.parts if is_new(replace(message, parts=[part]))]:
             out.append(replace(message, parts=kept))
     return out
 
@@ -310,8 +313,8 @@ class SnapshotHistorySource:
     yields the originals plus everything compaction never touched. A message that
     compaction keeps, such as the conversation's first request, is in the record once.
     Repeated byte-identical messages at distinct sequence positions are preserved, unless
-    a snapshot that dropped messages also repeats an earlier one: the repeat can then be
-    taken for the message it repeats.
+    a snapshot that dropped messages also repeats an earlier reply that has no response
+    ID: the repeat can then be taken for the reply it repeats.
 
     The shipped stores' `list_snapshots` defaults to `complete` snapshots only
     (mirroring `latest_snapshot`), so `interrupted` captures -- which can carry

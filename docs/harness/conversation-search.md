@@ -220,7 +220,7 @@ use two, give each its own `id` and wrap them in [PrefixTools](../capabilities/p
 
 - Search only reaches what was persisted: history inherited from runs that never ran with `StepPersistence` (for example a long `message_history` from an unpersisted session) is lost if compaction drops it before the first snapshot.
 - With `SnapshotHistorySource`, recovering compaction-dropped originals needs the pre-compaction snapshots. A store with bounded snapshot retention (a per-run snapshot cap) can prune them; the search then returns what the surviving snapshots carry.
-- With `SnapshotHistorySource`, if a snapshot that dropped messages also repeats an earlier message byte for byte, the two can be indexed as one.
+- With `SnapshotHistorySource`, if a snapshot that dropped messages also repeats an earlier reply word for word, and the provider returned no response ID, the two can be indexed as one.
 - With `SnapshotHistorySource`, when compaction edits a message in place, as `ClearToolResults` does to clear a tool result, what it wrote is indexed next to the original.
 - Over a `HistorySource`, an inherited request that gets an instruction change in a later run is indexed again with that change, so its other parts can match twice. A run that branches from before such a change, followed by one that continues past it, indexes from the changed request onward once more.
 - Over a `HistorySource`, the tokenizer splits on word characters, so scripts written without spaces (Chinese, Japanese, Thai) match only a whole unbroken run, not a word inside it.

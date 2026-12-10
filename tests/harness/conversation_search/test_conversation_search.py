@@ -320,6 +320,17 @@ class TestSnapshotHistorySource:
             *([*prompt.parts], [text, call], [result], [cleared_call], [cleared_result], [text]),
         ]
 
+    async def test_a_reply_that_repeats_a_dropped_one_stays_in_the_record(self) -> None:
+        store = InMemoryStepStore()
+        prompt, second_prompt, third_prompt = _user('build it'), _user('test it'), _user('ship it')
+        first = ModelResponse(parts=[TextPart('Done.')], provider_response_id='r1')
+        second = ModelResponse(parts=[TextPart('It passes.')], provider_response_id='r2')
+        third = ModelResponse(parts=[TextPart('Done.')], provider_response_id='r3')
+        await _seed_run(store, 'r1', [prompt, first, second_prompt, second], [prompt, third_prompt, third])
+
+        history = await SnapshotHistorySource(store).run_history(run_id='r1')
+        assert history == [prompt, first, second_prompt, second, third_prompt, third]
+
     async def test_a_message_repeated_after_a_compaction_keeps_its_position(self) -> None:
         store = InMemoryStepStore()
         prompt, reply, latest, final = _user('start'), _reply('working'), _reply('nearly'), _reply('done')
