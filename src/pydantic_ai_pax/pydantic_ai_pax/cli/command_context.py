@@ -345,8 +345,16 @@ PROJECT_USAGE = 'Usage: /project [approve NAME...|all | revoke NAME...|all]'
 
 def _renamed_model_settings(context: CommandContext, *, old: str, new: str) -> tuple[dict[str, JsonValue], Settings]:
     """Prepare validated live preferences before the stored model is moved."""
-    from pydantic_ai_pax.models.model_identity import MODEL_REFERENCES, renamed_references
+    from pydantic_ai_pax.models.model_identity import MODEL_REFERENCES, plugin_model_pins, renamed_references
 
+    pins = [
+        pin for plugin in context.project.plugins for pin in plugin_model_pins(plugin.id, plugin.settings, model=old)
+    ]
+    if pins:
+        path = terminal_text(str(context.project.path or 'project settings'), keep='')
+        raise ValueError(
+            f'Cannot change {old}: {", ".join(pins)} still pins it in {path}. Update the project plugin settings and /reload first. Nothing was changed.'
+        )
     changed = renamed_references({key: context.setting(key) for key in MODEL_REFERENCES}, old=old, new=new)
     updated = context.settings.model_dump(exclude_unset=True)
     updated.update({SETTING_FIELDS[key]: value for key, value in changed.items()})

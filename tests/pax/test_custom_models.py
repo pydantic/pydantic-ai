@@ -10,12 +10,19 @@ from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models.model_identity import model_label
+from pydantic_ai_pax.models.model_identity import (
+    display_label_problem,
+    model_label,
+    plugin_model_pins,
+    renamed_references,
+)
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.ui.menus import model_menu
 from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model, provider_problem
+from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.model_menu import ModelMenu, ModelSettingsSource, add_model, model_settings_menu
 from pydantic_ai_pax.ui.menus.model_picker import EditModel, build_model_picker, model_command
 from tests.pax.dialog_script import Answer, Back, Pick, ScriptedDialogs, Type
@@ -276,3 +283,130 @@ def test_model_id_change_rolls_back_if_storage_rejects_the_move(tmp_path: Path) 
     assert 'openai:old' in reopened.models() and 'openai:new' not in reopened.models()
     assert reopened.model_settings('openai:old') == {'thinking': 'high'}
     assert context.settings.model == reopened.load().model == 'openai:old'
+
+
+@pytest.mark.parametrize('model_id', ['bad id', 'bad\x1b[0m', 'taken'])
+async def test_custom_wizard_rejects_invalid_ids_before_writing(tmp_path: Path, model_id: str) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:taken')
+    before = context.store.models()
+    script = Script(lists=[], choices=[], texts=[typed(model_id)])
+    with pytest.raises(ValueError, match=r'spaces or control|already has'):
+        await create_custom_model(context, TerminalDialogs(script.runners), provider='openai')
+    assert context.store.models() == before
+
+
+async def test_custom_wizard_rechecks_the_sdk_before_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    context, _ = make_context(tmp_path)
+
+    def missing(name: str) -> None:
+        raise ValueError('Provider SDK missing')
+
+    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.check_installed', missing)
+    script = Script(lists=[], choices=[], texts=[typed('deployment')])
+    with pytest.raises(ValueError, match='Provider SDK missing'):
+        await create_custom_model(context, TerminalDialogs(script.runners), provider='openai')
+    assert 'openai:deployment' not in context.store.models()
+
+
+async def test_custom_wizard_rejects_a_bad_provider_and_empty_id(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    with pytest.raises(ValueError, match='provider prefix'):
+        await create_custom_model(context, ScriptedDialogs([]), provider='bad provider')
+    for value in ('', '   '):
+        script = Script(lists=[], choices=[], texts=[typed(value)])
+        assert await create_custom_model(context, TerminalDialogs(script.runners), provider='openai') is None
+
+
+def test_renaming_references_preserves_unknown_chain_shapes() -> None:
+    values: dict[str, JsonValue] = {'models.chains': {'future': {'model': 'openai:old'}, 'unchanged': ['openai:other']}}
+    assert renamed_references(values, old='openai:old', new='openai:new') == {}
+    assert values == {'models.chains': {'future': {'model': 'openai:old'}, 'unchanged': ['openai:other']}}
+
+
+@pytest.mark.parametrize('text', ['bad\nlabel', 'bad\x7flabel', 'bad\x82label'])
+def test_display_labels_reject_terminal_controls(text: str) -> None:
+    assert display_label_problem(text)
+
+
+def test_display_labels_keep_unicode_text() -> None:
+    assert display_label_problem('Forecast ☀') is None
+
+
+@pytest.mark.parametrize(
+    'plugin_id,settings,location',
+    [
+        (
+            'coder',
+            {'delegate_models': {'worker': {'model': 'openai:old', 'description': 'Fast worker'}}},
+            'coder.delegate_models[worker].model',
+        ),
+        ('compaction', {'summarization_model': 'openai:old'}, 'compaction.summarization_model'),
+        ('summary', {'summarization_model': 'openai:old'}, 'summary.summarization_model'),
+    ],
+)
+def test_plugin_pins_refuse_id_changes_atomically(
+    tmp_path: Path, plugin_id: str, settings: dict[str, JsonValue], location: str
+) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    context.store.save_chain(name='fallback', models=['openai:old', 'openai:backup'])
+    context.store.save_model_settings('openai:old', {'display_name': 'Work', 'thinking': 'high', 'future_setting': 7})
+    plugin = PluginSettings(id=plugin_id, factory=f'pydantic_ai_pax.builtin_plugins.{plugin_id}', settings=settings)
+    context.store.save_plugin(plugin)
+    before = (
+        context.store.models(),
+        context.store.model_settings('openai:old'),
+        context.store.overrides(),
+        context.store.chains(),
+        context.store.plugins(),
+    )
+    source = ModelSettingsSource(context.store, 'openai:old', rename_model=context.rename_model)
+    row = next(row for row in source.rows() if row.key == 'model_id')
+    assert location in source.apply(row, 'new')
+    assert before == (
+        context.store.models(),
+        context.store.model_settings('openai:old'),
+        context.store.overrides(),
+        context.store.chains(),
+        context.store.plugins(),
+    )
+    assert context.settings.model == source.model == 'openai:old'
+    assert context.store.model_settings('openai:new') == {}
+    context.store.save_plugin(plugin.model_copy(update={'settings': {}}))
+    assert 'Saved provider model ID' in source.apply(row, 'new')
+    assert context.settings.model == 'openai:new'
+    assert context.store.model_settings('openai:new') == before[1]
+    assert context.store.chains()['fallback'][0] == 'openai:new'
+
+
+def test_project_plugin_pin_is_a_visible_refusal(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:old')
+    context.project = ProjectSettings(
+        path=tmp_path / '.pax' / 'settings.json',
+        plugins=(
+            PluginSettings(
+                id='compaction',
+                factory='pydantic_ai_pax.builtin_plugins.compaction',
+                settings={'summarization_model': 'openai:old'},
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match='project plugin settings and /reload') as error:
+        context.rename_model('openai:old', 'openai:new')
+    assert str(context.project.path) in str(error.value)
+    assert 'openai:old' in context.store.models() and 'openai:new' not in context.store.models()
+
+
+@pytest.mark.parametrize(
+    'plugin_id,settings',
+    [
+        ('coder', None),
+        ('coder', {'delegate_models': {'a': 'future', 'b': {'model': 'other'}}}),
+        ('compaction', {'summarization_model': 'other'}),
+        ('workspaces', {'kinds': {'worktree': {'model': 'openai:old'}}}),
+    ],
+)
+def test_plugin_pin_detection_preserves_unrelated_and_retired_fields(plugin_id: str, settings: JsonValue) -> None:
+    assert plugin_model_pins(plugin_id, settings, model='openai:old') == []

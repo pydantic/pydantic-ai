@@ -329,6 +329,7 @@ class SettingsStore:
             taken = 'SELECT 1 FROM models WHERE name = ? UNION SELECT 1 FROM model_settings WHERE model = ?'
             if connection.execute(taken, (new, new)).fetchone():
                 raise ValueError(f'{new} already has a saved entry or settings. Nothing was changed.')
+            _check_model_plugin_pins(connection, model=old)
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (new,))
             connection.execute('DELETE FROM models WHERE name = ?', (old,))
             connection.execute('UPDATE model_settings SET model = ? WHERE model = ?', (new, old))
@@ -683,3 +684,18 @@ def _rename_stored_model_references(connection: sqlite3.Connection, *, old: str,
                 'UPDATE model_chains SET models_json = ? WHERE name = ?',
                 (_CHAIN.dump_json(members).decode(), name),
             )
+
+
+def _check_model_plugin_pins(connection: sqlite3.Connection, *, model: str) -> None:
+    """Refuse known plugin references before changing any row, rechecked under the rename transaction."""
+    from pydantic_ai_pax.models.model_identity import plugin_model_pins
+
+    pins = [
+        pin
+        for plugin_id, declaration in connection.execute('SELECT id, declaration FROM plugins')
+        for pin in plugin_model_pins(plugin_id, _saved_declaration(declaration).get('settings'), model=model)
+    ]
+    if pins:
+        raise ValueError(
+            f'Cannot change {model}: {", ".join(pins)} still pins it. Update those plugin settings first. Nothing was changed.'
+        )

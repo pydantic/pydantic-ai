@@ -6,6 +6,7 @@ from anyio import to_thread
 from pydantic import JsonValue
 
 from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.models.model_identity import display_label_problem
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -43,11 +44,7 @@ async def create_custom_model(context: CommandContext, dialogs: Dialogs, *, prov
         raise ValueError(error)
 
     def problem(model_id: str) -> str | None:
-        if (
-            not model_id.strip()
-            or any(char.isspace() for char in model_id)
-            or terminal_text(model_id, keep='') != model_id
-        ):
+        if any(char.isspace() for char in model_id) or terminal_text(model_id, keep='') != model_id:
             return 'Enter the provider model ID without spaces or control characters.'
         name = f'{provider}:{model_id}'
         if name in context.store.models() or context.store.model_settings(name):
@@ -72,9 +69,7 @@ async def create_custom_model(context: CommandContext, dialogs: Dialogs, *, prov
         title='Custom model: display label',
         label='Display label (optional)',
         description='A name shown in model menus. Leave empty to show the provider model ID. Enter saves the model; Esc cancels.',
-        check=lambda text: (
-            None if terminal_text(text, keep='') == text else 'Use a single line without control characters.'
-        ),
+        check=display_label_problem,
     )
     if label is None:
         return None

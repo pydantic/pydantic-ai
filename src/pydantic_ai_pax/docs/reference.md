@@ -977,7 +977,10 @@ the same process follow the changed ID. A conflicting saved entry or settings ro
 is rejected without overwriting it. A live session using the ID must finish its
 turn first; request settings and labels remain editable during turns. Project
 files and historical messages keep their original IDs. Pax names project files
-that still pin the old ID, so you can update them before restarting. The web
+that still pin the old ID, so you can update them before restarting. Explicit plugin pins in `coder.delegate_models[*].model` or
+`compaction.summarization_model` refuse an ID change before saving anything.
+Update those plugin settings first; project plugin pins require `/reload` too.
+The web
 settings menu edits labels and request settings; use the terminal for ID changes.
 
 `/model add` opens a searchable provider list, then a model picker for that provider.

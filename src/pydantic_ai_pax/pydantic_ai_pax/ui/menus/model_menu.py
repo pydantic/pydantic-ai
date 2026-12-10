@@ -23,7 +23,7 @@ from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.key_profiles import key_variables
 from pydantic_ai_pax.models.model_catalog import CatalogModel, catalog, github_copilot_models
-from pydantic_ai_pax.models.model_identity import model_label
+from pydantic_ai_pax.models.model_identity import display_label_problem, model_label
 from pydantic_ai_pax.models.model_options import model_options, validate_model_options
 from pydantic_ai_pax.models.model_settings import (
     ModelSettingsForm,
@@ -163,7 +163,7 @@ class ModelSettingsSource:
     def problem(self, row: FieldRow, text: str) -> str | None:
         """Why `text` is not valid for the row, or `None` if it is."""
         if row.key == 'display_name':
-            return None if terminal_text(text, keep='') == text else 'Use a single line without control characters.'
+            return display_label_problem(text)
         if row.key == 'model_id':
             return self._model_id_problem(text)
         try:

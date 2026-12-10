@@ -36,3 +36,30 @@ def renamed_members(members: JsonValue, *, old: str, new: str) -> JsonValue:
     if not isinstance(members, list):
         return members
     return [new if member == old else member for member in members]
+
+
+def display_label_problem(text: str) -> str | None:
+    """Display labels occupy one inert line in model menus."""
+    return (
+        'Use a single line without control characters.'
+        if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in text)
+        else None
+    )
+
+
+def plugin_model_pins(plugin_id: str, settings: JsonValue, *, model: str) -> list[str]:
+    """Explicit summary and delegate model selections to repair before an ID moves."""
+    if not isinstance(settings, dict):
+        return []
+    pins = [f'{plugin_id}.summarization_model'] if settings.get('summarization_model') == model else []
+    delegates = settings.get('delegate_models')
+    if not isinstance(delegates, dict):
+        return pins
+    return [
+        *pins,
+        *[
+            f'{plugin_id}.delegate_models[{name}].model'
+            for name, option in delegates.items()
+            if isinstance(option, dict) and option.get('model') == model
+        ],
+    ]
