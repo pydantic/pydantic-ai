@@ -28,6 +28,7 @@ flowchart TB
 
 ```python
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai_harness import ConversationSearch, SlidingWindowCompaction, StepPersistence
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.step_persistence import SqliteStepStore
@@ -38,7 +39,8 @@ agent = Agent(
     capabilities=[
         StepPersistence(store=store),
         ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
-        SlidingWindowCompaction(max_messages=40),
+        CompactionThreshold(fraction=0.8),
+        SlidingWindowCompaction(keep_messages=40),
     ],
 )
 
@@ -70,7 +72,7 @@ Compaction keeps the live history inside the context window, so an exact detail 
 
 `StepPersistence` saves the full history at every step. A compaction that persists its edits (like `SummarizingCompaction`) changes later snapshots only, so the earlier snapshots of the same run still hold the originals.
 
-`SnapshotHistorySource` replays a run's `complete` snapshots in order, leaves out what a compaction wrote itself (a summary, a receipt, or a `ResetCompaction` notice and current state), and adds only what each snapshot holds beyond what it has collected so far. A message that compaction keeps, such as the first request, is in the record once. `interrupted` snapshots (unsettled tool work, synthesized tool returns) stay out. Messages are matched on a content hash, because durable executors (Temporal, DBOS) re-instantiate messages between steps. The hash leaves out what core adds to a message after it is first saved (timestamps, run ids, instruction changes appended by `on_change='append'`), and the later copy is kept.
+`SnapshotHistorySource` replays a run's `complete` snapshots in order, leaves out what a compaction wrote itself (a summary, a note of what was left out, a receipt, or a `ResetCompaction` notice and current state), and adds only what each snapshot holds beyond what it has collected so far. A message that compaction keeps, such as the first request, is in the record once. `interrupted` snapshots (unsettled tool work, synthesized tool returns) stay out. Messages are matched on a content hash, because durable executors (Temporal, DBOS) re-instantiate messages between steps. The hash leaves out what core adds to a message after it is first saved (timestamps, run ids, instruction changes appended by `on_change='append'`), and the later copy is kept.
 
 `SnapshotHistorySource` is one implementation of `HistorySource`. A store that keeps an append-only message log can implement `HistorySource` by replaying that log instead; the search works unchanged.
 

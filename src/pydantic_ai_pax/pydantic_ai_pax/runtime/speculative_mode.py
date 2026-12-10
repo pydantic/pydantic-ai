@@ -53,6 +53,7 @@ from pydantic_ai.toolsets import (
     WrapperToolset,
 )
 from pydantic_ai.workspaces import Workspace
+from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness.code_mode import (
     FOLD_INTO_CODE_MODE,
     CodeMode,
@@ -609,14 +610,22 @@ class ShowSandboxCalls(AbstractCapability[AgentDepsT]):
             )
             await ctx.emit(event_type(tool_call_id=call.tool_call_id, call=call))
         try:
-            value = await handler(args)
+            value: object = await handler(args)
         except Exception as exc:
             failure = ToolReturnPart(
                 tool_name=call.tool_name, content=str(exc), tool_call_id=call.tool_call_id, outcome='retried'
             )
             await self._finish(ctx, call, failure, speculative=speculative)
             raise
-        returned = ToolReturnPart(tool_name=call.tool_name, content=value, tool_call_id=call.tool_call_id)
+        if is_tool_return(value):
+            returned = ToolReturnPart(
+                tool_name=call.tool_name,
+                content=value.return_value,
+                tool_call_id=call.tool_call_id,
+                metadata=value.metadata,
+            )
+        else:
+            returned = ToolReturnPart(tool_name=call.tool_name, content=value, tool_call_id=call.tool_call_id)
         await self._finish(ctx, call, returned, speculative=speculative)
         return value
 

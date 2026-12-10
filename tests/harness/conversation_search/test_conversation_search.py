@@ -21,7 +21,7 @@ from inline_snapshot import snapshot
 from pydantic_core import ErrorDetails
 
 from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.capabilities import AgentCapability, Capability
+from pydantic_ai.capabilities import AgentCapability, Capability, CompactionThreshold
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BinaryContent,
@@ -80,6 +80,7 @@ from pydantic_ai_harness.system_reminders import ReminderPart
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests.conftest import legacy_retry_prompt_part
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness.compaction._compact import CompactPastMessages
 
 
 def _run_context(conversation_id: str | None = None) -> RunContext[None]:
@@ -206,25 +207,25 @@ class TestSnapshotHistorySource:
     @pytest.mark.parametrize(
         'compaction',
         [
-            pytest.param([_work_log, ResetCompaction(_work_log, max_messages=8, restate=_restated)], id='reset'),
-            pytest.param([SlidingWindowCompaction(max_messages=8, keep_messages=3)], id='sliding-window'),
+            pytest.param([_work_log, ResetCompaction(_work_log, restate=_restated)], id='reset'),
+            pytest.param([SlidingWindowCompaction(keep_messages=3)], id='sliding-window'),
+            pytest.param([SlidingWindowCompaction(keep_messages=3, receipts=True)], id='sliding-window-receipts'),
             pytest.param(
-                [SlidingWindowCompaction(max_messages=8, keep_messages=3, receipts=True)], id='sliding-window-receipts'
-            ),
-            pytest.param(
-                [SummarizingCompaction(TestModel(custom_output_text='older work'), max_messages=8, keep_messages=3)],
-                id='summarizing',
+                [SummarizingCompaction(TestModel(custom_output_text='older work'), keep_messages=3, receipts=True)],
+                id='summarizing-receipts',
             ),
         ],
     )
     async def test_messages_kept_by_a_mid_run_compaction_stay_in_the_record_once(
         self, compaction: list[AgentCapability[None]]
     ) -> None:
-        """Each compaction here keeps the first request ahead of the newest messages, and a reset the later prompts too.
+        """Each compaction here puts something ahead of the newest messages it keeps, such as the first request or a note.
 
-        The run compacts several times, so what each one kept, and the notice or receipt it wrote, could pile up.
+        The run compacts several times, so what each one kept, and what it wrote, could pile up.
         """
         calls = iter(range(6))
+        # Long enough that a summary and its receipt take less space than what they replace.
+        rest = ' stood in the shallows' * 40
 
         def call_lookup(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
             if (call := next(calls)) == 5:
@@ -232,14 +233,14 @@ class TestSnapshotHistorySource:
             return ModelResponse(parts=[ToolCallPart('lookup', {'call': call}, tool_call_id=f'call-{call}')])
 
         def lookup(call: int) -> str:
-            return f'HERON-{call}'
+            return f'HERON-{call}{rest}'
 
         store = InMemoryStepStore()
         agent = Agent(
             FunctionModel(call_lookup),
             deps_type=type(None),
             tools=[lookup],
-            capabilities=[*compaction, StepPersistence(store=store)],
+            capabilities=[CompactPastMessages(messages=8), *compaction, StepPersistence(store=store)],
         )
         earlier = [_user('find the ZEBRA'), _reply('not yet'), _user('try the OTTER'), _reply('nor that')]
         await agent.run('try the HERONS', message_history=earlier)
@@ -258,7 +259,7 @@ class TestSnapshotHistorySource:
         ]
         assert contents == [
             *('find the ZEBRA', 'not yet', 'try the OTTER', 'nor that', 'try the HERONS'),
-            *('HERON-0', 'HERON-1', 'HERON-2', 'HERON-3', 'HERON-4'),
+            *(f'HERON-{call}{rest}' for call in range(5)),
             'all found',
         ]
         # Those, the five calls, and nothing a compaction wrote.
@@ -393,7 +394,7 @@ class TestSnapshotHistorySource:
         assert 'OSPREY' in await _search(SnapshotHistorySource(store), 'OSPREY')
 
     async def test_an_app_authored_compaction_part_stays_searchable(self) -> None:
-        """Only the summaries `SummarizingCompaction` wrote are artifacts; an application's own is content."""
+        """Of the summaries, only those `SummarizingCompaction` wrote are artifacts; an application's own is content."""
         store = InMemoryStepStore()
         prompt = _user('go on')
         app = ModelRequest(parts=[CompactionPart(content='the PELICAN plan'), UserPromptPart('continuing')])
@@ -670,7 +671,8 @@ class TestConversationSearch:
             capabilities=[
                 StepPersistence(store=store),
                 ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
-                SlidingWindowCompaction(max_messages=2),
+                CompactionThreshold(tokens=1),
+                SlidingWindowCompaction(keep_messages=2),
             ],
         )
         result = await agent.run('remember the ZEBRA passphrase')
@@ -690,8 +692,8 @@ class TestConversationSearch:
             capabilities=[
                 StepPersistence(store=store),
                 ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
+                CompactionThreshold(tokens=1),
                 SummarizingCompaction(
-                    max_messages=2,
                     keep_messages=1,
                     model=TestModel(custom_output_text='SUMMARY TEXT'),
                 ),
@@ -775,8 +777,8 @@ class TestConversationSearch:
             TestModel(custom_output_text='reply'),
             capabilities=[
                 StepPersistence(store=store),
+                CompactionThreshold(tokens=1),
                 SummarizingCompaction(
-                    max_messages=2,
                     keep_messages=1,
                     model=TestModel(custom_output_text='SUMMARY TEXT'),
                 ),
