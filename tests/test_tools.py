@@ -2383,6 +2383,11 @@ def test_deferred_tool_approval_recorded_on_tool_span():
             )
         ]
     )
+    spans = exporter.get_finished_spans()
+    tool_span = next(span for span in spans if (span.attributes or {}).get('gen_ai.operation.name') == 'execute_tool')
+    assert 'pydantic_ai.tool.approval_decision' in [event.name for event in tool_span.events]
+    run_span = next(span for span in spans if (span.attributes or {}).get('gen_ai.operation.name') == 'invoke_agent')
+    assert 'pydantic_ai.tool.approval_decision' not in [event.name for event in run_span.events]
 
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
