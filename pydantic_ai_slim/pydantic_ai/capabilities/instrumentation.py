@@ -676,6 +676,9 @@ class Instrumentation(AbstractCapability[Any]):
             record_exception=False,
             set_status_on_exception=False,
         ) as span:
+            if ctx.tool_call_approved:
+                # The approval was granted even though the arguments it approved don't validate.
+                record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
             # Like any retry, recorded whether or not content is captured: why and which attempt, never what.
             _record_retry(span, names, error, ctx)
             if self.settings.include_content and span.is_recording():

@@ -95,7 +95,8 @@ counting anything twice. Nested provider-response spans have the OpenTelemetry n
 `chat {model}` but display as `response {model}` in Logfire. A response span's input is the conversation ahead of the
 response, with any [retained audio](history.md#retaining-audio). `execute_tool` spans represent tools;
 a delegated run adds its own `invoke_agent` span inside `execute_tool`. `model turn complete` and `interrupt`
-spans mark those boundaries. A tool round can produce several response spans within one turn. On OpenAI and Azure
+spans mark those boundaries. A session has no run span to carry a denied tool call, so it records the
+[`pydantic_ai.approval.decision` event](../logfire.md) for approvals only. A tool round can produce several response spans within one turn. On OpenAI and Azure
 OpenAI with [`openai_prune_tool_items`](openai.md#pruning-tool-items) set, a `prune tool items` span marks each
 deletion of answered tool rounds from the server conversation, with the pruned call ids in its `tool_call_ids`
 attribute.

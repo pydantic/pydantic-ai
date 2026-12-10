@@ -1611,7 +1611,7 @@ def record_approval_decision(span: Span, *, tool_name: str, tool_call_id: str, a
     )
 
 
-def record_denied_tool_call(ctx: RunContext[Any], call: ToolCallPart) -> None:
+def record_denied_tool_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> None:
     """Record a denied deferred tool call's approval decision on the run's own current span.
 
     A denied call never executes, so it has no `execute_tool` span of its own to carry

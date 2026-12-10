@@ -21,6 +21,8 @@ import anyio
 import pydantic_core
 import pytest
 from griffe import Docstring
+from opentelemetry.baggage import set_baggage
+from opentelemetry.context import attach, detach
 from pydantic import (
     AfterValidator,
     AliasChoices,
@@ -2376,7 +2378,10 @@ def _execute_tool_span_names(exporter: 'InMemorySpanExporter') -> list[str]:
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_approval_recorded_on_tool_span():
-    """An approved deferred call records the decision as an event on the resumed run's `execute_tool` span."""
+    """An approved deferred call records the decision as an event on the resumed run's `execute_tool` span.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
     exporter = InMemorySpanExporter()
     executed: list[bool] = []
     agent = _approval_test_agent(exporter, executed)
@@ -2409,7 +2414,10 @@ def test_deferred_tool_approval_recorded_on_tool_span():
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 @pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
 def test_deferred_tool_denial_recorded_on_run_span(end_strategy: EndStrategy):
-    """A denied deferred call records the decision as an event on the run span, and gets no tool span."""
+    """A denied deferred call records the decision as an event on the run span, and gets no tool span.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
     exporter = InMemorySpanExporter()
     executed: list[bool] = []
     agent = _approval_test_agent(exporter, executed)
@@ -2480,7 +2488,10 @@ def _approval_batch_test_agent(
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_denial_recorded_when_sibling_tool_raises():
-    """A denied call's decision is recorded even when another call in the batch raises."""
+    """A denied call's decision is recorded even when another call in the batch raises.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
     exporter = InMemorySpanExporter()
     executed: list[str] = []
     agent = _approval_batch_test_agent(exporter, executed, sibling_raises=True)
@@ -2524,7 +2535,10 @@ def test_deferred_tool_denial_recorded_when_sibling_tool_raises():
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_denial_recorded_before_sibling_tool_runs():
-    """A denied call's decision event is timestamped no later than the start of the batch's other tool span."""
+    """A denied call's decision event is timestamped no later than the start of the batch's other tool span.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
     exporter = InMemorySpanExporter()
     executed: list[str] = []
     agent = _approval_batch_test_agent(exporter, executed)
@@ -2558,7 +2572,10 @@ def test_deferred_tool_denial_recorded_before_sibling_tool_runs():
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_approvals_recorded_for_whole_batch():
-    """Approving every call in a batch runs them all and records each approval on its own span."""
+    """Approving every call in a batch runs them all and records each approval on its own span.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
     exporter = InMemorySpanExporter()
     executed: list[str] = []
     agent = _approval_batch_test_agent(exporter, executed)
@@ -2586,8 +2603,41 @@ def test_deferred_tool_approvals_recorded_for_whole_batch():
 
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
+def test_approval_decision_recorded_on_validation_failure_span():
+    """An approved call whose `override_args` fail validation records the approval on that failure's span.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+    exporter = InMemorySpanExporter()
+    executed: list[bool] = []
+    agent = _approval_test_agent(exporter, executed)
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    exporter.clear()
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolApproved(override_args={'x': 'nope'})}),
+    )
+    assert result.output == 'Done!'
+    assert executed == []
+    assert _decision_events(exporter, 'execute_tool') == snapshot(
+        [
+            (
+                'execute_tool my_tool',
+                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'pydantic_ai.approval.approved': True},
+            )
+        ]
+    )
+
+
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_approval_decision_not_recorded_when_span_is_not_recording():
-    """With a sampler that records nothing, an approved call still runs; no span carries its decision."""
+    """With a sampler that records nothing, an approved call still runs; no span carries its decision.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
     exporter = InMemorySpanExporter()
     tracer_provider = TracerProvider(sampler=ALWAYS_OFF)
     tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -2628,7 +2678,10 @@ def _deny_all_deferred(ctx: RunContext[None], requests: DeferredToolRequests) ->
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_denial_recorded_when_handler_denies_inline():
-    """A denial returned by an inline `HandleDeferredToolCalls` handler is recorded."""
+    """A denial returned by an inline `HandleDeferredToolCalls` handler is recorded.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
     exporter = InMemorySpanExporter()
     executed: list[str] = []
     tracer_provider = TracerProvider()
@@ -2678,6 +2731,8 @@ def test_deferred_tool_denial_recorded_on_single_call_path():
 
     The event goes on the span the run has open at that point — the calling tool's
     `execute_tool` span — and the denied call gets no `execute_tool` span of its own.
+
+    Not a VCR test: the event depends on no provider behavior.
     """
     exporter = InMemorySpanExporter()
     executed: list[str] = []
@@ -2730,7 +2785,10 @@ def test_deferred_tool_denial_recorded_on_single_call_path():
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_denial_recorded_with_instrumentation_version_2():
-    """With instrumentation version 2, a denied call's decision is recorded on the run span, with no tool span."""
+    """With instrumentation version 2, a denied call's decision is recorded on the run span, with no tool span.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
     exporter = InMemorySpanExporter()
     executed: list[bool] = []
     tracer_provider = TracerProvider()
@@ -2778,7 +2836,10 @@ def test_deferred_tool_denial_recorded_with_instrumentation_version_2():
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_denial_not_recorded_without_instrumentation():
-    """Without instrumentation, a denial is not recorded on an enclosing host application's span."""
+    """Without instrumentation, a denial is not recorded on an enclosing host application's span.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
     exporter = InMemorySpanExporter()
     executed: list[bool] = []
 
@@ -2815,16 +2876,16 @@ def test_deferred_tool_denial_not_recorded_without_instrumentation():
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_denial_not_recorded_when_context_names_another_run():
-    """An instrumented denial is not recorded when the current context names another run."""
-    from opentelemetry.baggage import set_baggage
-    from opentelemetry.context import attach, detach
+    """An instrumented denial is not recorded when the current context names another run.
 
+    Not a VCR test: the event depends on no provider behavior.
+    """
     exporter = InMemorySpanExporter()
     executed: list[bool] = []
     hooks = Hooks()
 
     @hooks.on.run
-    async def replace_run_identifier(ctx: RunContext[Any], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+    async def replace_run_identifier(ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         token = attach(set_baggage('gen_ai.agent.call.id', 'another-run'))
         try:
             return await handler()
@@ -2872,7 +2933,10 @@ def test_deferred_tool_denial_not_recorded_when_context_names_another_run():
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_denial_not_recorded_when_span_is_not_recording():
-    """With a sampler that drops the run span, a denial still applies and records no event."""
+    """With a sampler that drops the run span, a denial still applies and records no event.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
     exporter = InMemorySpanExporter()
     executed: list[bool] = []
 
