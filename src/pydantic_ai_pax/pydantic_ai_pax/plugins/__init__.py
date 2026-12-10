@@ -210,6 +210,11 @@ class Conversation(Protocol):
         Runs `AbstractAgent.compact_history` with the conversation's messages, instructions, tools, model,
         and settings, plus any extra `capabilities`. Commits and persists the result only when at least one
         capability compacts (`result.compactions` is non-empty). Raises `RuntimeError` during a running turn.
+
+        `capabilities` is typed `AgentCapability[object]` because deps are contravariant: a capability that
+        does not depend on deps (such as an inline `NativeCompaction()`) is accepted by either `Session` or
+        `Transcript`. A capability typed for the session's deps, such as one a plugin stores from
+        `get_capabilities`, must be constructed so it infers as `object` here, or it will not type-check.
         """
         ...
 
