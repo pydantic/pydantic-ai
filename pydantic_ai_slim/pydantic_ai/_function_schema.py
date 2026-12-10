@@ -617,6 +617,8 @@ def _schema_children(
                 position = index if variadic is None else min(index, variadic)
                 if position < len(items):
                     yield item, items[position]
+        case {'type': 'named-tuple', 'fields': fields} if issubclass(type(value), tuple):
+            yield from zip(value, (f['schema'] for f in fields))
         case {'type': 'dict', 'values_schema': values} if issubclass(type(value), dict):
             yield from ((item, values) for item in value.values())
         case {'type': 'union', 'choices': choices}:

@@ -7,7 +7,7 @@ import json
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import InitVar, dataclass, field, replace
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, NamedTuple, cast
 
 import pytest
 from inline_snapshot import snapshot
@@ -937,6 +937,19 @@ class HexRoot(RootModel[SecretBytes]):
     model_config = ConfigDict(ser_json_bytes='hex', val_json_bytes='hex')
 
 
+class PlainNote(TypedDict):
+    key: SecretBytes
+
+
+@dataclass
+class PlainVault:
+    key: SecretBytes
+
+
+class KeyPair(NamedTuple):
+    key: SecretBytes
+
+
 class Base64Tree(BaseModel):
     """Containers and wrapper schemas between the model's config and its secrets."""
 
@@ -954,6 +967,7 @@ class Base64Tree(BaseModel):
     checked: Annotated[SecretBytes, AfterValidator(lambda v: v)]
     sized: tuple[SecretBytes] | tuple[SecretBytes, SecretBytes]
     notes: list[Utf8Keys | Base64Label]
+    inherited: tuple[PlainNote, PlainVault, KeyPair]
 
 
 class Cat(BaseModel):
@@ -1013,6 +1027,7 @@ async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_do
                 'checked': b'\xff\x08',
                 'sized': (b'\xff\x0c', b'\xff\x0d'),
                 'notes': [{'label': b'\xff\x0e'}, Utf8Keys(key=SecretBytes(b'text'))],
+                'inherited': ({'key': b'\xff\x0f'}, {'key': b'\xff\x10'}, (b'\xff\x11',)),
                 'extra_key': b'\xff\x09',
             },
             'pet': {'kind': 'cat', 'key': b'\xff\x0a'},
@@ -1046,6 +1061,7 @@ async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_do
                 'checked': '_wg=',
                 'sized': ['_ww=', '_w0='],
                 'notes': [{'label': '_w4='}, {'key': b'text'}],
+                'inherited': [{'key': '_w8='}, {'key': '_xA='}, ['_xE=']],
                 'extra_key': '_wk=',
             },
             'pet': {'kind': 'cat', 'key': 'ff0a'},
