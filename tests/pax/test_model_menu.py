@@ -161,7 +161,7 @@ def test_model_settings_source(tmp_path: Path) -> None:
     assert 'current  high' in menu.details(MenuItem('thinking', value='thinking'))
 
 
-def test_provider_catalog_and_back_navigation(tmp_path: Path) -> None:
+def test_provider_catalog_and_back_navigation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
     assert menu.providers() == sorted(
@@ -188,6 +188,10 @@ def test_provider_catalog_and_back_navigation(tmp_path: Path) -> None:
     assert run_model_flow(menu, script.runners) == ['Saved model. Applied.']
     assert context.settings.model == 'openai-codex:gpt-5.6-luna'
     assert run_model_flow(menu, Script(lists=[pick('openai-codex'), pick(0)], choices=[], texts=[]).runners) == []
+    keys = iter(['home', 'enter'])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
+    selected = menu.build_providers().run().item
+    assert selected is not None and selected.label == 'Custom model...'
 
 
 @pytest.mark.parametrize('shortcut', [Key.TAB, 'ctrl-s'])
@@ -819,7 +823,7 @@ def test_a_chain_has_no_context_window_row(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     store.save_chain(name='pair', models=['anthropic:claude-sonnet-4-5', 'openai:gpt-5'])
     source = ModelSettingsSource(store, 'chain:pair', settings_as='anthropic:claude-sonnet-4-5')
-    assert 'context_window' not in [row.key for row in source.rows()]
+    assert {'context_window', 'display_name'}.isdisjoint(row.key for row in source.rows())
 
 
 def test_model_details_show_the_saved_context_window(tmp_path: Path) -> None:

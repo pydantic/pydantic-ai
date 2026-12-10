@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -11,8 +12,11 @@ from pydantic import JsonValue
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
+from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config.api_keys import save_key
+from pydantic_ai_pax.config.credential_store import save_codex_credentials
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 from pydantic_ai_pax.models.model_identity import (
@@ -26,7 +30,7 @@ from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.ui.menus import model_menu
 from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model, provider_problem
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
-from pydantic_ai_pax.ui.menus.model_menu import ModelMenu, ModelSettingsSource, add_model, model_settings_menu
+from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, add_model
 from pydantic_ai_pax.ui.menus.model_picker import EditModel, build_model_picker, model_command
 from tests.pax import test_forks
 from tests.pax.dialog_script import Answer, Back, Pick, ScriptedDialogs, Type
@@ -34,6 +38,21 @@ from tests.pax.menu_script import QUIET, Script, make_context, pick, typed
 from tests.pax.test_live_runtimes import Fleet
 
 CLOSE = MenuResult(cancelled=True)
+
+
+@pytest.fixture
+def model_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'sk-env')
+    save_key(name='WORK_KEY', value='sk-work')
+    save_key(name='PROXY_KEY', value='sk-proxy')
+    save_key(name='OWN_KEY', value='sk-own')
+    save_codex_credentials(account='deepseek@work', value=json.dumps({'token': 'sk-profile'}))
+
+
+async def resolved_model(resolver: ModelResolver, name: str) -> OpenAIChatModel:
+    model = await resolver.resolve(name)
+    assert isinstance(model, OpenAIChatModel)
+    return model
 
 
 async def test_create_custom_model_and_select_without_command_syntax(tmp_path: Path) -> None:
@@ -214,8 +233,6 @@ def test_renaming_preserves_unknown_database_rows(tmp_path: Path) -> None:
         assert connection.execute(
             'SELECT models_json FROM model_chains WHERE name = ?', ('future_chain',)
         ).fetchone() == ('{"future": true}',)
-    assert model_settings_menu(store, 'chain:pair').source.rows()[0].key != 'display_name'
-    assert ModelMenu(make_context(tmp_path / 'other')[0]).build_providers()._items[0].label == 'Custom model...'  # pyright: ignore[reportPrivateUsage]
 
 
 def test_edit_decision_model_id_follows_saved_setting(tmp_path: Path) -> None:
@@ -582,6 +599,7 @@ async def test_custom_model_after_returning_from_settings(tmp_path: Path, cancel
 
 
 @pytest.mark.parametrize('field', ['api_key', 'base_url'])
+@pytest.mark.usefixtures('model_keys')
 async def test_model_id_edit_preserves_inherited_connection_setting(tmp_path: Path, field: str) -> None:
     context, _ = make_context(tmp_path)
     old, new = 'deepseek@default:old', 'deepseek@default:new'
@@ -593,11 +611,14 @@ async def test_model_id_edit_preserves_inherited_connection_setting(tmp_path: Pa
     context.store.save_model_settings('deepseek:old', inherited_settings)
     context.store.save_model_settings(old, exact_settings)
     resolver = ModelResolver(console=QUIET, store=context.store)
-    before = await resolver._api_key(old) if field == 'api_key' else await resolver._base_url(old)  # pyright: ignore[reportPrivateUsage]
-    assert before == inherited
+    before = await resolved_model(resolver, old)
+    assert before.client.api_key == 'sk-work'
+    assert before.base_url is not None and before.base_url.rstrip('/') == 'https://example.com/v1'
     context.rename_model(old, new)
-    after = await resolver._api_key(new) if field == 'api_key' else await resolver._base_url(new)  # pyright: ignore[reportPrivateUsage]
-    assert after == before
+    after = await resolved_model(resolver, new)
+    assert after.client.api_key == before.client.api_key
+    assert after.base_url == before.base_url
+    assert after.model_name == 'new'
 
 
 @pytest.mark.parametrize('project', [False, True])
@@ -630,6 +651,7 @@ def test_plugin_pin_messages_escape_terminal_controls(tmp_path: Path, project: b
         ('deepseek:old', 'deepseek@*:old'),
     ],
 )
+@pytest.mark.usefixtures('model_keys')
 async def test_model_id_edit_carries_inherited_endpoint_without_exact_settings(
     tmp_path: Path, model: str, inherited_model: str
 ) -> None:
@@ -638,9 +660,14 @@ async def test_model_id_edit_carries_inherited_endpoint_without_exact_settings(
     context.store.save_model_settings(inherited_model, {'base_url': endpoint})
     new = model.replace(':old', ':new')
     resolver = ModelResolver(console=QUIET, store=context.store)
-    assert await resolver._base_url(model) == endpoint  # pyright: ignore[reportPrivateUsage]
+    assert context.store.model_settings(model) == {}
+    before = await resolved_model(resolver, model)
+    assert before.base_url is not None and before.base_url.rstrip('/') == endpoint
     context.rename_model(model, new)
-    assert await resolver._base_url(new) == endpoint  # pyright: ignore[reportPrivateUsage]
+    after = await resolved_model(resolver, new)
+    assert after.base_url == before.base_url
+    assert after.client.api_key == before.client.api_key
+    assert after.model_name == 'new'
     assert context.store.model_settings(inherited_model) == {'base_url': endpoint}
 
 
@@ -665,15 +692,16 @@ def test_model_id_edit_rejects_new_inherited_connection_without_writes(tmp_path:
     assert context.store.chains() == {'team': [old, 'test']}
 
 
+@pytest.mark.usefixtures('model_keys')
 async def test_model_id_edit_preserves_dependent_connection_bindings(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.save_model_settings('deepseek:old', {'api_key': 'PROXY_KEY'})
     context.store.save_model_settings('deepseek@default:old', {'base_url': 'https://example.com/v1'})
     resolver = ModelResolver(console=QUIET, store=context.store)
-    assert await resolver._api_key('deepseek@default:old') == 'PROXY_KEY'  # pyright: ignore[reportPrivateUsage]
+    assert (await resolved_model(resolver, 'deepseek@default:old')).client.api_key == 'sk-proxy'
     with pytest.raises(ValueError, match='depend'):
         context.rename_model('deepseek:old', 'deepseek:new')
-    assert await resolver._api_key('deepseek@default:old') == 'PROXY_KEY'  # pyright: ignore[reportPrivateUsage]
+    assert (await resolved_model(resolver, 'deepseek@default:old')).client.api_key == 'sk-proxy'
     assert context.store.model_settings('deepseek:old') == {'api_key': 'PROXY_KEY'}
     assert context.store.model_settings('deepseek:new') == {}
 
@@ -759,18 +787,21 @@ def test_connection_dependency_guard_checks_persisted_and_live_references(
 
 
 @pytest.mark.parametrize('old', ['deepseek:old', 'deepseek@*:old'])
+@pytest.mark.usefixtures('model_keys')
 async def test_model_id_edit_protects_dependent_profile_endpoint(tmp_path: Path, old: str) -> None:
     context, _ = make_context(tmp_path)
     dependent = 'deepseek@work:old'
     context.store.save_model_settings(old, {'base_url': 'https://example.com/v1'})
     context.store.add_model(name=dependent)
     resolver = ModelResolver(console=QUIET, store=context.store)
-    assert await resolver._base_url(dependent) == 'https://example.com/v1'  # pyright: ignore[reportPrivateUsage]
+    before = await resolved_model(resolver, dependent)
+    assert before.base_url is not None and before.base_url.rstrip('/') == 'https://example.com/v1'
     with pytest.raises(ValueError, match='dependent model'):
         context.rename_model(old, old.replace(':old', ':new'))
-    assert await resolver._base_url(dependent) == 'https://example.com/v1'  # pyright: ignore[reportPrivateUsage]
+    assert (await resolved_model(resolver, dependent)).base_url == before.base_url
 
 
+@pytest.mark.usefixtures('model_keys')
 async def test_explicit_profile_connections_allow_other_model_id_edits(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.save_model_settings('deepseek:old', {'api_key': 'PROXY_KEY'})
@@ -780,7 +811,7 @@ async def test_explicit_profile_connections_allow_other_model_id_edits(tmp_path:
     context.store.save_model_settings('deepseek@Invalid:old', {'future': True})
     context.rename_model('deepseek:old', 'deepseek:new')
     resolver = ModelResolver(console=QUIET, store=context.store)
-    assert await resolver._api_key('deepseek@default:old') == 'OWN_KEY'  # pyright: ignore[reportPrivateUsage]
+    assert (await resolved_model(resolver, 'deepseek@default:old')).client.api_key == 'sk-own'
     assert context.store.model_settings('deepseek:new') == {'api_key': 'PROXY_KEY'}
     assert context.store.model_settings('deepseek@Invalid:old') == {'future': True}
 
@@ -803,18 +834,15 @@ def test_model_reference_inventory_ignores_unknown_shapes_and_history() -> None:
     assert model_references(values, plugins=plugins) == {'one', 'two', 'three', 'four'}
 
 
-async def test_connection_dependency_guard_includes_default_account_from_pool(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.usefixtures('model_keys')
+async def test_connection_dependency_guard_includes_default_account_from_pool(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
-    monkeypatch.setenv('DEEPSEEK_API_KEY', 'test')
     settings = Settings.model_validate({'accounts': [{'account': 'deepseek'}]})
     context.store.save_model_settings('deepseek:old', {'api_key': 'PROXY_KEY'})
     context.store.add_model(name='deepseek@*:old')
     resolver = ModelResolver(console=QUIET, store=context.store, settings=lambda: settings)
     assert await resolver.expand('deepseek@*:old') == ['deepseek@default:old']
-    assert await resolver._api_key('deepseek@*:old') is None  # pyright: ignore[reportPrivateUsage]
-    assert await resolver._api_key('deepseek@default:old') == 'PROXY_KEY'  # pyright: ignore[reportPrivateUsage]
+    assert (await resolved_model(resolver, 'deepseek@*:old')).client.api_key == 'sk-proxy'
     with pytest.raises(ValueError, match='dependent model'):
         context.rename_model('deepseek:old', 'deepseek:new')
-    assert await resolver._api_key('deepseek@default:old') == 'PROXY_KEY'  # pyright: ignore[reportPrivateUsage]
+    assert (await resolved_model(resolver, 'deepseek@*:old')).client.api_key == 'sk-proxy'
