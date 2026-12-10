@@ -59,6 +59,11 @@ _spent_earlier: ContextVar[RequestUsage | None] = ContextVar(
 """What earlier steps of the running compaction spent that the run's usage doesn't count yet, such as earlier tiers'."""
 
 
+def current_spent_earlier() -> RequestUsage | None:
+    """The earlier-step usage active in the current context, if any."""
+    return _spent_earlier.get()
+
+
 @contextmanager
 def spent_earlier(usages: Sequence[RequestUsage]) -> Generator[None]:
     """Check the nested runs of the handlers run within it against the run's limits with *usages* counted too.

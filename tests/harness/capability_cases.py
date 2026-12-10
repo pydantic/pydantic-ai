@@ -1054,6 +1054,9 @@ CASES: dict[str, CapabilityCase] = {
     '_OnTracer': CapabilityCase(
         Anonymous('`compact_now` wraps the strategy it is given in one for that call; never registered on an agent')
     ),
+    'ComposingCompaction': CapabilityCase(
+        Anonymous('the abstract base of `TieredCompaction` and `FallbackCompaction`; never attached itself')
+    ),
     'FallbackCompaction': CapabilityCase(
         Anonymous('drives a fallback chain; several independent chains compose'),
         build=lambda _: FallbackCompaction(fallback_chain=[SlidingWindowCompaction(keep_messages=2)]),
