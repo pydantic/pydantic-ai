@@ -170,7 +170,7 @@ class Terminal(Generic[DepsT, OutputT]):
             yield
             return
         drain_late_reply()  # Just before the editor reads keys, the last moment a late reply can be told apart.
-        self.editor = LivePrompt(
+        editor = self.editor = LivePrompt(
             console=self.console,
             commands=self._shown().commands,
             history=self.history,
@@ -204,9 +204,21 @@ class Terminal(Generic[DepsT, OutputT]):
             full_screen=self._shown().context.settings.full_screen,
         )
         try:
-            async with self.editor.opened():
-                self._shown().bind(self.editor)
-                yield
+            async with editor.opened():
+                self._shown().bind(editor)
+                live_segment = self._shown().status.live()
+
+                def repaint_live() -> None:
+                    nonlocal live_segment
+                    if (current := self._shown().status.live()) != live_segment:
+                        live_segment = current
+                        editor.paint()
+
+                unsubscribe = home.process.live.subscribe(repaint_live)
+                try:
+                    yield
+                finally:
+                    unsubscribe()
         finally:
             self._shown().bind(None)
             self.editor = None

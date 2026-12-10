@@ -33,11 +33,14 @@ Pax is batteries included, and most of what it ships is the Harness's
   rough edges of real tool use
 
 Pax adds what a terminal session needs around that: the TUI and its plugins, sessions you can resume, and
-model and account switching. Two things it does not do by default are worth knowing. **Pax runs the agent's
-actions without asking you first**; [`Permissions`](permissions.md) is the capability that adds an
-approval step when you compose an agent yourself. And Pax works in the directory you started it in until
-you run [`/workspace`](#sandboxes), which starts a conversation somewhere isolated instead: a micro-VM
-on your own machine with [smol](smol-sandbox.md), or a cloud sandbox with [Modal](modal-sandbox.md).
+model and account switching. Two defaults are worth knowing. **Pax runs in `/permissions auto` by default**
+(backed by harness [`Permissions`](permissions.md)): file edits and most commands run without asking, while
+commands that delete, push, rewrite history, use `sudo`, reach the network, or install packages, and changes
+to Pax's own settings, ask first (a convenience rather than a sandbox; `/permissions read-only` asks before
+every file write and command, and `/permissions full` runs everything without asking). And Pax works in the
+directory you started it in until you run [`/workspace`](#sandboxes), which starts a conversation somewhere
+isolated instead: a micro-VM on your own machine with [smol](smol-sandbox.md), or a cloud sandbox with
+[Modal](modal-sandbox.md).
 
 
 Everything in Pax is a plugin, the coding agent included, so you can add tools,
@@ -69,8 +72,11 @@ loads that agent on its own without Pax's plugins, unless you name some with `-x
   rewind it to an earlier prompt. `pax --resume-claude` and `pax --resume-codex` continue a
   Claude Code or Codex session, tool calls and sub-agents included, on any model.
 
-Pax runs commands and edits files as you, with no sandbox and no approval step. Run it in a
-project you trust, or put it in a [sandbox](#sandboxes).
+Pax runs commands and edits files as you, outside any sandbox: by default,
+[`/permissions auto`](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions)
+asks before commands that delete, push, rewrite history, use `sudo`, reach the network, or install
+packages, and before changes to Pax's own settings, a convenience rather than a sandbox. Run it in a
+project you trust, or in a [sandbox](#sandboxes).
 
 ## Pydantic AI, the harness SDK, `Coder`, and Pax
 

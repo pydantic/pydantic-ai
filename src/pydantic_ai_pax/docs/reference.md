@@ -2834,7 +2834,9 @@ a sandbox. `full` lets these run too.
 
 The commands `auto` runs without asking reach the whole machine unless something wraps them, so the status row
 says `auto mode (no sandbox)` until a [`/workspace`](#sandboxes-workspace) conversation or, on Linux,
-[`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) does.
+[`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) does. To add your own pre-action check alongside
+`/permissions`, attach a `ToolGuardrail` plugin or a `before_tool` hook; see
+[Custom tool guardrails](../PLUGINS.md#custom-tool-guardrails).
 
 ### Plan mode
 
@@ -4308,7 +4310,8 @@ many sessions run at once.
   saving nothing. **Fork to continue here** continues it in a fork, as resuming a
   busy session does, so it reuses a fork made before.
 - **The terminal.** With `/web` from a terminal, the terminal shows one live session
-  at a time, and its toolbar shows `N live` while more than one is. `/resume ID` of a
+  at a time, and its toolbar shows `N live` while more than one is, plus `M waiting`
+  when other live sessions wait on you. `/resume ID` of a
   session live in the browser shows that session in the terminal, even mid-turn,
   instead of copying it; the session shown before keeps running.
 - **`/update now` and `/reload`** restart Pax, so `/update now` runs only in the session

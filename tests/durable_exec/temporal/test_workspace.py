@@ -21,6 +21,7 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
@@ -294,6 +295,38 @@ async def test_activity_refuses_a_ref_no_worker_capability_recognizes() -> None:
 
     with pytest.raises(UserError, match="No capability can supply the workspace 'x' from provider 'other'"):
         await ActivityEnvironment().run(ensure, wire, None)
+
+
+async def test_a_workspace_backend_finds_the_runs_context_in_the_activity() -> None:
+    """A backend method takes no `ctx`, so the workspace activity installs the run's rebuilt context as the current one."""
+    seen: list[str | None] = []
+
+    def in_activity_recording_context() -> bool:
+        ctx = get_current_run_context()
+        seen.append(None if ctx is None else ctx.run_id)
+        return activity.in_activity()
+
+    recording = InMemoryProvider(in_unit=in_activity_recording_context)
+    recording.environments['seeded'] = {}
+    agent = Agent(TestModel(), name='ctx', capabilities=[recording.capability(), TemporalDurability()])
+    durability = TemporalDurability.from_agent(agent)
+    assert durability is not None
+    call = next(
+        item
+        for item in durability.temporal_activities
+        if ActivityDefinition.must_from_callable(item).name == 'agent__ctx__capability__workspace__call'  # pyright: ignore[reportUnknownMemberType]
+    )
+    ref = WorkspaceRef(provider='fake', id='seeded')
+    wire = _WorkspaceCallWire(
+        call=WorkspaceCall(method='exists', path='note.txt'),
+        ref=ref,
+        serialized_run_context={'run_id': 'the-run', 'workspace_ref': {'provider': 'fake', 'id': 'seeded'}},
+    )
+
+    await ActivityEnvironment().run(call, wire, None)
+
+    assert seen and set(seen) == {'the-run'}
+    assert get_current_run_context() is None
 
 
 def test_activity_run_context_rebuilds_the_workspace_from_the_serialized_ref() -> None:
