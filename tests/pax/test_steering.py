@@ -901,7 +901,15 @@ async def test_turn_drains_accepted_steering_before_finishing(
     transcript = StringIO()
     shell = _headless_shell(Agent(TestModel(custom_output_text='answer')), tmp_path, transcript)
 
-    async def prompt(text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[str]:
+    async def prompt(
+        text: str | None,
+        *,
+        images: Sequence[BinaryContent] = (),
+        model: str | None = None,
+        model_settings: object = None,
+        model_defaults: object = None,
+        resolved_models: object = None,
+    ) -> AgentRunResult[str]:
         tool_started.set()
         await model_release.wait()
         model_done.set()
