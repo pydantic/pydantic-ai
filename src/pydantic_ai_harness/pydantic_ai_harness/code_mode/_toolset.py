@@ -895,17 +895,18 @@ class RunCodeExecution:
     claimed_launches: list[SpeculativeCall] = field(default_factory=list['SpeculativeCall'])
 
     async def stop_claimed_launches(self) -> None:
-        """Cancel each claimed launch still running, as the executor cancels an unawaited cold call.
+        """Cancel each claimed launch still running, for a dispatch that could not stop its own.
 
-        The claim took it off every queue, so nothing else would before the run ends. This can't be left to the
-        dispatch: a task cancelled before its first step never runs its coroutine. The wait is bounded: a launch
-        gives up on its tool after `CANCEL_TIMEOUT_SECONDS`.
+        A cancelled dispatch stops its launch, but a task cancelled before its first step never runs its coroutine,
+        and the claim took the launch off every queue, so nothing else would before the run ends. The wait is
+        bounded: a launch gives up on its tool after `CANCEL_TIMEOUT_SECONDS`.
         """
         for launch in self.claimed_launches:
             launch.work.cancel()
         with anyio.CancelScope(shield=True):
             for launch in self.claimed_launches:
                 await launch.work.wait()
+        self.claimed_launches.clear()
 
     @property
     def output_accepted(self) -> bool:
