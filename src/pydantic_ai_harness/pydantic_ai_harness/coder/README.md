@@ -177,7 +177,7 @@ Then capabilities that shape the run without adding tools:
 7. A private [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) specialization that spills any tool result over 64,000 characters
    to a file in the run's workspace, under `.pydantic-ai-harness/tool-output/`. The model gets a marker naming the
    file and a preview of its start and end, and reads the rest with `read_file` and searches it with `grep`; the marker
-   names those tools as they are called in the run, prefixed or renamed. The history keeps only the marker, so a run
+   names `read_file` as it is called in the run, prefixed or renamed. The history keeps only the marker, so a run
    continued from stored history reads the same file while the workspace keeps it. If the file can't be written, as in a
    read-only workspace, a warning is emitted and the result is truncated to 64,000 characters instead. It adds no
    `read_tool_result` or `grep_tool_result` tool. Its stable ID, `coder_tool_output_limits`, lets durability
