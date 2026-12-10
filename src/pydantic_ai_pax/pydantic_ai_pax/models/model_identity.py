@@ -1,0 +1,38 @@
+"""Saved model labels and references; provider-qualified IDs remain the request identity."""
+
+from pydantic import JsonValue
+
+from pydantic_ai_pax.config.settings_store import SettingsStore
+
+MODEL_REFERENCES = ('model', 'run.decision_model', 'sessions.naming_model', 'models.chains')
+"""Preferences that refer to saved model IDs."""
+
+
+def model_label(store: SettingsStore, model: str) -> str:
+    """A cosmetic label alongside its unambiguous provider ID, or the ID alone."""
+    label = store.model_settings(model).get('display_name')
+    return f'{label} ({model})' if isinstance(label, str) and label else model
+
+
+def renamed_references(values: dict[str, JsonValue], *, old: str, new: str) -> dict[str, JsonValue]:
+    """Changed model preferences only, preserving unrelated and unknown values."""
+    changed: dict[str, JsonValue] = {}
+    for key in MODEL_REFERENCES[:-1]:
+        if values.get(key) == old:
+            changed[key] = new
+    chains = values.get('models.chains')
+    if not isinstance(chains, dict):
+        return changed
+    updated: dict[str, JsonValue] = {
+        name: renamed_members(members, old=old, new=new) for name, members in chains.items()
+    }
+    if updated != chains:
+        changed['models.chains'] = updated
+    return changed
+
+
+def renamed_members(members: JsonValue, *, old: str, new: str) -> JsonValue:
+    """Replace model references in a chain's list, preserving unknown shapes unchanged."""
+    if not isinstance(members, list):
+        return members
+    return [new if member == old else member for member in members]

@@ -23,9 +23,9 @@ everything it does, in detail. For an overview with screenshots, start with the
 |---|---|
 | `/help` | List every command, including those plugins add |
 | `/model [NAME]` | Pick a saved model or fallback chain, or select `NAME`, adding it first if needed |
-| `/model add [NAME]` | Browse providers and their models |
+| `/model add [NAME]` | Browse providers or add a custom model by ID |
 | `/model decision [NAME\|off]` | Pick, set, or turn off the [decision model](#a-decision-model) |
-| `/model settings [NAME]` | Edit a saved model's request and thinking settings |
+| `/model settings [NAME]` | Edit a model's display label, provider ID, and request settings |
 | `/model chains` | Open the `/model` picker on its fallback chains (alias `/chain`) |
 | `/effort [VALUE\|reset]` | View or set the active model's reasoning effort |
 | `/fast [on\|off\|ultrafast]` | Codex speed (ultrafast by default where offered), shown only for `openai-codex:` models |
@@ -942,7 +942,8 @@ The currently configured model is kept in the list when upgrading.
 | `/model chains` | Open the picker on its fallback chains |
 
 `/add_model`, `/model_settings`, and `/chain` still work as deprecated spellings of
-`/model add`, `/model settings`, and `/model chains`.
+`/model add`, `/model settings`, and `/model chains`. The replacement for
+`/model_settings` is `/model settings`: `model`, a space, then `settings`.
 
 If `NAME` is neither saved nor the configured decision model, `/model settings NAME`
 asks **Create model** or **Cancel**. Creating it saves it to your model list and
@@ -956,6 +957,28 @@ Tab completion and deletes its per-model settings. Provider credentials are kept
 The current model and saved default cannot be deleted. Select another model first,
 or use `/set model NAME` to change the saved default. **Keep model** or Esc cancels
 without changing anything.
+
+Choose **Custom model...** at the top of `/model add`, or in a provider's model
+list, to enter a model absent from the catalog. The wizard asks for a provider,
+its exact model ID (without the provider prefix), and an optional display label.
+Esc before the label is accepted saves nothing. After creation, the terminal
+opens settings for the endpoint, API key, and request parameters, then selects
+the model when you leave settings. Existing catalog and inline-name paths still work.
+
+In `/model`, **Ctrl+E** opens an ordinary model's settings and **Ctrl+R** edits its
+display label. These keys still edit and rename fallback chains on chain rows.
+**Display label** is cosmetic: menus show it alongside the provider-qualified ID,
+and requests keep using that ID. Clear or reset the label to show the ID alone.
+
+The terminal's `/model settings` also has **Provider model ID**. Changing it keeps
+the provider and account, moves all saved settings, and updates saved defaults,
+decision and naming models, and fallback-chain references. Other live sessions in
+the same process follow the changed ID. A conflicting saved entry or settings row
+is rejected without overwriting it. A live session using the ID must finish its
+turn first; request settings and labels remain editable during turns. Project
+files and historical messages keep their original IDs. Pax names project files
+that still pin the old ID, so you can update them before restarting. The web
+settings menu edits labels and request settings; use the terminal for ID changes.
 
 `/model add` opens a searchable provider list, then a model picker for that provider.
 Esc from the model list returns to providers. Providers are unique prefixes from

@@ -435,11 +435,14 @@ You can also type a model name directly, such as `/model anthropic:claude-sonnet
 `/model add` lists every provider, then that provider's models, with the context size and
 price of each. Type to filter. Press <kbd>Enter</kbd> to use a model, or <kbd>Tab</kbd> to change its
 settings first, such as reasoning effort or thinking.
+Choose **Custom model...** to enter a provider, its model ID, and an optional display label,
+then configure its endpoint, API key, and request settings in the same flow.
 
 ![/model add showing Anthropic models with context size and prices](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/model-add.png)
 
-Each model keeps its own settings. Change them later with `/model settings`, or use the
-shortcuts: `/effort high` sets reasoning effort, and `/fast` picks the speed of Codex
+Each model keeps its own settings. `/model settings` also edits its display label and provider
+model ID; changing the ID keeps its saved settings. In `/model`, <kbd>Ctrl+E</kbd> opens model
+settings and <kbd>Ctrl+R</kbd> changes the display label. Use the shortcuts: `/effort high` sets reasoning effort, and `/fast` picks the speed of Codex
 models, ultrafast by default on the models that offer it.
 
 ### Sign in: `/login` and `/accounts`

@@ -286,9 +286,16 @@ class SettingsStore:
         with self._connect() as connection:
             return [row[0] for row in connection.execute('SELECT name FROM models ORDER BY name')]
 
-    def add_model(self, *, name: str) -> None:
-        """Remember a model without changing the active preference."""
+    def add_model(self, *, name: str, settings: dict[str, JsonValue] | None = None) -> None:
+        """Remember a model without selecting it; initial `settings` require an unused identity."""
         with self._connect() as connection:
+            if settings is not None:
+                connection.execute('BEGIN IMMEDIATE')
+                taken = 'SELECT 1 FROM models WHERE name = ? UNION SELECT 1 FROM model_settings WHERE model = ?'
+                if connection.execute(taken, (name, name)).fetchone():
+                    raise ValueError(f'{name} already has a saved entry or settings. Nothing was changed.')
+                if settings:
+                    connection.execute('INSERT INTO model_settings VALUES (?, ?)', (name, setting_json(settings)))
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
 
     def remove_model(self, *, name: str) -> bool:
@@ -309,6 +316,23 @@ class SettingsStore:
             # Removing a chain from `/model` removes the chain itself, so nothing can still run it.
             connection.execute('DELETE FROM model_chains WHERE name = ?', (name.removeprefix('chain:'),))
         return True
+
+    def rename_model(self, *, old: str, new: str) -> None:
+        """Move a saved model and all overrides atomically, updating saved model references.
+
+        An occupied destination, including settings for an unlisted model, is never overwritten.
+        """
+        if old == new:
+            return
+        with self._connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            taken = 'SELECT 1 FROM models WHERE name = ? UNION SELECT 1 FROM model_settings WHERE model = ?'
+            if connection.execute(taken, (new, new)).fetchone():
+                raise ValueError(f'{new} already has a saved entry or settings. Nothing was changed.')
+            connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (new,))
+            connection.execute('DELETE FROM models WHERE name = ?', (old,))
+            connection.execute('UPDATE model_settings SET model = ? WHERE model = ?', (new, old))
+            _rename_stored_model_references(connection, old=old, new=new)
 
     def chains(self) -> dict[str, list[str]]:
         """Saved fallback chains by name, each its models in order; an unreadable row is skipped, not changed."""
@@ -634,3 +658,28 @@ def _saved_declaration(declaration: str) -> dict[str, JsonValue]:
         return _JSON_OBJECT.validate_json(declaration)
     except ValidationError:
         return {}
+
+
+def _rename_stored_model_references(connection: sqlite3.Connection, *, old: str, new: str) -> None:
+    """Move references in the same transaction as the saved model and its overrides."""
+    from pydantic_ai_pax.models.model_identity import MODEL_REFERENCES, renamed_references
+
+    values = {
+        key: _JSON.validate_json(raw)
+        for key, raw in connection.execute(
+            'SELECT key, value_json FROM settings WHERE key IN (?, ?, ?, ?)', MODEL_REFERENCES
+        )
+    }
+    for key, value in renamed_references(values, old=old, new=new).items():
+        connection.execute('UPDATE settings SET value_json = ? WHERE key = ?', (setting_json(value), key))
+    for name, raw in connection.execute('SELECT name, models_json FROM model_chains').fetchall():
+        try:
+            members = _CHAIN.validate_json(raw)
+        except ValidationError:
+            continue
+        if old in members:
+            members = [new if member == old else member for member in members]
+            connection.execute(
+                'UPDATE model_chains SET models_json = ? WHERE name = ?',
+                (_CHAIN.dump_json(members).decode(), name),
+            )

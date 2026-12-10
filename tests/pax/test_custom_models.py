@@ -1,0 +1,278 @@
+"""Guided model creation and cosmetic labels, with request IDs kept separate."""
+
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from pydantic import JsonValue
+from termflow.tui.menu import MenuResult
+from termflow.tui.textinput import TextInputResult
+
+from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.model_identity import model_label
+from pydantic_ai_pax.models.resolver import ModelResolver
+from pydantic_ai_pax.ui.menus import model_menu
+from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model, provider_problem
+from pydantic_ai_pax.ui.menus.model_menu import ModelMenu, ModelSettingsSource, add_model, model_settings_menu
+from pydantic_ai_pax.ui.menus.model_picker import EditModel, build_model_picker, model_command
+from tests.pax.dialog_script import Answer, Back, Pick, ScriptedDialogs, Type
+from tests.pax.menu_script import QUIET, Script, make_context, pick, typed
+
+CLOSE = MenuResult(cancelled=True)
+
+
+async def test_create_custom_model_and_select_without_command_syntax(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    dialogs = ScriptedDialogs(
+        [Pick(value='custom'), Type(text='openai'), Type(text='my-deployment'), Type(text='Work')]
+    )
+    assert await add_model(context, dialogs) == ['Saved model. Applied.']
+    assert not dialogs.unused
+    name = 'openai:my-deployment'
+    assert context.settings.model == name
+    assert name in SettingsStore(context.store.path).models()
+    assert model_label(context.store, name) == 'Work (openai:my-deployment)'
+    assert 'display_name' not in (context.model_settings(name) or {})
+    assert await ModelResolver(console=QUIET, store=context.store).resolve(name) == name
+    picker = build_model_picker(context)
+    assert next(item for item in picker._items if item.value == name).label.startswith('Work (openai:my-deployment)')  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize('step', [0, 1, 2])
+async def test_custom_model_wizard_cancel_is_atomic(tmp_path: Path, step: int) -> None:
+    context, _ = make_context(tmp_path)
+    before = context.store.models()
+    answers: list[Answer] = [Type(text='openai'), Type(text='my-deployment'), Type(text='Work')]
+    dialogs = ScriptedDialogs([*answers[:step], Back()])
+    assert await create_custom_model(context, dialogs) is None
+    assert not dialogs.unused
+    assert SettingsStore(context.store.path).models() == before
+    assert context.store.model_settings('openai:my-deployment') == {}
+
+
+async def test_custom_model_with_known_provider_and_no_label(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    dialogs = ScriptedDialogs([Type(text='deployment:version@date'), Type(text='')])
+    name = await create_custom_model(context, dialogs, provider='openai@work')
+    assert not dialogs.unused
+    assert name == 'openai@work:deployment:version@date'
+    assert context.store.model_settings(name) == {}
+    assert model_label(context.store, name) == name
+
+
+@pytest.mark.parametrize('provider', ['', 'openai:model', 'open ai', 'openai\x1b[0m', 'openai@Invalid', 'chain'])
+def test_custom_provider_validation(provider: str) -> None:
+    assert provider_problem(provider)
+
+
+def test_edit_label_and_provider_id_preserves_preferences_and_references(tmp_path: Path) -> None:
+    context, applied = make_context(tmp_path)
+    old, new = 'openai:old-deployment', 'openai:new-deployment'
+    context.set_setting(['model', old])
+    context.set_setting(['sessions.naming_model', old])
+    context.set_setting(['models.chains', '{"team": ["openai:old-deployment", "openai:backup"]}'])
+    context.store.save_chain(name='fallback', models=[old, 'openai:backup'])
+    saved: dict[str, JsonValue] = {
+        'api_key': 'WORK_KEY',
+        'base_url': 'https://example.com/v1',
+        'thinking': 'high',
+        'custom_params': {'extra_body.provider_flag': True},
+        'future_field': {'value': 3},
+    }
+    context.store.save_model_settings(old, saved)
+    source = ModelSettingsSource(context.store, old, rename_model=context.rename_model)
+    rows = {row.key: row for row in source.rows()}
+    source.apply(rows['display_name'], 'Work')
+    assert source.problem(rows['model_id'], 'bad id')
+    assert source.problem(rows['model_id'], '')
+    assert source.problem(rows['display_name'], 'bad\nlabel')
+    assert source.apply(rows['display_name'], 'bad\nlabel').startswith('Use a single line')
+    assert source.problem(rows['model_id'], 'new-deployment') is None
+    assert 'Saved provider model ID' in source.apply(rows['model_id'], 'new-deployment')
+    assert source.current(rows['model_id']) == 'new-deployment'
+    assert source.current(rows['display_name']) == 'Work'
+    assert source.reset(rows['model_id']).startswith('The provider model ID has no default')
+    assert context.settings.model == context.settings.session_namer_model == new
+    assert context.settings.chains == {'team': [new, 'openai:backup']}
+    reopened = SettingsStore(context.store.path)
+    assert reopened.model_settings(new) == {**saved, 'display_name': 'Work'}
+    assert reopened.model_settings(old) == {} and old not in reopened.models()
+    assert reopened.load().model == reopened.load().session_namer_model == new
+    assert reopened.chains() == {'fallback': [new, 'openai:backup']}
+    assert reopened.load().chains == {'team': [new, 'openai:backup']}
+    source.apply(rows['max_tokens'], '123')
+    assert reopened.model_settings(new)['future_field'] == {'value': 3}
+    source.reset(rows['display_name'])
+    assert model_label(reopened, new) == new
+    assert set(applied) == {'model', 'models.chains', 'sessions.naming_model'}
+
+
+@pytest.mark.parametrize('occupied', ['entry', 'settings'])
+def test_model_id_collision_never_overwrites(tmp_path: Path, occupied: str) -> None:
+    context, _ = make_context(tmp_path)
+    old, new = 'openai:old', 'openai:taken'
+    context.set_setting(['model', old])
+    context.store.save_model_settings(old, {'thinking': 'high'})
+    if occupied == 'entry':
+        context.store.add_model(name=new)
+    else:
+        context.store.save_model_settings(new, {'future_field': 7})
+    source = ModelSettingsSource(context.store, old, rename_model=context.rename_model)
+    row = next(row for row in source.rows() if row.key == 'model_id')
+    assert source.problem(row, 'taken')
+    assert 'already' in source.apply(row, 'taken')
+    with pytest.raises(ValueError, match='already'):
+        context.rename_model(old, new)
+    with pytest.raises(ValueError, match='already'):
+        context.store.add_model(name=new, settings={'display_name': 'overwrite'})
+    assert context.settings.model == old
+    assert context.store.model_settings(old) == {'thinking': 'high'}
+    assert context.store.model_settings(new) == ({} if occupied == 'entry' else {'future_field': 7})
+
+
+def test_in_flight_provider_id_change_is_refused(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    context.running = lambda: True
+    source = ModelSettingsSource(context.store, 'openai:old', rename_model=context.rename_model)
+    rows = {row.key: row for row in source.rows()}
+    assert 'running turn finishes' in source.apply(rows['model_id'], 'new')
+    assert context.settings.model == source.model == 'openai:old'
+    source.apply(rows['display_name'], 'Work')
+    assert model_label(context.store, 'openai:old') == 'Work (openai:old)'
+
+
+async def test_terminal_custom_model_opens_settings_then_selects_edited_id(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    custom = model_menu._AddModel.CUSTOM  # pyright: ignore[reportPrivateUsage]
+    script = Script(
+        lists=[pick(custom), pick('model_id'), CLOSE],
+        choices=[],
+        texts=[typed('openai'), typed('old'), typed('Work'), typed('new')],
+    )
+    result = await model_command(context, ['add'], console=QUIET, runners=script.runners)
+    assert 'Saved provider model ID' in result
+    assert context.settings.model == 'openai:new'
+    assert 'openai:old' not in context.store.models()
+    assert model_label(context.store, 'openai:new') == 'Work (openai:new)'
+
+
+@pytest.mark.parametrize('label_only', [False, True])
+async def test_ordinary_picker_actions_return_to_the_updated_model(tmp_path: Path, label_only: bool) -> None:
+    context, _ = make_context(tmp_path)
+    old = 'openai:old'
+    context.set_setting(['model', old])
+    lists = [pick(EditModel(name=old, label_only=label_only))]
+    lists += [] if label_only else [pick('model_id'), CLOSE]
+    lists += [CLOSE]
+    script = Script(lists=lists, choices=[], texts=[typed('Work' if label_only else 'new')])
+    assert 'Saved' in await model_command(context, [], console=QUIET, runners=script.runners)
+    assert context.settings.model == (old if label_only else 'openai:new')
+    assert context.settings.model is not None
+    assert model_label(context.store, context.settings.model).startswith('Work' if label_only else 'openai:new')
+
+
+async def test_label_cancel_keeps_the_entry(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    script = Script(
+        lists=[pick(EditModel(name='openai:old', label_only=True)), CLOSE],
+        choices=[],
+        texts=[TextInputResult(cancelled=True)],
+    )
+    assert await model_command(context, [], console=QUIET, runners=script.runners) == 'No changes.'
+    assert context.store.model_settings('openai:old') == {}
+
+
+def test_renaming_preserves_unknown_database_rows(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_model(name='openai:old')
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('INSERT INTO settings VALUES (?, ?)', ('future_setting', 'future encoding'))
+        connection.execute('INSERT INTO model_chains VALUES (?, ?)', ('future_chain', '{"future": true}'))
+    store.rename_model(old='openai:old', new='openai:new')
+    store.rename_model(old='openai:new', new='openai:new')
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        assert connection.execute('SELECT value_json FROM settings WHERE key = ?', ('future_setting',)).fetchone() == (
+            'future encoding',
+        )
+        assert connection.execute(
+            'SELECT models_json FROM model_chains WHERE name = ?', ('future_chain',)
+        ).fetchone() == ('{"future": true}',)
+    assert model_settings_menu(store, 'chain:pair').source.rows()[0].key != 'display_name'
+    assert ModelMenu(make_context(tmp_path / 'other')[0]).build_providers()._items[0].label == 'Custom model...'  # pyright: ignore[reportPrivateUsage]
+
+
+def test_edit_decision_model_id_follows_saved_setting(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['run.decision_model', 'typesafe:old'])
+    context.rename_model('typesafe:old', 'typesafe:new')
+    assert context.settings.decision_model == 'typesafe:new'
+    assert context.store.load().decision_model == 'typesafe:new'
+
+
+@pytest.mark.parametrize('running', [False, True])
+def test_live_model_references_and_project_pins(tmp_path: Path, running: bool) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:old')
+    other = CommandContext(settings=context.store.load(), store=context.store, apply_setting=lambda key, settings: None)
+    other.set_setting(['model', 'openai:old'])
+    other.project = ProjectSettings(path=tmp_path / '.pax' / 'settings.json', overrides={'model': 'openai:old'})
+    other.running = lambda: running
+    context.model_contexts = lambda: [other]
+    source = ModelSettingsSource(context.store, 'openai:old', rename_model=context.rename_model)
+    row = next(row for row in source.rows() if row.key == 'model_id')
+    message = source.apply(row, 'new')
+    if running:
+        assert 'running turn finishes' in message
+        assert other.settings.model == 'openai:old'
+        assert context.store.load().model == 'openai:old'
+    else:
+        assert other.settings.model == 'openai:new'
+        assert other.project.overrides == {'model': 'openai:old'}
+        assert str(other.project.path) in message and 'still pins openai:old' in message
+
+
+@pytest.mark.parametrize('shortcut', ['ctrl-e', 'ctrl-r'])
+def test_picker_keys_on_an_ordinary_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shortcut: str) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:deployment'])
+    pressed = iter([shortcut])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
+    result = build_model_picker(context).run()
+    assert result.item is not None
+    assert result.item.value == EditModel(name='openai:deployment', label_only=shortcut == 'ctrl-r')
+
+
+async def test_custom_creation_from_a_provider_catalog_and_cancelled_creation(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    custom = model_menu._AddModel.CUSTOM  # pyright: ignore[reportPrivateUsage]
+    script = Script(lists=[pick('openai'), pick(custom), CLOSE], choices=[], texts=[typed('deployment'), typed('')])
+    assert 'Saved model' in await model_command(context, ['add'], console=QUIET, runners=script.runners)
+    assert context.settings.model == 'openai:deployment'
+    before = context.store.models()
+    cancelled = Script(lists=[pick(custom), CLOSE], choices=[], texts=[TextInputResult(cancelled=True)])
+    assert await model_command(context, ['add'], console=QUIET, runners=cancelled.runners) == 'No changes.'
+    assert context.store.models() == before
+    dialogs = ScriptedDialogs([Pick(value='custom'), Back(), Back()])
+    assert await add_model(context, dialogs) == []
+    assert not dialogs.unused
+
+
+def test_model_id_change_rolls_back_if_storage_rejects_the_move(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    context.store.save_model_settings('openai:old', {'thinking': 'high'})
+    with closing(sqlite3.connect(context.store.path)) as connection, connection:
+        connection.execute(
+            "CREATE TRIGGER reject_move BEFORE UPDATE ON model_settings BEGIN SELECT RAISE(ABORT, 'rejected'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match='rejected'):
+        context.rename_model('openai:old', 'openai:new')
+    reopened = SettingsStore(context.store.path)
+    assert 'openai:old' in reopened.models() and 'openai:new' not in reopened.models()
+    assert reopened.model_settings('openai:old') == {'thinking': 'high'}
+    assert context.settings.model == reopened.load().model == 'openai:old'

@@ -54,6 +54,10 @@ class CommandContext:
     Differs for a plugin's `settings_from`, and for a chain, which shows its first model's; when a chain runs,
     its overrides apply to every model, and each model gets its own family's defaults.
     """
+    model_contexts: Callable[[], Sequence['CommandContext']] = lambda: ()
+    """Other live contexts sharing this model store, read when a provider ID changes."""
+    running: Callable[[], bool] = lambda: False
+    """Whether a turn still uses this session's model identity."""
     edits: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     """Held by each save, so the terminal's `/set` menu, typed commands, and the web UI, each on its own thread, never lose one."""
     settings_for: Callable[[ProjectSettings], Settings] | None = None
@@ -212,6 +216,32 @@ class CommandContext:
 
         return chains(self.store, self.settings)
 
+    def rename_model(self, old: str, new: str) -> str:
+        """Move a provider ID with its settings, following saved and live references; warn about project pins."""
+        from pydantic_ai_pax.models.model_identity import renamed_references
+
+        self.validate('model', new)
+        contexts = [self, *self.model_contexts()]
+        projects: set[str] = set()
+        with self.edits:
+            updates: list[tuple[CommandContext, dict[str, JsonValue], Settings]] = []
+            for context in contexts:
+                changed, settings = _renamed_model_settings(context, old=old, new=new)
+                if (context is self or changed) and context.running():
+                    raise ValueError('Wait until the running turn finishes before changing the provider model ID.')
+                updates.append((context, changed, settings))
+                if renamed_references(context.project.overrides, old=old, new=new):
+                    projects.add(terminal_text(str(context.project.path or 'project settings'), keep=''))
+            self.store.rename_model(old=old, new=new)
+            for context, changed, settings in updates:
+                for key in changed:
+                    context._apply(key, settings)
+        return (
+            f'Update {", ".join(sorted(projects))}: it still pins {old} and will restore it at next start.'
+            if projects
+            else ''
+        )
+
     def models(self) -> list[str]:
         """The saved `/model` list, then the `chains` setting's chains it does not hold."""
         names = self.store.models()
@@ -311,6 +341,16 @@ class CommandContext:
 
 
 PROJECT_USAGE = 'Usage: /project [approve NAME...|all | revoke NAME...|all]'
+
+
+def _renamed_model_settings(context: CommandContext, *, old: str, new: str) -> tuple[dict[str, JsonValue], Settings]:
+    """Prepare validated live preferences before the stored model is moved."""
+    from pydantic_ai_pax.models.model_identity import MODEL_REFERENCES, renamed_references
+
+    changed = renamed_references({key: context.setting(key) for key in MODEL_REFERENCES}, old=old, new=new)
+    updated = context.settings.model_dump(exclude_unset=True)
+    updated.update({SETTING_FIELDS[key]: value for key, value in changed.items()})
+    return changed, Settings.model_validate(updated)
 
 
 def _one_line(path: Path) -> str:

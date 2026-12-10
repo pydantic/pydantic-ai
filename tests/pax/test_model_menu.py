@@ -139,13 +139,14 @@ def test_model_settings_source(tmp_path: Path) -> None:
     source = ModelSettingsSource(store, 'openai:gpt-5')
     menu = FieldMenu(source)
     keys = [row.key for row in menu.rows]
-    assert keys[:3] == ['max_tokens', 'thinking', 'service_tier']
+    assert keys[:4] == ['display_name', 'max_tokens', 'thinking', 'service_tier']
     assert not {'temperature', 'top_p', 'seed', 'timeout', 'top_k'} & set(keys)
     thinking = menu.row_for('thinking')
     assert thinking is not None and thinking.choices == ('true', 'false', 'minimal', 'low', 'medium', 'high', 'xhigh')
     tier = menu.row_for('service_tier')
     assert tier is not None and tier.choices == ('auto', 'default', 'flex', 'priority')
-    max_tokens = menu.rows[0]
+    max_tokens = menu.row_for('max_tokens')
+    assert max_tokens is not None
     assert max_tokens.choices == () and source.title == 'Settings - openai:gpt-5'
     assert source.problem(max_tokens, '10') is None
     assert source.problem(max_tokens, '0') == 'Input should be greater than 0'
@@ -195,13 +196,13 @@ def test_settings_shortcut_does_not_consume_search(
 ) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
-    keys = iter(['s', shortcut])
+    keys = iter([*'gpt-6-astra', shortcut])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     widget = menu.build()
     result = widget.run()
     output = capsys.readouterr().out
     assert widget.highlighted is not None
-    assert 's' in str(widget.highlighted.value).lower()
+    assert 'gpt-6-astra' in str(widget.highlighted.value).lower()
     assert result == menu.settings_marker(widget, widget.highlighted)
     assert 'Tab settings' in output
     assert 'Ctrl+S' not in output
@@ -216,7 +217,8 @@ async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
     items = menu.items()
     current = next(item for item in items if item.value == menu.current)
     assert current.label == f'{menu.current} (current)'
-    assert all(item.label == item.value for item in items if item.value != menu.current)
+    assert items[0].label == 'Custom model...'
+    assert all(item.label == item.value for item in items[1:] if item.value != menu.current)
     assert menu.index_of(menu.current) == items.index(current)
     assert menu.index_of('nope') == 0
     details = menu.details(current)

@@ -444,6 +444,7 @@ def create_shell(
     )
     session.project_instructions = lambda: ProjectInstructions[DepsT].pending(context.project)
     models.settings = lambda: context.settings
+    context.running = lambda: shell.turning
     models.select_default = partial(_select_default, context)
 
     def effort_menu() -> SettingsMenu:
@@ -597,11 +598,16 @@ def create_shell(
             during_turn=True,
         )
     )
+
+    async def deprecated_model_settings(args: list[str]) -> str:
+        result = await model_command(context, ['settings', *args], console=console)
+        return f'Use `/model settings` (model, space, settings).\n{result}'
+
     commands.register(
         Command(
             name='model_settings',
-            description='Deprecated: use /model settings',
-            handler=lambda args: model_command(context, ['settings', *args], console=console),
+            description='Deprecated: use /model settings (model, space, settings)',
+            handler=deprecated_model_settings,
             complete=lambda args: model_completions(context, ['settings', *args]),
             during_turn=True,
         )

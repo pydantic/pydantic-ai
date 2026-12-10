@@ -166,3 +166,22 @@ async def test_a_row_that_opens_a_menu_opens_it_in_the_terminal(tmp_path: Path) 
     script = Script(lists=[pick(context.settings.model), closed, closed], choices=[], texts=[])
     assert await run_settings_menu(menu, script.runners) == []
     assert script.opened == ['list', 'list', 'list']
+
+
+def test_terminal_id_change_invalidates_stale_web_submenu_without_losing_settings(make_web: MakeWeb) -> None:
+    web_ = make_web(Agent(TestModel()))
+    context = web_.shell.context
+    old, new = 'openai:old-deployment', 'openai:new-deployment'
+    context.store.add_model(name=old)
+    context.store.save_model_settings(old, {'display_name': 'Work', 'thinking': 'high', 'future_field': 7})
+    fields = rows(web_, f'/api/commands/model/fields?menu={old}')
+    assert fields['display_name']['value'] == 'Work'
+    assert 'model_id' not in fields, 'provider-ID edits are available in the terminal'
+    context.rename_model(old, new)
+    assert web_.get(f'/api/commands/model/fields?menu={old}').status_code == 404
+    assert web_.post(f'/api/commands/model/fields/thinking?menu={old}', {'value': 'low'}).status_code == 404
+    assert old not in rows(web_, '/api/commands/model/fields')
+    renamed = rows(web_, f'/api/commands/model/fields?menu={new}')
+    assert renamed['display_name']['value'] == 'Work' and renamed['thinking']['value'] == 'high'
+    assert context.store.model_settings(new) == {'display_name': 'Work', 'thinking': 'high', 'future_field': 7}
+    assert context.store.model_settings(old) == {}
