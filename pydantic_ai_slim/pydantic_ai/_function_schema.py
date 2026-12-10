@@ -572,11 +572,14 @@ def _find_bytes_modes(
 
     As in pydantic-core, a model, dataclass or `TypedDict` is written with its schema's own `config`, which holds the
     mode a dataclass or `TypedDict` without a config inherits, and anything else with the mode around it. `value` is
-    walked as validated, so aliases and serializers don't matter. A secret that isn't found is written as UTF-8.
+    walked as validated, so aliases and serializers don't matter. A secret that isn't found, or whose places disagree,
+    is written as UTF-8.
     """
     value_id = id(value)  # Before `isinstance`, which leaves `Secret`'s type parameter unknown.
     if isinstance(value, Secret | SecretBytes):
-        modes[value_id] = mode
+        # One object in places that disagree, like one a hook put in both, falls back to UTF-8.
+        if modes.setdefault(value_id, mode) != mode:
+            modes[value_id] = 'utf8'
         return
     if schema['type'] == 'model' or schema['type'] == 'dataclass':
         if not isinstance(value, schema['cls']):

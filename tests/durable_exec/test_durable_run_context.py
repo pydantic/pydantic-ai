@@ -1054,6 +1054,28 @@ async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_do
     )
 
 
+async def test_dump_json_function_args_writes_a_secret_shared_by_two_encodings_as_utf8():
+    """One `SecretBytes` object at two positions of an argument with different `ser_json_bytes` is written as UTF-8.
+
+    A hook can put the same object in both, and the object alone doesn't say which position it's dumped at.
+    Not a VCR test: no model request is involved.
+    """
+
+    def copy_key(keys: tuple[Utf8Keys, Base64Note]) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([copy_key])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['copy_key']
+    shared = SecretBytes(b'text')
+
+    dumped = dump_json_function_args(
+        toolset, tool, {'keys': (Utf8Keys(key=shared), Base64Note(key=shared))}, by_alias=True
+    )
+
+    assert dumped == {'keys': [{'key': b'text'}, {'key': b'text'}]}
+
+
 async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_are():
     """A tool whose parameters take no secret or `Json` value gets back the arguments it was given, unchanged.
 
