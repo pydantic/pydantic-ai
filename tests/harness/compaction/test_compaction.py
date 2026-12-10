@@ -4834,8 +4834,8 @@ class TestPinning:
         assert isinstance(head, ModelRequest)
         assert is_pinned(head.parts[0])
 
-    async def test_reinjection_appends_when_tail_is_all_system(self):
-        # Every surviving message is system-only, so the placement scan runs to the end.
+    async def test_reinjection_follows_the_part_when_tail_is_all_system(self):
+        # Every surviving message is system-only: the dropped pin still goes right after the compaction part.
         sw = SlidingWindowCompaction(keep_messages=2, preserve_first_user_message=False)
         messages: list[ModelMessage] = [
             _pinned_msg('durable'),
@@ -4845,6 +4845,10 @@ class TestPinning:
         ]
         result = await compacted(sw, messages)
         assert _pinned_texts(result) == ['durable']
+        assert isinstance(result[0], ModelRequest) and isinstance(result[0].parts[0], CompactionPart)
+        assert _pinned_texts([result[1]]) == ['durable']
+        assert isinstance(result[-1], ModelRequest)
+        assert [part.content for part in result[-1].parts if isinstance(part, SystemPromptPart)] == ['s1', 's2']
 
     async def test_history_without_pins_is_untouched(self):
         sw = SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False)
