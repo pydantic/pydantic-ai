@@ -12031,6 +12031,33 @@ async def test_refused_content_is_taken_out_of_history() -> None:
         )
 
 
+async def test_refused_text_behind_notes_is_taken_out_of_history() -> None:
+    """With the announcement and a note ahead of a refused text turn, history takes back that turn's request."""
+
+    def answer(index: int, content: RealtimeInput) -> list[RealtimeCodecEvent]:
+        if content == TextContext(LOOKALIKE):
+            return [InputRejected(index, refused='content'), _REFUSAL]
+        return []
+
+    conn = _AnswersEachInput(answer)
+    session = RealtimeSession(conn)
+    async with session:
+        await session.send(LOOKALIKE, respond=False)
+        await session.send('kept', respond=False)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # The refusal is read by the time the error that follows it streams.
+            assert await anext(aiter(session)) == _REFUSAL
+        assert conn.sent == [
+            TextContext(f'<system>{lookalike_note_announcement(system_role=False)}</system>'),
+            TextContext(f'<system>{_note(system_role=False)}</system>'),
+            TextContext(LOOKALIKE),
+            TextContext('kept'),
+        ]
+        assert session.all_messages() == snapshot(
+            [ModelRequest(parts=[UserPromptPart(content='kept', timestamp=IsDatetime())], timestamp=IsDatetime())]
+        )
+
+
 async def test_refused_image_frees_its_place_under_the_retention_cap() -> None:
     """A refused image is no longer retained, so it doesn't evict a real one to make room for itself."""
     refused = BinaryImage(data=b'refused', media_type='image/png')
