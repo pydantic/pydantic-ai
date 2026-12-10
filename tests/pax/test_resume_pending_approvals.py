@@ -914,3 +914,48 @@ async def test_resumed_question_runs_before_tool_execute_hook(tmp_path: Path) ->
     assert len(asked_after) == 1
     assert asked_after[0].questions[0].question == '[redacted]'
     assert seen_answers == [{'Env': ['staging']}]
+
+
+async def test_cancelled_resume_before_deferred_event_keeps_pending_checkpoint(tmp_path: Path) -> None:
+    """Cancelling a resumed `prompt(None)` before `DeferredToolRequestsEvent` keeps the checkpoint loadable."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'early_before', tmp_path / 'early_after', _removing_agent(ran)
+    )
+
+    entered_before_run = anyio.Event()
+
+    class ParkBeforeDeferred(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            entered_before_run.set()
+            await anyio.sleep_forever()
+
+    early_cancel, _ = _shell(workspace, tmp_path / 'early_after', _removing_agent(ran), plugins=(ParkBeforeDeferred(),))
+    await early_cancel.sessions.resume(conversation_id)
+    assert early_cancel.session.pending_deferred is not None
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(early_cancel.run)
+        await entered_before_run.wait()
+        early_cancel.interrupts.cancel(exit_on_repeat=False)
+        early_cancel.send_input('/exit')
+    await early_cancel.close('exit')
+
+    asked: list[PermissionRequest] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        asked.append(held)
+        return PermissionDecision(approved=True)
+
+    restarted, output = _shell(
+        workspace, tmp_path / 'early_after', _removing_agent(ran), plugins=(approval_handler(approve),)
+    )
+    restarted.send_input(f'/resume {conversation_id}')
+    restarted.send_input('/exit')
+    assert await restarted.run() == 'exit'
+    await restarted.close('exit')
+
+    assert [req.subject for req in asked] == [COMMAND]
+    assert ran == [COMMAND]
+    assert f'Tool said: ran {COMMAND}' in output.getvalue()

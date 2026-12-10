@@ -52,7 +52,7 @@ from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContex
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import DeferredToolRequests
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
@@ -2115,10 +2115,14 @@ class Session(Generic[DepsT, OutputT]):
             try:
                 previous = self._messages
                 run_id = str(uuid4())
-                if pending is None or content is not None:
-                    await self._clear_pending_deferred()
-                await self._save_running_turn(
-                    run_id=run_id, text=text, previous=previous, submitted=() if deferred_results else submitted
+                await self._begin_turn(
+                    run_id=run_id,
+                    text=text,
+                    content=content,
+                    previous=previous,
+                    submitted=submitted,
+                    pending=pending,
+                    deferred_results=deferred_results,
                 )
                 with (
                     capture_run_messages() as messages,
@@ -2186,6 +2190,29 @@ class Session(Generic[DepsT, OutputT]):
                 await self._end_turn_models()
                 # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
                 release_freed_memory_soon()
+
+    async def _begin_turn(
+        self,
+        *,
+        run_id: str,
+        text: str | None,
+        content: str | Sequence[UserContent] | None,
+        previous: Sequence[ModelMessage],
+        submitted: Sequence[ModelMessage],
+        pending: DeferredToolRequests | None,
+        deferred_results: DeferredToolResults | None,
+    ) -> None:
+        """Persist the running turn head and keep any pending deferred checkpoint aligned with `run_id`."""
+        if pending is None or content is not None:
+            await self._clear_pending_deferred()
+        await self._save_running_turn(
+            run_id=run_id, text=text, previous=previous, submitted=() if deferred_results else submitted
+        )
+        if pending is not None and content is None and self.pending_deferred_store is not None:
+            with move_on_after(5, shield=True):
+                await self.pending_deferred_store.save(
+                    self.summary.id, run_id=run_id, requests=pending, messages=previous
+                )
 
     async def _clear_pending_deferred(self) -> None:
         if self.pending_deferred_store is not None:
