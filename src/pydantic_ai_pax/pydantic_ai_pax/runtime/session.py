@@ -1795,7 +1795,8 @@ class Session(Generic[DepsT, OutputT]):
         """Swap run-level model resolution and fallback for a one-turn override without rebinding `self.agent`.
 
         When the run's only capability is a group subclass that supplies the workspace itself, the
-        additions are nested inside it (via `_rebound`), so core's composition keeps the group object
+        additions are nested inside it (only `_rebound` swaps children without flattening the group),
+        so core's composition keeps the group object
         and its `get_workspace` override instead of flattening it (#16708).
         """
         additions: list[AgentCapability[DepsT]] = []
@@ -1823,7 +1824,10 @@ class Session(Generic[DepsT, OutputT]):
                 *sole.capabilities,
                 *(cast('AbstractCapability[DepsT]', addition) for addition in additions),
             ]
-            return override_models[0], [sole._rebound(rebound_children)]
+            # `_rebound` is core's only supported container-child swap: `replace()` would re-run
+            # `__post_init__` and flatten the group, dropping its `get_workspace` override.
+            nested = sole._rebound(rebound_children)  # pyright: ignore[reportPrivateUsage]
+            return override_models[0], [nested]
         return override_models[0], [*base, *additions]
 
     def _per_run_capabilities(self, *, model_defaults: FamilyDefaults | None = None) -> list[AgentCapability[DepsT]]:
