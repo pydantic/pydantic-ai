@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -220,6 +221,36 @@ async def test_storage_error_is_sanitized(tmp_path: Path, monkeypatch: pytest.Mo
         await model_settings_menu(store, 'openai:gpt-5').actions['api_key'](dialogs)
     assert store.model_settings('openai:gpt-5') == {}
     assert api_keys.load_keys() == {}
+
+
+@pytest.mark.parametrize('create', [False, True])
+@pytest.mark.parametrize('failure', [OSError('private-secret'), sqlite3.OperationalError('private-secret')])
+async def test_selection_failure_preserves_saved_key_feedback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, create: bool, failure: Exception
+) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    api_keys.save_key(name='OLD', value='old-secret')
+    store.save_model_settings('openai:gpt-5', {'api_key': 'OLD'})
+    if not create:
+        api_keys.save_key(name='TEAM', value='new-secret')
+
+    def broken(model: str, settings: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(store, 'save_model_settings', broken)
+    answers: list[Answer] = (
+        [Pick(value='add'), Type(text='TEAM'), Type(text='new-secret')] if create else [Pick(value='TEAM')]
+    )
+    menu = model_settings_menu(store, 'openai:gpt-5')
+    with pytest.raises(ValueError) as error:
+        await run_action(menu, path=[], key='api_key', dialogs=ScriptedDialogs(answers), owner='/model')
+    message = str(error.value)
+    assert 'Could not select API key `TEAM` for `openai:gpt-5`.' in message
+    assert ('Saved TEAM' in message) is create
+    assert 'private-secret' not in message and 'new-secret' not in message
+    assert 'credential backend' not in message
+    assert api_keys.load_keys()['TEAM'].get_secret_value() == 'new-secret'
+    assert store.model_settings('openai:gpt-5') == {'api_key': 'OLD'}
 
 
 async def test_concurrent_creation_does_not_replace_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

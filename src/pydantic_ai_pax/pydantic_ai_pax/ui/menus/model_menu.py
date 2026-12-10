@@ -1,6 +1,7 @@
 """The `/model add` menu: pick the model for the next prompt, or edit one model's settings."""
 
 import os
+import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import partial
@@ -572,7 +573,11 @@ async def _select_api_key(source: ModelSettingsSource, dialogs: Dialogs) -> str:
             return ''
         chosen, message = created
         messages.append(message)
-    messages.append(await to_thread.run_sync(source.apply, row, chosen))
+    try:
+        messages.append(await to_thread.run_sync(source.apply, row, chosen))
+    except (OSError, sqlite3.Error) as exc:
+        messages.append(f'Could not select API key `{chosen}` for `{source.model}`. Try again in `/model settings`.')
+        raise ValueError('\n'.join(messages)) from exc
     return '\n'.join(messages)
 
 
