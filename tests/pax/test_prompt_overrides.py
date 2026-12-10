@@ -1059,6 +1059,71 @@ async def test_stock_single_model_override_does_not_fall_back_to_session(tmp_pat
         await shell.close('exit')
 
 
+async def test_stock_override_chain_sharing_a_member_does_not_fall_back_to_session(tmp_path: Path) -> None:
+    # Session chain:pair = [A, B]; override `$chain:other` = [A, C]. With the stock agent's bound
+    # SelectionFallback(A, B) suppressed for the override run, A failing falls back only to C,
+    # never to B (which the prompt never named).
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='pair', models=['openai:gpt-5', 'anthropic:claude-opus-4-6'])
+    store.save_chain(name='other', models=['openai:gpt-5', 'anthropic:claude-sonnet-4-6'])
+    attempts: list[str] = []
+    fail_a = {'on': True}
+
+    async def stream_a(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        attempts.append('openai:gpt-5')
+        if fail_a['on']:
+            raise ModelHTTPError(status_code=429, model_name='openai:gpt-5', body='rate limited')
+        yield 'A'
+
+    async def stream_b(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        attempts.append('anthropic:claude-opus-4-6')
+        yield 'B'
+
+    async def stream_c(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        attempts.append('anthropic:claude-sonnet-4-6')
+        yield 'C'
+
+    handlers = {
+        'openai:gpt-5': stream_a,
+        'anthropic:claude-opus-4-6': stream_b,
+        'anthropic:claude-sonnet-4-6': stream_c,
+    }
+    shell = create_shell(
+        create_stock_agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model='chain:pair'),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    shell.session.resolve_model = lambda name: FunctionModel(stream_function=handlers[name], model_name=name)
+    try:
+        assert shell.session.model == 'chain:pair' and shell.session.model_chosen
+        shell.show_model()
+        fail_a['on'] = False
+        first = await shell.run_turn(TurnStart(text='initial'))
+        assert first.outcome == 'completed', first.error
+        assert attempts == ['openai:gpt-5']
+        # Override chain shares A with the session chain; A failing must fall back to C only.
+        fail_a['on'] = True
+        attempts.clear()
+        ended = await shell.run_turn(TurnStart(text='$chain:other override turn'))
+        assert ended.outcome == 'completed', ended.error
+        assert attempts == ['openai:gpt-5', 'anthropic:claude-sonnet-4-6']
+        assert shell.session.model == 'chain:pair'
+        # Plain turns still use the bound session fallback (A failing falls back to B).
+        attempts.clear()
+        plain = await shell.run_turn(TurnStart(text='plain turn'))
+        assert plain.outcome == 'completed', plain.error
+        assert attempts == ['openai:gpt-5', 'anthropic:claude-opus-4-6']
+    finally:
+        await shell.close('exit')
+
+
 async def test_delegated_task_in_override_turn_keeps_session_selection_fallback() -> None:
     # A one-model override naming a selection model: the parent step stays on that model (no fallback onto
     # the rest of the selection), but a task it delegates inherits the model under a child id, where the

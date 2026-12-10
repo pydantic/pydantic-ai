@@ -11,7 +11,7 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, RunContext
+from pydantic_ai import Agent, AgentModelSettings, AgentRunResult, AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models import Model
@@ -19,7 +19,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
-from pydantic_ai_pax.runtime.session import Session
+from pydantic_ai_pax.runtime.session import FamilyDefaults, Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptWakeup
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
@@ -906,9 +906,9 @@ async def test_turn_drains_accepted_steering_before_finishing(
         *,
         images: Sequence[BinaryContent] = (),
         model: str | None = None,
-        model_settings: object = None,
-        model_defaults: object = None,
-        resolved_models: object = None,
+        model_settings: AgentModelSettings[None] | None = None,
+        model_defaults: FamilyDefaults | None = None,
+        resolved_models: dict[str, Model] | None = None,
     ) -> AgentRunResult[str]:
         tool_started.set()
         await model_release.wait()

@@ -128,17 +128,24 @@ _FOLDER_AUTHORITY: ContextVar[tuple[str, Authority, dict[str, Authority]] | None
 absolute paths its `untrusted_paths_authority` lowers."""
 _TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', default=None)
 """The models a task prompt resolves, closed once it and the tasks running when it ends have settled."""
-_OVERRIDE_MODEL: ContextVar[frozenset[str]] = ContextVar('pax_override_model', default=frozenset())
+_OVERRIDE_MODELS: ContextVar[frozenset[str]] = ContextVar('pax_override_models', default=frozenset())
 """The one-turn override models of the run in progress: a parent-run step on one never falls back to the session selection."""
+_SUPPRESSED_FALLBACK: ContextVar[frozenset[int]] = ContextVar('pax_suppressed_fallback', default=frozenset())
+"""`id()` of every `SelectionFallback` bound for the session selection, suppressed for one override run.
+
+Delegated tasks run under a child id, where the override mark does not apply, so they keep the session fallback.
+"""
 
 
 @contextmanager
-def _override_model(models: Sequence[str]) -> Generator[None]:
-    token = _OVERRIDE_MODEL.set(frozenset(models))
+def _override_models(models: Sequence[str], *, suppressed: frozenset[int] = frozenset()) -> Generator[None]:
+    models_token = _OVERRIDE_MODELS.set(frozenset(models))
+    suppressed_token = _SUPPRESSED_FALLBACK.set(_SUPPRESSED_FALLBACK.get() | suppressed)
     try:
         yield
     finally:
-        _OVERRIDE_MODEL.reset(token)
+        _OVERRIDE_MODELS.reset(models_token)
+        _SUPPRESSED_FALLBACK.reset(suppressed_token)
 
 
 async def folder_authority(directory: str | Path) -> Authority:
@@ -663,7 +670,7 @@ class SelectionFallback(ModelFallback[DepsT]):
         # A one-turn override turn marks its parent run: a step on the override model (even a session
         # model the override names) must not fall back onto the rest of the selection. Delegated tasks
         # run under a child id with no mark, so they keep the selection's fallback.
-        return name is not None and name in _OVERRIDE_MODEL.get() and DelegationTasks.child_id() is None
+        return name is not None and name in _OVERRIDE_MODELS.get() and DelegationTasks.child_id() is None
 
     async def prepare_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
@@ -675,7 +682,11 @@ class SelectionFallback(ModelFallback[DepsT]):
         judged = (ctx.run_step, DelegationTasks.child_id())
         if self._judged_step != judged:
             self._judged_step = judged
-            self._on_selection = name in self.selection and not self._parent_override(name)
+            self._on_selection = (
+                name in self.selection
+                and not self._parent_override(name)
+                and id(self) not in _SUPPRESSED_FALLBACK.get()
+            )
         if known is None and name is not None:
             # Recorded even off-selection: a delegated task inherits this instance and is named by it.
             self._ran_as[:] = [(ref, ran_as) for ref, ran_as in self._ran_as if ref() is not None]
@@ -1229,6 +1240,7 @@ class Session(Generic[DepsT, OutputT]):
         self._bound_plugins: tuple[AgentCapability[DepsT], ...] = ()
         self._bound_model: str | None = None
         self._bound_selection: tuple[bool, tuple[str, ...]] = (False, ())
+        self._bound_fallback: SelectionFallback[DepsT] | None = None
         self.deps = deps
         self.plugins: Sequence[AgentCapability[DepsT]] = tuple(plugins)
         self.usage_limits = usage_limits
@@ -1738,23 +1750,8 @@ class Session(Generic[DepsT, OutputT]):
         run_model = selected
         capabilities = [*self.plugins, *selection]
         if isinstance(self._base_agent, StockAgent):
-            # Pax's default is the agent's own model, so a capability that selects one wins.
-            agent_model = None if self.model_chosen else selected
-            if agent_model is not None:
-                run_model = None
-            # What `selection` binds: `SessionModels` for any selection, and the chain behind its fallback.
-            bound_selection = (selected is not None, tuple(models) if len(models) > 1 else ())
-            if (
-                agent_model != self._bound_model
-                or bound_selection != self._bound_selection
-                or len(self.plugins) != len(self._bound_plugins)
-                or any(new is not old for new, old in zip(self.plugins, self._bound_plugins))
-            ):
-                instructions = Capability[DepsT](instructions=self._user_instructions)
-                self.agent = self._base_agent.with_plugins([*self.plugins, *selection, instructions], model=agent_model)
-                self._bound_plugins = tuple(self.plugins)
-                self._bound_model = agent_model
-                self._bound_selection = bound_selection
+            bound_model = self._bind_stock_selection(selection, models, selected)
+            run_model = None if bound_model is not None else run_model
             # Already bound to the stock agent, including delegation and guardrails.
             capabilities = []
         if override_models:
@@ -1762,6 +1759,28 @@ class Session(Generic[DepsT, OutputT]):
                 capabilities, selected=selected, override_models=override_models
             )
         return run_model, [*capabilities, *self._per_run_capabilities(model_defaults=model_defaults)]
+
+    def _bind_stock_selection(
+        self, selection: list[AgentCapability[DepsT]], models: Sequence[str], selected: str | None
+    ) -> str | None:
+        """Bind the session selection into a stock agent once it changes; return the agent's bound model name."""
+        # Pax's default is the agent's own model, so a capability that selects one wins.
+        agent_model = None if self.model_chosen else selected
+        # What `selection` binds: `SessionModels` for any selection, and the chain behind its fallback.
+        bound_selection = (selected is not None, tuple(models) if len(models) > 1 else ())
+        if (
+            agent_model != self._bound_model
+            or bound_selection != self._bound_selection
+            or len(self.plugins) != len(self._bound_plugins)
+            or any(new is not old for new, old in zip(self.plugins, self._bound_plugins))
+        ):
+            instructions = Capability[DepsT](instructions=self._user_instructions)
+            self.agent = self._base_agent.with_plugins([*self.plugins, *selection, instructions], model=agent_model)
+            self._bound_plugins = tuple(self.plugins)
+            self._bound_model = agent_model
+            self._bound_selection = bound_selection
+            self._bound_fallback = next((c for c in selection if isinstance(c, SelectionFallback)), None)
+        return agent_model
 
     def _apply_override_selection(
         self,
@@ -2084,7 +2103,11 @@ class Session(Generic[DepsT, OutputT]):
         return run_model, override_models or session_models, capabilities, workspace
 
     async def _enter_resolved_models(self, resolved_models: dict[str, Model] | None) -> None:
-        """Take ownership of pre-resolved override models on this turn's exit stack."""
+        """Take ownership of pre-resolved override models on this turn's exit stack.
+
+        `resolved_models` is consumed: entries are popped as they are handed off, so a caller that
+        keeps the dict afterwards (e.g. `PromptOverrides.close`) must not close them again.
+        """
         if not resolved_models:
             return
         async with self._models_lock:
@@ -2102,7 +2125,11 @@ class Session(Generic[DepsT, OutputT]):
         model_defaults: FamilyDefaults | None = None,
         resolved_models: dict[str, Model] | None = None,
     ) -> AgentRunResult[OutputT]:
-        """Execute the complete native agent loop, including tool calls."""
+        """Execute the complete native agent loop, including tool calls.
+
+        `resolved_models` is consumed by this call (see `_enter_resolved_models`); pass the dict
+        itself, not a copy, or the models would be entered twice and closed by both owners.
+        """
         if self._running:
             raise RuntimeError('A conversation can only run one prompt at a time')
         content = self._prompt_content(text, images)
@@ -2195,8 +2222,15 @@ class Session(Generic[DepsT, OutputT]):
         capabilities: list[AgentCapability[DepsT]],
         workspace: Literal['new'] | None,
     ) -> AgentRunResult[OutputT]:
-        """Run one turn, marking a lone override model so the bound selection never answers for it."""
-        with _override_model(active_models if model is not None and len(active_models) == 1 else ()):
+        """Run one turn, suppressing the bound session fallback while an override runs."""
+        suppressed = (
+            frozenset({id(self._bound_fallback)})
+            if model is not None and self._bound_fallback is not None
+            else frozenset()
+        )
+        with _override_models(
+            active_models if model is not None and len(active_models) == 1 else (), suppressed=suppressed
+        ):
             return await self.agent.run(
                 content,
                 deps=self.deps,
