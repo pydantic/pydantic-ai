@@ -30,4 +30,6 @@ TEMPORAL_ENGINE_SPEC = DurabilityEngineSpec(
     thread_wakeable_loop=False,
     # The deadlock detector fails a workflow task whose code doesn't yield for 2 seconds.
     bounds_blocking_orchestrator_code=True,
+    # A failed activity is recorded in the workflow history, so a replay raises it again.
+    _records_unit_failures=True,
 )

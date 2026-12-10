@@ -30,4 +30,6 @@ DBOS_ENGINE_SPEC = DurabilityEngineSpec(
     # the workflow was cancelled tries to record its result after the cancel handed ownership off.
     cancellation_error_types=(DBOSWorkflowCancelledError, DBOSWorkflowConflictIDError),
     nondeterminism_error_types=(DBOSUnexpectedStepError,),
+    # A failed step records its error, which recovery raises again.
+    _records_unit_failures=True,
 )

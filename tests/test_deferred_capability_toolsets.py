@@ -221,17 +221,19 @@ class _InContainer(AbstractCapability[Any]):
 
 
 @pytest.mark.parametrize(
-    ('replays', 'lifecycle', 'propagates'),
+    ('replays', 'records_failures', 'lifecycle', 'propagates'),
     [
-        pytest.param(True, 'enter-always', True, id='replays-and-connects-in-container-code'),
-        pytest.param(False, 'enter-always', False, id='does-not-replay'),
-        pytest.param(True, 'enter-in-durable-unit', False, id='connects-in-a-durable-unit'),
-        pytest.param(True, 'enter-outside-durable', False, id='connects-outside-the-container'),
-        pytest.param(True, 'enter-never', False, id='never-connects'),
+        pytest.param(True, True, 'enter-always', True, id='replays-and-connects-in-container-code'),
+        pytest.param(False, False, 'enter-always', False, id='does-not-replay'),
+        pytest.param(True, True, 'enter-in-durable-unit', False, id='connects-in-a-durable-unit'),
+        pytest.param(True, True, 'enter-outside-durable', False, id='connects-outside-the-container'),
+        pytest.param(True, True, 'enter-never', False, id='never-connects'),
+        pytest.param(True, False, 'enter-in-durable-unit', True, id='unit-failures-unrecorded'),
+        pytest.param(True, False, 'enter-never', True, id='unit-failures-unrecorded-never-connects'),
     ],
 )
-async def test_a_failed_load_propagates_only_where_a_replay_could_connect_in_unrecorded_code(
-    replays: bool, lifecycle: Lifecycle, propagates: bool
+async def test_a_failed_load_propagates_only_where_a_replay_could_take_the_other_branch(
+    replays: bool, records_failures: bool, lifecycle: Lifecycle, propagates: bool
 ) -> None:
     spec = DurabilityEngineSpec(
         engine_name='Replaying',
@@ -239,6 +241,7 @@ async def test_a_failed_load_propagates_only_where_a_replay_could_connect_in_unr
         durable_container_noun='handler',
         replays_orchestrator_code=replays,
         toolset_lifecycles={'function': 'enter-always', 'mcp': lifecycle, 'dynamic': 'enter-never'},
+        _records_unit_failures=records_failures,
     )
     probe = _Probe(fail_enters=2, error=RuntimeError('401 Unauthorized for url https://mcp.example/?token=sekret'))
     agent = Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe), _InContainer(spec)])
@@ -277,6 +280,43 @@ async def test_a_replayed_failed_load_raises_our_own_errors_unchanged(error: Exc
         await agent.run('hi')
 
     # Not rewrapped in the sanitized `RuntimeError`: the engine can tell it's no failure worth retrying.
+    assert exc_info.value is error
+    assert (probe.enters, probe.exits) == (0, 0)
+
+
+class _EngineSuspends(Exception):
+    """Stands in for an engine's control-flow error, such as Absurd's `SuspendTask`."""
+
+
+class _EngineReplayDiverged(Exception):
+    """Stands in for an engine's nondeterminism error, such as DBOS's `DBOSUnexpectedStepError`."""
+
+
+@pytest.mark.parametrize(
+    'error',
+    [
+        pytest.param(_EngineSuspends('suspended'), id='control-flow'),
+        pytest.param(_EngineReplayDiverged('replay diverged'), id='nondeterminism'),
+    ],
+)
+async def test_an_engine_error_during_a_load_propagates_instead_of_failing_the_load(error: Exception) -> None:
+    """The engine raised it to suspend or fail the run: as a failed load, the run would carry on past it."""
+    spec = DurabilityEngineSpec(
+        engine_name='Replaying',
+        durable_unit_noun='step',
+        durable_container_noun='handler',
+        replays_orchestrator_code=True,
+        toolset_lifecycles={'function': 'enter-always', 'mcp': 'enter-in-durable-unit', 'dynamic': 'enter-never'},
+        control_flow_error_types=(_EngineSuspends,),
+        nondeterminism_error_types=(_EngineReplayDiverged,),
+        _records_unit_failures=True,
+    )
+    probe = _Probe(fail_enters=1, error=error)
+    agent = Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe), _InContainer(spec)])
+
+    with pytest.raises(type(error)) as exc_info:
+        await agent.run('hi')
+
     assert exc_info.value is error
     assert (probe.enters, probe.exits) == (0, 0)
 

@@ -38,6 +38,7 @@ from pydantic_ai.toolsets.wrapper import WrapperToolset
 
 if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import AbstractCapability
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
 
 LOAD_CAPABILITY_TOOL_NAME = 'load_capability'
 DEFERRED_TOOLS_PLACEHOLDER_NAME = 'pydantic_ai_deferred_tools'
@@ -182,26 +183,33 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
 
         If that fails, whatever was entered exits and the capability stays unloaded: the model reads why. The failure is
         a `ModelRetry`, charged to the `load_capability` tool's retries like any other, so a later load tries again until
-        they're spent; then it's a `ToolFailed` saying so, which ends neither the run nor the retries. Where the engine
-        replays container code that connects MCP servers outside any recorded unit, the error propagates instead, so the
-        invocation fails and retries.
+        they're spent; then it's a `ToolFailed` saying so, which ends neither the run nor the retries. Where a replay of
+        the durable container could set up the toolsets successfully after this failure, the error propagates instead, so
+        the invocation fails and retries. An error the durable engine raises to suspend the run or fail a diverged
+        replay always propagates, unchanged.
         """
         owned = owned_toolsets(self, capability)
+        spec = durable_container_spec(list(ctx.capabilities.values()))
+        engine_errors = (*spec.control_flow_error_types, *spec.nondeterminism_error_types) if spec is not None else ()
         try:
             for toolset in owned:
                 await toolset.activate_and_list_tools(ctx)
             loaded_ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, capability_id})
             return {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
+        except engine_errors:
+            # The engine suspending the run, or failing a replay that diverged: the run must end here, as it does when
+            # a direct tool call raises one. What was entered exits with the run.
+            raise
         except Exception as error:
             for toolset in owned:
                 # A failing exit is secondary to the load error, which is chained below, and its message can hold
                 # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.
                 with suppress(Exception):
                     await toolset.deactivate()
-            if _connects_in_replayed_container_code(ctx):
-                # Connecting happens in container code no unit records, so on a replay the connect may succeed where
-                # this one failed, and the run would take the success branch against the recorded failure's
-                # response. Failing the invocation retries it, as a connect failure at run start does. What the engine
+            if _replay_may_not_fail_alike(spec):
+                # Nothing records this failure, so on a replay the setup may succeed where this one failed, and the run
+                # would take the success branch against the recorded failure's response. Failing the invocation
+                # retries it, as a connect failure at run start does. What the engine
                 # records is the message, naming the error's type alone, as for the model: the error's own message can
                 # hold a URL with credentials in its query. Our own errors (a misconfiguration, a limit, a model API
                 # error) are raised as they are, so the engine treats them as it does elsewhere instead of as a failure
@@ -220,10 +228,15 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             raise exception(template.format(capability_id=capability_id, error=_describe_error(error))) from error
 
 
-def _connects_in_replayed_container_code(ctx: RunContext[Any]) -> bool:
-    """Whether the run's durable engine replays container code and enters MCP toolsets in it, unrecorded."""
-    spec = durable_container_spec(list(ctx.capabilities.values()))
-    return spec is not None and spec.replays_orchestrator_code and spec.toolset_lifecycles.get('mcp') == 'enter-always'
+def _replay_may_not_fail_alike(spec: DurabilityEngineSpec | None) -> bool:
+    """Whether a replay of the durable container `spec` describes could set up a load's toolsets where this run failed.
+
+    It can when the engine replays container code and either doesn't record a durable unit's failure, so the
+    connecting or listing unit runs again, or enters MCP toolsets in container code, which no unit records.
+    """
+    if spec is None or not spec.replays_orchestrator_code:
+        return False
+    return not spec._records_unit_failures or spec.toolset_lifecycles.get('mcp') == 'enter-always'  # pyright: ignore[reportPrivateUsage]
 
 
 def owned_toolsets(

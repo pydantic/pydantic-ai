@@ -43,4 +43,6 @@ HATCHET_ENGINE_SPEC = DurabilityEngineSpec(
     # one, in spawn order, raising `NonDeterminismError` when they differ.
     replays_orchestrator_code=True,
     nondeterminism_error_types=(NonDeterminismError,),
+    # The durable task's event log records a child task's failure, so a replay gets it back.
+    _records_unit_failures=True,
 )
