@@ -213,6 +213,14 @@ def _describe(output: str | BaseException) -> str:
     return f'{type(output).__name__}: {output}' if isinstance(output, BaseException) else repr(output)
 
 
+def _unnumbered(counts: Counter[str]) -> Counter[str]:
+    """`counts` with each numbered model request a capability's own run made counted as the first one."""
+    unnumbered: Counter[str] = Counter()
+    for key, count in counts.items():
+        unnumbered[_UNPROMPTED_REQUEST if key.startswith(f'{_UNPROMPTED_REQUEST}.') else key] += count
+    return unnumbered
+
+
 def _repeated(counts: Mapping[str, int]) -> dict[str, int]:
     return {key: count for key, count in counts.items() if count > 1}
 
@@ -427,6 +435,8 @@ class DurableEngineSuite:
         recovered = await _observed(engine.recover(run), observer)
         after = await counts()
         if self.recovery.mode == 'restart':
+            # A restart runs a capability's own run on the model again, which numbers its request as a later one.
+            first, after = _unnumbered(first), _unnumbered(after)
             repeated = after - first
             breaks = (
                 [] if repeated == first else [f'a restart made {dict(repeated)} again, not each of {dict(first)} once']

@@ -562,6 +562,23 @@ async def test_a_nested_run_on_the_suite_model_is_answered_and_counted(tmp_path:
     ]
 
 
+async def test_a_restart_makes_a_nested_request_once_more(tmp_path: Path) -> None:
+    """A restart runs a capability's own run on the run's model again, which counts as making its request once more.
+
+    It runs a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+
+    async def ask(ctx: RunContext[None]) -> None:
+        assert isinstance(ctx.model, FunctionModel)
+        assert (await Agent(ctx.model).run('nested')).output == ANSWER
+
+    run = EngineRun('', ANSWER)
+    restart = Recovery('restart', 'reruns the entry task', issue=1)
+    engine = _Engine([run, run], executes=True, reruns=True)
+    script = _Works(act=ask)
+    assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, overrides={'recovery': restart}) == []
+
+
 async def test_each_nested_request_on_the_suite_model_is_counted_under_its_own_key(tmp_path: Path) -> None:
     """A second nested request is numbered, so a case pins how many its calls make, and a repeated one adds a key.
 
