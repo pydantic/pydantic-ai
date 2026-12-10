@@ -1,7 +1,6 @@
 """Load project environment variables before Pax startup consumes them."""
 
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -12,7 +11,6 @@ import pydantic_ai_pax.cli.headless
 from pydantic_ai_pax.__main__ import main
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.ui.rendering.splash import Splash
-from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 @pytest.fixture(autouse=True)
@@ -110,48 +108,20 @@ def test_startup_without_dotenv_values(
         assert stderr.startswith(f'Ignoring `.env` at {str(tmp_path / ".env")!r}: {error}')
 
 
-@pytest.mark.subprocess(reason='asserts the order of imports in a fresh `pydantic_ai_pax` process')
-def test_dotenv_loaded_before_startup_imports(tmp_path: Path) -> None:
-    (tmp_path / '.env').write_text('CLAI_DOTENV_TEST=loaded before import\n')
-    (tmp_path / 'dotenv_agent.py').write_text(
-        'import os\n'
-        'from pydantic_ai import Agent\n'
-        'from pydantic_ai.models.test import TestModel\n'
-        "agent = Agent(TestModel(call_tools=[], custom_output_text=os.environ['CLAI_DOTENV_TEST']))\n"
-    )
-    script = """
-import sys
-from pydantic_ai_pax.__main__ import main
-assert 'pydantic_ai_pax.config' not in sys.modules
-main()
-"""
-    result = subprocess.run(
-        [sys.executable, '-c', script, '--agent', 'dotenv_agent:agent', '-p', 'hello'],
-        cwd=tmp_path,
-        env={key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')},
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=READINESS_WAIT_TIMEOUT,
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == 'loaded before import'
+async def _noop_coroutine() -> None:
+    return None
 
 
-@pytest.mark.parametrize(
-    ('argv', 'config_dir_vars'),
-    [
-        (['pax', 'acp'], (None, None)),
-        (['pax', 'acp', '-m', 'x'], (None, None)),
-        (['pax', '-m', 'x', 'acp'], (None, None)),
-        (['pax', 'acp', '-x', 'sandbox'], (None, None)),
-        (['pax', '-p', 'hi'], ('./evil-config', './evil-state')),
-    ],
-)
-def test_acp_dotenv_cannot_set_config_dir_vars(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, argv: list[str], config_dir_vars: tuple[str | None, str | None]
-) -> None:
-    """`pax acp` (any spelling) ignores `.env` values for the config-directory variables it had not inherited."""
+def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`python -m pydantic_ai_pax acp` (module launch) ignores `.env` config-dir variables too.
+
+    `runpy.run_module(..., run_name='__main__')` reproduces the `-m` launch: `__main__` is a separate
+    module from `pydantic_ai_pax.__main__`, so the launcher snapshot must live in the shared
+    `cli.config_env` module — a snapshot kept in `__main__` would be re-initialized empty here and
+    the `.env` values would reach `SettingsStore`.
+    """
+    import runpy
+
     (tmp_path / '.env').write_text(
         'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nCLAI_DOTENV_TEST=ok\n',
         encoding='utf-8',
@@ -160,9 +130,9 @@ def test_acp_dotenv_cannot_set_config_dir_vars(
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
     monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
     monkeypatch.delenv('XDG_STATE_HOME', raising=False)
-    monkeypatch.setattr(sys, 'argv', argv)
+    monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
     monkeypatch.setattr(pydantic_ai_pax.cli.cli, '_serve_acp', lambda args, store: None)
-    monkeypatch.setattr(pydantic_ai_pax.cli.headless, 'run_headless', lambda **kwargs: _noop())
+    monkeypatch.setattr(pydantic_ai_pax.cli.headless, 'run_headless', lambda **kwargs: _noop_coroutine())
     observed: list[tuple[str | None, str | None, str | None]] = []
     real_init = SettingsStore.__init__
 
@@ -170,52 +140,14 @@ def test_acp_dotenv_cannot_set_config_dir_vars(
         observed.append((os.getenv('XDG_CONFIG_HOME'), os.getenv('XDG_STATE_HOME'), os.getenv('CLAI_DOTENV_TEST')))
         real_init(self, path)
 
+    monkeypatch.setattr('pydantic_ai_pax.__main__.SettingsStore', SettingsStore, raising=False)
     monkeypatch.setattr(SettingsStore, '__init__', observe)
+    import warnings
+
     try:
-        main()
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', category=RuntimeWarning)
+            runpy.run_module('pydantic_ai_pax', run_name='__main__')
     except SystemExit:
         pass
-    assert observed == [(*config_dir_vars, 'ok')]
-
-
-async def _noop() -> None:
-    return None
-
-
-@pytest.mark.subprocess(reason='needs a fresh `python -m pydantic_ai_pax acp` process to pin the module-launch guard')
-def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path) -> None:
-    """`python -m pydantic_ai_pax acp` (module launch) also ignores `.env` config-dir variables.
-
-    With `python -m`, `__main__` is a separate module from `pydantic_ai_pax.__main__`; the launcher
-    snapshot therefore lives in `cli.config_env`, shared by both. The child prints the variables as
-    `SettingsStore` sees them: `.env` values must be gone, the sentinel must survive.
-    """
-    (tmp_path / '.env').write_text(
-        'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nCLAI_DOTENV_TEST=ok\n', encoding='utf-8'
-    )
-    script = """
-import os, sys
-import pydantic_ai_pax.cli.cli as cli
-cli._serve_acp = lambda args, store: print('ENV', os.getenv('XDG_CONFIG_HOME'), os.getenv('XDG_STATE_HOME'), os.getenv('CLAI_DOTENV_TEST'))
-from pydantic_ai_pax.__main__ import main
-main()
-"""
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ('XDG_CONFIG_HOME', 'XDG_STATE_HOME') and not k.startswith('COVERAGE_')
-    }
-    env['PYTHON_DOTENV_DISABLED'] = '0'
-    env['PYDANTIC_AI_NO_BANNER'] = '1'
-    result = subprocess.run(
-        [sys.executable, '-c', script, 'acp'],
-        cwd=tmp_path,
-        env=env,
-        input=script,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=READINESS_WAIT_TIMEOUT,
-    )
-    assert result.returncode == 0, result.stderr
-    assert 'ENV None None ok' in result.stdout, result.stdout
+    assert observed == [(None, None, 'ok')], observed

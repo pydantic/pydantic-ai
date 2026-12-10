@@ -3,6 +3,7 @@ settings that always ask outside `full`."""
 
 import io
 import re
+import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import get_args
@@ -38,6 +39,7 @@ from pydantic_ai_harness.permissions import (
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
+from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, TerminalAnswerer, terminal_approver
 from pydantic_ai_pax.builtin_plugins.browser import install_chromium_command
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
@@ -45,6 +47,7 @@ from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import QuestionAsked, QuestionClosed
 from pydantic_ai_pax.cli.headless import run_headless
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PermissionMode, Settings
+from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, bare_screen
@@ -983,3 +986,89 @@ def test_wait_for_approval() -> None:
         PLAN_APPROVAL_WAIT,
         None,
     ]
+
+
+@pytest.mark.parametrize(
+    'code_mode',
+    [pytest.param(False, id='direct-shell'), pytest.param(True, id='code-mode')],
+)
+@pytest.mark.parametrize(
+    ('command', 'expects_ask', 'expects_run'),
+    [
+        pytest.param('echo safe-marker', False, True, id='allowed-command'),
+        pytest.param('echo forbidden-marker', False, False, id='blocked-by-guardrail'),
+        pytest.param(
+            'git push --force origin main # forbidden-marker',
+            True,
+            False,
+            id='blocked-after-permissions-approval',
+        ),
+    ],
+)
+async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
+    tmp_path: Path, code_mode: bool, command: str, expects_ask: bool, expects_run: bool
+) -> None:
+    """A `ToolGuardrail(tools=['shell'])` plugin binds to the stock `Coder` agent (direct and in code mode) and still runs after `/permissions auto` approval."""
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True, exist_ok=True)
+    (store.plugins_dir / 'shell_gate.py').write_text(
+        'from collections.abc import Sequence\n'
+        'from pydantic_ai.capabilities import AgentCapability\n'
+        'from pydantic_ai_harness.guardrails import GuardrailResult, ToolCallInfo, ToolGuardrail\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'def gate(call: ToolCallInfo) -> GuardrailResult:\n'
+        "    if 'forbidden-marker' in str(call.args.get('command', '')):\n"
+        "        return GuardrailResult.block('Blocked by shell_gate.')\n"
+        '    return GuardrailResult.allow()\n'
+        'class ShellGate(Plugin):\n'
+        '    def get_capabilities(self) -> Sequence[AgentCapability[None]]:\n'
+        "        return (ToolGuardrail(guard=gate, tools=['shell']),)\n"
+    )
+    asked: list[PermissionRequest] = []
+    returns: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if returned:
+            returns.append(str(returned[0].content))
+            return ModelResponse(parts=[TextPart('done')])
+        if code_mode:
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': f'await shell(command={command!r})'})])
+        return ModelResponse(parts=[ToolCallPart('shell', {'command': command})])
+
+    coder_only = tuple(plugin for plugin in STOCK_PLUGINS if plugin.id == 'coder')
+    shell = create_shell(
+        create_stock_agent(streamed(respond)),
+        deps=None,
+        plugins=(approval_handler(recording_approver(asked)),),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False, width=200),
+        settings=Settings(model=None, code_mode=code_mode),
+        store=None,
+        builtin_plugins=coder_only,
+        project=ProjectSettings(),
+        headless=True,
+        workspace=workspace,
+        process=ClaiProcess.open(store, builtin_plugins=coder_only),
+        signals=False,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        try:
+            await shell.loader.load_all()
+            shell.send_input('run command')
+            shell.send_input('/exit')
+            assert await shell.run() == 'exit'
+        finally:
+            await shell.close('exit')
+
+    assert not [w for w in caught if 'ToolGuardrail' in str(w.message)]
+    assert [req.subject for req in asked] == ([command] if expects_ask else [])
+    assert len(returns) == 1
+    if expects_run:
+        assert 'safe-marker' in returns[0]
+    else:
+        assert returns[0] == 'Blocked by shell_gate.'

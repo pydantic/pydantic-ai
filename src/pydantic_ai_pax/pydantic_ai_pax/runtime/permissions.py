@@ -482,8 +482,11 @@ def _strip_interactive(capability: AbstractCapability[AgentDepsT]) -> AbstractCa
         if _unwraps_to(cap, HandleDeferredToolCalls) and not isinstance(cap, _ExternalCallsOnly):
             return _ExternalCallsOnly(cap)
         if isinstance(cap, DynamicCapability):
+            # Copy, then rebuild the toolset from the filtered factory: the original's `DynamicToolset` is
+            # bound to the original instance, so sharing it would strip approvals from the wrong agent.
+            # `__post_init__` is currently the only place that toolset is built, with no other side effects.
             rebuilt = copy.copy(cap)
-            object.__setattr__(rebuilt, 'capability_func', _filter_callable_capability(cap.capability_func))
+            rebuilt.capability_func = _filter_callable_capability(cap.capability_func)
             rebuilt.__post_init__()
             return rebuilt
         return cap
