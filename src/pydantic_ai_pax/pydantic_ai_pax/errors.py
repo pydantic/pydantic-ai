@@ -24,36 +24,22 @@ def _chain(error: BaseException) -> Iterator[BaseException]:
         current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
 
 
-def _connection_message(error: 'ModelConnectionError', message: str, chain: list[BaseException]) -> str:
-    import httpcore
-    import httpcore2
-    import httpx
-    import httpx2
-    from websockets.exceptions import WebSocketException
+def _connection_message(*, error: 'ModelConnectionError', message: str, chain: list[BaseException]) -> str:
+    """Format a connection error with its model, phase and innermost OS/transport cause.
 
-    transport_errors: tuple[type[BaseException], ...] = (
-        OSError,
-        httpx.TransportError,
-        httpx2.TransportError,
-        httpcore.ConnectionNotAvailable,
-        httpcore.NetworkError,
-        httpcore.ProtocolError,
-        httpcore.ProxyError,
-        httpcore.TimeoutException,
-        httpcore.UnsupportedProtocol,
-        httpcore2.ConnectionNotAvailable,
-        httpcore2.NetworkError,
-        httpcore2.ProtocolError,
-        httpcore2.ProxyError,
-        httpcore2.TimeoutException,
-        httpcore2.UnsupportedProtocol,
-        WebSocketException,
-    )
+    Only OS and transport exceptions show their message text, so SDK/provider wrapper text (which may embed
+    credential material) stays hidden; mirrors core's `_TRANSPORT_PHASES` package matching.
+    """
     normalized = ' '.join(message.split())
     causes = [
         text
         for current in chain[1:]
-        if isinstance(current, transport_errors) and (text := ' '.join(str(current).split())) and text not in normalized
+        if (
+            isinstance(current, OSError)
+            or type(current).__module__.partition('.')[0] in {'httpx', 'httpx2', 'httpcore', 'httpcore2', 'websockets'}
+        )
+        and (text := ' '.join(str(current).split()))
+        and text not in normalized
     ]
     detail = ', '.join(part for part in (f'model {error.model_name}', error.phase) if part)
     if causes:
@@ -89,5 +75,5 @@ def error_message(error: BaseException) -> str:
             )
     message = str(error)
     if isinstance(error, ModelConnectionError) and not isinstance(error, ModelHTTPError):
-        return _connection_message(error, message, chain)
+        return _connection_message(error=error, message=message, chain=chain)
     return message
