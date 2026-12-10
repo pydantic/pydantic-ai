@@ -638,16 +638,18 @@ async def test_a_session_reads_skills_from_its_own_repository(tmp_path: Path, mo
         yield {0: DeltaToolCall(name='list_skills', json_args='{}', tool_call_id='c-skills')}
 
     store = SettingsStore(tmp_path / 'config.db')
-    async with open_acp_agent(
+    async with open_acp_router(
         workspace=tmp_path / 'launch' / 'sub',
         model=FunctionModel(stream_function=stream),
         store=store,
         usage_limits=UsageLimits(),
-    ) as adapter:
-        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+    ) as router:
+        async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(tmp_path / 'opened' / 'sub'), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('skills?')])
+            await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='skills?')]
+            )
 
     [answer] = listed
     assert 'opened-skill' in answer
