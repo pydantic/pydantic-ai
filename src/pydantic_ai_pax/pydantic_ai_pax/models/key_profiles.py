@@ -272,6 +272,8 @@ def key_variables(provider: str) -> tuple[str, ...]:
     """The environment variables core reads `provider`'s API key from, in the order it reads them."""
     if provider.startswith('gateway/'):
         return ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY')
+    if provider in hosted.ENDPOINTS:
+        return (hosted.key_variable(provider),)
     return KEY_VARIABLES.get(provider, (f'{provider.upper().replace("-", "_")}_API_KEY',))
 
 

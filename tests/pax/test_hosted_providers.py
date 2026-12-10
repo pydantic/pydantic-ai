@@ -23,6 +23,7 @@ from pydantic_ai_pax.models.model_catalog import catalog, check_installed, runna
 from pydantic_ai_pax.models.model_options import model_options
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import PluginLogin
+from pydantic_ai_pax.runtime.git_command import git_environment
 
 
 @pytest.mark.vcr
@@ -75,6 +76,12 @@ async def test_named_provider_resolves_with_its_own_environment(
     assert key_profiles.supports(provider, profile=None)
     assert {'base_url', 'api_key'} <= model_options(model=f'{provider}:vendor/model').keys()
     check_installed(f'{provider}:vendor/model')
+
+
+@pytest.mark.parametrize(('provider', 'endpoint'), SERVICES)
+def test_commands_do_not_get_the_api_key(provider: str, endpoint: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(f'{provider.upper()}_API_KEY', 'service-key')
+    assert f'{provider.upper()}_API_KEY' not in git_environment()
 
 
 @pytest.mark.parametrize(('provider', 'endpoint'), SERVICES)

@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 InferenceProvider: TypeAlias = 'Provider[object] | OpenAICompatibleProvider'
 """A core provider class, or the named OpenAI-compatible provider these services use."""
 
-# Each link documents the service's base URL and API key. Pax reads the key from `PROVIDER_API_KEY`.
+# Each link documents the service's base URL and API key.
 # OrcaRouter and Synthetic are checked against their docs and model lists only, with no live inference call.
 ENDPOINTS = {
     # https://docs.orcarouter.ai/compatibility/openai-sdk.md
@@ -36,11 +36,16 @@ MODELS = (
 """Starter catalog entries; any model ID can also be added explicitly."""
 
 
+def key_variable(name: str) -> str:
+    """The environment variable `name`'s API key is read from."""
+    return f'{name.upper()}_API_KEY'
+
+
 def provider(name: str, *, api_key: str | None = None, base_url: str | None = None) -> 'OpenAICompatibleProvider':
     """Build a named service without falling back to OpenAI's credentials or endpoint."""
     from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 
-    variable = f'{name.upper()}_API_KEY'
+    variable = key_variable(name)
     key = api_key if api_key is not None else os.environ.get(variable)
     if not key:
         raise UserError(f'Set `{variable}` or connect with `/login {name}`.')
