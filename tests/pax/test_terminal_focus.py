@@ -172,8 +172,9 @@ async def test_resume_of_a_session_live_in_the_browser_shows_it_without_forking(
     await home.close('exit')
 
 
+@pytest.mark.parametrize('busy_fork', [False, True])
 async def test_startup_browser_does_not_fork_after_focusing_another_live_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy_fork: bool
 ) -> None:
     agent = Agent(TestModel())
     desk = Desk(tmp_path, agent=agent)
@@ -187,8 +188,27 @@ async def test_startup_browser_does_not_fork_after_focusing_another_live_session
         ModelResponse([TextPart('saved answer')]),
     ]
     saved = await desk.process.conversations.save(
-        summary=ConversationSummary(workspace=home.session.workspace, title='Saved work'), messages=history
+        summary=ConversationSummary(
+            workspace=home.session.workspace,
+            title='Saved work',
+            outcome='running' if busy_fork else 'ready',
+            run_id='live' if busy_fork else None,
+            owner_pid=os.getpid() if busy_fork else None,
+        ),
+        messages=history,
     )
+
+    target = (
+        await desk.process.conversations.save(
+            summary=ConversationSummary(
+                workspace=home.session.workspace, title='Saved work (fork)', forked_from=saved.id
+            ),
+            messages=history,
+        )
+        if busy_fork
+        else saved
+    )
+    before = await desk.process.conversations.get(conversation_id=saved.id)
 
     def pick_saved(browser: SessionBrowser) -> str:
         return saved.id
@@ -197,7 +217,7 @@ async def test_startup_browser_does_not_fork_after_focusing_another_live_session
     try:
         with capture_run_messages() as requests:
             async with desk.live.serving():
-                opened = await desk.live.open(saved.id)
+                opened = await desk.live.open(target.id)
                 other = desk.runtimes[opened.id]
                 assert await home.sessions.start(resume='', fork=True) == ''
                 assert desk.terminal.shown is other
@@ -205,9 +225,10 @@ async def test_startup_browser_does_not_fork_after_focusing_another_live_session
                 assert home.session.messages == own_history
                 assert not home.sessions.chosen
                 assert 'Showing session' not in desk.shown()
-                assert other.session.conversation_id == saved.id
+                assert other.session.conversation_id == target.id
                 assert other.session.messages == history
-                assert [entry.id for entry in await desk.process.conversations.listing()] == [saved.id]
+                assert await desk.process.conversations.get(conversation_id=saved.id) == before
+                assert {entry.id for entry in await desk.process.conversations.listing()} == {saved.id, target.id}
                 assert requests == []
     finally:
         await home.close('exit')
