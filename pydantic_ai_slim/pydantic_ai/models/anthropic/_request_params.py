@@ -126,6 +126,8 @@ _LEGACY_DEFAULT_MAX_TOKENS = 4096
 _MIN_TOKENS_AFTER_THINKING_BUDGET = 4096
 """The room the default `max_tokens` leaves beyond an extended thinking `budget_tokens`."""
 
+# The minimum, `max_tokens > budget_tokens`, and the interleaved thinking exception to it:
+# https://platform.claude.com/docs/en/build-with-claude/extended-thinking#budget-rules-and-tuning
 _MIN_THINKING_BUDGET = 1024
 """The smallest extended thinking `budget_tokens` Anthropic accepts."""
 

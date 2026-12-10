@@ -1221,6 +1221,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 ),
             )
         if 'anthropic_fits_thinking_budget_to_max_tokens' not in profile:
+            # The rejection of `max_tokens <= budget_tokens` was reproduced on the Claude API, directly and through
+            # the gateway, and not on the other clients: https://platform.claude.com/docs/en/build-with-claude/extended-thinking
             profile = merge_profile(
                 profile,
                 AnthropicModelProfile(
