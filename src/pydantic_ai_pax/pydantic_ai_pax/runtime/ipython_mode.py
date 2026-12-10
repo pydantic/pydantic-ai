@@ -153,7 +153,7 @@ class SessionIPythonKernel:
 
     def restarted(self, ctx: RunContext[object]) -> bool:
         """Whether `ctx.messages` contains `run_code` calls that never ran in this kernel."""
-        return self.keeps(ctx) and _has_unrun_code(ctx.messages, self._ran_call_ids)
+        return _has_unrun_code(ctx.messages, self._ran_call_ids)
 
     async def kernel_for(self, ctx: RunContext[object], *, cwd: str | None) -> IPythonKernel | None:
         """The shared session kernel for the session's own run, or `None` for sub-agents and forks."""
@@ -273,12 +273,28 @@ class IPythonExecution(AbstractCapability[AgentDepsT]):
     """Fold `FOLDED_CODE_TOOLS` into `IPythonCodeMode` and provide IPython code-mode instructions."""
 
     session_kernel: SessionIPythonKernel | None = None
+    _run_call_ids: set[str | None] = field(default_factory=set[str | None], init=False, repr=False, compare=False)
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        return replace(self)
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        if call.tool_name == 'run_code':
+            self._run_call_ids.add(call.tool_call_id)
+        return args
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str]:
         def describe(ctx: RunContext[AgentDepsT]) -> str:
-            keeps_state = self.session_kernel is not None and self.session_kernel.keeps(ctx)
-            restarted = self.session_kernel is not None and self.session_kernel.restarted(ctx)
-            return ipython_guidance(keeps_state=keeps_state, restarted=restarted)
+            if self.session_kernel is not None and self.session_kernel.keeps(ctx):
+                return ipython_guidance(keeps_state=True, restarted=self.session_kernel.restarted(ctx))
+            return ipython_guidance(keeps_state=False, restarted=_has_unrun_code(ctx.messages, self._run_call_ids))
 
         return describe
 

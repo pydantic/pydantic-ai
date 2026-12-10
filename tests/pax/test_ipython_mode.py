@@ -51,6 +51,7 @@ from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 from tests.conftest import try_import
 
 with try_import() as ipython_imports_successful:
+    from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode, IPythonKernel
     from pydantic_ai_pax.runtime.ipython_mode import (
         IPythonExecution,
         SessionIPythonKernel,
@@ -64,12 +65,47 @@ requires_ipython = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(scope='module')
+def anyio_backend() -> str:
+    """Module-scoped so `shared_kernel` can run once per module."""
+    return 'asyncio'
+
+
 @pytest.fixture(scope='module', autouse=True)
 def ipython_dir(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
     """Isolate IPython history SQLite files from other workers and the user's home directory."""
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setenv('IPYTHONDIR', str(tmp_path_factory.mktemp('ipython')))
         yield
+
+
+@pytest.fixture(scope='module')
+async def shared_kernel() -> AsyncIterator[IPythonKernel]:
+    """One IPython kernel shared by tests that do not check kernel process lifecycle."""
+    async with IPythonKernel() as kernel:
+        yield kernel
+
+
+@pytest.fixture
+async def use_shared_kernel(
+    shared_kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[IPythonKernel]:
+    """Route `ipython_mode.IPythonKernel(...)` to the module-scoped kernel and reset its namespace per test."""
+
+    async def reset_namespace() -> None:
+        agent = Agent(
+            _ScriptedRunner({'reset': ['%reset -f']}).model(),
+            capabilities=[IPythonCodeMode(kernel=shared_kernel)],
+        )
+        await agent.run('reset')
+
+    def reuse_kernel(**_kwargs: object) -> IPythonKernel:
+        return shared_kernel
+
+    monkeypatch.setattr(shared_kernel, 'shutdown', reset_namespace)
+    monkeypatch.setattr('pydantic_ai_pax.runtime.ipython_mode.IPythonKernel', reuse_kernel)
+    await reset_namespace()
+    yield shared_kernel
 
 
 def _assert_process_gone(pid: int) -> None:
@@ -112,6 +148,7 @@ class _ScriptedRunner:
         self.calls_by_prompt = calls_by_prompt
         self.results: list[object] = []
         self.instructions: list[str] = []
+        self.step_instructions_by_prompt: dict[str, list[str]] = {}
         self.tool_names: list[list[str]] = []
         self.run_code_descriptions: list[str] = []
         self._active_prompt: str | None = None
@@ -133,6 +170,7 @@ class _ScriptedRunner:
         elif isinstance(part, ToolReturnPart):
             self.results.append(part.content)
         assert self._active_prompt is not None
+        self.step_instructions_by_prompt.setdefault(self._active_prompt, []).append(info.instructions or '')
         calls = self.calls_by_prompt[self._active_prompt]
         if self._step < len(calls):
             item = calls[self._step]
@@ -319,10 +357,9 @@ class TestIPythonCodeModeBehavior:
     @pytest.mark.moves_cache_prefix(
         reason='resuming a conversation on a fresh IPython kernel adds a restart notice to instructions'
     )
-    @pytest.mark.subprocess(
-        reason='starts real IPython kernels across a resumed session to verify restart instructions'
-    )
-    async def test_resumed_session_with_prior_run_code_warns_model_kernel_was_restarted(self, tmp_path: Path) -> None:
+    async def test_resumed_session_with_prior_run_code_warns_model_kernel_was_restarted(
+        self, tmp_path: Path, use_shared_kernel: IPythonKernel
+    ) -> None:
         first_script = _ScriptedRunner({'turn-1': ['x = 41', 'x + 1']})
         first_shell = _make_shell(
             tmp_path, Agent(first_script.model()), code_mode=True, backend='ipython', permissions='full'
@@ -335,7 +372,7 @@ class TestIPythonCodeModeBehavior:
         finally:
             await first_shell.close('exit')
 
-        resumed_script = _ScriptedRunner({'turn-2': ['y = 10\ny'], 'turn-3': ['y + 1']})
+        resumed_script = _ScriptedRunner({'turn-2': ['y = 10\n("x" in globals(), y)'], 'turn-3': ['y + 1']})
         resumed_shell = _make_shell(
             tmp_path, Agent(resumed_script.model()), code_mode=True, backend='ipython', permissions='full'
         )
@@ -343,7 +380,7 @@ class TestIPythonCodeModeBehavior:
             await resumed_shell.sessions.start(resume=conversation_id)
             await resumed_shell.run_turn(TurnStart(text='turn-2'), headless=True)
             await resumed_shell.run_turn(TurnStart(text='turn-3'), headless=True)
-            assert resumed_script.results == [10, 11]
+            assert resumed_script.results == [[False, 10], 11]
             notice = (
                 'The kernel was restarted; names defined by earlier `run_code` calls in this conversation '
                 'are gone, so re-run what you need.'
@@ -354,9 +391,57 @@ class TestIPythonCodeModeBehavior:
         finally:
             await resumed_shell.close('exit')
 
+    @pytest.mark.moves_cache_prefix(
+        reason='a follow-up turn in a fork starts a fresh per-run kernel and adds the restart notice'
+    )
+    async def test_fork_after_run_code_warns_model_kernel_was_restarted(
+        self, tmp_path: Path, use_shared_kernel: IPythonKernel
+    ) -> None:
+        notice = (
+            'The kernel was restarted; names defined by earlier `run_code` calls in this conversation '
+            'are gone, so re-run what you need.'
+        )
+        script = _ScriptedRunner(
+            {
+                'parent': ['x = 41'],
+                'child': ['y = 10', 'y + 1'],
+                'fork-1': ['a = 1', 'a + 1'],
+                'fork-2': ['b = 2'],
+            }
+        )
+        shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
+        try:
+            await shell.run_turn(TurnStart(text='parent'), headless=True)
+            assert all(notice not in inst for inst in script.step_instructions_by_prompt['parent'])
+
+            await shell.commands.execute_async('/fork child')
+            await shell.forks.records[0].task
+            assert shell.forks.records[0].status == 'done'
+            child_steps = script.step_instructions_by_prompt['child']
+            assert len(child_steps) == 3
+            assert all('within this run' in inst and notice in inst for inst in child_steps)
+            assert len(set(child_steps)) == 1
+
+            # A fork with no prior `run_code` stays un-warned across steps in turn 1, then warns on turn 2.
+            fresh_fork = await shell.fork_session(None, [])
+            await fresh_fork.prompt('fork-1')
+            fork1_steps = script.step_instructions_by_prompt['fork-1']
+            assert len(fork1_steps) == 3
+            assert all('within this run' in inst and notice not in inst for inst in fork1_steps)
+            assert len(set(fork1_steps)) == 1
+
+            await fresh_fork.prompt('fork-2')
+            fork2_steps = script.step_instructions_by_prompt['fork-2']
+            assert len(fork2_steps) == 2
+            assert all('within this run' in inst and notice in inst for inst in fork2_steps)
+            assert len(set(fork2_steps)) == 1
+        finally:
+            await shell.close('exit')
+
     @pytest.mark.moves_cache_prefix(reason='compacting history rewrites earlier messages while the kernel stays live')
-    @pytest.mark.subprocess(reason='starts a real IPython kernel to verify compaction keeps restarted() false')
-    async def test_compacting_history_while_kernel_is_live_does_not_claim_restart(self, tmp_path: Path) -> None:
+    async def test_compacting_history_while_kernel_is_live_does_not_claim_restart(
+        self, tmp_path: Path, use_shared_kernel: IPythonKernel
+    ) -> None:
         # Seed prior conversation turns with no `run_code` calls before the kernel runs its first cell.
         prior_messages: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('earlier 1')]),
@@ -427,8 +512,9 @@ class TestIPythonCodeModeBehavior:
         finally:
             await shell.close('exit')
 
-    @pytest.mark.subprocess(reason='starts a real IPython kernel process to verify tool folding and nested call events')
-    async def test_fold_rules_sync_tools_and_sandbox_call_display(self, tmp_path: Path) -> None:
+    async def test_fold_rules_sync_tools_and_sandbox_call_display(
+        self, tmp_path: Path, use_shared_kernel: IPythonKernel
+    ) -> None:
         (tmp_path / 'note.txt').write_text('hello from ipython\n')
 
         def run_workflow(script: str) -> str:
@@ -534,8 +620,9 @@ class TestIPythonCodeModeBehavior:
         finally:
             await shell.close('exit')
 
-    @pytest.mark.subprocess(reason='starts a real IPython kernel to verify mid-turn permission downgrade stops cell 2')
-    async def test_mid_turn_permission_downgrade_blocks_next_run_code_call(self, tmp_path: Path) -> None:
+    async def test_mid_turn_permission_downgrade_blocks_next_run_code_call(
+        self, tmp_path: Path, use_shared_kernel: IPythonKernel
+    ) -> None:
         script = _ScriptedRunner({'go': ['x = 41\nx', 'x = 99\nx']})
         shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
 
