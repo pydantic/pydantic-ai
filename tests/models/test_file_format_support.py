@@ -50,6 +50,7 @@ from .test_multimodal_tool_returns import (
 )
 
 with try_import():
+    from google.genai import __version__ as google_genai_version
     from google.genai.types import HttpRetryOptions
 
     from pydantic_ai.providers.bedrock import BedrockProvider
@@ -250,13 +251,14 @@ def _updates_results(request: pytest.FixtureRequest) -> bool:
 
 @pytest.fixture
 def probe_vertex_provider(vertex_provider: GoogleCloudProvider | None) -> GoogleCloudProvider | None:  # noqa: F811
-    """`vertex_provider` with the four attempts per request the recordings were made with.
+    """`vertex_provider` making the four attempts per request the recordings were made with.
 
-    `google-genai` 3 makes five attempts by default where 2 made four, so on a recorded 500 a replay would read past
-    it into the next file's recording. Pinning the attempts keeps replay independent of the SDK default.
+    The recordings come from `google-genai` 2, whose default is four attempts. Version 3 defaults to five, so on a
+    recorded 500 a replay would read past it into the next file's recording. Version 2 doesn't replay them with
+    `attempts=4` set, so it keeps its default.
     """
-    if vertex_provider is None:
-        return None
+    if vertex_provider is None or int(google_genai_version.split('.')[0]) < 3:
+        return vertex_provider
     return GoogleCloudProvider(
         project=os.getenv('GOOGLE_CLOUD_PROJECT', os.getenv('GOOGLE_PROJECT')) or 'pydantic-ai',
         location=os.getenv('GOOGLE_LOCATION', 'global'),
