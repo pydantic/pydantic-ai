@@ -96,6 +96,8 @@ Keyword arguments interact with spec fields as follows:
 * **`model_settings`** — merged additively: keyword argument settings override matching spec settings.
 * **`output_type`** — takes precedence over `output_schema` from the spec.
 
+Both methods construct the class they're called on, so calling one on an `Agent` subclass returns that subclass.
+
 The spec may omit `model`; it can instead be supplied to `Agent.from_spec` or when running the agent.
 
 When `deps_type` is passed, [template strings](#template-strings) in the spec's `instructions`, `description`, and capability arguments are compiled and validated against the deps type at construction time.

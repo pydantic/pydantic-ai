@@ -1490,6 +1490,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """Construct an Agent from a spec dict or `AgentSpec`.
 
         This allows defining agents declaratively in YAML/JSON/dict form.
+        It constructs the class it's called on, so a subclass gets an instance of itself.
         Keyword arguments supplement the spec: scalar spec fields (like `name`,
         `retries`) are used as defaults that explicit arguments override, while
         `capabilities` from both sources are merged.
@@ -1556,7 +1557,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             model_from_spec(validated_spec.model, custom_provider_types) if validated_spec.model is not None else None
         )
 
-        agent = Agent(
+        agent = cls(
             model=effective_model,
             output_type=effective_output_type,
             instructions=merged_instructions or None,
@@ -1734,7 +1735,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """Construct an Agent from a YAML or JSON spec file.
 
         This is a convenience method equivalent to
-        `Agent.from_spec(AgentSpec.from_file(path), ...)`.
+        `Agent.from_spec(AgentSpec.from_file(path), ...)`. Like `from_spec`, it constructs the class it's called on.
 
         The file format is inferred from the extension (`.yaml`/`.yml` or `.json`)
         unless overridden with the `fmt` argument.
