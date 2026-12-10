@@ -212,6 +212,30 @@ def test_another_publisher_cannot_shadow_a_pinned_failure():
     assert "ignored 'check' results from another publisher than the one the ruleset names" in result['notes']
 
 
+def test_a_queued_rerun_replaces_the_success_it_reruns():
+    queued = check('check', started='') | {'status': 'QUEUED', 'conclusion': None, 'startedAt': None}
+    result = pr_readiness.evaluate(snap(contexts=[*CONTEXTS, queued]), {})
+    assert checks(result) == ['required_checks']
+    assert "required check 'check' is QUEUED" in result['blocking'][0]['detail']
+
+
+def test_the_dispositions_gate_keeps_its_own_pin():
+    # The ruleset pins the dispositions gate but no longer requires the douwebot gate: another publisher's
+    # same-named success still can't shadow it.
+    required = {pr_readiness.DISPOSITIONS: GATES, 'check': ACTIONS}
+    contexts = [check('check'), status(pr_readiness.DISPOSITIONS, creator=bot('impostor')), review_checks()]
+    result = pr_readiness.evaluate(snap(contexts=contexts, required=required), {})
+    assert set(checks(result)) == {'required_checks', 'dispositions'}
+
+
+def test_a_status_pinned_to_an_unlisted_app_fails_closed():
+    required = {'Gate: clean douwebot approval': GATES, 'check': ACTIONS, 'new gate': 42}
+    contexts = [*CONTEXTS, status('new gate', creator=bot('some-app'))]
+    result = pr_readiness.evaluate(snap(contexts=contexts, required=required), {})
+    assert checks(result) == ['required_checks']
+    assert any(note.startswith("ignored 'new gate' results") for note in result['notes'])
+
+
 def test_an_unfinished_review_checks_run_is_a_note_not_a_blocker():
     # It isn't required and can be down for days; its findings block through threads and the dispositions gate.
     for contexts, note in [
@@ -249,10 +273,20 @@ def test_a_human_request_for_changes_blocks_until_their_later_approval():
     assert (
         pr_readiness.evaluate(snap(reviews=[*reviews, approves]), acks(snap(reviews=reviews), 2))['verdict'] == 'READY'
     )
-    # A bot asking for changes is douwebot's or a finding's business, not a human's.
+
+
+def test_a_bot_request_for_changes_blocks_until_dismissed_or_superseded():
     bot_asks = review(4, bot('veria-ai'), 'CHANGES_REQUESTED', 'Medium: x')
     with_bot = snap(reviews=[*snap()['reviews'], bot_asks])
-    assert 'human_changes' not in checks(pr_readiness.evaluate(with_bot, acks(with_bot, 4)))
+    result = pr_readiness.evaluate(with_bot, acks(with_bot, 4))
+    assert checks(result) == ['bot_changes']
+    assert 'dismiss-addressed-bot-review' in result['blocking'][0]['detail']
+    dismissed = snap(reviews=[*snap()['reviews'], bot_asks | {'state': 'DISMISSED'}])
+    assert pr_readiness.evaluate(dismissed, acks(dismissed, 4))['verdict'] == 'READY'
+    # The douwebot account's earlier request is superseded by its later approval, as in GitHub's review decision.
+    earlier = review(5, bot('github-actions'), 'CHANGES_REQUESTED', 'High: y', when='2026-12-08T10:00:00Z')
+    superseded = snap(reviews=[earlier, *snap()['reviews']])
+    assert pr_readiness.evaluate(superseded, acks(superseded, 1, 5))['verdict'] == 'READY'
 
 
 def test_review_bodies_and_comments_must_be_acknowledged_once_read():

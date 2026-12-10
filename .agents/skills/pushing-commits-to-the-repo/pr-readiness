@@ -18,7 +18,8 @@ The verdict follows the merge bar in `SKILL.md`:
 - `Gate: review findings dispositioned` passes, published by the review-gates app;
 - douwebot has approved the current head, with a receipt from a successful PR Bots run for that head,
   and is not running;
-- exactly one size label, no `needs-*` label, no unresolved thread, no human CHANGES_REQUESTED;
+- exactly one size label, no `needs-*` label, no unresolved thread, no reviewer (bot or human)
+  whose latest decision is CHANGES_REQUESTED;
 - every review body and top-level comment with content has been read and acknowledged with `ack`.
 
 Acknowledgements are local, in `$XDG_STATE_HOME/pr-readiness/` (default `~/.local/state`), keyed by
@@ -52,8 +53,12 @@ MAX_BODY = 65_536
 DOUWEBOT_ACCOUNT = 'github-actions'
 DOUWEBOT_WORKFLOW = '.github/workflows/bots.yml'
 REVIEW_CHECKS = 'PR Review Checks'
+DISMISS_HELPER = 'dismiss-addressed-bot-review'
+# Far in the future, so a check run that is queued but not started sorts as the newest run of its name.
+NOT_STARTED = '9999-12-31T23:59:59Z'
 # The apps a ruleset pins required checks to, by id. GitHub reports a commit status's creator by login only, and
 # an app that isn't public can't be looked up by login, so a pinned status context is matched through this table.
+# Add an app here when the ruleset pins a status to it: until then its statuses are ignored, so the check blocks.
 STATUS_APPS: dict[int, str] = {6050624: 'pydantic-ai-review-gates', 15368: 'github-actions'}
 # The conclusions GitHub counts as passing for a required check: a job skipped by `if:` still satisfies the rule.
 PASSING = frozenset({'SUCCESS', 'NEUTRAL', 'SKIPPED'})
@@ -249,7 +254,8 @@ def latest_contexts(
     ignored: list[str] = []
     for context in contexts:
         if context['__typename'] == 'CheckRun':
-            key, when = context['name'], context.get('startedAt') or ''
+            # A queued run hasn't started yet, but it is the newest: GitHub shows it pending, not the run it replaces.
+            key, when = context['name'], context.get('startedAt') or NOT_STARTED
             state = context['conclusion'] or context['status']
             url = context.get('detailsUrl') or ''
             trusted = ((context.get('checkSuite') or {}).get('app') or {}).get('databaseId') == publishers.get(key)
@@ -257,9 +263,12 @@ def latest_contexts(
             key, when = context['context'], context.get('createdAt') or ''
             state, url = context['state'], context.get('targetUrl') or ''
             creator = context.get('creator') or {}
+            # A pinned app missing from `STATUS_APPS` fails closed: none of its statuses count until it's added.
             expected_login = STATUS_APPS.get(publishers.get(key) or 0)
-            trusted = creator.get('__typename') == 'Bot' and (
-                expected_login is None or creator.get('login') == expected_login
+            trusted = (
+                creator.get('__typename') == 'Bot'
+                and expected_login is not None
+                and creator.get('login') == expected_login
             )
         if publishers.get(key) is not None and not trusted:
             ignored.append(key)
@@ -348,7 +357,8 @@ def evaluate(snap: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
     if pull['baseRefName'] != snap['default_branch']:
         block('base', f'base is {pull["baseRefName"]}, not {snap["default_branch"]}')
 
-    gates_app = snap['required'].get('Gate: clean douwebot approval')
+    # The dispositions gate keeps its own pin when the ruleset has one, else borrows the douwebot gate's publisher.
+    gates_app = snap['required'].get(DISPOSITIONS, snap['required'].get('Gate: clean douwebot approval'))
     contexts, ignored = latest_contexts(snap['contexts'], {**snap['required'], DISPOSITIONS: gates_app})
     for name in sorted(set(ignored)):
         result['notes'].append(f'ignored {name!r} results from another publisher than the one the ruleset names')
@@ -414,14 +424,21 @@ def evaluate(snap: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
         comment = (thread['comments']['nodes'] or [{}])[0]
         block('threads', f'unresolved thread by {login(comment)} on {thread["path"]}', comment.get('url', ''))
 
-    humans: dict[str, dict[str, Any]] = {}
+    # Each reviewer's latest decision counts, bots included, as in GitHub's `reviewDecision`: a later douwebot
+    # approval supersedes the same account's earlier request, but another bot's request stands until dismissed.
+    decisions: dict[tuple[str, bool], dict[str, Any]] = {}
     for review in snap['reviews']:
-        author = login(review)
-        if review['state'] in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED') and not is_bot(review):
-            if author not in humans or (review['submittedAt'] or '') >= (humans[author]['submittedAt'] or ''):
-                humans[author] = review
-    for author, review in sorted(humans.items()):
-        if review['state'] == 'CHANGES_REQUESTED':
+        key = (login(review), is_bot(review))
+        if review['state'] in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'):
+            if key not in decisions or (review['submittedAt'] or '') >= (decisions[key]['submittedAt'] or ''):
+                decisions[key] = review
+    for (author, bot), review in sorted(decisions.items()):
+        if review['state'] != 'CHANGES_REQUESTED':
+            continue
+        if bot:
+            detail = f'{author} requests changes: once every finding is handled, dismiss it with `{DISMISS_HELPER}`'
+            block('bot_changes', detail, review['url'])
+        else:
             block('human_changes', f'{author} requests changes', review['url'])
 
     # Your own replies are not findings for you to read.
