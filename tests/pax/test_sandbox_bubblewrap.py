@@ -16,13 +16,13 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, LocalWorkspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
-from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins import sandbox
@@ -157,18 +157,41 @@ async def test_an_agent_from_pax_agent_has_its_own_folder_wrapped(folder: Path, 
     assert bwrap_log.exists()
 
 
+@pytest.mark.parametrize('grouped', [False, True])
+async def test_an_agent_that_sandboxes_its_own_workspace_keeps_its_sandbox(
+    folder: Path, bwrap_log: Path, grouped: bool
+) -> None:
+    """Bubblewrap leaves the agent's own wrapper as it is, grouped or not, rather than wrap or promote its workspace."""
+    probe = Probe()
+    own = LocalWorkspace[None](folder)
+    sandboxed = BubblewrappedWorkspace[None](CombinedCapability([own]) if grouped else own, network=False)
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[sandboxed])
+    loaded = load(folder, {'bubblewrap': True})
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=folder)
+    session.agent_folder = folder
+    loaded.host.conversation = session
+    await session.prompt('go')
+    assert probe.layers == [[BubblewrapWorkspace, LocalWorkspaceBackend]]
+    assert '--unshare-net' in bwrap_log.read_text(encoding='utf-8').splitlines()
+
+
 @pytest.mark.parametrize(
     ('on', 'at_folder', 'unwrapped'), [(True, True, False), (False, True, True), (True, False, True)]
 )
 def test_the_footer_of_an_agent_from_pax_agent(
     folder: Path, tmp_path: Path, on: bool, at_folder: bool, unwrapped: bool
 ) -> None:
-    """Bubblewrap reaches only the agent's workspace at the folder it came from; one elsewhere runs unwrapped."""
+    """Bubblewrap reaches only the agent's workspace at the folder it came from; one elsewhere runs unwrapped.
+
+    Not a VCR test: pure footer decision logic, with no model request.
+    """
     own = LocalWorkspace[None](folder if at_folder else tmp_path)
-    configured = [own, *load(folder, {'bubblewrap': on}).capabilities]
-    assert runs_unwrapped(configured, [], agent_folder=folder) is unwrapped
-    # An agent with no workspace runs no commands.
-    assert not runs_unwrapped(configured[1:], [], agent_folder=folder)
+    plugins = load(folder, {'bubblewrap': on}).capabilities
+    assert runs_unwrapped([own, *plugins], [], agent_folder=folder) is unwrapped
+    # An agent with no workspace runs no commands, and one that sandboxes its own, grouped or not, runs sandboxed.
+    assert not runs_unwrapped(plugins, [], agent_folder=folder)
+    for sandboxed in (BubblewrappedWorkspace[None](own), BubblewrappedWorkspace[None](CombinedCapability([own]))):
+        assert not runs_unwrapped([sandboxed, *plugins], [], agent_folder=folder)
 
 
 async def test_off_by_default(folder: Path, bwrap_log: Path) -> None:

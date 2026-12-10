@@ -375,12 +375,13 @@ def runs_unwrapped(
 
     True when Pax attaches the directory and nothing wraps it, and when only a capability function might
     supply the workspace instead, since what it supplies is known only once the run starts. With `agent_folder`
-    (`--agent`), Pax attaches nothing: true when the agent keeps a `LocalWorkspace` that `agent_workspaces` leaves bare.
+    (`--agent`), Pax attaches nothing: true when the agent keeps a bare `LocalWorkspace` that `agent_workspaces`
+    leaves bare too.
     """
     if agent_folder is not None:
         at_folder = _workspaces_at(configured, agent_folder) if _local_wrappers(configured) else []
-        wrapped = {id(capability) for capability in at_folder}
-        return any(id(registered) not in wrapped for registered, _ in registered_local_workspaces(configured))
+        wrapped = {id(workspace) for workspace in at_folder}
+        return any(id(workspace) not in wrapped for workspace in _bare_local_workspaces(configured))
     return not _supplies_workspace(configured, include_dynamic=False, messages=messages) and not _local_wrappers(
         configured
     )
@@ -765,12 +766,29 @@ def agent_workspaces(configured: Sequence[AgentCapability[DepsT]], folder: Path)
     return [_wrapped(capability, wrappers) for capability in _workspaces_at(configured, folder)]
 
 
-def _workspaces_at(configured: Sequence[AgentCapability[DepsT]], folder: Path) -> list[AbstractCapability[DepsT]]:
-    """The capabilities registered for the `LocalWorkspace`s rooted at `folder`, with an `id` a run-level one replaces."""
+def _workspaces_at(configured: Sequence[AgentCapability[DepsT]], folder: Path) -> list[LocalWorkspace[DepsT]]:
+    """The agent's bare `LocalWorkspace`s rooted at `folder`, with an `id` a run-level one replaces."""
     return [
-        registered
-        for registered, workspace in registered_local_workspaces(configured)
-        if registered.id is not None and Path(os.path.normpath(workspace.working_dir)) == folder
+        workspace
+        for workspace in _bare_local_workspaces(configured)
+        if workspace.id is not None and Path(os.path.normpath(workspace.working_dir)) == folder
+    ]
+
+
+def _bare_local_workspaces(configured: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
+    """The `LocalWorkspace`s registered as themselves, inside no wrapper: the agent sandboxed the rest its own way."""
+    registered: list[AbstractCapability[DepsT]] = []
+    for capability in configured:
+        if isinstance(capability, AbstractCapability):
+            capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
+    enclosed: set[int] = set()
+    for capability in registered:
+        if isinstance(capability, WrapperCapability):
+            capability.wrapped.apply(lambda inner: enclosed.add(id(inner)))
+    return [
+        workspace
+        for registered_as, workspace in registered_local_workspaces(configured)
+        if registered_as is workspace and id(workspace) not in enclosed
     ]
 
 
