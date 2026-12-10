@@ -47,7 +47,7 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
 )
 from pydantic_ai.common_tools.web_fetch import WebFetchLocalTool, web_fetch_tool
-from pydantic_ai.durable_exec import DurableRunContext
+from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     ImageUrl,
@@ -897,8 +897,6 @@ class TestEgressConstruction:
 
     def test_durable_run_context_fails_closed_when_worker_lacks_matching_egress(self) -> None:
         """`DurableRunContext.restore` rejects an activity whose worker agent lacks or disagrees with the workflow's `Egress`."""
-        from pydantic_ai.durable_exec import DurabilityEngineSpec
-
         spec = DurabilityEngineSpec(
             engine_name='Temporal',
             durable_unit_noun='activity',
