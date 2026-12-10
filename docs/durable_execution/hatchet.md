@@ -107,6 +107,8 @@ A [`Model`][pydantic_ai.models.Model] instance can't be serialized into a task. 
 
 `durable=False` on an async function tool runs it in the durable task itself instead of a child task; see [Running a tool outside the durable unit](./overview.md#running-a-tool-outside-the-durable-unit). A tool's `'hatchet'` metadata can also be `False` for the same effect.
 
+[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] raises a [`UserError`][pydantic_ai.exceptions.UserError] in the durable task, including in such a tool or a capability hook, until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500) lands: Hatchet identifies each recorded child task by the order it starts in, so on a replay work running alongside the run could start its child tasks in a different order and read the recorded result of another one. See [Work that outlives a step](../capabilities/custom.md#in-flight-work).
+
 ### Parallel Tool Calls
 
 Tool calls still run in parallel in a durable task, but their events are emitted in call order once they've all finished, as a replay gets their results back in another order than they finished in. Run the agent in [`parallel_tool_call_execution_mode('sequential')`][pydantic_ai.agent.AbstractAgent.parallel_tool_call_execution_mode] to run them one at a time instead.

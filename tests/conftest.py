@@ -46,7 +46,7 @@ from pydantic_ai import (
     ImageGenerator,
 )
 from pydantic_ai._cache_health import ConversationCacheMarkStore
-from pydantic_ai.capabilities import instrumentation as instrumentation_capability
+from pydantic_ai.capabilities import Instrumentation, instrumentation as instrumentation_capability
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     DocumentUrl,
@@ -71,6 +71,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.native_tools import NATIVE_TOOL_TYPES, AbstractNativeTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.toolsets import AbstractToolset
@@ -624,9 +625,12 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
         'pydantic_ai_harness/_monty_exec.py',
         ('get_session', 'call_monty', '_enter_monty', '_release_monty'),
     ),
-    # `/sandbox local smol` looks for the `smolvm` CLI in the `PATH` directories, a few stats, to say what to install when
-    # the user runs `/sandbox local` or `/sandbox local smol`, or a run reopens its VM.
+    # `/workspace local smol` looks for the `smolvm` CLI in the `PATH` directories, a few stats, to say what to install when
+    # the user runs `/workspace local` or `/workspace local smol`, or a run reopens its VM.
     *((func, 'pydantic_ai_harness/_smolvm_cli.py', 'find_cli') for func in ('os.stat', 'os.access')),
+    # `/workspace kubernetes` on Windows stats one file, `kubectl.exe` in Pax's working directory, when it asks whether
+    # the provider can start, including from the sync open of a resumed conversation's sandbox.
+    ('os.stat', 'pydantic_ai_pax/runtime/processes.py', 'working_directory_program'),
     # Capabilities resolve their executables, and clients their package versions, once when they're built.
     *(
         (func, f'pydantic_ai_harness/docker_container/{module}', constructor)
@@ -835,7 +839,7 @@ BLOCKBUSTER_LIBRARY_SETUP: tuple[tuple[str, str], ...] = (
     # files synchronously (its exec credential plugins run as asyncio subprocesses and stay covered).
     ('k8s_agent_sandbox/async_k8s_helper.py', '_ensure_initialized'),
     # Render's SDK reads its own package metadata for the User-Agent of each client it builds. Pax's
-    # `/sandbox render` builds one in its synchronous `reopen`, which cannot offload it, so that the key
+    # `/workspace render` builds one in its synchronous `reopen`, which cannot offload it, so that the key
     # can come from `/keys`.
     ('render/version.py', 'get_version'),
     # MCP SDK v2 imports `jsonschema` on its first tool-result validation, which happens inside a call
@@ -1011,6 +1015,28 @@ def try_import() -> Generator[Callable[[], bool]]:
         pass
     else:
         import_success = True
+
+
+with try_import():
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+Instrumented: TypeAlias = 'Callable[[bool], tuple[Instrumentation, InMemorySpanExporter]]'
+"""The `instrumented` fixture: builds an `Instrumentation` and the exporter its spans go to, by `include_content`."""
+
+
+@pytest.fixture
+def instrumented() -> Instrumented:
+    def factory(include_content: bool) -> tuple[Instrumentation, InMemorySpanExporter]:
+        exporter = InMemorySpanExporter()
+        tracer_provider = TracerProvider()
+        tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+        return Instrumentation(
+            settings=InstrumentationSettings(tracer_provider=tracer_provider, include_content=include_content)
+        ), exporter
+
+    return factory
 
 
 @pytest.fixture(scope='session', autouse=True)

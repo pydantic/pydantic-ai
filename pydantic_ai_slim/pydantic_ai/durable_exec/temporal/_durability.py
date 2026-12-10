@@ -24,6 +24,7 @@ from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrde
 from pydantic_ai.durable_exec._base import (
     CHILD_WORKFLOW_USAGE_PATCH,
     MODEL_RESPONSE_STREAM_EVENT_TYPES,
+    REFUSE_OUTPUT_WHILE_PENDING_PATCH,
     REJECTED_EVENT_DISPATCH_PATCH,
     RUN_STREAM_DEFERRED_HANDLERS_PATCH,
     BaseDurabilityCapability,
@@ -113,6 +114,9 @@ _MAX_DELIVERY_ROUNDS = 100
 
 _RECORD_WRAPPER_TOOLSET_LEAVES_PATCH = 'pydantic_ai:record_wrapper_toolset_leaves'
 """`workflow.patched()` ID marking histories in which a capability's `get_wrapper_toolset` leaves ran in activities."""
+
+_REPLAY_STABLE_WORKSPACE_TOKEN_PATCH = 'pydantic_ai:replay_stable_workspace_token'
+"""`workflow.patched()` ID marking histories in which an `ensure` that may create an environment drew its create token."""
 
 _BATCHED_EVENT_DISPATCH_PATCH = 'pydantic_ai:batched_event_dispatch'
 """`workflow.patched()` ID marking histories in which tool call events that became ready together share one event-handler activity."""
@@ -659,6 +663,14 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
             return None
         return f'{workflow.info().run_id}:{workflow.uuid4()}'
 
+    async def _replay_stable_token(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        # `workflow.uuid4()` draws from the workflow's random sequence, which a replay draws again in the same
+        # order. A history recorded before the patch drew nothing here, so it replays without the draw, and the
+        # later draws (such as a default `run_id`) keep the values they were recorded with.
+        if not self.in_durable_context or not workflow.patched(_REPLAY_STABLE_WORKSPACE_TOKEN_PATCH):
+            return None
+        return workflow.uuid4().hex
+
     def _counts_tokens_in_durable_unit(self) -> bool:
         return workflow.patched(_DURABLE_COUNT_TOKENS_PATCH)
 
@@ -667,6 +679,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
     async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or workflow.patched(RUN_STREAM_DEFERRED_HANDLERS_PATCH)
+
+    async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return not self.in_durable_context or workflow.patched(REFUSE_OUTPUT_WHILE_PENDING_PATCH)
 
     def _record_wrapper_toolset_leaves_in_run(self) -> bool:
         return workflow.patched(_RECORD_WRAPPER_TOOLSET_LEAVES_PATCH)
