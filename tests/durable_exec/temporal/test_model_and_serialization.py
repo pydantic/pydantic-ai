@@ -4543,7 +4543,7 @@ def test_an_activity_failure_without_an_application_error_is_raised_unchanged():
 def test_payload_converter_decodes_journal_entries_written_before_records():
     """A tool-call result an earlier worker journaled has no file record, and decodes like other such history.
 
-    Only a public HTTP(S) URL is rebuilt as a file, with `force_download` reset. A provider file URL or an
+    Only an HTTP(S) URL is rebuilt as a file, with `force_download` reset. A provider file URL or an
     uploaded file comes back as the mapping it was journaled as.
     """
     files: list[DocumentUrl | ImageUrl | UploadedFile] = [
