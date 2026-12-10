@@ -31,6 +31,7 @@ from copy import copy, deepcopy
 from dataclasses import field, replace
 from datetime import datetime
 from functools import lru_cache, partial
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, NamedTuple, NoReturn, TypeAlias, TypeGuard, assert_never, cast
 from weakref import WeakValueDictionary
 
@@ -6627,7 +6628,9 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         _in_flight=ctx.deps.in_flight,
         _durable_operations=ctx.deps.durable_operations,
         _run_capabilities_by_id=ctx.deps.run_capabilities_by_id,
-        _capability_resolutions=ctx.deps.capability_resolutions,
+        # A read-only view, not the dict: engines that walk a task's inputs, like Prefect, descend into dicts and
+        # dataclasses, and the configured capabilities in it never ran the hooks that set their per-run state.
+        _capability_resolutions=MappingProxyType(ctx.deps.capability_resolutions),
         _event_stream_buffer=ctx.state.event_stream_buffer,
         _pending_immediate_dispatches=ctx.deps.pending_immediate_dispatches,
         _event_stream_replacements=ctx.deps.event_stream_replacements,

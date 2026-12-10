@@ -93,16 +93,17 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     # `capabilities` keeps the given order: no order of whole branches matches the interleaved
     # dispatch order, and rebuilding from a re-sorted one would change how ties sort.
     _dispatch: Sequence[AbstractCapability[AgentDepsT]] = field(init=False, repr=False)
-    # The children as configured, before flattening merged nested containers in. Flattening loses a
-    # `CombinedCapability` subclass the user configured as one, like Harness `Coder`, so the agent run span reads
-    # this to record it. Set once and carried unchanged by `_rebound`: the span maps each configured child to what
-    # binding and `for_run` replaced it with (see `_resolutions`), so nothing is rebuilt on the run path.
-    _configured: Sequence[AbstractCapability[AgentDepsT]] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.id is not None:
             validate_instruction_id_segment(self.id, kind='Capability id')
-        self._configured = list(self.capabilities)
+        # The children as configured, before flattening merged nested containers in. Flattening loses a
+        # `CombinedCapability` subclass the user configured as one, like Harness `Coder`, so the agent run span reads
+        # this to record it. Set once and carried unchanged by `_rebound`: the span maps each configured child to what
+        # binding and `for_run` replaced it with (see `_resolutions`), so nothing is rebuilt on the run path.
+        # An attribute rather than a dataclass field: engines that walk a task's inputs, like Prefect, descend into
+        # dataclass fields, and these configured instances never ran the hooks that set their per-run state.
+        self._configured: Sequence[AbstractCapability[AgentDepsT]] = list(self.capabilities)
         instruction_sources: list[AbstractCapability[AgentDepsT]] = []
         for capability in self.capabilities:
             if (
