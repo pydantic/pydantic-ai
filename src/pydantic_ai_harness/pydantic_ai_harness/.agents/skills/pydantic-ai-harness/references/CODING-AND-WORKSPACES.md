@@ -353,6 +353,14 @@ model reads with file tools; short values are masked everywhere).
   Clean up with `stop_command` or your own code. They need `mv` and `base64` in the workspace, and
   `setsid` for process-group stops.
 - `persist_cwd` does not apply to `shell`. A read-only workspace gets no Shell tools.
+- Host observation (`pydantic_ai_harness.shell`): wrap a run in `observe_shell_jobs(observer)` to watch detached jobs launched by `start_command` or `shell` (background or foreground timeout).
+
+| Export (`pydantic_ai_harness.shell`) | Role |
+| --- | --- |
+| `observe_shell_jobs` | Context manager binding a `ShellJobObserver` for the current execution context. |
+| `ShellJobObserver` | Protocol with `on_job_started(job)` and `on_job_collected(job_id, *, conversation_id)`. |
+| `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `tool_name`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, `read_result()`). |
+| `ShellLaunchTool` | `Literal['shell', 'start_command']` naming the launching tool. |
 
 ## AnnounceWorkingDirectory
 

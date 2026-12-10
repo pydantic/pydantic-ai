@@ -813,7 +813,7 @@ def create_shell(
 
     def on_switch() -> None:
         shell.plan_mode.reset()
-        shell.shell_jobs.clear()
+        shell.shell_jobs.wake_if_waiting()
 
     footer.on_switch = on_switch
 

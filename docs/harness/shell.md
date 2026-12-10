@@ -319,6 +319,19 @@ file: there is no tool to write to a running command's input.
 
 Background commands and the `shell` tool keep their status and output in files, which needs `mv` and `base64` on the workspace's `PATH`. Without them the call fails at once and names the missing tool.
 
+### Observing background jobs from a host
+
+`Shell` does not wake an agent on its own when a background command exits. A host (such as a CLI or session runner) can observe jobs launched by `start_command` or `shell` (in background mode or after a foreground timeout) by wrapping the run in `observe_shell_jobs()` from `pydantic_ai_harness.shell`:
+
+| Export | Role |
+|---|---|
+| `observe_shell_jobs` | Context manager binding a `ShellJobObserver` for the current execution context. |
+| `ShellJobObserver` | Protocol with `on_job_started(job)` and `on_job_collected(job_id, *, conversation_id)` callbacks. |
+| `BackgroundShellJob` | Protocol for an observed job (`job_id`, `command`, `pid`, `tool_name`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, and `read_result()`). |
+| `ShellLaunchTool` | `Literal['shell', 'start_command']` naming which tool launched the job. |
+
+`on_job_collected` fires when `check_command` collects a finished job or `stop_command` stops one, so a host does not notify the model about a job it already handled. Hosts that wake a session on completion should tell the model which job finished so it reads the output through its normal tools (`check_command` or reading the log), keeping all `after_tool_execute` hooks and guardrails in the path.
+
 ## Persistent commands
 
 Name `shell` in `tools` to register the persistent tool instead of the four
@@ -348,9 +361,9 @@ stall the conversation: the model gets the handles back, does other work, and
 polls the status file.
 
 The command outlives the agent run and the event loop, so a server the model
-starts keeps serving for as long as the workspace does. Nothing wakes the agent
-when the command finishes; the model polls, or uses `run_command` with
-`BackgroundTools` (above). Cancelling a foreground call kills the command. Logs
+starts keeps serving for as long as the workspace does. `Shell` does not wake the agent
+when the command finishes on its own; the model polls, uses `run_command` with
+`BackgroundTools`, or relies on a host using `observe_shell_jobs` (all above). Cancelling a foreground call kills the command. Logs
 that were handed back are never deleted: clean them up yourself, and keep
 verbose commands' output bounded.
 

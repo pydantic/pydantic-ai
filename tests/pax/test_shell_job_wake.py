@@ -8,9 +8,10 @@ import shlex
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -18,19 +19,22 @@ from prompt_toolkit.history import InMemoryHistory
 from rich.console import Console
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
-from pydantic_ai.capabilities import CombinedCapability
-from pydantic_ai.messages import ToolResultSource, ToolReturn, ToolReturnPart, UserPromptPart
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Hooks
+from pydantic_ai.messages import ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.run import AgentRunResult
+from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceError
-from pydantic_ai_harness.guardrails import GuardrailResult, ToolBlocked, ToolGuardrail, ToolResultInfo
-from pydantic_ai_harness.shell import BackgroundShellJob, Shell, ShellJobResultPart
+from pydantic_ai_harness.guardrails import GuardrailResult, ToolGuardrail, ToolResultInfo
+from pydantic_ai_harness.shell import BackgroundShellJob, Shell, ShellLaunchTool
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.capability_guard import PluginGuard
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
-from pydantic_ai_pax.runtime.shell_jobs import ShellJobWatcher
+from pydantic_ai_pax.runtime.shell_jobs import ShellJobFinishedPart, ShellJobReports, ShellJobWatcher
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 
@@ -71,6 +75,21 @@ async def _wait_until_idle(shell: SessionRuntime[None, str]) -> None:
     try:
         _check()
         await idle.wait()
+    finally:
+        unsubscribe()
+
+
+async def _wait_until_conversation_is(shell: SessionRuntime[None, str], target_conv_id: str) -> None:
+    matched = anyio.Event()
+
+    def _check() -> None:
+        if shell.session.summary.id == target_conv_id and not shell.turning and not shell.handling:
+            matched.set()
+
+    unsubscribe = shell.process.live.subscribe(_check)
+    try:
+        _check()
+        await matched.wait()
     finally:
         unsubscribe()
 
@@ -145,13 +164,35 @@ def _extract_command_id(messages: list[ModelMessage]) -> str:
     )
 
 
-def _job_results(messages: list[ModelMessage]) -> list[ShellJobResultPart]:
+def _extract_output_path(messages: list[ModelMessage]) -> str:
+    return next(
+        line.split('Output: ', 1)[1].strip()
+        for msg in reversed(messages)
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart) and isinstance(part.content, str)
+        for line in part.content.splitlines()
+        if line.startswith('Output: ')
+    )
+
+
+def _tool_returns(messages: list[ModelMessage], tool_name: str) -> list[ToolReturnPart]:
     return [
         part
         for msg in messages
         if isinstance(msg, ModelRequest)
         for part in msg.parts
-        if isinstance(part, ShellJobResultPart)
+        if isinstance(part, ToolReturnPart) and part.tool_name == tool_name
+    ]
+
+
+def _job_notices(messages: list[ModelMessage]) -> list[ShellJobFinishedPart]:
+    return [
+        part
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ShellJobFinishedPart)
     ]
 
 
@@ -165,31 +206,44 @@ def _user_prompts(messages: list[ModelMessage]) -> list[UserPromptPart]:
     ]
 
 
+@dataclass(frozen=True, kw_only=True)
+class _FakeJob:
+    job_id: str = 'a' * 32
+    command: str = 'echo hi'
+    pid: int = 1234
+    tool_name: ShellLaunchTool = 'shell'
+    tool_call_id: str | None = 'call_1'
+    conversation_id: str | None = 'conv-1'
+    output_path: str = '/tmp/output.log'
+    status_path: str = '/tmp/status.json'
+    status_fn: Callable[[], Awaitable[tuple[bool, int | None]]]
+
+    async def status(self) -> tuple[bool, int | None]:
+        return await self.status_fn()
+
+    async def read_result(self) -> tuple[int | None, str]:  # pragma: no cover
+        return 0, 'unused'
+
+
 def _fake_job(
     *,
     job_id: str = 'a' * 32,
     conversation_id: str | None = 'conv-1',
-    tool_name: str = 'shell',
+    tool_name: ShellLaunchTool = 'shell',
     tool_call_id: str | None = 'call_1',
     status: Callable[[], Awaitable[tuple[bool, int | None]]],
-    read_result: Callable[[], Awaitable[tuple[int | None, str]]],
 ) -> BackgroundShellJob:
-    return BackgroundShellJob(
+    return _FakeJob(
         job_id=job_id,
-        command='echo hi',
-        pid=1234,
-        tool_name='start_command' if tool_name == 'start_command' else 'shell',
+        tool_name=tool_name,
         tool_call_id=tool_call_id,
         conversation_id=conversation_id,
-        output_path='/tmp/output.log',
-        status_path='/tmp/status.json',
-        _status=status,
-        _read_result=read_result,
+        status_fn=status,
     )
 
 
 async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_path: Path) -> None:
-    """When a background `shell` job finishes while Pax is idle, exactly one automated turn runs with tool data."""
+    """When a background `shell` job finishes while Pax is idle, one automated turn notifies the model to read its log."""
     gate = tmp_path / 'gate'
     os.mkfifo(gate)
     command = f'cat {shlex.quote(str(gate))}; printf "build-ok\\n"'
@@ -207,6 +261,17 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
         if turn_step == 2:
             first_turn_done.set()
             return ModelResponse(parts=[TextPart('Running in background.')])
+        if turn_step == 3:
+            output_path = _extract_output_path(messages)
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        'shell',
+                        {'command': f'cat {shlex.quote(output_path)}', 'mode': 'foreground'},
+                        tool_call_id='call_read_log',
+                    )
+                ]
+            )
         woken_done.set()
         return ModelResponse(parts=[TextPart('Background job finished.')])
 
@@ -236,26 +301,29 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
 
     assert reason == 'exit'
     await shell.close(reason)
-    assert turn_step == 3
+    assert turn_step == 4
     assert not _watcher_tasks()
 
     user_prompts = _user_prompts(shell.session.messages)
     assert len(user_prompts) == 1
     assert user_prompts[0].content == 'run build in background'
 
-    results = _job_results(shell.session.messages)
-    assert len(results) == 1
-    assert results[0].source == ToolResultSource(tool_name='shell', tool_call_id='call_bg_1')
-    assert results[0].tool_name == 'shell'
-    assert results[0].tool_call_id == 'call_bg_1'
-    assert results[0].outcome is None
-    assert 'build-ok' in results[0].content
-    assert 'PID:' in results[0].content
-    assert '[exit code: 0]' in results[0].content
+    notices = _job_notices(shell.session.messages)
+    assert len(notices) == 1
+    assert notices[0].tool_name == 'shell'
+    assert notices[0].tool_call_id == 'call_bg_1'
+    assert notices[0].exit_code == 0
+    assert 'exit code 0' in notices[0].content
+    assert 'build-ok' not in notices[0].content
+
+    shell_returns = _tool_returns(shell.session.messages, 'shell')
+    assert len(shell_returns) == 2
+    assert isinstance(shell_returns[1].content, str)
+    assert 'build-ok' in shell_returns[1].content
 
 
-async def test_idle_session_wakes_on_start_command_finish_with_secret_masking(tmp_path: Path) -> None:
-    """`start_command` jobs wake an idle session on finish, masking `secret_env` like `check_command`."""
+async def test_idle_session_wakes_on_start_command_finish_and_collects_via_check_command(tmp_path: Path) -> None:
+    """`start_command` jobs wake an idle session with a `check_command` hint so output flows through real tools."""
     gate = tmp_path / 'gate'
     os.mkfifo(gate)
     command = f'cat {shlex.quote(str(gate))}; printf "token=$API_TOKEN\\n"; printf "boom\\n" >&2; exit 7'
@@ -273,6 +341,14 @@ async def test_idle_session_wakes_on_start_command_finish_with_secret_masking(tm
         if turn_step == 2:
             first_turn_done.set()
             return ModelResponse(parts=[TextPart('Started job.')])
+        if turn_step == 3:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        'check_command', {'command_id': _extract_command_id(messages)}, tool_call_id='call_check_1'
+                    )
+                ]
+            )
         woken_done.set()
         return ModelResponse(parts=[TextPart('Saw failure.')])
 
@@ -305,17 +381,25 @@ async def test_idle_session_wakes_on_start_command_finish_with_secret_masking(tm
 
     assert reason == 'exit'
     await shell.close(reason)
-    assert turn_step == 3
+    assert turn_step == 4
     assert len(_user_prompts(shell.session.messages)) == 1
 
-    results = _job_results(shell.session.messages)
-    assert len(results) == 1
-    assert results[0].source == ToolResultSource(tool_name='start_command', tool_call_id='call_start_1')
-    assert results[0].outcome == 'failed'
-    assert '[REDACTED:API_TOKEN]' in results[0].content
-    assert 'secret-xyz-999' not in results[0].content
-    assert '[stderr]\nboom' in results[0].content
-    assert '[exit code: 7]' in results[0].content
+    notices = _job_notices(shell.session.messages)
+    assert len(notices) == 1
+    assert notices[0].tool_name == 'start_command'
+    assert notices[0].tool_call_id == 'call_start_1'
+    assert notices[0].exit_code == 7
+    assert 'check_command' in notices[0].content
+    assert 'secret-xyz-999' not in notices[0].content
+    assert 'boom' not in notices[0].content
+
+    checks = _tool_returns(shell.session.messages, 'check_command')
+    assert len(checks) == 1
+    assert isinstance(checks[0].content, str)
+    assert '[REDACTED:API_TOKEN]' in checks[0].content
+    assert 'secret-xyz-999' not in checks[0].content
+    assert '[stderr]\nboom' in checks[0].content
+    assert '[exit code: 7]' in checks[0].content
 
 
 async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp_path: Path) -> None:
@@ -386,14 +470,14 @@ async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp
     assert reason == 'exit'
     await shell.close(reason)
     assert turn_step == 5
-    results = _job_results(shell.session.messages)
-    assert len(results) == 1
-    assert results[0].tool_call_id == 'c2'
-    assert 'late-done' in results[0].content
+    notices = _job_notices(shell.session.messages)
+    assert len(notices) == 1
+    assert notices[0].tool_call_id == 'c2'
+    assert notices[0].exit_code == 0
 
 
 async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
-    """Stopping a `start_command` job cancels a live watch or drops an already-polled completion without waking."""
+    """Stopping a `start_command` job cancels a live watch or drops an already-polled notice without waking."""
     gate1 = tmp_path / 'gate1'
     gate2 = tmp_path / 'gate2'
     os.mkfifo(gate1)
@@ -477,11 +561,11 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
     assert reason == 'exit'
     await shell.close(reason)
     assert turn_step == 6
-    assert _job_results(shell.session.messages) == []
+    assert _job_notices(shell.session.messages) == []
 
 
 async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_path: Path) -> None:
-    """A background job that finishes before the launching turn ends is delivered `when_idle` in that same turn."""
+    """A background job finishing before the launching turn ends delivers its notice `when_idle` in that same turn."""
     gate = tmp_path / 'gate'
     os.mkfifo(gate)
     command = f'cat {shlex.quote(str(gate))}; printf "mid-turn-ok\\n"'
@@ -494,17 +578,23 @@ async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_
         nonlocal turn_step
         turn_step += 1
         if turn_step == 1:
-            return ModelResponse(
-                parts=[ToolCallPart('shell', {'command': command, 'mode': 'background'}, tool_call_id='mid_1')]
-            )
+            return ModelResponse(parts=[ToolCallPart('start_command', {'command': command}, tool_call_id='mid_1')])
         if turn_step == 2:
             mid_turn_ready.set()
             await proceed_second_step.wait()
             return ModelResponse(parts=[TextPart('Initial answer before idle delivery.')])
+        if turn_step == 3:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        'check_command', {'command_id': _extract_command_id(messages)}, tool_call_id='mid_check'
+                    )
+                ]
+            )
         turn_finished.set()
-        return ModelResponse(parts=[TextPart('Received mid-turn result.')])
+        return ModelResponse(parts=[TextPart('Collected mid-turn result.')])
 
-    agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[])])
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -531,10 +621,13 @@ async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_
 
     assert reason == 'exit'
     await shell.close(reason)
-    assert turn_step == 3
-    results = _job_results(shell.session.messages)
-    assert len(results) == 1
-    assert 'mid-turn-ok' in results[0].content
+    assert turn_step == 4
+    notices = _job_notices(shell.session.messages)
+    assert len(notices) == 1
+    assert 'check_command' in notices[0].content
+    checks = _tool_returns(shell.session.messages, 'check_command')
+    assert len(checks) == 1
+    assert isinstance(checks[0].content, str) and 'mid-turn-ok' in checks[0].content
     # Delivered in the same run (same `run_id` as the initial user request), not a separate automated turn.
     request_run_ids = {
         msg.run_id for msg in shell.session.messages if isinstance(msg, ModelRequest) and msg.run_id is not None
@@ -543,7 +636,7 @@ async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_
 
 
 async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Path) -> None:
-    """Two jobs finishing while idle coalesce into one automated turn delivering both results."""
+    """Two jobs finishing while idle coalesce into one automated turn delivering both completion hints."""
     finished = anyio.Event()
     first_done = anyio.Event()
     woken_done = anyio.Event()
@@ -573,28 +666,26 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
                 await finished.wait()
                 return False, 0
 
-            async def read_one() -> tuple[int | None, str]:
-                return 0, 'first\n[exit code: 0]'
-
-            async def read_two() -> tuple[int | None, str]:
-                return 0, 'second\n[exit code: 0]'
+            async def status_unknown_exit() -> tuple[bool, int | None]:
+                await finished.wait()
+                return False, None
 
             shell.shell_jobs.on_job_started(
                 _fake_job(
                     job_id='1' * 32,
                     conversation_id=cid,
+                    tool_name='start_command',
                     tool_call_id='c1',
                     status=status_done,
-                    read_result=read_one,
                 )
             )
             shell.shell_jobs.on_job_started(
                 _fake_job(
                     job_id='2' * 32,
                     conversation_id=cid,
+                    tool_name='start_command',
                     tool_call_id='c2',
-                    status=status_done,
-                    read_result=read_two,
+                    status=status_unknown_exit,
                 )
             )
             finished.set()
@@ -612,29 +703,43 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
     assert reason == 'exit'
     await shell.close(reason)
     assert turn_step == 2
-    results = _job_results(shell.session.messages)
-    assert {part.tool_call_id for part in results} == {'c1', 'c2'}
+    notices = _job_notices(shell.session.messages)
+    assert {part.tool_call_id for part in notices} == {'c1', 'c2'}
+    assert all('check_command' in part.content for part in notices)
+    by_call = {part.tool_call_id: part for part in notices}
+    assert 'exit code 0' in by_call['c1'].content
+    assert 'exit code' not in by_call['c2'].content
 
 
-async def test_conversation_switch_and_line_mode_do_not_wake(tmp_path: Path) -> None:
-    """Switching conversations with `/new` cancels watches for the old conversation; line mode never wakes."""
+async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_path: Path) -> None:
+    """`/new` keeps watches silent on the new conversation; `/resume` back wakes with the pending notice."""
     gate = tmp_path / 'gate'
     os.mkfifo(gate)
     command = f'cat {shlex.quote(str(gate))}; printf "old-conv\\n"'
     turn_step = 0
     first_done = anyio.Event()
+    resumed_wake_done = anyio.Event()
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal turn_step
         turn_step += 1
         if turn_step == 1:
+            return ModelResponse(parts=[ToolCallPart('start_command', {'command': command}, tool_call_id='old_bg')])
+        if turn_step == 2:
+            first_done.set()
+            return ModelResponse(parts=[TextPart('Started in old conv.')])
+        if turn_step == 3:
             return ModelResponse(
-                parts=[ToolCallPart('shell', {'command': command, 'mode': 'background'}, tool_call_id='old_bg')]
+                parts=[
+                    ToolCallPart(
+                        'check_command', {'command_id': _extract_command_id(messages)}, tool_call_id='resumed_chk'
+                    )
+                ]
             )
-        first_done.set()
-        return ModelResponse(parts=[TextPart('Started in old conv.')])
+        resumed_wake_done.set()
+        return ModelResponse(parts=[TextPart('Collected after resume.')])
 
-    agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[])])
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -645,17 +750,24 @@ async def test_conversation_switch_and_line_mode_do_not_wake(tmp_path: Path) -> 
             await _wait_until_idle(shell)
             old_conv_id = shell.session.summary.id
             assert len(_watcher_tasks()) == 1
+
+            # Switch away with `/new`: job finishes while on the new conversation and must NOT wake it.
             shell.send_input('/new')
             await _wait_until_conversation_changes(shell, old_conv_id)
-            for _ in range(5):
-                await anyio.lowlevel.checkpoint()
-            assert _watcher_tasks() == []
-            assert not shell.shell_jobs.waiting(old_conv_id)
+            new_conv_id = shell.session.summary.id
+            assert len(_watcher_tasks()) == 1
             await _open_gate(gate)
+            await _wait_until_waiting(shell.shell_jobs, old_conv_id)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
-            assert not shell.shell_jobs.waiting(old_conv_id)
-            assert not shell.shell_jobs.waiting(shell.session.summary.id)
+            assert not shell.shell_jobs.waiting(new_conv_id)
+            assert turn_step == 2
+
+            # Resume the original conversation in the same process: pending notice wakes it immediately.
+            shell.send_input(f'/resume {old_conv_id}')
+            await _wait_until_conversation_is(shell, old_conv_id)
+            await resumed_wake_done.wait()
+            await _wait_until_idle(shell)
             shell.send_input('/exit')
 
     reason = None
@@ -668,8 +780,13 @@ async def test_conversation_switch_and_line_mode_do_not_wake(tmp_path: Path) -> 
 
     assert reason == 'exit'
     await shell.close(reason)
-    assert turn_step == 2
-    assert _job_results(shell.session.messages) == []
+    assert turn_step == 4
+    notices = _job_notices(shell.session.messages)
+    assert len(notices) == 1
+    assert notices[0].tool_call_id == 'old_bg'
+    checks = _tool_returns(shell.session.messages, 'check_command')
+    assert len(checks) == 1
+    assert isinstance(checks[0].content, str) and 'old-conv' in checks[0].content
 
     # Line-mode terminal (`can_wake is False`) ignores started jobs.
     line_shell = create_shell(
@@ -697,14 +814,159 @@ async def test_conversation_switch_and_line_mode_do_not_wake(tmp_path: Path) -> 
         async def status_ok() -> tuple[bool, int | None]:  # pragma: no cover
             return False, 0
 
-        async def read_ok() -> tuple[int | None, str]:  # pragma: no cover
-            return 0, 'ok'
-
-        line_shell.shell_jobs.on_job_started(
-            _fake_job(conversation_id=line_shell.session.summary.id, status=status_ok, read_result=read_ok)
-        )
+        line_shell.shell_jobs.on_job_started(_fake_job(conversation_id=line_shell.session.summary.id, status=status_ok))
         assert not line_shell.shell_jobs.waiting(line_shell.session.summary.id)
     await line_shell.close('exit')
+
+
+async def test_woken_check_command_runs_all_after_tool_execute_hooks(tmp_path: Path) -> None:
+    """Collecting woken output via `check_command` runs every `after_tool_execute` hook without double-running."""
+    gate1 = tmp_path / 'gate1'
+    gate2 = tmp_path / 'gate2'
+    os.mkfifo(gate1)
+    os.mkfifo(gate2)
+    cmd1 = f'cat {shlex.quote(str(gate1))}; printf "first=SUPER_SECRET_1\\n"'
+    cmd2 = f'cat {shlex.quote(str(gate2))}; printf "second=SUPER_SECRET_2\\n"'
+
+    hook_calls: list[str] = []
+
+    def guardrail_redact(info: ToolResultInfo) -> GuardrailResult:
+        hook_calls.append(f'guardrail:{info.name}')
+        return GuardrailResult.replace(str(info.result).replace('SUPER_SECRET_', '[GUARD_REDACTED_]'))
+
+    hooks: Hooks[Any] = Hooks()
+
+    @hooks.on.after_tool_execute
+    async def user_hook(
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        result: Any,
+    ) -> Any:
+        if call.tool_name == 'check_command':
+            hook_calls.append('user_hook:check_command')
+            return f'{result}\n[user-hook-checked]'
+        return result
+
+    class _CustomAfterToolCap(AbstractCapability[Any]):
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[Any],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, Any],
+            result: Any,
+        ) -> Any:
+            if call.tool_name == 'check_command':
+                hook_calls.append('custom_cap:check_command')
+                return f'{result}\n[custom-cap-checked]'
+            return result
+
+    turn_step = 0
+    started_first = anyio.Event()
+    proceed_check = anyio.Event()
+    turn1_done = anyio.Event()
+    turn2_done = anyio.Event()
+    woken_done = anyio.Event()
+    started_id = ''
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal turn_step, started_id
+        turn_step += 1
+        if turn_step == 1:
+            return ModelResponse(parts=[ToolCallPart('start_command', {'command': cmd1}, tool_call_id='st_1')])
+        if turn_step == 2:
+            started_id = _extract_command_id(messages)
+            started_first.set()
+            await proceed_check.wait()
+            return ModelResponse(
+                parts=[ToolCallPart('check_command', {'command_id': started_id}, tool_call_id='chk_1')]
+            )
+        if turn_step == 3:
+            turn1_done.set()
+            return ModelResponse(parts=[TextPart('Checked first job.')])
+        if turn_step == 4:
+            return ModelResponse(parts=[ToolCallPart('start_command', {'command': cmd2}, tool_call_id='st_2')])
+        if turn_step == 5:
+            turn2_done.set()
+            return ModelResponse(parts=[TextPart('Started second job.')])
+        if turn_step == 6:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('check_command', {'command_id': _extract_command_id(messages)}, tool_call_id='chk_2')
+                ]
+            )
+        woken_done.set()
+        return ModelResponse(parts=[TextPart('Handled second job.')])
+
+    agent = Agent(
+        _streaming_model(respond),
+        capabilities=[
+            Shell(denied_commands=[]),
+            PluginGuard(
+                CombinedCapability([ToolGuardrail(result_guard=guardrail_redact, tools=['check_command'])]),
+                plugin='test-guards',
+            ),
+            hooks,
+            _CustomAfterToolCap(),
+        ],
+    )
+    shell = _make_shell(tmp_path, agent)
+    await shell.loader.load_all()
+
+    async def drive() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # Job 1 finishes and watcher polls it BEFORE `check_command`: `on_job_collected` suppresses the notice.
+            shell.send_input('run and check first')
+            await started_first.wait()
+            await _open_gate(gate1)
+            await _wait_until_waiting(shell.shell_jobs, shell.session.summary.id)
+            proceed_check.set()
+            await turn1_done.wait()
+            await _wait_until_idle(shell)
+            assert set(hook_calls) == {
+                'guardrail:check_command',
+                'user_hook:check_command',
+                'custom_cap:check_command',
+            }
+            assert len(hook_calls) == 3
+            assert _job_notices(shell.session.messages) == []
+
+            # Job 2 finishes while idle: Pax wakes with a hint and `check_command` runs every real hook.
+            shell.send_input('run second while idle')
+            await turn2_done.wait()
+            await _wait_until_idle(shell)
+            await _open_gate(gate2)
+            await woken_done.wait()
+            await _wait_until_idle(shell)
+            shell.send_input('/exit')
+
+    reason = None
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drive)
+            reason = await shell.loop()
+    finally:
+        _release_fifo(gate1)
+        _release_fifo(gate2)
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert turn_step == 7
+    assert len(hook_calls) == 6
+    notices = _job_notices(shell.session.messages)
+    assert len(notices) == 1
+    assert 'SUPER_SECRET_2' not in notices[0].content
+    checks = _tool_returns(shell.session.messages, 'check_command')
+    assert len(checks) == 2
+    assert isinstance(checks[1].content, str)
+    assert '[GUARD_REDACTED_]2' in checks[1].content
+    assert 'SUPER_SECRET_2' not in checks[1].content
+    assert '[user-hook-checked]' in checks[1].content
+    assert '[custom-cap-checked]' in checks[1].content
 
 
 async def test_shell_job_watcher_edge_cases() -> None:
@@ -731,15 +993,14 @@ async def test_shell_job_watcher_edge_cases() -> None:
         sleep=fast_sleep,
     )
 
-    # Ignored when not opened.
     async def status_done() -> tuple[bool, int | None]:
         return False, 0
 
-    async def read_done() -> tuple[int | None, str]:
-        return 0, 'ok'
-
-    watcher.on_job_started(_fake_job(conversation_id='conv-a', status=status_done, read_result=read_done))
+    # Ignored when not opened.
+    watcher.on_job_started(_fake_job(conversation_id='conv-a', status=status_done))
     assert not watcher.waiting('conv-a')
+    watcher.wake_if_waiting()
+    assert wakes == 0
 
     async with watcher.opened():
         assert watcher.is_open
@@ -748,9 +1009,7 @@ async def test_shell_job_watcher_edge_cases() -> None:
                 pass  # pragma: no cover
 
         # Different conversation (such as a delegated sub-agent) is ignored.
-        watcher.on_job_started(
-            _fake_job(job_id='b' * 32, conversation_id='sub-task', status=status_done, read_result=read_done)
-        )
+        watcher.on_job_started(_fake_job(job_id='b' * 32, conversation_id='sub-task', status=status_done))
         for _ in range(3):
             await anyio.lowlevel.checkpoint()
         assert wakes == 0
@@ -759,17 +1018,14 @@ async def test_shell_job_watcher_edge_cases() -> None:
         async def fail_status() -> tuple[bool, int | None]:
             raise WorkspaceError('closed')
 
-        watcher.on_job_started(
-            _fake_job(job_id='c' * 32, conversation_id='conv-a', status=fail_status, read_result=read_done)
-        )
+        watcher.on_job_started(_fake_job(job_id='c' * 32, conversation_id='conv-a', status=fail_status))
 
-        # OSError in `read_result()` stops cleanly without waking.
-        async def fail_read() -> tuple[int | None, str]:
-            raise OSError('gone')
+        # Job settled concurrently before recording completion does not queue.
+        async def status_that_settles() -> tuple[bool, int | None]:
+            watcher.on_job_collected('d' * 32, conversation_id='conv-a')
+            return False, 0
 
-        watcher.on_job_started(
-            _fake_job(job_id='d' * 32, conversation_id='conv-a', status=status_done, read_result=fail_read)
-        )
+        watcher.on_job_started(_fake_job(job_id='d' * 32, conversation_id='conv-a', status=status_that_settles))
 
         # Job that polls once then finishes, and duplicate `job_id` is ignored.
         gate = anyio.Event()
@@ -783,7 +1039,7 @@ async def test_shell_job_watcher_edge_cases() -> None:
             await gate.wait()
             return False, 0
 
-        job = _fake_job(job_id='e' * 32, conversation_id='conv-a', status=poll_then_finish, read_result=read_done)
+        job = _fake_job(job_id='e' * 32, conversation_id='conv-a', status=poll_then_finish)
         watcher.on_job_started(job)
         watcher.on_job_started(job)  # duplicate ignored
         for _ in range(5):
@@ -791,10 +1047,10 @@ async def test_shell_job_watcher_edge_cases() -> None:
         assert sleep_calls >= 1
 
         # Enqueue into an active run whose queue is already closed re-pends and wakes.
-        async def deliver_closed(completion: object, priority: Literal['asap', 'when_idle']) -> str | None:
+        def deliver_closed(completion: object, priority: Literal['asap', 'when_idle']) -> str | None:
             return None
 
-        async with watcher.receiving(
+        with watcher.receiving(
             conversation_id='conv-a',
             deliver=deliver_closed,
             dequeue=lambda eid: False,
@@ -802,15 +1058,17 @@ async def test_shell_job_watcher_edge_cases() -> None:
             gate.set()
             while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
+            watcher.drain_when_idle('conv-a')
         assert wakes == 1
 
+        # `drain_when_idle` with no receiver is a no-op.
+        watcher.drain_when_idle('conv-a')
+
         # Draining pending items when the queue is closed preserves all items without looping.
-        watcher.on_job_started(
-            _fake_job(job_id='a' * 32, conversation_id='conv-a', status=status_done, read_result=read_done)
-        )
+        watcher.on_job_started(_fake_job(job_id='a' * 32, conversation_id='conv-a', status=status_done))
         for _ in range(5):
             await anyio.lowlevel.checkpoint()
-        async with watcher.receiving(
+        with watcher.receiving(
             conversation_id='conv-a',
             deliver=deliver_closed,
             dequeue=lambda eid: False,
@@ -818,16 +1076,20 @@ async def test_shell_job_watcher_edge_cases() -> None:
             pass
         assert watcher.waiting('conv-a')
 
-        # `on_job_stopped` drops a queued pending result.
-        watcher.on_job_stopped('e' * 32, conversation_id='conv-a')
-        watcher.on_job_stopped('a' * 32, conversation_id='conv-a')
+        # `on_job_collected` for an unrelated job leaves other pending notices intact, then drops matching ones.
+        watcher.on_job_collected('missing', conversation_id='conv-a')
+        assert watcher.waiting('conv-a')
+        watcher.on_job_collected('e' * 32, conversation_id=None)
+        watcher.on_job_collected('a' * 32, conversation_id='conv-a')
         assert not watcher.waiting('conv-a')
-        watcher.on_job_stopped('missing', conversation_id='conv-a')
+        watcher.on_job_collected('missing', conversation_id='conv-a')
+        watcher.acknowledge('unrelated-enqueue-id')
         watcher.clear()
 
 
-async def test_shell_job_watcher_in_flight_and_guardrail_abort_edge_cases() -> None:
-    """Not a VCR test: pins in-flight drop/re-pend on error/cancel and `ToolBlocked` drain propagation."""
+async def test_shell_job_watcher_wake_if_waiting_and_closed_queue() -> None:
+    """Not a VCR test: pins `wake_if_waiting()` on switch-back and `ShellJobReports` handling a closed queue."""
+    active_conv = 'conv-a'
     wakes = 0
 
     def wake() -> bool:
@@ -838,8 +1100,50 @@ async def test_shell_job_watcher_in_flight_and_guardrail_abort_edge_cases() -> N
     async def status_done() -> tuple[bool, int | None]:
         return False, 0
 
-    async def read_done() -> tuple[int | None, str]:
-        return 0, 'ok'
+    watcher = ShellJobWatcher(
+        conversation_id=lambda: active_conv,
+        can_wake=lambda: True,
+        wake=wake,
+    )
+    async with watcher.opened():
+        # `ShellJobReports.wrap_run` treats a closed/unavailable queue (`UserError`) as undelivered and keeps the notice.
+        watcher.on_job_started(_fake_job(job_id='9' * 32, conversation_id='conv-a', status=status_done))
+        while not watcher.waiting('conv-a'):
+            await anyio.lowlevel.checkpoint()
+        reports = ShellJobReports(watcher, conversation_id='conv-a')
+        bare_ctx: RunContext[object] = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+
+        async def fake_handler() -> AgentRunResult[object]:
+            return AgentRunResult(output='ok')
+
+        assert (await reports.wrap_run(bare_ctx, handler=fake_handler)).output == 'ok'
+        assert watcher.waiting('conv-a')
+        watcher.on_job_collected('9' * 32, conversation_id='conv-a')
+
+        # `wake_if_waiting` wakes when switching back to a conversation with pending notices.
+        watcher.on_job_started(_fake_job(job_id='1' * 32, conversation_id='conv-a', status=status_done))
+        active_conv = 'conv-other'
+        wakes_before_switch = wakes
+        while not watcher.waiting('conv-a'):
+            await anyio.lowlevel.checkpoint()
+        assert wakes == wakes_before_switch
+        active_conv = 'conv-a'
+        watcher.wake_if_waiting()
+        assert wakes == wakes_before_switch + 1
+        watcher.clear()
+
+
+async def test_shell_job_watcher_in_flight_edge_cases() -> None:
+    """Not a VCR test: pins in-flight drop/re-pend on collection, error, cancel, and `clear(conversation_id=...)`."""
+    wakes = 0
+
+    def wake() -> bool:
+        nonlocal wakes
+        wakes += 1
+        return True
+
+    async def status_done() -> tuple[bool, int | None]:
+        return False, 0
 
     watcher = ShellJobWatcher(
         conversation_id=lambda: 'conv-a',
@@ -848,13 +1152,9 @@ async def test_shell_job_watcher_in_flight_and_guardrail_abort_edge_cases() -> N
     )
 
     async with watcher.opened():
-        # In-flight drop via `on_job_stopped` calls `dequeue`, and unacknowledged normal exit re-pends and wakes.
-        watcher.on_job_started(
-            _fake_job(job_id='f' * 32, conversation_id='conv-a', status=status_done, read_result=read_done)
-        )
-        watcher.on_job_started(
-            _fake_job(job_id='0' * 32, conversation_id='conv-a', status=status_done, read_result=read_done)
-        )
+        # In-flight drop via `on_job_collected` calls `dequeue`, and unacknowledged normal exit re-pends and wakes.
+        watcher.on_job_started(_fake_job(job_id='f' * 32, conversation_id='conv-a', status=status_done))
+        watcher.on_job_started(_fake_job(job_id='0' * 32, conversation_id='conv-a', status=status_done))
         while not watcher.waiting('conv-a'):
             await anyio.lowlevel.checkpoint()
         for _ in range(5):
@@ -863,17 +1163,17 @@ async def test_shell_job_watcher_in_flight_and_guardrail_abort_edge_cases() -> N
         dequeued: list[str] = []
         seq = 0
 
-        async def deliver_ok(completion: object, priority: Literal['asap', 'when_idle']) -> str:
+        def deliver_ok(completion: object, priority: Literal['asap', 'when_idle']) -> str:
             nonlocal seq
             seq += 1
             return f'eq-{seq}'
 
-        async with watcher.receiving(
+        with watcher.receiving(
             conversation_id='conv-a',
             deliver=deliver_ok,
             dequeue=lambda eid: dequeued.append(eid) is None,
         ):
-            watcher.on_job_stopped('f' * 32, conversation_id='conv-a')
+            watcher.on_job_collected('f' * 32, conversation_id='conv-a')
         assert dequeued == ['eq-1']
         assert watcher.waiting('conv-a')
         assert wakes == wakes_before + 1
@@ -881,7 +1181,7 @@ async def test_shell_job_watcher_in_flight_and_guardrail_abort_edge_cases() -> N
         # Failure or cancellation during `receiving` re-pends without waking (no retry loop).
         wakes_before_fail = wakes
         with pytest.raises(RuntimeError, match='boom'):
-            async with watcher.receiving(
+            with watcher.receiving(
                 conversation_id='conv-a',
                 deliver=deliver_ok,
                 dequeue=lambda eid: True,
@@ -891,7 +1191,7 @@ async def test_shell_job_watcher_in_flight_and_guardrail_abort_edge_cases() -> N
         assert wakes == wakes_before_fail
 
         with anyio.CancelScope() as scope:
-            async with watcher.receiving(
+            with watcher.receiving(
                 conversation_id='conv-a',
                 deliver=deliver_ok,
                 dequeue=lambda eid: True,
@@ -901,64 +1201,42 @@ async def test_shell_job_watcher_in_flight_and_guardrail_abort_edge_cases() -> N
         assert watcher.waiting('conv-a')
         assert wakes == wakes_before_fail
 
-        # `clear(conversation_id=...)` drops pending results for that conversation.
-        watcher.clear(conversation_id='conv-a')
-        assert not watcher.waiting('conv-a')
+        # `clear(conversation_id=...)` ignores unrelated conversations, then cancels matching watches and in-flight notices.
+        gate = anyio.Event()
 
-        # Mid-turn `drain_when_idle` with `ToolBlocked` propagates and preserves later pending completions.
-        async def deliver_blocked(completion: object, priority: Literal['asap', 'when_idle']) -> str | None:
-            raise ToolBlocked('blocked live')
+        async def blocked_status() -> tuple[bool, int | None]:
+            await gate.wait()
+            return False, 0  # pragma: no cover
 
-        async with watcher.receiving(
-            conversation_id='conv-a',
-            deliver=deliver_blocked,
-            dequeue=lambda eid: False,
-        ):
-            watcher.on_job_started(
-                _fake_job(job_id='9' * 32, conversation_id='conv-a', status=status_done, read_result=read_done)
-            )
-            watcher.on_job_started(
-                _fake_job(job_id='6' * 32, conversation_id='conv-a', status=status_done, read_result=read_done)
-            )
-            for _ in range(5):
-                await anyio.lowlevel.checkpoint()
-            with pytest.raises(ToolBlocked, match='blocked live'):
-                await watcher.drain_when_idle('conv-a')
+        watcher.on_job_started(_fake_job(job_id='5' * 32, conversation_id='conv-a', status=blocked_status))
+        await anyio.lowlevel.checkpoint()
+        watcher.clear(conversation_id='conv-other')
         assert watcher.waiting('conv-a')
-        watcher.clear()
 
-        # Pending drain with `ToolBlocked` propagates and preserves later pending completions.
-        watcher.on_job_started(
-            _fake_job(job_id='7' * 32, conversation_id='conv-a', status=status_done, read_result=read_done)
-        )
-        watcher.on_job_started(
-            _fake_job(job_id='8' * 32, conversation_id='conv-a', status=status_done, read_result=read_done)
-        )
+        # Nested receivers and `clear()` dropping an in-flight notice (`mark_settled=False`).
+        cleared_dequeued: list[str] = []
+        with watcher.receiving(
+            conversation_id='conv-a',
+            deliver=deliver_ok,
+            dequeue=lambda eid: cleared_dequeued.append(eid) is None,
+        ):
+            with watcher.receiving(
+                conversation_id='conv-a',
+                deliver=deliver_ok,
+                dequeue=lambda eid: True,
+            ):
+                pass
+            watcher.clear(conversation_id='conv-a')
+        assert cleared_dequeued
+        assert not watcher.waiting('conv-a')
+        gate.set()
         for _ in range(5):
             await anyio.lowlevel.checkpoint()
-        with pytest.raises(ToolBlocked, match='blocked live'):
-            async with watcher.receiving(
-                conversation_id='conv-a',
-                deliver=deliver_blocked,
-                dequeue=lambda eid: False,
-            ):
-                pass  # pragma: no cover
-        # The second queued completion remains pending after the first was blocked.
-        assert watcher.waiting('conv-a')
+        assert not watcher.waiting('conv-a')
 
-        # Stopping a job while its watch is reading prevents queuing and skips any later duplicate start.
-        read_gate = anyio.Event()
-
-        async def gated_read() -> tuple[int | None, str]:
-            await read_gate.wait()
-            return 0, 'late'  # pragma: no cover
-
-        watcher.clear()
-        late_job = _fake_job(job_id='5' * 32, conversation_id='conv-a', status=status_done, read_result=gated_read)
-        watcher.on_job_started(late_job)
-        await anyio.lowlevel.checkpoint()
-        watcher.on_job_stopped('5' * 32, conversation_id='conv-a')
-        read_gate.set()
+        # Duplicate start after `on_job_collected` is skipped while settled.
+        late_job = _fake_job(job_id='6' * 32, conversation_id='conv-a', status=status_done)
+        watcher.on_job_collected('6' * 32, conversation_id='conv-a')
         watcher.on_job_started(late_job)
         for _ in range(5):
             await anyio.lowlevel.checkpoint()
@@ -976,381 +1254,3 @@ async def test_opened_unwraps_single_body_exception() -> None:
     with pytest.raises(RuntimeError, match='plain body error'):
         async with watcher.opened():
             raise RuntimeError('plain body error')
-
-
-async def test_cancel_during_deliver_restores_current_and_remaining_completions() -> None:
-    """Not a VCR test: pins cancellation during `deliver` restoring the full remaining batch without waking."""
-    wakes = 0
-
-    def wake() -> bool:
-        nonlocal wakes
-        wakes += 1
-        return True
-
-    async def status_done() -> tuple[bool, int | None]:
-        return False, 0
-
-    async def read_done() -> tuple[int | None, str]:
-        return 0, 'ok'
-
-    watcher = ShellJobWatcher(
-        conversation_id=lambda: 'conv-a',
-        can_wake=lambda: True,
-        wake=wake,
-    )
-    async with watcher.opened():
-        watcher.on_job_started(
-            _fake_job(
-                job_id='1' * 32, conversation_id='conv-a', tool_call_id='c1', status=status_done, read_result=read_done
-            )
-        )
-        watcher.on_job_started(
-            _fake_job(
-                job_id='2' * 32, conversation_id='conv-a', tool_call_id='c2', status=status_done, read_result=read_done
-            )
-        )
-        for _ in range(5):
-            await anyio.lowlevel.checkpoint()
-        assert watcher.waiting('conv-a')
-        wakes_before = wakes
-
-        with anyio.CancelScope() as scope:
-
-            async def cancel_mid_deliver(completion: object, priority: Literal['asap', 'when_idle']) -> str | None:
-                scope.cancel()
-                await anyio.lowlevel.checkpoint()
-                return 'never'  # pragma: no cover
-
-            async with watcher.receiving(
-                conversation_id='conv-a',
-                deliver=cancel_mid_deliver,
-                dequeue=lambda eid: True,
-            ):
-                pass  # pragma: no cover
-
-        # Failed/cancelled run does not wake, and neither the cancelled completion nor later ones are dropped.
-        assert wakes == wakes_before
-        assert watcher.waiting('conv-a')
-
-        delivered_ids: list[str] = []
-
-        async def record_deliver(completion: object, priority: Literal['asap', 'when_idle']) -> str:
-            delivered_ids.append(getattr(completion, 'job_id'))
-            return f'eq-{len(delivered_ids)}'
-
-        async with watcher.receiving(
-            conversation_id='conv-a',
-            deliver=record_deliver,
-            dequeue=lambda eid: True,
-        ):
-            watcher.acknowledge('eq-1')
-            watcher.acknowledge('eq-2')
-        assert delivered_ids == ['1' * 32, '2' * 32]
-        assert not watcher.waiting('conv-a')
-
-
-async def test_idle_wake_runs_tool_guardrail_result_guards(tmp_path: Path) -> None:
-    """Async shell completions pass through active `ToolGuardrail.result_guard` hooks before enqueueing."""
-    gate = tmp_path / 'gate'
-    os.mkfifo(gate)
-    command = f'cat {shlex.quote(str(gate))}; printf "leak=SUPER_SECRET\\n"'
-    turn_step = 0
-    first_done = anyio.Event()
-    woken_done = anyio.Event()
-    guard_order: list[str] = []
-
-    def outer_guard(info: ToolResultInfo) -> GuardrailResult:
-        guard_order.append(f'outer:{info.name}')
-        text = str(info.result)
-        return GuardrailResult.replace(f'{text}\n[outer-checked]')
-
-    def middle_guard(info: ToolResultInfo) -> GuardrailResult:
-        guard_order.append(f'middle:{info.name}')
-        text = str(info.result)
-        return GuardrailResult.replace(ToolReturn(return_value=f'{text}\n[middle-checked]'))
-
-    def inner_guard(info: ToolResultInfo) -> GuardrailResult:
-        guard_order.append(f'inner:{info.name}')
-        text = str(info.result)
-        if 'SUPER_SECRET' in text:
-            return GuardrailResult.replace(text.replace('SUPER_SECRET', '[GUARD_REDACTED]'))
-        return GuardrailResult.allow()
-
-    def unrelated_guard(info: ToolResultInfo) -> GuardrailResult:  # pragma: no cover
-        guard_order.append(f'unrelated:{info.name}')
-        return GuardrailResult.block('should not run')
-
-    def deferred_guard(info: ToolResultInfo) -> GuardrailResult:  # pragma: no cover
-        guard_order.append(f'deferred:{info.name}')
-        return GuardrailResult.block('inactive guard should not run')
-
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal turn_step
-        turn_step += 1
-        if turn_step == 1:
-            return ModelResponse(
-                parts=[ToolCallPart('shell', {'command': command, 'mode': 'background'}, tool_call_id='guarded_1')]
-            )
-        if turn_step == 2:
-            first_done.set()
-            return ModelResponse(parts=[TextPart('Started guarded job.')])
-        woken_done.set()
-        return ModelResponse(parts=[TextPart('Got screened result.')])
-
-    # Include `PluginGuard(CombinedCapability)`, single-leaf `PluginGuard(ToolGuardrail)`,
-    # deferred (inactive), and plain guardrails to verify `apply` traversal, filtering, and order.
-    agent = Agent(
-        _streaming_model(respond),
-        capabilities=[
-            Shell(denied_commands=[], tools=['shell']),
-            PluginGuard(
-                CombinedCapability(
-                    [
-                        ToolGuardrail(result_guard=outer_guard, tools=['shell']),
-                        ToolGuardrail(result_guard=unrelated_guard, tools=['read_file']),
-                        ToolGuardrail(
-                            result_guard=deferred_guard,
-                            tools=['shell'],
-                            id='deferred_shell_guard',
-                            defer_loading=True,
-                        ),
-                    ]
-                ),
-                plugin='test-guards',
-            ),
-            PluginGuard(ToolGuardrail(result_guard=middle_guard, tools=['shell']), plugin='test-single'),
-            ToolGuardrail(result_guard=inner_guard, tools=['shell']),
-        ],
-    )
-    shell = _make_shell(tmp_path, agent)
-    await shell.loader.load_all()
-
-    async def drive() -> None:
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            shell.send_input('run guarded job')
-            await first_done.wait()
-            await _wait_until_idle(shell)
-            await _open_gate(gate)
-            await woken_done.wait()
-            await _wait_until_idle(shell)
-            shell.send_input('/exit')
-
-    reason = None
-    try:
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(drive)
-            reason = await shell.loop()
-    finally:
-        _release_fifo(gate)
-
-    assert reason == 'exit'
-    await shell.close(reason)
-    results = _job_results(shell.session.messages)
-    assert len(results) == 1
-    assert '[GUARD_REDACTED]' in results[0].content
-    assert 'SUPER_SECRET' not in results[0].content
-    assert '[middle-checked]' in results[0].content
-    assert '[outer-checked]' in results[0].content
-    # Async completion runs the exact same active guards in the exact same order as core's real tool return.
-    assert len(guard_order) == 6
-    assert guard_order[3:] == guard_order[:3]
-    assert set(guard_order[3:]) == {'inner:shell', 'middle:shell', 'outer:shell'}
-    assert all(not entry.startswith(('unrelated:', 'deferred:')) for entry in guard_order)
-
-
-async def test_check_command_result_guard_screens_start_command_completion_and_handles_block_and_retry(
-    tmp_path: Path,
-) -> None:
-    """A `ToolGuardrail(tools=['check_command'])` screens `start_command` wake completions, including `block`/`retry`."""
-    gate1 = tmp_path / 'gate1'
-    gate2 = tmp_path / 'gate2'
-    os.mkfifo(gate1)
-    os.mkfifo(gate2)
-    cmd1 = f'cat {shlex.quote(str(gate1))}; printf "BLOCK_ME\\n"'
-    cmd2 = f'cat {shlex.quote(str(gate2))}; printf "RETRY_ME\\n"'
-    seen_names: list[str] = []
-
-    def screen(info: ToolResultInfo) -> GuardrailResult:
-        seen_names.append(info.name)
-        text = str(info.result)
-        if 'BLOCK_ME' in text:
-            return GuardrailResult.block('blocked by result guard')
-        assert 'RETRY_ME' in text
-        return GuardrailResult.retry('retry feedback from guard')
-
-    turn_step = 0
-    first_done = anyio.Event()
-    second_done = anyio.Event()
-    woken1 = anyio.Event()
-    woken2 = anyio.Event()
-
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal turn_step
-        turn_step += 1
-        if turn_step == 1:
-            return ModelResponse(parts=[ToolCallPart('start_command', {'command': cmd1}, tool_call_id='st_block')])
-        if turn_step == 2:
-            first_done.set()
-            return ModelResponse(parts=[TextPart('Started 1.')])
-        if turn_step == 3:
-            woken1.set()
-            return ModelResponse(parts=[TextPart('Handled block.')])
-        if turn_step == 4:
-            return ModelResponse(parts=[ToolCallPart('start_command', {'command': cmd2}, tool_call_id='st_retry')])
-        if turn_step == 5:
-            second_done.set()
-            return ModelResponse(parts=[TextPart('Started 2.')])
-        woken2.set()
-        return ModelResponse(parts=[TextPart('Handled retry.')])
-
-    agent = Agent(
-        _streaming_model(respond),
-        capabilities=[
-            Shell(denied_commands=[]),
-            ToolGuardrail(result_guard=screen, tools=['check_command']),
-        ],
-    )
-    shell = _make_shell(tmp_path, agent)
-    await shell.loader.load_all()
-
-    async def drive() -> None:
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            shell.send_input('first')
-            await first_done.wait()
-            await _wait_until_idle(shell)
-            await _open_gate(gate1)
-            await woken1.wait()
-            await _wait_until_idle(shell)
-
-            shell.send_input('second')
-            await second_done.wait()
-            await _wait_until_idle(shell)
-            await _open_gate(gate2)
-            await woken2.wait()
-            await _wait_until_idle(shell)
-            shell.send_input('/exit')
-
-    reason = None
-    try:
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(drive)
-            reason = await shell.loop()
-    finally:
-        _release_fifo(gate1)
-        _release_fifo(gate2)
-
-    assert reason == 'exit'
-    await shell.close(reason)
-    assert seen_names == ['check_command', 'check_command']
-    results = _job_results(shell.session.messages)
-    assert len(results) == 2
-    assert results[0].content == 'blocked by result guard'
-    assert 'BLOCK_ME' not in results[0].content
-    assert results[1].content == 'retry feedback from guard'
-    assert results[1].outcome == 'failed'
-    assert 'RETRY_ME' not in results[1].content
-
-
-async def test_check_command_collected_completion_is_not_guarded_twice(tmp_path: Path) -> None:
-    """A `check_command`-collected job is guarded once by core (not re-guarded), while an idle wake is guarded once."""
-    gate1 = tmp_path / 'gate1'
-    gate2 = tmp_path / 'gate2'
-    os.mkfifo(gate1)
-    os.mkfifo(gate2)
-    cmd1 = f'cat {shlex.quote(str(gate1))}; printf "first=SECRET_1\\n"'
-    cmd2 = f'cat {shlex.quote(str(gate2))}; printf "second=SECRET_2\\n"'
-
-    guard_calls: list[str] = []
-
-    def counting_guard(info: ToolResultInfo) -> GuardrailResult:
-        guard_calls.append(info.name)
-        text = str(info.result)
-        return GuardrailResult.replace(text.replace('SECRET_', '[REDACTED_]'))
-
-    turn_step = 0
-    started_first = anyio.Event()
-    proceed_check = anyio.Event()
-    turn1_done = anyio.Event()
-    turn2_done = anyio.Event()
-    woken_done = anyio.Event()
-    started_id = ''
-
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal turn_step, started_id
-        turn_step += 1
-        if turn_step == 1:
-            return ModelResponse(parts=[ToolCallPart('start_command', {'command': cmd1}, tool_call_id='st_1')])
-        if turn_step == 2:
-            for msg in reversed(messages):
-                if isinstance(msg, ModelRequest):
-                    for part in msg.parts:
-                        content = getattr(part, 'content', '')
-                        if isinstance(content, str) and 'ID: ' in content:
-                            started_id = content.split('ID: ', 1)[1].strip()
-                            break
-            started_first.set()
-            await proceed_check.wait()
-            return ModelResponse(
-                parts=[ToolCallPart('check_command', {'command_id': started_id}, tool_call_id='chk_1')]
-            )
-        if turn_step == 3:
-            turn1_done.set()
-            return ModelResponse(parts=[TextPart('Checked first job.')])
-        if turn_step == 4:
-            return ModelResponse(parts=[ToolCallPart('start_command', {'command': cmd2}, tool_call_id='st_2')])
-        if turn_step == 5:
-            turn2_done.set()
-            return ModelResponse(parts=[TextPart('Started second job.')])
-        woken_done.set()
-        return ModelResponse(parts=[TextPart('Handled second job.')])
-
-    agent = Agent(
-        _streaming_model(respond),
-        capabilities=[
-            Shell(denied_commands=[]),
-            ToolGuardrail(result_guard=counting_guard, tools=['check_command']),
-        ],
-    )
-    shell = _make_shell(tmp_path, agent)
-    await shell.loader.load_all()
-
-    async def drive() -> None:
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            shell.send_input('run and check first')
-            await started_first.wait()
-            # Finish job 1 AND let the watcher observe it BEFORE `check_command` runs, proving no double-guard race.
-            await _open_gate(gate1)
-            await _wait_until_waiting(shell.shell_jobs, shell.session.summary.id)
-            proceed_check.set()
-            await turn1_done.wait()
-            await _wait_until_idle(shell)
-            assert guard_calls == ['check_command']
-            assert _job_results(shell.session.messages) == []
-
-            shell.send_input('run second while idle')
-            await turn2_done.wait()
-            await _wait_until_idle(shell)
-            await _open_gate(gate2)
-            await woken_done.wait()
-            await _wait_until_idle(shell)
-            shell.send_input('/exit')
-
-    reason = None
-    try:
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(drive)
-            reason = await shell.loop()
-    finally:
-        _release_fifo(gate1)
-        _release_fifo(gate2)
-
-    assert reason == 'exit'
-    await shell.close(reason)
-    assert turn_step == 6
-    # Job 1 guarded once via core's `check_command` tool return; job 2 guarded once via idle async delivery.
-    assert guard_calls == ['check_command', 'check_command']
-    results = _job_results(shell.session.messages)
-    assert len(results) == 1
-    assert results[0].tool_call_id == 'st_2'
-    assert '[REDACTED_]2' in results[0].content
-    assert 'SECRET_2' not in results[0].content

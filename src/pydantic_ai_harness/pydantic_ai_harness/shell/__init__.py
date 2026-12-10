@@ -3,7 +3,6 @@
 from pydantic_ai_harness.shell._background import (
     BackgroundShellJob,
     ShellJobObserver,
-    ShellJobResultPart,
     ShellLaunchTool,
     observe_shell_jobs,
 )
@@ -29,7 +28,6 @@ __all__ = [
     'CommandStartedEvent',
     'Shell',
     'ShellJobObserver',
-    'ShellJobResultPart',
     'ShellLaunchTool',
     'ShellToolset',
     'observe_shell_jobs',

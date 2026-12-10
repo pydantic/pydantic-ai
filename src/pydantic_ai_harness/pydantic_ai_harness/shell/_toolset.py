@@ -28,9 +28,9 @@ from pydantic_ai_harness._output import truncate_tail
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
 from pydantic_ai_harness.shell._background import (
-    BackgroundShellJob,
     ShellLaunchTool,
     current_shell_job_observer,
+    make_background_shell_job,
 )
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans
 from pydantic_ai_harness.shell._limits import (
@@ -650,7 +650,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         if observer is None:
             return
         observer.on_job_started(
-            BackgroundShellJob(
+            make_background_shell_job(
                 job_id=job.workspace.paths.basename(job.directory),
                 command=command,
                 pid=job.pid,
@@ -659,8 +659,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                 conversation_id=ctx.conversation_id,
                 output_path=job.output_path,
                 status_path=job.status_path,
-                _status=job.status,
-                _read_result=partial(self._read_job_result, job),
+                status=job.status,
+                read_result=partial(self._read_job_result, job),
             )
         )
 
@@ -716,7 +716,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         if exit_code is not None:
             parts.append(format_exit_code(exit_code, self._max_file_bytes))
         if not running and (observer := current_shell_job_observer()) is not None:
-            observer.on_job_stopped(command_id, conversation_id=ctx.conversation_id)
+            observer.on_job_collected(command_id, conversation_id=ctx.conversation_id)
         return '\n'.join(parts)
 
     @recoverable
@@ -756,7 +756,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             # The wrapper makes only the job directory writable again, not a jobs directory the command made read-only.
             parts.append(JOB_DIR_CLEANUP_DENIED)
         if (observer := current_shell_job_observer()) is not None:
-            observer.on_job_stopped(command_id, conversation_id=ctx.conversation_id)
+            observer.on_job_collected(command_id, conversation_id=ctx.conversation_id)
         return '\n'.join(parts)
 
 

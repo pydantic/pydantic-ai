@@ -1,4 +1,4 @@
-"""Tests for the `Shell` background job observation seam and `ShellJobResultPart`."""
+"""Tests for the `Shell` background job observation seam."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ import pytest
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ToolResultSource
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import (
@@ -29,7 +28,8 @@ from pydantic_ai.workspaces import (
 from pydantic_ai_harness.shell import (
     BackgroundShellJob,
     Shell,
-    ShellJobResultPart,
+    ShellJobObserver,
+    ShellLaunchTool,
     observe_shell_jobs,
 )
 
@@ -41,13 +41,13 @@ pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='FIFO test gate 
 @dataclass
 class _RecordingObserver:
     started: list[BackgroundShellJob] = field(default_factory=list[BackgroundShellJob])
-    stopped: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
+    collected: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
 
     def on_job_started(self, job: BackgroundShellJob) -> None:
         self.started.append(job)
 
-    def on_job_stopped(self, job_id: str, *, conversation_id: str | None) -> None:
-        self.stopped.append((job_id, conversation_id))
+    def on_job_collected(self, job_id: str, *, conversation_id: str | None) -> None:
+        self.collected.append((job_id, conversation_id))
 
 
 def _release_fifo(path: Path) -> None:
@@ -94,7 +94,8 @@ class TestShellBackgroundObservation:
                 )
             return ModelResponse(parts=[TextPart('ok')])
 
-        observer = _RecordingObserver()
+        observer: ShellJobObserver = _RecordingObserver()
+        assert isinstance(observer, _RecordingObserver)
         agent = Agent(
             FunctionModel(respond),
             capabilities=[
@@ -119,6 +120,9 @@ class TestShellBackgroundObservation:
             assert job.command == bg_cmd
             assert job.pid > 0
             assert (await job.status()) == (True, None)
+            running_exit, running_result = await job.read_result()
+            assert running_exit is None
+            assert '[exit code:' not in running_result
 
             await _open_gate(gate)
             assert await _wait_finished(job) == 0
@@ -240,8 +244,8 @@ class TestShellBackgroundObservation:
             assert {job.tool_name for job in observer.started} == {'start_command'}
             job1 = started_by_call['start_1']
             job2 = started_by_call['start_2']
-            # `check_command` while running did not stop watching job 1; `stop_command` stopped job 2.
-            assert observer.stopped == [(job2.job_id, 'conv-2')]
+            # `check_command` while running did not settle job 1; `stop_command` collected job 2.
+            assert observer.collected == [(job2.job_id, 'conv-2')]
 
             await _open_gate(gate1)
             assert await _wait_finished(job1) == 3
@@ -254,7 +258,7 @@ class TestShellBackgroundObservation:
             assert '[status: finished]' in result
             assert '[exit code: 3]' in result
 
-            # A subsequent `check_command` on the finished job notifies `on_job_stopped`.
+            # A subsequent `check_command` on the finished job notifies `on_job_collected`.
             check_step = 0
 
             def check_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -270,13 +274,13 @@ class TestShellBackgroundObservation:
             )
             with observe_shell_jobs(observer):
                 await check_agent.run('check finished', conversation_id='conv-2')
-            assert observer.stopped[-1] == (job1.job_id, 'conv-2')
+            assert observer.collected[-1] == (job1.job_id, 'conv-2')
         finally:
             _release_fifo(gate1)
             _release_fifo(gate2)
 
-    async def test_failed_stop_or_check_does_not_call_on_job_stopped(self, tmp_path: Path) -> None:
-        """If `stop_command`'s kill or `check_command`'s read fails, `on_job_stopped` is not called."""
+    async def test_failed_stop_or_check_does_not_call_on_job_collected(self, tmp_path: Path) -> None:
+        """If `stop_command`'s kill or `check_command`'s read fails, `on_job_collected` is not called."""
         gate = tmp_path / 'gate'
         os.mkfifo(gate)
         cmd = f'cat {shlex.quote(str(gate))}; printf "ok\\n"'
@@ -319,7 +323,7 @@ class TestShellBackgroundObservation:
             started_job = observer.started[0]
             started_id = started_job.job_id
 
-            # Make `job.kill()` fail during `stop_command`: observer must NOT receive `on_job_stopped`.
+            # Make `job.kill()` fail during `stop_command`: observer must NOT receive `on_job_collected`.
             fail_run = True
             stop_step = 0
 
@@ -334,9 +338,9 @@ class TestShellBackgroundObservation:
                 await Agent(FunctionModel(stop_respond), capabilities=[_WorkspaceCap(), shell]).run(
                     'stop', conversation_id='c-fail'
                 )
-            assert observer.stopped == []
+            assert observer.collected == []
 
-            # Let the job finish, then fail the log read during `check_command`: `on_job_stopped` must not fire.
+            # Let the job finish, then fail the log read during `check_command`: `on_job_collected` must not fire.
             fail_run = False
             await _open_gate(gate)
             assert await _wait_finished(started_job) == 0
@@ -355,22 +359,31 @@ class TestShellBackgroundObservation:
                 await Agent(FunctionModel(check_respond), capabilities=[_WorkspaceCap(), shell]).run(
                     'check', conversation_id='c-fail'
                 )
-            assert observer.stopped == []
+            assert observer.collected == []
         finally:
             fail_run = False
             _release_fifo(gate)
 
-    def test_shell_job_result_part_attributes(self) -> None:
-        """Not a VCR test: pins `ShellJobResultPart` capability-part metadata with no model request."""
-        part = ShellJobResultPart(
-            content='done\n[exit code: 1]',
-            source=ToolResultSource(tool_name='shell', tool_call_id='call_1'),
-            tool_name='shell',
-            tool_call_id='call_1',
-            outcome='failed',
-        )
-        assert part.kind == 'shell.job_result'
-        assert part.tool_name == 'shell'
-        assert part.tool_call_id == 'call_1'
-        assert part.outcome == 'failed'
-        assert part.source.authority == 'none'
+    async def test_custom_background_shell_job_protocol_conformance(self) -> None:
+        """Not a VCR test: pins `BackgroundShellJob` as a plain protocol with no private constructor kwargs."""
+
+        @dataclass(frozen=True)
+        class _CustomJob:
+            job_id: str = 'job1'
+            command: str = 'echo hi'
+            pid: int = 42
+            tool_name: ShellLaunchTool = 'start_command'
+            tool_call_id: str | None = 'call_1'
+            conversation_id: str | None = 'conv_1'
+            output_path: str = '/tmp/out'
+            status_path: str = '/tmp/status.json'
+
+            async def status(self) -> tuple[bool, int | None]:
+                return False, 0
+
+            async def read_result(self) -> tuple[int | None, str]:
+                return 0, 'hi'
+
+        job: BackgroundShellJob = _CustomJob()
+        assert await job.status() == (False, 0)
+        assert await job.read_result() == (0, 'hi')

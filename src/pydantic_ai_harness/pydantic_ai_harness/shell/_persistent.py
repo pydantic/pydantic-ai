@@ -4,8 +4,9 @@ A command runs as a detached job inside the run's workspace (see `_jobs.py`): a 
 its own session appends the command's combined stdout and stderr to an output log and publishes
 the exit status as JSON. The tool call returns the PID and the log and status paths, which name
 files inside the same workspace the model's other tools act on; the process is not tied to the
-run or the event loop. There is no completion notification: the agent inspects the status file
-itself.
+run or the event loop. `Shell` does not push completion notifications to the model on its own;
+a host can observe launched jobs via `observe_shell_jobs()` to wake a session when a command exits,
+while the agent inspects the status and output files itself.
 """
 
 from __future__ import annotations
