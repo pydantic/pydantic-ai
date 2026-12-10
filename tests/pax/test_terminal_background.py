@@ -3,11 +3,13 @@
 A unit test, since no model is involved: the claim is what goes over the terminal and what comes back.
 """
 
+import itertools
 import os
 import select
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 from prompt_toolkit.application.current import get_app_session
@@ -140,3 +142,12 @@ def test_not_asked_without_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
         os.dup2(saved, 0)
         for fd in (saved, reader, writer):
             os.close(fd)
+
+
+def test_keys_typed_past_the_wait_end_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A paste arriving as the wait runs out does not extend it."""
+    calls = itertools.count()
+    monkeypatch.setattr(background_module, 'time', SimpleNamespace(monotonic=lambda: 0 if next(calls) < 2 else 100))
+    with on_a_terminal() as leader:
+        os.write(leader, b'typed')
+        assert terminal_background() == (None, False)

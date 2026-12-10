@@ -1442,10 +1442,20 @@ async def test_idle_descriptions_and_queue_actions_without_a_turn() -> None:
         live.feed('f4')
         live.feed('x')
         live.feed('paste', 'y')
+        live.feed('up')
         assert live.buffer.text == 'xy'
         await anyio.lowlevel.checkpoint()
         live.feed('s')  # No turn runs, so nothing steers.
         assert live.notice == 'Cannot steer this input now. Commands and shell lines never steer.'
+        # A delivery choice ignores keys that are not its own, and holds the draft through a wakeup.
+        live.choose_delivery()
+        await anyio.lowlevel.checkpoint()
+        live.feed('x')
+        live._set_queue([])  # pyright: ignore[reportPrivateUsage]
+        live.wake()
+        with pytest.raises(PromptWakeup):
+            await live.read()
+        assert live.buffer.text == 'xy'
 
 
 async def test_send_describes_answering_a_question_and_a_checkpoint_delivery() -> None:

@@ -299,7 +299,7 @@ async def test_key_slot_isolates_namespace_and_validates_account() -> None:
 async def test_a_stopping_menu_worker_cancels_its_flow(monkeypatch: pytest.MonkeyPatch) -> None:
     cancelled = anyio.Event()
 
-    async def flow() -> str:
+    async def flow() -> None:
         try:
             await anyio.sleep_forever()
         finally:

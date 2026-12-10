@@ -691,7 +691,7 @@ class LivePrompt:
                         return 'send'
                     case 'after-turn':
                         return 'after turn'
-                    case 'next-checkpoint':
+                    case 'next-checkpoint':  # pragma: no branch -- the cases cover every `SendRoute`.
                         return 'next checkpoint'
             case 'steer':
                 if not self.buffer.text.strip():
