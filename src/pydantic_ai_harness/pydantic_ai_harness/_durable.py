@@ -72,8 +72,9 @@ def _is_durable_container(capability: object) -> bool:
     )
 
 
-# `_monty_exec.in_temporal_workflow` asks Temporal directly, because only Temporal needs Monty
-# called through a portal. This one covers every engine.
+# `_monty_exec.in_temporal_workflow` asks Temporal directly. `CodeMode` reads the portal choice from the
+# engine spec, so only `DynamicWorkflow` and `CodeMode`'s fallback for the deprecated `TemporalAgent` still
+# use it. This one covers every engine.
 def in_durable_context(ctx: RunContext[Any]) -> bool:
     """Whether this run executes inside a durable workflow or flow, without importing the optional extras."""
     return any(_is_durable_container(capability) for capability in ctx.capabilities.values())
