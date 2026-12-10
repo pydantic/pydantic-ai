@@ -93,7 +93,10 @@ uv tool install pydantic-ai-pax
 ```
 
 This gives you the `pax` command (and `pydantic-ai-pax`, which does the same).
-If `pax` doesn't start Pax right after installing, open a new terminal (or run `rehash`), or run it as `pydantic-ai-pax`.
+If `pax` doesn't start Pax right after installing, open a new terminal (or run `rehash`).
+Some systems (including macOS and the BSDs) ship a `pax` archiver that can come first on your `PATH`:
+if `pax` prints archiver errors or waits for input, run `pydantic-ai-pax` instead,
+or the full path to the installed binary (`uv tool dir --bin` prints its directory).
 That is a `uv tool install` of an application, not a library you add to a project. To try Pax
 without installing it, run `uvx pydantic-ai-pax`.
 
@@ -513,8 +516,9 @@ closes; it stays saved, so click it to pick it up again. See
 ## Pax in your own code
 
 - `pax "Explain this repository"` (or `pax -p ...`) runs one prompt and prints only the answer, as JSON when the output is not a string.
-- `pax --agent my_module:agent` chats with your own Pydantic AI agent, or with an
-  [agent spec](../agent-spec.md) file (`pax --agent agent.yml`); add `--web` to chat with it in your browser.
+- `pax --agent my_module:agent` chats with your own Pydantic AI agent, with the agent and deps a
+  factory function returns, or with an [agent spec](../agent-spec.md) file (`pax --agent agent.yml`);
+  add `--web` to chat with it in your browser.
 - `pax acp` serves Pax's coding agent to an editor such as Zed over the Agent Client Protocol.
 - `open_stock_agent(...)` gives your Python code Pax's coding agent, without the terminal.
 - `chat(agent, deps=...)` opens the Pax terminal on any agent.
@@ -659,10 +663,9 @@ in the reference for the details.
 ## Legacy CLI
 
 Pydantic AI also ships `clai`, pronounced "clay", the command line interface that came before Pax.
-**New work in the terminal belongs in Pax**, but `clai` still works and is still the right answer for
-two things: it serves the [Web Chat UI](../web.md) with `clai web`, and it is what
-`agent.to_cli_sync()` opens from your own code. For a single question, use `pax "..."` or `pax -p ...`,
-which runs one prompt and prints only the answer.
+It is deprecated and will be removed in Pydantic AI v3. Pax replaces it: `pax --agent module:agent --web`
+serves your agent in the browser like `clai web`, `agent.to_cli_sync()` opens Pax when it is installed,
+and `pax "..."` or `pax -p ...` runs one prompt and prints only the answer.
 
 Run it without installing anything:
 

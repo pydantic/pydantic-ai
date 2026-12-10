@@ -235,6 +235,14 @@ def in_durable_execution(ctx: RunContext[object]) -> bool:
     return bool(_active_durability(ctx))
 
 
+def _in_replayed_durable_code(ctx: RunContext[object]) -> bool:
+    """Whether this code runs in a durable container the engine replays, where an elapsed-time limit could diverge.
+
+    Engines that run container code once, such as Prefect and Render Workflows, keep the limit.
+    """
+    return any(capability.engine_spec.replays_orchestrator_code for capability in _active_durability(ctx))
+
+
 def _durable_run_ending_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
     """The errors from a sandbox call that fail a durable run instead of reaching the sandbox.
 
@@ -1774,7 +1782,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # runs as an activity (see `_refuse_unbounded_snippets`), so only Temporal calls Monty through a portal.
         replays = in_temporal_workflow() or in_durable_task_orchestration()
         configured = _resolve_resource_limits(self.resource_limits)
-        limits = replay_safe_limits(configured, replayed=replays or in_durable_execution(ctx))
+        limits = replay_safe_limits(configured, replayed=replays or _in_replayed_durable_code(ctx))
         reraise = _durable_run_ending_error_types(ctx)
         if repl is not None and await repl.restore(run_state, limits=limits, use_portal=in_temporal_workflow()):
             # The type checker would reject the names the restored state defines.
@@ -1788,7 +1796,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             sequential_names=sequential_tools,
             global_sequential=global_sequential,
             # The configured limit, kept under durable execution too: Monty's elapsed-time
-            # check is dropped there for replay, but sleeps are charged what they request.
+            # check is dropped where the engine replays, but sleeps are charged what they request.
             max_sleep_seconds=configured.get('max_feed_duration_secs'),
             # Already converted in `__post_init__`; this narrows the field's type.
             os_handler=as_os_handler(self.os_access),
