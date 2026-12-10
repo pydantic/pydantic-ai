@@ -1222,17 +1222,16 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             raise RuntimeError('A durable operation capability must have an explicit `id`.')
         key = (capability_id, operation)
         declaration = self._capability_declarations[key]
-        # The body is the declaring capability's, while what it does is attributed to the registered one: a wrapper
-        # standing in for it carries the lower of their authorities.
-        declaring = operation_capability(capability)
         if not self.in_durable_context:
-            return await bind_declaration_body(declaration, declaring)(*args, **kwargs)
+            return await bind_declaration_body(declaration, capability)(*args, **kwargs)
         if in_durable_unit():
             # The body runs as the capability, as it would in its own unit, so the events it emits
-            # are its own rather than those of the capability whose tool called it.
+            # are its own rather than those of the capability whose tool called it. A wrapper standing in
+            # for the declaring capability is the one named, as it would be inline: it carries the lower
+            # of their authorities.
             args = tuple(_as_capability(value, capability) for value in args)
             kwargs = {key: _as_capability(value, capability) for key, value in kwargs.items()}
-            return await bind_declaration_body(declaration, declaring)(*args, **kwargs)
+            return await bind_declaration_body(declaration, capability)(*args, **kwargs)
 
         args, kwargs = _project_request_context(args, kwargs)
         arguments = bind_arguments(declaration, ctx=ctx, args=args, kwargs=kwargs)
