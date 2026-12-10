@@ -54,13 +54,13 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - `ToolDefinition.tool_kind` must name a defined `ToolKind` whose argument and content shapes fit the tool. The check runs when a run collects its tools, so a stored definition still loads after the kind's module is gone (#9710).
 - `ToolAnnotations` are facts the tool's author states. They are never sent to the model, an unset one never changes behavior, and an MCP server's annotations are that server's statements (#6344).
 - `FunctionToolset`'s `strict`, `include_return_schema`, `durable`, `ui_visibility` and `max_retries` reach a `Tool` that leaves them unset; its `sequential`, `requires_approval` and `defer_loading` reach every tool when `True`; its `metadata` merges under the tool's (`FunctionToolset.add_tool`, #12378, #12572, #13214).
-- A transformer refuses a schema node that is not an object or boolean with a `UserError` that names the tool and path. The check runs when the transformer is built, not on `ToolDefinition`, so one bad MCP tool does not fail a whole `tools/list` (#8620).
+- A transformer refuses a schema node that is not an object or boolean with a `UserError` that names the path. The check runs when the transformer is built, not on `ToolDefinition`, so one bad MCP tool does not fail a whole `tools/list` (#8620).
 - A tool with `unless_tool_kind` is left out only in favor of a tool that stays, counting tools hidden by deferred loading, so a reveal never changes the answer mid-run (#10673).
 
 ### Validation, retries and deferral
 
 - Retries are counted per tool name, in `ToolManager`, against the tool's own `max_retries`. A step carries a failed tool's count forward and clears it when the tool succeeds (`ToolManager.for_run_step`).
-- `ModelRetry` and `ValidationError`, including one the tool body raises (#16349), become a retried tool return and spend the budget. `ToolFailed` becomes a failed tool return and spends none (#5585). Any other exception ends the run unless a capability's `on_tool_execute_error` recovers it.
+- `ModelRetry` and argument `ValidationError` become a retried tool return and spend the budget. A `ValidationError` the tool body raises is currently handled the same way, which #16349 questions. `ToolFailed` becomes a failed tool return and spends none (#5585). Any other exception ends the run unless a capability's `on_tool_execute_error` recovers it.
 - Each stage of a call gets its own copy of the arguments (#16654). Arguments re-validate to the same value across a durable boundary (#13434, #14767, #15809), except a revealed `SecretBytes` (#15810).
 - Function tool calls in one batch have unique `tool_call_id`s; a duplicate raises `UnexpectedModelBehavior` before any call runs (#8782).
 - `prepare_tools` governs every tool the availability gate admits, and tools are re-resolved when capability availability moves mid-step (#8071).
@@ -146,7 +146,7 @@ A reviewer of a PR that touches the area verifies:
 2. **Entered state.** New state on a toolset is safe when two runs share the instance and when the toolset is entered twice. State that must differ per run comes from `for_run()`.
 3. **Both call paths.** A change to validation, deferral or retries behaves the same through the graph (`_tool_execution.py`) and through `ToolManager.handle_call()`, and is tested with `wrap_validation_errors=False` when a nested dispatcher can reach it.
 4. **Retry accounting.** The PR says which failures spend the tool's budget. `ToolFailed`, deferrals and the first availability refusal spend none.
-5. **Tool list stability.** A change that adds, removes or alters a tool mid-run records it in history or says why a re-render is acceptable. State the model was shown does not live only on a toolset instance or in a `ContextVar`. See the restart invariant in [pydantic_ai/AGENTS.md](../pydantic_ai_slim/pydantic_ai/AGENTS.md).
+5. **Tool list stability.** A change that adds, removes or alters a tool mid-run records it in history or says why a re-render is acceptable. State the model was shown does not live only on a toolset instance or in a `ContextVar`. See "Message history invariant: restart from any point" in [pydantic_ai/AGENTS.md](../pydantic_ai_slim/pydantic_ai/AGENTS.md).
 6. **Both MCP SDK generations.** MCP model fields are read through `_mcp_compat` or built from wire aliases, never by one spelling. A branch on `MCP_SDK_V2` or on `initialize_result is None` has a test for each side.
 7. **MCP lifecycle.** A change to connecting, caching or handlers is tested for exit inside a cancelled scope, for a toolset dropped without exit on stdio, and for a notification that arrives during the request it invalidates.
 8. **Untrusted server input.** Text an MCP server or a fetched page controls (instructions, tool descriptions, annotations, results, resource links) is not promoted to instructions, not fetched, and not used to grant approval, unless the user opted in.
@@ -156,7 +156,7 @@ A reviewer of a PR that touches the area verifies:
 12. **Docs.** User-visible changes update `docs/tools.md`, `docs/tools-advanced.md`, `docs/toolsets.md`, `docs/deferred-tools.md`, `docs/native-tools.md`, `docs/common-tools.md` or `docs/mcp/`, and this file when a rule above moves.
 13. **Related work.** A PR that adds or changes public API names the open PRs, issues and features that touch the same concept, found by searching its API words, or says none were found and where it searched. Flag a proposal that adds a second way to do what a wrapper toolset, a capability or a `ToolDefinition` field already does.
 
-## Needs a human or the expert
+## Needs a human
 
 - New public surface: a `ToolDefinition` or `ToolAnnotations` field, an `AbstractToolset` method, a toolset class, an `MCPToolset` argument, a native tool class or a common tool.
 - A change to a default: `max_retries`, `tool_error_behavior`, `cache_tools`, `include_instructions`, `init_timeout`, `read_timeout`, `prefer_tasks`, structured content preference.
