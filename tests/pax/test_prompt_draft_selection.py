@@ -154,6 +154,38 @@ async def test_decoder_selection_copy_escape_and_existing_interrupt(inline: bool
         assert live.buffer.text == ''
 
 
+@pytest.mark.parametrize('query', ['', 'z'])
+async def test_escape_exits_history_search_started_with_selection(query: str) -> None:
+    async with editor() as (live, _, _):
+        live.buffer.replace('draft')
+        live.buffer.select(1, 4)
+        live.feed('ctrl-r')
+        for key in query:
+            live.feed(key)
+        assert live.buffer.search == query
+        live.feed('escape')
+        assert live.buffer.search is None
+        assert live.buffer.text == 'draft'
+        assert live.buffer.selection is None
+
+
+@pytest.mark.parametrize('query', ['', 'z'])
+async def test_interrupt_exits_history_search_started_with_selection(query: str) -> None:
+    async with editor() as (live, _, output):
+        live.buffer.replace('draft')
+        live.buffer.select(1, 4)
+        live.feed('ctrl-r')
+        for key in query:
+            live.feed(key)
+        assert live.buffer.search == query
+        live.feed('ctrl-c')
+        assert live.buffer.search is None
+        assert live.buffer.text == ''
+        assert make_clipboard_copy('raf') not in output.getvalue()
+        with pytest.raises(KeyboardInterrupt):
+            await live.read()
+
+
 async def test_draft_mouse_drag_copy_replace_and_undo_while_output_streams() -> None:
     terminal = SurfaceTerminal(width=80, height=24)
     async with editor(output=terminal) as (live, pipe, _):
