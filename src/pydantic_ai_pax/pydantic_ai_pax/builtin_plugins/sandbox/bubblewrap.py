@@ -1,4 +1,4 @@
-"""`/sandbox bubblewrap`: run the agent's commands and file tools in a bubblewrap wrapper around this folder.
+"""`/workspace bubblewrap`: run the agent's commands and file tools in a bubblewrap wrapper around this folder.
 
 Harness `BubblewrappedWorkspace` wraps the `LocalWorkspace` Pax attaches, so every conversation on this
 machine keeps its history and its folder; only how its commands run changes. It is Linux only, best effort,
@@ -19,13 +19,15 @@ __all__ = ('BUBBLEWRAP_FEATURE', 'PaxBubblewrap', 'bubblewrap_missing', 'bubblew
 BUBBLEWRAP_FEATURE = 'sandbox-bubblewrap'
 """The feature the `sandbox` plugin's `bubblewrap` setting needs, so a build without it ignores the setting."""
 
-OFF_HINT = '/sandbox bubblewrap off runs them without it.'
+OFF_HINT = '/workspace bubblewrap off runs them without it.'
 
 
 def bubblewrap_unsupported() -> str | None:
     """Why this system cannot run the bubblewrap wrapper at all; `None` on Linux. It does no I/O."""
     if sys.platform != 'linux':
-        return 'Bubblewrap runs on Linux only. /sandbox local runs a new conversation in a VM on this machine instead.'
+        return (
+            'Bubblewrap runs on Linux only. /workspace local runs a new conversation in a VM on this machine instead.'
+        )
     return None
 
 

@@ -257,6 +257,7 @@ of it, so `FileSystem(root_dir='data')` under `LocalWorkspace('.')` raises `User
 `denied_patterns` / `read_only_patterns` (`fnmatch`: `*` spans `/`; a directory pattern covers
 descendants; denied and read-only patterns ignore case), `read_only=False` (`True` registers only read tools), `content_hashes=True`
 (`expected_hash` concurrency check), `max_read_lines=2000` (also caps a model's `limit`), `max_read_chars=50_000`, `max_*_results=1000`,
+`max_line_chars=2000` (cuts a longer line: `read_file` keeps its start, `search_files`/`grep` a window around the match; `None` turns it off; search results start with a `[N matching lines in M files]` count),
 `max_image_side=None` and `max_media_bytes=5_000_000` (keyword-only).
 
 - Passing `read_only_patterns` **replaces** the defaults (`**/.git`, `**/.env`, `**/.env.*`, `*.pem`,

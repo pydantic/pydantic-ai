@@ -656,7 +656,7 @@ async def test_run_web_serves_until_cancelled(resume: bool, tmp_path: Path, monk
 
 
 async def test_run_web_works_in_each_sessions_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`pax --web` works where a session runs: `--resume` starts in its directory, `/workspace` starts one elsewhere.
+    """`pax --web` works where a session runs: `--resume` starts in its directory, `/cd` starts one elsewhere.
 
     The process's working directory never changes.
     """
@@ -687,7 +687,7 @@ async def test_run_web_works_in_each_sessions_directory(tmp_path: Path, monkeypa
             found = re.search(r'(http://\S+)/\?token=(\S+)', output.getvalue())
             assert found is not None
             async with httpx.AsyncClient(base_url=found[1], headers={HEADER: found[2]}) as client:
-                sent = await client.post('/api/input', json={'text': f'/workspace {launch}'})
+                sent = await client.post('/api/input', json={'text': f'/cd {launch}'})
                 assert sent.json() == {'menu': None}
                 while 'New session in' not in output.getvalue():
                     await anyio.sleep(0.01)

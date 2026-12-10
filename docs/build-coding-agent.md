@@ -241,7 +241,7 @@ The agent is one `Agent` object. The same module serves the terminal, an editor,
 
 ### In the terminal
 
-[Pax](harness/pax.md) above gives the agent sessions, worktrees and model switching. Pax's plugins, such as `/sandbox` and summarizing compaction, load with `--agent` only when you name them with `-x`; `pax -a coding_agent:agent -p "..."` runs a single headless task. For a plain chat from your own code, [`agent.to_cli_sync()`][pydantic_ai.agent.AbstractAgent.to_cli_sync] opens the legacy [`clai`](cli.md#custom-agents) CLI (install the `cli` extra).
+[Pax](harness/pax.md) above gives the agent sessions, worktrees and model switching. Pax's plugins, such as `/workspace` and summarizing compaction, load with `--agent` only when you name them with `-x`; `pax -a coding_agent:agent -p "..."` runs a single headless task. For a plain chat from your own code, [`agent.to_cli_sync()`][pydantic_ai.agent.AbstractAgent.to_cli_sync] opens the legacy [`clai`](cli.md#custom-agents) CLI (install the `cli` extra).
 
 ### In your editor
 
