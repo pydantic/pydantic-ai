@@ -7394,54 +7394,90 @@ async def test_durability_tool_reveals_survive_workflow_and_activity(allow_model
     assert returns['durability_opener'] == 'opened'
 
 
-def _quiet_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+def _deferred_billing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Loads `billing` and calls its tool only when asked about an invoice, then answers with what the tool said."""
+    prompt = ''.join(
+        str(part.content)
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for part in m.parts
+        if isinstance(part, UserPromptPart)
+    )
+    returns = {
+        part.tool_name: part.content
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for part in m.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    if 'billing_invoice' in returns:
+        return ModelResponse(parts=[TextPart(str(returns['billing_invoice']))])
+    if any(tool.name == 'billing_invoice' for tool in info.function_tools):
+        return ModelResponse(parts=[ToolCallPart('billing_invoice', {})])
+    if 'invoice' in prompt and 'load_capability' not in returns:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])
     return ModelResponse(parts=[TextPart('Nothing to bill.')])
 
 
-_quiet_billing = Capability[None](id='quiet-billing', defer_loading=True)
+def _deferred_billing_tools(ctx: RunContext[None]) -> FunctionToolset[None]:
+    toolset = FunctionToolset[None](id='deferred_billing_inner')
+
+    @toolset.tool_plain
+    def billing_invoice() -> str:
+        return 'Invoice paid.'
+
+    return toolset
 
 
-@_quiet_billing.tool_plain
-def quiet_billing_invoice() -> str:  # pragma: no cover
-    return 'Invoice paid.'
-
-
-_quiet_agent = Agent(
-    FunctionModel(_quiet_model),
-    name='quiet_agent',
+# A dynamic toolset, which `main` listed in a discovery activity on every step even while its capability was unloaded.
+_deferred_billing_agent = Agent(
+    FunctionModel(_deferred_billing_model),
+    name='deferred_billing_agent',
     deps_type=type(None),
-    capabilities=[_quiet_billing, TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+    capabilities=[
+        Capability[None](
+            id='billing',
+            description='Billing tools.',
+            toolsets=[DynamicToolset(_deferred_billing_tools, id='invoice_lookup')],
+            defer_loading=True,
+        ),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
 )
 
 
 @workflow.defn
-class QuietWorkflow:
+class DeferredBillingWorkflow:
     @workflow.run
-    async def run(self) -> str:
-        return (await _quiet_agent.run('Was my invoice paid?')).output
+    async def run(self, prompt: str) -> str:
+        return (await _deferred_billing_agent.run(prompt)).output
 
 
 async def test_durability_deferred_capability_toolset_is_listed_by_an_activity_only_once_loaded(client: Client):
-    """A run that never loads a deferred capability schedules nothing for its toolset; one that does, at the load, and replays."""
+    """A run that never loads a deferred dynamic toolset's capability schedules nothing for it; one that does, at the load, and replays."""
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
-        workflows=[QuietWorkflow, DurabilityRevealWorkflow],
-        plugins=[AgentPlugin(_quiet_agent), AgentPlugin(_durability_reveal_agent)],
+        workflows=[DeferredBillingWorkflow],
+        plugins=[AgentPlugin(_deferred_billing_agent)],
     ):
-        quiet = await client.start_workflow(QuietWorkflow.run, id='quiet-deferred', task_queue=TASK_QUEUE)
+        quiet = await client.start_workflow(
+            DeferredBillingWorkflow.run, args=['Hello'], id='quiet-deferred', task_queue=TASK_QUEUE
+        )
         assert await quiet.result() == 'Nothing to bill.'
         quiet_history = await quiet.fetch_history()
         loading = await client.start_workflow(
-            DurabilityRevealWorkflow.run, args=['refund and open'], id='loading-deferred', task_queue=TASK_QUEUE
+            DeferredBillingWorkflow.run, args=['Was my invoice paid?'], id='loading-deferred', task_queue=TASK_QUEUE
         )
-        await loading.result()
+        assert await loading.result() == 'Invoice paid.'
         loading_history = await loading.fetch_history()
 
-    assert not [name for name in scheduled_activity_types(quiet_history) if 'toolset' in name]
-    assert [name for name in scheduled_activity_types(loading_history) if 'toolset' in name]
-    for workflow_class, history in ((QuietWorkflow, quiet_history), (DurabilityRevealWorkflow, loading_history)):
-        replay = await Replayer(workflows=[workflow_class], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert [name for name in scheduled_activity_types(quiet_history) if 'invoice_lookup' in name] == []
+    assert [name for name in scheduled_activity_types(loading_history) if 'invoice_lookup' in name]
+    for history in (quiet_history, loading_history):
+        replay = await Replayer(workflows=[DeferredBillingWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(
+            history
+        )
         assert replay.replay_failure is None
 
 
