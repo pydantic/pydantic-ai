@@ -1,0 +1,5 @@
+{
+  "against": "v2.78.0",
+  "reason": "`ConversationStore.fork(source_scope=)` now defaults to the fork's `scope`, so `fork(scope=...)` only forks a conversation saved with that scope; `source_scope=None` keeps forking a conversation of any scope (#15358).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16105"
+}

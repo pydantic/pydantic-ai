@@ -4,26 +4,33 @@ from __future__ import annotations
 
 import csv
 import gzip
+import inspect
 import ipaddress
 import re
 import zlib
 from collections.abc import AsyncIterator, Callable
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import httpx2
 import pytest
+from anyio.abc import SocketAttribute, SocketStream
+from anyio.streams.buffered import BufferedByteReceiveStream
+from packaging.version import Version
 
 try:
     import httpx
 except ImportError:  # pragma: no cover
     httpx = None
 
-from pydantic_ai import _ssrf
+from pydantic_ai import _ssrf, models
 from pydantic_ai._ssrf import (
     _DEFAULT_TIMEOUT,  # pyright: ignore[reportPrivateUsage]
     _MAX_REDIRECTS,  # pyright: ignore[reportPrivateUsage]
+    DEFAULT_MAX_DOWNLOAD_BYTES,
     DownloadTooLargeError,
     ResolvedUrl,
     _domain_key,  # pyright: ignore[reportPrivateUsage]
@@ -74,8 +81,20 @@ def mock_ssrf_client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
             assert stream is True
             url, request_kwargs = request
             response = await client.get(url, follow_redirects=follow_redirects, **request_kwargs)
-            if not isinstance(response.headers, (dict, httpx2.Headers)):
-                response.headers = httpx2.Headers()
+            if isinstance(response, httpx2.Response):
+                return response
+            # A mock response stands for one whose body is already read. `safe_download` builds
+            # the `httpx2.Response` it returns from these attributes when it applies `max_bytes`.
+            # A test may hand out the same mock for every hop, so headers set on an earlier one are kept.
+            configured = isinstance(response.headers, (dict, httpx2.Headers))
+            response.headers = httpx2.Headers(response.headers if configured else None)
+            response.status_code = 200
+            response.is_stream_consumed = True
+            response.request = httpx2.Request('GET', url)
+            response.history = []
+            response.extensions = {}
+            if not isinstance(response.content, bytes):
+                response.content = b''
             return response
 
         client.build_request = build_request
@@ -872,6 +891,28 @@ def chunked_stream_response(chunks: list[bytes], *, content_encoding: str | None
 class TestSafeDownload:
     """Tests for safe_download function."""
 
+    def test_public_from_models(self) -> None:
+        """`pydantic_ai.models.safe_download` is the function `download_item` and `web_fetch_tool` use."""
+        assert models.safe_download is safe_download
+
+    def test_parameters_after_url_are_keyword_only(self) -> None:
+        url, *options = inspect.signature(models.safe_download).parameters.values()
+        assert url.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        assert options
+        assert all(option.kind is inspect.Parameter.KEYWORD_ONLY for option in options)
+
+    async def test_private_ip_error_names_allow_local(self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock) -> None:
+        """A direct caller is pointed at `allow_local`, and a file URL user at `force_download`."""
+        mock_dns.return_value = [(2, 1, 6, '', ('192.168.1.1', 0))]
+
+        with pytest.raises(ValueError) as exc_info:
+            await models.safe_download('http://internal.local/file.txt')
+        assert str(exc_info.value) == (
+            'Access to private/internal IP address (192.168.1.1) is blocked. '
+            "Pass `allow_local=True` to allow local network access, or set `force_download='allow-local'` on a file URL."
+        )
+        mock_ssrf_client.return_value.get.assert_not_called()
+
     async def test_negative_max_bytes_rejected(self) -> None:
         with pytest.raises(ValueError, match='max_bytes must be non-negative'):
             await safe_download('https://example.com/file.txt', max_bytes=-1)
@@ -896,6 +937,49 @@ class TestSafeDownload:
         assert '93.184.215.14' in call_args[0][0]
         assert call_args[1]['headers']['Host'] == 'example.com'
         assert call_args[1]['extensions'] == {'sni_hostname': 'example.com'}
+
+    @pytest.mark.skipif(
+        Version(version('httpx2')) < Version('2.13.1'),
+        reason='`httpcore2` before 2.13.1 ignores `sni_hostname` in a proxy tunnel',
+    )
+    async def test_proxy_tunnel_tls_names_original_hostname(
+        self, mock_dns: AsyncMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Through a proxy, the TLS handshake in the `CONNECT` tunnel names the original host, not the resolved IP.
+
+        The server picks its certificate by that name. This can't be a VCR test: the handshake happens below
+        HTTPX. The local proxy captures the client's first TLS record and closes, so nothing leaves the machine.
+        """
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        for var in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'ssl_cert_file', 'ssl_cert_dir'):
+            monkeypatch.delenv(var, raising=False)
+            monkeypatch.delenv(var.upper(), raising=False)
+
+        tunnels: list[tuple[bytes, bytes]] = []
+
+        async def capture_tunnel(stream: SocketStream) -> None:
+            async with stream:
+                received = BufferedByteReceiveStream(stream)
+                request = await received.receive_until(b'\r\n\r\n', max_bytes=4096)
+                await stream.send(b'HTTP/1.1 200 Connection established\r\n\r\n')
+                # A TLS record header is 5 bytes, and its last two are the record's length.
+                record_header = await received.receive_exactly(5)
+                client_hello = await received.receive_exactly(int.from_bytes(record_header[3:], 'big'))
+                tunnels.append((request.partition(b'\r\n')[0], client_hello))
+
+        async with await anyio.create_tcp_listener(local_host='127.0.0.1') as listener:
+            monkeypatch.setenv('HTTPS_PROXY', f'http://127.0.0.1:{listener.extra(SocketAttribute.local_port)}')
+            async with anyio.create_task_group() as proxy:
+                proxy.start_soon(listener.serve, capture_tunnel)
+                with pytest.raises(httpx2.RequestError):
+                    await safe_download('https://example.com/file.txt')
+                proxy.cancel_scope.cancel()
+
+        ((connect, client_hello),) = tunnels
+        assert connect == b'CONNECT 93.184.215.14:443 HTTP/1.1'
+        hostname = b'example.com'
+        # Server Name Indication (RFC 6066): the `host_name` type, the name's length, then the name.
+        assert b'\x00' + len(hostname).to_bytes(2, 'big') + hostname in client_hello
 
     @pytest.mark.skipif(httpx is None, reason='legacy httpx is not installed')
     async def test_request_errors_remain_compatible_with_legacy_httpx(
@@ -1208,6 +1292,19 @@ class TestSafeDownload:
         with pytest.raises(DownloadTooLargeError, match=f'maximum size of {max_bytes} bytes'):
             await safe_download('https://example.com/file.txt', max_bytes=max_bytes)
 
+    async def test_default_max_bytes_rejects_oversized_body(
+        self, serve_requests: Callable[[RequestHandler], None], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without `max_bytes`, a body over the default 50 MiB limit is refused."""
+        assert DEFAULT_MAX_DOWNLOAD_BYTES == models._MAX_FILE_URL_DOWNLOAD_BYTES == 50 * 1024 * 1024  # pyright: ignore[reportPrivateUsage]
+        assert inspect.signature(safe_download).parameters['max_bytes'].default is DEFAULT_MAX_DOWNLOAD_BYTES
+        assert safe_download.__kwdefaults__ is not None
+        monkeypatch.setitem(safe_download.__kwdefaults__, 'max_bytes', 1024)
+        serve_requests(stream_response(bytes(1025)))
+
+        with pytest.raises(DownloadTooLargeError, match='maximum size of 1024 bytes'):
+            await safe_download('https://example.com/file.txt')
+
     @pytest.mark.parametrize('max_bytes', [None, 64])
     async def test_x_gzip_alias(self, serve_requests: Callable[[RequestHandler], None], max_bytes: int | None) -> None:
         payload = b'x-gzip body'
@@ -1349,14 +1446,14 @@ class TestSafeDownload:
     async def test_unbounded_download_leaves_content_encoding_to_httpx2(
         self, serve_requests: Callable[[RequestHandler], None], coding: str, encoded: bytes
     ) -> None:
-        """Without `max_bytes`, codings other than a single gzip are httpx2's to decode.
+        """With `max_bytes=None` (the unbounded opt-in), codings other than a single gzip are httpx2's to decode.
 
         httpx2 decodes what it supports on this install and passes the rest through, so the
         download matches what httpx2 makes of the same response on its own.
         """
         serve_requests(stream_response(encoded, content_encoding=coding))
 
-        response = await safe_download('https://example.com/file.txt')
+        response = await safe_download('https://example.com/file.txt', max_bytes=None)
 
         assert response.content == httpx2.Response(200, content=encoded, headers={'content-encoding': coding}).content
 
@@ -1390,7 +1487,7 @@ class TestSafeDownload:
     async def test_unbounded_download_sends_the_client_default_accept_encoding(
         self, serve_requests: Callable[[RequestHandler], None]
     ) -> None:
-        """Without `max_bytes`, the client's default `Accept-Encoding` goes out unchanged."""
+        """With `max_bytes=None`, the client's default `Accept-Encoding` goes out unchanged."""
         seen: list[str] = []
 
         def handle_request(request: httpx2.Request) -> httpx2.Response:
@@ -1399,7 +1496,7 @@ class TestSafeDownload:
 
         serve_requests(handle_request)
 
-        response = await safe_download('https://example.com/file.txt')
+        response = await safe_download('https://example.com/file.txt', max_bytes=None)
         assert response.content == b'ok'
         assert seen == [httpx2.AsyncClient().headers['accept-encoding']]
 

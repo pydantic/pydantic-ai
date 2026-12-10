@@ -1,6 +1,6 @@
-"""`/sandbox local smol` and `/sandbox local boxlite`: a microVM on this machine; the GitHub token is written into the VM.
+"""`/workspace local smol` and `/workspace local boxlite`: a microVM on this machine; the GitHub token is written into the VM.
 
-`/sandbox local` alone asks which: SmolVM (`smol`) runs on macOS (Apple silicon), Linux, and Windows; BoxLite
+`/workspace local` alone asks which: SmolVM (`smol`) runs on macOS (Apple silicon), Linux, and Windows; BoxLite
 (`boxlite`) on macOS (Apple silicon) and Linux. No proxy stands between the VM and GitHub, so `give_github_login`
 writes the token into the VM's home, where anything run there can read it, and it goes when the VM does. Nothing of
 this machine is mounted into the VM: like a cloud sandbox, it holds a copy of the checkout, and it has network
@@ -45,12 +45,14 @@ from pydantic_ai_harness.computer_use import (
     SupportsZoom,
     UnsupportedActionError,
 )
+from pydantic_ai_harness.computer_use._display import SupportsRestartReporting
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     SANDBOX_ENV,
     GitHubCredential,
     ref_provider,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
+from pydantic_ai_pax.cli.install import install_hint
 
 _T = TypeVar('_T')
 
@@ -61,7 +63,9 @@ _SYNC_TIMEOUT = 60.0
 
 logger = logging.getLogger(__name__)
 
-_INSTALL = "Install Pax with it: uv tool install 'pydantic-ai-pax[local]'."
+
+def _install() -> str:
+    return f'Install Pax with it: {install_hint("local")}.'
 
 
 def _not_on_intel_mac(title: str) -> str | None:
@@ -73,7 +77,7 @@ def _not_on_intel_mac(title: str) -> str | None:
 async def _boot(
     backend: SandboxBackend, name: str, delete: Callable[[WorkspaceRef], Awaitable[None]]
 ) -> tuple[WorkspaceRef, SandboxBackend]:
-    """Boot a new VM and make its working folder, deleting it if that fails; the ref `/sandbox` records for it."""
+    """Boot a new VM and make its working folder, deleting it if that fails; the ref `/workspace` records for it."""
     try:
         await backend.working_dir()
     except BaseException:
@@ -87,7 +91,7 @@ async def _boot(
 
 @dataclass(frozen=True)
 class SmolProvider:
-    """`/sandbox local smol`: [SmolVM](https://smolmachines.com) microVMs on this machine, with no account or key."""
+    """`/workspace local smol`: [SmolVM](https://smolmachines.com) microVMs on this machine, with no account or key."""
 
     name: str = 'local smol'
     title: str = 'SmolVM'
@@ -103,16 +107,16 @@ class SmolProvider:
         if desktop:
             if sys.platform == 'win32':
                 return 'SmolVM desktop mode needs smolmachines, which has no Windows build.'
-            return _not_on_intel_mac(self.title) or f'SmolVM desktop support needs smolmachines. {_INSTALL}'
+            return _not_on_intel_mac(self.title) or f'SmolVM desktop support needs smolmachines. {_install()}'
         if find_cli() is not None:
             return None
         if sys.platform == 'win32':
             return (
                 'Install SmolVM: unzip the windows-x86_64 release from https://github.com/smol-machines/smolvm/releases '
                 'into a folder on PATH. It needs the Windows Hypervisor Platform. '
-                '/sandbox local smol on Windows has not been tested on a Windows host yet.'
+                '/workspace local smol on Windows has not been tested on a Windows host yet.'
             )
-        return _not_on_intel_mac(self.title) or f'SmolVM support is not installed. {_INSTALL}'
+        return _not_on_intel_mac(self.title) or f'SmolVM support is not installed. {_install()}'
 
     def _backend(self, ref: WorkspaceRef | None, *, desktop: bool = False) -> SandboxBackend:
         ref = None if ref is None else WorkspaceRef(provider='smol', id=ref.id)
@@ -159,14 +163,14 @@ class SmolProvider:
                 if backend.reached:
                     await backend.run(['sync'], timeout=_SYNC_TIMEOUT)
         except WorkspaceUnavailableError:
-            # One deleted already, as by `/sandbox delete`, has nothing to write back.
+            # One deleted already, as by `/workspace delete`, has nothing to write back.
             pass
         except WorkspaceError:
-            # Best effort, so the session's other sandboxes still close, and `/sandbox delete` still reports success.
+            # Best effort, so the session's other sandboxes still close, and `/workspace delete` still reports success.
             logger.warning('Could not stop or sync SmolVM sandbox %s', backend.ref, exc_info=True)
 
     async def delete(self, ref: WorkspaceRef) -> None:
-        """Delete the VM `ref` names; the harness's ref, or `/sandbox`'s, as only the id is read."""
+        """Delete the VM `ref` names; the harness's ref, or `/workspace`'s, as only the id is read."""
         if find_spec('smol') is not None:
             from pydantic_ai_harness.smol_sandbox import SmolSandbox
 
@@ -179,7 +183,7 @@ class SmolProvider:
 
 @dataclass(frozen=True)
 class BoxLiteProvider:
-    """`/sandbox local boxlite`: [BoxLite](https://github.com/boxlite-ai/boxlite) micro-VMs on this machine, with no key."""
+    """`/workspace local boxlite`: [BoxLite](https://github.com/boxlite-ai/boxlite) micro-VMs on this machine, with no key."""
 
     name: str = 'local boxlite'
     title: str = 'BoxLite'
@@ -192,10 +196,10 @@ class BoxLiteProvider:
         if find_spec('boxlite') is not None:
             return None
         if sys.platform == 'win32':
-            return 'BoxLite does not run on Windows: use /sandbox local smol.'
+            return 'BoxLite does not run on Windows: use /workspace local smol.'
         return (
             _not_on_intel_mac(self.title)
-            or f'BoxLite support is not installed. {_INSTALL} It needs Python 3.14 or older.'
+            or f'BoxLite support is not installed. {_install()} It needs Python 3.14 or older.'
         )
 
     def _backend(self, ref: WorkspaceRef | None, *, desktop: bool = False) -> SandboxBackend:
@@ -228,7 +232,7 @@ class BoxLiteProvider:
         pass
 
     async def delete(self, ref: WorkspaceRef) -> None:
-        """Delete the box `ref` names; the harness's ref, or `/sandbox`'s, as only the id is read."""
+        """Delete the box `ref` names; the harness's ref, or `/workspace`'s, as only the id is read."""
         if (missing := self.missing()) is not None:
             raise WorkspaceUnavailableError(missing)
         from pydantic_ai_harness.boxlite_sandbox import BoxLiteSandbox
@@ -264,6 +268,9 @@ class _ReachedDisplay:
             raise UnsupportedActionError('This display cannot report the pointer position.')
         display = self._display
         return await self._call(display.cursor_position)
+
+    def take_restart(self) -> bool:
+        return isinstance(self._display, SupportsRestartReporting) and self._display.take_restart()
 
 
 class _Reached(WorkspaceBackend, SupportsCommands):

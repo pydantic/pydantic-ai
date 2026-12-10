@@ -70,7 +70,7 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness import ArtifactScanner
+from pydantic_ai_harness import ArtifactScanner, HarnessDeprecationWarning
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
 from pydantic_ai_harness.compaction import SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.memory import (
@@ -95,7 +95,7 @@ from pydantic_ai_harness.system_reminders import LLMReminder, SystemReminders
 from tests._inline_snapshot import snapshot
 from tests.conftest import RequestCapture, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
-from tests.harness._recording_durability import RecordingDurability
+from tests.harness._recording_durability import FunctionToolsetRejectingDurability, RecordingDurability
 from tests.harness._rendering import sent_messages
 from tests.harness.conftest import IsPartialDict
 from tests.models.conftest import json_objects
@@ -107,12 +107,6 @@ with try_import() as provider_imports:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.openai import OpenAIProvider
-
-
-class FunctionToolsetRejectingDurability(RecordingDurability):
-    """Rejects executing function toolsets added per-run, as Temporal and Prefect do."""
-
-    engine_spec = replace(RecordingDurability.engine_spec, unsupported_runtime_toolset_kinds=frozenset({'function'}))
 
 
 class _SubclassedMemory(Memory[object]):
@@ -160,10 +154,18 @@ async def test_memory_symlink_escape_is_model_retry(tmp_path: Path) -> None:
     assert (tmp_path / 'outside.md').read_text() == 'secret'
 
 
-async def test_file_store_recovers_corrupt_receipts(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    'journal',
+    [
+        pytest.param('not json', id='invalid-json'),
+        pytest.param('[{"a": ' + '1' * 5_000 + '}]', id='oversized-integer'),
+        pytest.param('[' * 100_000 + ']' * 100_000, id='deeply-nested'),
+    ],
+)
+async def test_file_store_recovers_corrupt_receipts(tmp_path: Path, journal: str) -> None:
     root = tmp_path / 'store'
     root.mkdir()
-    (root / '.memory-operations.json').write_text('not json')
+    (root / '.memory-operations.json').write_text(journal)
     toolset = MemoryToolset(Memory[None](store=FileMemoryStore('.', workspace=LocalWorkspaceBackend(root))))
     assert (await toolset.write_memory(_ctx(), 'new'))['status'] == 'created'
     assert (root / 'main' / 'MEMORY.md').read_text() == 'new\n'
@@ -735,6 +737,154 @@ class TestWriteMemory:
         assert memory_file is not None
         assert memory_file.content == '- likes uv\r\n- uses macOS\r\n- tabs\r\n'
 
+    @pytest.mark.parametrize(
+        ('stored', 'old_text', 'content', 'expected'),
+        [
+            pytest.param(
+                '- likes pip  \n- uses Linux\n',
+                '- likes pip\n- uses Linux',
+                '- likes uv\n- uses macOS',
+                '- likes uv\n- uses macOS\n',
+                id='trailing-spaces-in-file',
+            ),
+            pytest.param(
+                '- likes pip\t\n- uses Linux\n',
+                '- likes pip\n- uses Linux',
+                '- likes uv\n- uses macOS',
+                '- likes uv\n- uses macOS\n',
+                id='trailing-tab-in-file',
+            ),
+            pytest.param(
+                '- likes pip\n- uses Linux\n',
+                '- likes pip  \n- uses Linux',
+                '- likes uv\n- uses macOS',
+                '- likes uv\n- uses macOS\n',
+                id='trailing-spaces-in-old-text',
+            ),
+            pytest.param(
+                '- likes pip\n- uses Linux\n',
+                '- likes pip\r\n- uses Linux',
+                '- likes uv\r\n- uses macOS',
+                '- likes uv\n- uses macOS\n',
+                id='crlf-old-text-on-lf-file',
+            ),
+            pytest.param(
+                '- likes pip  \r\n- uses Linux\r\n- tabs\r\n',
+                '- likes pip\n- uses Linux',
+                '- likes uv\n- uses macOS',
+                '- likes uv\r\n- uses macOS\r\n- tabs\r\n',
+                id='crlf-file-with-trailing-spaces',
+            ),
+            pytest.param(
+                '- a  \n\n- b\n',
+                '- a\n\n',
+                '',
+                '- b\n',
+                id='delete-trailing-blank-line',
+            ),
+            pytest.param(
+                '- a\n\n- b  \n',
+                '\n\n- b\n',
+                '',
+                '- a',
+                id='delete-leading-blank-line',
+            ),
+            pytest.param(
+                '- likes pip tools\n- likes pip  \n',
+                '- likes pip\n',
+                '- likes uv\n',
+                '- likes pip tools\n- likes uv\n',
+                id='prefix-on-earlier-line-does-not-cause-ambiguity',
+            ),
+            pytest.param(
+                '- likes pip\n- likes pip  \n',
+                '- likes pip\n',
+                '- likes uv\n',
+                '- likes uv\n- likes pip  \n',
+                id='exact-takes-precedence',
+            ),
+            pytest.param(
+                '- likes pip\r\n- likes pip  \r\n',
+                '- likes pip\n',
+                '- likes uv\n',
+                '- likes uv\r\n- likes pip  \r\n',
+                id='line-ending-takes-precedence-over-trailing-spaces',
+            ),
+        ],
+    )
+    async def test_edit_trailing_whitespace_and_line_ending_matching(
+        self, stored: str, old_text: str, content: str, expected: str
+    ) -> None:
+        """Direct toolset matrix for line-ending and trailing-space fallback cases a VCR exchange cannot enumerate."""
+        capability = Memory[None]()
+        toolset = MemoryToolset(capability)
+        await _seed(capability.store, 'main/MEMORY.md', stored)
+
+        result = await toolset.write_memory(_ctx('edit'), content, old_text=old_text)
+
+        assert result['status'] == 'updated'
+        memory_file = await capability.store.read('main/MEMORY.md', max_chars=1_000)
+        assert memory_file is not None
+        assert memory_file.content == expected
+
+    @pytest.mark.parametrize(
+        ('stored', 'old_text', 'expected_error'),
+        [
+            pytest.param(
+                '- likes pip  \n- likes pip\t\n',
+                '- likes pip\n',
+                'appears 2 times',
+                id='ambiguous-trailing-whitespace',
+            ),
+            pytest.param('a \na \na\n', 'a\na\n', 'appears 2 times', id='overlapping-trailing-whitespace'),
+            pytest.param('- a\r\n- b\r\n- a\r\n- b\r\n', '- a\n- b', 'appears 2 times', id='ambiguous-crlf-normalized'),
+            pytest.param('- likes pip\n', '', 'was not found', id='empty-old-text'),
+            pytest.param('- likes pip\n', '   \n', 'was not found', id='whitespace-only-old-text'),
+            pytest.param('Intro.\n\n## Prefs\n', 'Intro. ## Prefs', 'was not found', id='does-not-match-across-lines'),
+            pytest.param('- likes pip tools\n', '- likes pip\n', 'was not found', id='trailing-newline-requires-eol'),
+            pytest.param('x - b\n', '\n- b', 'was not found', id='leading-newline-requires-line-start'),
+            pytest.param('foobar\n', 'foo ', 'was not found', id='inline-trailing-space-not-stripped'),
+        ],
+    )
+    async def test_edit_trailing_whitespace_errors_do_not_mutate(
+        self, stored: str, old_text: str, expected_error: str
+    ) -> None:
+        """Direct toolset matrix verifying ambiguous and boundary-violating fallback edits fail without mutating."""
+        capability = Memory[None]()
+        toolset = MemoryToolset(capability)
+        await _seed(capability.store, 'main/MEMORY.md', stored)
+        before = await capability.store.read('main/MEMORY.md', max_chars=1_000)
+
+        with pytest.raises(ModelRetry, match=expected_error):
+            await toolset.write_memory(_ctx('edit'), 'new', old_text=old_text)
+
+        assert await capability.store.read('main/MEMORY.md', max_chars=1_000) == before
+
+    async def test_agent_edit_with_trailing_spaces_avoids_retry(self) -> None:
+        store = InMemoryMemoryStore()
+        await _seed(store, 'main/MEMORY.md', '- likes pip  \n- uses Linux\n')
+        calls = 0
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            'write_memory',
+                            {'content': '- likes uv\n- uses Linux', 'old_text': '- likes pip\n- uses Linux'},
+                            tool_call_id='edit',
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('updated')])
+
+        result = await Agent(FunctionModel(model), capabilities=[Memory(store=store)]).run('switch pip to uv')
+        assert result.output == 'updated'
+        assert calls == 2
+        assert store.files['main/MEMORY.md'] == '- likes uv\n- uses Linux\n'
+
     async def test_subfile_normalization_empty_append_and_invalid_name(self) -> None:
         capability = Memory[None]()
         toolset = MemoryToolset(capability)
@@ -744,6 +894,38 @@ class TestWriteMemory:
             await toolset.write_memory(_ctx('empty'), '   ')
         with pytest.raises(ModelRetry, match='not a valid memory filename'):
             await toolset.write_memory(_ctx('invalid'), 'body', file='../secret')
+
+    async def test_filename_with_spaces_normalizes_to_dashes(self) -> None:
+        capability = Memory[None]()
+        toolset = MemoryToolset(capability)
+
+        created = await toolset.write_memory(_ctx('create'), '- arrived early', file='SITE VISIT.md')
+        assert created['file'] == 'SITE-VISIT.md'
+        assert created['status'] == 'created'
+
+        appended = await toolset.write_memory(_ctx('append'), '- checked roof', file='  SITE   VISIT  ')
+        assert appended['file'] == 'SITE-VISIT.md'
+        assert appended['status'] == 'appended'
+
+        assert await toolset.read_memory(_ctx('read-spaced'), 'SITE VISIT.md') == '- arrived early\n- checked roof\n'
+        assert await toolset.read_memory(_ctx('read-dashed'), 'SITE-VISIT.md') == '- arrived early\n- checked roof\n'
+
+        deleted = await toolset.delete_memory(_ctx('delete'), 'SITE VISIT')
+        assert deleted['file'] == 'SITE-VISIT.md'
+        assert deleted['status'] == 'deleted'
+
+        for bad_name in (
+            '../secret',
+            '.. /secret',
+            'SITE .. VISIT.md',
+            'dir/SITE VISIT.md',
+            '   ',
+            ' .md',
+            'SITE\nVISIT.md',
+            'SITE\tVISIT.md',
+        ):
+            with pytest.raises(ModelRetry, match='not a valid memory filename'):
+                await toolset.write_memory(_ctx(f'bad-{bad_name!r}'), 'body', file=bad_name)
 
     async def test_edit_errors_do_not_mutate(self) -> None:
         capability = Memory[None]()
@@ -1053,6 +1235,57 @@ class TestReadDeleteMemory:
         assert await toolset.read_memory(_ctx(), 'topic') == 'body\n'
         with pytest.raises(ModelRetry, match='no memory file'):
             await toolset.read_memory(_ctx(), 'missing')
+
+    async def test_read_missing_main_notebook_returns_empty(self) -> None:
+        store = InMemoryMemoryStore()
+        toolset = MemoryToolset(Memory[None](store=store))
+        await toolset.write_memory(_ctx('write'), 'body', file='topic')
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+        assert await toolset.read_memory(_ctx(tracer=provider.get_tracer('memory-test')), 'MEMORY.md') == ''
+        assert await toolset.read_memory(_ctx(), 'MEMORY') == ''
+        assert await store.read('main/MEMORY.md', max_chars=1_000) is None
+
+        read_span = next(span for span in exporter.get_finished_spans() if span.name == 'memory.read')
+        assert read_span.attributes is not None
+        assert read_span.attributes['memory.outcome'] == 'ok'
+        assert read_span.attributes['memory.chars'] == 0
+
+        with pytest.raises(ModelRetry, match='no memory file'):
+            await toolset.read_memory(_ctx(), 'missing')
+
+        calls = 0
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart('read_memory', {'file': 'MEMORY.md'}, tool_call_id='read-main')]
+                )
+            if calls == 2:
+                return ModelResponse(
+                    parts=[ToolCallPart('read_memory', {'file': 'missing.md'}, tool_call_id='read-missing')]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        result = await Agent(FunctionModel(model), capabilities=[Memory(store=store)]).run('check memory')
+        assert result.output == 'done'
+        returns = {
+            part.tool_call_id: part
+            for msg in result.all_messages()
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        }
+        assert returns['read-main'].outcome == 'success'
+        assert returns['read-main'].content == ''
+        assert returns['read-missing'].outcome == 'retried'
+        assert isinstance(returns['read-missing'].content, str)
+        assert 'no memory file' in returns['read-missing'].content
 
     async def test_oversized_external_file_is_bounded_and_not_tool_editable(self) -> None:
         store = DelegatingStore()
@@ -2776,25 +3009,17 @@ class TestConfigurationAndSpecs:
         with pytest.raises(ValueError, match='invalid memory path'):
             await agent.run('hi', deps=namespace)
 
-    def test_positional_field_order_is_stable(self) -> None:
-        """New fields must be keyword-only; inserting one would rebind callers' positional arguments."""
-        assert [f.name for f in fields(Memory) if f.init and not f.kw_only] == [
-            'store',
-            'store_resolver',
-            'agent_name',
-            'namespace',
-            'inject_memory',
-            'max_tokens',
-            'max_lines',
-            'max_memory_size',
-            'max_search_results',
-            'max_search_result_chars',
-            'max_search_files',
-            'guidance',
-            'injection_errors',
-        ]
-        capability = Memory[None](InMemoryMemoryStore(), None, 'main', 'tenant')
-        assert (capability.agent_name, capability.namespace) == ('main', 'tenant')
+    def test_only_the_store_is_positional(self) -> None:
+        """Every field but `store` is keyword-only, so adding one can't rebind a caller's positional argument."""
+        assert [f.name for f in fields(Memory) if f.init and not f.kw_only] == ['store']
+        store = InMemoryMemoryStore()
+        with pytest.warns(
+            HarnessDeprecationWarning,
+            match='Passing `store_resolver`, `agent_name`, `namespace` positionally to `Memory` is deprecated',
+        ):
+            capability = Memory[None](store, None, 'main', 'tenant')  # pyright: ignore[reportCallIssue]
+        assert capability.store is store
+        assert (capability.store_resolver, capability.agent_name, capability.namespace) == (None, 'main', 'tenant')
 
     async def test_spec_schema_and_custom_capability_loading(self) -> None:
         schema = AgentSpec.model_json_schema_with_capabilities([Memory])

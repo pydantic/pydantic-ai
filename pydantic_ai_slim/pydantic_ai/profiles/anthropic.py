@@ -65,7 +65,7 @@ model because `models/bedrock.py` cannot import from `models/anthropic/` without
 """
 
 _COUNTING_STRICT_SCHEMAS: ContextVar[bool] = ContextVar('pydantic_ai_counting_strict_schemas', default=False)
-"""Set while schemas are transformed only to count them against Anthropic's strict schema limits.
+"""Set while schemas are transformed on trial, or only to count them against Anthropic's strict schema limits.
 
 The transformer then doesn't warn about a strict schema that may not be sent. It lives here, rather than beside either
 model, because `models/bedrock.py` cannot import from `models/anthropic/` without the `anthropic` SDK.
@@ -319,6 +319,16 @@ class AnthropicModelProfile(ModelProfile, total=False):
     When the provider's profile doesn't set it, `AnthropicModel` turns it on for the `AsyncAnthropic` client and leaves
     it off for every other client. Of those, Claude Platform on AWS (`AsyncAnthropicAWS`) and Microsoft Foundry also
     send those versions, but haven't been verified to accept `allowed_callers` with citations.
+    """
+
+    anthropic_fits_thinking_budget_to_max_tokens: bool
+    """Whether to lower the `budget_tokens` that unified `thinking` maps to when an explicit `max_tokens` is at or below
+    it, which the Claude API rejects. Default: `False`.
+
+    The budget becomes `max_tokens - 4096`, at least 1024. It isn't changed when `max_tokens` is 1024 or less, when the
+    request has the `interleaved-thinking-2025-05-14` beta, or when `anthropic_thinking` sets the budget. When the
+    provider's profile doesn't set it, `AnthropicModel` turns it on for Claude models on the `AsyncAnthropic` client,
+    and leaves it off for the other clients, where it's unverified.
     """
 
     anthropic_supports_inference_geo: bool
