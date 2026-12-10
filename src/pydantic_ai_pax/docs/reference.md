@@ -984,7 +984,12 @@ If work has started, the rename is refused without changing saved data or live m
 selections. Project files and historical messages keep their original IDs. Pax names project files that still pin the old ID, so you can
 update them before restarting. Explicit plugin pins in `coder.delegate_models[*].model` or
 `compaction.summarization_model` refuse an ID change before saving anything. Update those plugin
-settings first; project plugin pins require `/reload` too. Pax checks these reference fields under
+settings with `/plugins configure NAME`. If the plugin has no settings menu, remove
+its saved declaration with `/plugins remove NAME`, then add the revised declaration
+with `/plugins add NAME MODULE JSON`. For project pins, edit the named fields under
+`plugins[].settings` in the named project file, then run `/reload`. The refusal lists
+all saved and loaded project plugin pins; Pax does not rewrite plugin declarations.
+Retired workspace model fields remain historical and are unchanged. Pax checks these reference fields under
 every plugin ID, including custom IDs. The web settings menu edits labels and request settings; use
 the terminal for ID changes.
 

@@ -240,9 +240,11 @@ class CommandContext:
             check_activity()
             updates: list[tuple[CommandContext, dict[str, JsonValue], Settings]] = []
             live_models: set[str] = set()
+            project_plugin_pins: list[tuple[str, str]] = []
             for context in contexts:
-                changed, settings = _renamed_model_settings(context, old=old, new=new)
+                changed, settings, pins = _renamed_model_settings(context, old=old, new=new)
                 updates.append((context, changed, settings))
+                project_plugin_pins.extend(pins)
                 live_models.update(model_references(context.project.overrides))
                 live_models.update(
                     model_references(
@@ -252,7 +254,13 @@ class CommandContext:
                 )
                 if renamed_references(context.project.overrides, old=old, new=new):
                     projects.add(terminal_text(str(context.project.path or 'project settings'), keep=''))
-            self.store.rename_model(old=old, new=new, live_models=live_models, before_commit=check_activity)
+            self.store.rename_model(
+                old=old,
+                new=new,
+                live_models=live_models,
+                project_plugin_pins=project_plugin_pins,
+                before_commit=check_activity,
+            )
             for context, changed, settings in updates:
                 for key in changed:
                     context._apply(key, settings, broadcast=False)
@@ -364,22 +372,19 @@ class CommandContext:
 PROJECT_USAGE = 'Usage: /project [approve NAME...|all | revoke NAME...|all]'
 
 
-def _renamed_model_settings(context: CommandContext, *, old: str, new: str) -> tuple[dict[str, JsonValue], Settings]:
-    """Prepare validated live preferences before the stored model is moved."""
-    pins = [
-        terminal_text(pin, keep='')
+def _renamed_model_settings(
+    context: CommandContext, *, old: str, new: str
+) -> tuple[dict[str, JsonValue], Settings, list[tuple[str, str]]]:
+    """Prepare validated live preferences and blocking project pins before the stored model is moved."""
+    pins: list[tuple[str, str]] = [
+        (str(context.project.path or 'project settings'), pin)
         for plugin in context.project.plugins
         for pin in plugin_model_pins(plugin.id, plugin.settings, model=old)
     ]
-    if pins:
-        path = terminal_text(str(context.project.path or 'project settings'), keep='')
-        raise ValueError(
-            f'Cannot change {old}: {", ".join(pins)} still pins it in {path}. Update the project plugin settings and /reload first. Nothing was changed.'
-        )
     changed = renamed_references({key: context.setting(key) for key in MODEL_REFERENCES}, old=old, new=new)
     updated = context.settings.model_dump(exclude_unset=True)
     updated.update({SETTING_FIELDS[key]: value for key, value in changed.items()})
-    return changed, Settings.model_validate(updated)
+    return changed, Settings.model_validate(updated), pins
 
 
 def _one_line(path: Path) -> str:

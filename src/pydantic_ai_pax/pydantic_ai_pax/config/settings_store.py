@@ -325,7 +325,13 @@ class SettingsStore:
         return True
 
     def rename_model(
-        self, *, old: str, new: str, live_models: Iterable[str] = (), before_commit: Callable[[], None] = lambda: None
+        self,
+        *,
+        old: str,
+        new: str,
+        live_models: Iterable[str] = (),
+        project_plugin_pins: Iterable[tuple[str, str]] = (),
+        before_commit: Callable[[], None] = lambda: None,
     ) -> None:
         """Move a saved model and all overrides atomically, updating saved model references.
 
@@ -337,7 +343,7 @@ class SettingsStore:
             connection.execute('BEGIN IMMEDIATE')
             if _name_taken(connection, new):
                 raise ValueError(f'{new} already has a saved entry or settings. Nothing was changed.')
-            _check_model_plugin_pins(connection, model=old)
+            _check_model_plugin_pins(connection, model=old, project_pins=project_plugin_pins)
             settings = _carried_model_settings(connection, old=old, new=new)
             dependents = _model_connections(connection, old=old, new=new, live_models=live_models)
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (new,))
@@ -708,16 +714,31 @@ def _rename_stored_model_references(connection: sqlite3.Connection, *, old: str,
             )
 
 
-def _check_model_plugin_pins(connection: sqlite3.Connection, *, model: str) -> None:
-    """Refuse known plugin references before changing any row, rechecked under the rename transaction."""
-    pins = [
+def _check_model_plugin_pins(
+    connection: sqlite3.Connection, *, model: str, project_pins: Iterable[tuple[str, str]]
+) -> None:
+    """Refuse every known plugin reference before changing any row under the rename transaction."""
+    saved: list[str] = [
         pin
         for plugin_id, declaration in connection.execute('SELECT id, declaration FROM plugins')
         for pin in plugin_model_pins(plugin_id, _saved_declaration(declaration).get('settings'), model=model)
     ]
-    if pins:
+    problems: list[str] = []
+    if saved:
+        problems.append(
+            f'Saved plugin settings: {", ".join(repr(pin) for pin in saved)}. '
+            'Edit each listed plugin with /plugins configure NAME, or remove and re-add its declaration with '
+            '/plugins remove NAME then /plugins add NAME MODULE JSON.'
+        )
+    projects: list[str] = [f'{pin!r} in {path!r}' for path, pin in project_pins]
+    if projects:
+        problems.append(
+            f'Project plugin settings: {", ".join(projects)}. '
+            'Edit the listed fields under plugins[].settings in each project file, then /reload.'
+        )
+    if problems:
         raise ValueError(
-            f'Cannot change {model}: {", ".join(repr(pin) for pin in pins)} still pins it. Update those plugin settings first. Nothing was changed.'
+            f'Cannot change {model}: plugin settings still pin it. {" ".join(problems)} Nothing was changed.'
         )
 
 

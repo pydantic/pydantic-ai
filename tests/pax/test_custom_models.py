@@ -421,64 +421,111 @@ def test_display_labels_keep_unicode_text() -> None:
     ],
 )
 def test_plugin_pins_refuse_id_changes_atomically(
-    tmp_path: Path, plugin_id: str, settings: dict[str, JsonValue], location: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin_id: str, settings: dict[str, JsonValue], location: str
 ) -> None:
-    context, _ = make_context(tmp_path)
-    context.set_setting(['model', 'openai:old'])
-    context.store.save_chain(name='fallback', models=['openai:old', 'openai:backup'])
-    context.store.save_model_settings('openai:old', {'display_name': 'Work', 'thinking': 'high', 'future_setting': 7})
-    plugin = PluginSettings(id=plugin_id, factory=f'pydantic_ai_pax.builtin_plugins.{plugin_id}', settings=settings)
-    context.store.save_plugin(plugin)
-    before = (
-        context.store.models(),
-        context.store.model_settings('openai:old'),
-        context.store.overrides(),
-        context.store.chains(),
-        context.store.plugins(),
-    )
-    source = ModelSettingsSource(context.store, 'openai:old', rename_model=context.rename_model)
-    row = next(row for row in source.rows() if row.key == 'model_id')
-    assert location in source.apply(row, 'new')
-    assert before == (
-        context.store.models(),
-        context.store.model_settings('openai:old'),
-        context.store.overrides(),
-        context.store.chains(),
-        context.store.plugins(),
-    )
-    assert context.settings.model == source.model == 'openai:old'
-    assert context.store.model_settings('openai:new') == {}
-    context.store.save_plugin(plugin.model_copy(update={'settings': {}}))
-    assert 'Saved provider model ID' in source.apply(row, 'new')
-    assert context.settings.model == 'openai:new'
-    assert context.store.model_settings('openai:new') == before[1]
-    assert context.store.chains()['fallback'][0] == 'openai:new'
-
-
-def test_project_plugin_pin_is_a_visible_refusal(tmp_path: Path) -> None:
     context, applied = make_context(tmp_path)
     context.set_setting(['model', 'openai:old'])
+    context.set_setting(['sessions.naming_model', 'openai:old'])
+    context.set_setting(['models.chains', '{"configured": ["openai:old", "openai:backup"]}'])
+    context.store.save_chain(name='fallback', models=['openai:old', 'openai:backup'])
+    saved: dict[str, JsonValue] = {'display_name': 'Work', 'thinking': 'high', 'future_setting': 7}
+    context.store.save_model_settings('openai:old', saved)
+    plugin = PluginSettings(id=plugin_id, factory=f'pydantic_ai_pax.builtin_plugins.{plugin_id}', settings=settings)
+    context.store.save_plugin(plugin)
+    with closing(sqlite3.connect(context.store.path)) as database:
+        before = tuple(database.iterdump())
+    settings_before, applied_before = context.settings, applied.copy()
+    source = ModelSettingsSource(context.store, 'openai:old', rename_model=context.rename_model)
+    row = next(row for row in source.rows() if row.key == 'model_id')
+    statements: list[str] = []
+    original_connect = sqlite3.connect
+
+    def traced_connect(database: str | Path, *, timeout: float = 5) -> sqlite3.Connection:
+        connection = original_connect(database, timeout=timeout)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, 'connect', traced_connect)
+        message = source.apply(row, 'new')
+    assert location in message
+    assert '/plugins configure NAME' in message
+    assert '/plugins remove NAME then /plugins add NAME MODULE JSON' in message
+    assert not any(statement.lstrip().upper().startswith(('INSERT', 'UPDATE', 'DELETE')) for statement in statements)
+    with closing(sqlite3.connect(context.store.path)) as database:
+        assert tuple(database.iterdump()) == before
+    assert context.settings == settings_before
+    assert applied == applied_before
+    assert source.model == 'openai:old'
+    context.store.save_plugin(plugin.model_copy(update={'settings': {}}))
+    assert 'Saved provider model ID' in source.apply(row, 'new')
+    assert context.settings.model == context.store.load().model == 'openai:new'
+    assert context.settings.session_namer_model == context.store.load().session_namer_model == 'openai:new'
+    assert (
+        context.settings.chains['configured']
+        == context.store.load().chains['configured']
+        == ['openai:new', 'openai:backup']
+    )
+    assert context.store.model_settings('openai:new') == saved
+    assert context.store.model_settings('openai:old') == {}
+    assert context.store.chains()['fallback'] == ['openai:new', 'openai:backup']
+
+
+@pytest.mark.parametrize(
+    'plugin_id,settings,location',
+    [
+        ('coder', {'delegate_models': {'worker': {'model': 'openai:old'}}}, 'coder.delegate_models[worker].model'),
+        ('compaction', {'summarization_model': 'openai:old'}, 'compaction.summarization_model'),
+    ],
+)
+def test_project_plugin_pin_is_a_visible_refusal(
+    tmp_path: Path, plugin_id: str, settings: dict[str, JsonValue], location: str
+) -> None:
+    context, applied = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    context.set_setting(['sessions.naming_model', 'openai:old'])
+    context.set_setting(['models.chains', '{"configured": ["openai:old", "openai:backup"]}'])
+    context.store.save_chain(name='fallback', models=['openai:old', 'openai:backup'])
+    saved: dict[str, JsonValue] = {'display_name': 'Work', 'thinking': 'high', 'future_setting': 7}
+    context.store.save_model_settings('openai:old', saved)
     context.project = ProjectSettings(
         path=tmp_path / '.pax' / 'settings.json',
         plugins=(
-            PluginSettings(
-                id='compaction',
-                factory='pydantic_ai_pax.builtin_plugins.compaction',
-                settings={'summarization_model': 'openai:old'},
-            ),
+            PluginSettings(id=plugin_id, factory=f'pydantic_ai_pax.builtin_plugins.{plugin_id}', settings=settings),
         ),
     )
-    before = context.store.models(), context.store.overrides(), context.project, list(applied)
+    other = PluginSettings(id='saved-summary', factory='example:Plugin', settings={'summarization_model': 'openai:old'})
+    context.store.save_plugin(other)
+    with closing(sqlite3.connect(context.store.path)) as database:
+        before = tuple(database.iterdump())
+    live_before = context.settings, context.project, applied.copy()
     assert context.rename_model('openai:old', 'openai:old') == ''
     source = model_menu.ModelMenu(context).settings_menu('openai:old').source
     assert isinstance(source, ModelSettingsSource)
     row = next(row for row in source.rows() if row.key == 'model_id')
     assert source.apply(row, 'old') == 'No changes.'
-    assert (context.store.models(), context.store.overrides(), context.project, list(applied)) == before
-    with pytest.raises(ValueError, match='project plugin settings and /reload') as error:
+    with pytest.raises(ValueError, match=r'plugins\[\]\.settings.*?/reload') as error:
         context.rename_model('openai:old', 'openai:new')
+    assert location in str(error.value)
     assert str(context.project.path) in str(error.value)
-    assert 'openai:old' in context.store.models() and 'openai:new' not in context.store.models()
+    assert 'saved-summary.summarization_model' in str(error.value)
+    assert '/plugins configure NAME' in str(error.value)
+    with closing(sqlite3.connect(context.store.path)) as database:
+        assert tuple(database.iterdump()) == before
+    assert (context.settings, context.project, applied) == live_before
+    context.project = ProjectSettings(path=context.project.path)
+    context.store.save_plugin(other.model_copy(update={'settings': {}}))
+    assert 'Saved provider model ID' in source.apply(row, 'new')
+    assert context.settings.model == context.store.load().model == 'openai:new'
+    assert context.settings.session_namer_model == context.store.load().session_namer_model == 'openai:new'
+    assert (
+        context.settings.chains['configured']
+        == context.store.load().chains['configured']
+        == ['openai:new', 'openai:backup']
+    )
+    assert context.store.chains()['fallback'] == ['openai:new', 'openai:backup']
+    assert context.store.model_settings('openai:new') == saved
+    assert context.store.model_settings('openai:old') == {}
 
 
 @pytest.mark.parametrize(
@@ -490,8 +537,18 @@ def test_project_plugin_pin_is_a_visible_refusal(tmp_path: Path) -> None:
         ('workspaces', {'kinds': {'worktree': {'model': 'openai:old'}}}),
     ],
 )
-def test_plugin_pin_detection_preserves_unrelated_and_retired_fields(plugin_id: str, settings: JsonValue) -> None:
+def test_plugin_pin_detection_preserves_unrelated_and_retired_fields(
+    tmp_path: Path, plugin_id: str, settings: JsonValue
+) -> None:
     assert plugin_model_pins(plugin_id, settings, model='openai:old') == []
+    if isinstance(settings, dict):
+        context, _ = make_context(tmp_path)
+        context.set_setting(['model', 'openai:old'])
+        plugin = PluginSettings(id=plugin_id, factory='example:Plugin', settings=settings)
+        context.store.save_plugin(plugin)
+        context.rename_model('openai:old', 'openai:new')
+        assert context.store.plugins() == [plugin]
+        assert context.store.load().model == 'openai:new'
 
 
 def test_identity_change_rechecks_activity_before_commit(tmp_path: Path) -> None:

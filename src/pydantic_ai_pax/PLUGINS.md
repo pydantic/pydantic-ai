@@ -3225,7 +3225,12 @@ and live sessions in the same process follow the new ID. Provider-ID edits wait 
 fork and delegated task in this Pax to finish; labels and request settings remain editable. Project
 files and historical messages keep their IDs; Pax warns about project pins. Explicit plugin pins in
 `coder.delegate_models[*].model` or `compaction.summarization_model` refuse an ID change before
-saving anything. Update those plugin settings first; project plugin pins require `/reload` too. Pax
+saving anything. Update those plugin settings with `/plugins configure NAME`. If the plugin has no settings menu, remove
+its saved declaration with `/plugins remove NAME`, then add the revised declaration
+with `/plugins add NAME MODULE JSON`. For project pins, edit the named fields under
+`plugins[].settings` in the named project file, then run `/reload`. The refusal lists
+all saved and loaded project plugin pins; Pax does not rewrite plugin declarations.
+Retired workspace model fields remain historical and are unchanged. Pax
 checks these reference fields under every plugin ID, including custom IDs. The web settings menu
 edits display labels and request settings; ID changes use the terminal.
 
