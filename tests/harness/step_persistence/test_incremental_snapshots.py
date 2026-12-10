@@ -115,7 +115,7 @@ class TestIncrementalSnapshots:
             await full.save_snapshot(snapshot)
         assert _rows(tmp_path / 'incremental.db') == _rows(tmp_path / 'full.db')
 
-    async def test_incremental_saves_deduplicate_long_instructions_without_media_store(self, tmp_path: Path) -> None:
+    async def test_incremental_saves_deduplicate_long_instructions_outside_media_store(self, tmp_path: Path) -> None:
         instructions = 'Follow the rules. ' * 500
         inc_db = tmp_path / 'incremental.db'
         counting = Counting(inc_db)
