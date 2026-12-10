@@ -130,6 +130,7 @@ from pydantic_ai_pax.runtime.session import (
     runs_unwrapped,
     shell_line_workspace,
     supplies_workspace,
+    wrapped_shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
@@ -1927,10 +1928,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await self._command(text)
         return await self._prompt(text)
 
-    def _workspace_capabilities(self) -> list[AgentCapability[DepsT]]:
-        """The capabilities a run's workspace is chosen from: the agent's own, then the next run's."""
-        return [*(agent_capabilities(self.session.agent) or ()), *self.run_plugins()]
-
     def runs_unwrapped(self) -> bool:
         """Whether the conversation's next run works straight in this machine's folder, with no sandbox around it.
 
@@ -1950,18 +1947,33 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
 
     async def _shell_line(self, command: str) -> str | None:
-        """Run a `!` line where the conversation's runs work, its sandbox or this machine; return what to save."""
-        configured = self._workspace_capabilities()
+        """Run a `!` line where the conversation's runs work, its sandbox, wrapper or this machine; return what to save."""
+        session = self.session
+        # What a run's workspace is chosen from: the agent's own capabilities, then the next run's.
+        run_level = self.run_plugins()
+        configured = [*(agent_capabilities(session.agent) or ()), *run_level]
         try:
-            with self.session.shell_line_scope():
-                place = shell_line_workspace(configured, self.session.messages)
+            with session.shell_line_scope():
+                place = shell_line_workspace(configured, session.messages)
+            if place is None:
+                place = await to_thread.run_sync(
+                    partial(
+                        wrapped_shell_line_workspace,
+                        configured,
+                        folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder),
+                        session.workspace,
+                        session.messages,
+                        attaches=session.agent_folder is None,
+                        run_level=run_level,
+                    )
+                )
         except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None
         if place is not None:
             return await run_workspace_command(command, place=place, console=self.console, interrupts=self.interrupts)
         return await run_shell_command(
-            command, console=self.console, interrupts=self.interrupts, cwd=Path(self.session.workspace)
+            command, console=self.console, interrupts=self.interrupts, cwd=Path(session.workspace)
         )
 
     async def _prompt(self, text: str) -> bool:
