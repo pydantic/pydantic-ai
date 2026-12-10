@@ -247,21 +247,20 @@ def test_a_launch_from_main_imports_with_the_collector_off_and_stops_its_splash(
     class Stopped(Exception):
         pass
 
-    class StoppedSplash(Splash):
-        stopped = False
+    calls: list[str] = []
 
+    class StoppedSplash(Splash):
         def stop(self) -> None:
-            self.stopped = True
+            calls.append('stop')
 
     def resolve_paths(args: argparse.Namespace) -> None:
-        assert gc.isenabled()
+        calls.append('resolve')
         raise Stopped
 
+    for name in ('disable', 'freeze', 'enable'):
+        monkeypatch.setattr(gc, name, lambda name=name: calls.append(name))
     monkeypatch.setattr(cli, '_resolve_paths', resolve_paths)
-    splash = StoppedSplash(enabled=False)
-    try:
-        with pytest.raises(Stopped):
-            cli._launch(argparse.Namespace(), argparse.ArgumentParser(), splash)  # pyright: ignore[reportPrivateUsage]
-    finally:
-        gc.unfreeze()
-    assert splash.stopped
+    with pytest.raises(Stopped):
+        cli._launch(argparse.Namespace(), argparse.ArgumentParser(), StoppedSplash(enabled=False))  # pyright: ignore[reportPrivateUsage]
+    # The imports ran between `disable` and `freeze`; the paths resolve with the collector back on.
+    assert calls == ['disable', 'freeze', 'enable', 'stop', 'resolve']
