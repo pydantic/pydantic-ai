@@ -4302,7 +4302,13 @@ def test_tool_availability_delta_otel_message_uses_system_role():
         [
             {
                 'role': 'system',
-                'parts': [{'type': 'text', 'content': 'Tool availability changed: +new_tool'}],
+                'parts': [
+                    {
+                        'type': 'text',
+                        'content': 'Tool availability changed: +new_tool',
+                        'kind': 'tool-availability-delta',
+                    }
+                ],
             }
         ]
     )
@@ -4315,7 +4321,18 @@ def test_capability_load_delta_otel_message_names_the_capability():
     ]
 
     assert InstrumentationSettings().messages_to_otel_messages(messages) == snapshot(
-        [{'role': 'system', 'parts': [{'type': 'text', 'content': 'Loaded capabilities changed: +refunds'}]}]
+        [
+            {
+                'role': 'system',
+                'parts': [
+                    {
+                        'type': 'text',
+                        'content': 'Loaded capabilities changed: +refunds',
+                        'kind': 'capability-load-delta',
+                    }
+                ],
+            }
+        ]
     )
 
 
