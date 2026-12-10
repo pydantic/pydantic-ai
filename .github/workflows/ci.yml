@@ -267,6 +267,7 @@ jobs:
       # something only `main` produces may be stale: a run on `main` is what saves the uv caches and the
       # test-durations baseline. So it runs in full when the push changes what keys those caches, and on
       # the first push of each six hours, to restore evicted ones. Any failed lookup runs in full.
+      # `quality` runs either way: `pyright_trend.py` reads its Pyright step's timing from `main` runs.
       - name: Reuse the merge group's test results
         id: reuse
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -295,7 +296,7 @@ jobs:
           fi
           for file in "${lines[@]:3}"; do
             case "$file" in
-              uv.lock|uv.toml|*/uv.toml|pyproject.toml|*/pyproject.toml|*requirements*.txt|*requirements*.in|*constraints*.txt|*constraints*.in|.github/workflows/ci.yml|.github/actions/*)
+              uv.lock|uv.toml|*/uv.toml|pyproject.toml|*/pyproject.toml|*requirements*.txt|*requirements*.in|*constraints*.txt|*constraints*.in|.github/workflows/ci.yml|.github/actions/*|src/pydantic_ai_pax/web-ui/package-lock.json)
                 run_full_matrix "$file changes what the caches hold" ;;
             esac
           done
@@ -2260,6 +2261,7 @@ jobs:
   # tags shortly before the usual release time.
   harness-integration-changes:
     name: classify harness integration changes
+    # Waiting for `classify` costs a few seconds, and gating here skips every integration job below on reuse.
     needs: classify
     if: >-
       (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref_type == 'branch')

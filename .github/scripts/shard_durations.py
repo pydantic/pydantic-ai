@@ -37,7 +37,8 @@ Durations = dict[str, float]
 GhApi = Callable[[str], bytes]
 
 WORKFLOW_FILE = 'ci.yml'
-# How many `main` runs back to look for one that uploaded every shard's durations.
+# How many `main` runs back to look for one that uploaded every shard's durations. Most reuse the merge
+# group's results and upload none; merge-group runs are not read, as they can carry code that never merges.
 MAX_CANDIDATE_RUNS = 100
 NEW_TEST_MIN_SECONDS = 1.0
 SLOWDOWN_FACTOR = 2.0

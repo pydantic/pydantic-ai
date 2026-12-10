@@ -188,6 +188,7 @@ def test_main_push_reuses_a_green_merge_group(tmp_path: Path):
         '.github/scripts/requirements.txt',
         '.github/workflows/ci.yml',
         '.github/actions/setup-uv/action.yml',
+        'src/pydantic_ai_pax/web-ui/package-lock.json',
     ],
 )
 def test_main_push_runs_in_full_when_cache_inputs_change(tmp_path: Path, changed_file: str):

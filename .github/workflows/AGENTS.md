@@ -764,8 +764,8 @@ starts none of them.
 # A `main` push reuses the merge group's test results
 
 The merge queue runs the whole `ci.yml` matrix on the commit that then lands on `main`. On the `push`, `classify`
-outputs `reuse`, so only `quality` and the jobs that feed later runs run, and `check` allows the other jobs to
-skip. A run on `main` is still what saves the uv caches and the test-durations baseline, so the whole matrix runs
+outputs `reuse`, so only the jobs that feed later runs run, and `check` allows the other jobs to skip. `quality` is
+one of them: `pyright_trend.py` reads its Pyright step's timing from `main` runs. A run on `main` is still what saves the uv caches and the test-durations baseline, so the whole matrix runs
 when no merge-group run succeeded on the commit, when the push changes a file that keys those caches, on the
 first push of each six hours, and when a lookup fails.
 
