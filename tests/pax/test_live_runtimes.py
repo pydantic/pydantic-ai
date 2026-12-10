@@ -22,6 +22,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.auth import CodexAuth
@@ -972,7 +973,7 @@ async def test_run_web_closes_process_codex_providers_on_exit(tmp_path: Path, mo
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', lambda url: None)
     monkeypatch.chdir(tmp_path)
     shells: list[SessionRuntime[object, object]] = []
-    providers: list[object] = []
+    providers: list[OpenAICodexProvider] = []
     serve = web_module._serve_web  # pyright: ignore[reportPrivateUsage]
 
     async def recorded(shell: SessionRuntime[object, object], **kwargs: object) -> None:
@@ -1008,4 +1009,4 @@ async def test_run_web_closes_process_codex_providers_on_exit(tmp_path: Path, mo
             token='secret',
             port=0,
         )
-    assert len(providers) == 1 and providers[0].client.is_closed()  # pyright: ignore[reportAttributeAccessIssue]
+    assert len(providers) == 1 and providers[0].client.is_closed()
