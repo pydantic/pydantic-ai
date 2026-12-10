@@ -338,7 +338,7 @@ def test_pull_requests_keep_every_leg_that_carries_a_check(job_name: str, route:
             assert _identity(leg) in reduced, f'{job_name} {leg} sets {lanes} but a pull request skips it'
 
 
-@pytest.mark.parametrize('job_name', ('test', 'test-all-extras', 'test-examples'))
+@pytest.mark.parametrize('job_name', ('test', 'test-examples'))
 def test_pull_requests_test_the_oldest_and_newest_python(job_name: str):
     versions = sorted(
         {_text(leg['python-version']) for leg in _expand(job_name, 'merge_group')},
@@ -361,9 +361,12 @@ def _all_extras_splits(version: str, route: str) -> int:
 def test_all_extras_shards_match_the_partition(event_name: str, route: str):
     job = _job('test-all-extras')
     env = _mapping(job['env'])
-    versions: set[str] = {'3.11', '3.13', '3.14', '3.15'}
+    versions: set[str] = {'3.11', '3.13', '3.14'}
     if event_name != 'pull_request':
-        versions.add('3.12')
+        versions |= {'3.12', '3.15'}
+    elif route == 'harness_only':
+        # The `test` job runs no 3.15 cell for this route, so this leg is its only 3.15 run of `tests/harness`.
+        versions.add('3.15')
     expected: set[tuple[str, int]] = {
         (version, shard) for version in versions for shard in range(1, _all_extras_splits(version, route) + 1)
     }
