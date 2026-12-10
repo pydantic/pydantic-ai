@@ -129,7 +129,8 @@ class ProxyServer:
                 await writer.drain()
             else:
                 await self._forward(writer, method, target, headers)
-        except (ConnectionResetError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        # `ValueError`: a request target the proxy cannot parse, which it drops like any real proxy would.
+        except (ConnectionResetError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError):
             pass
         finally:
             writer.close()
@@ -338,6 +339,17 @@ class TestEgressProxyRouting:
         (recorded,) = proxy.requests
         assert recorded.method == 'CONNECT'
         assert recorded.target == 'origin.internal:443'
+
+    async def test_an_ipv6_zone_id_stays_bracketed_and_encoded_in_the_proxied_host_header(self) -> None:
+        """A `%25` zone ID is decoded only for a socket lookup, which proxy mode never makes.
+
+        httpx2 writes the request target of an IPv6 literal without brackets, which the local proxy cannot forward.
+        """
+        async with proxied_origin() as (proxy, _):
+            with pytest.raises(httpx2.RequestError):
+                await pydantic_ai._ssrf.safe_download('http://[fe80::1%25eth0]/hello', proxy=proxy.url)
+
+        assert [request.host for request in proxy.requests] == ['[fe80::1%25eth0]']
 
     async def test_an_unreachable_proxy_fails_closed(self) -> None:
         """With the proxy down the request fails, though the origin is reachable directly."""

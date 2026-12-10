@@ -133,7 +133,7 @@ credential, a custom header or a TLS setting, and it connects there or not at al
 model: {{ anthropic:medium }}
 capabilities:
   - Egress:
-      proxy: http://smokescreen.internal:4750
+      proxy: https://proxy.example.com:8443
       headers:
         X-Proxy-Token: internal
 ```
