@@ -118,6 +118,8 @@ async def test_failed_first_request_keeps_accepted_prompt(tmp_path: Path) -> Non
     assert isinstance(part, UserPromptPart) and part.content == 'do not lose this'
     restored = saved_session(tmp_path)
     assert await restored.resume(session.summary.id) == ''
+    assert restored.conversation_id == session.conversation_id
+    assert restored.messages == [*session.messages[:-1], replace(session.messages[-1], state='interrupted')]
 
 
 async def test_stale_writer_and_failed_compaction_leave_memory_unchanged(tmp_path: Path) -> None:
