@@ -1957,6 +1957,52 @@ async def test_a_wrapped_capabilitys_durable_hook_dispatches(
     assert _capability_units(agent) == snapshot(['wrapped__capability__reminder.before_model_request'])
 
 
+class GatedDurability(RecordingDurability):
+    """Answers the wrapped-operations patch as an engine replaying a container recorded before or after it would."""
+
+    def __init__(self, *, dispatches: bool, asked: list[bool]) -> None:
+        super().__init__()
+        self._dispatches = dispatches
+        self._asked = asked
+
+    def _dispatches_wrapped_capability_operations_in_run(self, ctx: RunContext[Any]) -> bool:
+        self._asked.append(self._dispatches)
+        return self._dispatches
+
+
+@pytest.mark.parametrize('dispatches', [True, False])
+async def test_a_wrapped_capabilitys_durable_hook_dispatches_only_when_the_engine_says_so(dispatches: bool) -> None:
+    """An engine replaying a container recorded while the wrapped hook ran inline keeps it inline, asked once per run."""
+    reminder = Reminder()
+    asked: list[bool] = []
+    agent = Agent(
+        TestModel(call_tools=[]),
+        name='wrapped',
+        capabilities=[WrapperCapability(reminder), GatedDurability(dispatches=dispatches, asked=asked)],
+    )
+
+    await agent.run('test')
+
+    assert asked == [dispatches]
+    assert reminder.ran_in_unit == [dispatches]
+    assert _capability_units(agent) == (['wrapped__capability__reminder.before_model_request'] if dispatches else [])
+
+
+async def test_a_run_without_a_wrapped_capability_with_operations_is_not_asked() -> None:
+    """Only a run whose operations a wrapper stands in for is asked, so others record nothing for the patch."""
+    asked: list[bool] = []
+    agent = Agent(
+        TestModel(call_tools=[]),
+        name='unwrapped',
+        capabilities=[Reminder(), GatedDurability(dispatches=False, asked=asked)],
+    )
+
+    await agent.run('test')
+
+    assert asked == []
+    assert _capability_units(agent) == snapshot(['unwrapped__capability__reminder.before_model_request'])
+
+
 def _capability_part_authorities(messages: list[ModelMessage]) -> list[tuple[str | None, str]]:
     return [
         (part.capability_id, part.source.authority)

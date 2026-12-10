@@ -3321,13 +3321,16 @@
     },
     "AbstractCapability.for_run": {
       "engines": [
+        "dbos",
         "durable_exec"
       ],
       "kinds": [
-        "attribute_read"
+        "attribute_read",
+        "override"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::recover_capability"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::recover_capability",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::DBOSDurability.for_run"
       ]
     },
     "AbstractCapability.get_default_conversation_id": {

@@ -99,6 +99,23 @@ def rolls_up_child_workflow_usage() -> bool:
     return _child_workflow_usage_patched.get(workflow_context()) is True
 
 
+DISPATCH_WRAPPED_CAPABILITY_OPERATIONS_PATCH = 'pydantic_ai:dispatch_wrapped_capability_operations'
+"""`DBOS.patch_async()` name marking workflows in which a capability behind a `WrapperCapability` ran its durable operations in steps."""
+
+_wrapped_capability_operations_patched: WeakKeyDictionary[DBOSContext, asyncio.Task[bool] | bool] = WeakKeyDictionary()
+"""Each workflow execution's `DBOS.patch_async()` result for dispatching a wrapped capability's durable operations."""
+
+
+async def patch_wrapped_capability_operations() -> None:
+    """Probe the marker for dispatching a wrapped capability's durable operations, as a run resolves its capabilities."""
+    await _patch_once(_wrapped_capability_operations_patched, DISPATCH_WRAPPED_CAPABILITY_OPERATIONS_PATCH)
+
+
+def dispatches_wrapped_capability_operations() -> bool:
+    """Whether `patch_wrapped_capability_operations` found this workflow execution's patch marker."""
+    return _wrapped_capability_operations_patched.get(workflow_context()) is True
+
+
 def workflow_context() -> DBOSContext:
     """The DBOS context of the workflow execution this code runs in."""
     from dbos._context import get_local_dbos_context

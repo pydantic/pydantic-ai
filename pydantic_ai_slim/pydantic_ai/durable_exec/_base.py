@@ -867,6 +867,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self._bound_event_operation: BoundDurableOperation[EventStreamHandlerParams, Any, None] | None = None
         self._bound_capability_operations: dict[tuple[str, str], CapabilityBoundOperation] = {}
         self._capability_declarations: dict[tuple[str, str], CapabilityMethodDeclaration] = {}
+        self._stand_in_capability_ids: frozenset[str] = frozenset()
         self._bound_workspace_operation: BoundDurableOperation[WorkspaceCallParams, Any, WorkspaceCallResult] | None = (
             None
         )
@@ -1064,11 +1065,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     def _bind_capability_operations(self, agent: AbstractAgent[AgentDepsT, Any]) -> None:
         self._bound_capability_operations = {}
         self._capability_declarations = {}
+        stand_in_capability_ids: set[str] = set()
         backend = self.get_durable_operation_backend()
         for capability in leaf_capabilities(agent.root_capability):
-            declarations = collect_capability_operations(operation_capability(capability))
+            declaring = operation_capability(capability)
+            declarations = collect_capability_operations(declaring)
             if not declarations or (capability_id := _operation_capability_id(capability)) is None:
                 continue
+            if declaring is not capability:
+                stand_in_capability_ids.add(capability_id)
             for operation_name, declaration in declarations.items():
                 key = (capability_id, operation_name)
 
@@ -1138,6 +1143,16 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 )
                 self._bound_capability_operations[key] = backend.bind(operation)
                 self._capability_declarations[key] = declaration
+        self._stand_in_capability_ids = frozenset(stand_in_capability_ids)
+
+    def _dispatches_wrapped_capability_operations_in_run(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether this run dispatches the operations of a capability a `WrapperCapability` stands in for.
+
+        Asked inside the durable container as the run installs its dispatchers, before any hook can dispatch, and
+        only when such a wrapper is bound, so other runs record nothing for it. An engine answers `False` for a
+        container recorded while those operations ran inline in it, so it replays as recorded.
+        """
+        return True
 
     def _prepare_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
         """Register dispatchers on `RunContext` for worker-side and per-run capability recovery."""
@@ -1161,9 +1176,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 "capability's `id`: it identifies the capability across the run, and persisted "
                 'operation identity and worker-side recovery are built on it.'
             )
+        inline = (
+            self._stand_in_capability_ids
+            if self._stand_in_capability_ids and not self._dispatches_wrapped_capability_operations_in_run(ctx)
+            else frozenset[str]()
+        )
         for capability_id, capability in run_capabilities.items():
             for bound_capability_id, operation_name in self._bound_capability_operations:
-                if capability_id != bound_capability_id:
+                if capability_id != bound_capability_id or capability_id in inline:
                     continue
 
                 async def dispatch(
