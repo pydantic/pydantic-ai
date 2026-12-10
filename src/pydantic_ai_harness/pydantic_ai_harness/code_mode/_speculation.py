@@ -930,8 +930,10 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
             await claimed.work.result()
         except asyncio.CancelledError:
             # The dispatch was cancelled, e.g. by a snippet that raised before awaiting it: stop the launch as a
-            # cold call would be stopped. The claim took it off every queue, so nothing else would.
+            # cold call would be stopped, and wait for it to stop. The claim took it off every queue, so nothing
+            # else would. The wait is bounded: a launch gives up on its tool after `CANCEL_TIMEOUT_SECONDS`.
             claimed.work.cancel()
+            await claimed.work.wait()
             raise
         self.stats.adopted += 1
         watch = self._watch_for(ctx, execution)
