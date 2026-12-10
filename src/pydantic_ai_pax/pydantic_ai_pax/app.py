@@ -604,8 +604,9 @@ async def _serve_again(loader: SessionPlugins[DepsT], web: WebHandoff | None, *,
     """Serve `web` again, the web UI Pax served before `/update` restarted it; nothing without one."""
     if web is not None:
         from pydantic_ai_pax.cli.web import serve_again
+        from pydantic_ai_pax.ui.rendering.rendering import linkify_text
 
-        console.print(await serve_again(loader, web), markup=False)
+        console.print(linkify_text(await serve_again(loader, web)), highlight=False)
 
 
 def _opener(

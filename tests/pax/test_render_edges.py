@@ -5,7 +5,9 @@ from dataclasses import dataclass
 
 import pytest
 from rich.console import Console
+from rich.style import Style
 from rich.text import Text
+from termflow.ansi.utils import visible_length
 
 from pydantic_ai import (
     CapabilityEvent,
@@ -28,6 +30,7 @@ from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileEdited
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.rendering import linkify_text
 from tests.conftest import no_leaked_tasks
 
 
@@ -341,3 +344,30 @@ async def test_echo_prompt_preserves_list_numbering(surface_output: bool, thinki
         assert rendered.count('3. third') == 1
         assert rendered.index('1. first') < rendered.index('> before second') < rendered.index('2. second')
         assert rendered.index('2. second') < rendered.index('> before third') < rendered.index('3. third')
+
+
+def test_linkify_text_emits_osc8_on_tty_and_plain_when_piped() -> None:
+    """Bare URLs become OSC 8 hyperlinks on a terminal, plain text when piped, and keep display width unchanged."""
+    tty_output = io.StringIO()
+    tty_console = Console(
+        file=tty_output, force_terminal=True, legacy_windows=False, color_system='truecolor', width=120
+    )
+    piped_output = io.StringIO()
+    piped_console = Console(file=piped_output, force_terminal=False, width=120)
+
+    sample = 'Open https://example.com/a?x=1, or see https://example.org/b.'
+    linked = linkify_text(sample)
+    tty_console.print(linked, highlight=False)
+    piped_console.print(linked, highlight=False)
+
+    tty_line = tty_output.getvalue().rstrip('\n')
+    assert '\x1b]8;' in tty_line
+    assert ';https://example.com/a?x=1\x1b\\https://example.com/a?x=1\x1b]8;;\x1b\\, or see ' in tty_line
+    assert ';https://example.org/b\x1b\\https://example.org/b\x1b]8;;\x1b\\.' in tty_line
+    assert visible_length(tty_line) == len(sample)
+    assert piped_output.getvalue() == f'{sample}\n'
+
+    # Edge cases: URL at start with no trailing text, plain text without URLs, and empty string.
+    assert linkify_text('https://example.com').spans[0].style == Style(link='https://example.com')
+    assert linkify_text('no links here').plain == 'no links here'
+    assert linkify_text('').plain == ''
