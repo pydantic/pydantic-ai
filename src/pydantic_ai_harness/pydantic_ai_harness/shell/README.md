@@ -255,6 +255,7 @@ or cancels it. The entry settles when `check_command` or a foreground `shell` ca
 stops it. A job checked or stopped by a later run isn't settled on the earlier run's list, and a `shell` job
 still running when its call returns stays listed until the run ends. Nothing is listed when the tool runs
 inside a durable unit, such as a Temporal activity, or anywhere else `ctx.in_flight` isn't available.
+
 `stop_command` signals the entire process group, including children left after
 the wrapper exits, then removes the job's output files. When the command took
 write permission away from `.pydantic-ai-harness/shell/` (as `chmod -R a-w .`
