@@ -664,6 +664,8 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models.Model._trim_before_compaction',
             'pydantic_ai.models.Model.prepare_messages',
             'pydantic_ai.models.Model._repair_dangling_translated_tool_search_calls',
+            'pydantic_ai.models.Model._restate_instructions_after_compaction',
+            'pydantic_ai.models._insert_instruction_restatement',
             'pydantic_ai.models.Model._translate_legacy_tool_reveals',
             'pydantic_ai.models.Model._announce_in_standing_prompt',
             'pydantic_ai.models._convert_speech_parts',
@@ -765,9 +767,11 @@ TRANSFORM_EXEMPT: dict[str, str] = {
     'pydantic_ai.models.fallback._rewind_messages': _RUN_LEVEL.format('model_fallback_switch'),
     'pydantic_ai.capabilities.process_history._run_history_processor': _RUN_LEVEL.format('history_processor'),
     # The `process_history` hook chain that runs a `history_processors=[...]` processor: `ProcessHistory` calls the
-    # processor, and the others pass the history on to the capabilities they hold, or return it as it is.
+    # processor, and the others pass the history on to the capabilities they hold, or return it as it is. A realtime
+    # session's seed goes through the same hooks.
     **dict.fromkeys(
         [
+            'pydantic_ai.agent._process_realtime_seed',
             'pydantic_ai.capabilities.abstract.AbstractCapability.process_history',
             'pydantic_ai.capabilities.combined.CombinedCapability.process_history',
             'pydantic_ai.capabilities.hooks.Hooks.process_history',
@@ -809,6 +813,8 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai._capability_loads.keep_capability_loads',
             'pydantic_ai._capability_loads.keep_tool_discoveries',
             'pydantic_ai._capability_loads.keep_loaded_state',
+            'pydantic_ai._capability_loads.keep_lowered_instructions',
+            'pydantic_ai._instructions.restate_loaded_instructions',
             'pydantic_ai._compaction_view.CompactionView.committed',
             'pydantic_ai._compaction_view.CompactionView.sent',
             'pydantic_ai.capabilities.reinject_system_prompt._without_parts',
