@@ -5282,5 +5282,6 @@ There is no separate Pax coverage check. The Pax source (`src/pydantic_ai_pax`) 
 because it runs only in `tests/pax/test_reload.py`'s subprocesses on a copy of the package, where
 coverage cannot attribute it. A Pax-only change reports `src/pydantic_ai_pax/*` alongside
 `tests/pax/*` in the coverage report, and a harness-only change does too, since both run the Pax
-suite — so a change can pass its fast tier and still fail coverage in the merge queue. Passing Pax
+suite — so the fast tier reports the same Pax source the full run gates and a Pax change that fails
+coverage fails it on the PR itself. Passing Pax
 test jobs alone does not mean the coverage gate has passed.

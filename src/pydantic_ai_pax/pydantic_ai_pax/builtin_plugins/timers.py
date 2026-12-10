@@ -107,7 +107,8 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
                 runner.cancel()
                 await asyncio.wait((runner,))
                 raise
-            runner.result()
+            if not runner.cancelled():
+                runner.result()
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         if event.conversation_id == self._conversation_id:

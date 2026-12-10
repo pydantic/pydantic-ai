@@ -519,3 +519,23 @@ async def test_a_cancelled_session_end_still_closes_the_timers() -> None:
         await task
     assert not plugin.timers.is_open
     assert not plugin.timers.has_active(conversation_id=conversation_id)
+
+
+async def test_a_runner_cancelled_elsewhere_ends_the_session_cleanly() -> None:
+    wakes: list[bool] = []
+    plugin = await started_timers(wakes)
+    clock = FakeClock()
+    plugin.timers.clock = clock
+    plugin.timers.sleep = clock.sleep
+    conversation_id = plugin.host.conversation.conversation_id
+    plugin.timers.schedule(prompt='pending', delay_seconds=3600, conversation_id=conversation_id)
+    await clock.timer_scheduled.wait()
+
+    # e.g. loop teardown cancelling outstanding tasks: `asyncio.wait` returns normally for a
+    # cancelled child, so the hook must not turn that into a CancelledError for its caller.
+    runner = next(task for task in asyncio.all_tasks() if task.get_name() == 'pax-timers')
+    runner.cancel()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await plugin.on_session_end(SessionEnd(reason='exit'))
+    assert not plugin.timers.is_open
+    assert not plugin.timers.has_active(conversation_id=conversation_id)
