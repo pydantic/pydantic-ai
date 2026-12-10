@@ -19,6 +19,7 @@ from pydantic_ai_pax.config import (
     Settings,
     resolve_settings,
 )
+from pydantic_ai_pax.config.model_references import MODEL_REFERENCES, model_references, renamed_references
 from pydantic_ai_pax.config.project_settings import ProjectSettings, repository_directories, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 from pydantic_ai_pax.ui import telemetry
@@ -218,8 +219,6 @@ class CommandContext:
 
     def rename_model(self, old: str, new: str) -> str:
         """Move a provider ID with its settings, following saved and live references; warn about project pins."""
-        from pydantic_ai_pax.models.model_identity import MODEL_REFERENCES, model_references, renamed_references
-
         self.validate('model', new)
         contexts = [self, *self.model_contexts()]
         projects: set[str] = set()
@@ -360,7 +359,7 @@ PROJECT_USAGE = 'Usage: /project [approve NAME...|all | revoke NAME...|all]'
 
 def _renamed_model_settings(context: CommandContext, *, old: str, new: str) -> tuple[dict[str, JsonValue], Settings]:
     """Prepare validated live preferences before the stored model is moved."""
-    from pydantic_ai_pax.models.model_identity import MODEL_REFERENCES, plugin_model_pins, renamed_references
+    from pydantic_ai_pax.ui.menus.model_identity import plugin_model_pins
 
     pins = [
         pin for plugin in context.project.plugins for pin in plugin_model_pins(plugin.id, plugin.settings, model=old)

@@ -17,19 +17,18 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.api_keys import save_key
 from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.model_references import model_references, renamed_references
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
-from pydantic_ai_pax.models.model_identity import (
-    display_label_problem,
-    model_label,
-    model_references,
-    plugin_model_pins,
-    renamed_references,
-)
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.ui.menus import model_menu
 from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model, provider_problem
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
+from pydantic_ai_pax.ui.menus.model_identity import (
+    display_label_problem,
+    model_label,
+    plugin_model_pins,
+)
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, add_model
 from pydantic_ai_pax.ui.menus.model_picker import EditModel, build_model_picker, model_command
 from tests.pax import test_forks
@@ -97,6 +96,28 @@ async def test_custom_model_with_known_provider_and_no_label(tmp_path: Path) -> 
 @pytest.mark.parametrize('provider', ['', 'openai:model', 'open ai', 'openai\x1b[0m', 'openai@Invalid', 'chain'])
 def test_custom_provider_validation(provider: str) -> None:
     assert provider_problem(provider)
+
+
+def test_editor_checks_model_before_saving(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:old')
+    context.store.save_model_settings('openai:old', {'thinking': 'high'})
+
+    def check_installed(name: str) -> None:
+        if name == 'openai:new':
+            raise ValueError('Provider SDK missing')
+
+    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.check_installed', check_installed)
+    source = model_menu.ModelMenu(context).settings_menu('openai:old').source
+    assert isinstance(source, ModelSettingsSource)
+    row = next(row for row in source.rows() if row.key == 'model_id')
+    assert source.problem(row, 'old') is None
+    assert source.problem(row, '') == 'Enter the provider model ID without spaces or control characters.'
+    assert source.problem(row, 'new') == 'Provider SDK missing'
+    assert source.apply(row, 'new') == 'Provider SDK missing'
+    assert context.store.model_settings('openai:old') == {'thinking': 'high'}
+    assert 'openai:old' in context.store.models()
+    assert 'openai:new' not in context.store.models()
 
 
 def test_edit_label_and_provider_id_preserves_preferences_and_references(tmp_path: Path) -> None:

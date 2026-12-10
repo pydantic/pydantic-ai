@@ -90,7 +90,8 @@ what exists once on the first and what each session has on the second (see "Per 
 | `ui/menus/decision_menu.py` | `/model decision` and the `/model` picker's **Decision model** row: pick a preset, type a custom name (then its `/model settings`), or unset `run.decision_model` |
 | `ui/menus/model_picker.py` | `/model`: selection, completion, and confirmed deletion of saved models and chains, and `/model chains`; protects the current model and saved default; `models_menu` (`ModelsSource`, `remove_model`), the menu bare `/model` declares for the web UI |
 | `ui/menus/chain_menu.py` | The `/model` picker's chain editors: new chain, models and their order (`edit_chain`), and `rename_chain` |
-| `models/model_identity.py` | Cosmetic display labels and changes to preferences that refer to saved provider model IDs |
+| `config/model_references.py` | Known saved and live model references, and provider-ID changes that preserve unknown settings |
+| `ui/menus/model_identity.py` | Cosmetic display labels and shared model-ID validation for the wizard and editor |
 | `ui/menus/custom_model_menu.py` | Custom-model wizard shared by terminal and web dialogs: provider, provider model ID, and optional display label |
 | `models/model_catalog.py` | model sources (genai-prices today) merged by `catalog()` |
 | `models/profiles.py` | auth profiles: parse `PROVIDER@PROFILE:NAME`, the profile's credential account; read providers through `provider_of`/`base_model`, never `partition(':')` |

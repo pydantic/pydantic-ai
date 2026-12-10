@@ -15,7 +15,15 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai_pax.config import SETTING_FIELDS, STORED_MAIN_CHANNEL, PluginSettings, Settings, resolve_settings
 from pydantic_ai_pax.config.input_bindings import InputBindings, canonical_key
+from pydantic_ai_pax.config.model_references import (
+    MODEL_REFERENCES,
+    model_references,
+    plugin_model_references,
+    renamed_members,
+    renamed_references,
+)
 from pydantic_ai_pax.config.plugin_requirements import Requirements, merged_requirements
+from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, connection_candidates, parse_model, with_profile
 
 # Re-exported: plugins imported them from here before `paths` existed.
 from pydantic_ai_pax.paths import (
@@ -291,8 +299,7 @@ class SettingsStore:
         with self._connect() as connection:
             if settings is not None:
                 connection.execute('BEGIN IMMEDIATE')
-                taken = 'SELECT 1 FROM models WHERE name = ? UNION SELECT 1 FROM model_settings WHERE model = ?'
-                if connection.execute(taken, (name, name)).fetchone():
+                if _name_taken(connection, name):
                     raise ValueError(f'{name} already has a saved entry or settings. Nothing was changed.')
                 if settings:
                     connection.execute('INSERT INTO model_settings VALUES (?, ?)', (name, setting_json(settings)))
@@ -328,8 +335,7 @@ class SettingsStore:
             return
         with self._connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
-            taken = 'SELECT 1 FROM models WHERE name = ? UNION SELECT 1 FROM model_settings WHERE model = ?'
-            if connection.execute(taken, (new, new)).fetchone():
+            if _name_taken(connection, new):
                 raise ValueError(f'{new} already has a saved entry or settings. Nothing was changed.')
             _check_model_plugin_pins(connection, model=old)
             settings = _carried_model_settings(connection, old=old, new=new)
@@ -674,10 +680,14 @@ def _saved_declaration(declaration: str) -> dict[str, JsonValue]:
         return {}
 
 
+def _name_taken(connection: sqlite3.Connection, name: str) -> bool:
+    """Whether a saved model or an unlisted settings row owns the identity."""
+    query = 'SELECT 1 FROM models WHERE name = ? UNION SELECT 1 FROM model_settings WHERE model = ?'
+    return connection.execute(query, (name, name)).fetchone() is not None
+
+
 def _rename_stored_model_references(connection: sqlite3.Connection, *, old: str, new: str) -> None:
     """Move references in the same transaction as the saved model and its overrides."""
-    from pydantic_ai_pax.models.model_identity import MODEL_REFERENCES, renamed_references
-
     values = {
         key: _JSON.validate_json(raw)
         for key, raw in connection.execute(
@@ -692,25 +702,23 @@ def _rename_stored_model_references(connection: sqlite3.Connection, *, old: str,
         except ValidationError:
             continue
         if old in members:
-            members = [new if member == old else member for member in members]
             connection.execute(
                 'UPDATE model_chains SET models_json = ? WHERE name = ?',
-                (_CHAIN.dump_json(members).decode(), name),
+                (setting_json(renamed_members([*members], old=old, new=new)), name),
             )
 
 
 def _check_model_plugin_pins(connection: sqlite3.Connection, *, model: str) -> None:
     """Refuse known plugin references before changing any row, rechecked under the rename transaction."""
-    from pydantic_ai_pax.models.model_identity import plugin_model_pins
-
     pins = [
-        pin
+        f'{plugin_id}.{path}'
         for plugin_id, declaration in connection.execute('SELECT id, declaration FROM plugins')
-        for pin in plugin_model_pins(plugin_id, _saved_declaration(declaration).get('settings'), model=model)
+        for path, target in plugin_model_references(_saved_declaration(declaration).get('settings')).items()
+        if target == model
     ]
     if pins:
         raise ValueError(
-            f'Cannot change {model}: {", ".join(pins)} still pins it. Update those plugin settings first. Nothing was changed.'
+            f'Cannot change {model}: {", ".join(repr(pin) for pin in pins)} still pins it. Update those plugin settings first. Nothing was changed.'
         )
 
 
@@ -724,16 +732,9 @@ def _model_connection_settings(
     connection: sqlite3.Connection, model: str, exact: dict[str, JsonValue]
 ) -> dict[str, str]:
     """Resolve saved connection fields with ModelResolver's model, pool and default-account precedence."""
-    from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, parse_model, with_profile
-
-    plain = base_model(model)
-    candidates: dict[str, tuple[str, ...]] = {
-        'base_url': (model, with_profile(plain, ALL), plain),
-        'api_key': (model, plain) if parse_model(model).profile == DEFAULT else (model,),
-    }
     settings: dict[str, str] = {}
-    for key, names in candidates.items():
-        for name in dict.fromkeys(names):
+    for key, names in connection_candidates(model).items():
+        for name in names:
             saved = exact if name == model else _stored_model_settings(connection, name)
             if isinstance(value := saved.get(key), str):
                 settings[key] = value
@@ -761,9 +762,6 @@ def _model_connections(
     connection: sqlite3.Connection, *, old: str, new: str, live_models: Iterable[str]
 ) -> dict[str, dict[str, str]]:
     """Snapshot other saved or live models whose inherited connection bindings a move can affect."""
-    from pydantic_ai_pax.models.model_identity import MODEL_REFERENCES, model_references
-    from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, parse_model, with_profile
-
     values = {
         key: _JSON.validate_json(raw)
         for key, raw in connection.execute(

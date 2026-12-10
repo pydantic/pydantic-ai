@@ -89,3 +89,12 @@ def with_profile(model: str, profile: str | None) -> str:
         return model
     prefix, _, name = model.partition(':')
     return f'{prefix}@{profile}:{name}'
+
+
+def connection_candidates(model: str) -> dict[str, tuple[str, ...]]:
+    """Saved connection lookup order for a model, shared by resolution and identity edits."""
+    plain = base_model(model)
+    return {
+        'base_url': tuple(dict.fromkeys((model, with_profile(plain, ALL), plain))),
+        'api_key': (model, plain) if parse_model(model).profile == DEFAULT else (model,),
+    }

@@ -6,9 +6,9 @@ from anyio import to_thread
 from pydantic import JsonValue
 
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.models.model_identity import display_label_problem
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins.menus import Dialogs
+from pydantic_ai_pax.ui.menus.model_identity import display_label_problem, model_id_problem
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 
@@ -44,16 +44,9 @@ async def create_custom_model(context: CommandContext, dialogs: Dialogs, *, prov
         raise ValueError(error)
 
     def problem(model_id: str) -> str | None:
-        if any(char.isspace() for char in model_id) or terminal_text(model_id, keep='') != model_id:
-            return 'Enter the provider model ID without spaces or control characters.'
-        name = f'{provider}:{model_id}'
-        if name in context.store.models() or context.store.model_settings(name):
-            return f'{name} already has a saved entry or settings. Edit it with /model settings.'
-        try:
-            context.validate('model', name)
-        except ValueError as exc:
-            return str(exc)
-        return None
+        return model_id_problem(
+            context.store, f'{provider}:{model_id}', model_id, validate=partial(context.validate, 'model')
+        )
 
     model_id = await dialogs.text(
         title='Custom model: provider model ID',

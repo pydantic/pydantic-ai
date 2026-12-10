@@ -23,7 +23,6 @@ from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.key_profiles import key_variables
 from pydantic_ai_pax.models.model_catalog import CatalogModel, catalog, github_copilot_models
-from pydantic_ai_pax.models.model_identity import display_label_problem, model_label
 from pydantic_ai_pax.models.model_options import model_options, validate_model_options
 from pydantic_ai_pax.models.model_settings import (
     ModelSettingsForm,
@@ -37,8 +36,8 @@ from pydantic_ai_pax.ui.menus.custom_params import edit_custom_params
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
+from pydantic_ai_pax.ui.menus.model_identity import display_label_problem, model_id_problem, model_label
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 _HINT = 'type to filter - Enter add and use model - Tab settings - Esc close'
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
@@ -68,6 +67,7 @@ class ModelSettingsSource:
         settings_as: str | None = None,
         offer_keys: bool = False,
         rename_model: Callable[[str, str], str] | None = None,
+        validate_model: Callable[[str], object] = lambda model: None,
     ) -> None:
         """Edits are saved under `model`, offering and validating the controls of `settings_as` (default `model`).
 
@@ -78,6 +78,7 @@ class ModelSettingsSource:
         self._settings_as = settings_as or model
         self._offer_keys = offer_keys
         self._rename_model = rename_model
+        self._validate_model = validate_model
 
     @property
     def title(self) -> str:
@@ -237,12 +238,9 @@ class ModelSettingsSource:
         return f'{ref.account}:{text.strip()}' if ref.provider else text.strip()
 
     def _model_id_problem(self, text: str) -> str | None:
-        if not text.strip() or terminal_text(text, keep='') != text or any(char.isspace() for char in text.strip()):
-            return 'Enter the provider model ID without spaces or control characters.'
-        new = self._model_id(text)
-        if new != self.model and (new in self._store.models() or self._store.model_settings(new)):
-            return f'{new} already has a saved entry or settings.'
-        return None
+        return model_id_problem(
+            self._store, self._model_id(text), text, previous=self.model, validate=self._validate_model
+        )
 
     def _validated(self, row: FieldRow, text: str) -> ModelSettingsForm:
         try:
@@ -433,6 +431,7 @@ class ModelMenu:
             name,
             settings_as=self.context.settings_model(name),
             rename_model=self.context.rename_model,
+            validate_model=partial(self.context.validate, 'model'),
         )
 
 
@@ -689,7 +688,11 @@ async def model_settings_command(context: CommandContext, args: list[str], *, ru
         await to_thread.run_sync(partial(context.store.add_model, name=name))
     messages = await run_settings_menu(
         model_settings_menu(
-            context.store, name, settings_as=context.settings_model(name), rename_model=context.rename_model
+            context.store,
+            name,
+            settings_as=context.settings_model(name),
+            rename_model=context.rename_model,
+            validate_model=partial(context.validate, 'model'),
         ),
         runners,
     )
@@ -702,12 +705,15 @@ def model_settings_menu(
     *,
     settings_as: str | None = None,
     rename_model: Callable[[str, str], str] | None = None,
+    validate_model: Callable[[str], object] = lambda model: None,
 ) -> SettingsMenu:
     """One model's settings, as `/model settings NAME`, the `/model add` list's `Tab`, and the web UI show them.
 
     Edits save under `model`, offering and validating the controls of `settings_as` (default `model`).
     """
-    source = ModelSettingsSource(store, model, settings_as=settings_as, offer_keys=True, rename_model=rename_model)
+    source = ModelSettingsSource(
+        store, model, settings_as=settings_as, offer_keys=True, rename_model=rename_model, validate_model=validate_model
+    )
     return SettingsMenu(
         source=source,
         actions={'custom_params': lambda dialogs: edit_custom_params(dialogs, store=store, model=source.model)},
@@ -718,7 +724,11 @@ def model_settings_menu(
 async def edit_model_settings(context: CommandContext, name: str, runners: Runners = TERMINAL) -> tuple[str, list[str]]:
     """Configure a model and return its possibly changed provider ID, keeping the next picker on that entry."""
     menu = model_settings_menu(
-        context.store, name, settings_as=context.settings_model(name), rename_model=context.rename_model
+        context.store,
+        name,
+        settings_as=context.settings_model(name),
+        rename_model=context.rename_model,
+        validate_model=partial(context.validate, 'model'),
     )
     messages = await run_settings_menu(menu, runners)
     assert isinstance(menu.source, ModelSettingsSource)
