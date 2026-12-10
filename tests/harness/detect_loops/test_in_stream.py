@@ -648,7 +648,7 @@ class TestDetectLoops:
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
-        agent = _agent(_script([LOOP] * 60), DetectLoops())
+        agent = _agent(_script([LOOP] * 60), DetectLoops(id='loops'))
         agent.instrument = InstrumentationSettings(tracer_provider=provider)
 
         await agent.run('Explain', event_stream_handler=_drain)
@@ -656,13 +656,15 @@ class TestDetectLoops:
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'loop detected']
         assert dict(span.attributes or {}) == snapshot(
             {
-                'detect_loops.pattern': 'repeated_stream_text',
-                'detect_loops.action': 'nudge',
-                'detect_loops.count': 37,
-                'detect_loops.window': 2048,
-                'detect_loops.tool_names': (),
-                'detect_loops.fingerprints': ('dc3adfd1bb4f501d',),
-                'detect_loops.passage': 'k the config file again before answering. I should chec',
+                'pydantic_ai.capability.id': 'loops',
+                'pydantic_ai.capability.namespace': 'detect_loops',
+                'pydantic_ai.detect_loops.pattern': 'repeated_stream_text',
+                'pydantic_ai.detect_loops.action': 'nudge',
+                'pydantic_ai.detect_loops.count': 37,
+                'pydantic_ai.detect_loops.window': 2048,
+                'pydantic_ai.detect_loops.tool_names': (),
+                'pydantic_ai.detect_loops.fingerprints': ('dc3adfd1bb4f501d',),
+                'pydantic_ai.detect_loops.passage': 'k the config file again before answering. I should chec',
             }
         )
 
@@ -677,9 +679,9 @@ class TestDetectLoops:
 
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'loop detected']
         attributes = dict(span.attributes or {})
-        assert 'detect_loops.passage' not in attributes
-        assert 'detect_loops.fingerprints' not in attributes
-        assert attributes['detect_loops.pattern'] == 'repeated_stream_text'
+        assert 'pydantic_ai.detect_loops.passage' not in attributes
+        assert 'pydantic_ai.detect_loops.fingerprints' not in attributes
+        assert attributes['pydantic_ai.detect_loops.pattern'] == 'repeated_stream_text'
 
     @pytest.mark.parametrize(
         ('create', 'message'),

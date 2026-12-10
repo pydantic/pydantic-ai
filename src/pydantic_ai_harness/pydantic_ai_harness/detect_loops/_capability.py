@@ -18,7 +18,7 @@ import anyio
 from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai._utils import ScopedTask
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, WrapModelRequestHandler, record_decision
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, WrapModelRequestHandler
 from pydantic_ai.exceptions import AgentRunError, ModelRetry
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -281,6 +281,8 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
     starts with nothing counted. Compaction that later drops or rewrites messages doesn't change what
     was recorded.
     """
+
+    telemetry_namespace = 'detect_loops'
 
     window: int = 10
     """How many of the most recent tool calls the call-based checks look at."""
@@ -768,20 +770,19 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
         offered = tuple(name for name in loop.tool_names if name in self._offered_tool_names)
         # Hashes of short arguments, such as a user id, can be reversed by trying candidate values.
         content: dict[str, AttributeValue] = {
-            'detect_loops.tool_names': loop.tool_names,
-            'detect_loops.fingerprints': loop.fingerprints,
+            'pydantic_ai.detect_loops.tool_names': loop.tool_names,
+            'pydantic_ai.detect_loops.fingerprints': loop.fingerprints,
         }
         if loop.passage is not None:
-            content['detect_loops.passage'] = loop.passage
-        record_decision(
-            ctx,
+            content['pydantic_ai.detect_loops.passage'] = loop.passage
+        ctx.instrumentation.record_decision(
             'loop detected',
             attributes={
-                'detect_loops.pattern': loop.pattern,
-                'detect_loops.action': action if isinstance(action, str) else 'handler',
-                'detect_loops.count': loop.count,
-                'detect_loops.window': loop.window,
-                'detect_loops.tool_names': offered,
+                'pydantic_ai.detect_loops.pattern': loop.pattern,
+                'pydantic_ai.detect_loops.action': action if isinstance(action, str) else 'handler',
+                'pydantic_ai.detect_loops.count': loop.count,
+                'pydantic_ai.detect_loops.window': loop.window,
+                'pydantic_ai.detect_loops.tool_names': offered,
             },
             content=content,
         )

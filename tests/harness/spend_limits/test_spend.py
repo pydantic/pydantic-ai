@@ -1493,12 +1493,12 @@ class TestTracing:
         [
             pytest.param(
                 Budget(usd=Decimal('0.001')),
-                {'spend.limit_usd': 0.001, 'spend.spent_usd': 1.0},
+                {'pydantic_ai.spend.limit_usd': 0.001, 'pydantic_ai.spend.spent_usd': 1.0},
                 id='usd',
             ),
             pytest.param(
                 Budget(tokens=1000),
-                {'spend.limit_tokens': 1000, 'spend.spent_tokens': 1100},
+                {'pydantic_ai.spend.limit_tokens': 1000, 'pydantic_ai.spend.spent_tokens': 1100},
                 id='tokens',
             ),
         ],
@@ -1513,7 +1513,11 @@ class TestTracing:
 
         span = _only_span(exporter)
         assert span.name == 'spend budget exhausted'
-        assert dict(span.attributes or {}) == {'spend.budget': 'default', 'spend.window': 'day', **expected}
+        assert dict(span.attributes or {}) == {
+            'pydantic_ai.spend.budget': 'default',
+            'pydantic_ai.spend.window': 'day',
+            **expected,
+        }
 
     async def test_the_scope_key_is_content(self):
         tracer, exporter = _recording_tracer()
@@ -1526,7 +1530,7 @@ class TestTracing:
         with pytest.raises(SpendLimitExceeded):
             await _gate(guard, ctx=_run_ctx(deps='acme', tracer=tracer, trace_include_content=True))
 
-        assert dict(_only_span(exporter).attributes or {})['spend.scope'] == 'acme'
+        assert dict(_only_span(exporter).attributes or {})['pydantic_ai.spend.scope'] == 'acme'
 
     async def test_accrual_records_nothing(self):
         tracer, exporter = _recording_tracer()
@@ -3795,7 +3799,7 @@ class TestNegativeCells:
         with pytest.raises(SpendLimitExceeded):
             await _gate(guard, ctx=_run_ctx(deps='acme', tracer=tracer))
 
-        assert 'spend.scope' not in dict(_only_span(exporter).attributes or {})
+        assert 'pydantic_ai.spend.scope' not in dict(_only_span(exporter).attributes or {})
 
     async def test_a_budget_below_its_warning_fraction_does_not_warn(self):
         """Only the crossed case was asserted, so `warning=True` for every budget also passed."""

@@ -394,12 +394,12 @@ class TestDetectLoops:
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'loop detected']
         assert dict(span.attributes or {}) == snapshot(
             {
-                'detect_loops.pattern': 'repeated_result',
-                'detect_loops.action': 'nudge',
-                'detect_loops.count': 3,
-                'detect_loops.window': 3,
-                'detect_loops.tool_names': ('read_file',),
-                'detect_loops.fingerprints': ('cad0390702834b89',),
+                'pydantic_ai.detect_loops.pattern': 'repeated_result',
+                'pydantic_ai.detect_loops.action': 'nudge',
+                'pydantic_ai.detect_loops.count': 3,
+                'pydantic_ai.detect_loops.window': 3,
+                'pydantic_ai.detect_loops.tool_names': ('read_file',),
+                'pydantic_ai.detect_loops.fingerprints': ('cad0390702834b89',),
             }
         )
 
@@ -439,9 +439,9 @@ class TestDetectLoops:
         await agent.run('Read it')
 
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'loop detected']
-        assert 'detect_loops.fingerprints' not in (span.attributes or {})
-        assert (span.attributes or {})['detect_loops.pattern'] == 'repeated_result'
-        assert (span.attributes or {})['detect_loops.tool_names'] == ('read_file',)
+        assert 'pydantic_ai.detect_loops.fingerprints' not in (span.attributes or {})
+        assert (span.attributes or {})['pydantic_ai.detect_loops.pattern'] == 'repeated_result'
+        assert (span.attributes or {})['pydantic_ai.detect_loops.tool_names'] == ('read_file',)
 
     @pytest.mark.parametrize('include_content', [False, True])
     async def test_a_tool_name_the_run_does_not_offer_is_content(
@@ -457,22 +457,22 @@ class TestDetectLoops:
         assert dict(span.attributes or {}) == (
             snapshot(
                 {
-                    'detect_loops.pattern': 'repeated_result',
-                    'detect_loops.action': 'nudge',
-                    'detect_loops.count': 3,
-                    'detect_loops.window': 3,
-                    'detect_loops.tool_names': (),
+                    'pydantic_ai.detect_loops.pattern': 'repeated_result',
+                    'pydantic_ai.detect_loops.action': 'nudge',
+                    'pydantic_ai.detect_loops.count': 3,
+                    'pydantic_ai.detect_loops.window': 3,
+                    'pydantic_ai.detect_loops.tool_names': (),
                 }
             )
             if not include_content
             else snapshot(
                 {
-                    'detect_loops.pattern': 'repeated_result',
-                    'detect_loops.action': 'nudge',
-                    'detect_loops.count': 3,
-                    'detect_loops.window': 3,
-                    'detect_loops.tool_names': ('made_up_tool',),
-                    'detect_loops.fingerprints': ('abc1c4bb4fcb40a0',),
+                    'pydantic_ai.detect_loops.pattern': 'repeated_result',
+                    'pydantic_ai.detect_loops.action': 'nudge',
+                    'pydantic_ai.detect_loops.count': 3,
+                    'pydantic_ai.detect_loops.window': 3,
+                    'pydantic_ai.detect_loops.tool_names': ('made_up_tool',),
+                    'pydantic_ai.detect_loops.fingerprints': ('abc1c4bb4fcb40a0',),
                 }
             )
         )

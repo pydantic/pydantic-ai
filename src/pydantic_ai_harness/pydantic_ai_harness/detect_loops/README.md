@@ -281,13 +281,13 @@ Each detection emits a zero-duration `loop detected` span, so it shows in the ru
 
 | Attribute | Value |
 |---|---|
-| `detect_loops.pattern` | The pattern, such as `repeated_result` |
-| `detect_loops.action` | `nudge`, `error`, or `handler` |
-| `detect_loops.count` | `DetectedLoop.count` |
-| `detect_loops.window` | `DetectedLoop.window` |
-| `detect_loops.tool_names` | The tools involved. Without `trace_include_content`, only the ones the run offers, since a made-up name is model output |
-| `detect_loops.fingerprints` | The hashes of the repeated calls or text, only when `trace_include_content` is enabled |
-| `detect_loops.passage` | The passage that repeated within a response, only when `trace_include_content` is enabled |
+| `pydantic_ai.detect_loops.pattern` | The pattern, such as `repeated_result` |
+| `pydantic_ai.detect_loops.action` | `nudge`, `error`, or `handler` |
+| `pydantic_ai.detect_loops.count` | `DetectedLoop.count` |
+| `pydantic_ai.detect_loops.window` | `DetectedLoop.window` |
+| `pydantic_ai.detect_loops.tool_names` | The tools involved. Without `trace_include_content`, only the ones the run offers, since a made-up name is model output |
+| `pydantic_ai.detect_loops.fingerprints` | The hashes of the repeated calls or text, only when `trace_include_content` is enabled |
+| `pydantic_ai.detect_loops.passage` | The passage that repeated within a response, only when `trace_include_content` is enabled |
 
 Without `trace_include_content`, the span contains no arguments, results, or response text. The fingerprints are left out too, because a short argument can be recovered from its hash. Checks that find nothing emit nothing.
 

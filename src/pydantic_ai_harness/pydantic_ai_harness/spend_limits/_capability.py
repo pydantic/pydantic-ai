@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 
 from pydantic import TypeAdapter
 
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation, record_decision
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
 from pydantic_ai.exceptions import UsageLimitUnavailableWarning, UserError
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequestAttempt, ModelResponse
 from pydantic_ai.models._continuation import (
@@ -102,6 +102,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     A deprecated `SpendStore` also loses token-based deduplication outside the journal
     because its single-key `add` method has nowhere to receive `SpendEntry.token`.
     """
+
+    telemetry_namespace = 'spend'
 
     budgets: Sequence[Budget[AgentDepsT]] = ()
     """Windows to accumulate against, and which of them can refuse a request."""
@@ -776,7 +778,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                 scope,
                 ctx,
                 f'spent ${spent.usd} of ${usd}',
-                {'spend.limit_usd': float(usd), 'spend.spent_usd': float(spent.usd)},
+                {'pydantic_ai.spend.limit_usd': float(usd), 'pydantic_ai.spend.spent_usd': float(spent.usd)},
             )
         if tokens is not None and spent.tokens >= tokens:
             self._refuse(
@@ -784,7 +786,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                 scope,
                 ctx,
                 f'used {spent.tokens} of {tokens} tokens',
-                {'spend.limit_tokens': tokens, 'spend.spent_tokens': spent.tokens},
+                {'pydantic_ai.spend.limit_tokens': tokens, 'pydantic_ai.spend.spent_tokens': spent.tokens},
             )
 
     def _refuse(
@@ -796,17 +798,16 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         ceiling: Mapping[str, float | int],
     ) -> None:
         """Record the refusal by `ceiling`, its limit and spend in that ceiling's unit, as a span and raise."""
-        record_decision(
-            ctx,
+        ctx.instrumentation.record_decision(
             'spend budget exhausted',
             attributes={
-                'spend.budget': budget.name,
-                'spend.window': budget.window,
+                'pydantic_ai.spend.budget': budget.name,
+                'pydantic_ai.spend.window': budget.window,
                 **ceiling,
             },
             # A scope key is usually a tenant or user id, and a trace has a wider audience than the
             # application that produced it.
-            content={'spend.scope': scope} if budget.scope is not None else None,
+            content={'pydantic_ai.spend.scope': scope} if budget.scope is not None else None,
         )
         raise SpendLimitExceeded(f'Budget {budget.name!r} exhausted for this {budget.window}: {detail}')
 
