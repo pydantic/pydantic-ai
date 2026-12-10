@@ -1081,15 +1081,14 @@ class FileStepStore:
         `conversation_search` capability consumes it through its narrower
         `SnapshotStore` protocol.
         """
-        texts, stored_instructions = await anyio.to_thread.run_sync(self._sync_read_snapshot_texts, run_id)
+        parsed, stored_instructions = await anyio.to_thread.run_sync(self._sync_read_snapshot_texts, run_id)
         snapshots: list[ContinuableSnapshot] = []
-        for text in texts:
+        for data in parsed:
             try:
-                data = _load_json_object(text)
                 state = _snapshot_state(data.get('state'))
                 if state == 'interrupted' and not include_interrupted:
                     continue
-                messages_json = restore_instructions(data['messages'], stored_instructions)
+                messages_json = restore_instructions(data.get('messages'), stored_instructions)
                 if self._media_store is not None:
                     messages_json = await restore_media(messages_json, media_store=self._media_store)
                 messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
@@ -1116,7 +1115,7 @@ class FileStepStore:
                 _logger.warning('Skipping unparsable snapshot for run %s', run_id, exc_info=True)
         return snapshots
 
-    def _sync_read_snapshot_texts(self, run_id: str) -> tuple[list[str], dict[str, str]]:
+    def _sync_read_snapshot_texts(self, run_id: str) -> tuple[list[dict[str, object]], dict[str, str]]:
         run_dir = self._run_dir(run_id)
         snap_dir = run_dir / 'snapshots'
         if not snap_dir.exists():
@@ -1127,7 +1126,7 @@ class FileStepStore:
                 candidates.append((int(path.stem), path))
             except ValueError:
                 continue
-        texts: list[str] = []
+        parsed: list[dict[str, object]] = []
         refs: set[str] = set()
         for _, path in sorted(candidates, key=lambda c: c[0]):
             try:
@@ -1135,12 +1134,16 @@ class FileStepStore:
             except OSError:
                 _logger.warning('Skipping unreadable snapshot file %s', path, exc_info=True)
                 continue
-            texts.append(text)
             try:
-                refs |= instruction_refs(_load_json_object(text).get('messages'))
+                data = _load_json_object(text)
             except (ValueError, ValidationError):
                 continue
-        return texts, _read_file_instructions(run_dir, refs, skip_unreadable=True)
+            parsed.append(data)
+            try:
+                refs |= instruction_refs(data.get('messages'))
+            except (ValueError, ValidationError):
+                continue
+        return parsed, _read_file_instructions(run_dir, refs, skip_unreadable=True)
 
     async def record_tool_effect(self, record: ToolEffectRecord) -> None:
         await anyio.to_thread.run_sync(self._sync_record_tool_effect, record)

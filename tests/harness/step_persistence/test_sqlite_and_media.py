@@ -13,7 +13,6 @@ import base64
 import hashlib
 import json
 import logging
-import shutil
 import sqlite3
 import threading
 from contextlib import closing
@@ -1228,10 +1227,6 @@ class TestSqliteStoresEachMessageOnce:
         latest = await store.latest_snapshot(run_id='r1')
         assert latest is not None and latest.messages == snap_a
         assert [s.messages for s in await store.list_snapshots(run_id='r1')] == [snap_a]
-
-        # Instruction files live inside the run directory and disappear when the run is deleted.
-        shutil.rmtree(tmp_path / 'runs' / 'r1')
-        assert not inst_dir.exists()
 
     async def test_file_store_unreadable_instruction_file_skips_only_affected_snapshot(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture

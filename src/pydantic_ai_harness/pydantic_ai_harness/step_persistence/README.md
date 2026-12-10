@@ -579,7 +579,10 @@ and `snapshot_instructions`.
 
 Databases from earlier releases keep working: their rows hold history and
 instructions inline and still read, and new snapshots store messages and long
-instructions once. Earlier releases can't read the new rows, so don't downgrade
+instructions once. For `PostgresStepStore`, upgrading an existing database adds
+a `{table}_instructions` table: an owner must create it (or run the store once
+as an owner), and the app role needs `SELECT`/`INSERT` on it, or its first
+operation fails. Earlier releases can't read the new rows, so don't downgrade
 a store a newer release wrote to. Old rows keep their history until pruned or
 their conversation is deleted, and SQLite keeps freed space until you run
 `VACUUM`.
