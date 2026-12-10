@@ -1,7 +1,7 @@
 """Conversation-local settings and actions behind `/set`."""
 
 import threading
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -224,25 +224,29 @@ class CommandContext:
         saved = {**self.account_settings(model), **self.store.model_settings(model)}
         return model_settings_from_json(saved, model=self.settings_model(model)).to_model_settings()
 
-    def model_overrides(self, model: str) -> ModelSettings | None:
+    def model_overrides(self, model: str, *, extra: Mapping[str, JsonValue] | None = None) -> ModelSettings | None:
         """The saved overrides alone, for `agent.run(model_settings=...)`, where they beat every other setting."""
         from pydantic_ai_pax.models.model_settings import model_settings_from_json
 
-        return model_settings_from_json(self.store.model_settings(model)).to_model_settings()
+        saved = self.store.model_settings(model)
+        values = {**saved, **extra} if extra else saved
+        return model_settings_from_json(values).to_model_settings()
 
-    def live_model_overrides(self, model: str) -> Callable[[object], ModelSettings]:
+    def live_model_overrides(
+        self, model: str, *, extra: Mapping[str, JsonValue] | None = None
+    ) -> Callable[[object], ModelSettings]:
         """`model_overrides(model)` for a run, read again before each model request.
 
         Core resolves a callable per request, so edits saved while a turn runs reach its next
         request. Invalid saved settings raise `ValidationError` now, before the run starts; an
         invalid read later keeps the last valid settings instead of failing the running turn.
         """
-        current = self.model_overrides(model) or ModelSettings()
+        current = self.model_overrides(model, extra=extra) or ModelSettings()
 
         def resolve(_: object) -> ModelSettings:
             nonlocal current
             with suppress(ValidationError):
-                current = self.model_overrides(model) or ModelSettings()
+                current = self.model_overrides(model, extra=extra) or ModelSettings()
             return current
 
         return resolve

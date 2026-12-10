@@ -33,7 +33,7 @@ from prompt_toolkit import PromptSession
 from pydantic import ValidationError
 from rich.console import Console, RenderableType
 
-from pydantic_ai import AgentRunResult, AgentStreamEvent
+from pydantic_ai import AgentModelSettings, AgentRunResult, AgentStreamEvent
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
@@ -121,8 +121,10 @@ from pydantic_ai_pax.runtime.plan_mode import (
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
+from pydantic_ai_pax.runtime.prompt_overrides import PromptOverrides, parse_prompt_overrides
 from pydantic_ai_pax.runtime.question_status import QuestionStatus
 from pydantic_ai_pax.runtime.session import (
+    FamilyDefaults,
     Session,
     StockAgent,
     agent_capabilities,
@@ -2135,62 +2137,136 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print()
             return TurnEnd(text=start.text, outcome='cancelled')
         self.session.plugins = self.run_plugins()
-        model = self.session.model or _model_label(self.agent)
-        try:
-            self.session.model_settings = self.context.live_model_overrides(model)
-            self.session.model_defaults = self.context.model_defaults(model)
-        except ValidationError as exc:
-            self.console.print(
-                f'Invalid saved model settings for {model}. Fix or reset them with /model settings {model}.',
-                style=theme.color(theme.ERROR),
-                markup=False,
+        session_model = self.session.model or _model_label(self.agent)
+        override = (
+            PromptOverrides(text=start.text)
+            if automated
+            else await parse_prompt_overrides(
+                start.text,
+                session_model=session_model,
+                expand_model=self.session.expand_model,
+                resolve_model=self.session.resolve_model,
+                settings_model=self.context.settings_model,
+                known_models=(*self.context.models(), *self.context.plugin_models()),
             )
-            for error in exc.errors(include_input=False, include_url=False):
-                location = '.'.join(str(part) for part in error['loc'])
-                self.console.print(f'{location}: {error["msg"]}', style=theme.color(theme.ERROR), markup=False)
-            self.console.print()
-            return TurnEnd(text=start.text, outcome='failed', error=exc)
-        if headless:
-            try:
-                result = await self.session.prompt(None if automated else start.text)
-            except Exception as exc:  # noqa: BLE001 -- report a failed headless turn to the CLI.
-                return TurnEnd(text=start.text, outcome='failed', error=exc)
-            return TurnEnd(text=start.text, outcome='completed', result=result)
+        )
+        target_model = override.model or session_model
+        try:
+            turn_settings = self.context.live_model_overrides(target_model, extra=override.extra_settings)
+            turn_defaults = self.context.model_defaults(target_model)
+        except ValidationError as exc:
+            await override.close()
+            self._report_invalid_model_settings(target_model, exc)
+            return TurnEnd(text=override.text, outcome='failed', error=exc)
+        if not override.active:
+            self.session.model_settings = turn_settings
+            self.session.model_defaults = turn_defaults
+        try:
+            if headless:
+                return await self._run_headless_turn(
+                    override, automated=automated, model_settings=turn_settings, model_defaults=turn_defaults
+                )
+            return await self._run_interactive_turn(
+                override,
+                session_model=session_model,
+                images=images,
+                automated=automated,
+                model_settings=turn_settings,
+                model_defaults=turn_defaults,
+            )
+        finally:
+            await override.close()
+
+    def _report_invalid_model_settings(self, model: str, exc: ValidationError) -> None:
+        self.console.print(
+            f'Invalid saved model settings for {model}. Fix or reset them with /model settings {model}.',
+            style=theme.color(theme.ERROR),
+            markup=False,
+        )
+        for error in exc.errors(include_input=False, include_url=False):
+            location = '.'.join(str(part) for part in error['loc'])
+            self.console.print(f'{location}: {error["msg"]}', style=theme.color(theme.ERROR), markup=False)
+        self.console.print()
+
+    async def _run_headless_turn(
+        self,
+        override: PromptOverrides,
+        *,
+        automated: bool,
+        model_settings: AgentModelSettings[DepsT],
+        model_defaults: FamilyDefaults,
+    ) -> TurnEnd:
+        try:
+            result = await self.session.prompt(
+                None if automated else override.text,
+                model=override.model,
+                model_settings=model_settings if override.active else None,
+                model_defaults=model_defaults if override.active else None,
+                resolved_models=override.resolved_models or None,
+            )
+        except Exception as exc:  # noqa: BLE001 -- report a failed headless turn to the CLI.
+            return TurnEnd(text=override.text, outcome='failed', error=exc)
+        return TurnEnd(text=override.text, outcome='completed', result=result)
+
+    async def _run_interactive_turn(
+        self,
+        override: PromptOverrides,
+        *,
+        session_model: str,
+        images: Sequence[BinaryContent],
+        automated: bool,
+        model_settings: AgentModelSettings[DepsT],
+        model_defaults: FamilyDefaults,
+    ) -> TurnEnd:
+        if override.active:
+            _report_muted(override.notice(session_model=session_model), self.console)
+        if override.model is not None:
+            self.status.model = override.model
+            self.status.context_window = None
         # Menus open mid-turn only after this turn has captured its settings and plugins; session
         # changes they save apply once it ends, as does the teardown of plugins they unload, while
         # this model's saved settings reach its next request. A menu still open when it ends delays
         # the next prompt.
-        ended = TurnEnd(text=start.text, outcome='cancelled')
+        ended = TurnEnd(text=override.text, outcome='cancelled')
         plan_bound = has_plan_mode_guard((*self._existing_capabilities(), *self.session.plugins))
-        with self.session_settings.turn(), self.speculation.turn(), self.plan_mode.turn(bound=plan_bound):
-            send, receive = create_memory_object_stream[str](math.inf)
-            steering_send, steering_receive = create_memory_object_stream[str](math.inf)
-            async with self.loader.turn(), create_task_group() as mid_turn:
-                mid_turn.start_soon(self._serve_mid_turn, receive)
-                self._mid_turn_commands = send
-                self._steering = steering_send
-                try:
-                    ended = await _run_prompt(
-                        self.session,
-                        None if automated else start.text,
-                        images=images,
-                        console=self.console,
-                        settings=self.context.settings,
-                        status=self.status,
-                        renderers=(*self.loader.renderers(), self.plan_mode.render),
-                        screen=self.screen,
-                        spinner=self.spinners.active,
-                        steering=(steering_send, steering_receive),
-                        tasks=self.tasks if self.session.delegations is not None else None,
-                    )
-                finally:
-                    self._mid_turn_commands = None
-                    self._steering = None
-                    steering_send.close()
-                    steering_receive.close()
-                    send.close()
-        if ended.outcome == 'completed':
-            self._measured_model = model
+        try:
+            with self.session_settings.turn(), self.speculation.turn(), self.plan_mode.turn(bound=plan_bound):
+                send, receive = create_memory_object_stream[str](math.inf)
+                steering_send, steering_receive = create_memory_object_stream[str](math.inf)
+                async with self.loader.turn(), create_task_group() as mid_turn:
+                    mid_turn.start_soon(self._serve_mid_turn, receive)
+                    self._mid_turn_commands = send
+                    self._steering = steering_send
+                    try:
+                        ended = await _run_prompt(
+                            self.session,
+                            None if automated else override.text,
+                            images=images,
+                            console=self.console,
+                            settings=self.context.settings,
+                            status=self.status,
+                            renderers=(*self.loader.renderers(), self.plan_mode.render),
+                            screen=self.screen,
+                            spinner=self.spinners.active,
+                            steering=(steering_send, steering_receive),
+                            tasks=self.tasks if self.session.delegations is not None else None,
+                            model=override.model,
+                            model_settings=model_settings if override.active else None,
+                            model_defaults=model_defaults if override.active else None,
+                            resolved_models=override.resolved_models or None,
+                        )
+                    finally:
+                        self._mid_turn_commands = None
+                        self._steering = None
+                        steering_send.close()
+                        steering_receive.close()
+                        send.close()
+        finally:
+            if override.model is not None:
+                self.status.context_window = None
+                self.show_model()
+        if ended.outcome == 'completed' and override.model is None:
+            self._measured_model = session_model
         return ended
 
 
@@ -2206,7 +2282,7 @@ def _last_context_tokens(messages: Sequence[ModelMessage]) -> int | None:
 
 
 def _report_muted(text: str, console: Console) -> None:
-    console.print(text, style=theme.color(theme.MUTED), highlight=False)
+    console.print(text, style=theme.color(theme.MUTED), markup=False, highlight=False)
     console.print()
 
 
@@ -2268,10 +2344,24 @@ async def _prompt_with_steering(
     images: Sequence[BinaryContent],
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None,
     echo: Callable[[str], Awaitable[None]],
+    *,
+    model: str | None = None,
+    model_settings: AgentModelSettings[DepsT] | None = None,
+    model_defaults: FamilyDefaults | None = None,
+    resolved_models: dict[str, Model] | None = None,
 ) -> AgentRunResult[OutputT]:
     """Own feedback alongside the prompt, draining accepted messages at normal EOF."""
+    prompt_call = partial(
+        session.prompt,
+        text,
+        images=images,
+        model=model,
+        model_settings=model_settings,
+        model_defaults=model_defaults,
+        resolved_models=resolved_models,
+    )
     if steering is None:
-        return await session.prompt(text, images=images)
+        return await prompt_call()
     send, receive = steering
 
     async def consume() -> None:
@@ -2284,7 +2374,7 @@ async def _prompt_with_steering(
     async with create_task_group() as feedback:
         feedback.start_soon(consume)
         try:
-            result = await session.prompt(text, images=images)
+            result = await prompt_call()
         except Exception as exc:  # noqa: BLE001 -- preserve the prompt error outside the task group.
             error = exc
         finally:
@@ -2360,6 +2450,10 @@ async def _run_prompt(
     images: Sequence[BinaryContent] = (),
     tasks: Tasks | None = None,
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None = None,
+    model: str | None = None,
+    model_settings: AgentModelSettings[DepsT] | None = None,
+    model_defaults: FamilyDefaults | None = None,
+    resolved_models: dict[str, Model] | None = None,
 ) -> TurnEnd:
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
     renderer = _stream_renderer(
@@ -2403,7 +2497,17 @@ async def _run_prompt(
         try:
             with screen.bound(take_screen):
                 async with status_line:
-                    result = await _prompt_with_steering(session, text, images, steering, echo_steering)
+                    result = await _prompt_with_steering(
+                        session,
+                        text,
+                        images,
+                        steering,
+                        echo_steering,
+                        model=model,
+                        model_settings=model_settings,
+                        model_defaults=model_defaults,
+                        resolved_models=resolved_models,
+                    )
                     await renderer.finish()
             status.output_tokens = result.usage.output_tokens
             for message in reversed(result.all_messages()):  # pragma: no branch -- successful runs contain a response.

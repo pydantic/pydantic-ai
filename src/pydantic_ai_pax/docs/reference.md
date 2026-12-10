@@ -1037,6 +1037,15 @@ that override effort with `/model settings` first. Models without an effort
 control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
 model's next request.
 
+To override the model or effort for one turn without changing the session model or saved settings,
+include `$PROVIDER[@PROFILE]:MODEL`, `$chain:NAME`, `$MODEL+EFFORT`, or a bare `+EFFORT` anywhere
+in a prompt (interactive or headless). At most one model word and one effort word apply per
+prompt; the matched words are stripped from the text sent to the model, and a muted line notes
+which model and effort the turn ran on. A word is treated as an override only when the model
+resolves through Pax's resolver and any effort is one of the target model's supported values;
+everything else (such as `$PATH`, `$5`, `+1`, or extra override words) stays untouched in the
+prompt.
+
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs
 `git push -u origin BRANCH`; on the default branch it asks for `/push confirm`.

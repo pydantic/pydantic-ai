@@ -1,0 +1,736 @@
+"""Per-prompt `$MODEL`, `$MODEL+EFFORT`, and `+EFFORT` one-turn overrides."""
+
+import asyncio
+from collections.abc import AsyncIterator, Sequence
+from io import StringIO
+from pathlib import Path
+from typing import Self
+
+import anyio
+import pytest
+from rich.console import Console
+
+from pydantic_ai import Agent
+from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.models import Model
+from pydantic_ai.models.function import AgentInfo, FunctionModel, StreamFunctionDef
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai_pax.app import create_stock_agent
+from pydantic_ai_pax.cli import headless
+from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.model_options import effort_control
+from pydantic_ai_pax.plugins import TurnStart
+from pydantic_ai_pax.runtime.prompt_overrides import parse_prompt_overrides
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+
+
+class _TrackedFunctionModel(FunctionModel):
+    """FunctionModel that records async context entries/exits for lifecycle checks."""
+
+    def __init__(self, stream_function: StreamFunctionDef, *, model_name: str) -> None:
+        super().__init__(stream_function=stream_function, model_name=model_name)
+        self.enters = 0
+        self.exits = 0
+
+    async def __aenter__(self) -> Self:
+        self.enters += 1
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        self.exits += 1
+
+
+def _last_prompt_text(messages: Sequence[ModelMessage]) -> str:
+    return next(
+        part.content
+        for message in reversed(messages)
+        if isinstance(message, ModelRequest)
+        for part in reversed(message.parts)
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    )
+
+
+def _recording_shell(
+    tmp_path: Path,
+    *,
+    session_model: str | None = 'openai:gpt-5',
+    stock: bool = False,
+    known: dict[str, str] | None = None,
+    store: SettingsStore | None = None,
+    settings: Settings | None = None,
+    builtin_plugins: Sequence[PluginSettings] = (),
+) -> tuple[
+    SessionRuntime[None, str],
+    StringIO,
+    list[tuple[str, str, ModelSettings | None]],
+    list[_TrackedFunctionModel],
+]:
+    """Create a shell whose resolver records `(model_name, prompt_text, model_settings)` per request."""
+    calls: list[tuple[str, str, ModelSettings | None]] = []
+    built: list[_TrackedFunctionModel] = []
+    allowed = (
+        known
+        if known is not None
+        else {
+            'openai:gpt-5': 'openai:gpt-5',
+            'openai:gpt-5.2': 'openai:gpt-5.2',
+            'openai-codex:gpt-6-astra': 'openai-codex:gpt-6-astra',
+            'openai-codex@work:gpt-6-astra': 'openai-codex@work:gpt-6-astra',
+            'anthropic:claude-opus-4-6': 'anthropic:claude-opus-4-6',
+            'anthropic:claude-sonnet-4-6': 'anthropic:claude-sonnet-4-6',
+            'google-gla:gemini-3-pro-preview': 'google-gla:gemini-3-pro-preview',
+            'vllm:glm-5.3': 'vllm:glm-5.3',
+        }
+    )
+
+    def make_model(label: str) -> _TrackedFunctionModel:
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            prompt = _last_prompt_text(messages)
+            calls.append((label, prompt, info.model_settings))
+            yield f'{label}: {prompt}'
+
+        model = _TrackedFunctionModel(respond, model_name=label)
+        built.append(model)
+        return model
+
+    def resolve(name: str) -> Model | str:
+        if name in allowed:
+            return make_model(allowed[name])
+        return name
+
+    buf = StringIO()
+    store = store or SettingsStore(tmp_path / 'config.db')
+    agent = create_stock_agent(make_model('agent-own')) if stock else Agent(make_model('agent-own'))
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=buf),
+        settings=settings if settings is not None else Settings(model=session_model),
+        store=store,
+        builtin_plugins=builtin_plugins,
+        project=ProjectSettings(),
+        headless=True,
+    )
+    shell.session.resolve_model = resolve
+    return shell, buf, calls, built
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'expected_model', 'expected_effort', 'expected_text'),
+    [
+        ('$anthropic:claude-opus-4-6', 'anthropic:claude-opus-4-6', None, ''),
+        ('$anthropic:claude-opus-4-6 explain this', 'anthropic:claude-opus-4-6', None, 'explain this'),
+        ('explain this $anthropic:claude-opus-4-6', 'anthropic:claude-opus-4-6', None, 'explain this'),
+        ('explain $anthropic:claude-opus-4-6 this', 'anthropic:claude-opus-4-6', None, 'explain this'),
+        ('line1\n$anthropic:claude-opus-4-6\nline2', 'anthropic:claude-opus-4-6', None, 'line1\nline2'),
+        ('line1\n$anthropic:claude-opus-4-6', 'anthropic:claude-opus-4-6', None, 'line1'),
+        ('$anthropic:claude-opus-4-6\nline2', 'anthropic:claude-opus-4-6', None, 'line2'),
+        ('  $anthropic:claude-opus-4-6 explain', 'anthropic:claude-opus-4-6', None, '  explain'),
+        ('$anthropic:claude-opus-4-6+max review this', 'anthropic:claude-opus-4-6', 'max', 'review this'),
+        ('$openai-codex@work:gpt-6-astra+xhigh check', 'openai-codex@work:gpt-6-astra', 'xhigh', 'check'),
+        ('$vllm:glm-5.3+high solve', 'vllm:glm-5.3', 'high', 'solve'),
+        ('explain this +high', None, 'high', 'explain this'),
+        ('+minimal explain this', None, 'minimal', 'explain this'),
+        ('$anthropic:claude-opus-4-6 +max explain', 'anthropic:claude-opus-4-6', 'max', 'explain'),
+        ('+max $anthropic:claude-opus-4-6 explain', 'anthropic:claude-opus-4-6', 'max', 'explain'),
+        # Extra candidates stay as text; first resolvable wins.
+        ('$foo:bar $anthropic:claude-opus-4-6 explain', 'anthropic:claude-opus-4-6', None, '$foo:bar explain'),
+        (
+            'compare $openai:gpt-5 and $anthropic:claude-opus-4-6',
+            'openai:gpt-5',
+            None,
+            'compare and $anthropic:claude-opus-4-6',
+        ),
+        ('+1 +high +low explain', None, 'high', '+1 +low explain'),
+        ('$openai:gpt-5+high +low explain', 'openai:gpt-5', 'high', '+low explain'),
+        # Effort validated against target model, not session model.
+        ('+xhigh $openai:gpt-5 explain', 'openai:gpt-5', None, '+xhigh explain'),
+        # Normal text and unresolvable words stay completely untouched.
+        (
+            'Explain how $PATH and $5 and $foo work with +1',
+            None,
+            None,
+            'Explain how $PATH and $5 and $foo work with +1',
+        ),
+        (
+            'Visit $http://example.com at $12:30 for $USD:50',
+            None,
+            None,
+            'Visit $http://example.com at $12:30 for $USD:50',
+        ),
+        ('Check $:bad and $bad: and $openai@BAD!:gpt-5', None, None, 'Check $:bad and $bad: and $openai@BAD!:gpt-5'),
+        (
+            'Check $openai:gpt-5+ and $no-colon+high and $a:\x00',
+            None,
+            None,
+            'Check $openai:gpt-5+ and $no-colon+high and $a:\x00',
+        ),
+        ('$anthropic:claude-opus-4-6+bogus explain', None, None, '$anthropic:claude-opus-4-6+bogus explain'),
+        ('$google-gla:gemini-3-pro-preview+high explain', None, None, '$google-gla:gemini-3-pro-preview+high explain'),
+        ('$chain:missing explain', None, None, '$chain:missing explain'),
+        ('use +bogus and +xhigh on gpt-5', None, None, 'use +bogus and +xhigh on gpt-5'),
+    ],
+)
+async def test_parse_prompt_overrides(
+    tmp_path: Path,
+    prompt: str,
+    expected_model: str | None,
+    expected_effort: str | None,
+    expected_text: str,
+) -> None:
+    shell, _, _, _ = _recording_shell(tmp_path, session_model='openai:gpt-5')
+    try:
+        parsed = await parse_prompt_overrides(
+            prompt,
+            session_model='openai:gpt-5',
+            expand_model=shell.session.expand_model,
+            resolve_model=shell.session.resolve_model,
+            settings_model=shell.context.settings_model,
+            known_models=shell.context.models(),
+        )
+        assert parsed.model == expected_model
+        assert parsed.effort == expected_effort
+        assert parsed.text == expected_text
+        await parsed.close()
+    finally:
+        await shell.close('exit')
+
+
+def test_effort_control_matches_supported_models() -> None:
+    assert effort_control(model='openai:gpt-5') == ('openai_reasoning_effort', ('minimal', 'low', 'medium', 'high'))
+    assert effort_control(model='anthropic:claude-opus-4-6') == ('anthropic_effort', ('low', 'medium', 'high', 'max'))
+    control = effort_control(model='vllm:glm-5.3')
+    assert control is not None and control[0] == 'glm_reasoning_effort' and 'high' in control[1]
+    assert effort_control(model='google-gla:gemini-3-pro-preview') is None
+    assert effort_control(model='test') is None
+
+
+async def test_parse_edge_cases_cleanup_and_core_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Core provider probed through `infer_model` when API key is present.
+    monkeypatch.setenv('OPENAI_API_KEY', 'test-key')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model='test'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    try:
+        probed = await parse_prompt_overrides(
+            '$openai:gpt-5+high hello',
+            session_model='test',
+            expand_model=shell.session.expand_model,
+            resolve_model=shell.session.resolve_model,
+            settings_model=shell.context.settings_model,
+        )
+        assert probed.model == 'openai:gpt-5'
+        assert probed.effort == 'high'
+        assert probed.text == 'hello'
+        assert probed.resolved_models == {}
+        await probed.close()
+
+        # Saved model whose literal name contains `+`.
+        plus_model = _TrackedFunctionModel(_noop_stream, model_name='vllm:model+v2')
+        literal = await parse_prompt_overrides(
+            '$vllm:model+v2 run',
+            session_model='test',
+            expand_model=lambda name: [name],
+            resolve_model=lambda name: plus_model if name == 'vllm:model+v2' else name,
+            settings_model=lambda name: name,
+            known_models=('vllm:model+v2',),
+        )
+        assert literal.model == 'vllm:model+v2'
+        assert literal.effort is None
+        assert literal.text == 'run'
+        await literal.close()
+        assert plus_model.enters == 1 and plus_model.exits == 1
+
+        # Empty expansion, invalid expanded member, duplicate member, partial chain failure, and cancellation.
+        empty = await parse_prompt_overrides(
+            '$a:b hi',
+            session_model='test',
+            expand_model=lambda _: [],
+            resolve_model=lambda name: name,
+            settings_model=lambda name: name,
+        )
+        assert empty.model is None and empty.text == '$a:b hi'
+
+        bad_member = await parse_prompt_overrides(
+            '$a:b hi',
+            session_model='test',
+            expand_model=lambda _: ['no_colon'],
+            resolve_model=lambda name: name,
+            settings_model=lambda name: name,
+        )
+        assert bad_member.model is None and bad_member.text == '$a:b hi'
+
+        first = _TrackedFunctionModel(_noop_stream, model_name='p:1')
+        dup = await parse_prompt_overrides(
+            '$chain:dup hi',
+            session_model='test',
+            expand_model=lambda _: ['p:1', 'p:1'],
+            resolve_model=lambda name: first if name == 'p:1' else name,
+            settings_model=lambda name: name,
+        )
+        assert dup.model == 'chain:dup' and list(dup.resolved_models) == ['p:1']
+        await dup.close()
+        assert first.enters == 1 and first.exits == 1
+
+        partial_first = _TrackedFunctionModel(_noop_stream, model_name='p:1')
+        partial = await parse_prompt_overrides(
+            '$chain:partial hi',
+            session_model='test',
+            expand_model=lambda _: ['p:1', 'unknown:bad'],
+            resolve_model=lambda name: partial_first if name == 'p:1' else name,
+            settings_model=lambda name: name,
+        )
+        assert partial.model is None and partial.text == '$chain:partial hi'
+        assert partial_first.enters == 1 and partial_first.exits == 1
+
+        cancel_first = _TrackedFunctionModel(_noop_stream, model_name='p:1')
+        hit_second = anyio.Event()
+
+        async def slow_resolve(name: str) -> Model | str:
+            if name == 'p:1':
+                return cancel_first
+            hit_second.set()
+            await anyio.sleep_forever()
+            return name  # pragma: no cover
+
+        task = asyncio.create_task(
+            parse_prompt_overrides(
+                '$chain:cancel hi',
+                session_model='test',
+                expand_model=lambda _: ['p:1', 'p:2'],
+                resolve_model=slow_resolve,
+                settings_model=lambda name: name,
+            )
+        )
+        await hit_second.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cancel_first.enters == 1 and cancel_first.exits == 1
+    finally:
+        await shell.close('exit')
+
+
+async def _noop_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'ok'  # pragma: no cover
+
+
+async def test_one_turn_model_override_leaves_session_unchanged(tmp_path: Path) -> None:
+    shell, buf, calls, built = _recording_shell(tmp_path, session_model='openai:gpt-5')
+    try:
+        shell.show_model()
+
+        ended = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 explain closures'))
+        assert ended.outcome == 'completed', ended.error
+        assert len(calls) == 1
+        assert calls[0][0] == 'anthropic:claude-opus-4-6'
+        assert calls[0][1] == 'explain closures'
+        assert 'Using anthropic:claude-opus-4-6 for this turn.' in buf.getvalue()
+        assert shell.session.model == 'openai:gpt-5'
+        assert shell.context.settings.model == 'openai:gpt-5'
+        assert shell.status.model == 'openai:gpt-5'
+        assert shell.session.summary.model == 'openai:gpt-5'
+        assert 'anthropic:claude-opus-4-6' not in shell.context.store.models()
+        assert built[-1].enters == 1 and built[-1].exits == 1
+
+        # Next turn uses the original session model without leaking the override.
+        ended2 = await shell.run_turn(TurnStart(text='follow up'))
+        assert ended2.outcome == 'completed', ended2.error
+        assert calls[-1][0] == 'openai:gpt-5'
+        assert calls[-1][1] == 'follow up'
+    finally:
+        await shell.close('exit')
+
+
+async def test_one_turn_model_and_effort_override(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('anthropic:claude-opus-4-6', {'anthropic_effort': 'low', 'max_tokens': 200})
+    shell, buf, calls, _ = _recording_shell(tmp_path, session_model='openai:gpt-5', store=store)
+    try:
+        ended = await shell.run_turn(TurnStart(text='review this $anthropic:claude-opus-4-6+max'))
+        assert ended.outcome == 'completed', ended.error
+        model_name, prompt, settings = calls[-1]
+        assert model_name == 'anthropic:claude-opus-4-6'
+        assert prompt == 'review this'
+        assert settings is not None
+        assert settings.get('anthropic_effort') == 'max'
+        assert settings.get('max_tokens') == 200
+        assert 'Using anthropic:claude-opus-4-6 (effort: max) for this turn.' in buf.getvalue()
+        # Saved settings are never mutated.
+        assert store.model_settings('anthropic:claude-opus-4-6') == {'anthropic_effort': 'low', 'max_tokens': 200}
+
+        # Next turn is back to session model with no effort override.
+        ended2 = await shell.run_turn(TurnStart(text='next'))
+        assert ended2.outcome == 'completed', ended2.error
+        assert calls[-1][0] == 'openai:gpt-5'
+        assert (calls[-1][2] or {}).get('anthropic_effort') is None
+    finally:
+        await shell.close('exit')
+
+
+async def test_bare_effort_override_applies_for_one_turn_only(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('openai-codex:gpt-6-astra', {'openai_reasoning_effort': 'low'})
+    shell, buf, calls, _ = _recording_shell(tmp_path, session_model='openai-codex:gpt-6-astra', store=store)
+    try:
+        ended = await shell.run_turn(TurnStart(text='think carefully +xhigh'))
+        assert ended.outcome == 'completed', ended.error
+        model_name, prompt, settings = calls[-1]
+        assert model_name == 'openai-codex:gpt-6-astra'
+        assert prompt == 'think carefully'
+        assert settings is not None and settings.get('openai_reasoning_effort') == 'xhigh'
+        assert 'Using openai-codex:gpt-6-astra (effort: xhigh) for this turn.' in buf.getvalue()
+        assert store.model_settings('openai-codex:gpt-6-astra') == {'openai_reasoning_effort': 'low'}
+
+        # Next turn reverts to the saved 'low' effort.
+        ended2 = await shell.run_turn(TurnStart(text='normal turn'))
+        assert ended2.outcome == 'completed', ended2.error
+        assert calls[-1][1] == 'normal turn'
+        assert (calls[-1][2] or {}).get('openai_reasoning_effort') == 'low'
+    finally:
+        await shell.close('exit')
+
+
+async def test_unresolvable_words_stay_untouched_in_turn(tmp_path: Path) -> None:
+    shell, buf, calls, _ = _recording_shell(tmp_path, session_model='google-gla:gemini-3-pro-preview')
+    try:
+        raw = 'Show $PATH +high +1 $5 $foo:bar'
+        ended = await shell.run_turn(TurnStart(text=raw))
+        assert ended.outcome == 'completed', ended.error
+        assert calls[-1][0] == 'google-gla:gemini-3-pro-preview'
+        assert calls[-1][1] == raw
+        assert 'for this turn.' not in buf.getvalue()
+    finally:
+        await shell.close('exit')
+
+
+async def test_override_restores_on_failure_and_cancellation(tmp_path: Path) -> None:
+    buf = StringIO()
+    store = SettingsStore(tmp_path / 'config.db')
+    started = anyio.Event()
+    built: list[_TrackedFunctionModel] = []
+
+    async def ok_respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'ok'
+
+    async def fail_respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise RuntimeError('boom')
+        yield ''  # pragma: no cover
+
+    async def hang_respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        started.set()
+        await anyio.sleep_forever()
+        yield ''  # pragma: no cover
+
+    handlers = {
+        'openai:gpt-5': ok_respond,
+        'anthropic:claude-opus-4-6': fail_respond,
+        'openai:gpt-5.2': hang_respond,
+    }
+
+    def resolve(name: str) -> Model:
+        m = _TrackedFunctionModel(handlers[name], model_name=name)
+        built.append(m)
+        return m
+
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=buf),
+        settings=Settings(model='openai:gpt-5'),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    shell.session.resolve_model = resolve
+    try:
+        shell.show_model()
+
+        failed = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6+high fail'))
+        assert failed.outcome == 'failed'
+        assert shell.session.model == 'openai:gpt-5'
+        assert shell.status.model == 'openai:gpt-5'
+        assert built[-1].enters == 1 and built[-1].exits == 1
+
+        task = asyncio.create_task(shell.run_turn(TurnStart(text='$openai:gpt-5.2+xhigh hang')))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert shell.session.model == 'openai:gpt-5'
+        assert shell.status.model == 'openai:gpt-5'
+        assert built[-1].enters == 1 and built[-1].exits == 1
+
+        # Subsequent turn runs normally on session model.
+        ok = await shell.run_turn(TurnStart(text='after'))
+        assert ok.outcome == 'completed'
+    finally:
+        await shell.close('exit')
+
+
+async def test_mid_turn_model_change_survives_override_turn(tmp_path: Path) -> None:
+    started = anyio.Event()
+    release = anyio.Event()
+
+    async def slow_respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        started.set()
+        await release.wait()
+        yield 'done'
+
+    def resolve(name: str) -> Model:
+        assert name == 'anthropic:claude-opus-4-6'
+        return FunctionModel(stream_function=slow_respond, model_name=name)
+
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model='openai:gpt-5'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    shell.session.resolve_model = resolve
+    try:
+        shell.show_model()
+        task = asyncio.create_task(shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 slow')))
+        await started.wait()
+        shell.context.set_setting(['model', 'openai:gpt-5.2'])
+        release.set()
+        ended = await task
+        assert ended.outcome == 'completed'
+        assert shell.session.model == 'openai:gpt-5.2'
+        assert shell.status.model == 'openai:gpt-5.2'
+    finally:
+        await shell.close('exit')
+
+
+async def test_chain_and_account_overrides(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='backup', models=['openai:gpt-5', 'anthropic:claude-sonnet-4-6'])
+    attempts: list[tuple[str, str, ModelSettings | None]] = []
+
+    def resolve(name: str) -> Model:
+        if name == 'openai:gpt-5':
+
+            async def fail_first(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+                attempts.append((name, _last_prompt_text(messages), info.model_settings))
+                raise ModelHTTPError(status_code=429, model_name=name, body='rate limited')
+                yield ''  # pragma: no cover
+
+            return FunctionModel(stream_function=fail_first, model_name=name)
+        assert name in ('anthropic:claude-sonnet-4-6', 'openai-codex@work:gpt-6-astra', 'openai:gpt-5.2')
+
+        async def succeed(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            attempts.append((name, _last_prompt_text(messages), info.model_settings))
+            yield f'from {name}'
+
+        return FunctionModel(stream_function=succeed, model_name=name)
+
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model='openai:gpt-5.2'),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    shell.session.resolve_model = resolve
+    try:
+        ended = await shell.run_turn(TurnStart(text='$chain:backup+high fall back please'))
+        assert ended.outcome == 'completed'
+        assert [m for m, _, _ in attempts] == ['openai:gpt-5', 'anthropic:claude-sonnet-4-6']
+        assert attempts[0][1] == 'fall back please'
+        assert (attempts[0][2] or {}).get('openai_reasoning_effort') == 'high'
+
+        ended2 = await shell.run_turn(TurnStart(text='$openai-codex@work:gpt-6-astra+xhigh work prompt'))
+        assert ended2.outcome == 'completed'
+        assert attempts[-1][0] == 'openai-codex@work:gpt-6-astra'
+        assert attempts[-1][1] == 'work prompt'
+        assert (attempts[-1][2] or {}).get('openai_reasoning_effort') == 'xhigh'
+
+        ended3 = await shell.run_turn(TurnStart(text='plain prompt'))
+        assert ended3.outcome == 'completed'
+        assert attempts[-1][0] == 'openai:gpt-5.2'
+    finally:
+        await shell.close('exit')
+
+
+async def test_stock_agent_unchosen_default_model_and_no_model_obey_override(tmp_path: Path) -> None:
+    # Default `Settings()` leaves `model` unset in `model_fields_set` (`model_chosen=False`).
+    shell, _, calls, _ = _recording_shell(tmp_path, stock=True, settings=Settings())
+    try:
+        assert not shell.session.model_chosen
+
+        ended = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6+high override stock'))
+        assert ended.outcome == 'completed'
+        assert calls[-1][0] == 'anthropic:claude-opus-4-6'
+        assert calls[-1][1] == 'override stock'
+        assert (calls[-1][2] or {}).get('anthropic_effort') == 'high'
+
+        # Later turn stays on Pax's stock default model.
+        ended2 = await shell.run_turn(TurnStart(text='back to default'))
+        assert ended2.outcome == 'completed'
+        assert calls[-1][0] == 'openai-codex:gpt-6-astra'
+        assert calls[-1][1] == 'back to default'
+    finally:
+        await shell.close('exit')
+
+    # Stock agent with `model=None` still binds `SessionModels` for the one-turn override.
+    shell2, _, calls2, _ = _recording_shell(tmp_path / 'none', stock=True, settings=Settings(model=None))
+    try:
+        ended3 = await shell2.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 hi'))
+        assert ended3.outcome == 'completed'
+        assert calls2[-1][0] == 'anthropic:claude-opus-4-6'
+    finally:
+        await shell2.close('exit')
+
+
+async def test_plugin_model_provider_override(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True, exist_ok=True)
+    (store.plugins_dir / 'custom_provider.py').write_text(
+        'from pydantic_ai.exceptions import UserError\n'
+        'from pydantic_ai.models.function import FunctionModel\n'
+        'from pydantic_ai_pax.plugins import ModelProvider, Plugin\n\n\n'
+        'def _resolve(name: str):\n'
+        '    if name != "claude-opus-4-6":\n'
+        '        raise UserError(f"Unknown model: {name}")\n'
+        '    async def _stream(msgs, info):\n'
+        '        yield f"{name}:{(info.model_settings or {}).get(\'anthropic_effort\')}"\n'
+        '    return FunctionModel(stream_function=_stream, model_name=f"custom-prov:{name}")\n\n\n'
+        'class CustomProvider(Plugin):\n'
+        '    def get_model_providers(self):\n'
+        '        return [ModelProvider(prefix="custom-prov", resolve=_resolve, settings_from="anthropic")]\n'
+    )
+    buf = StringIO()
+    shell = create_shell(
+        Agent(TestModel(custom_output_text='session')),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=buf),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    try:
+        await shell.loader.load_all()
+
+        ended = await shell.run_turn(TurnStart(text='$custom-prov:claude-opus-4-6+max hello'))
+        assert ended.outcome == 'completed'
+        assert ended.result is not None and ended.result.output == 'claude-opus-4-6:max'
+
+        # Unknown model on the plugin provider stays untouched as text.
+        ended2 = await shell.run_turn(TurnStart(text='$custom-prov:nope hello'))
+        assert ended2.outcome == 'completed'
+        assert ended2.result is not None and ended2.result.output == 'session'
+        assert _last_prompt_text(ended2.result.all_messages()) == '$custom-prov:nope hello'
+    finally:
+        await shell.close('exit')
+
+
+async def test_headless_override_runs_on_override_model_with_clean_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True, exist_ok=True)
+    (store.plugins_dir / 'hl_provider.py').write_text(
+        'from pydantic_ai.messages import UserPromptPart\n'
+        'from pydantic_ai.models.function import FunctionModel\n'
+        'from pydantic_ai_pax.plugins import ModelProvider, Plugin\n\n\n'
+        'async def _respond(msgs, info):\n'
+        '    prompt = next(p.content for m in reversed(msgs) for p in m.parts if isinstance(p, UserPromptPart))\n'
+        '    effort = (info.model_settings or {}).get("anthropic_effort")\n'
+        '    yield f"hl:{effort}:{prompt}"\n\n\n'
+        'class HlProvider(Plugin):\n'
+        '    def get_model_providers(self):\n'
+        '        return [ModelProvider(prefix="hl", resolve=lambda name: FunctionModel(stream_function=_respond, model_name=name), settings_from="anthropic")]\n'
+    )
+    monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(TestModel(custom_output_text='stock')))
+    code = await headless.run_headless(
+        text='$hl:claude-opus-4-6+high answer this',
+        settings=Settings(model=None),
+        store=store,
+        project=ProjectSettings(),
+    )
+    assert code == 0
+    captured = capsys.readouterr()
+    assert captured.out == 'hl:high:answer this\n'
+
+
+async def test_automated_turn_and_cancelled_plugin_skip_override(tmp_path: Path) -> None:
+    shell, buf, calls, _ = _recording_shell(tmp_path, session_model='openai:gpt-5')
+    store = SettingsStore(tmp_path / 'cancel.db')
+    store.plugins_dir.mkdir(parents=True, exist_ok=True)
+    (store.plugins_dir / 'cancel_turn.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin, TurnStart\n\n\n'
+        'class CancelTurn(Plugin):\n'
+        '    async def on_turn_start(self, event: TurnStart) -> None:\n'
+        '        event.cancel("blocked")\n'
+    )
+    shell2, buf2, calls2, built2 = _recording_shell(tmp_path, session_model='openai:gpt-5', store=store)
+    try:
+        # Automated turns continue an existing conversation; seed one turn first.
+        first = await shell.run_turn(TurnStart(text='seed'))
+        assert first.outcome == 'completed'
+        ended = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 wake', automated=True), automated=True)
+        assert ended.outcome == 'completed', ended.error
+        assert calls[-1][0] == 'openai:gpt-5'
+        assert 'for this turn.' not in buf.getvalue()
+
+        await shell2.loader.load_all()
+        before_built = len(built2)
+        cancelled = await shell2.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 hi'))
+        assert cancelled.outcome == 'cancelled'
+        assert calls2 == []
+        assert len(built2) == before_built
+        assert 'for this turn.' not in buf2.getvalue()
+    finally:
+        await shell.close('exit')
+        await shell2.close('exit')
+
+
+async def test_invalid_saved_settings_on_override_model_closes_resolved_model(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    # Inject an invalid saved setting directly so `live_model_overrides` raises `ValidationError`.
+    store.save_model_settings('anthropic:claude-opus-4-6', {'max_tokens': -5})
+    shell, buf, calls, built = _recording_shell(tmp_path, session_model='openai:gpt-5', store=store)
+    try:
+        before = len(built)
+        ended = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 hello'))
+        assert ended.outcome == 'failed'
+        assert calls == []
+        assert 'Invalid saved model settings for anthropic:claude-opus-4-6' in buf.getvalue()
+        assert len(built) == before + 1
+        assert built[-1].enters == 1 and built[-1].exits == 1
+    finally:
+        await shell.close('exit')
