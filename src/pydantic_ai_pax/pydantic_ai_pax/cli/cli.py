@@ -264,7 +264,7 @@ def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> froze
 
 
 def _agent_folder(args: argparse.Namespace) -> Path | None:
-    """Where `--agent` is imported: a `LocalWorkspace('.')` it builds stays there when `--worktree` or `--resume` moves Pax."""
+    """Where `--agent` is imported: a `LocalWorkspace('.')` it builds stays there when `--resume` moves Pax."""
     return None if args.agent is None else Path.cwd().resolve()
 
 
@@ -1097,6 +1097,9 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         parser.error(
             '--worktree cannot be combined with --resume or --continue; resume from an existing worktree directory'
         )
+    if args.worktree is not None and args.agent is not None:
+        # The agent's `LocalWorkspace('.')` stays where Pax was launched, out of the worktree.
+        parser.error('--worktree cannot be combined with --agent; start Pax inside the worktree instead')
     _validate_web_args(args, parser)
     _validate_prompt_args(args, parser)
 

@@ -160,7 +160,7 @@ async def chat(
     `on_resumable_exit` is called once as `chat` ends, also by an exception, with the ID and directory of the
     session the terminal showed last. It is not called for a session never saved, or when `/update` restarts Pax.
     `agent_folder` is where the launch imported the agent, which a `LocalWorkspace('.')` it builds pins its root to; the
-    trust question is about that folder rather than the one `--worktree` or `--resume` moved to. Set, Pax adds no
+    trust question is about that folder rather than the one `--resume` moved to. Set, Pax adds no
     workspace of its own, so an agent without one runs with none and gets no trust question. `None` for the stock
     agent and an agent you pass yourself.
     """

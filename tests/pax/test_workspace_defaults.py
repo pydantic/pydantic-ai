@@ -195,14 +195,22 @@ def test_a_workspaceless_capability_keeps_the_session_directory_up_front(tmp_pat
     assert isinstance(workspaceless, LocalWorkspace | WindowsWorkspace)
 
 
-@pytest.mark.parametrize('own', [False, True])
+@pytest.mark.parametrize('own', [None, 'static', 'function'])
 @pytest.mark.parametrize('moved', [False, True])
 @pytest.mark.parametrize('resumed', [False, True])
 async def test_an_agent_from_pax_agent_gets_only_its_own_workspace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: bool, moved: bool, resumed: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    own: Literal['static', 'function'] | None,
+    moved: bool,
+    resumed: bool,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    capabilities: list[AgentCapability[None]] = [LocalWorkspace('.')] if own else []
+    capabilities: list[AgentCapability[None]] = []
+    if own == 'static':
+        capabilities = [LocalWorkspace('.')]
+    elif own == 'function':
+        capabilities = [DynamicCapability(lambda ctx: LocalWorkspace('.'))]
     agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=capabilities)
     # `--worktree` and `--resume` move the session after the import; the agent's own workspace stays put.
     worktree = tmp_path / '.worktrees' / 'task'

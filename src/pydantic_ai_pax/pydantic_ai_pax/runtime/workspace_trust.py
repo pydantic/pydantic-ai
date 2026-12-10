@@ -53,7 +53,7 @@ DepsT = TypeVar('DepsT')
 def folder_pax_picked(session_folder: Path, *, agent_folder: Path | None) -> Path:
     """The folder a `LocalWorkspace` must have for Pax to have picked it: where `--agent` was imported, else the session's.
 
-    `LocalWorkspace('.')` pins its root when the agent is imported, before `--worktree` or `--resume` moves Pax to
+    `LocalWorkspace('.')` pins its root when the agent is imported, before `--resume` moves Pax to
     another folder, so the session's folder is the wrong one to compare it with. `agent_folder` is where the launch
     imported the agent, `None` for the stock agent or a launcher that passes its own to `chat`.
     """
@@ -142,7 +142,7 @@ def trust_folder(
 ) -> Path:
     """The folder the trust decision is about: the one Pax picked for the agent's workspace, else the session's.
 
-    `LocalWorkspace('.')` stays where `--agent` was imported when `--worktree` or `--resume` moves the session, so the
+    `LocalWorkspace('.')` stays where `--agent` was imported when `--resume` moves the session, so the
     question is about the folder it works in.
     """
     picked = folder_pax_picked(session_folder, agent_folder=agent_folder)
