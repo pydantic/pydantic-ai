@@ -38,11 +38,13 @@ from pydantic_ai_pax.models.accounts import (
 )
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginLogin
+from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import accounts_menu
 from pydantic_ai_pax.ui.menus.accounts_menu import (
     AccountsMenu,
     account_options,
+    accounts_settings_menu,
     choose_account,
     new_account,
     open_accounts_menu,
@@ -831,6 +833,21 @@ async def test_a_listed_keyed_default_account_uses_the_environment(
         Settings.model_validate({'accounts': [{'account': 'codex@work'}, {'account': 'openai-codex@work'}]})
 
 
-def test_a_listed_account_cannot_be_moved() -> None:
-    listed = Account(provider='openai', profile=None, label=None, plugin_login=None, signed_in=True, listed=True)
-    assert accounts_menu._moves(listed, [listed]) == []  # pyright: ignore[reportPrivateUsage]
+async def test_a_listed_account_is_never_offered_a_move(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    for name in ('openai-codex@work', 'openai-codex@home', 'openai-codex@side'):
+        save_codex_credentials(account=name, value=CODEX)
+
+    async def sign_in(target: str, dialogs: Dialogs) -> str:
+        raise AssertionError(target)
+
+    menu = accounts_settings_menu(store, sign_in=sign_in, plugins=dict, forget=print, listed=LISTED.accounts)
+    offered: dict[str, list[str]] = {}
+    for key in ('openai-codex@work', 'openai-codex@home'):
+        dialogs = ScriptedDialogs([Back()])
+        assert await menu.actions[key](dialogs) == []
+        offered[key] = [option.value for option in dialogs.asked[0].options]
+    assert offered == {
+        'openai-codex@work': ['sign-in', 'rename', 'sign-out'],
+        'openai-codex@home': ['sign-in', 'rename', 'later', 'sign-out'],
+    }

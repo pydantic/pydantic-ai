@@ -70,7 +70,6 @@ from pydantic_ai_pax.runtime.session import (
     Session,
     SessionStepStore,
 )
-from pydantic_ai_pax.runtime.session_runtime import _prompt_with_steering  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
 from tests.pax.test_session_browser import repository
@@ -1210,7 +1209,7 @@ async def test_session_fork_at_earlier_point_keeps_original_and_diverges_indepen
     assert replayed == 1
     assert deletes == [ConversationDeleted(conversation_id=explicit_id, reason='reused')]
 
-    # Out-of-range message counts fail fast; truncated fork with `repl_states = None` and no `on_resumed` works.
+    # Out-of-range message counts fail fast; forks with `repl_states = None` and no `on_resumed` work.
     with pytest.raises(ValueError, match='out of range'):
         await session.fork(message_count=-1)
     with pytest.raises(ValueError, match='out of range'):
@@ -1219,23 +1218,20 @@ async def test_session_fork_at_earlier_point_keeps_original_and_diverges_indepen
     session.on_resumed = None
     quiet_fork = await session.fork(message_count=2)
     assert quiet_fork.id != explicit_id
+    assert (await session.fork()).id != quiet_fork.id
     assert len(session.messages) == 2
     assert replayed == 1
 
 
 async def test_a_session_without_saved_conversations_runs_plainly() -> None:
-    """No `run_code` REPL to copy, the profile's context window, and a prompt without steering."""
-    session = Session(Agent(TestModel()), deps=None)
-    assert session.repl_states is None
-    await session._copy_repl('source', 'target')  # pyright: ignore[reportPrivateUsage]
-    ctx = RunContext(deps=None, model=TestModel(profile=ModelProfile(context_window=1234)), usage=RunUsage())
-    assert await session._context_window(ctx) == 1234  # pyright: ignore[reportPrivateUsage]
-
-    async def echo(text: str) -> None:
-        raise AssertionError(text)
-
-    result = await _prompt_with_steering(session, 'hi', (), None, echo)
+    """The profile's context window, and a plain prompt."""
+    windows: list[int] = []
+    session = Session(Agent(TestModel(profile=ModelProfile(context_window=1234))), deps=None)
+    session.on_context_window = windows.append
+    result = await session.prompt('hi')
+    assert set(windows) == {1234}
     assert result.output == 'success (no tool calls)'
+    assert [type(message) for message in session.messages] == [ModelRequest, ModelResponse]
 
 
 async def test_the_selection_fallback_leaves_models_off_the_selection_alone() -> None:
