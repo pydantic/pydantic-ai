@@ -38,7 +38,7 @@ GhApi = Callable[[str], bytes]
 
 WORKFLOW_FILE = 'ci.yml'
 # How many `main` runs back to look for one that uploaded every shard's durations.
-MAX_CANDIDATE_RUNS = 20
+MAX_CANDIDATE_RUNS = 100
 NEW_TEST_MIN_SECONDS = 1.0
 SLOWDOWN_FACTOR = 2.0
 SLOWDOWN_MIN_SECONDS = 1.0

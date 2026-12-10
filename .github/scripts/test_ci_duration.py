@@ -196,7 +196,7 @@ def test_render_report_uses_sticky_marker_and_threshold_context():
     assert report.startswith('<!-- ci-duration-report -->\n## CI Duration Report')
     assert 'Tracked test jobs: 1' in report
     assert 'Total tracked test job duration: 10m 00s' in report
-    assert 'Baseline: up to 30 successful `main` CI runs and 60 successful PR CI runs' in report
+    assert 'Baseline: up to 30 successful merge-group CI runs and 60 successful PR CI runs' in report
     assert 'Minimum baseline sample: 10 successful matching jobs' in report
     assert '| test on 3.10 (all-extras) | 10m 00s | 6m 45s | 7m 08s | +3m 15s (+48%) | slow |' in report
     assert 'trigger:ci-duration-report' in report

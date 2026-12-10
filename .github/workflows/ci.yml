@@ -16,6 +16,8 @@ on:
   # collects coverage or carries a check no other leg runs stays on it, so coverage and the
   # coverage gate come out identical under both events. `.github/scripts/test_ci_matrix.py`
   # checks that.
+  # A `push` to `main` reuses those results instead of testing the same commit again: `classify`
+  # outputs `reuse`, and the test jobs skip.
   merge_group:
     types: [checks_requested]
 
@@ -64,9 +66,12 @@ jobs:
     name: classify changes
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
+      # `actions: read` is for finding the merge group's run on a `main` push.
+      actions: read
       contents: read
       pull-requests: read
     outputs:
+      reuse: ${{ steps.reuse.outputs.reuse }}
       content_only: ${{ steps.classify.outputs.content_only }}
       docs_changed: ${{ steps.classify.outputs.docs_changed }}
       clai2_only: ${{ steps.classify.outputs.clai2_only }}
@@ -257,6 +262,48 @@ jobs:
           fi
           echo "harness_only=$harness_only" >> "$GITHUB_OUTPUT"
           echo "pyright_changed=$pyright_changed" >> "$GITHUB_OUTPUT"
+
+      # A `main` push runs the whole matrix only when the merge group did not pass on this commit, or when
+      # something only `main` produces may be stale: a run on `main` is what saves the uv caches and the
+      # test-durations baseline. So it runs in full when the push changes what keys those caches, and on
+      # the first push of each six hours, to restore evicted ones. Any failed lookup runs in full.
+      - name: Reuse the merge group's test results
+        id: reuse
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          run_full_matrix() {
+            echo "Running the full matrix: $1"
+            exit 0
+          }
+
+          if ! green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=merge_group&status=success&per_page=1" --jq '.total_count'); then
+            run_full_matrix 'could not list the merge group runs'
+          fi
+          [[ "$green" =~ ^[1-9][0-9]*$ ]] || run_full_matrix 'no successful merge group run on this commit'
+
+          if ! compare=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE_SHA...$GITHUB_SHA" \
+            --jq '.base_commit.commit.committer.date, .commits[-1].commit.committer.date, (.files | length), (.files[] | .filename, (.previous_filename // empty))'); then
+            run_full_matrix 'could not compare with the previous push'
+          fi
+          mapfile -t lines <<< "$compare"
+          # The API lists at most 300 files.
+          if ! [[ "${lines[2]:-}" =~ ^[0-9]+$ ]] || [ "${lines[2]}" -ge 300 ]; then
+            run_full_matrix 'cannot see every changed file'
+          fi
+          for file in "${lines[@]:3}"; do
+            case "$file" in
+              uv.lock|uv.toml|*/uv.toml|pyproject.toml|*/pyproject.toml|*requirements*.txt|*requirements*.in|*constraints*.txt|*constraints*.in|.github/workflows/ci.yml|.github/actions/*)
+                run_full_matrix "$file changes what the caches hold" ;;
+            esac
+          done
+          if ! before=$(date -d "${lines[0]}" +%s) || ! head=$(date -d "${lines[1]}" +%s); then
+            run_full_matrix 'unreadable commit times'
+          fi
+          [ $((before / 21600)) -eq $((head / 21600)) ] || run_full_matrix 'first push of this six-hour window'
+          echo 'reuse=true' >> "$GITHUB_OUTPUT"
 
   quality:
     name: quality checks
@@ -628,7 +675,7 @@ jobs:
   complexity:
     name: cognitive complexity
     needs: classify
-    if: needs.classify.outputs.content_only != 'true'
+    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -658,6 +705,7 @@ jobs:
       needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.harness_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -678,7 +726,9 @@ jobs:
   # Keep this source-repository check for assets that live alongside Pydantic AI docs.
   docs-assets:
     needs: classify
-    if: needs.classify.outputs.content_only != 'true' || needs.classify.outputs.docs_changed == 'true'
+    if: >-
+      (needs.classify.outputs.content_only != 'true' || needs.classify.outputs.docs_changed == 'true')
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -793,7 +843,7 @@ jobs:
   test:
     name: test on ${{ matrix.python-version }} (${{ matrix.install.name }})
     needs: classify
-    if: needs.classify.outputs.content_only != 'true'
+    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
@@ -993,6 +1043,7 @@ jobs:
   # that baseline once here means every shard of this run splits from the same file, so each module
   # runs exactly once even if the API fails (the files are then empty and the split falls back to
   # module size). The REST fetch costs about 20 calls from the repository's `GITHUB_TOKEN` budget,
+  # plus one per newer `main` run that reused the merge group's results and so has no durations,
   # so only the first `main` push run of each UTC hour makes it, and caches the result; every other
   # run restores the newest cached baseline, which costs no REST calls, and fetches only when there
   # is none. Keep the shard counts in step with `SPLITS` in the jobs below. It runs alongside
@@ -1095,7 +1146,9 @@ jobs:
         matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2
       }})
     needs: [classify, test-durations-baseline]
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     strategy:
@@ -1378,7 +1431,9 @@ jobs:
   test-durable-exec:
     name: test ${{ matrix.suite }} on ${{ matrix.python-version }} (${{ matrix.resolution }})
     needs: classify
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
@@ -1621,7 +1676,9 @@ jobs:
         needs.classify.outputs.harness_only == 'true' && 1 || 2
       }})
     needs: [classify, test-durations-baseline]
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
@@ -1773,6 +1830,7 @@ jobs:
       needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.harness_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
@@ -1802,6 +1860,7 @@ jobs:
       needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.harness_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
@@ -1844,7 +1903,9 @@ jobs:
   test-harness-browser-use:
     name: test harness browser-use
     needs: classify
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     # The Temporal replay suite starts a dev server, which may first download its binary.
@@ -1920,6 +1981,7 @@ jobs:
       github.ref_type != 'tag'
       && needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_changed == 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.CI_LINUX_RUNNER || matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -1968,7 +2030,9 @@ jobs:
   test-windows-workspace:
     name: test Windows workspace
     needs: classify
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: windows-latest
     timeout-minutes: 20
     env:
@@ -2025,6 +2089,7 @@ jobs:
     if: >-
       needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_web_changed == 'true'
+      && needs.classify.outputs.reuse != 'true'
     uses: ./.github/workflows/pax-web.yml
     with:
       # `release-build` ships the bundle this builds on a tag.
@@ -2035,7 +2100,9 @@ jobs:
   test-fastmcp-3:
     name: test FastMCP 3 compatibility (${{ matrix.fastmcp.name }})
     needs: classify
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
@@ -2193,7 +2260,10 @@ jobs:
   # tags shortly before the usual release time.
   harness-integration-changes:
     name: classify harness integration changes
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref_type == 'branch'
+    needs: classify
+    if: >-
+      (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref_type == 'branch')
+      && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     outputs:
       localstack: ${{ steps.detect.outputs.localstack }}
@@ -2565,7 +2635,7 @@ jobs:
     if: >-
       ${{
         !failure() && !cancelled() && !contains(needs.*.result, 'cancelled')
-        && needs.classify.outputs.content_only != 'true'
+        && needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'
       }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2857,6 +2927,7 @@ jobs:
           # a change reaches `pydantic-ai-pax` (always on pushes to `main`), and never on tags.
           # `test-pax-web` also follows its workflow, `pyproject.toml`, and `uv.lock`; it runs on tags.
           # A `pydantic-ai-harness`-only change runs `docs-only` exactly when it changes documentation.
+          # A `main` push that reuses the merge group's results runs `quality` and skips the rest.
           allowed-skips: >-
             ${{
               needs.classify.outputs.content_only == 'true'
@@ -2874,6 +2945,8 @@ jobs:
               && 'docs-only,content-checks,mypy,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || github.ref_type == 'tag'
               && 'docs-only,content-checks,test-pax-clipboard,harness-integration-changes,harness-localstack-integration'
+              || needs.classify.outputs.reuse == 'true'
+              && 'complexity,mypy,docs-assets,docs-only,content-checks,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage'
               || 'docs-only,content-checks,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
             }}
           jobs: ${{ toJSON(needs) }}

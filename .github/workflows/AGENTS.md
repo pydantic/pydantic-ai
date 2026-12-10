@@ -761,6 +761,18 @@ job runs on its fallback label: `ubuntu-24.04` for `test-all-extras` and the job
 The release and docs-deploy jobs run only in pydantic/pydantic-ai, so a tag pushed to a copy
 starts none of them.
 
+# A `main` push reuses the merge group's test results
+
+The merge queue runs the whole `ci.yml` matrix on the commit that then lands on `main`. On the `push`, `classify`
+outputs `reuse`, so only `quality` and the jobs that feed later runs run, and `check` allows the other jobs to
+skip. A run on `main` is still what saves the uv caches and the test-durations baseline, so the whole matrix runs
+when no merge-group run succeeded on the commit, when the push changes a file that keys those caches, on the
+first push of each six hours, and when a lookup fails.
+
+A new job that must run on every `main` push leaves `needs.classify.outputs.reuse` out of its `if:`. Any other test
+job checks it and goes into the `reuse` list of `check`'s `allowed-skips`, which
+`.github/scripts/test_ci_matrix.py` checks.
+
 # Only `main` saves uv caches
 
 The repository's Actions cache storage holds 40 GB. GitHub evicts the least recently used caches
