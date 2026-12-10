@@ -73,11 +73,12 @@ async def parse_prompt_overrides(
     expand_model: Callable[[str], Sequence[str] | Awaitable[Sequence[str]]],
     resolve_model: ModelNameResolver,
     settings_model: Callable[[str], str],
-    known_models: Collection[str] = (),
+    known_models: Collection[str] | Callable[[], Collection[str]] = (),
 ) -> PromptOverrides:
     """Extract at most one resolved `$MODEL[+EFFORT]` and one valid `+EFFORT` word from `text`."""
     if '$' not in text and '+' not in text:
         return PromptOverrides(text=text)
+    known = known_models() if callable(known_models) else known_models
     tokens: list[_Token] = [(match.start(), match.end(), match.group()) for match in _TOKEN.finditer(text)]
     model: str | None = None
     effort_key: str | None = None
@@ -90,7 +91,7 @@ async def parse_prompt_overrides(
             expand_model=expand_model,
             resolve_model=resolve_model,
             settings_model=settings_model,
-            known_models=known_models,
+            known_models=known,
         )
     ) is not None:
         model, effort_key, effort, resolved_models, span = found
@@ -263,8 +264,8 @@ def _strip_span(text: str, start: int, end: int) -> str:
 
 
 def _is_url_shaped(name: str, known_models: Collection[str] = ()) -> bool:
-    # A URL-valued model name (e.g. `huggingface:https://host`) would redirect the request — and its
-    # credentials — to a prompt-supplied endpoint. Only a name the operator saved is exempt.
+    # A URL-valued model name (e.g. `huggingface:https://host`) would redirect the request, and its
+    # credentials, to a prompt-supplied endpoint. Only a name the operator saved is exempt.
     if name in known_models:
         return False
     try:

@@ -769,20 +769,11 @@ followed by lowercase letters, digits, and hyphens. A prefix Pydantic AI or
 Pax already runs, aliases like openai-chat included, is rejected with
 ValueError.
 
-`/effort` shows the active model's configured reasoning effort and supported values.
-`/effort high` (or another listed value) saves it for that model; `/effort reset`
-removes the native effort override. Custom parameters stay unchanged: remove any
-that override effort with `/model settings` first. Models without an effort
-control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
-model's next request.
-
-To run just one prompt on another model or effort, without changing the session
-model or saved settings, include `$MODEL[+EFFORT]` or a bare `+EFFORT` anywhere in
-that prompt, such as `$anthropic:claude-opus-4-6+high` or `+high`: the next turn
-runs on that model and effort, then the session model returns. At most one model
-word and one effort word apply per prompt; the matched words are stripped from the
-text sent to the model, and a muted line notes which model and effort the turn ran
-on. Words that do not resolve stay in the prompt.
+`/effort` shows the active model's effort and supported values. `/effort high`
+saves it for that model; `/effort reset` removes it. Custom parameters stay
+unchanged: remove any that override effort with `/model settings` first. Models
+without an effort control say so. `/effort` and `/fast` run mid-turn for the next
+request. A prompt can use `$MODEL[+EFFORT]` or bare `+EFFORT` for that turn only.
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs

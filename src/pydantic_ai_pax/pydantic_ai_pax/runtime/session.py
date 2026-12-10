@@ -662,7 +662,7 @@ class SelectionFallback(ModelFallback[DepsT]):
     def _parent_override(self, name: str | None) -> bool:
         # A one-turn override turn marks its parent run: a step on the override model (even a session
         # model the override names) must not fall back onto the rest of the selection. Delegated tasks
-        # run under a child id with no mark, so they keep the selection's fallback (Macroscope #17124).
+        # run under a child id with no mark, so they keep the selection's fallback.
         return name is not None and name in _OVERRIDE_MODEL.get() and DelegationTasks.child_id() is None
 
     async def prepare_model_request(
