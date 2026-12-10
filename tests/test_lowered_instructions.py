@@ -712,11 +712,14 @@ async def test_a_loaded_capability_whose_authority_alone_changed_is_stated_again
     first = await _loading_agent('user').run('Hi')
     second = await _loading_agent('none').run('Again', message_history=first.all_messages())
 
-    assert [
-        (delta.content, delta.authority)
-        for delta in statements(second.all_messages())
-        if delta.content == 'Plugin note.'
-    ] == [('Plugin note.', 'user'), ('Plugin note.', 'none')]
+    assert [(delta.content, delta.authority) for delta in statements(second.all_messages())] == snapshot(
+        [
+            ('plugin: A plugin.', 'user'),
+            ('Plugin note.', 'user'),
+            ('Plugin note.', 'none'),
+            ('plugin: A plugin.', 'none'),
+        ]
+    )
 
 
 @pytest.mark.parametrize('overriding', ['wrapper', 'container'])

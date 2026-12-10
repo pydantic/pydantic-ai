@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability, Capability, CombinedCapability, PrefixTools
+from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability, Capability, CombinedCapability
 from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
@@ -332,8 +332,8 @@ async def test_a_spec_instructions_carrier_never_displaces_an_application_capabi
     """The carrier's id is one an application's can't be, so `Capability(id='run_spec')` stays and so does the spec's text."""
     guard_ran: list[bool] = []
 
-    class Guard(Capability[Any]):
-        async def before_run(self, ctx: RunContext[Any]) -> None:
+    class Guard(Capability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
             guard_ran.append(True)
 
     model, _ = model_and_received()
@@ -358,24 +358,45 @@ async def test_explicit_override_instructions_leave_out_the_specs_below_operator
     assert statements(result.all_messages()) == []
 
 
+@dataclass
+class SpecPrompter(SpecNotes):
+    """A spec capability that also adds a system prompt from its `for_run`, which runs before a wrapper's cap reaches it."""
+
+    @classmethod
+    def get_serialization_name(cls) -> str:
+        return 'SpecPrompter'
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        ctx.enqueue(SystemPromptPart('Hook note.'))
+        return self
+
+
 async def test_a_capability_nested_in_a_spec_capability_is_capped_too(monkeypatch: pytest.MonkeyPatch):
     """The nested capability's hooks run before the outer one's cap reaches it, so it is capped when it is built."""
-    monkeypatch.setitem(CAPABILITY_TYPES, 'SpecNotes', SpecNotes)
-    model, _ = model_and_received()
+    monkeypatch.setitem(CAPABILITY_TYPES, 'SpecPrompter', SpecPrompter)
+    model, received = model_and_received()
 
     agent = Agent.from_spec(
-        {'capabilities': [{'PrefixTools': {'prefix': 'p', 'capability': {'SpecNotes': {}}}}]},
+        {'capabilities': [{'PrefixTools': {'prefix': 'p', 'capability': {'SpecPrompter': {}}}}]},
         model=model,
         authority='none',
     )
+    with pytest.warns(UserWarning, match='enqueued a bare `SystemPromptPart`'):
+        result = await agent.run('Hi')
 
-    prefixed: list[PrefixTools[None]] = []
-    agent.root_capability.apply(lambda cap: prefixed.append(cap) if isinstance(cap, PrefixTools) else None)
-    [prefix_tools] = prefixed
-    assert prefix_tools.wrapped._effective_authority == 'none'  # pyright: ignore[reportPrivateUsage]
+    assert received.instructions == [None]
+    assert [(s.content, s.authority) for s in statements(result.all_messages())] == [('Capability note.', 'none')]
+    # What its `for_run` adds is capped too: never a system prompt in the application's voice.
+    assert 'Hook note.' in str(received.messages[-1])
+    assert not any(
+        isinstance(part, SystemPromptPart) and 'Hook note.' in str(part.content)
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
 
 
-class GroupGuidance(CombinedCapability[Any]):
+class GroupGuidance(CombinedCapability[None]):
     """A group whose own `get_instructions()` is the operator's guidance for the tools in it."""
 
     def get_instructions(self) -> str:
@@ -386,9 +407,9 @@ class GroupGuidance(CombinedCapability[Any]):
 async def test_an_instruction_only_override_keeps_a_parent_groups_instructions(explicit_capabilities: bool):
     """The carrier is composed with the root as it is, so a group's own `get_instructions()` stays in force."""
     model, received = model_and_received()
-    agent = Agent(model, capabilities=[GroupGuidance(capabilities=[Capability[Any](id='tools')])])
+    agent = Agent(model, capabilities=[GroupGuidance(capabilities=[Capability[None](id='tools')])])
 
-    kwargs: dict[str, Any] = {'capabilities': [GroupGuidance(capabilities=[Capability[Any](id='tools')])]}
+    kwargs: dict[str, Any] = {'capabilities': [GroupGuidance(capabilities=[Capability[None](id='tools')])]}
     with agent.override(
         spec={'instructions': 'Spec text.'}, spec_authority='none', **(kwargs if explicit_capabilities else {})
     ):
