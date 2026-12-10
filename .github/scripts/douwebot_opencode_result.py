@@ -110,13 +110,24 @@ def review_result(path: Path) -> ReviewResult:
 
 
 def main() -> None:
-    """Publish one compact validated result as a GitHub Actions output."""
+    """Write one compact validated result to the file the workflow uploads as an artifact.
+
+    Not a job output: GitHub drops a job output whose value contains any secret's value, and a review can match one by
+    coincidence, which left the publisher with an empty result.
+    """
     try:
         result = review_result(Path(sys.argv[1]))
     except ValueError as exc:
         sys.exit(f'OpenCode returned an invalid review: {rejection_reason(exc)}')
-    with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
-        output.write('result=' + json.dumps(result.model_dump(), separators=(',', ':')) + '\n')
+    compact = json.dumps(result.model_dump(), separators=(',', ':'))
+    if len(sys.argv) < 3:
+        # A PR whose `bots.yml` predates the artifact still reads the result from a job output.
+        with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as github_output:
+            github_output.write(f'result={compact}\n')
+        return
+    output = Path(sys.argv[2])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(compact, encoding='utf-8')
 
 
 if __name__ == '__main__':
