@@ -63,7 +63,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(monkeypa
         ]
     )
     assert shown.opened == ['list', 'text', 'list', 'choice', 'list', 'choice', 'list']
-    assert 'CLAI does not read SLACK_USER_TOKEN from the environment.' in app.output.getvalue()
+    assert 'Pax does not read SLACK_USER_TOKEN from the environment.' in app.output.getvalue()
     assert load_keys()['SLACK_USER_TOKEN'].get_secret_value() == 'xoxp-new'
     assert load_codex_credentials(account='slack') == '{"token":{"name":"SLACK_USER_TOKEN"}}'
     assert app.saved() == {'auth': 'key', 'client_id': None, 'read_only': False, 'include_instructions': False}
@@ -186,8 +186,13 @@ async def test_a_key_saved_meanwhile_by_another_session_still_needs_confirmation
 ) -> None:
     """Through the terminal menu, so its widgets are the ones the shared key helper opens."""
 
+    injected = False
+
     def keys_before_the_other_session() -> dict[str, SecretStr]:
-        save_key(name='SLACK_USER_TOKEN', value='xoxp-other-session')  # After the name was found free.
+        nonlocal injected
+        if not injected:
+            injected = True
+            save_key(name='SLACK_USER_TOKEN', value='xoxp-other-session')  # After the name was found free.
         return {}
 
     monkeypatch.setattr('pydantic_ai_pax.plugins.keys.load_keys', keys_before_the_other_session)
@@ -267,7 +272,7 @@ async def test_rows_show_the_token_state_and_validate_options() -> None:
     assert source.rows()[1].note == 'invalid; choose again'
     assert source.current(source.rows()[1]) == '(invalid)'
     assert await app.turn_token() is None
-    assert 'The saved Slack connection is invalid.' in app.output.getvalue()
+    assert 'The saved Slack key choice is invalid.' in app.output.getvalue()
     await app.plugins.close('exit')
 
 
@@ -348,7 +353,7 @@ async def test_closing_the_menu_mid_save_waits_for_the_save(monkeypatch: pytest.
 
     def slow_save(*, name: str, value: str, replace: bool = True) -> str:
         saving.set()
-        release.wait(5)  # Like another CLAI session holding the /keys lock.
+        release.wait(5)  # Like another Pax session holding the /keys lock.
         order.append('saved')
         return save_key(name=name, value=value, replace=replace)
 
@@ -375,7 +380,7 @@ async def test_the_token_is_resolved_off_the_event_loop(monkeypatch: pytest.Monk
         readers.append(threading.get_ident())
         return load_codex_credentials(account=account)
 
-    monkeypatch.setattr(slack_plugin, 'load_codex_credentials', recording_load)
+    monkeypatch.setattr('pydantic_ai_pax.plugins.keys.load_codex_credentials', recording_load)
     app = await shell()
     await app.turn_token()
     assert len(readers) == 2
@@ -399,7 +404,7 @@ def declarations(store: SettingsStore) -> dict[str, PluginSettings]:
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=DEFAULT_PLUGINS,
     )
     return {entry.name: entry.declaration for entry in loader.entries()}

@@ -1,16 +1,16 @@
-"""A typed client for another CLAI's web UI: what its page does, from Python, for a CLAI that drives another one.
+"""A typed client for another Pax's web UI: what its page does, from Python, for a Pax that drives another one.
 
 `WebClient` makes the page's calls: the state, a prompt or `/command`, an interrupt, a saved session's
 transcript, and answers to questions and dialogs, plus the WebSocket stream of `ServerMessage`s.
 `SessionView` follows that stream as the page does, keeping the transcript's items, whether a turn runs,
 and what is asked, so a caller can wait for a turn to end. It follows any `SessionClient`: `WebClient`, or
-`local_client.LocalClient` for a session of this CLAI.
+`local_client.LocalClient` for a session of this Pax.
 
 The token goes in a header for API calls and in the WebSocket's query, with the server's own address as
 the `Host` and `Origin`, as `app.Guard` requires. Nothing here prints or logs it.
 """
 
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Collection, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from types import TracebackType
@@ -65,7 +65,7 @@ def _error(response: httpx.Response) -> Exception:
         detail = str(_Failure.model_validate_json(response.content).detail)
     except ValidationError:
         detail = response.text
-    message = f'CLAI answered {response.status_code}: {detail}'
+    message = f'Pax answered {response.status_code}: {detail}'
     if response.status_code == 404:
         return LookupError(message)
     if response.status_code == 409:
@@ -76,7 +76,7 @@ def _error(response: httpx.Response) -> Exception:
 
 
 class WebClient:
-    """Calls to one CLAI's web UI at `url` (`http://HOST:PORT/`, without the token), with `token`.
+    """Calls to one Pax's web UI at `url` (`http://HOST:PORT/`, without the token), with `token`.
 
     Use it as an async context manager, which owns its HTTP connections. Failed calls raise what the
     server's handler raised: `LookupError` (404), `RuntimeError` (409), `ValueError` (400, 422), and
@@ -200,7 +200,7 @@ class _Sent:
 
 
 class SessionView:
-    """One CLAI's session as its page follows it, kept current by `follow` from the client's messages.
+    """One Pax's session as its page follows it, kept current by `follow` from the client's messages.
 
     Prompts and commands sent through `send` count as queued until their turn starts or the command ends,
     so `wait` right after `send` waits for that turn, not for a session that has not started it yet. The
@@ -284,8 +284,10 @@ class SessionView:
         self._changed = anyio.Event()
 
     def _dequeue(self, *, command: bool) -> None:
-        if self._queued and self._queued[0].command is command:
-            self._queued.pop(0)
+        # A command such as `/compact` may start ahead of prompts sent before it.
+        sent = next((sent for sent in self._queued if sent.command is command), None)
+        if sent is not None:
+            self._queued.remove(sent)
 
     async def send(self, text: str) -> None:
         """Enter a prompt or `/command`, counted as queued until it starts."""
@@ -309,15 +311,19 @@ class SessionView:
         await self.client.answer_dialog(dialog_id, value)
         self.dialogs.pop(dialog_id, None)
 
-    async def wait(self, *, timeout: float) -> WaitOutcome:
-        """Wait up to `timeout` seconds until no turn runs or is queued, or something is asked."""
+    async def wait(self, *, timeout: float, ignoring: Collection[str] = ()) -> WaitOutcome:
+        """Wait up to `timeout` seconds until no turn runs or is queued, or something is asked.
+
+        The question requests whose IDs are in `ignoring` do not count as asked, but while one is open the
+        outcome is not `'idle'`: something still waits for its answer.
+        """
         with anyio.move_on_after(timeout):
             while True:
                 if self.closed:
                     return 'closed'
-                if self.questions or self.dialogs:
+                if any(request not in ignoring for request in self.questions) or self.dialogs:
                     return 'asking'
-                if not self.running and not self._queued:
+                if not self.running and not self._queued and not any(request in ignoring for request in self.questions):
                     return 'idle'
                 await self._changed.wait()
         return 'timeout'

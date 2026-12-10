@@ -1,4 +1,4 @@
-"""The plugins of one CLAI process: declarations, the changes `/plugins` makes, imports, and process-scoped plugins.
+"""The plugins of one Pax process: declarations, the changes `/plugins` makes, imports, and process-scoped plugins.
 
 Each live session's `SessionPlugins` (`loader.py`) joins the process's one `ProcessPlugins`. A change
 made from one session, such as `/plugins disable NAME`, runs there under the process's change lock;
@@ -12,9 +12,10 @@ import hashlib
 import importlib
 import logging
 import os
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
@@ -115,6 +116,30 @@ def same_plugin(declaration: PluginSettings, shipped: PluginSettings | None) -> 
     return declaration.model_copy(update={'enabled': True}) == shipped.model_copy(update={'enabled': True})
 
 
+@dataclass(kw_only=True)
+class DeclaredPlugin:
+    """One declared plugin with its path and origin, without loading it."""
+
+    declaration: PluginSettings
+    path: Path | None
+    builtin: bool = False
+    project: bool = False
+
+    @property
+    def name(self) -> str:
+        """The plugin id used by `/plugins` commands."""
+        return self.declaration.id
+
+    @property
+    def source(self) -> str:
+        """The file path for drop-in plugins, otherwise the import string."""
+        if self.path is not None:
+            return str(self.path)
+        if self.project:
+            return f'{self.declaration.factory} (project)'
+        return f'{self.declaration.factory} (built-in)' if self.builtin else self.declaration.factory
+
+
 class PromptInputs(Protocol):
     """A session's prompt as `LiveRuntime` reaches it: the inputs waiting for its turn, and the turn to steer."""
 
@@ -146,13 +171,15 @@ class LiveRuntime:
         changed: Callable[[], None] = lambda: None,
         inputs: Callable[[], PromptInputs | None] = lambda: None,
         forks: Callable[[], tuple[ForkInfo, ...]] = tuple,
+        idle: Callable[[], bool] | None = None,
+        consoles: Callable[[], Iterable[Console]] = tuple,
     ) -> None:
         """`host` carries the session's context; `running` says whether a turn runs in it, and `forks` lists its forks.
 
         `changed` tells the process's `LiveSessions` that its state may have changed. `inputs` is the session's
         prompt, which holds the input waiting for its turn and steers that turn; `None` holds none and steers nothing.
         `queued` counts the waiting input when `inputs` returns `None`; otherwise the count is the prompt's own
-        queue length.
+        queue length. `idle` is the session's full idle check; without it, the session is idle when not `busy`.
         """
         self._id = live_id
         self._host = host
@@ -160,14 +187,26 @@ class LiveRuntime:
         self._queued = queued
         self._inputs = inputs
         self._forks = forks
+        self._idle = idle
+        self._consoles = consoles
         self._changed = changed
         self._watchers = 0
+        self._listeners: list[Callable[[], None]] = []
         self._user_waits = UserWaits(changed=self.changed)
+
+    def is_session_console(self, console: Console) -> bool:
+        """Whether `console` belongs to any live session in this process."""
+        return any(existing is console for existing in self._consoles())
 
     @property
     def id(self) -> str:
         """Stable while the session is live."""
         return self._id
+
+    @property
+    def host(self) -> PluginHost[None]:
+        """The session's own host, carrying its console and screen."""
+        return self._host
 
     @property
     def session_id(self) -> str | None:
@@ -216,6 +255,14 @@ class LiveRuntime:
         return self.running or self.queued > 0 or (inputs is not None and inputs.handling)
 
     @property
+    def idle(self) -> bool:
+        """Whether nothing runs or waits in the session, background `/fork` runs included.
+
+        Delegated tasks count only when the session gave an `idle` check, as Pax's sessions do.
+        """
+        return not self.busy and not self.forks if self._idle is None else self._idle()
+
+    @property
     def waiting_for(self) -> str | None:
         """The most recent active user wait, or `None`."""
         return self._user_waits.current
@@ -225,7 +272,7 @@ class LiveRuntime:
         return self._user_waits.start(reason)
 
     def setting(self, key: str, /) -> JsonValue:
-        """The effective value of a CLAI setting in the session."""
+        """The effective value of a Pax setting in the session."""
         return self._host.setting(key)
 
     def command_menu(self, name: str, /) -> SettingsMenu | None:
@@ -282,8 +329,24 @@ class LiveRuntime:
         return unwatch
 
     def changed(self) -> None:
-        """Tell the listeners of the process's live sessions that this one's state may have changed."""
+        """Tell this session's listeners, then those of the process's live sessions, that its state may have changed."""
+        for listener in list(self._listeners):
+            try:
+                listener()
+            except Exception:
+                # Called inside a run, a sign-in, or a command, which a plugin's listener must not end.
+                _LOGGER.exception('A live session listener failed')
         self._changed()
+
+    def listen(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Call `listener` whenever `changed` is called, until the returned function is called."""
+        self._listeners.append(listener)
+
+        def unlisten() -> None:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+        return unlisten
 
     def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
         """Enter `text` at the session's prompt, with `images` attached."""
@@ -298,8 +361,13 @@ class LiveRuntime:
         return await self._host.complete(text)
 
 
-_CURRENT: ContextVar[LiveRuntime | None] = ContextVar('clai2_live_session', default=None)
+_CURRENT: ContextVar[LiveRuntime | None] = ContextVar('pax_live_session', default=None)
 """The session whose moment, command, or run is being handled, for `LiveSessions.current`."""
+
+
+def handled_session() -> LiveRuntime | None:
+    """The session whose moment, command, or run is being handled now; `None` outside one."""
+    return _CURRENT.get()
 
 
 @contextmanager
@@ -363,7 +431,15 @@ class JoinedSessions:
                 _LOGGER.exception('A live sessions listener failed')
 
 
-_OPENS_NONE = 'This CLAI opens no other live sessions.'
+_OPENS_NONE = 'This Pax opens no other live sessions.'
+
+
+@dataclass
+class HostBinding(Generic[DepsT]):
+    """The session a process-scoped plugin's host acts for outside a handled one; `leave` and `claim` move it."""
+
+    session: 'SessionPlugins[DepsT]'
+    holding: bool = True
 
 
 class ProcessPlugins(Generic[DepsT]):
@@ -373,10 +449,26 @@ class ProcessPlugins(Generic[DepsT]):
     included, or failed can differ between sessions; its changes come through `change` and `follow`.
     """
 
-    def __init__(self, *, store: SettingsStore, builtin: Sequence[PluginSettings] = ()) -> None:
-        """`builtin` ships with CLAI; the store overrides it, as it does each session's project declarations."""
+    def __init__(
+        self,
+        *,
+        store: SettingsStore,
+        builtin: Sequence[PluginSettings] = (),
+        only: Collection[str] | None = None,
+        launch: Iterable[str] = (),
+    ) -> None:
+        """`builtin` ships with Pax; the store overrides it, as it does each session's project declarations.
+
+        `only` names the plugins this launch loads (`pax --minimal`); the others count as disabled until the
+        process ends, and nothing is saved for them. `launch` names plugins every session loads at start even
+        when disabled, as `pax -x NAME` asks for; `only` never holds them off.
+        """
         self.store = store
         self.builtin = canonical_plugin_declarations(builtin)
+        self.only: set[str] | None = None if only is None else {canonical_plugin_id(name) for name in only}
+        """The plugins this launch may load, or `None` for every enabled one; `allow` adds one enabled meanwhile."""
+        self.launch: frozenset[str] = frozenset(canonical_plugin_id(name) for name in launch)
+        """Plugins loaded at start for this launch only, enabled or not; nothing saved says they are enabled."""
         self.staged: dict[str, PluginSettings] = {}
         """A `/plugins add` declaration being tried before it is saved, so rejected settings never reach the store."""
         self.editing: set[str] = set()
@@ -386,6 +478,10 @@ class ProcessPlugins(Generic[DepsT]):
         self._sessions: list[SessionPlugins[DepsT]] = []
         self._loading: dict[str, Lock] = {}
         self._shared: dict[str, LoadedPlugin[DepsT]] = {}
+        # The session each process-scoped plugin's host acts for outside a handled one: the loading session,
+        # then, once that one leaves, the oldest live session that holds the plugin, else a detached stand-in.
+        self._bound: dict[str, HostBinding[DepsT]] = {}
+        self._agent_skips: set[str] = set()
         # A process-scoped plugin unloaded while turns run ends after the last of them: the plugin and its
         # pending turns, by `id`. Holding the plugin keeps its `id` from being reused meanwhile.
         self._ending: dict[int, tuple[LoadedPlugin[DepsT], int]] = {}
@@ -416,12 +512,71 @@ class ProcessPlugins(Generic[DepsT]):
         for shipped in (project, self.builtin):
             for name in shipped.keys() - declared.keys():
                 declared[name] = shipped[name]
-        return declared
+        return self._held_off(declared)
+
+    def _held_off(self, declared: dict[str, PluginSettings]) -> dict[str, PluginSettings]:
+        """`declared`, with what a launch limited to `only` and `launch` leaves off as disabled: a copy, never saved."""
+        if self.only is None:
+            return declared
+        # `pax --minimal -x NAME` is minimal plus NAME. Passed through as is, `-x` still skips the project's own.
+        allowed = self.only | self.staged.keys() | self.launch
+        return {
+            name: declaration
+            if name in allowed or not declaration.enabled
+            else declaration.model_copy(update={'enabled': False})
+            for name, declaration in declared.items()
+        }
+
+    def allow(self, name: str) -> None:
+        """Let a launch limited to `only` load `name` too, once the user enables or adds it."""
+        if self.only is not None:
+            self.only.add(name)
+
+    def disallow(self, name: str) -> None:
+        """Take `name` out of a launch limited to `only`, once `/plugins remove` removes it for good."""
+        if self.only is not None:
+            self.only.discard(name)
+
+    def note_agent_skip(self, name: str) -> bool:
+        """Record that `name` was skipped because the agent already provides it; `True` only the first time."""
+        if name in self._agent_skips:
+            return False
+        self._agent_skips.add(name)
+        return True
+
+    def declared_entries(self, project: Mapping[str, PluginSettings], *, console: Console) -> list[DeclaredPlugin]:
+        """Every declaration a session with `project` sees, sorted by name, with its path and origin."""
+        declared = self.declared(project, console=console)
+        return [
+            DeclaredPlugin(
+                declaration=declaration,
+                path=Path(declaration.path) if declaration.path is not None else None,
+                builtin=same_plugin(declaration, self.builtin.get(name)),
+                project=same_plugin(declaration, project.get(name)),
+            )
+            for name, declaration in sorted(declared.items())
+        ]
+
+    def check_launch(self, project: Mapping[str, PluginSettings], *, console: Console) -> None:
+        """Fail on a `launch` or `only` name that no declaration a session with `project` sees has, listing them.
+
+        A declaration the project pins also fails for `launch`: only `/plugins enable` approves one, so `launch`
+        never loads it. `only` may name one, which still waits for that approval.
+        """
+        declared = self.declared(project, console=console)
+        pinned = {name for name in self.launch & project.keys() if declared.get(name) is project[name]}
+        if pinned:
+            names = ', '.join(sorted(pinned))
+            raise ValueError(f'{names}: declared by the project; approve it with /plugins enable first')
+        available = sorted(name for name in declared if declared[name] is not project.get(name))
+        unknown = (self.launch - set(available)) | ((self.only or set()) - declared.keys())
+        if unknown:
+            raise ValueError(f'Unknown plugin {", ".join(sorted(unknown))}; available: {", ".join(available)}')
 
     def upgrade(self, saved: PluginSettings) -> PluginSettings:
         """Resolve moved plugin paths and retired harness built-ins in stored declarations.
 
-        Preserve custom settings when a local database uses an old CLAI module path.
+        Preserve custom settings when a local database uses an old Pax module path.
         """
         old = saved
         factory = MOVED_FACTORIES.get(saved.factory)
@@ -433,7 +588,7 @@ class ProcessPlugins(Generic[DepsT]):
         return saved
 
     def stored(self, name: str) -> PluginSettings | None:
-        """The stored declaration as it is now: another CLAI process may have replaced it."""
+        """The stored declaration as it is now: another Pax process may have replaced it."""
         return next((saved for saved in self.store.plugins() if saved.id == name), None)
 
     def ensure_plugins_dir(self, console: Console) -> None:
@@ -491,7 +646,7 @@ class ProcessPlugins(Generic[DepsT]):
         """Approve the contents the declaration's `project_files` have now; none, if one of them cannot be read."""
         digests = {path: file_sha256(path) for path in self.project_files(name, declaration)}
         if unreadable := [str(path) for path, digest in digests.items() if not digest]:
-            raise ValueError(f'Cannot approve {name}: {", ".join(unreadable)} is missing or not a file CLAI can read.')
+            raise ValueError(f'Cannot approve {name}: {", ".join(unreadable)} is missing or not a file Pax can read.')
         if digests:
             self.store.approve_files(digests)
 
@@ -507,7 +662,7 @@ class ProcessPlugins(Generic[DepsT]):
                 # Saved approvals are shared by every repository, so a relative path would run whatever
                 # file sits at it under the launch directory. Project files are anchored before approval.
                 raise ValueError(
-                    f'{path} is relative, so it would load from whichever directory CLAI starts in. '
+                    f'{path} is relative, so it would load from whichever directory Pax starts in. '
                     f'Use /plugins remove {name} and approve it again, or give it an absolute path.'
                 )
             if not self.project_files(name, declaration):
@@ -534,14 +689,38 @@ class ProcessPlugins(Generic[DepsT]):
             self.live.changed(session.live_session)
 
     def leave(self, session: 'SessionPlugins[DepsT]') -> None:
-        """Stop counting `session` among the live ones."""
-        if session in self._sessions:
-            self._sessions = [joined for joined in self._sessions if joined is not session]
-            self.live.changed(session.live_session)
+        """Stop counting `session` among the live ones, handing the process-scoped plugin hosts bound to it on."""
+        if session not in self._sessions:
+            return
+        self._sessions = [joined for joined in self._sessions if joined is not session]
+        if self._sessions:
+            for name, binding in self._bound.items():
+                # A plugin still starting stays with its loading session, which finishes or drops it.
+                if binding.session is session and (loaded := self._shared.get(name)) is not None:
+                    self._hand_on(name, binding, loaded)
+        self.live.changed(session.live_session)
+
+    def _hand_on(self, name: str, binding: HostBinding[DepsT], loaded: LoadedPlugin[DepsT]) -> None:
+        """Bind `name` to the oldest live session holding it, else the oldest live one, and move its host there."""
+        holder = next((joined for joined in self._sessions if joined.holds(name, loaded)), None)
+        binding.session, binding.holding = holder or self._sessions[0], holder is not None
+        binding.session.adopt(loaded, holding=binding.holding)
+
+    def claim(self, name: str, session: 'SessionPlugins[DepsT]') -> None:
+        """Move `name`'s host to `session`, which now holds it, if it is bound to a session that doesn't."""
+        binding, loaded = self._bound.get(name), self._shared.get(name)
+        if binding is not None and loaded is not None and not binding.session.holds(name, loaded):
+            binding.session, binding.holding = session, True
+            session.adopt(loaded, holding=True)
 
     def loading(self, name: str) -> Lock:
         """Held while a session loads `name`, so sessions load it one at a time and build a process plugin once."""
         return self._loading.setdefault(name, Lock())
+
+    def bind(self, name: str, session: 'SessionPlugins[DepsT]') -> HostBinding[DepsT]:
+        """Bind the process-scoped plugin `name` to `session`, which is loading it, until the plugin is dropped."""
+        self._bound[name] = binding = HostBinding(session)
+        return binding
 
     def here(self, origin: 'SessionPlugins[DepsT]') -> 'SessionPlugins[DepsT]':
         """The session being handled now, if it is live here; else `origin`, the one that loaded a plugin.
@@ -593,6 +772,8 @@ class ProcessPlugins(Generic[DepsT]):
         """Drop a process-scoped plugin that failed to start; no other session joined it, as `loading` held them."""
         if loaded is not None and self._shared.get(name) is loaded:
             del self._shared[name]
+        if name not in self._shared:
+            self._bound.pop(name, None)
 
     async def share(self, name: str, loaded: LoadedPlugin[DepsT], *, origin: 'SessionPlugins[DepsT]') -> None:
         """Join a process-scoped plugin `origin` just loaded to every other live session."""
@@ -603,6 +784,7 @@ class ProcessPlugins(Generic[DepsT]):
     async def unload_shared(self, name: str, *, reason: SessionEndReason, origin: 'SessionPlugins[DepsT]') -> None:
         """Take a process-scoped plugin out of every session, and end it once every running turn is over."""
         loaded = self._shared.pop(name)
+        del self._bound[name]
         holders = [session for session in self._sessions if session.holds(name, loaded)]
         for session in holders:
             session.detach(name, loaded)
@@ -633,6 +815,7 @@ class ProcessPlugins(Generic[DepsT]):
         """
         for name in reversed(list(self._shared)):
             loaded = self._shared.pop(name)
+            del self._bound[name]
             for session in self._sessions:
                 session.detach(name, loaded)
             if not origin.retire(name, loaded, reason=reason):

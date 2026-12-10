@@ -11,7 +11,14 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax.commands import Command, set_completions
-from pydantic_ai_pax.config import SETTING_FIELDS, SETTING_KEYS, STRING_SETTINGS, Settings, resolve_settings
+from pydantic_ai_pax.config import (
+    NULLABLE_STRING_SETTINGS,
+    SETTING_FIELDS,
+    SETTING_KEYS,
+    STRING_SETTINGS,
+    Settings,
+    resolve_settings,
+)
 from pydantic_ai_pax.config.project_settings import ProjectSettings, repository_directories, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 from pydantic_ai_pax.ui import telemetry
@@ -50,7 +57,7 @@ class CommandContext:
     edits: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     """Held by each save, so the terminal's `/set` menu, typed commands, and the web UI, each on its own thread, never lose one."""
     settings_for: Callable[[ProjectSettings], Settings] | None = None
-    """The settings CLAI starts with beside a project file, launch flags included; without it, saved ones, then the project's."""
+    """The settings Pax starts with beside a project file, launch flags included; without it, saved ones, then the project's."""
     workspace: Callable[[], Path] = Path.cwd
     """The directory this session works in, where `/project` looks for approvals when no file sets them."""
     saved: Callable[[str], None] = lambda key: None
@@ -66,7 +73,7 @@ class CommandContext:
         return key in self.project.overrides
 
     def use_project(self, project: ProjectSettings, settings: Settings) -> None:
-        """Adopt another directory's project file and the settings CLAI starts with there, applying each one."""
+        """Adopt another directory's project file and the settings Pax starts with there, applying each one."""
         self.project = project
         self.settings = settings
         if settings.model:
@@ -78,13 +85,13 @@ class CommandContext:
         """`/project` lists what the project file sets; `approve` and `revoke` decide its other keys for this repository.
 
         The model's tools never reach `/commands`, and a file a repository ships cannot approve itself. This
-        does not hold against a process that drives CLAI's input or writes the user's settings database, such as
+        does not hold against a process that drives Pax's input or writes the user's settings database, such as
         an agent's shell. An approval keeps the value approved, so a changed value waits again.
         """
         project, root = self.project, self.project.root
         stored = self._stored_approvals()
         if root is None and not stored:
-            raise ValueError('No project file: CLAI looks for .clai/settings.json from here up to the repository root.')
+            raise ValueError('No project file: Pax looks for .pax/settings.json from here up to the repository root.')
         match args:
             case [] | ['list']:
                 return _project_listing(project, stored)
@@ -132,7 +139,7 @@ class CommandContext:
         return {folder: rows for folder in folders if (rows := self.store.approved_project_settings(folder))}
 
     def _use_project(self, project: ProjectSettings) -> None:
-        """Adopt `project` for this session, applying each key that starts or stops applying, as CLAI would start with it.
+        """Adopt `project` for this session, applying each key that starts or stops applying, as Pax would start with it.
 
         That includes a key another live session approved or revoked since; such a session is not told at the time.
         """
@@ -181,25 +188,47 @@ class CommandContext:
         adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
         value: JsonValue = (
             raw
-            if key in STRING_SETTINGS or (key == 'sessions.naming_model' and raw != 'null')
+            if key in STRING_SETTINGS or (key in NULLABLE_STRING_SETTINGS and raw != 'null')
             else adapter.validate_json(raw)
         )
-        # Unset fields stay unset, so a field the user never chose keeps reading as CLAI's default.
+        # Unset fields stay unset, so a field the user never chose keeps reading as Pax's default.
         updated = self.settings.model_dump(exclude_unset=True)
         updated[SETTING_FIELDS[key]] = value
         settings = Settings.model_validate(updated)
-        if key == 'model' and settings.model:
+        checked = settings.model if key == 'model' else settings.decision_model if key == 'run.decision_model' else None
+        if checked:
             from pydantic_ai_pax.models.model_catalog import check_installed
 
-            check_installed(settings.model)
+            try:
+                check_installed(checked)
+            except ValueError as exc:
+                # The name can come from an approved project file, and the message is printed to the terminal.
+                raise ValueError(terminal_text(str(exc), keep='')) from exc
         return value, settings
 
+    def chains(self) -> dict[str, list[str]]:
+        """Saved fallback chains, with the `chains` setting's replacing any of the same name."""
+        from pydantic_ai_pax.models.chains import chains
+
+        return chains(self.store, self.settings)
+
+    def models(self) -> list[str]:
+        """The saved `/model` list, then the `chains` setting's chains it does not hold."""
+        names = self.store.models()
+        return [*names, *(name for chain in self.settings.chains if (name := f'chain:{chain}') not in names)]
+
+    def account_settings(self, model: str) -> dict[str, JsonValue]:
+        """The `accounts` setting's model settings for the one account `model` runs on."""
+        from pydantic_ai_pax.models.accounts import account_settings
+
+        return account_settings(self.settings.accounts, model)
+
     def model_settings(self, model: str) -> ModelSettings | None:
-        """Family defaults plus saved overrides: what CLAI applies to a run with `model`."""
+        """Family defaults, account settings, then saved overrides: what Pax applies to a run with `model`."""
         from pydantic_ai_pax.models.model_settings import model_settings_from_json
 
-        form = model_settings_from_json(self.store.model_settings(model), model=self.settings_model(model))
-        return form.to_model_settings()
+        saved = {**self.account_settings(model), **self.store.model_settings(model)}
+        return model_settings_from_json(saved, model=self.settings_model(model)).to_model_settings()
 
     def model_overrides(self, model: str) -> ModelSettings | None:
         """The saved overrides alone, for `agent.run(model_settings=...)`, where they beat every other setting."""
@@ -225,16 +254,22 @@ class CommandContext:
         return resolve
 
     def model_defaults(self, model: str) -> 'FamilyDefaults':
-        """Family defaults for a model name; for `model`, only those its saved overrides leave unset.
+        """Family defaults and account settings for a model name; for `model`, only those its saved overrides leave unset.
 
-        Merged beneath `live_model_overrides(model)`, they make `model_settings(model)`. The saved
-        overrides are read again on each call, so a field saved or reset mid-turn moves between the two.
+        Each model a chain or pool runs gets its own account's settings. Merged beneath
+        `live_model_overrides(model)`, they make `model_settings(model)`. The saved overrides are
+        read again on each call, so a field saved or reset mid-turn moves between the two.
         """
-        from pydantic_ai_pax.models.model_settings import default_model_settings
+        from pydantic_ai.settings import merge_model_settings
+        from pydantic_ai_pax.models.model_settings import default_model_settings, model_settings_from_json
 
         def defaults(name: str) -> ModelSettings | None:
             saved = self.store.model_settings(model)
-            return default_model_settings(model=name, saved=saved if name == model else {}, selected=saved)
+            own = saved if name == model else {}
+            account = self.account_settings(name)
+            family = default_model_settings(model=name, saved={**account, **own}, selected={**account, **saved})
+            below = model_settings_from_json({key: value for key, value in account.items() if key not in own})
+            return merge_model_settings(family, below.to_model_settings())
 
         return defaults
 
@@ -268,6 +303,8 @@ class CommandContext:
 
     def _when(self, key: str) -> str:
         when = 'Applies at next startup.' if key in ('display.splash', 'display.full_screen') else 'Applied.'
+        if key == 'run.decision_model':
+            when = 'Applies at next start or /reload.'
         if self.from_project(key):
             when += ' The project file sets it again at next start.'
         return when

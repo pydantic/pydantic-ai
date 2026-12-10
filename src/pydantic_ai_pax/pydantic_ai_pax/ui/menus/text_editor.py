@@ -40,6 +40,12 @@ def editor_command(*, default: str = '') -> list[str]:
     return shlex.split(os.environ.get('VISUAL') or os.environ.get('EDITOR') or default)
 
 
+def launch_editor(command: Sequence[str]) -> int:  # pragma: no cover -- needs a real terminal.
+    """Clear the screen and run `command` in the terminal, returning its exit code; `OSError` when it cannot start."""
+    print('\x1b[2J\x1b[H', end='', flush=True, file=sys.__stdout__)
+    return subprocess.call(list(command))
+
+
 def run_editor(command: Sequence[str], text: str, *, prefix: str, suffix: str) -> str | None:
     """Open `command` on a temporary file holding `text`; what it saved, or `None` when it exited with an error.
 
@@ -51,8 +57,7 @@ def run_editor(command: Sequence[str], text: str, *, prefix: str, suffix: str) -
     try:
         with os.fdopen(handle, 'w', encoding='utf-8') as file:
             file.write(text)
-        print('\x1b[2J\x1b[H', end='', flush=True, file=sys.__stdout__)
-        if subprocess.call([*command, name]) != 0:
+        if launch_editor([*command, name]) != 0:
             return None
         return path.read_text(encoding='utf-8')
     finally:
@@ -74,7 +79,7 @@ def external_editor() -> list[str] | None:
 
 
 def build_text_area(*, title: str, text: str) -> EditorApp:
-    """A full-screen editor for `text`. Ctrl-S returns the edited text; Esc and Ctrl-C return `None`."""
+    """A full-screen editor for `text`. Ctrl+S returns the edited text; Esc and Ctrl+C return `None`."""
     area = TextArea(text=text, multiline=True, scrollbar=True)
     bindings = KeyBindings()
 

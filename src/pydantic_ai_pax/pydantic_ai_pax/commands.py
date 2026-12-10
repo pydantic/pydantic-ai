@@ -3,10 +3,11 @@
 import json
 import re
 import shlex
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self, Unpack
 
 from pydantic import JsonValue, TypeAdapter
 from termflow.tui.completion import (
@@ -15,6 +16,7 @@ from termflow.tui.completion import (
     Completion,
     Document,
 )
+from typing_extensions import TypedDict
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import known_model_names
@@ -22,13 +24,14 @@ from pydantic_ai_pax.config import (
     SETTING_FIELDS,
     STRING_SETTINGS,
     TOOL_CALL_DISPLAYS,
+    TRANSCRIPT_DISPLAYS,
     UPDATE_CHANNELS,
     PluginSettings,
     Settings,
     resolve_settings,
 )
 from pydantic_ai_pax.config.project_settings import SAFE_PROJECT_KEYS, widens
-from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS
 from pydantic_ai_pax.ui.rendering.theme import names as theme_names
@@ -69,6 +72,42 @@ def expand_bare_command(text: str) -> str:
     return '/clear' if text.strip().lower() == 'clear' else text
 
 
+SubcommandHandler = Callable[[], str | Awaitable[str]]
+"""Handler for one subcommand (or the bare command) in `Command.subcommands`."""
+
+
+def _dispatch_subcommand(
+    args: list[str],
+    *,
+    table: Mapping[str, SubcommandHandler],
+    default: SubcommandHandler | None,
+    usage: str,
+) -> str | Awaitable[str]:
+    if not args:
+        if default is None:
+            raise ValueError(usage)
+        return default()
+    if len(args) == 1 and args[0] in table:
+        return table[args[0]]()
+    raise ValueError(usage)
+
+
+class CommandOptions(TypedDict, total=False):
+    """Optional `Command` flags forwarded by `Command.subcommands`."""
+
+    available: Callable[[], bool]
+    during_turn: bool
+    args_during_turn: bool
+    during_turn_subcommands: tuple[str, ...]
+    live: bool
+    overridable: bool
+    menu: 'Callable[[], SettingsMenu] | None'
+
+
+def _complete_subcommand(args: list[str], *, names: tuple[str, ...]) -> tuple[str, ...]:
+    return names if len(args) <= 1 else ()
+
+
 @dataclass(frozen=True, kw_only=True)
 class Command:
     """A command available to both dispatch and autocomplete."""
@@ -82,25 +121,30 @@ class Command:
     raw: bool = False
     """Pass the argument text unparsed, as one element, so free-form prompts keep quotes and apostrophes."""
     during_turn: bool = False
-    """Open the bare command's menu as soon as it is entered, even while a turn streams.
+    """Run the bare command as soon as it is entered, even while a turn streams.
 
-    Only for menus whose changes the running turn cannot observe, such as settings that
-    take effect on the next turn. The run's output is held while the menu owns the screen.
-    With arguments the command still queues, keeping its order among queued follow-ups,
-    unless the only argument is one of `during_turn_subcommands` or `args_during_turn` is set.
+    Use this for a bare command that only reads state (such as status output), opens a menu
+    whose changes take effect on the next turn, or edits live settings that safely apply to
+    the running turn's next model request. When it opens a menu, the run's output is held
+    while the menu owns the screen. With arguments the command still queues, keeping its order
+    among queued follow-ups, unless the only argument is one of `during_turn_subcommands` or
+    `args_during_turn` is set.
     """
     args_during_turn: bool = False
     """Also run the command with any arguments as soon as it is entered mid-turn, instead of queueing it.
 
-    For commands whose every form applies as soon as it is safe, such as `/plugins`. The command
-    then runs ahead of queued follow-ups instead of in order among them.
+    For commands whose every form is safe mid-turn, such as read-only queries, `/plugins`,
+    or live settings controls like `/effort` and `/fast` whose edits apply to the next request.
+    The command then runs ahead of queued follow-ups instead of in order among them.
     """
     during_turn_subcommands: tuple[str, ...] = ()
-    """Subcommands, like `add` in `/model add`, whose bare form also opens its menu mid-turn."""
+    """Subcommands, like `add` in `/model add` or `list` in `/project list`, whose bare form also runs mid-turn."""
+    ahead: bool = False
+    """Run ahead of prompts queued since the last command, as `/compact` does so they run on the compacted context."""
     live: bool = False
     """Keep the editor live while the handler runs, as it is during a turn.
 
-    The working spinner shows, Esc or Ctrl-C cancels, and Enter queues a follow-up. Only for
+    The working spinner shows, Esc or Ctrl+C cancels, and Enter queues a follow-up. Only for
     handlers that may take a while and only print through the console: one that reads keys or
     opens a menu needs the suspended editor every other command gets.
     """
@@ -117,6 +161,46 @@ class Command:
     web UI shows this one in the page instead, so its edits must save and apply as the command's do.
     Built each time it is shown.
     """
+
+    async def run(self, args: list[str]) -> str:
+        """Invoke `handler(args)`, awaiting the result when it is asynchronous."""
+        result = self.handler(args)
+        return result if isinstance(result, str) else await result
+
+    @classmethod
+    def subcommands(
+        cls,
+        name: str,
+        description: str,
+        handlers: Mapping[str, SubcommandHandler],
+        *,
+        default: str | SubcommandHandler | None = None,
+        usage: str | None = None,
+        **options: Unpack[CommandOptions],
+    ) -> Self:
+        """Build a command that dispatches single-word subcommands with completion and a usage error.
+
+        `handlers` maps each subcommand name to a zero-argument sync or async handler. When `default`
+        is a subcommand name, bare `/NAME` runs that handler; when it is a callable, bare `/NAME` runs
+        it; when `None`, bare `/NAME` raises `ValueError` with the usage line.
+        """
+        table = dict(handlers)
+        if not table:
+            raise ValueError('Command.subcommands requires at least one subcommand.')
+        if isinstance(default, str) and default not in table:
+            raise ValueError(f'Unknown default subcommand {default!r}.')
+        names = tuple(table)
+        default_handler = table[default] if isinstance(default, str) else default
+        joined = ' | '.join(names)
+        default_usage = f'Usage: /{name} [{joined}]' if default_handler is not None else f'Usage: /{name} <{joined}>'
+        usage_text = default_usage if usage is None else usage
+        return cls(
+            name=name,
+            description=description,
+            handler=partial(_dispatch_subcommand, table=table, default=default_handler, usage=usage_text),
+            complete=partial(_complete_subcommand, names=names),
+            **options,
+        )
 
 
 class Commands(Completer):
@@ -203,6 +287,11 @@ class Commands(Completer):
         if len(words) == 1:
             return command.during_turn
         return command.args_during_turn or (len(words) == 2 and words[1] in command.during_turn_subcommands)
+
+    def runs_ahead(self, text: str) -> bool:
+        """Whether `text` names an available `ahead` command, which queues before prompts."""
+        command = self.get(text.split(maxsplit=1)[0][1:]) if is_command_input(text) else None
+        return command is not None and command.ahead
 
     def runs_live(self, text: str) -> bool:
         """Whether `text` names an available command that keeps the editor live while it runs."""
@@ -303,7 +392,7 @@ def config_command(store: SettingsStore, args: list[str]) -> str:
         store.set(args[1], _typed(args[1], args[2]))
     else:
         raise ValueError('Usage: config show|get KEY|set KEY VALUE|reset KEY')
-    return 'Saved. Applies when you restart CLAI.'
+    return 'Saved. Applies when you restart Pax or run /reload.'
 
 
 def _typed(key: str, raw: str) -> JsonValue:
@@ -330,7 +419,7 @@ def _session_only(command: str, args: list[str]) -> ValueError:
     """The agent can run `pax` from its shell, so a change that lets it do more is a `/command` the user types."""
     return ValueError(
         f'`pax {command} {args[0]}` cannot let the agent do more, since the agent can run pax from its shell. '
-        f'Run `/{shlex.join([command, *args])}` in a CLAI session instead.'
+        f'Run `/{shlex.join([command, *args])}` in a Pax session instead.'
     )
 
 
@@ -353,6 +442,8 @@ def set_completions(args: list[str], *, plugin_models: Iterable[str] = ()) -> It
         return tuple(dict.fromkeys((*providers, *CODEX_MODELS, *names)))
     if len(args) == 2 and args[0] in ('display.thinking', 'display.splash', 'display.full_screen'):
         return ('true', 'false')
+    if len(args) == 2 and args[0] == 'display.transcript':
+        return TRANSCRIPT_DISPLAYS
     if len(args) == 2 and args[0] == 'display.tool_calls':
         return TOOL_CALL_DISPLAYS
     if len(args) == 2 and args[0] == 'updates.channel':
@@ -373,10 +464,10 @@ def config_completions(args: list[str]) -> Iterable[str]:
 
 PLUGINS_USAGE = (
     'Usage: plugins list|add ID MODULE[:ATTR] [JSON]|enable ID|disable ID|remove ID'
-    '\nGit repositories can be installed only inside a CLAI session: /plugins add GIT_URL'
+    '\nGit repositories can be installed only inside a Pax session: /plugins add GIT_URL'
 )
 _SHELL_PLUGINS_USAGE = (
-    'Usage: plugins list\nAdd, enable, disable, or remove plugins with /plugins inside a CLAI session.'
+    'Usage: plugins list\nAdd, enable, disable, or remove plugins with /plugins inside a Pax session.'
 )
 
 
@@ -388,12 +479,33 @@ def added_plugin(args: list[str]) -> PluginSettings:
     return PluginSettings(id=args[1], factory=args[2], settings=settings)
 
 
-def plugins_command(store: SettingsStore, args: list[str]) -> str:
-    """`pax plugins`: list plugin declarations without importing plugins; only `/plugins` changes them."""
+def plugins_command(
+    store: SettingsStore,
+    args: list[str],
+    *,
+    builtin: Sequence[PluginSettings] = (),
+    project: Sequence[PluginSettings] = (),
+) -> str:
+    """`pax plugins`: list what a session would see, without importing plugins; only `/plugins` changes them.
+
+    That is the saved declarations, the drop-in files, and the `project` and `builtin` ones they override.
+    """
     match args:
         case [] | ['list']:
+            from rich.console import Console
+
+            from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
+            from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+
+            process = ProcessPlugins[None](store=store, builtin=builtin)
+            pinned = canonical_plugin_declarations(project)
+            entries = process.declared_entries(pinned, console=Console(stderr=True))
             return (
-                '\n'.join(f'{p.id}: {p.factory} ({"enabled" if p.enabled else "disabled"})' for p in store.plugins())
+                '\n'.join(
+                    f'{terminal_text(e.name, keep="")}: {terminal_text(e.source, keep="")} '
+                    f'({"enabled" if e.declaration.enabled else "disabled"})'
+                    for e in entries
+                )
                 or 'No plugins.'
             )
         case ['add' | 'enable' | 'disable' | 'remove', *_]:

@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
+from typing import Self
 from urllib.parse import parse_qs, urlparse
 
 import anyio
@@ -67,7 +68,7 @@ async def login_command(
     dialogs: Dialogs | None = None,
     select_default: Callable[[str], bool] = lambda model: False,
 ) -> str:
-    """`/login NAME[@PROFILE]` signs in to CLAI's subscriptions or one a plugin adds; bare `/login` asks which.
+    """`/login NAME[@PROFILE]` signs in to Pax's subscriptions or one a plugin adds; bare `/login` asks which.
 
     `@PROFILE` signs in another account, used by models named `PROVIDER@PROFILE:MODEL`. Providers that
     take an API key or a connection (`openrouter`, `vllm`, `openai`, ...) sign in to a profile too.
@@ -77,7 +78,7 @@ async def login_command(
     `dialogs` asks wherever a menu was opened, such as the web UI: subscriptions wait on their waiting
     screen and API keys come from `/keys`;
     connections and plugin sign-ins, which ask in the terminal, raise `ValueError` saying so.
-    Without them, where CLAI has no terminal, Codex waits on `remote_dialogs`' screen and a plugin's
+    Without them, where Pax has no terminal, Codex waits on `remote_dialogs`' screen and a plugin's
     handler asks there through `line_input.read_line`.
     """
     plugins = plugins or {}
@@ -272,6 +273,16 @@ class CodexCredentials(OpenAICodexCredentialSource):
         )
 
 
+class _SharedCodexModel(OpenAICodexModel):
+    """Never entered or closed by a turn: its provider is the process's, shared by every session and usage check."""
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
 class CodexAuth:
     """One session's Codex login command, over the native Codex provider cached per profile."""
 
@@ -386,7 +397,7 @@ class CodexAuth:
     async def _receive(self, flow: OpenAICodexOAuthFlow) -> OpenAICodexCredentials:
         """Race the localhost callback against a pasted redirect; the first to succeed wins.
 
-        A listener that cannot bind its port (another login, or a second CLAI) loses the race
+        A listener that cannot bind its port (another login, or a second Pax) loses the race
         instead of ending it: the paste path exists for exactly that case. Anything else the
         callback reports, such as a denial in the browser, is a real outcome and ends the login.
         """
@@ -415,7 +426,7 @@ class CodexAuth:
             await asyncio.gather(callback, paste, return_exceptions=True)
 
     async def _exchange_paste(self, flow: OpenAICodexOAuthFlow) -> OpenAICodexCredentials:
-        """Prompt until something is pasted; Esc or Ctrl-C abandons the login."""
+        """Prompt until something is pasted; Esc or Ctrl+C abandons the login."""
         while True:
             text = await self.read_line(_PASTE_PROMPT)
             if text is None:
@@ -431,7 +442,7 @@ class CodexAuth:
     def model(self, name: str, *, base_url: str | None = None) -> OpenAICodexModel:
         """Reuse each profile's core provider so it owns refresh and credential persistence."""
         ref = parse_model(name)
-        return OpenAICodexModel(ref.name, provider=self.account_provider(ref.account, base_url))
+        return _SharedCodexModel(ref.name, provider=self.account_provider(ref.account, base_url))
 
     def account_provider(self, account: str, base_url: str | None = None) -> OpenAICodexProvider:
         """The core provider for `openai-codex` or `openai-codex@PROFILE`, shared by models and usage checks.

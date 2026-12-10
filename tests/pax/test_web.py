@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import gc
 import gzip
 import hashlib
 import html
@@ -13,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, asynccontextmanager
@@ -39,10 +41,18 @@ from websockets.typing import Origin
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Capability
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserContent, UserPromptPart
+from pydantic_ai.messages import (
+    BinaryContent,
+    FinalResultEvent,
+    ModelMessage,
+    ModelRequest,
+    UserContent,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.builtin_plugins import web
 from pydantic_ai_pax.builtin_plugins.web import (
@@ -96,6 +106,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionEndReason
 from pydantic_ai_pax.runtime import image_codec
 from pydantic_ai_pax.runtime.image_codec import decode_images
+from pydantic_ai_pax.runtime.imported_history import imported_context
 from pydantic_ai_pax.runtime.project_identity import (
     MISSING,
     ProjectIdentity,
@@ -131,7 +142,7 @@ class Web:
     plugin: WebPlugin
     client: TestClient
     portal: BlockingPortal
-    """The event loop the shell and every request share, as uvicorn and CLAI do."""
+    """The event loop the shell and every request share, as uvicorn and Pax do."""
     runs: list[Future[SessionEndReason]] = field(default_factory=list[Future[SessionEndReason]])
 
     def run(self) -> Future[SessionEndReason]:
@@ -485,7 +496,7 @@ def test_input_the_browser_cannot_send(make_web: 'MakeWeb', monkeypatch: pytest.
         {'detail': 'Images go with a prompt, not with a /command or ! line.'},
     ), 'not even a command whose menu the page would show'
     response = web_.post('/api/input', {'text': 'look', 'images': [encoded(b'not an image')]})
-    assert response.status_code == 400 and response.json()['detail'].startswith('Not an image CLAI can read')
+    assert response.status_code == 400 and response.json()['detail'].startswith('Not an image Pax can read')
     assert web_.shell.images.pending == {}
     response = web_.post('/api/input', {'text': 'look', 'images': ['not base64!']})
     assert (response.status_code, response.json()) == (400, {'detail': 'Images must be base64-encoded.'})
@@ -513,7 +524,7 @@ def test_a_terminal_menu_or_prompt_fails_without_a_terminal(
     A menu would read EOF from stdin and close as cancelled, saying nothing useful, as under `pax --web` from a
     script; that is so whether the command waits for its turn or opens over a running one.
     """
-    monkeypatch.setattr(sys, 'stdin', None)  # As Python leaves it when CLAI starts with stdin closed.
+    monkeypatch.setattr(sys, 'stdin', None)  # As Python leaves it when Pax starts with stdin closed.
     started, release = anyio.Event(), anyio.Event()
     tools = Capability[None]()
 
@@ -526,7 +537,7 @@ def test_a_terminal_menu_or_prompt_fails_without_a_terminal(
 
     web_ = make_web(Agent(TestModel(call_tools=['wait']), deps_type=type(None), capabilities=[tools]))
     assert web_.shell.terminal is None
-    needs = 'opens a terminal menu or prompt, and this CLAI has no terminal: enter it in CLAI in a terminal'
+    needs = 'opens a terminal menu or prompt, and this Pax has no terminal: enter it in Pax in a terminal'
 
     def notices(texts: Sequence[str]) -> list[tuple[str, str, str | None]]:
         received: list[tuple[str, str, str | None]] = []
@@ -676,12 +687,50 @@ def test_the_transcript_fetches_the_images_of_a_session(make_web: 'MakeWeb') -> 
         unknown = web_.get(f'/api/images/{"0" * 64}')
         assert (unknown.status_code, unknown.json()) == (404, {'detail': 'No such image in this session.'})
         assert web_.client.get(route).status_code == 403, 'not without the token'
-        # A new conversation lets go of the old one's images.
+        # A new conversation stops serving the old one's images, even while something else, like a task, holds them.
+        held = web_.plugin.service.default().image(image_id(red))
         web_.post('/api/input', {'text': '/new'})
         assert receive_until(socket, Snapshot)[1].items == []
         assert web_.get(f'/api/images/{image_id(red)}').status_code == 404
+        assert held is not None
         web_.post('/api/input', {'text': '/exit'})
         running.result(timeout=10)
+
+
+def test_a_session_lets_go_of_the_images_its_history_drops(make_web: 'MakeWeb') -> None:
+    """With no browser watching, an image is held and served only while the turn or history has it."""
+    web_ = make_web(Agent(TestModel()))
+    channel = web_.plugin.service.default()
+    conversation = channel.session.conversation
+    [red] = decode_images([encoded(png('red'))])
+    image = BinaryContent(red.data, media_type=red.media_type)
+    freed = weakref.ref(image)
+    prompt: list[UserContent] = ['look', image]
+    web_.portal.call(channel.run_started, prompt)
+    web_.portal.call(conversation.commit_messages, [ModelRequest(parts=[UserPromptPart(prompt)])])
+    web_.portal.call(channel.run_ended, 'completed')
+    del prompt, image
+    held = channel.image(image_id(red))
+    assert held is not None, 'from the history'
+    # A turn whose compaction dropped it from the run's messages: the snapshot still lists it from the conversation.
+    web_.portal.call(channel.run_started, 'next')
+    web_.portal.call(
+        lambda: channel.observe(FinalResultEvent(tool_name=None, tool_call_id=None), usage=RunUsage(), messages=[])
+    )
+    assert channel.image(image_id(red)) is held, 'while the run has compacted it away'
+    web_.portal.call(channel.run_ended, 'completed')
+    hidden = imported_context('', source='claude', kind='file', files=[held], at=datetime.now())
+    web_.portal.call(conversation.commit_messages, [ModelRequest(parts=[hidden])])
+    assert channel.image(image_id(red)) is None, 'not as context the transcript hides'
+    # As `/compact` replaces the history.
+    web_.portal.call(conversation.commit_messages, list[ModelMessage]())
+    assert channel.image(image_id(red)) is None, 'not while only an in-flight request still holds it'
+    again = BinaryContent(red.data, media_type=red.media_type)
+    web_.portal.call(conversation.commit_messages, [ModelRequest(parts=[UserPromptPart(['again', again])])])
+    assert channel.image(image_id(red)) is again, 'the same image pasted again, though the dropped copy lives'
+    del held, hidden
+    gc.collect()
+    assert freed() is None, 'freed once only the session held it'
 
 
 def test_a_prompt_keeps_its_images_while_it_waits_for_the_terminal(
@@ -1019,7 +1068,7 @@ def test_sidebar_groups_sessions_by_project_then_worktree(make_web: 'MakeWeb', t
 def test_sidebar_tells_apart_projects_that_share_a_name(make_web: 'MakeWeb', tmp_path: Path) -> None:
     """Projects whose folders share a name each add the shortest end of their path that no other one shares.
 
-    A relative workspace an older CLAI saved has no more path to add, so it keeps its name.
+    A relative workspace an older Pax saved has no more path to add, so it keeps its name.
     """
     web_ = make_web(Agent(TestModel()))
     first, second, third = tmp_path / 'a' / 'scratch', tmp_path / 'b' / 'scratch', tmp_path / 'z' / 'a' / 'scratch'
@@ -1584,7 +1633,7 @@ def test_the_plugins_panel_lists_every_plugin_with_a_form_for_its_settings(make_
         'built-in',
         str(tmp_path / 'panel.py'),
     )
-    # A headless CLAI has no terminal for the plugin's own menu to open in.
+    # A headless Pax has no terminal for the plugin's own menu to open in.
     assert (sample['has_menu'], sample['terminal'], sample['serving'], sample['provides']) == (
         True,
         False,
@@ -1754,7 +1803,7 @@ def test_access_checks(make_web: 'MakeWeb') -> None:
     page = client.get('/')
     assert (page.status_code, page.text) == (
         403,
-        "Open the address CLAI printed: it carries this launch's access token.",
+        "Open the address Pax printed: it carries this launch's access token.",
     )
     assert client.get('/assets/app.js', headers={'host': 'evil.example'}).status_code == 403
     assert client.get(f'/?token={TOKEN}', headers={'host': 'evil.example'}).status_code == 403
@@ -1926,7 +1975,7 @@ async def test_stopping_the_only_interface_is_refused(tmp_path: Path) -> None:
     shell = web_shell(tmp_path, {'open_browser': False}, terminal=False)
     await shell.loader.load_all()
     await shell.commands.execute_async('/web')
-    with pytest.raises(ValueError, match='only way to drive this CLAI'):
+    with pytest.raises(ValueError, match='only way to drive this Pax'):
         await shell.commands.execute_async('/web stop')
     await shell.loader.close('exit')
 
@@ -2175,7 +2224,7 @@ def test_stopping_the_web_ui_backs_out_of_open_dialogs(make_web: 'MakeWeb', tmp_
 
 def follow_workspaces(
     web_: Web, settings: Callable[[ProjectSettings], Settings] = lambda project: resolve_settings(project.overrides)
-) -> SessionWorkspace:
+) -> SessionWorkspace[None, str]:
     """Wire the shell as `pax --web` does, so each session runs in its own directory."""
     shell = web_.shell
     workspace = SessionWorkspace(
@@ -2202,7 +2251,7 @@ def test_sessions_continue_in_their_own_directories(
 ) -> None:
     """Under `pax --web`, opening a session moves it to its directory, and a new one asks where it runs.
 
-    The process's working directory stays where CLAI started; plugins read the session's from `host.workspace`.
+    The process's working directory stays where Pax started; plugins read the session's from `host.workspace`.
     """
     launch, other, gone = tmp_path / 'launch', tmp_path / 'other', tmp_path / 'gone'
     launch.mkdir()
@@ -2255,7 +2304,9 @@ def test_sessions_continue_in_their_own_directories(
         assert (shell.context.settings.instructions, shell.session.model) == ('', resolve_settings({}).model), (
             "the other project's settings are gone"
         )
-        assert receive_until(socket, Notice)[1].text == f'New session in {launch.resolve()}.'
+        assert receive_until(socket, Notice)[1].text == (
+            f'New session in {launch.resolve()}. This folder is untrusted: /trust shows why.'
+        )
 
         (tmp_path / 'file').touch()
         for workspace, problem in (
@@ -2324,7 +2375,7 @@ def test_a_session_moves_only_between_turns(
 
 
 def test_a_terminal_session_stays_where_it_started(make_web: 'MakeWeb', tmp_path: Path) -> None:
-    """Without `pax --web`, CLAI works where it started: no `/workspace`, and a session saved elsewhere is read-only."""
+    """Without `pax --web`, Pax works where it started: no `/workspace`, and a session saved elsewhere is read-only."""
     web_ = make_web(Agent(TestModel()))
     shell = web_.shell
     elsewhere = saved_in(web_, tmp_path, 'Elsewhere')
@@ -2352,7 +2403,7 @@ def test_a_terminal_session_stays_where_it_started(make_web: 'MakeWeb', tmp_path
         refused = web_.post('/api/sessions/new', {'workspace': str(tmp_path)})
         assert (refused.status_code, refused.json()['detail']) == (
             400,
-            f'This CLAI works in {shell.session.workspace}. Start CLAI in {tmp_path.resolve()}.',
+            f'This Pax works in {shell.session.workspace}. Start Pax in {tmp_path.resolve()}.',
         )
         assert web_.post('/api/sessions/new', {'workspace': shell.session.workspace}).status_code == 200
         snapshot = receive_until(socket, Snapshot)[1]

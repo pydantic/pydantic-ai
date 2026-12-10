@@ -502,9 +502,9 @@ async def test_resolver_reports_profile_problems(tmp_path: Path, monkeypatch: py
 def test_chains_and_profiles_take_their_model_settings(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     store.save_chain(name='pool', models=['openai-codex@work:gpt-6-astra', 'anthropic:claude-sonnet-4-5'])
-    assert settings_model(store, 'chain:pool') == 'openai-codex@work:gpt-6-astra'
-    assert settings_model(store, 'chain:missing') == 'chain:missing'
-    assert settings_model(store, 'openai:gpt-5') == 'openai:gpt-5'
+    assert settings_model(store.chains(), 'chain:pool') == 'openai-codex@work:gpt-6-astra'
+    assert settings_model(store.chains(), 'chain:missing') == 'chain:missing'
+    assert settings_model(store.chains(), 'openai:gpt-5') == 'openai:gpt-5'
     # A profile offers the same controls as its provider's default account.
     assert model_options(model='openai-codex@work:gpt-6-astra') == model_options(model='openai-codex:gpt-6-astra')
     assert 'anthropic_thinking_mode' in model_options(model='anthropic@work:claude-sonnet-4-5')
@@ -519,7 +519,7 @@ def test_chains_and_profiles_take_their_model_settings(tmp_path: Path) -> None:
         settings=Settings(model='chain:pool'),
         store=store,
         apply_setting=lambda key, settings: None,
-        settings_model=lambda model: settings_model(store, model),
+        settings_model=lambda model: settings_model(store.chains(), model),
     )
     # The chain runs with its first model's family defaults, under its own saved overrides.
     assert (context.model_settings('chain:pool') or {}).get('openai_reasoning_effort') == 'medium'
@@ -616,5 +616,5 @@ CREDENTIALS_JSON = json.dumps({'access_token': 'a', 'refresh_token': 'r', 'accou
 
 
 def test_plugins_cannot_take_the_chain_prefix() -> None:
-    with pytest.raises(ValueError, match='CLAI already runs'):
+    with pytest.raises(ValueError, match='Pax already runs'):
         ModelProvider(prefix='chain', resolve=echo)

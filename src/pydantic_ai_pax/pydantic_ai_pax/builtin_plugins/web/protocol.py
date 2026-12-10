@@ -1,4 +1,4 @@
-"""What the browser sees of a CLAI session: transcript items, the messages that change them, and how events become them.
+"""What the browser sees of a Pax session: transcript items, the messages that change them, and how events become them.
 
 Pure translation, with no server or plugin in it. Wire payloads are kw-only dataclasses, serialized by
 `dump` with Pydantic; the browser's `web-ui/src/protocol.ts` mirrors these shapes.
@@ -7,6 +7,7 @@ Pure translation, with no server or plugin in it. Wire payloads are kw-only data
 import difflib
 import hashlib
 import json
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -28,6 +29,8 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -60,6 +63,7 @@ from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session import STEERING
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result, native_stream_event
 from pydantic_ai_pax.ui.rendering.usage_report import SessionUsage, format_cost, starts_turn
 
 MONTY_TOOL = 'run_code'
@@ -83,7 +87,7 @@ class Diff:
 
 @dataclass(kw_only=True)
 class SubCall:
-    """A tool `run_code` called from inside its sandbox, as CLAI's code mode reports it."""
+    """A tool `run_code` called from inside its sandbox, as Pax's code mode reports it."""
 
     id: str
     name: str
@@ -145,9 +149,9 @@ class ApprovalInfo:
     """A tool call `/permissions` holds until the user approves it, which the browser shows as an approval card."""
 
     tool: str
-    action: PermissionAction
+    action: PermissionAction | Literal['tool']
     subject: str
-    """The command, or the path the call writes."""
+    """The command, the path the call writes, or the tool call and its arguments."""
     reason: str
     """Why the session's permission mode asks."""
     diff: Diff | None = None
@@ -163,7 +167,9 @@ class Questions:
     asker: str | None = None
     """Who asks when it is not the conversation itself, such as a delegated task."""
     approval: ApprovalInfo | None = None
-    """Set when the question asks to approve a held tool call; its one question's labels approve or deny it."""
+    """Details of a call `/permissions` holds, for its card; its one question's labels approve or deny it."""
+    needs_user_approval: bool = False
+    """Set on every approval the server asks for (a held tool call or a plan), which only the user answers."""
 
 
 @dataclass(kw_only=True)
@@ -263,11 +269,11 @@ class StatusInfo:
     run: Usage | None = None
     """What the running turn's model requests have reported so far; it grows as each request completes."""
     code_mode: bool | None = None
-    """The `run.code_mode` setting; `None` without CLAI's settings."""
+    """The `run.code_mode` setting; `None` without Pax's settings."""
     speculation: bool | None = None
     """The `run.speculative_code_mode` setting, which turns code mode on for its runs too."""
     permissions: PermissionMode | None = None
-    """The `run.permissions` mode; `None` without CLAI's settings."""
+    """The `run.permissions` mode; `None` without Pax's settings."""
 
 
 @dataclass(kw_only=True)
@@ -338,14 +344,14 @@ def fork_entry(fork: ForkInfo) -> ForkEntry:
 
 @dataclass(frozen=True, kw_only=True)
 class UpdateInfo:
-    """`/update` installing a newer CLAI, as the page shows it until the install ends or CLAI is back."""
+    """`/update` installing a newer Pax, as the page shows it until the install ends or Pax is back."""
 
     target: str
     """The version, or on the `main` channel the short commit, being installed."""
     line: str = ''
     """The last line uv printed."""
     restarting: bool = False
-    """Installed: CLAI is restarting as the new build, and the page reconnects once it is back."""
+    """Installed: Pax is restarting as the new build, and the page reconnects once it is back."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -409,7 +415,7 @@ class Snapshot:
     follows_workspace: bool = False
     """Whether each session runs in its own directory, as under `pax --web`, so a new one asks where."""
     version: str = ''
-    """The running CLAI's version, or a `main` build's short commit; a new one after a reconnect means it updated."""
+    """The running Pax's version, or a `main` build's short commit; a new one after a reconnect means it updated."""
     update: UpdateInfo | None = None
     replaces: str | None = None
     """The conversation the session held before, when it switched to this one; its watchers watch this one now."""
@@ -598,14 +604,23 @@ class TurnUsage:
 
 
 @dataclass(frozen=True, kw_only=True)
+class AuxiliaryUsageEntry:
+    """One auxiliary source row (such as `compaction` or `naming`), as `/usage` lists it."""
+
+    source: str
+    usage: TurnUsage
+
+
+@dataclass(frozen=True, kw_only=True)
 class UsageReport:
-    """What `/usage` and `/cost` report about the retained history, from the same `session_usage`."""
+    """What `/usage` and `/cost` report about the retained history and auxiliary requests, from `session_usage`."""
 
     turns: list[TurnUsage]
     total: TurnUsage
     unpriced: list[str]
     """The models without price data, whose responses no cost counts."""
     unmeasured_requests: int = 0
+    auxiliary: list[AuxiliaryUsageEntry] = field(default_factory=list[AuxiliaryUsageEntry])
 
 
 def turn_usage(usage: RunUsage) -> TurnUsage:
@@ -627,6 +642,9 @@ def usage_report(usage: SessionUsage) -> UsageReport:
         total=turn_usage(usage.total),
         unpriced=list(usage.unpriced),
         unmeasured_requests=usage.total.unmeasured_requests,
+        auxiliary=[
+            AuxiliaryUsageEntry(source=entry.source, usage=turn_usage(entry.usage)) for entry in usage.auxiliary
+        ],
     )
 
 
@@ -687,7 +705,7 @@ class TaskChanged:
 
 @dataclass(kw_only=True)
 class UpdateChanged:
-    """`/update` started installing, uv printed a line, CLAI is restarting, or the install ended (`None`)."""
+    """`/update` started installing, uv printed a line, Pax is restarting, or the install ended (`None`)."""
 
     type: Literal['update'] = 'update'
     update: UpdateInfo | None
@@ -702,7 +720,7 @@ class PluginsChanged:
 
 @dataclass(frozen=True, kw_only=True)
 class SettingsChanged:
-    """A command ran, or a command's menu was edited, which may have changed CLAI's settings; open menus read them again."""
+    """A command ran, or a command's menu was edited, which may have changed Pax's settings; open menus read them again."""
 
     type: Literal['settings'] = 'settings'
 
@@ -713,7 +731,7 @@ LiveState = Literal['running', 'queued', 'asking', 'idle']
 
 @dataclass(frozen=True, kw_only=True)
 class LiveEntry:
-    """A session open in this CLAI, which the browser can watch and drive, named by its conversation ID."""
+    """A session open in this Pax, which the browser can watch and drive, named by its conversation ID."""
 
     id: str
     state: LiveState
@@ -735,7 +753,7 @@ class LiveChanged:
 class Watch:
     """From the browser: the live sessions it shows, replacing the ones it watched; each new one gets a `Snapshot`.
 
-    A connection that never sends one watches the default session, as before CLAI ran several.
+    A connection that never sends one watches the default session, as before Pax ran several.
     """
 
     type: Literal['watch'] = 'watch'
@@ -900,7 +918,7 @@ class SessionEntry:
     created_at: datetime
     """When it was first saved, which the sidebar orders by, so activity and renames never move a row."""
     state: SessionState
-    """`running`: a turn of a session live in this CLAI; `busy`: a turn another CLAI process is running."""
+    """`running`: a turn of a session live in this Pax; `busy`: a turn another Pax process is running."""
     owner_pid: int | None = None
     """The process running a `busy` session's turn."""
     messages: int
@@ -911,7 +929,7 @@ class SessionEntry:
     openable: bool
     """Whether it opens live, as `Transcript.openable` says, so a click opens it without fetching its transcript first."""
     source: str | None = None
-    """The agent it was imported from, `Claude Code` or `Codex`; `None` for CLAI's own sessions."""
+    """The agent it was imported from, `Claude Code` or `Codex`; `None` for Pax's own sessions."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -949,12 +967,12 @@ class Transcript:
     workspace: str
     items: list[Item]
     openable: bool
-    """Whether `/resume` can switch to it: saved here, or, while CLAI follows sessions' directories, in one that exists,
-    and no other CLAI runs it."""
+    """Whether `/resume` can switch to it: saved here, or, while Pax follows sessions' directories, in one that exists,
+    and no other Pax runs it."""
     missing: bool = False
-    """Whether CLAI would follow it, but its directory is gone, as with a deleted worktree."""
+    """Whether Pax would follow it, but its directory is gone, as with a deleted worktree."""
     owner_pid: int | None = None
-    """The process ID of another CLAI running it now, when it could otherwise be opened; opening it continues in a fork."""
+    """The process ID of another Pax running it now, when it could otherwise be opened; opening it continues in a fork."""
 
 
 @dataclass(kw_only=True)
@@ -991,7 +1009,7 @@ class PluginRow:
     settings_menu: bool
     """Whether that menu is declared, so this page shows it; otherwise it opens in the terminal."""
     terminal: bool
-    """Whether this CLAI has a terminal for an undeclared menu to open in; `pax --web` has none."""
+    """Whether this Pax has a terminal for an undeclared menu to open in; `pax --web` has none."""
     form: PluginForm | None
     """Its settings while it is on, unless it declares a menu, takes none, or its model has no JSON Schema."""
     serving: bool
@@ -1118,28 +1136,20 @@ def image_id(image: BinaryContent) -> str:
 
 
 class ImageIds:
-    """The transcript IDs of a live session's images, each hashed once while the session holds the image."""
+    """The transcript IDs of a live session's images, each hashed once and forgotten once nothing holds the image."""
 
     def __init__(self) -> None:
         """Start knowing no image."""
-        self._known: dict[int, tuple[BinaryContent, str]] = {}
-        """By `id()`, which stays unique as the image is kept here with its ID."""
+        self._known: dict[int, tuple[weakref.ref[BinaryContent], str]] = {}
+        """By `id()`, which stays unique while the image lives."""
 
     def __call__(self, image: BinaryContent) -> str:
         """The ID of `image`."""
-        known = self._known.get(id(image))
+        key = id(image)
+        known = self._known.get(key)
         if known is None:
-            known = self._known[id(image)] = (image, image_id(image))
+            known = self._known[key] = (weakref.ref(image, lambda _: self._known.pop(key, None)), image_id(image))
         return known[1]
-
-    def find(self, wanted: str) -> BinaryContent | None:
-        """The image whose ID is `wanted`, of those the transcript listed and the session still holds."""
-        return next((image for image, known in self._known.values() if known == wanted), None)
-
-    def keep(self, images: Sequence[BinaryContent]) -> None:
-        """Forget every image but `images`, those the session holds now."""
-        held = {id(image) for image in images}
-        self._known = {key: known for key, known in self._known.items() if key in held}
 
 
 def user_images(part: UserPromptPart) -> list[BinaryContent]:
@@ -1181,13 +1191,13 @@ def user_item(part: UserPromptPart, *, id: str, image_ids: ImageIds | None = Non
 
 
 def history_images(messages: Sequence[ModelMessage]) -> list[BinaryContent]:
-    """Every image the prompts of a history carry."""
+    """Every image the typed prompts of a history carry, as its transcript lists them."""
     return [
         image
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, UserPromptPart)
+        if is_typed_prompt(part)
         for image in user_images(part)
     ]
 
@@ -1263,7 +1273,7 @@ def _join_tool_result(history: _HistoryEntriesContext, part: ToolReturnPart) -> 
 
 
 def _add_response_entries(history: _HistoryEntriesContext, response: ModelResponse) -> None:
-    """Add `response`'s text, thinking, and tool calls."""
+    """Add `response`'s text, thinking, and tool calls, native ones with their results."""
     for part in response.parts:
         match part:
             case TextPart() if part.content:
@@ -1272,6 +1282,10 @@ def _add_response_entries(history: _HistoryEntriesContext, response: ModelRespon
                 history.entries.append(Item(id=f'h{len(history.entries)}', kind='thinking', text=part.content))
             case ToolCallPart():
                 _add_tool_call(history, part)
+            case NativeToolCallPart():
+                _add_tool_call(history, native_call(part))
+            case NativeToolReturnPart():
+                _join_tool_result(history, native_result(part))
             case _:
                 pass
 
@@ -1291,12 +1305,19 @@ def _add_tool_call(history: _HistoryEntriesContext, part: ToolCallPart) -> None:
         history.edits[part.tool_call_id] = part
 
 
-def questions_info(request: AskUserRequest, *, asker: str | None, approval: ApprovalInfo | None = None) -> Questions:
-    """The browser's copy of an `ask_user_question` request, or of the question approving a held call."""
+def questions_info(
+    request: AskUserRequest,
+    *,
+    asker: str | None,
+    approval: ApprovalInfo | None = None,
+    needs_user_approval: bool = False,
+) -> Questions:
+    """The browser's copy of an `ask_user_question` request, or of the question asking for an approval."""
     return Questions(
         id=request.id,
         asker=asker,
         approval=approval,
+        needs_user_approval=needs_user_approval,
         questions=[
             QuestionInfo(
                 header=question.header,
@@ -1341,6 +1362,7 @@ class EventTranslator:
         ]
 
     def _translate(self, event: AgentStreamEvent) -> list[ItemMessage]:
+        event = native_stream_event(event) or event
         if isinstance(event, PartStartEvent):
             return self._start(event)
         if isinstance(event, PartDeltaEvent):

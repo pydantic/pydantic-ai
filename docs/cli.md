@@ -1,35 +1,46 @@
 ---
-description: "Chat with LLMs from your terminal using clai, the Pydantic AI command line interface, or serve your own Pydantic AI agents in a browser chat UI."
+description: "Chat with LLMs from your terminal using clai, Pydantic AI's legacy command line interface."
 ---
 
-# Command Line Interface (CLI)
+# Legacy CLI
 
-!!! warning "`clai` is deprecated"
-    `clai` is deprecated in favour of [pax](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_pax) (`pydantic-ai-pax`) and will be removed in Pydantic AI v3. It now only receives fixes, and prints a deprecation note to stderr when it starts. See [Migrating to pax](#migrating-to-pax).
+`clai` (pronounced "clay") is Pydantic AI's legacy command line interface for chatting with LLMs from
+the terminal. This page is the reference: how to install and run it, every flag, choosing a model, loading MCP
+servers from a configuration file, running a custom agent, and reusing message history.
 
-**Pydantic AI** comes with a CLI, `clai` (pronounced "clay"). You can use it to chat with various LLMs and quickly get answers, right from the command line, or spin up a uvicorn server to chat with your Pydantic AI agents from your browser.
+!!! warning "`clai` is deprecated in favour of Pax"
+    `clai` (and its `pai` alias) warns when it starts and will be removed in Pydantic AI v3. [Pax](harness/pax.md)
+    (`uv tool install pydantic-ai-pax`) runs any Pydantic AI agent or [agent spec](agent-spec.md) file with
+    `pax --agent module:agent` (`--web` for your browser), and one prompt with `pax -p "..."`.
+    [`Agent.to_cli()`](#custom-agents), which opens Pax when it is installed, and [`Agent.to_web()`](web.md) are not
+    deprecated.
 
-## Migrating to pax {#migrating-to-pax}
+## Moving to Pax {#moving-to-pax}
 
-pax is a terminal client built on [Pydantic AI Harness](harness/index.md). Install it with `uv tool install pydantic-ai-pax`, or try it with `uvx pydantic-ai-pax`.
+`clai` and `clai web` will be removed in Pydantic AI v3. Each flag and command, and its Pax equivalent:
 
-Unlike `clai`, pax is a coding agent by default: without `-a`, it loads the Harness's `coder`, which runs shell commands and reads and edits files, including ones outside the current directory. To chat with your own agent, pass it with `-a`; pax then loads no plugins for that session.
-
-| `clai` command | `pax` equivalent |
-|----------------|------------------|
-| `clai` | `pax` |
-| `clai "prompt"` | `pax -p "prompt"` |
-| `clai -m <model>` | `pax -m <model>` |
-| `clai -a module:agent` | `pax -a module:agent` |
-| `clai --mcp-config <file>` | `/mcp` without `-a`, or [MCP toolsets](mcp/client.md) on your own agent with `-a` |
-
-pax doesn't cover these `clai` features yet:
-
-- `-a` with a YAML or JSON agent spec file: `pax -a` takes only `module:variable`, so load the spec in a module with [`Agent.from_file()`][pydantic_ai.agent.Agent.from_file] and pass that.
-- `clai web`: `pax --web` drives a pax session from the browser, but can't serve an agent you pass with `-a`. Serve your agent with [`Agent.to_web()`][pydantic_ai.agent.Agent.to_web] instead: it takes `models`, `instructions`, `allowed_hosts` and `html_source`, and you choose the host when you run the app with uvicorn.
-- `--no-stream`, `-l`/`--list-models` and `-t`/`--code-theme`.
-
-[`Agent.to_cli()`][pydantic_ai.agent.AbstractAgent.to_cli], [`Agent.to_cli_sync()`][pydantic_ai.agent.AbstractAgent.to_cli_sync] and [`Agent.to_web()`][pydantic_ai.agent.Agent.to_web] are not deprecated.
+| `clai` | Pax |
+|--------|-----|
+| `prompt` | `pax "..."` or `pax -p "..."`; `pax -p -` reads stdin |
+| `-m`, `--model` | `pax -m provider:model`, or `/model` in a session |
+| `-a`, `--agent` | `pax --agent module:variable`, or an [agent spec](agent-spec.md) file |
+| `-t`, `--code-theme` | `/theme` picks a Pax palette (no Pygments themes) |
+| `--no-stream` | Not supported: Pax streams every turn; for scripting, `pax -p` prints only the answer |
+| `--mcp-config` | Not supported: add servers with `/mcp`, or put them in a repository's `.mcp.json` or `.pax/mcp_servers.json` and run `/mcp trust accept`; with `--agent`, add `-x mcp` |
+| `-l`, `--list-models` | Not supported: `/model add` lists each provider's models |
+| `--version` | `pax --version` |
+| `/exit` | `/exit` |
+| `/markdown` | Not supported |
+| `/multiline` | <kbd>Shift</kbd>+<kbd>Enter</kbd> or <kbd>Ctrl</kbd>+<kbd>J</kbd> (not on Windows) inserts a newline |
+| `/cp` | Not supported yet: select the text to copy it |
+| `/usage` | `/usage`, a row per turn and a total |
+| `/usage --json` | Not supported |
+| `clai web -a`, `--agent` | `pax --agent module:variable --web` |
+| `clai web --port` | `pax --web --port PORT` |
+| `clai web -m` | `pax -m provider:model --web` (one model) |
+| `clai web --host` | `/plugins add web pydantic_ai_pax.builtin_plugins.web '{"host": "ADDRESS"}'`: one interface's address, as `0.0.0.0` and `::` are refused. Anyone who reaches it with the token can run commands as you |
+| `clai web -t`, `-i`, repeated `-m`, `--html-source`, `--allowed-host` | Not supported |
+| `Agent.to_cli()` `prog_name`, `message_history`, `model`, `model_settings`, an active `override()` | Not supported: they keep running `clai`, and will be removed with it in v3; use `await pydantic_ai_pax.chat(agent, deps=...)` (`asyncio.run(...)` from sync code) with the model set in Pax |
 
 ## Installation
 
@@ -131,7 +142,7 @@ clai --mcp-config mcp_servers.json
 
 You can specify a custom agent using the `--agent` flag with a module path and variable name:
 
-```python {title="custom_agent.py" test="skip"}
+```python {title="custom_agent.py"}
 from pydantic_ai import Agent
 
 agent = Agent('{{ openai:medium }}', instructions='You always respond in Italian.')
@@ -150,7 +161,7 @@ The format must be `module:variable` where:
 
 Additionally, you can directly launch CLI mode from an `Agent` instance using `Agent.to_cli_sync()`:
 
-```python {title="agent_to_cli_sync.py" test="skip" hl_lines=4}
+```python {title="agent_to_cli_sync.py" test="skip - opens an interactive prompt that waits on stdin" hl_lines=4}
 from pydantic_ai import Agent
 
 agent = Agent('{{ openai:medium }}', instructions='You always respond in Italian.')
@@ -159,7 +170,7 @@ agent.to_cli_sync()
 
 You can also use the async interface with `Agent.to_cli()`:
 
-```python {title="agent_to_cli.py" test="skip" hl_lines=6}
+```python {title="agent_to_cli.py" test="skip - opens an interactive prompt that waits on stdin" hl_lines=6}
 from pydantic_ai import Agent
 
 agent = Agent('{{ openai:medium }}', instructions='You always respond in Italian.')
@@ -170,14 +181,18 @@ async def main():
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
-Both run the same chat interface as `clai`, so an agent with tools shows each call as it runs and
-marks it done when the result arrives, exactly as described under [CLI Usage](#cli-usage).
+With [Pax](harness/pax.md) installed (`pydantic-ai-pax`), both open Pax's terminal on the agent with no Pax
+plugins, code mode off (as `pax --agent` has it) and no model-generated session names. The session follows Pax's own
+behaviour (workspace trust prompt, saved sessions, `!` shell lines). `prog_name`, `message_history`, `model`,
+`model_settings` and an active `agent.override()` have no Pax equivalent, so any of them, or not having Pax, runs the
+same chat interface as `clai`: an agent with tools shows each call as it runs and marks it done
+when the result arrives, exactly as described under [CLI Usage](#cli-usage).
 
 ### Message History
 
 Both `Agent.to_cli()` and `Agent.to_cli_sync()` support a `message_history` parameter, allowing you to continue an existing conversation or provide conversation context:
 
-```python {title="agent_with_history.py" test="skip"}
+```python {title="agent_with_history.py" test="skip - opens an interactive prompt that waits on stdin"}
 from pydantic_ai import (
     Agent,
     ModelMessage,
@@ -203,63 +218,6 @@ The CLI will start with the provided conversation history, allowing the agent to
 
 ## Web Chat UI
 
-Launch a web-based chat interface by running:
-
-```bash
-clai web -m {{ openai:medium }}
-```
-
-This will start a web server (default: http://127.0.0.1:7932) with a chat interface.
-
-You can also serve an existing agent. For example, if you have an agent defined in `my_agent.py`:
-
-```python
-from pydantic_ai import Agent
-
-my_agent = Agent('{{ openai:medium }}', instructions='You are a helpful assistant.')
-```
-
-Launch the web UI:
-
-```bash
-# With a custom agent
-clai web --agent my_module:my_agent
-
-# With specific models (first is default when no --agent)
-clai web -m {{ openai:medium }} -m {{ anthropic:medium }}
-
-# With native tools
-clai web -m {{ openai:medium }} -t web_search -t code_execution
-
-# Generic agent with system instructions
-clai web -m {{ openai:medium }} -i 'You are a helpful coding assistant'
-
-# Custom agent with extra instructions for each run
-clai web --agent my_module:my_agent -i 'Always respond in Spanish'
-```
-
-!!! note "Memory Tool"
-    The [`memory`](native-tools.md#memory-tool) native tool cannot be enabled via `-t memory`. If your agent needs memory, configure the [`MemoryTool`][pydantic_ai.native_tools.MemoryTool] directly on the agent and provide it via `--agent`.
-
-### Web UI Options
-
-| Option | Description |
-|--------|-------------|
-| `--agent`, `-a` | Agent to serve in [`module:variable` format](#custom-agents) |
-| `--model`, `-m` | Models to list as options in the UI (repeatable) |
-| `--tool`, `-t` | [Native tool](native-tools.md)s to list as options in the UI (repeatable). See [available tools](web.md#native-tool-support). |
-| `--instructions`, `-i` | System instructions. When `--agent` is specified, these are additional to the agent's existing instructions. |
-| `--host` | Host to bind server (default: 127.0.0.1) |
-| `--port` | Port to bind server (default: 7932) |
-| `--html-source` | URL or file path for the chat UI HTML. |
-| `--allowed-host` | Hostname to answer to in addition to IP addresses and `localhost` (repeatable). See [Reaching the UI under a hostname](web.md#reaching-the-ui-under-a-hostname). |
-
-When using `--agent`, the agent's configured model becomes the default. CLI models (`-m`) are additional options. Without `--agent`, the first `-m` model is the default.
-
-The web chat UI can also be launched programmatically using [`Agent.to_web()`][pydantic_ai.agent.Agent.to_web], see the [Web UI documentation](web.md).
-
-Run the `web` command with `--help` to see all available options:
-
-```bash
-clai web --help
-```
+`clai web` serves Pydantic AI's browser chat UI. It and
+[`Agent.to_web()`][pydantic_ai.agent.Agent.to_web] are documented together on
+[Web Chat UI](web.md), including [the `clai web` options](web.md#clai-web).

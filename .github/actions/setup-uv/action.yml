@@ -1,0 +1,56 @@
+name: Set up uv
+description: >-
+  Run `astral-sh/setup-uv`, and run it once more when it fails. Jobs that gate the merge queue use
+  this action, so one failed download does not remove a pull request from the queue.
+
+inputs:
+  python-version:
+    description: The Python version to set `UV_PYTHON` to.
+    required: false
+    default: ""
+  enable-cache:
+    description: Whether to cache uv downloads in the GitHub Actions cache.
+    required: false
+    default: auto
+  cache-suffix:
+    description: Suffix for the cache key.
+    required: false
+    default: ""
+  save-cache:
+    description: >-
+      Whether to save the uv cache. By default only a run on `main` saves: a merge group restores
+      only `main`'s caches, and the repository's cache storage cannot hold each pull request's own
+      copies as well (https://github.com/pydantic/pydantic-ai/issues/15958). Pass `false` in a job
+      that restores another job's cache.
+    required: false
+    default: ${{ github.ref == 'refs/heads/main' }}
+
+runs:
+  using: composite
+  steps:
+    # `setup-uv` retries the request for uv's version manifest only until the response headers
+    # arrive. A body that stalls for 5 seconds fails the step without a retry, even with an exact
+    # `version` (https://github.com/pydantic/pydantic-ai/issues/15727).
+    # Both steps download the uv archive from GitHub Releases, a separate host from
+    # `releases.astral.sh`. From `releases.astral.sh` the archive can arrive very slowly for minutes
+    # without failing, and `setup-uv` puts no time limit on that download, so the step outlasts the
+    # job's `timeout-minutes` and the retry never runs
+    # (https://github.com/pydantic/pydantic-ai/issues/15866).
+    - id: first-attempt
+      continue-on-error: true
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        python-version: ${{ inputs.python-version }}
+        enable-cache: ${{ inputs.enable-cache }}
+        cache-suffix: ${{ inputs.cache-suffix }}
+        save-cache: ${{ inputs.save-cache }}
+        download-from-astral-mirror: false
+
+    - if: steps.first-attempt.outcome == 'failure'
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        python-version: ${{ inputs.python-version }}
+        enable-cache: ${{ inputs.enable-cache }}
+        cache-suffix: ${{ inputs.cache-suffix }}
+        save-cache: ${{ inputs.save-cache }}
+        download-from-astral-mirror: false

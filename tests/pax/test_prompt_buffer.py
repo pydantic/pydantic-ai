@@ -141,6 +141,31 @@ def test_empty_history_and_line_end_movement() -> None:
     assert buffer.cursor == len(buffer.text)
 
 
+def test_rows_wrap_at_word_boundaries_with_character_fallback() -> None:
+    """A word that does not fit moves whole to the next row; only overlong words split."""
+    text = 'Best pick for persistence layer in a multi-agent app'
+    rows = PromptBuffer(text=text, cursor=len(text)).rows(width=40, limit=8)
+    assert rows == ['Best pick for persistence layer in a ', 'multi-agent app\x1b[7m \x1b[27m']
+
+    overlong = PromptBuffer(text='x' * 45, cursor=45)
+    assert overlong.rows(width=40, limit=8) == ['x' * 40, 'x' * 5 + '\x1b[7m \x1b[27m']
+
+    moved = PromptBuffer(text=text, cursor=text.index('multi'))
+    assert moved.rows(width=40, limit=8)[1] == '\x1b[7mm\x1b[27multi-agent app'
+
+    # A tab is four cells: the word it would push along doesn't fit with it, so only the tab moves.
+    tabbed = PromptBuffer(text='a abcdefg\t', cursor=10).rows(width=10, limit=4)
+    assert tabbed == ['a abcdefg', '    \x1b[7m \x1b[27m']
+    assert all(visible_length(row) <= 10 for row in tabbed)
+
+    # A word that fits keeps its row when the space or the cursor's blank after it overflows.
+    assert PromptBuffer(text='one two three', cursor=13).rows(width=7, limit=4) == [
+        'one two',
+        ' three\x1b[7m \x1b[27m',
+    ]
+    assert PromptBuffer(text='one two', cursor=7).rows(width=7, limit=4) == ['one two', '\x1b[7m \x1b[27m']
+
+
 @pytest.mark.parametrize('key', ['backspace', 'ctrl-w', 'x'])
 def test_any_edit_to_recalled_history_becomes_the_restored_draft(key: str) -> None:
     buffer = PromptBuffer(history=['older', 'recalled word'])
@@ -152,6 +177,89 @@ def test_any_edit_to_recalled_history_becomes_the_restored_draft(key: str) -> No
     assert buffer.text == 'recalled word'
     buffer.edit('down')
     assert buffer.text == edited
+
+
+@pytest.mark.parametrize(
+    ('keys', 'edited'),
+    [
+        (['x'], 'recalled wordx'),
+        (['backspace'], 'recalled wor'),
+        (['ctrl-w'], 'recalled '),
+        (['ctrl-u'], ''),
+    ],
+)
+def test_editing_recalled_history_preserves_a_nonempty_draft(keys: list[str], edited: str) -> None:
+    buffer = PromptBuffer(history=['older', 'recalled word'])
+    buffer.insert('draft')
+    buffer.edit('up')
+    for key in keys:
+        buffer.edit(key)
+    assert buffer.text == edited
+    buffer.edit('down')
+    assert buffer.text == 'draft'
+    buffer.undo()
+    assert buffer.text == edited and buffer.history_index is None
+    buffer.redo()
+    assert buffer.text == 'draft' and buffer.history_index is None
+
+
+def test_edits_remain_undoable_across_multiple_recalled_entries() -> None:
+    buffer = PromptBuffer(history=['first', 'second', 'third'])
+    buffer.insert('draft')
+    for key in ('up', 'x', 'up', 'y', 'up', 'down', 'down', 'down'):
+        buffer.edit(key)
+    assert buffer.text == 'draft'
+    buffer.undo()
+    assert buffer.text == 'secondy'
+    buffer.undo()
+    assert buffer.text == 'second'
+    buffer.undo()
+    assert buffer.text == 'thirdx'
+    buffer.redo()
+    assert buffer.text == 'second'
+    buffer.redo()
+    assert buffer.text == 'secondy'
+    buffer.redo()
+    assert buffer.text == 'draft'
+    assert buffer.history == ['first', 'second', 'third']
+
+
+def test_editing_the_restored_draft_starts_a_fresh_walk() -> None:
+    buffer = PromptBuffer(history=['history'])
+    buffer.insert('draft')
+    for key in ('up', 'x', 'down', '!'):
+        buffer.edit(key)
+    assert buffer.text == 'draft!'
+    assert buffer.history_index is None
+    for key in ('up', 'backspace', 'down'):
+        buffer.edit(key)
+    assert buffer.text == 'draft!'
+
+
+@pytest.mark.parametrize('draft', ['', 'draft'])
+@pytest.mark.parametrize('keys', [('delete',), ('ctrl-k',), ('home', 'backspace'), ('home', 'ctrl-u')])
+def test_noop_deletions_keep_the_recall_walk(draft: str, keys: tuple[str, ...]) -> None:
+    buffer = PromptBuffer(history=['history'])
+    buffer.insert(draft)
+    buffer.edit('up')
+    for key in keys:
+        buffer.edit(key)
+    assert buffer.recall_offset == -1
+    buffer.edit('down')
+    assert buffer.text == draft
+
+
+def test_undo_ends_an_edited_walk_and_fresh_walks_ignore_saved_drafts() -> None:
+    buffer = PromptBuffer(history=['history'])
+    buffer.insert('draft')
+    for key in ('up', 'x', 'ctrl-z'):
+        buffer.edit(key)
+    assert buffer.text == 'history' and buffer.history_index is None
+    buffer.edit('ctrl-u')
+    for key in ('up', 'x', 'up', 'down'):
+        buffer.edit(key)
+    assert buffer.text == 'historyx'
+    assert buffer.saved_draft == 'historyx'
 
 
 def test_history_control_bytes_are_not_terminal_instructions() -> None:
@@ -348,3 +456,12 @@ def test_a_history_walk_after_an_empty_undo_can_still_be_undone() -> None:
     assert buffer.text == 'older'
     buffer.undo()
     assert buffer.text == 'kept'
+
+
+def test_rows_keep_unpainted_end_and_cursor_newline_structure() -> None:
+    """The trailing blank only paints under the cursor, and a newline under it still ends its row."""
+    away = PromptBuffer(text='one abcdef', cursor=0)
+    assert away.rows(width=10, limit=1) == ['\x1b[7mo\x1b[27mne abcdef']
+
+    on_newline = PromptBuffer(text='ab\ncd', cursor=2)
+    assert on_newline.rows(width=10, limit=4) == ['ab\x1b[7m \x1b[27m', 'cd']

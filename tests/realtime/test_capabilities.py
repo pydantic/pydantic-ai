@@ -12,23 +12,31 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import contextvars
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Sequence
+import warnings
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+import anyio
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai._deferred_capabilities import LoadCapabilityCallPart, LoadCapabilityReturnPart
 from pydantic_ai._instrumentation import get_instructions
 from pydantic_ai.capabilities import (
     BatchModelRequests,
+    Capability,
     CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
     Hooks,
     Instrumentation,
+    ModelInstructions,
     NativeTool,
     PrefixTools,
     ProcessEventStream,
+    ProcessHistory,
     WebSearch,
     WrapperCapability,
 )
@@ -56,7 +64,9 @@ from pydantic_ai.messages import (
     PartStartEvent,
     SpeechPart,
     SpeechPartDelta,
+    SystemPromptPart,
     TextPart,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
@@ -82,13 +92,24 @@ from pydantic_ai.realtime.codec import (
     RealtimeInput,
     ResponseDone,
     ToolCall,
+    ToolResult,
+    UpdateTools,
+    merge_realtime_profile,
 )
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import RunContext, Tool, ToolDefinition
+from pydantic_ai.settings import ModelSettings, ToolOrOutput
+from pydantic_ai.tools import RunContext, Tool, ToolDefinition, ToolUIVisibility
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
+from ..conftest import tool_part_stamps
 from ..realtime_connections import InferredConnection
+from .test_session import (
+    FakeRealtimeConnection,
+    FakeRealtimeModel,
+    _profile,  # pyright: ignore[reportPrivateUsage]
+)
 
 
 class _Connection(InferredConnection):
@@ -123,6 +144,7 @@ class _RecordingModel(RealtimeModel):
         self.tools: list[ToolDefinition] | None = None
         self.native_tools: list[AbstractNativeTool] | None = None
         self.model_settings: RealtimeModelSettings | None = None
+        self.messages: list[ModelMessage] | None = None
 
     @property
     def model_name(self) -> str:
@@ -152,6 +174,7 @@ class _RecordingModel(RealtimeModel):
         model_request_parameters: ModelRequestParameters,
     ) -> AsyncGenerator[RealtimeConnection]:
         self.instructions = get_instructions(messages)
+        self.messages = list(messages)
         self.tools = model_request_parameters.function_tools
         self.native_tools = model_request_parameters.native_tools
         self.model_settings = model_settings
@@ -221,6 +244,31 @@ async def test_root_capability_override_reaches_session() -> None:
     assert 'from override' in model.instructions
 
 
+async def test_capabilities_override_reaches_session() -> None:
+    """`override(capabilities=...)` replaces the root capability for a realtime session, like `iter`, and stacks onto
+    the agent's own capabilities when they're listed beside the addition."""
+
+    class ConfiguredCap(AbstractCapability[object]):
+        def get_instructions(self) -> str:
+            return 'configured'
+
+    class AddedCap(AbstractCapability[object]):
+        def get_instructions(self) -> str:
+            return 'added'
+
+    agent = Agent(instructions='Be helpful.', capabilities=[ConfiguredCap()])
+
+    replaced = _RecordingModel()
+    with agent.override(capabilities=[AddedCap()]):
+        await _drain(agent, replaced)
+    stacked = _RecordingModel()
+    with agent.override(capabilities=[*agent.root_capability.capabilities, AddedCap()]):
+        await _drain(agent, stacked)
+
+    assert replaced.instructions == 'Be helpful.\n\nadded'
+    assert stacked.instructions == 'Be helpful.\n\nconfigured\n\nadded'
+
+
 async def test_regular_settings_do_not_reach_session() -> None:
     """Regular agent and capability settings do not leak into realtime settings."""
 
@@ -260,12 +308,60 @@ async def test_capability_toolset_reaches_session() -> None:
     assert any(t.name == 'greet' for t in model.tools)
 
 
+async def test_session_stamps_tool_parts_like_a_run() -> None:
+    """A session stamps each tool call and return with the tool's `ui_visibility`, as a standard run does.
+
+    The parity test the realtime rules ask for: a UI adapter's `dump_messages` reads these stamps, so a session's
+    history has to carry the ones a run's would.
+    """
+    visibilities: dict[str, ToolUIVisibility | None] = {
+        'private_tool': 'private',
+        'redacted_tool': 'redacted',
+        'unset_tool': None,
+    }
+    names = list(visibilities)
+
+    def tool() -> str:
+        return 'result'
+
+    agent = Agent(
+        tools=[Tool(tool, name=name, ui_visibility=ui_visibility) for name, ui_visibility in visibilities.items()]
+    )
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(name, {}, tool_call_id=f'tc_{name}') for name in names])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    run = await agent.run('Hi', model=FunctionModel(answer))
+    model = _RecordingModel(
+        connection_events=[
+            *(ToolCall(tool_call_id=f'tc_{name}', tool_name=name, args='{}') for name in names),
+            ResponseDone(),
+        ]
+    )
+    async with agent.realtime(model).session() as session:
+        async for _ in session:  # pragma: no branch
+            pass
+
+    assert sorted(tool_part_stamps(session.all_messages())) == sorted(tool_part_stamps(run.all_messages()))
+    assert sorted(tool_part_stamps(run.all_messages())) == [
+        ('tool-call', 'private_tool', 'private'),
+        ('tool-call', 'redacted_tool', 'redacted'),
+        ('tool-call', 'unset_tool', None),
+        ('tool-return', 'private_tool', 'private'),
+        ('tool-return', 'redacted_tool', 'redacted'),
+        ('tool-return', 'unset_tool', None),
+    ]
+
+
 @pytest.mark.parametrize('contribution', ['tools', 'native_tools'])
 async def test_deferred_capability_with_tools_raises_before_connect(contribution: str) -> None:
-    """A deferred capability whose loading would have to reveal tools fails at session open.
+    """A deferred capability whose loading would have to reveal tools fails at session open on a model that can't take them.
 
-    A session's tools are fixed when the connection opens, so a mid-session load could never make
-    them available — silently loading less than promised is worse than the up-front error.
+    The model keeps the tools the session opened with, so a mid-session load could never make them
+    available, and silently loading less than promised is worse than the up-front error. No model
+    turns on a native tool mid-session.
     """
     toolset = FunctionToolset[None]()
 
@@ -288,7 +384,11 @@ async def test_deferred_capability_with_tools_raises_before_connect(contribution
 
     with pytest.raises(
         UserError,
-        match=r"Realtime sessions cannot reveal tools mid-session.*'deferred'",
+        match=(
+            r"Realtime sessions cannot turn on native tools mid-session.*'deferred'"
+            if contribution == 'native_tools'
+            else r"The 'gpt-realtime' realtime model keeps the tools a session opened with.*'deferred'"
+        ),
     ):
         await _drain(agent, model, capabilities=[DeferredCap()])
 
@@ -419,6 +519,426 @@ async def test_seeded_history_keeps_a_loaded_capabilitys_instructions() -> None:
     model = _RecordingModel()
     await _drain(Agent(instructions='Be helpful.'), model, message_history=history)
     assert model.instructions == 'Be helpful.'
+
+
+_REDACTED = ModelRequest(parts=[UserPromptPart('[redacted]')])
+
+
+def _redact_secret(messages: list[ModelMessage]) -> list[ModelMessage]:
+    return [_REDACTED if 'secret' in str(message.parts) else message for message in messages]
+
+
+_SECRET_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart('My code is secret-42.')]),
+    ModelResponse(parts=[TextPart('Noted.')]),
+]
+
+
+async def test_process_history_transforms_seeded_history() -> None:
+    """`ProcessHistory` runs once over `message_history` before it seeds the session, after `before_run`.
+
+    A redaction a standard run applies before every model request must not be skipped when the same
+    history seeds a session, so the provider is seeded with, and the session records, the processed history.
+    """
+    calls: list[str] = []
+
+    class BeforeRun(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            calls.append('before_run')
+
+    def redact(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        calls.append('process_history')
+        assert ctx.model is model
+        return _redact_secret(messages)
+
+    model = _RecordingModel()
+    agent = Agent(capabilities=[BeforeRun(), ProcessHistory(redact)], deps_type=type(None))
+    redacted = _redact_secret(_SECRET_HISTORY)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        async with agent.realtime(model, message_history=_SECRET_HISTORY).session() as session:
+            async for _ in session:
+                pass
+
+    assert calls == ['before_run', 'process_history']
+    assert model.messages is not None
+    assert model.messages[:2] == redacted
+    assert 'secret' not in str(model.messages)
+    assert session.all_messages()[:2] == redacted
+    assert session.new_messages() == session.all_messages()[2:]
+
+
+async def test_run_hook_history_edits_reach_the_seed() -> None:
+    """What a `for_run` hook removes from `ctx.messages` isn't seeded, as in `iter()`.
+
+    `ProcessHistory` then runs over the edited history, so the edit also stays out of `all_messages()` and the
+    reconnect replay.
+    """
+
+    class DropFirst(AbstractCapability[None]):
+        async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+            del ctx.messages[0]
+            return self
+
+    def keep(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages
+
+    model = _RecordingModel()
+    agent = Agent(capabilities=[DropFirst(), ProcessHistory(keep)], deps_type=type(None))
+    async with agent.realtime(model, message_history=_SECRET_HISTORY).session() as session:
+        async for _ in session:
+            pass
+        replayed = session._replayable_messages()  # pyright: ignore[reportPrivateUsage]
+
+    assert model.messages is not None
+    assert model.messages[:1] == _SECRET_HISTORY[1:]
+    assert 'secret' not in str(model.messages)
+    assert session.all_messages()[:1] == _SECRET_HISTORY[1:]
+    assert 'secret' not in str(session.all_messages())
+    assert 'secret' not in str(replayed)
+
+
+async def test_process_history_sees_reevaluated_dynamic_system_prompts() -> None:
+    """Seeded dynamic system prompts are re-evaluated before the processors run, as in a standard run.
+
+    So a processor that redacts what a dynamic system prompt injects also redacts its current content, and a
+    processor that empties the history doesn't make the session add the agent's fresh system prompts.
+    """
+    agent = Agent(deps_type=type(None))
+
+    @agent.system_prompt(dynamic=True)
+    def account() -> str:
+        return 'Account secret-99.'
+
+    @agent.system_prompt
+    def fresh() -> str:
+        return 'Fresh system prompt.'  # pragma: no cover
+
+    seeded: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('Account secret-00.', dynamic_ref=account.__qualname__)]),
+        ModelResponse(parts=[TextPart('Noted.')]),
+    ]
+    seen: list[str] = []
+
+    def mask(messages: list[ModelMessage]) -> list[ModelMessage]:
+        seen.append(str(messages[0].parts))
+        return [
+            ModelRequest(parts=[replace(part, content='Account [masked].') for part in message.parts])
+            if isinstance(message, ModelRequest)
+            else message
+            for message in messages
+        ]
+
+    model = _RecordingModel()
+    await _drain(agent, model, capabilities=[ProcessHistory(mask)], message_history=seeded)
+    assert 'secret-99' in seen[0]
+    assert model.messages is not None
+    assert 'secret' not in str(model.messages)
+
+    model = _RecordingModel()
+    await _drain(agent, model, capabilities=[ProcessHistory(lambda messages: [])], message_history=seeded)
+    assert model.messages is not None
+    assert 'Fresh system prompt.' not in str(model.messages)
+
+    # A processor reading `ctx.messages` rather than its argument sees the re-evaluated prompt too.
+    from_ctx: list[str] = []
+
+    def read_ctx(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        from_ctx.append(str(ctx.messages[0].parts))
+        return messages
+
+    await _drain(agent, _RecordingModel(), capabilities=[ProcessHistory(read_ctx)], message_history=seeded)
+    assert 'secret-99' in from_ctx[0]
+
+
+async def test_process_history_skipped_without_seeded_history() -> None:
+    """With nothing to seed, there's nothing for the processors to transform."""
+
+    def fail(messages: list[ModelMessage]) -> list[ModelMessage]:
+        raise AssertionError('not called')  # pragma: no cover
+
+    await _drain(Agent(capabilities=[ProcessHistory(fail)]), _RecordingModel())
+
+
+async def test_process_history_seeding_follows_capability_tree() -> None:
+    """Processors run in application order through wrappers, and a deferred one only once it's loaded."""
+
+    def append(marker: str) -> Callable[[list[ModelMessage]], list[ModelMessage]]:
+        def processor(messages: list[ModelMessage]) -> list[ModelMessage]:
+            return [*messages, markers[marker]]
+
+        return processor
+
+    markers = {marker: ModelRequest(parts=[UserPromptPart(marker)]) for marker in ('first', 'wrapped', 'deferred')}
+
+    model = _RecordingModel()
+    capabilities: list[AbstractCapability[None]] = [
+        ProcessHistory(append('first')),
+        WrapperCapability(wrapped=ProcessHistory(append('wrapped'))),
+        ProcessHistory(append('deferred'), id='deferred_processor', defer_loading=True),
+    ]
+    await _drain(Agent(capabilities=capabilities, deps_type=type(None)), model, message_history=_SECRET_HISTORY)
+    assert model.messages is not None
+    assert model.messages[:4] == [
+        *_SECRET_HISTORY,
+        markers['first'],
+        markers['wrapped'],
+    ]
+    assert markers['deferred'] not in model.messages
+
+
+async def test_process_history_seeding_runs_a_deferred_processor_the_seed_loaded() -> None:
+    """A deferred processor runs over the seed once the seeded history loaded it, as its other hooks would."""
+
+    def processor(marker: str) -> ProcessHistory[None]:
+        def append(messages: list[ModelMessage]) -> list[ModelMessage]:
+            return [*messages, ModelRequest(parts=[UserPromptPart(marker)])]
+
+        return ProcessHistory(append, id='deferred_processor', defer_loading=True)
+
+    def load_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'deferred_processor'})])
+        return ModelResponse(parts=[TextPart('Loaded.')])
+
+    loading = Agent(FunctionModel(load_then_answer), deps_type=type(None), capabilities=[processor('loading run')])
+    seed = (await loading.run('Hi.')).all_messages()
+
+    model = _RecordingModel()
+    await _drain(Agent(capabilities=[processor('session')], deps_type=type(None)), model, message_history=seed)
+    assert model.messages is not None
+    assert [
+        part.content
+        for message in model.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and part.content == 'session'
+    ] == ['session']
+
+
+async def test_loaded_capability_instructions_follow_processed_history() -> None:
+    """The instructions of a capability the seeded history loaded are read from the processed history.
+
+    A processor that drops the turn which loaded the capability drops its instructions too, as the model
+    in a standard run wouldn't see them either.
+    """
+
+    class Pirate(AbstractCapability[None]):
+        id = 'pirate'
+        defer_loading = True
+
+        def get_description(self) -> str:
+            return 'Talk like a pirate.'
+
+        def get_instructions(self) -> str | None:
+            return 'Speak like a pirate at all times.'
+
+    def load_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'pirate'})])
+        return ModelResponse(parts=[TextPart('Arr.')])
+
+    result = await Agent(FunctionModel(load_then_answer), deps_type=type(None), capabilities=[Pirate()]).run('Hello.')
+
+    def keep_first(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[:1]
+
+    model = _RecordingModel()
+    agent = Agent(instructions='Be helpful.', capabilities=[ProcessHistory(keep_first)])
+    await _drain(agent, model, capabilities=[Pirate()], message_history=result.all_messages())
+    assert model.instructions is not None
+    assert 'Speak like a pirate' not in model.instructions
+
+
+async def test_cancelled_session_new_messages_follow_processed_history() -> None:
+    """`RunCancelled.new_messages()` starts after the processed history the session was seeded with."""
+
+    class CancelAfterRun(AbstractCapability[None]):
+        async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+            ctx.cancel()
+            await asyncio.sleep(0)
+            return result  # pragma: no cover
+
+    def drop_first(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[1:]
+
+    agent = Agent(capabilities=[ProcessHistory(drop_first), CancelAfterRun()], deps_type=type(None))
+    model = _RecordingModel(connection_events=[OutputTranscript(text='answer', is_final=True), ResponseDone()])
+    sessions: list[RealtimeSession] = []
+    with pytest.raises(RunCancelled) as exc_info:
+        async with agent.realtime(model, message_history=_SECRET_HISTORY).session() as session:
+            sessions.append(session)
+            async for _ in session:
+                pass
+
+    assert exc_info.value.all_messages()[:1] == _SECRET_HISTORY[1:]
+    new_messages = exc_info.value.new_messages()
+    assert new_messages == exc_info.value.all_messages()[1:]
+    assert new_messages == sessions[0].new_messages() != []
+
+
+async def test_session_cancelled_while_connecting_hands_back_the_processed_seed() -> None:
+    """A cancellation during the connect handshake, before the session exists, carries the processed seed.
+
+    A unit test because the cancellation happens before any provider exchange there would be to record.
+    """
+    contexts: list[RunContext[None]] = []
+
+    class RetainContext(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            contexts.append(ctx)
+
+    class CancelWhileConnecting(_RecordingModel):
+        @asynccontextmanager
+        async def connect(
+            self,
+            *,
+            messages: Sequence[ModelMessage],
+            model_settings: RealtimeModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> AsyncGenerator[RealtimeConnection]:
+            contexts[0].cancel()
+            await asyncio.sleep(0)
+            raise AssertionError('unreachable')  # pragma: no cover
+            yield  # pragma: no cover
+
+    def drop_first(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[1:]
+
+    agent = Agent(capabilities=[ProcessHistory(drop_first), RetainContext()], deps_type=type(None))
+    model = CancelWhileConnecting()
+    with pytest.raises(RunCancelled) as exc_info:
+        async with agent.realtime(model, message_history=_SECRET_HISTORY).session():
+            pass  # pragma: no cover
+
+    assert exc_info.value.all_messages() == _SECRET_HISTORY[1:]
+    assert exc_info.value.new_messages() == []
+
+
+async def test_processors_get_the_previous_result_but_ctx_messages_only_after_all_ran() -> None:
+    """Each seed processor gets the previous one's result; `ctx.messages` is written back once, after the last.
+
+    A deliberate difference from a standard run, which writes back after each capability's processor (documented in
+    the realtime capabilities guide).
+    """
+    seen: list[tuple[int, int]] = []
+
+    def drop_first(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[1:]
+
+    def record(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        seen.append((len(messages), len(ctx.messages)))
+        return messages
+
+    agent = Agent(capabilities=[ProcessHistory(drop_first), ProcessHistory(record)], deps_type=type(None))
+    async with agent.realtime(_RecordingModel(), message_history=_SECRET_HISTORY).session() as session:
+        assert session.all_messages()[: len(_SECRET_HISTORY) - 1] == _SECRET_HISTORY[1:]
+
+    assert seen == [(len(_SECRET_HISTORY) - 1, len(_SECRET_HISTORY))]
+
+
+_CONNECT_AMBIENT: contextvars.ContextVar[str] = contextvars.ContextVar('process_history_ambient', default='unset')
+
+
+async def test_process_history_hook_changes_the_seed() -> None:
+    """A `process_history` hook runs once over the seed, inside `wrap_run` and after `before_run`.
+
+    What it returns is what the provider is seeded with, what the session records as its history's start, and what a
+    reconnect replays.
+    """
+    calls: list[str] = []
+    hooks = Hooks[None]()
+    trimmed = _SECRET_HISTORY[1:]
+
+    @hooks.on.run
+    async def wrap_run(ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        token = _CONNECT_AMBIENT.set('in wrap_run')
+        try:
+            return await handler()
+        finally:
+            _CONNECT_AMBIENT.reset(token)
+
+    @hooks.on.before_run
+    async def before_run(ctx: RunContext[None]) -> None:
+        calls.append('before_run')
+
+    @hooks.on.process_history
+    async def trim(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        calls.append(f'process_history: {_CONNECT_AMBIENT.get()}')
+        assert ctx.realtime_session is None
+        assert ctx.model is model
+        assert messages == _SECRET_HISTORY
+        return messages[1:]
+
+    model = _RecordingModel()
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        async with (
+            Agent(capabilities=[hooks], deps_type=type(None))
+            .realtime(model, message_history=_SECRET_HISTORY)
+            .session() as session
+        ):
+            async for _ in session:
+                pass
+            replayed = session._replayable_messages()  # pyright: ignore[reportPrivateUsage]
+
+    assert calls == ['before_run', 'process_history: in wrap_run']
+    assert model.messages is not None
+    assert model.messages[:1] == trimmed
+    assert 'secret' not in str(model.messages)
+    assert session.all_messages()[:1] == trimmed
+    assert session.new_messages() == session.all_messages()[1:]
+    assert replayed[:1] == trimmed
+
+
+class _NonSeedingModel(_RecordingModel):
+    @property
+    def profile(self) -> RealtimeModelProfile:
+        profile = super().profile
+        profile['supports_session_seeding'] = False
+        return profile
+
+
+async def test_seeding_support_is_checked_against_the_processed_seed() -> None:
+    """A model that can't be seeded is refused the history the processors leave, not the history the session got."""
+
+    def drop_all(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return []
+
+    model = _NonSeedingModel()
+    agent = Agent(capabilities=[ProcessHistory(drop_all)], deps_type=type(None))
+    await _drain(agent, model, message_history=_SECRET_HISTORY)
+    assert model.messages is not None
+    assert 'secret' not in str(model.messages)
+
+    def keep(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages
+
+    agent = Agent(capabilities=[ProcessHistory(keep)], deps_type=type(None))
+    with pytest.raises(UserError, match='does not support seeding a session'):
+        await _drain(agent, _NonSeedingModel(), message_history=_SECRET_HISTORY)
+
+
+async def test_process_history_error_goes_through_on_run_error() -> None:
+    """A raising processor stops the session from connecting, and the error reaches `on_run_error`."""
+    errors: list[BaseException] = []
+    hooks = Hooks[None]()
+
+    @hooks.on.process_history
+    async def fail(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        raise RuntimeError('seed rejected')
+
+    @hooks.on.run_error
+    async def record(ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[Any]:
+        errors.append(error)
+        raise error
+
+    model = _RecordingModel()
+    with pytest.raises(RuntimeError, match='seed rejected'):
+        await _drain(Agent(capabilities=[hooks], deps_type=type(None)), model, message_history=_SECRET_HISTORY)
+    assert [str(error) for error in errors] == ['seed rejected']
+    assert model.messages is None
 
 
 async def test_capability_native_tool_survives_native_tools_override() -> None:
@@ -685,6 +1205,32 @@ async def test_on_run_error_recovers_connect_failure() -> None:
 
     assert session.result is not None
     assert session.result.output == 'recovered before connecting'
+
+
+async def test_session_recovered_after_processing_keeps_the_processed_seed() -> None:
+    """A session recovered from a failed connect records the processed seed, not what the processors removed."""
+
+    class _FailingConnectModel(_RecordingModel):
+        @asynccontextmanager
+        async def connect(
+            self,
+            *,
+            messages: Sequence[ModelMessage],
+            model_settings: RealtimeModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> AsyncGenerator[RealtimeConnection]:
+            raise RuntimeError('connect failed')
+            yield  # pragma: no cover
+
+    class RecoveryCapability(AbstractCapability[None]):
+        async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[str]:
+            return AgentRunResult(output='recovered')
+
+    agent = Agent(capabilities=[ProcessHistory(_redact_secret), RecoveryCapability()], deps_type=type(None))
+    async with agent.realtime(_FailingConnectModel(), message_history=_SECRET_HISTORY).session() as session:
+        pass
+
+    assert session.all_messages() == [_REDACTED, _SECRET_HISTORY[1]]
 
 
 async def test_on_run_error_recovers_toolset_enter_failure() -> None:
@@ -1253,8 +1799,8 @@ async def test_external_cancellation_keeps_its_type_and_settles_history() -> Non
 async def test_agent_realtime_session_rejects_a_deferred_tool(
     registered_with: Literal['tool_plain', 'toolset'],
 ) -> None:
-    # A `defer_loading=True` tool is hidden until tool search reveals it, which a session whose tools
-    # are fixed at connect can never do. Advertising it silently would hand the model a `search_tools`
+    # A `defer_loading=True` tool is hidden until tool search reveals it, which a session on a model that
+    # keeps the tools it opened with can never do. Advertising it silently would hand the model a `search_tools`
     # affordance that finds the tool and then can't have it — a dead end — so the session refuses to
     # open, exactly as it does for a deferred *capability* that contributes tools. The guard fires
     # before any dial, so no provider is involved. A `Tool` in a `FunctionToolset(defer_loading=True)`
@@ -1270,7 +1816,7 @@ async def test_agent_realtime_session_rejects_a_deferred_tool(
 
     with pytest.raises(
         UserError,
-        match=r'cannot reveal tools mid-session.*`defer_loading=True`.*"?\'withheld_tool\'"?',
+        match=r"keeps the tools a session opened with, so tools with `defer_loading=True` are not supported.*'withheld_tool'",
     ):
         async with agent.realtime(_RecordingModel()).session():
             pass  # pragma: no cover
@@ -1281,14 +1827,7 @@ async def test_session_tool_reveal_is_a_no_op_like_a_standard_run() -> None:
 
     The graph rejects only a name owned by an unloaded capability and treats every other name — a
     typo, an already-visible tool — as a no-op (see `_reject_unloaded_capability_reveals`, and
-    `ToolAvailabilityDeltaPart`'s "silent no-op by design"). A session used to raise on *any* reveal,
-    which was both harsher than the graph and harsher than it needed to be: a session refuses
-    `defer_loading=True` tools and tool-contributing deferred capabilities when it opens, so it holds
-    nothing a reveal could have surfaced and nothing is lost by dropping the request.
-
-    That also makes the unloaded-capability branch unreachable from a session — the capabilities that
-    own hidden tools are exactly the ones a session refuses at connect — so it is covered on the graph
-    side rather than here.
+    `ToolAvailabilityDeltaPart`'s "silent no-op by design").
     """
     agent = Agent()
 
@@ -1309,6 +1848,529 @@ async def test_session_tool_reveal_is_a_no_op_like_a_standard_run() -> None:
     assert isinstance(result.part, ToolReturnPart)
     assert result.part.content == 'done'
     assert result.part.outcome == 'success'
+
+
+# --- Tools revealed mid-session --------------------------------------------------------------
+#
+# Loading a deferred capability, a `search_tools` match, or `ToolReturn.tools` shows the model new tools
+# mid-session on a model whose profile sets `supports_tool_updates`, relaxing the rejections above.
+
+
+_UPDATES = merge_realtime_profile(_profile(), RealtimeModelProfile(supports_tool_updates=True))
+_NO_UPDATES = merge_realtime_profile(_profile(), RealtimeModelProfile(supports_tool_updates=False))
+
+
+class _ScriptedConnection(FakeRealtimeConnection):
+    """A connection whose events the test pushes as the conversation goes, the way a provider answers what it's sent."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self._queue: asyncio.Queue[RealtimeCodecEvent] = asyncio.Queue()
+
+    def push(self, *events: RealtimeCodecEvent) -> None:
+        for event in events:
+            self._queue.put_nowait(event)
+
+    async def codec_events(self) -> AsyncIterator[RealtimeCodecEvent]:
+        while True:
+            yield await self._queue.get()
+
+
+def _call(tool_name: str, args: str = '{}', *, call_id: str) -> list[RealtimeCodecEvent]:
+    return [ToolCall(tool_call_id=call_id, tool_name=tool_name, args=args), ResponseDone()]
+
+
+_ANSWER: list[RealtimeCodecEvent] = [OutputTranscript(text='Done.', is_final=True), ResponseDone()]
+
+
+async def _converse(
+    session: RealtimeSession, connection: _ScriptedConnection, turns: Sequence[list[RealtimeCodecEvent]]
+) -> list[RealtimeEvent]:
+    """Push each turn once the tool results of the one before are in, and stop after the last turn completes."""
+    pending = list(turns)
+    connection.push(*pending.pop(0))
+    events: list[RealtimeEvent] = []
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async for event in session:  # pragma: no branch
+            events.append(event)
+            if isinstance(event, FunctionToolResultEvent) and pending:
+                connection.push(*pending.pop(0))
+            elif isinstance(event, RealtimeTurnCompleteEvent) and not pending:
+                break
+    return events
+
+
+def _forecast_capability() -> Capability[None]:
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    async def get_forecast(city: str) -> str:
+        """Look up the weather forecast for a city."""
+        return f'Sunny in {city}.'
+
+    return Capability(id='weather', description='Weather forecasts.', toolsets=[toolset], defer_loading=True)
+
+
+def _sent_groups(connection: FakeRealtimeConnection) -> list[type]:
+    return [type(content) for content in connection.sent]
+
+
+async def test_loading_a_capability_reveals_its_tools() -> None:
+    """The capability's tools go out ahead of the load's result, in the same send, and the model can call them."""
+    connection = _ScriptedConnection()
+    model = FakeRealtimeModel(connection, profile=_UPDATES)
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_forecast_capability()])
+
+    async with agent.realtime(model).session() as session:
+        events = await _converse(
+            session,
+            connection,
+            [
+                _call('load_capability', '{"id": "weather"}', call_id='load'),
+                _call('get_forecast', '{"city": "Paris"}', call_id='forecast'),
+                _ANSWER,
+            ],
+        )
+
+    assert model.last_tools is not None
+    assert [tool.name for tool in model.last_tools] == ['load_capability']
+    update, load_result, forecast_result = connection.sent
+    assert isinstance(update, UpdateTools)
+    assert [tool.name for tool in update.tools] == ['load_capability', 'get_forecast']
+    assert isinstance(load_result, ToolResult) and load_result.tool_call_id == 'load'
+    assert isinstance(forecast_result, ToolResult) and forecast_result.output == 'Sunny in Paris.'
+    results = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
+    assert [part.outcome for part in results] == ['success', 'success']
+
+    messages = session.all_messages()
+    load_call = messages[0].parts[0]
+    assert isinstance(load_call, LoadCapabilityCallPart)
+    assert load_call.capability_id == 'weather'
+    load_request = messages[1]
+    assert isinstance(load_request, ModelRequest)
+    assert isinstance(load_request.parts[0], LoadCapabilityReturnPart)
+    assert load_request.parts[1] == ToolAvailabilityDeltaPart(tools_added=['get_forecast'], tool_call_id='load')
+
+
+async def test_a_processor_that_drops_the_load_unloads_the_capabilitys_tools() -> None:
+    """A processor that drops the turn which loaded a capability leaves it unloaded: no tools, no instructions, no calls.
+
+    As in a standard run, what's loaded follows the processed history, not the raw seed.
+    """
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    async def get_forecast(city: str) -> str:  # pragma: no cover
+        """Look up the weather forecast for a city."""
+        return f'Sunny in {city}.'
+
+    class Weather(AbstractCapability[None]):
+        id = 'weather'
+        defer_loading = True
+
+        def get_description(self) -> str:
+            return 'Weather forecasts.'
+
+        def get_toolset(self) -> FunctionToolset[None]:
+            return toolset
+
+        def get_instructions(self) -> str | None:
+            return 'Always quote temperatures in Celsius.'
+
+    def load_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'weather'})])
+        return ModelResponse(parts=[TextPart('Loaded.')])
+
+    history = (
+        await Agent(FunctionModel(load_then_answer), deps_type=type(None), capabilities=[Weather()]).run('Hi.')
+    ).all_messages()
+
+    def keep_first(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[:1]
+
+    connection = _ScriptedConnection()
+    model = FakeRealtimeModel(connection, profile=_UPDATES)
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[Weather(), ProcessHistory(keep_first)])
+    async with agent.realtime(model, message_history=history).session() as session:
+        events = await _converse(
+            session, connection, [_call('get_forecast', '{"city": "Oslo"}', call_id='forecast'), _ANSWER]
+        )
+
+    assert model.last_tools is not None
+    assert [tool.name for tool in model.last_tools] == ['load_capability']
+    assert model.last_instructions is not None
+    assert 'Celsius' not in model.last_instructions
+    (result,) = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
+    assert result.content != 'Sunny in Oslo.'
+
+
+@pytest.mark.parametrize('drop_the_load', [False, True])
+async def test_on_a_model_without_updates_a_processor_that_drops_the_load_refuses_the_session(
+    drop_the_load: bool,
+) -> None:
+    """On a model that keeps the tools it opened with, only a load the processed seed still shows exempts the capability.
+
+    The other side of `test_a_processor_that_drops_the_load_unloads_the_capabilitys_tools`: there the dropped load leaves
+    the capability's tools out; here, where tools can't arrive mid-session, it refuses to open, as for any deferred
+    capability that contributes tools.
+    """
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    async def get_forecast(city: str) -> str:  # pragma: no cover
+        """Look up the weather forecast for a city."""
+        return f'Sunny in {city}.'
+
+    class Weather(AbstractCapability[None]):
+        id = 'weather'
+        defer_loading = True
+
+        def get_description(self) -> str:
+            return 'Weather forecasts.'
+
+        def get_toolset(self) -> FunctionToolset[None]:
+            return toolset
+
+    def load_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'weather'})])
+        return ModelResponse(parts=[TextPart('Loaded.')])
+
+    history = (
+        await Agent(FunctionModel(load_then_answer), deps_type=type(None), capabilities=[Weather()]).run('Hi.')
+    ).all_messages()
+
+    def keep_first(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[:1]
+
+    capabilities: list[AbstractCapability[None]] = [Weather()]
+    if drop_the_load:
+        capabilities.append(ProcessHistory(keep_first))
+    model = FakeRealtimeModel(FakeRealtimeConnection([]), profile=_NO_UPDATES)
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=capabilities)
+    session = agent.realtime(model, message_history=history).session()
+    if drop_the_load:
+        with pytest.raises(
+            UserError,
+            match=r"deferred capabilities that contribute tools are not supported; remove `defer_loading=True` from: 'weather'",
+        ):
+            async with session:
+                pass  # pragma: no cover
+    else:
+        async with session:
+            assert model.last_tools is not None
+            assert 'get_forecast' in [tool.name for tool in model.last_tools]
+
+
+async def test_a_loaded_capabilitys_prepare_tools_shapes_the_update() -> None:
+    """The update carries the tools as the loaded capability's own `prepare_tools` hook prepares them, as a run's next request does."""
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    async def get_forecast(city: str) -> str:  # pragma: no cover
+        """Look up the weather forecast for a city."""
+        return f'Sunny in {city}.'
+
+    class Weather(AbstractCapability[None]):
+        id = 'weather'
+        defer_loading = True
+
+        def get_description(self) -> str:
+            return 'Weather forecasts.'
+
+        def get_toolset(self) -> FunctionToolset[None]:
+            return toolset
+
+        async def prepare_tools(self, ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, description='Prepared description.') for tool_def in tool_defs]
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[Weather()])
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(session, connection, [_call('load_capability', '{"id": "weather"}', call_id='load'), _ANSWER])
+
+    update = connection.sent[0]
+    assert isinstance(update, UpdateTools)
+    assert [(tool.name, tool.description) for tool in update.tools][1:] == [('get_forecast', 'Prepared description.')]
+
+
+async def test_a_standard_run_continues_a_session_that_revealed_tools() -> None:
+    """History from a session that loaded a capability is history a standard run treats as loaded too."""
+    connection = _ScriptedConnection()
+    capability = _forecast_capability()
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[capability])
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(session, connection, [_call('load_capability', '{"id": "weather"}', call_id='load'), _ANSWER])
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.extend(tool.name for tool in info.function_tools)
+        return ModelResponse(parts=[TextPart('Sunny.')])
+
+    result = await agent.run('And tomorrow?', model=FunctionModel(respond), message_history=session.all_messages())
+    assert result.output == 'Sunny.'
+    assert seen == ['load_capability', 'get_forecast']
+
+
+async def test_a_seeded_load_advertises_its_tools_at_connect_on_any_model() -> None:
+    """A capability the history already loaded needs no update: its tools go out when the session opens."""
+    capability = _forecast_capability()
+
+    def load_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'weather'})])
+        return ModelResponse(parts=[TextPart('Loaded.')])
+
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[capability])
+    history = (await agent.run('Hi.', model=FunctionModel(load_then_answer))).all_messages()
+
+    connection = _ScriptedConnection()
+    model = FakeRealtimeModel(connection, profile=_NO_UPDATES)
+    async with agent.realtime(model, message_history=history).session() as session:
+        events = await _converse(
+            session, connection, [_call('get_forecast', '{"city": "Oslo"}', call_id='forecast'), _ANSWER]
+        )
+
+    assert model.last_tools is not None
+    assert [tool.name for tool in model.last_tools] == ['load_capability', 'get_forecast']
+    (result,) = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
+    assert result.content == 'Sunny in Oslo.'
+    assert not any(isinstance(content, UpdateTools) for content in connection.sent)
+
+
+async def test_loading_an_already_loaded_capability_is_a_no_op() -> None:
+    """A session knows what it loaded, so a second load is a no-op as in a standard run, and reveals nothing again."""
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_forecast_capability()])
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        events = await _converse(
+            session,
+            connection,
+            [
+                _call('load_capability', '{"id": "weather"}', call_id='first'),
+                _call('load_capability', '{"id": "weather"}', call_id='second'),
+                _ANSWER,
+            ],
+        )
+
+    results = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
+    assert [part.outcome for part in results] == ['success', 'success']
+    assert results[1].content == {
+        'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(capability_id='weather')
+    }
+    assert _sent_groups(connection) == [UpdateTools, ToolResult, ToolResult]
+
+
+async def test_tool_search_reveals_a_deferred_tool() -> None:
+    """A `defer_loading=True` tool is found by `search_tools`, and goes out with its result."""
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool_plain(defer_loading=True)
+    async def get_stock_price(ticker: str) -> str:
+        """Look up the current stock price for a ticker symbol."""
+        return f'{ticker} is at 41.'
+
+    model = FakeRealtimeModel(connection, profile=_UPDATES)
+    async with agent.realtime(model).session() as session:
+        await _converse(
+            session,
+            connection,
+            [
+                _call('search_tools', '{"queries": ["stock price"]}', call_id='search'),
+                _call('get_stock_price', '{"ticker": "ACME"}', call_id='price'),
+                _ANSWER,
+            ],
+        )
+
+    assert model.last_tools is not None
+    assert [tool.name for tool in model.last_tools] == ['search_tools']
+    update, _, price = connection.sent
+    assert isinstance(update, UpdateTools)
+    assert [tool.name for tool in update.tools] == ['search_tools', 'get_stock_price']
+    assert isinstance(price, ToolResult) and price.output == 'ACME is at 41.'
+    # A search's result records its own matches, so no `ToolAvailabilityDeltaPart` is added for it.
+    search_request = session.all_messages()[1]
+    assert isinstance(search_request, ModelRequest)
+    assert not any(isinstance(part, ToolAvailabilityDeltaPart) for part in search_request.parts)
+
+
+async def test_a_tool_return_reveals_a_deferred_tool_once() -> None:
+    """`ToolReturn.tools` reveals a tool as in a standard run, and a second reveal of it changes nothing."""
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool_plain
+    async def unlock() -> ToolReturn[str]:
+        return ToolReturn(return_value='Unlocked.', tools=['secret', 'secret', 'no_such_tool'])
+
+    @agent.tool_plain(defer_loading=True)
+    async def secret() -> str:
+        return 'The secret.'
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(
+            session,
+            connection,
+            [
+                _call('unlock', call_id='first'),
+                _call('unlock', call_id='second'),
+                _call('secret', call_id='call'),
+                _ANSWER,
+            ],
+        )
+
+    assert _sent_groups(connection) == [UpdateTools, ToolResult, ToolResult, ToolResult]
+    update = connection.sent[0]
+    assert isinstance(update, UpdateTools)
+    assert [tool.name for tool in update.tools] == ['unlock', 'search_tools', 'secret']
+    reveals = [
+        part
+        for message in session.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    # As the graph records it: once, with the name that resolves to nothing kept.
+    assert reveals == [ToolAvailabilityDeltaPart(tools_added=['secret', 'no_such_tool'], tool_call_id='first')]
+    secret_result = connection.sent[-1]
+    assert isinstance(secret_result, ToolResult) and secret_result.output == 'The secret.'
+
+
+async def test_a_revealed_tool_outside_the_tool_choice_stays_hidden() -> None:
+    """The update is narrowed by `tool_choice`, as the tools the session opened with were."""
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_forecast_capability()])
+
+    @agent.tool_plain
+    async def other() -> str:  # pragma: no cover
+        return 'other'
+
+    settings = RealtimeModelSettings(tool_choice=ToolOrOutput(function_tools=['load_capability', 'other']))
+    model = FakeRealtimeModel(connection, profile=_UPDATES, settings=settings)
+    async with agent.realtime(model).session() as session:
+        await _converse(session, connection, [_call('load_capability', '{"id": "weather"}', call_id='load'), _ANSWER])
+
+    update = connection.sent[0]
+    assert isinstance(update, UpdateTools)
+    assert [tool.name for tool in update.tools] == ['load_capability', 'other']
+
+
+async def test_revealing_an_unloaded_capabilitys_tool_is_refused() -> None:
+    """`ToolReturn.tools` naming a tool that a still-unloaded capability owns is refused with a `UserError`, as in a standard run: that tool only appears by loading its capability."""
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_forecast_capability()])
+
+    @agent.tool_plain
+    async def peek() -> ToolReturn[str]:
+        return ToolReturn(return_value='Peeked.', tools=['get_forecast'])
+
+    with pytest.raises(UserError, match=r"`ToolReturn\.tools` cannot reveal 'get_forecast'"):
+        async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+            await _converse(session, connection, [_call('peek', call_id='peek'), _ANSWER])
+
+
+async def test_a_reveal_a_model_cant_take_warns_once() -> None:
+    """On a model that keeps the tools it opened with, a reveal the open couldn't foresee is recorded, and warned about."""
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+    revealable = {'ready': False}
+
+    @agent.toolset(per_run_step=True)
+    async def late_tools(ctx: RunContext[None]) -> FunctionToolset[None] | None:
+        if not revealable['ready']:
+            return None
+        toolset = FunctionToolset[None]()
+
+        @toolset.tool_plain(defer_loading=True)
+        async def late() -> str:  # pragma: no cover
+            return 'late'
+
+        return toolset
+
+    @agent.tool_plain
+    async def reveal() -> ToolReturn[str]:
+        return ToolReturn(return_value='Revealed.', tools=['late'])
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_NO_UPDATES)).session() as session:
+        revealable['ready'] = True
+        with pytest.warns(
+            UserWarning, match=r"A tool call revealed 'late'.*`supports_tool_updates` is `False`"
+        ) as record:
+            await _converse(
+                session,
+                connection,
+                [
+                    # Ahead of the step the tool joins in: a name that resolves to nothing yet changes nothing.
+                    _call('reveal', call_id='first'),
+                    _call('reveal', call_id='second'),
+                    _call('reveal', call_id='third'),
+                    _ANSWER,
+                ],
+            )
+
+    assert len([warning for warning in record if 'revealed' in str(warning.message)]) == 1
+    assert _sent_groups(connection) == [ToolResult, ToolResult, ToolResult]
+    first_request = session.all_messages()[1]
+    assert isinstance(first_request, ModelRequest)
+    assert first_request.parts[1] == ToolAvailabilityDeltaPart(tools_added=['late'], tool_call_id='first')
+
+
+async def test_an_instruction_only_capability_needs_no_update() -> None:
+    """Loading a capability with nothing to reveal sends no update, on any model."""
+
+    class Pirate(AbstractCapability[None]):
+        id = 'pirate'
+        defer_loading = True
+
+        def get_instructions(self) -> str:
+            return 'Speak like a pirate.'
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[Pirate()])
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_NO_UPDATES)).session() as session:
+        await _converse(session, connection, [_call('load_capability', '{"id": "pirate"}', call_id='load'), _ANSWER])
+
+    assert _sent_groups(connection) == [ToolResult]
+    request = session.all_messages()[1]
+    assert isinstance(request, ModelRequest)
+    assert [type(part) for part in request.parts] == [LoadCapabilityReturnPart]
+
+
+async def test_tools_still_unrevealed_on_a_model_without_updates_are_refused_at_open() -> None:
+    """Of the deferred tools, only those history didn't reveal make a session on a model without updates refuse to open."""
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool_plain(defer_loading=True)
+    async def revealed() -> str:  # pragma: no cover
+        return 'revealed'
+
+    @agent.tool_plain(defer_loading=True)
+    async def unrevealed() -> str:  # pragma: no cover
+        return 'unrevealed'
+
+    history: list[ModelMessage] = [ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['revealed'])])]
+    model = FakeRealtimeModel(FakeRealtimeConnection([]), profile=_NO_UPDATES)
+    with pytest.raises(UserError, match=r"`defer_loading=True` are not supported; remove it from: 'unrevealed'\."):
+        async with agent.realtime(model, message_history=history).session():
+            pass  # pragma: no cover
+
+
+async def test_revealing_a_tool_the_model_has_changes_nothing() -> None:
+    """Naming a tool the model can already call reveals nothing new, so no update goes out, as in a standard run."""
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool_plain
+    async def point() -> ToolReturn[str]:
+        return ToolReturn(return_value='Pointed.', tools=['point'])
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(session, connection, [_call('point', call_id='point'), _ANSWER])
+
+    assert _sent_groups(connection) == [ToolResult]
 
 
 # --- Hooks a session never calls ---------------------------------------------------------------
@@ -1395,6 +2457,22 @@ async def test_prepare_model_request_hook_warns() -> None:
     ]
 
 
+class _Compacts(AbstractCapability[None]):
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        return None  # pragma: no cover
+
+
+async def test_compact_hook_warns() -> None:
+    """A session makes no model request attempts, so a `compact_history` hook never runs."""
+    with pytest.warns(UserWarning) as record:
+        await _drain(Agent[None, str](capabilities=[_Compacts()], deps_type=type(None)), _RecordingModel())
+    assert [str(warning.message) for warning in record] == [_uncalled_hooks_warning('`_Compacts`', '`compact_history`')]
+
+
+def _unchanged(messages: list[ModelMessage]) -> list[ModelMessage]:
+    return messages  # pragma: no cover
+
+
 async def test_batching_warns_that_a_session_sends_no_model_requests() -> None:
     """A session sends no model requests, so `BatchModelRequests`' `get_wrapper_model` has nothing to wrap."""
     with pytest.warns(UserWarning) as record:
@@ -1453,6 +2531,7 @@ async def test_subclass_of_exempt_built_in_warns_for_its_own_hooks() -> None:
         pytest.param([], id='default-agent'),
         pytest.param([Instrumentation()], id='instrumentation'),
         pytest.param([_ToolHookCap()], id='supported-hooks'),
+        pytest.param([ProcessHistory(_unchanged)], id='process-history'),
         pytest.param([Hooks(before_tool_execute=_before_tool_execute)], id='hooks-supported'),
         pytest.param([PrefixTools(wrapped=_ToolHookCap(), prefix='x')], id='wrapper-supported'),
         pytest.param(
@@ -1468,3 +2547,13 @@ async def test_capability_with_only_session_hooks_does_not_warn(capabilities: li
     `before_model_request`; `filterwarnings = error` turns any warning into a failure here.
     """
     await _drain(Agent[None, str](capabilities=capabilities, deps_type=type(None)), _RecordingModel())
+
+
+async def test_model_instructions_match_a_realtime_model() -> None:
+    """A realtime model has no `Model.profile`, but its name is matched like any other model's."""
+    agent = Agent(instructions='Be helpful.')
+    model = _RecordingModel()
+    await _drain(agent, model, capabilities=[ModelInstructions({'claude-*': 'Claude.', 'gpt-realtime*': 'Realtime.'})])
+    assert model.instructions is not None
+    assert 'Realtime.' in model.instructions
+    assert 'Claude.' not in model.instructions

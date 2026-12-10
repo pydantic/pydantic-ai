@@ -19,7 +19,14 @@ from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER
 from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
-from pydantic_ai_pax.builtin_plugins.web.protocol import Item, MenuEdited, TitleChanged, TurnEnded, TurnStarted
+from pydantic_ai_pax.builtin_plugins.web.protocol import (
+    Item,
+    MenuEdited,
+    PluginsChanged,
+    TitleChanged,
+    TurnEnded,
+    TurnStarted,
+)
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -137,7 +144,7 @@ async def test_questions_are_answered(answers: list[AskUserAnswer] | None, expec
         assert await view.wait(timeout=10) == 'asking'
         [asked] = view.questions.values()
         assert [option.label for option in asked.questions[0].options] == ['Red', 'Blue']
-        with pytest.raises(LookupError, match='CLAI answered 404'):
+        with pytest.raises(LookupError, match='Pax answered 404'):
             await client.answer('unknown', None)
         await view.answer(asked.id, answers)
         assert await view.wait(timeout=10) == 'idle'
@@ -190,7 +197,7 @@ async def test_dialogs_are_answered(tmp_path: Path) -> None:
             assert await view.wait(timeout=10) == 'asking'
             [dialog] = view.dialogs.values()
             assert dialog.title == 'New workspace kind'
-            with pytest.raises(LookupError, match='CLAI answered 404'):
+            with pytest.raises(LookupError, match='Pax answered 404'):
                 await client.answer_dialog('unknown', 'x')
             await view.answer_dialog(dialog.id, 'docs')
         assert TypeAdapter(MenuEdited).validate_json(results[0].content).messages == ['Added workspace kind docs.']
@@ -217,7 +224,7 @@ async def test_refusals(tmp_path: Path) -> None:
         with pytest.raises(LookupError):
             await client.transcript('00000000-0000-0000-0000-000000000000')
         stranger = WebClient(url=client.url, token='wrong')
-        with pytest.raises(PermissionError, match='CLAI answered 403'):
+        with pytest.raises(PermissionError, match='Pax answered 403'):
             await stranger.state()
         await stranger.__aexit__(None, None, None)
     with pytest.raises(ValueError, match='http://HOST:PORT/'):
@@ -227,9 +234,9 @@ async def test_refusals(tmp_path: Path) -> None:
 def test_errors_map_as_the_app_raised_them() -> None:
     request = httpx.Request('GET', 'http://127.0.0.1/')
     conflict = _error(httpx.Response(409, json={'detail': 'Something is running.'}, request=request))
-    assert isinstance(conflict, RuntimeError) and str(conflict) == 'CLAI answered 409: Something is running.'
+    assert isinstance(conflict, RuntimeError) and str(conflict) == 'Pax answered 409: Something is running.'
     invalid = _error(httpx.Response(422, text='not json', request=request))
-    assert isinstance(invalid, ValueError) and str(invalid) == 'CLAI answered 422: not json'
+    assert isinstance(invalid, ValueError) and str(invalid) == 'Pax answered 422: not json'
 
 
 async def test_a_failed_send_takes_back_only_its_own_input(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -256,6 +263,25 @@ async def test_a_failed_send_takes_back_only_its_own_input(monkeypatch: pytest.M
         await view.send('started then lost')
     view.apply(TurnEnded(outcome='completed'))
     assert await view.wait(timeout=1) == 'idle' and entered == ['fine', '/fails', 'started then lost']
+
+
+async def test_a_command_that_starts_ahead_of_an_earlier_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `/compact` sent after a prompt can end before that prompt's turn starts; each still counts once."""
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
+
+    async def send(text: str) -> None:
+        pass
+
+    monkeypatch.setattr(view.client, 'send', send)
+    view.apply(TurnStarted(item=None))
+    await view.send('later')
+    await view.send('/compact')
+    view.apply(TurnEnded(outcome='completed'))
+    view.apply(PluginsChanged())
+    assert await view.wait(timeout=0) == 'timeout', "the prompt's turn has not started"
+    view.apply(TurnStarted(item=None))
+    view.apply(TurnEnded(outcome='completed'))
+    assert await view.wait(timeout=0) == 'idle'
 
 
 async def test_messages_without_a_snapshot_or_a_prompt() -> None:

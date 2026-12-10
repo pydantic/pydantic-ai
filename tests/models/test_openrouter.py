@@ -18,15 +18,20 @@ from pydantic_ai import (
     BinaryContent,
     DocumentUrl,
     ModelAPIError,
+    ModelAuthenticationError,
     ModelConnectionError,
+    ModelContextWindowExceededError,
     ModelHTTPError,
+    ModelInvalidResponseError,
     ModelMessage,
+    ModelNotFoundError,
     ModelRequest,
     ModelRequestRejectedError,
     ModelResponse,
     ModelServerError,
     ModelSettingsDeltaPart,
     ModelTimeoutError,
+    NativeOutput,
     PartEndEvent,
     PartStartEvent,
     RunContext,
@@ -65,11 +70,12 @@ with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModelSettings
     from pydantic_ai.models.fallback import FallbackModel
     from pydantic_ai.models.function import FunctionModel
-    from pydantic_ai.models.openai import OpenAIChatModelSettings
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings, OpenAIResponsesModel
     from pydantic_ai.models.openrouter import (
         OpenRouterModel,
         OpenRouterModelSettings,
         _map_openrouter_provider_details,  # pyright: ignore[reportPrivateUsage]
+        _map_openrouter_usage,  # pyright: ignore[reportPrivateUsage]
         _openrouter_settings_to_openai_settings,  # pyright: ignore[reportPrivateUsage]
         _OpenRouterChatCompletion,  # pyright: ignore[reportPrivateUsage]
         _OpenRouterChatCompletionChunk,  # pyright: ignore[reportPrivateUsage]
@@ -171,6 +177,8 @@ async def test_openrouter_stream_with_native_options(allow_model_requests: None,
         # final usage chunk (which has native_finish_reason: null, see cassette for details)
         assert stream.provider_details['finish_reason'] == 'completed'
         assert stream.finish_reason == snapshot('stop')
+        # OpenRouter's reported `cost` takes precedence over the `genai-prices` estimate.
+        assert stream.usage.cost == snapshot(Decimal('0.00333825'))
 
 
 async def test_openrouter_stream_with_reasoning(allow_model_requests: None, openrouter_api_key: str) -> None:
@@ -428,7 +436,7 @@ async def test_openrouter_video_url_force_download() -> None:
     provider = OpenRouterProvider(api_key='test-key')
     model = OpenRouterModel('google/gemini-3-flash-preview', provider=provider)
 
-    with patch('pydantic_ai.models.openrouter.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openrouter._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:video/mp4;base64,AAAA',
             'data_type': 'mp4',
@@ -463,11 +471,11 @@ async def test_openrouter_video_url_force_download() -> None:
 
 
 async def test_openrouter_video_url_no_force_download() -> None:
-    """Test that `force_download=False` does not call `download_item` for `VideoUrl`."""
+    """Test that `force_download=False` does not call `_download_item` for `VideoUrl`."""
     provider = OpenRouterProvider(api_key='test-key')
     model = OpenRouterModel('google/gemini-3-flash-preview', provider=provider)
 
-    with patch('pydantic_ai.models.openrouter.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openrouter._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -552,6 +560,82 @@ async def test_openrouter_errors_raised(allow_model_requests: None, openrouter_a
     )
 
 
+_CONTEXT_WINDOW_MESSAGE = "Input length (100000) exceeds the model's maximum context length (8192)."
+_CONTEXT_WINDOW_RAW = json.dumps(
+    {'error': {'message': _CONTEXT_WINDOW_MESSAGE, 'type': 'BadRequestError', 'param': None, 'code': 400}}
+)
+_DEEPLY_NESTED_RAW = '[' * 1_000 + ']' * 1_000
+"""Past `pydantic_core.from_json`'s depth limit, and deep enough that `json.loads` raises `RecursionError` on Python 3.11."""
+_OpenRouterModelClass = Literal['OpenAIChatModel', 'OpenAIResponsesModel']
+"""A model class that talks to OpenRouter, by name: the classes aren't defined when `openai` isn't installed."""
+
+
+async def _openrouter_status_error(
+    status_code: int,
+    error_body: dict[str, object],
+    *,
+    stream: bool,
+    model_class: _OpenRouterModelClass,
+) -> ModelAPIError:
+    model_classes: dict[_OpenRouterModelClass, type[OpenAIChatModel] | type[OpenAIResponsesModel]] = {
+        'OpenAIChatModel': OpenAIChatModel,
+        'OpenAIResponsesModel': OpenAIResponsesModel,
+    }
+
+    def handler(_: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(status_code, json={'error': error_body})
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://openrouter.example/api/v1',
+        # The SDK would retry a 429 or 5xx with a real backoff.
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        provider = OpenRouterProvider(openai_client=client)
+        agent = Agent(model_classes[model_class]('openai/gpt-oss-120b', provider=provider))
+        with pytest.raises(ModelAPIError) as exc_info:
+            if stream:
+                # The error arrives while the stream is being opened.
+                await agent.run_stream('test').__aenter__()
+            else:
+                await agent.run('test')
+    return exc_info.value
+
+
+@pytest.mark.vcr(ignore_hosts=['openrouter.example'])
+@pytest.mark.parametrize('stream', [False, True], ids=['run', 'run_stream'])
+@pytest.mark.parametrize('raw', [_CONTEXT_WINDOW_RAW, _CONTEXT_WINDOW_MESSAGE], ids=['json', 'plain'])
+@pytest.mark.parametrize(
+    'model_class', ['OpenAIChatModel', 'OpenAIResponsesModel'], ids=['openai-chat', 'openai-responses']
+)
+async def test_openrouter_context_window_exceeded_via_metadata_raw(
+    allow_model_requests: None,
+    raw: str,
+    stream: bool,
+    model_class: _OpenRouterModelClass,
+) -> None:
+    """A generic 400 whose `metadata.raw` reports an overflow is a context window error with `OpenRouterProvider` too.
+
+    `OpenRouterModel`'s cases are in `tests/models/test_error_categories.py`. A mock transport stands in for a
+    cassette: recording the overflow takes a prompt of about 60,000 characters per case.
+    """
+    error = await _openrouter_status_error(
+        400,
+        {'message': 'Provider returned error', 'code': 400, 'metadata': {'raw': raw}},
+        stream=stream,
+        model_class=model_class,
+    )
+
+    assert isinstance(error, ModelContextWindowExceededError)
+    assert isinstance(error, ModelHTTPError)
+    assert error.status_code == 400
+    assert error.provider_error_code == '400'
+    cause = error.__cause__
+    assert isinstance(cause, APIError)
+    assert error.body == cause.body
+
+
 async def test_openrouter_usage(allow_model_requests: None, openrouter_api_key: str) -> None:
     provider = OpenRouterProvider(api_key=openrouter_api_key)
     model = OpenRouterModel('openai/gpt-5-mini', provider=provider)
@@ -604,12 +688,13 @@ async def test_openrouter_validate_non_json_response(openrouter_api_key: str) ->
     provider = OpenRouterProvider(api_key=openrouter_api_key)
     model = OpenRouterModel('google/gemini-2.0-flash-exp:free', provider=provider)
 
-    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+    with pytest.raises(ModelInvalidResponseError) as exc_info:
         model._process_response('This is not JSON!')  # type: ignore[reportPrivateUsage]
 
     assert str(exc_info.value) == snapshot(
         'Invalid response from openrouter chat completions endpoint, expected JSON data'
     )
+    assert exc_info.value.body == 'This is not JSON!'
 
 
 async def test_openrouter_validate_error_response(openrouter_api_key: str) -> None:
@@ -1145,6 +1230,14 @@ async def test_openrouter_google_nested_schema(allow_model_requests: None, openr
 
     responses = [m for m in result.all_messages() if isinstance(m, ModelResponse)]
     assert [(r.provider_details or {}).get('is_byok') for r in responses] == [True, True]
+    # With BYOK, OpenRouter's `cost` is only its own fee (waived here), and the upstream provider bills the inference
+    # to the user's key: `usage.cost` counts both.
+    assert [(r.provider_details or {}).get('cost') for r in responses] == [None, None]
+    assert [(r.provider_details or {}).get('upstream_inference_cost') for r in responses] == snapshot(
+        [0.0003253, 0.0002265]
+    )
+    # The fee is zero here, so the run's cost is the upstream costs' sum, which only the BYOK branch counts.
+    assert result.usage.cost == Decimal('0.0003253') + Decimal('0.0002265')
     assert result.usage == snapshot(
         RunUsage(
             details={'reasoning_tokens': 0, 'image_tokens': 0},
@@ -2581,6 +2674,28 @@ async def test_openrouter_structured_output_mode_follows_whether_forcing_stops_t
         assert kwargs['tool_choice'] == 'required'
 
 
+@pytest.mark.parametrize('model_name', ['moonshotai/kimi-k3', 'moonshotai/kimi-k3.1-pro'])
+async def test_openrouter_kimi_native_output(
+    allow_model_requests: None, openrouter_api_key: str, request_capture: RequestCapture, model_name: str
+) -> None:
+    """Kimi K3 and K3.1 Pro take `NativeOutput` through OpenRouter: the request carries a `json_schema` response
+    format, and the reply validates against it."""
+
+    class Person(BaseModel):
+        name: str
+        role: Literal['architect', 'engineer', 'planner']
+
+    provider = OpenRouterProvider(api_key=openrouter_api_key, http_client=request_capture.client)
+    agent = Agent(OpenRouterModel(model_name, provider=provider), output_type=NativeOutput(Person, strict=True))
+
+    result = await agent.run('Dana Reyes is a structural engineer.')
+
+    assert result.output == snapshot(Person(name='Dana Reyes', role='engineer'))
+    response_format = request_capture.body()['response_format']
+    assert isinstance(response_format, dict)
+    assert response_format['type'] == 'json_schema'
+
+
 async def test_openrouter_advisor_tool(allow_model_requests: None, openrouter_api_key: str) -> None:
     """End-to-end advisor consult through OpenRouter, recorded live.
 
@@ -2646,6 +2761,10 @@ async def test_openrouter_web_search_tool_usage(
     assert raw_response['usage']['server_tool_use_details'] == {'web_search_requests': 1}
     assert response.provider_details['server_tool_use'] == {'web_search_requests': 1}
     assert 'annotations' not in response.provider_details
+    # OpenRouter's reported `cost` (which includes the web search fee) takes precedence over the `genai-prices`
+    # estimate, which only prices the tokens.
+    assert raw_response['usage']['cost'] == snapshot(0.0133176)
+    assert result.usage.cost == snapshot(Decimal('0.0133176'))
 
 
 _OPENROUTER_WEB_SEARCH_FULL_PARAMS_CASSETTE = (
@@ -3100,7 +3219,7 @@ async def test_openrouter_null_choices_streaming_raises_model_api_error(allow_mo
     """Streaming parity: the same no-completion body is a mapped `ModelAPIError` on the stream too.
 
     `_OpenRouterChatCompletionChunk.choices` is required and non-null, so this chunk is rejected in
-    `OpenRouterStreamedResponse._validate_response` before `OpenAIStreamedResponse` reaches its tolerant
+    `OpenRouterStreamedResponse.validate_chunks` before `OpenAIStreamedResponse` reaches its tolerant
     `if not chunk.choices` guard. It already failed there; what this pins is that it now fails as
     `ModelAPIError` rather than as the raw `ValidationError` this PR removes from the non-streamed path.
 
@@ -3235,6 +3354,81 @@ async def test_openrouter_stream_error_without_integer_code_raises_model_api_err
     assert error.provider_error_code == 'server_error'
     assert isinstance(error.__cause__, APIError)
     assert error.__cause__.body == snapshot({'code': 'server_error', 'message': 'upstream failed'})
+
+
+@pytest.mark.vcr(ignore_hosts=['openrouter.example'])
+async def test_openrouter_stream_context_window_exceeded_via_metadata_raw(allow_model_requests: None) -> None:
+    """An in-stream generic error whose `metadata.raw` reports an overflow is a context window error.
+
+    A mock transport stands in for a cassette because OpenRouter can't be made to send this error on demand.
+    """
+    outer_error = {
+        'code': 400,
+        'message': 'Provider returned error',
+        'metadata': {'raw': _CONTEXT_WINDOW_MESSAGE},
+    }
+    error_chunk = f'data: {json.dumps({"error": outer_error})}\n\n'.encode()
+    error = await _run_openrouter_stream(httpx2.ByteStream(_MID_STREAM_TEXT_CHUNK + error_chunk))
+
+    assert isinstance(error, ModelContextWindowExceededError)
+    assert isinstance(error, ModelHTTPError)
+    assert error.status_code == 400
+    assert error.body == 'Provider returned error'
+    assert error.provider_error_code == '400'
+    assert error.in_stream is True
+    cause = error.__cause__
+    assert isinstance(cause, APIError)
+    assert cause.body == outer_error
+
+
+@pytest.mark.vcr(ignore_hosts=['openrouter.example'])
+@pytest.mark.parametrize(
+    'raw',
+    [
+        '[]',
+        '{"error": null}',
+        '{"error": {"message": "ordinary provider error"}}',
+        '{"error": {"type": "BadRequestError", "code": 400}}',
+        None,
+        pytest.param(_DEEPLY_NESTED_RAW, id='deeply-nested'),
+    ],
+)
+async def test_openrouter_stream_context_window_metadata_raw_non_context_error(
+    allow_model_requests: None, raw: str | None
+) -> None:
+    """An in-stream generic error whose `metadata.raw` names no overflow stays a generic rejection.
+
+    A mock transport stands in for a cassette because OpenRouter can't be made to send these errors on demand.
+    """
+    outer_error = {
+        'code': 400,
+        'message': 'Provider returned error',
+        'metadata': {'raw': raw},
+    }
+    error_chunk = f'data: {json.dumps({"error": outer_error})}\n\n'.encode()
+    error = await _run_openrouter_stream(httpx2.ByteStream(_MID_STREAM_TEXT_CHUNK + error_chunk))
+    assert isinstance(error, ModelRequestRejectedError)
+    assert not isinstance(error, ModelContextWindowExceededError)
+
+
+@pytest.mark.vcr(ignore_hosts=['openrouter.example'])
+@pytest.mark.parametrize(
+    ('code', 'expected_error'),
+    [(401, ModelAuthenticationError), (404, ModelNotFoundError)],
+    ids=['401', '404'],
+)
+async def test_openrouter_stream_metadata_raw_keeps_outer_error_category(
+    allow_model_requests: None, code: int, expected_error: type[ModelAPIError]
+) -> None:
+    """An in-stream 401 or 404 keeps its category even when its `metadata.raw` reports an overflow.
+
+    A mock transport stands in for a cassette because OpenRouter can't be made to send these errors on demand.
+    """
+    outer_error = {'code': code, 'message': 'Provider returned error', 'metadata': {'raw': _CONTEXT_WINDOW_RAW}}
+    error_chunk = f'data: {json.dumps({"error": outer_error})}\n\n'.encode()
+    error = await _run_openrouter_stream(httpx2.ByteStream(_MID_STREAM_TEXT_CHUNK + error_chunk))
+    assert isinstance(error, expected_error)
+    assert not isinstance(error, ModelContextWindowExceededError)
 
 
 async def test_openrouter_streaming_malformed_chunk_stays_fatal(allow_model_requests: None) -> None:
@@ -3453,3 +3647,39 @@ async def test_eager_input_streaming_sent_to_openrouter(
     assert ('eager_input_streaming' in tool_param) is expected_eager_key
     if expected_eager_key:
         assert tool_param['eager_input_streaming'] is True
+
+
+@pytest.mark.parametrize(
+    ('usage', 'cost'),
+    [
+        pytest.param(
+            {'cost': 0.001, 'is_byok': True, 'cost_details': {'upstream_inference_cost': 0.002}},
+            Decimal('0.003'),
+            id='byok-fee-plus-upstream',
+        ),
+        pytest.param(
+            {'cost': 0.001, 'is_byok': False, 'cost_details': {'upstream_inference_cost': 0.002}},
+            Decimal('0.001'),
+            id='not-byok-cost-only',
+        ),
+        pytest.param({'cost': 0.001, 'is_byok': True}, Decimal('0.001'), id='byok-without-upstream'),
+    ],
+)
+def test_openrouter_usage_cost_from_reported_cost(usage: dict[str, Any], cost: Decimal):
+    """`usage.cost` is OpenRouter's `cost`, plus the upstream inference cost when the key is BYOK.
+
+    A unit test rather than VCR: a recorded BYOK response has a waived (zero) fee, so it can't show the fee being added.
+    """
+    response = _OpenRouterChatCompletion.model_validate(
+        {
+            'id': 'gen-1',
+            'provider': 'OpenAI',
+            'object': 'chat.completion',
+            'created': 0,
+            'model': 'openai/gpt-4.1',
+            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'hi'}}],
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2, **usage},
+        }
+    )
+    request_usage = _map_openrouter_usage(response, 'openrouter', 'https://openrouter.ai/api/v1', 'openai/gpt-4.1')
+    assert request_usage.cost == cost

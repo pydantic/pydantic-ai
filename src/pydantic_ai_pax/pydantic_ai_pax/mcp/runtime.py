@@ -339,12 +339,12 @@ class MCPServers:
 
     def _build(self, entry: ServerEntry) -> 'MCPToolset[None]':
         from pydantic_ai.mcp import MCPToolset
-        from pydantic_ai_pax.mcp.client import SSETransport, StdioTransport, StreamableHttpTransport, http_client
+        from pydantic_ai_pax.mcp.client import PathStdioTransport, SSETransport, StreamableHttpTransport, http_client
 
         server = entry.server
-        transport: StdioTransport | StreamableHttpTransport | SSETransport
+        transport: PathStdioTransport | StreamableHttpTransport | SSETransport
         if isinstance(server, StdioServer):
-            transport = StdioTransport(
+            transport = PathStdioTransport(
                 command=server.command,
                 args=server.args,
                 env=resolve(server.env),
@@ -383,7 +383,7 @@ class _OnDemandToolset(AbstractToolset[None]):
     attach: Callable[[], Awaitable[AbstractToolset[None] | None]]
 
     @property
-    def id(self) -> str | None:  # pragma: no cover -- only durable execution, which CLAI does not use, asks.
+    def id(self) -> str | None:  # pragma: no cover -- only durable execution, which Pax does not use, asks.
         return None
 
     async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:

@@ -1,3 +1,8 @@
+---
+title: Mutation Testing
+description: "Check that the Pydantic AI Harness file system and shell toolset tests pin their behavior down, using mutmut v3."
+---
+
 # Mutation Testing
 
 Mutation testing complements the 100% branch-coverage requirement: coverage
@@ -8,7 +13,7 @@ Covers `pydantic_ai_harness/file_system/_toolset.py` and
 `pydantic_ai_harness/shell/_toolset.py`.
 
 Run with [mutmut](https://mutmut.readthedocs.io/) v3 via `scripts/run-mutmut.sh`,
-which installs mutmut ephemerally with `uv run --with` -- no dev dependency
+which installs mutmut ephemerally with `uv run --with`, so no dev dependency is
 required.
 
 ```bash
@@ -26,35 +31,38 @@ flowchart TB
         mutant["mutant<br/>one small change, such<br/>as a flipped condition"]
         tests["test suite<br/>runs against<br/>the mutated code"]
     end
-    killed["killed"]
+    killed["killed"]:::blocked
     survived["survived<br/>triage each one"]
     missing["missing test<br/>write one that kills it"]
     equivalent["equivalent mutant<br/>no test could tell it<br/>from the original"]
     code --> mutant
     mutant --> tests
-    tests -->|"a test failed"| killed
+    tests -.-x|"a test failed"| killed
     tests -->|"no test failed"| survived
     survived --> missing
     survived --> equivalent
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
 ```
 
 ## Interpreting survivors
 
-A surviving mutant is either a missing test or an equivalent mutant -- a change
+A surviving mutant is either a missing test or an equivalent mutant: a change
 that produces behavior no test could distinguish from the original. Triage each
 survivor; the recurring equivalent-mutant categories in this codebase are:
 
-- **Trampoline default params** -- mutmut v3 wraps functions, and the wrapper
+- **Trampoline default params**: mutmut v3 wraps functions, and the wrapper
   keeps the original defaults, so a mutated default is never observed.
-- **Omitted `name=` in `add_function()`** -- pydantic-ai falls back to
+- **Omitted `name=` in `add_function()`**: pydantic-ai falls back to
   `method.__name__`, which equals the explicit name being mutated away.
-- **`'utf-8'` encoding mutations** -- Python's codec lookup is case-insensitive
+- **`'utf-8'` encoding mutations**: Python's codec lookup is case-insensitive
   and UTF-8 is the default text encoding, so case/omission changes are no-ops.
-- **`errors='replace'` mutations** -- exercised only by invalid bytes; valid
+- **`errors='replace'` mutations**: exercised only by invalid bytes; valid
   UTF-8 test data never invokes the error handler.
-- **Unreachable `except` blocks** (marked `pragma: no cover`) -- paths that
+- **Unreachable `except` blocks** (marked `pragma: no cover`): paths that
   can't be triggered in the test environment.
-- **`CancelScope(shield=True)` flips** -- require an outer cancellation during
+- **`CancelScope(shield=True)` flips**: require an outer cancellation during
   the near-instant cleanup window.
 
 Anything outside these categories should be treated as a real gap and killed

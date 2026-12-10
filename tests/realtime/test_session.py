@@ -22,7 +22,7 @@ from opentelemetry.context import Context
 from pydantic import ValidationError
 from pydantic_core import SchemaValidator, core_schema
 
-from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai import Agent, ConcurrencyLimiter, ModelRetry, RunContext
 from pydantic_ai._agent_graph import resolve_conversation_id
 from pydantic_ai._enqueue import PendingMessage, PendingMessagePriority
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, NativeTool, WebFetch
@@ -55,6 +55,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
+    OperatorSource,
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
@@ -111,6 +112,7 @@ from pydantic_ai.realtime._utils import (
     session_instructions,
 )
 from pydantic_ai.realtime.codec import (
+    AppendVoiceInstructions,
     AudioDelta,
     CancelResponse,
     ClearAudio,
@@ -140,6 +142,7 @@ from pydantic_ai.toolsets import AbstractToolset, ExternalToolset, FunctionTools
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
+from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import IsDatetime, IsStr, legacy_retry_prompt_part
 from ..realtime_connections import InferredConnection
 from .conversation import assert_conversation_invariants
@@ -5375,6 +5378,28 @@ async def test_send_respond_rejects_audio_and_unsupported_image_response() -> No
     assert conn.sent == []
 
 
+async def test_append_voice_instructions_needs_a_voice_model_with_instructions_of_its_own() -> None:
+    """Voice instructions go only to a model whose voice model takes instructions apart from the agent's; elsewhere the
+    agent's instructions are the voice model's, and the method raises before sending anything.
+
+    A unit test for the flag-off side, which no provider takes to the wire. History never records the instructions.
+    """
+    conn = FakeRealtimeConnection([])
+    unsupported = RealtimeSession(conn, _noop_runner, profile=_profile())
+    with pytest.raises(
+        UserError,
+        match=r'does not support voice instructions of its own, so `session\.append_voice_instructions\(\)` is unavailable',
+    ):
+        await unsupported.append_voice_instructions('Speak slowly.')
+    assert conn.sent == []
+
+    profile: RealtimeModelProfile = {**_profile(), 'supports_appending_voice_instructions': True}
+    supported = RealtimeSession(conn, _noop_runner, profile=profile)
+    await supported.append_voice_instructions('Speak slowly.')
+    assert conn.sent == [AppendVoiceInstructions('Speak slowly.')]
+    assert supported.all_messages() == []
+
+
 async def test_send_respond_sequence_can_lead_with_audio() -> None:
     """Non-last items are sent as context, so audio ahead of the text turn is fine with an explicit `respond`."""
     conn = FakeRealtimeConnection([])
@@ -8378,6 +8403,40 @@ async def test_agent_realtime_session_reevaluates_seeded_dynamic_system_prompt()
     assert stale.parts[0].content == 'Stale value.'
 
 
+async def test_agent_realtime_session_leaves_out_an_answered_request_scoped_dynamic_system_prompt() -> None:
+    """A re-run dynamic system prompt keeps `scope='request'`, so once its request is answered the session isn't sent it.
+
+    It isn't the standing prompt the session is configured with, and the providers' seeding leaves it out, as
+    `test_seed_items_drop_answered_request_scoped_system_prompts` in `tests/realtime/test_openai.py` pins.
+    https://github.com/pydantic/pydantic-ai/issues/15625
+    """
+    agent: Agent[None, str] = Agent()
+
+    @agent.system_prompt(dynamic=True)
+    def dynamic_prompt() -> str:
+        return 'Current value.'
+
+    seed = [
+        ModelRequest(
+            parts=[
+                SystemPromptPart(content='Stale value.', dynamic_ref=dynamic_prompt.__qualname__, scope='request'),
+                UserPromptPart(content='earlier question'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart(content='earlier answer')]),
+    ]
+    model = FakeRealtimeModel(FakeRealtimeConnection([ResponseDone()]))
+    async with agent.realtime(model, message_history=seed).session() as session:
+        _ = [e async for e in session]
+    assert model.last_instructions == ''
+    assert model.last_messages is not None
+    first = model.last_messages[0]
+    assert isinstance(first, ModelRequest)
+    assert first.parts[0] == SystemPromptPart(
+        content='Current value.', timestamp=IsDatetime(), dynamic_ref=dynamic_prompt.__qualname__, scope='request'
+    )
+
+
 async def test_agent_realtime_session_unknown_tool() -> None:
     agent: Agent[None, str] = Agent()
     conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc_x', tool_name='nonexistent', args='{}'), ResponseDone()])
@@ -8838,6 +8897,27 @@ async def test_session_enqueue_records_system_prompts_alone_as_system_prompts() 
     )
 
 
+async def test_session_enqueue_before_prompt_is_delivered_as_append_delivers_it() -> None:
+    """A session has no prompt request to place data in, so `'before_prompt'` content is its own turn, as with `'append'`.
+
+    The restriction to data capability parts holds here too.
+    """
+    conn = FakeRealtimeConnection([ResponseDone()])
+    agent: Agent[None, str] = Agent()
+    report = _LiveReportPart(content='found it', source=OperatorSource())
+
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        with pytest.raises(UserError, match="placement='before_prompt'"):
+            session.enqueue('plain text', placement='before_prompt')
+        assert session.enqueue(report, placement='before_prompt') is not None
+        _ = [event async for event in session]
+
+    assert [item for item in conn.sent if isinstance(item, str)] == ['<report>\nfound it\n</report>']
+    assert session.new_messages()[-1] == ModelRequest(
+        parts=[report], timestamp=IsDatetime(), conversation_id=IsStr(), run_id=IsStr()
+    )
+
+
 async def test_session_replays_a_system_prompt_sent_first_where_it_was_sent() -> None:
     """A system prompt sent before anything else isn't the standing one a replay leaves to the instructions.
 
@@ -9240,10 +9320,14 @@ async def test_tool_completion_drains_messages_deferred_until_usage_arrives(monk
         response_continues: bool,
         run_step: int,
         reserved_budget: bool,
-    ) -> tuple[ToolReturnPart, None]:
+    ) -> tuple[ToolReturnPart, None, list[str]]:
         del validation_done, execution_prerequisites, response_usage_follows, response_continues
         del run_step, reserved_budget
-        return ToolReturnPart(tool_name=call_part.tool_name, content='done', tool_call_id=call_part.tool_call_id), None
+        return (
+            ToolReturnPart(tool_name=call_part.tool_name, content='done', tool_call_id=call_part.tool_call_id),
+            None,
+            [],
+        )
 
     monkeypatch.setattr(session, '_execute_tool', complete_after_usage)
     completion = asyncio.Event()
@@ -9298,10 +9382,14 @@ async def test_deferred_asap_drain_failure_after_tool_is_forwarded(
         response_continues: bool,
         run_step: int,
         reserved_budget: bool,
-    ) -> tuple[ToolReturnPart, None]:
+    ) -> tuple[ToolReturnPart, None, list[str]]:
         del validation_done, execution_prerequisites, response_usage_follows, response_continues
         del run_step, reserved_budget
-        return ToolReturnPart(tool_name=call_part.tool_name, content='done', tool_call_id=call_part.tool_call_id), None
+        return (
+            ToolReturnPart(tool_name=call_part.tool_name, content='done', tool_call_id=call_part.tool_call_id),
+            None,
+            [],
+        )
 
     monkeypatch.setattr(session, '_execute_tool', complete_after_usage)
 
@@ -12204,6 +12292,61 @@ async def test_connection_answering_each_result_keeps_a_reply_per_result() -> No
         events.cancel()
 
 
+@pytest.mark.parametrize(
+    ('alone', 'replies'),
+    [
+        # A response calling only tools answered alone gets a reply per result...
+        (frozenset({'fast', 'slow'}), 2),
+        # ...and one with any other call in it is still answered once.
+        (frozenset({'slow'}), 1),
+        (frozenset[str](), 1),
+    ],
+)
+async def test_tools_answered_alone_get_a_reply_per_result(alone: frozenset[str], replies: int) -> None:
+    """Gemini Live's `long_running` tools, declared `NON_BLOCKING` in a blocking session, answer each result alone."""
+
+    class _AnsweredAlone(_ToolBatchConnection):
+        @property
+        def _tools_answered_alone(self) -> frozenset[str]:
+            return alone
+
+    release_slow = asyncio.Event()
+    conn = _AnsweredAlone()
+    conn.close_response.set()
+    session = RealtimeSession(conn, _slow_until(release_slow))
+    async with session:
+        events = asyncio.create_task(drain_events(session))
+        await _until(lambda: bool(conn.results()))
+        release_slow.set()
+        await _until(lambda: conn.all_results_in.is_set())
+        await _until(lambda: _requests_counted(session) == 1 + replies)
+        assert session._core.result_asks_reply('c2') is (replies == 2)  # pyright: ignore[reportPrivateUsage]
+        await session.close()
+        events.cancel()
+
+
+async def test_provider_cancelled_call_keeps_the_replies_of_results_answered_alone() -> None:
+    """Results answered alone each get their own reply: a sibling call the provider cancels doesn't void it."""
+
+    class _AnsweredAlone(_ToolBatchConnection):
+        @property
+        def _tools_answered_alone(self) -> frozenset[str]:
+            return frozenset({'fast', 'slow'})
+
+    conn = _AnsweredAlone()
+    conn.close_response.set()
+    conn.after_close = [ToolCallCancelled(tool_call_ids=['c2'])]
+    session = RealtimeSession(conn, _slow_until(asyncio.Event()))
+    async with session:
+        events = asyncio.create_task(drain_events(session))
+        await _until(lambda: bool(conn.results()) and 'c2' not in session._pending_tool_calls)  # pyright: ignore[reportPrivateUsage]
+        assert conn.results() == [ToolResult(tool_call_id='c1', output='fast result')]
+        assert session._core.result_asks_reply('c1')  # pyright: ignore[reportPrivateUsage]
+        assert session._core.requests_ahead() > 0  # pyright: ignore[reportPrivateUsage]
+        await session.close()
+        events.cancel()
+
+
 async def test_provider_cancelled_call_leaves_no_reply_owed() -> None:
     """A call the provider cancels (a barge-in) means its batch won't be answered: no reply is owed or waited for.
 
@@ -13246,3 +13389,123 @@ async def test_tool_rounds_the_connection_keeps_stay_in_the_replay() -> None:
             await _until(lambda: conn.attempts == 1)
         replayed = session._core.replayable_messages()  # pyright: ignore[reportPrivateUsage]
         assert any(isinstance(part, ToolCallPart) for message in replayed for part in message.parts)
+
+
+@pytest.mark.parametrize('limited', [False, True])
+async def test_agent_max_tool_concurrency_bounds_realtime_tool_calls(limited: bool) -> None:
+    """A session bounds its tool calls by the agent's `max_tool_concurrency`, as a standard run does.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+    attempts = 0
+    finished = 0
+    changed = asyncio.Condition()
+    release = asyncio.Event()
+
+    class CountingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            nonlocal attempts
+            async with changed:
+                attempts += 1
+                changed.notify_all()
+            await super().acquire(source)
+
+    agent = Agent(max_tool_concurrency=CountingLimiter(2) if limited else None)
+
+    @agent.tool_plain
+    async def work() -> str:
+        nonlocal active, peak, finished
+        async with changed:
+            active += 1
+            peak = max(peak, active)
+            changed.notify_all()
+        await release.wait()
+        async with changed:
+            active -= 1
+            finished += 1
+            changed.notify_all()
+        return 'done'
+
+    connection = BlockingRealtimeConnection(
+        [ToolCall(tool_call_id=f'call-{index}', tool_name='work', args='{}') for index in range(3)]
+    )
+    async with agent.realtime(FakeRealtimeModel(connection)).session() as session:
+        events = asyncio.create_task(drain_events(session))
+        # Hold the calls until the limit is saturated: all three asked the limiter for a slot and two got one, or,
+        # without a limit, all three are running.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with changed:
+                await changed.wait_for(lambda: (attempts == 3 and active == 2) if limited else active == 3)
+        release.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with changed:
+                await changed.wait_for(lambda: finished == 3)
+        await session.close()
+        events.cancel()
+
+    assert peak == (2 if limited else 3)
+
+
+async def test_agent_max_tool_concurrency_frees_the_slot_while_a_realtime_approval_is_pending() -> None:
+    """A call waiting on its approval handler doesn't hold a `max_tool_concurrency` slot; it takes one again to run.
+
+    Not a VCR test: the claim is about which call holds the slot while a handler waits, which a recording can't schedule.
+    """
+    executed: list[str] = []
+    slots: list[str] = []
+
+    class RecordingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            await super().acquire(source)
+            slots.append(f'take {source}')
+
+        def release(self) -> None:
+            slots.append('give back')
+            super().release()
+
+    agent: Agent[None, str] = Agent(max_tool_concurrency=RecordingLimiter(1))
+    answer: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+
+    @agent.tool_plain(requires_approval=True)
+    def transfer_funds() -> str:
+        executed.append('ran')
+        return 'transferred'
+
+    @agent.tool_plain
+    def look_up_balance() -> str:
+        return 'balance'
+
+    async def ask_a_person(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        return DeferredToolResults(approvals={call.tool_call_id: await answer for call in requests.approvals})
+
+    conn = FakeRealtimeConnection(
+        [
+            ToolCall(tool_call_id='transfer', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='balance', tool_name='look_up_balance', args='{}'),
+            ResponseDone(),
+        ]
+    )
+    results: list[str] = []
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with agent.realtime(
+            FakeRealtimeModel(conn), capabilities=[HandleDeferredToolCalls(handler=ask_a_person)]
+        ).session() as session:
+            async for event in session:
+                if isinstance(event, FunctionToolResultEvent):
+                    results.append(event.part.tool_call_id)
+                    # The balance call ran with the only slot free while the transfer waited on its approval.
+                    if not answer.done():
+                        answer.set_result(True)
+
+    assert results == ['balance', 'transfer']
+    assert executed == ['ran']
+    assert slots == [
+        'take tool:transfer_funds',
+        'give back',
+        'take tool:look_up_balance',
+        'give back',
+        'take tool:transfer_funds',
+        'give back',
+    ]

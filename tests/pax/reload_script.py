@@ -23,7 +23,7 @@ from pydantic_ai import Agent, ModelRequestContext, RunContext, models
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.messages import ModelRequest, UserPromptPart
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.step_persistence.conversations import SqliteConversationStore
+from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat, warm_imports
 from pydantic_ai_pax.app import STOCK_PLUGINS
 from pydantic_ai_pax.config import PluginSettings
@@ -41,7 +41,7 @@ def start_warming_and_wait(modules: Sequence[str] = warm_imports.FIRST_USE_MODUL
     # before Python 3.14 `tuple()` then fails to resize it with `SystemError`, failing that thread's import. A module
     # it finished first, such as `openai.types.responses.response_output_text`, stays cached but missing from its
     # re-imported parent package, so `/set model` fails for the rest of the process. Finish warming before prompting.
-    # `/reload` re-executes `warm_imports` and drops this wrapper, which holds only because CLAI2 starts warming once
+    # `/reload` re-executes `warm_imports` and drops this wrapper, which holds only because Pax starts warming once
     # per process, before any reload.
     thread = start_warming(modules)
     thread.join()
@@ -76,7 +76,7 @@ async def main(root: Path, mode: str) -> None:
         'class Example(Plugin):\n'
         '    async def on_session_start(self, event):\n'
         '        assert isinstance(event, SessionStart)\n'
-        '        self.host.console.print(f"plugin start {event.settings.model} {event.settings.thinking}")\n'
+        "        self.host.console.print(f\"plugin start {self.host.setting('model')} {self.host.setting('display.thinking')}\")\n"
         '    async def on_session_end(self, event):\n'
         '        self.host.console.print("plugin end")\n'
         '    async def on_turn_start(self, event):\n'
@@ -210,7 +210,7 @@ async def main(root: Path, mode: str) -> None:
             else DEFAULT_PLUGINS,
             project=ProjectSettings(plugins=(PluginSettings(id='unapproved', factory='unapproved', enabled=False),)),
         )
-    conversations = SqliteConversationStore(database=root / 'sessions.db')
+    conversations = SqliteSessionStore(database=root / 'sessions.db')
     summaries = await conversations.listing()
     assert len(summaries) == 1, summaries
     saved = await conversations.get(conversation_id=summaries[0].id)
@@ -222,7 +222,7 @@ async def main(root: Path, mode: str) -> None:
         if isinstance(part, UserPromptPart)
     ] == seen[2]
     text = output.getvalue()
-    assert '/reload: Reload CLAI2 code without restarting' in text, text
+    assert '/reload: Reload Pax code without restarting' in text, text
     assert 'Usage: /reload' in text, text
     assert ('Goodbye.' if mode == 'unchanged' else 'Updated goodbye.') in text, text
     assert text.count('plugin end') == 3, text
@@ -243,11 +243,11 @@ async def main(root: Path, mode: str) -> None:
     assert store.load().model == 'test' and not store.load().thinking
     assert store.load().theme == 'github_light'
     if mode in ('unchanged', 'success', 'custom', 'new_imports', 'stock'):
-        assert text.count('CLAI2 reloaded. Conversation preserved.') == 2, text
+        assert text.count('Pax reloaded. Conversation preserved.') == 2, text
         assert ('Use /help.' if mode == 'unchanged' else 'Use updated /help.') in text, text
     else:
         assert text.count('Reload failed:') == 1, text
-        assert text.count('CLAI2 reloaded. Conversation preserved.') == 1, text
+        assert text.count('Pax reloaded. Conversation preserved.') == 1, text
         assert 'Use /help.' in text, text
         assert 'pydantic_ai_pax.new_module' not in sys.modules
     assert ('Harness is not refreshed by /reload.' in text) == (mode == 'harness'), text
@@ -262,13 +262,13 @@ async def transcript_reload(root: Path) -> None:
     from pydantic_ai_pax.runtime.reloading import reload_clai
     from pydantic_ai_pax.ui.prompt import prompt_transcript
 
-    transcript = prompt_transcript.TranscriptBuffer(max_lines=3, max_chars=100)
+    transcript = prompt_transcript.TranscriptBuffer(max_lines=6, max_chars=100)
     transcript.write('before\n')
 
     def render(*, source: str, width: int) -> str:
         return source + '\n'
 
-    block = transcript.markdown(render=render, width=80, changed=lambda: None)
+    block = transcript.markdown(render=render, width=80)
     block.extend('markdown')
     block.write('markdown\n')
     model = TestModel(call_tools=[], custom_output_text='hello')

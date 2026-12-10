@@ -45,6 +45,7 @@ _PRIVATE_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
     # IPv4 IANA-reserved / special-purpose ranges (not globally routable)
     ipaddress.IPv4Network('192.0.0.0/24'),  # IETF Protocol Assignments (RFC 6890)
     ipaddress.IPv4Network('192.0.2.0/24'),  # TEST-NET-1 (RFC 5737)
+    ipaddress.IPv4Network('192.88.99.2/32'),  # 6a44-relay anycast (RFC 6751)
     ipaddress.IPv4Network('198.18.0.0/15'),  # Network benchmarking (RFC 2544)
     ipaddress.IPv4Network('198.51.100.0/24'),  # TEST-NET-2 (RFC 5737)
     ipaddress.IPv4Network('203.0.113.0/24'),  # TEST-NET-3 (RFC 5737)
@@ -60,12 +61,26 @@ _PRIVATE_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
     ipaddress.IPv6Network('::ffff:0:0:0/96'),  # IPv4-translated (RFC 2765, obsoleted), inside IETF-reserved ::/8
     ipaddress.IPv6Network('100::/64'),  # Discard prefix (RFC 6666)
     ipaddress.IPv6Network('100:0:0:1::/64'),  # Dummy prefix (RFC 9780)
+    ipaddress.IPv6Network('2001::/23'),  # IETF Protocol Assignments (RFC 2928), less `_PRIVATE_NETWORK_EXCEPTIONS`
     ipaddress.IPv6Network('2001::/32'),  # Teredo tunneling (RFC 4380)
     ipaddress.IPv6Network('2001:2::/48'),  # Benchmarking (RFC 5180)
     ipaddress.IPv6Network('2001:db8::/32'),  # Documentation (RFC 3849)
     ipaddress.IPv6Network('3fff::/20'),  # Documentation (RFC 9637)
     ipaddress.IPv6Network('5f00::/16'),  # Segment Routing (SRv6) SIDs (RFC 9602)
     ipaddress.IPv6Network('ff00::/8'),  # Multicast (RFC 4291)
+)
+
+# The globally reachable assignments inside `2001::/23`, which IANA marks not globally reachable
+# unless a more specific assignment is. The table does not block these addresses, but an IPv4
+# that one embeds is still checked against it.
+_PRIVATE_NETWORK_EXCEPTIONS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network('2001:1::1/128'),  # Port Control Protocol anycast (RFC 7723)
+    ipaddress.IPv6Network('2001:1::2/128'),  # TURN anycast (RFC 8155)
+    ipaddress.IPv6Network('2001:1::3/128'),  # DNS-SD Service Registration Protocol anycast (RFC 9665)
+    ipaddress.IPv6Network('2001:3::/32'),  # AMT (RFC 7450)
+    ipaddress.IPv6Network('2001:4:112::/48'),  # AS112-v6 (RFC 7535)
+    ipaddress.IPv6Network('2001:20::/28'),  # ORCHIDv2 (RFC 7343)
+    ipaddress.IPv6Network('2001:30::/28'),  # Drone Remote ID entity tags (RFC 9374)
 )
 
 # RFC 6052 §2.2: byte offsets (within the 16-byte address) of the embedded IPv4 for each
@@ -134,6 +149,8 @@ _CLOUD_METADATA_IPV6: frozenset[ipaddress.IPv6Address] = frozenset(
 
 _MAX_REDIRECTS = 10
 _DEFAULT_TIMEOUT = 30  # seconds
+DEFAULT_MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+"""Default maximum response body size of a download, also the per-file limit for file URLs."""
 _SENSITIVE_HEADERS = frozenset(('authorization', 'cookie', 'proxy-authorization'))
 
 
@@ -305,8 +322,8 @@ def is_private_ip(ip_str: str) -> bool:
     """Check if an IP address is in a private/internal range.
 
     Handles both IPv4 and IPv6 addresses, including IPv6 transition forms that embed an
-    IPv4 address (IPv4-mapped, IPv4-compatible, 6to4, NAT64, ISATAP) and zone-scoped
-    literals.
+    IPv4 address (IPv4-mapped, IPv4-compatible, 6to4, ISATAP, and NAT64 under
+    `64:ff9b::/96` and `64:ff9b:1::/48`) and zone-scoped literals.
     """
     ip = _parse_ip(ip_str)
     if ip is None:
@@ -315,7 +332,11 @@ def is_private_ip(ip_str: str) -> bool:
     targets: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip]
     if isinstance(ip, ipaddress.IPv6Address):
         targets.extend(_embedded_ipv4s(ip, exhaustive=False))
-    return any(target in network for target in targets for network in _PRIVATE_NETWORKS)
+    return any(
+        any(target in network for network in _PRIVATE_NETWORKS)
+        and not any(target in network for network in _PRIVATE_NETWORK_EXCEPTIONS)
+        for target in targets
+    )
 
 
 async def resolve_hostname(hostname: str) -> list[str]:
@@ -485,7 +506,8 @@ async def validate_and_resolve_url(url: str, allow_local: bool) -> ResolvedUrl:
         if not allow_local and is_private_ip(ip):
             raise ValueError(
                 f'Access to private/internal IP address ({ip}) is blocked. '
-                f'Use force_download="allow-local" to allow local network access.'
+                "Pass `allow_local=True` to allow local network access, or set `force_download='allow-local'` "
+                'on a file URL.'
             )
 
     # Use the first resolved IP
@@ -650,22 +672,28 @@ def _update_cookie_jar(
 
 async def safe_download(
     url: str,
+    *,
     allow_local: bool = False,
     max_redirects: int = _MAX_REDIRECTS,
     timeout: int = _DEFAULT_TIMEOUT,
     headers: dict[str, str] | None = None,
     allowed_domains: list[str] | None = None,
     blocked_domains: list[str] | None = None,
-    max_bytes: int | None = None,
+    max_bytes: int | None = DEFAULT_MAX_DOWNLOAD_BYTES,
 ) -> httpx2.Response:
     """Download content from a URL with SSRF protection.
 
+    Use it to fetch a URL your application doesn't control, such as one a user or a model supplied.
+    [`download_item`][pydantic_ai.models.download_item] downloads file URLs through this function.
+
     This function:
+
     1. Validates the URL protocol (only http/https allowed)
     2. Validates the hostname against allowed/blocked domain lists
     3. Resolves the hostname to IP addresses
-    4. Validates that no resolved IP is private (unless allow_local=True)
-    5. Always blocks cloud metadata endpoints
+    4. Validates that no resolved IP is private (unless `allow_local=True`), see
+       [Blocked addresses](../../input.md#blocked-addresses)
+    5. Refuses cloud metadata addresses, also when `allow_local=True`
     6. Makes the request to the resolved IP with the Host header set
     7. Manually follows redirects, validating each hop
     8. Keeps server-set cookies isolated by original hostname rather than the
@@ -674,29 +702,35 @@ async def safe_download(
     Args:
         url: The URL to download from.
         allow_local: If True, allows requests to private/internal IP addresses.
-                    Cloud metadata endpoints are always blocked regardless.
+                    Cloud metadata addresses are refused regardless.
         max_redirects: Maximum number of redirects to follow (default: 10).
         timeout: Request timeout in seconds (default: 30).
-        max_bytes: Maximum response-body size in bytes. When set, the response body
+        max_bytes: Maximum response-body size in bytes (default: 50 MiB). The response body
             is read as a stream and rejected once either the decoded body or the
-            encoded stream it arrives in exceeds this limit.
+            encoded stream it arrives in exceeds this limit. With a limit, only unencoded
+            and `gzip`- or `x-gzip`-encoded bodies are accepted. Pass `None` to read the body without a limit.
         headers: Additional HTTP headers to include in the request.
                 The `Host` header is always set to the original host, including a
                 non-default port, and cannot be overridden. Sensitive headers (`Authorization`,
                 `Cookie`, `Proxy-Authorization`) are stripped when a redirect
                 crosses origins (scheme + host + port), except for a same-host
-                http:80→https:443 upgrade.
+                http:80→https:443 upgrade. Caller-supplied headers are sent to the
+                initial URL, and headers outside that sensitive set (such as `X-API-Key`)
+                are forwarded across origins on redirects. Avoid passing credentials
+                when fetching untrusted URLs; for authenticated downloads, validate
+                the full HTTPS origin first and pass `max_redirects=0`.
         allowed_domains: If set, only these hostnames are permitted (exact match, ignoring case,
                 a trailing dot, and IDNA spelling). Checked on every hop including redirects.
         blocked_domains: If set, these hostnames are rejected (exact match, ignoring case,
                 a trailing dot, and IDNA spelling). Checked on every hop including redirects.
 
     Returns:
-        The httpx2.Response object.
+        The `httpx2.Response`, with its body already read.
 
     Raises:
-        ValueError: If the URL fails SSRF validation, domain validation,
-                or too many redirects occur.
+        ValueError: If the URL fails SSRF validation or domain validation, too many
+                redirects occur, the body exceeds `max_bytes`, or `max_bytes` is set and the body
+                has a content encoding other than `gzip` or `x-gzip`.
         httpx2.HTTPStatusError: If the response has an error status code. When legacy
             `httpx` is installed, this also matches `httpx.HTTPStatusError` handlers.
         httpx2.RequestError: If the request fails or the response body cannot be read.

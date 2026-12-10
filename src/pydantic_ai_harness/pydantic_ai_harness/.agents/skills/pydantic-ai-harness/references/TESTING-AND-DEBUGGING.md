@@ -11,7 +11,7 @@ Harness capabilities are real code (they write files, run commands, call answere
 model with a `FunctionModel` and let the capabilities execute against temp directories and in-memory
 stores. `Agent.override(model=..., workspace=...)` swaps both without touching the production agent;
 `workspace=` takes a backend such as `LocalWorkspaceBackend(tmp_dir)`. This also works on an agent
-with `ModalSandbox`/`E2BSandbox`/`RenderSandbox`/`SpritesSandbox`/`DaytonaSandbox`/`BoxdSandbox`/`KubernetesSandbox`/`OpenSandbox` attached: no sandbox is created, no factory needed.
+with `ModalSandbox`/`E2BSandbox`/`RenderSandbox`/`SpritesSandbox`/`DaytonaSandbox`/`BoxdSandbox`/`BedrockAgentCoreSandbox`/`KubernetesSandbox`/`OpenSandbox` attached: no sandbox is created, no factory needed.
 
 - `FunctionModel`: return a `ToolCallPart` on the first request and a `TextPart` once results are in.
 - `TestModel(call_tools=[])`: smoke test that the agent builds and runs. Plain `TestModel()` calls every
@@ -173,7 +173,7 @@ print(asked[0].questions[0].header)
 `Memory()` defaults to `InMemoryMemoryStore`. Seed it with `InMemoryMemoryStore({'<scope>/<file>': text})`, where
 scope is `agent_name` (default `'main'`), prefixed by `namespace/` when one is set, and read `store.files`
 afterwards. The snapshot is a `MemorySnapshotPart` kept in message history, which the model gets
-as data in a `<memory>` tag on the user channel. It's added on a run's first request only when
+as data in a `<memory>` tag on the user channel, before the prompt. It's added on a run's first request only when
 memory changed since the last one.
 
 ```python
@@ -190,8 +190,8 @@ injected: list[str] = []
 
 def script(messages, info):
     if len(messages) == 1:
-        # The model gets the snapshot framed: its last user part's text is the `<memory>` element.
-        injected.append(''.join(item.content for item in messages[0].parts[-1].content))
+        # The model gets the snapshot framed, before the prompt: the user part ahead of `hi` is the `<memory>` element.
+        injected.append(''.join(item.content for item in messages[0].parts[-2].content))
         return ModelResponse(parts=[ToolCallPart('write_memory', {'content': '- uses uv'})])
     return ModelResponse(parts=[TextPart('ok')])
 

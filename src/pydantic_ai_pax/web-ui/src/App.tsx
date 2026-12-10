@@ -35,6 +35,7 @@ import {
   type Chat,
 } from './state'
 import { WorkersContext } from './workers'
+import { loadDrafts, saveSessionDraft, setSessionDraft, storedDraft, type Drafts } from './drafts'
 
 type Theme = 'dark' | 'light'
 /** What the main pane shows: the session, or the orchestrator chat. */
@@ -129,7 +130,7 @@ export function App() {
     () => localStorage.getItem('clai-monty') === 'open' && !changes && !localStorage.getItem('clai-side-panel'),
   )
   const [preview, setPreview] = useState<Saved | null>(null)
-  // The session the user picked, until it shows: CLAI makes it live, then its snapshot comes.
+  // The session the user picked, until it shows: Pax makes it live, then its snapshot comes.
   const [opening, setOpening] = useState<Opening | null>(null)
   // The delegated task whose transcript the main pane shows instead of the session's.
   const [worker, setWorker] = useState<string | null>(null)
@@ -171,10 +172,42 @@ export function App() {
   // The command palette, with every command the registry offers.
   const [commandPalette, setCommandPalette] = useState(false)
   const closeCommandPalette = useCallback(() => setCommandPalette(false), [])
-  // Each session's unsent draft, by conversation ID, so switching away and back keeps it.
-  const [drafts, setDrafts] = useState<Record<string, string>>({})
-  const draft = drafts[shown ?? ''] ?? ''
-  const setDraft = useCallback((text: string) => setDrafts((all) => ({ ...all, [shown ?? '']: text })), [shown])
+  // Each session's unsent text draft, by conversation ID, kept across session switches and reloads.
+  const [drafts, setDrafts] = useState<Drafts>(loadDrafts)
+  const draftRevisions = useRef(new Map<string, number>())
+  const draftKey = shown ?? ''
+  const draft = drafts.get(draftKey) ?? ''
+  const setDraft = useCallback(
+    (text: string) => {
+      draftRevisions.current.set(draftKey, (draftRevisions.current.get(draftKey) ?? 0) + 1)
+      setDrafts((all) => setSessionDraft(all, draftKey, text))
+      if (shown !== null) saveSessionDraft(shown, text)
+    },
+    [draftKey, shown],
+  )
+  const sendDraft = useCallback(
+    async (submitted: string, enter: () => Promise<void>) => {
+      const id = shown
+      const key = draftKey
+      const revision = (draftRevisions.current.get(key) ?? 0) + 1
+      draftRevisions.current.set(key, revision)
+      const stored = id === null ? null : storedDraft(id)
+      // Clear the composer immediately, but keep `localStorage` until the server accepts the send.
+      setDrafts((all) => setSessionDraft(all, key, ''))
+      try {
+        await enter()
+        if (draftRevisions.current.get(key) === revision && id !== null) saveSessionDraft(id, '')
+      } catch (error) {
+        if (draftRevisions.current.get(key) === revision) {
+          setDrafts((all) => setSessionDraft(all, key, submitted))
+          // Another tab may have changed or cleared the stored draft meanwhile; keep its choice.
+          if (id !== null && storedDraft(id) === stored) saveSessionDraft(id, submitted)
+        }
+        throw error
+      }
+    },
+    [draftKey, shown],
+  )
   // Each session's pasted images, kept as its draft is.
   const [attached, setAttached] = useState<Record<string, readonly Attachment[]>>({})
   const attachments = attached[shown ?? ''] ?? NO_ATTACHMENTS
@@ -373,8 +406,8 @@ export function App() {
 
   const shownTitle = opening?.title ?? chat.session?.title
   useEffect(() => {
-    if (pane === 'orchestrator') document.title = 'Orchestrator · CLAI'
-    else document.title = shownTitle ? `${shownTitle} · CLAI` : 'CLAI'
+    if (pane === 'orchestrator') document.title = 'Orchestrator · Pax'
+    else document.title = shownTitle ? `${shownTitle} · Pax` : 'Pax'
   }, [shownTitle, pane])
 
   // The picked session showing ends the wait for it; `show` already closed any preview and worker.
@@ -401,7 +434,7 @@ export function App() {
     return () => window.clearTimeout(timer)
   }, [opening])
 
-  // A CLAI that does not come back from `/update`'s restart, such as one whose port was taken, leaves the page waiting.
+  // A Pax that does not come back from `/update`'s restart, such as one whose port was taken, leaves the page waiting.
   const restarting = state.update !== null && (state.update.restarting || connection !== 'open')
   const [lost, setLost] = useState(false)
   useEffect(() => {
@@ -415,12 +448,12 @@ export function App() {
     <div className="opening-overlay" role="status">
       {!lost && <span className="spinner" />}
       {lost ? (
-        <span>CLAI did not come back at this address. Check the terminal it runs in.</span>
+        <span>Pax did not come back at this address. Check the terminal it runs in.</span>
       ) : restarting ? (
-        <span>Restarting CLAI…</span>
+        <span>Restarting Pax…</span>
       ) : (
         <span>
-          Updating CLAI to <span className="opening-title">{state.update.target}</span>…
+          Updating Pax to <span className="opening-title">{state.update.target}</span>…
           {state.update.line && <span className="update-line mono">{state.update.line}</span>}
         </span>
       )}
@@ -523,7 +556,7 @@ export function App() {
     setOpening(null)
   }, [])
 
-  // A session another CLAI runs only shows here; continuing it, in a fork of it, is the reader's choice.
+  // A session another Pax runs only shows here; continuing it, in a fork of it, is the reader's choice.
   const continueInFork = useCallback(
     (saved: Saved) => {
       const request = ++picked.current
@@ -563,7 +596,7 @@ export function App() {
         return
       }
       setOpening(session)
-      /** Show the saved session read-only when CLAI can only show it, as when its directory is gone; whether it did. */
+      /** Show the saved session read-only when Pax can only show it, as when its directory is gone; whether it did. */
       const readOnly = async () => {
         const saved = await api.transcript(session.id)
         if (request !== picked.current || saved.openable) return false
@@ -696,6 +729,7 @@ export function App() {
       onMenu={openMenu}
       draft={draft}
       onDraft={setDraft}
+      onSend={sendDraft}
       queue={chat.queue}
       history={prompts}
       attachments={attachments}
@@ -828,10 +862,10 @@ export function App() {
               <div className="preview-banner">
                 <span>
                   {preview.owner_pid !== null
-                    ? `Running in another CLAI (pid ${preview.owner_pid}). You can read it here.`
+                    ? `Running in another Pax (pid ${preview.owner_pid}). You can read it here.`
                     : preview.missing
                       ? `Saved in ${preview.workspace}, which no longer exists. You can read it here.`
-                      : `Saved in ${preview.workspace}. Start CLAI there to continue it.`}
+                      : `Saved in ${preview.workspace}. Start Pax there to continue it.`}
                 </span>
                 {preview.owner_pid !== null && (
                   <button className="ghost small" onClick={() => continueInFork(preview)}>
@@ -911,7 +945,7 @@ export function App() {
         {!settings && updating}
         {connection === 'expired' && (
           <div className="toast expired" role="alert">
-            This page belongs to an earlier CLAI. Open the new address it printed.
+            This page belongs to an earlier Pax. Open the new address it printed.
           </div>
         )}
         {toast && (
@@ -995,6 +1029,7 @@ export function App() {
             setPane('session')
             setWorker(null)
             closePreview()
+            composer.current?.clearRecall()
             setDraft(text)
             window.setTimeout(() => composer.current?.focus())
           }}

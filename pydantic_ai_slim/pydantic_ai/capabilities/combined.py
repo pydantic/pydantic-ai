@@ -19,7 +19,7 @@ from pydantic_ai._instructions import (
 )
 from pydantic_ai._utils import aclose_all, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest
-from pydantic_ai.messages import AgentStreamEvent, Authority, ModelResponse, ToolCallPart
+from pydantic_ai.messages import AgentStreamEvent, Authority, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -43,6 +43,9 @@ from .abstract import (
     WrapOutputProcessHandler,
     WrapOutputValidateHandler,
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
+    _history_processed,  # pyright: ignore[reportPrivateUsage]
+    _history_processing,  # pyright: ignore[reportPrivateUsage]
+    _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
 )
 from .wrapper import WrapperCapability
@@ -50,6 +53,7 @@ from .wrapper import WrapperCapability
 if TYPE_CHECKING:
     from pydantic_ai import _agent_graph
     from pydantic_ai.agent.abstract import AbstractAgent
+    from pydantic_ai.capabilities.compaction import CompactionRequest, CompactionResult
     from pydantic_ai.models import KnownModelName, Model, ModelRequestContext, ModelResolutionContext
     from pydantic_ai.output import OutputContext
     from pydantic_ai.result import FinalResult
@@ -146,34 +150,38 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         # are built from the same list, and `sort_capabilities` is stable, so neither reorders one
         # occurrence of an object past another.
         pending = {key: list(decisions) for key, decisions in replacements.items()}
-
-        def take(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
-            decisions = pending[id(capability)]
-            return decisions.pop(0) if len(decisions) > 1 else decisions[0]
-
-        def rebind(source: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
-            if id(source) in replacements:
-                return take(source)
-            # Anything else is a retained container: `_instruction_sources` holds either direct
-            # children, replaced above, or the containers flattening splatted out. Those are not in
-            # `capabilities` and so not in `replacements`, and left alone one would keep answering
-            # from the children it had before the bind, with its leaves absent from the ordering
-            # positions sorting its part last. Its children *are* in `replacements`, having been
-            # flattened into the very list that was just rebound, so rebuild it from those.
-            assert isinstance(source, CombinedCapability)
-            rebound_children = [
-                child if id(child) not in replacements else take(child) for child in source.capabilities
-            ]
-            surviving = [child for child in rebound_children if child is not None]
-            # A retained container that lost every child contributes no instructions any more, so
-            # it drops out of the composition view rather than lingering as an empty source.
-            return source._rebound(surviving, replacements) if surviving else None
-
         new_self._instruction_sources = [
-            rebound for source in new_self._instruction_sources if (rebound := rebind(source)) is not None
+            rebound
+            for source in new_self._instruction_sources
+            if (rebound := self.__rebind_source(source, replacements, pending)) is not None
         ]
         new_self.__normalize_capabilities()
         return new_self
+
+    # Name-mangled for the same reason as `__normalize_capabilities`: it is part of the rebind invariant.
+    def __rebind_source(
+        self,
+        source: AbstractCapability[AgentDepsT],
+        replacements: Mapping[int, Sequence[AbstractCapability[AgentDepsT] | None]],
+        pending: dict[int, list[AbstractCapability[AgentDepsT] | None]],
+    ) -> AbstractCapability[AgentDepsT] | None:
+        """What an instruction source of a rebound container becomes, taking its decisions from `pending`."""
+        if id(source) in replacements:
+            return _take_decision(source, pending)
+        # Anything else is a retained container: `_instruction_sources` holds either direct
+        # children, replaced above, or the containers flattening splatted out. Those are not in
+        # `capabilities` and so not in `replacements`, and left alone one would keep answering
+        # from the children it had before the bind, with its leaves absent from the ordering
+        # positions sorting its part last. Its children *are* in `replacements`, having been
+        # flattened into the very list that was just rebound, so rebuild it from those.
+        assert isinstance(source, CombinedCapability)
+        rebound_children = [
+            child if id(child) not in replacements else _take_decision(child, pending) for child in source.capabilities
+        ]
+        surviving = [child for child in rebound_children if child is not None]
+        # A retained container that lost every child contributes no instructions any more, so
+        # it drops out of the composition view rather than lingering as an empty source.
+        return source._rebound(surviving, replacements) if surviving else None
 
     # Name-mangled deliberately: this upholds a base-class invariant on rebinds, so a
     # subclass attribute of the same name must not be able to override it.
@@ -264,6 +272,17 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     def _has_prepare_model_request(self) -> bool:
         return any(c._has_prepare_model_request for c in self._dispatch)
 
+    @property
+    def _has_process_history(self) -> bool:
+        # A subclass's own override counts, as `WrapperCapability`'s does, so it runs even when no child processes.
+        return type(self).process_history is not CombinedCapability.process_history or any(
+            c._has_process_history for c in self._dispatch
+        )
+
+    @property
+    def _has_after_model_request(self) -> bool:
+        return any(c._has_after_model_request for c in self._dispatch)
+
     def _handles_model_request_error(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> bool:
         return any(
             capability._has_on_model_request_error
@@ -271,6 +290,37 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             and capability._handles_model_request_error(cap_ctx, request_context)
             for capability in self._dispatch
         )
+
+    @property
+    def _has_compact_history(self) -> bool:
+        return any(c._has_compact_history for c in self._dispatch)
+
+    def _handles_compact_history(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return any(
+            capability._has_compact_history
+            and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
+            and capability._handles_compact_history(cap_ctx)
+            for capability in self._dispatch
+        )
+
+    def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return any(
+            (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
+            and capability._handles_deferred_tool_calls(cap_ctx)
+            for capability in self._dispatch
+        )
+
+    async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
+        for capability in self._dispatch:
+            if not await capability._hands_streamed_deferred_calls_to_handlers(ctx):
+                return False
+        return True
+
+    async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
+        for capability in self._dispatch:
+            if not await capability._refuses_output_while_pending(ctx):
+                return False
+        return True
 
     @property
     def _can_supply_model(self) -> bool:
@@ -322,6 +372,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         for capability in self._dispatch:
             capability._validate_runtime_capabilities(ctx, capabilities)
 
+    def _validate_override_capabilities(self, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> None:
+        for capability in self._dispatch:
+            capability._validate_override_capabilities(capabilities)
+
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         # The children's contributions, not `_collect_instructions`: that asks whether a subclass
         # took this method over, and answering it by calling this method is a loop.
@@ -371,10 +425,25 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         is answered by its children rather than routed back into its own override.
         """
         instructions: list[SourcedInstruction[AgentDepsT]] = []
+        lowered = {id(source.capability) for source in self._lowered_instruction_sources()}
         for capability in self._ordered_instruction_sources():
-            if capability.defer_loading is not True:
+            # A capability below operator authority states its instructions in history instead.
+            if capability.defer_loading is not True and id(capability) not in lowered:
                 instructions.extend(capability._collect_instructions())
         return instructions
+
+    def _lowered_instruction_sources(self) -> list[_LoweredInstructionSource[AgentDepsT]]:
+        # Each source is judged on its own: `with_authority` lowers a container's children too. A container whose
+        # subclass took `get_instructions` over decides what it says instead of its lowered children, whose toolsets'
+        # instructions are still stated; below operator authority, what it says is a block of its own.
+        children = [
+            source
+            for capability in self._ordered_instruction_sources()
+            for source in capability._lowered_instruction_sources()
+        ]
+        if type(self).get_instructions is CombinedCapability.get_instructions:
+            return children
+        return [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
 
     def get_model_settings(self) -> ModelSettings | Callable[[RunContext[AgentDepsT]], ModelSettings] | None:
         # Collect settings in order, preserving each capability's position in the merge chain.
@@ -738,15 +807,41 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     # --- Model request lifecycle hooks ---
 
+    async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
+        for capability in self._dispatch:
+            if capability._has_process_history and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+                messages = await capability.process_history(cap_ctx, messages)
+        return messages
+
+    async def _before_model_request_step(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if type(self).process_history is not CombinedCapability.process_history:
+            # A combination that processes the history itself runs its own `process_history`, then
+            # `before_model_request`.
+            return await super()._before_model_request_step(ctx, request_context)
+        # The children's steps run where `before_model_request` dispatches to them, so a subclass that overrides only
+        # `before_model_request` keeps their processing where its `super()` call is.
+        with _history_processing(done=False):
+            return await self.before_model_request(ctx, request_context)
+
     async def before_model_request(
         self,
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
+        # Unless this combination, or a container around it, already processed the history, each child's
+        # `process_history` runs at its own position in the chain, right before its `before_model_request`.
+        with_processing = (
+            type(self).process_history is CombinedCapability.process_history and not _history_processed.get()
+        )
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 messages = request_context.messages
-                request_context = await capability.before_model_request(cap_ctx, request_context)
+                if with_processing:
+                    request_context = await capability._before_model_request_step(cap_ctx, request_context)
+                else:
+                    request_context = await capability.before_model_request(cap_ctx, request_context)
                 keep_mirroring(messages, request_context)
         return request_context
 
@@ -816,6 +911,15 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         finally:
             # The raised error's traceback holds this frame; retaining error would keep ctx.deps in a cycle.
             del error
+
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        # In dispatch order: the first capability that compacts wins, and the ones after it are its fallbacks.
+        for capability in self._dispatch:
+            if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None and (
+                result := await capability.compact_history(cap_ctx, request)
+            ) is not None:
+                return result
+        return None
 
     # --- Tool validate lifecycle hooks ---
 
@@ -1100,6 +1204,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 break
             remaining = remaining_or_none
         return accumulated if any_handled else None
+
+
+def _take_decision(
+    capability: AbstractCapability[AgentDepsT],
+    pending: dict[int, list[AbstractCapability[AgentDepsT] | None]],
+) -> AbstractCapability[AgentDepsT] | None:
+    decisions = pending[id(capability)]
+    return decisions.pop(0) if len(decisions) > 1 else decisions[0]
 
 
 # --- Composition helpers ---

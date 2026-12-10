@@ -25,7 +25,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai import Agent, AgentRunResult, RunContext, ToolOutput
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools, on_event
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
@@ -36,6 +36,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
+from pydantic_ai.in_flight import InFlightWork, InFlightWorkEvent
 from pydantic_ai.messages import (
     CapabilityEvent,
     FinalResultEvent,
@@ -100,6 +101,7 @@ from pydantic_ai_harness.sub_agents import (
     is_task_report,
     serialize_message,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._rendering import sent_messages
 
 from .._deferred_tools import pending_agent
@@ -208,13 +210,14 @@ def echo_last_return(messages: list[ModelMessage]) -> ModelResponse:
 
 @dataclass
 class Recorder(AbstractCapability[Any]):
-    """Records every capability event the run emits, which in these runs are the `sub_agents` ones."""
+    """Records the `sub_agents` capability events the run emits."""
 
     events: list[CapabilityEvent] = field(default_factory=list[CapabilityEvent])
 
     @on_event(CapabilityEvent)
     async def record(self, ctx: RunContext[Any], event: CapabilityEvent) -> None:
-        self.events.append(event)
+        if event.kind.startswith('sub_agents.'):
+            self.events.append(event)
 
     def of(self, event_type: type[Any]) -> list[Any]:
         return [event for event in self.events if isinstance(event, event_type)]
@@ -544,6 +547,44 @@ class TestSubAgentsTaskControl:
         assert tool_returns(result.all_messages())[1].startswith('Message sent to task ')
         assert seen[-1] == 'Focus on y.'
         assert instructions[-1].endswith('That agent may send you further messages about it while you work.')
+
+    async def test_an_output_while_a_task_runs_is_refused_until_its_report_arrives(self) -> None:
+        """The parent can't finish while a background task it started is running (#16679).
+
+        Its output tool call is refused while the task runs, and the parent gives its output once it has read the
+        task's report. The first refusal goes back at once; a second one waits for the report.
+        """
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('child done')), tools=[gate.pause])
+        attempts = 0
+
+        async def finish(messages: list[ModelMessage]) -> ModelResponse:
+            nonlocal attempts
+            attempts += 1
+            await gate.entered.wait()
+            if attempts == 2:
+                # Released on the second attempt: refused again for the same task, or for its report if that
+                # already arrived, so the next request carries the report either way.
+                gate.opened.set()
+            reports = task_texts(messages)
+            return call('final_result', response=f'done after: {reports[-1]}' if reports else 'early')
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Slow.', background=True),
+                finish,
+                finish,
+                finish,
+            ),
+            output_type=ToolOutput(str),
+            capabilities=[controlled(researcher(slow))],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+
+        assert result.output.startswith('done after: ') and 'child done' in result.output
+        refusal = tool_returns(result.all_messages())[1]
+        assert 'Output not used as the final result - work this run started is still running.' in refusal
 
     async def test_cancel_task_stops_a_running_task(self) -> None:
         gate = Gate()
@@ -1096,6 +1137,52 @@ class TestSubAgentsTaskControl:
         with anyio.fail_after(WAIT):
             result = await parent.run('Go.')
         assert '1 tasks are already running, the most allowed at once.' in tool_returns(result.all_messages())[1]
+
+    async def test_a_task_refused_by_max_running_tasks_does_not_use_a_max_calls_slot(self) -> None:
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('first')), tools=[gate.pause])
+
+        def release(messages: list[ModelMessage]) -> ModelResponse:
+            gate.opened.set()
+            return text('Waiting.')
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='researcher', task='One.', background=True),
+                call('delegate_task', agent_name='researcher', task='Two.'),
+                release,
+                call('delegate_task', agent_name='researcher', task='Three.'),
+                echo_last_return,
+            ),
+            capabilities=[controlled(researcher(slow, max_calls=2), max_running_tasks=1)],
+        )
+        result = await parent.run('Go.')
+        returns = tool_returns(result.all_messages())
+        assert '1 tasks are already running, the most allowed at once.' in returns[1]
+        assert returns[-1].endswith('(ok):\nfirst')
+
+    async def test_a_vetoed_task_does_not_use_a_max_calls_slot(self) -> None:
+        @dataclass
+        class Policy(AbstractCapability[None]):
+            @on_event(TaskAssignedEvent)
+            async def assigned(self, ctx: RunContext[None], event: TaskAssignedEvent) -> None:
+                if event.prompt == 'Forbidden.':
+                    event.veto('not allowed')
+
+        capabilities: list[AbstractCapability[None]] = [controlled(researcher(child('done'), max_calls=1)), Policy()]
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Forbidden.'),
+                call('delegate_task', agent_name='researcher', task='Allowed.'),
+                echo_last_return,
+            ),
+            deps_type=type(None),
+            capabilities=capabilities,
+        )
+        result = await parent.run('Go.')
+        vetoed, allowed = tool_returns(result.all_messages())
+        assert 'The task was not sent' in vetoed
+        assert allowed.endswith('(ok):\ndone')
 
     async def test_max_running_tasks_counts_the_whole_delegation_tree(self) -> None:
         # The middle task holds the only slot, so the task it starts is refused, though it started none itself.
@@ -2127,19 +2214,327 @@ def decisions(exporter: InMemorySpanExporter) -> list[tuple[str, dict[str, objec
 
 
 class OpensOnWait(SpanProcessor):
-    """Lets a blocked child finish only once the run waits for it, so the wait is certain to be recorded."""
+    """Lets a blocked child finish only once the run waits for it."""
 
     def __init__(self, gate: Gate) -> None:
         self.gate = gate
 
     def on_start(self, span: Span, parent_context: Context | None = None) -> None:
-        if span.name == 'sub_agents wait for tasks':
+        if span.name == 'in_flight drain':
             self.gate.opened.set()
+
+
+@dataclass
+class InFlightRecorder(AbstractCapability[Any]):
+    """Records the run's in-flight delegation events, and keeps their handles."""
+
+    events: list[InFlightWorkEvent] = field(default_factory=list[InFlightWorkEvent])
+    works: list[InFlightWork[Any]] = field(default_factory=list[InFlightWork[Any]])
+
+    @on_event(InFlightWorkEvent)
+    async def record(self, ctx: RunContext[Any], event: InFlightWorkEvent) -> None:
+        self.events.append(event)
+        if event.phase == 'started':
+            [started] = event.work
+            self.works.extend(work for work in ctx.in_flight.live(kind='delegation') if work.id == started.id)
+
+    def phases(self) -> list[tuple[str, str, str]]:
+        return [(event.phase, work.on_end, work.state) for event in self.events for work in event.work]
+
+
+class TestInFlight:
+    async def test_the_run_waits_for_its_background_task_before_it_ends(self) -> None:
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
+        recorder = InFlightRecorder()
+        settings, _ = traced(False, OpensOnWait(gate))
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Slow.', background=True),
+                text('Waiting.'),
+                echo_last_return,
+            ),
+            capabilities=[controlled(researcher(slow)), recorder],
+        )
+        parent.instrument = settings
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert 'slow result' in task_texts(result.all_messages())[-1]
+        [work] = recorder.works
+        assert (work.kind, work.name, work.state) == ('delegation', 'researcher', 'succeeded')
+        assert sorted(recorder.phases()) == [
+            ('drained', 'drain', 'succeeded'),
+            ('draining', 'drain', 'running'),
+            ('settled', 'drain', 'succeeded'),
+            ('started', 'drain', 'running'),
+        ]
+
+    async def test_a_failing_task_cancels_its_own_background_task(self) -> None:
+        gate = Gate()
+        inner = Agent(scripted(call('pause'), text('unreachable')), tools=[gate.pause], name='inner')
+        recorder = InFlightRecorder()
+
+        async def fail(messages: list[ModelMessage]) -> ModelResponse:
+            await gate.entered.wait()
+            raise RuntimeError('boom')
+
+        middle = Agent(
+            scripted(call('delegate_task', agent_name='inner', task='Slow.', background=True), fail),
+            name='middle',
+            capabilities=[SubAgents(agents=[SubAgent(inner)], task_control=TaskControl()), recorder],
+        )
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='middle', task='Go.'), echo_last_return),
+            capabilities=[SubAgents(agents=[SubAgent(middle)], task_control=TaskControl())],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert result.output.endswith('(failed):\nRuntimeError: boom')
+        [work] = recorder.works
+        assert (work.name, work.state) == ('inner', 'cancelled')
+
+    async def test_a_failed_task_settles_as_failed(self) -> None:
+        def fail(messages: list[ModelMessage]) -> ModelResponse:
+            raise RuntimeError('boom')
+
+        recorder = InFlightRecorder()
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='researcher', task='Fail.'), echo_last_return),
+            capabilities=[controlled(researcher(Agent(scripted(fail)))), recorder],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert result.output.endswith('(failed):\nRuntimeError: boom')
+        [work] = recorder.works
+        assert work.state == 'failed'
+        with pytest.raises(RuntimeError) as error:
+            await work.result()
+        assert str(error.value) == 'boom'
+
+    async def test_an_answered_task_is_tracked_again(self) -> None:
+        asker = Agent(
+            scripted(call('ask_parent', question='Which?'), lambda messages: text(tool_returns(messages)[-1]))
+        )
+        recorder = InFlightRecorder()
+
+        def answer(messages: list[ModelMessage]) -> ModelResponse:
+            return call('answer_task', task_id=task_id_in(tool_returns(messages)[-1]), answer='this')
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Look.'), answer, text('Answered.'), text('Done.')
+            ),
+            capabilities=[controlled(researcher(asker)), recorder],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert '">this</task_output>' in task_texts(result.all_messages())[-1]
+        # Only listed while it waits for the answer, then waited for again.
+        assert [(work.on_end, work.state) for work in recorder.works] == [
+            ('drain', 'succeeded'),
+            ('detach', 'succeeded'),
+            ('drain', 'succeeded'),
+        ]
+
+    async def test_an_application_owner_task_stays_listed_while_it_waits_for_an_answer(self) -> None:
+        asker = Agent(
+            scripted(call('ask_parent', question='Which?'), lambda messages: text(tool_returns(messages)[-1]))
+        )
+        recorder = InFlightRecorder()
+        asked, settled = anyio.Event(), anyio.Event()
+
+        async def observe(event: DelegationTaskEvent) -> None:
+            if event.task.pending_question is not None:
+                asked.set()
+            if event.task.status == 'finished':
+                settled.set()
+
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='researcher', task='Ask.', background=True), text('Waiting.')),
+            capabilities=[controlled(researcher(asker)), recorder],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with DelegationTasks(observer=observe).opened() as owner:
+                with owner.bind():
+                    await parent.run('Go.', conversation_id='session')
+                await asked.wait()
+                [record] = owner.records.values()
+                pending = owner.pending_question(record.id)
+                assert pending is not None
+                [work] = recorder.works
+                assert (work.on_end, work.state) == ('detach', 'running')
+                assert owner.answer(record.id, question_id=pending[0], answer='this')
+                await settled.wait()
+        assert (record.outcome, record.output) == ('ok', 'this')
+        assert work.state == 'succeeded'
+
+    async def test_a_task_answered_after_the_run_waiting_for_it_ended_stays_listed(self) -> None:
+        inner = Agent(
+            scripted(call('ask_parent', question='Inner?'), lambda messages: text(tool_returns(messages)[-1])),
+            name='inner',
+        )
+        recorder = InFlightRecorder()
+        middle = Agent(
+            # The question may reach the model at its second request or a third.
+            scripted(
+                call('delegate_task', agent_name='inner', task='Ask.', background=True),
+                text('middle done'),
+                text('middle done'),
+            ),
+            name='middle',
+            capabilities=[SubAgents(agents=[SubAgent(inner)], task_control=TaskControl()), recorder],
+        )
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='middle', task='Go.'), echo_last_return),
+            capabilities=[SubAgents(agents=[SubAgent(middle)], task_control=TaskControl())],
+        )
+        settled = anyio.Event()
+
+        async def observe(event: DelegationTaskEvent) -> None:
+            if event.task.agent_name == 'inner' and event.task.status == 'finished':
+                settled.set()
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with DelegationTasks(observer=observe).opened() as owner:
+                with owner.bind():
+                    await parent.run('Go.', conversation_id='session')
+                [record] = [record for record in owner.records.values() if record.agent_name == 'inner']
+                pending = owner.pending_question(record.id)
+                assert pending is not None
+                assert owner.answer(record.id, question_id=pending[0], answer='this')
+                await settled.wait()
+        assert (record.outcome, record.output) == ('ok', 'this')
+        assert [(work.on_end, work.state) for work in recorder.works] == [
+            ('drain', 'succeeded'),
+            ('detach', 'succeeded'),
+        ]
+
+    async def test_an_untracked_task_is_tracked_by_the_run_that_answers_it(self) -> None:
+        asked, settled = anyio.Event(), anyio.Event()
+        recorder = InFlightRecorder()
+
+        async def observe(event: DelegationTaskEvent) -> None:
+            if event.task.pending_question is not None:
+                asked.set()
+            if event.task.status == 'finished':
+                settled.set()
+
+        async with DelegationTasks(observer=observe).opened() as owner:
+
+            async def ask(record: DelegationTask) -> str:
+                return await owner.ask(record.id, question_id='q', question='Which?')
+
+            receipt = await owner.delegate(
+                agent_name='worker', prompt='', conversation_id='c', model=None, background=True, resume=None, run=ask
+            )
+
+            async def answer_it(ctx: RunContext[Any]) -> str:
+                await asked.wait()
+                assert owner.answer(task_id_in(receipt), question_id='q', answer='this', in_flight=ctx.in_flight)
+                return 'answered'
+
+            parent = Agent(scripted(call('answer_it'), text('Done.')), tools=[answer_it], capabilities=[recorder])
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await parent.run('Go.')
+                await settled.wait()
+        [(phase, work)] = [(event.phase, work) for event in recorder.events for work in event.work][:1]
+        assert (phase, work.id, work.on_end) == ('started', task_id_in(receipt), 'detach')
+
+    async def test_a_task_whose_id_is_taken_in_the_registry_is_stopped(self) -> None:
+        calls: list[str] = []
+
+        def respond(messages: list[ModelMessage]) -> ModelResponse:  # pragma: no cover
+            calls.append('researcher')
+            return text('unreachable')
+
+        @dataclass
+        class Squatter(AbstractCapability[Any]):
+            @on_event(TaskAssignedEvent)
+            async def assigned(self, ctx: RunContext[Any], event: TaskAssignedEvent) -> None:
+                ctx.in_flight.register(kind='other', name='other', id=event.task_id)
+
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='researcher', task='Find x.'), echo_last_return),
+            capabilities=[controlled(researcher(Agent(scripted(respond)))), Squatter()],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(UserError, match='is already running'):
+            await parent.run('Go.')
+        assert calls == []
+
+    async def test_a_question_left_unanswered_does_not_keep_the_run_waiting(self) -> None:
+        asker = Agent(scripted(call('ask_parent', question='Which?'), text('unreachable')))
+        recorder = InFlightRecorder()
+        parent = Agent(
+            # The question may reach the model at its second request or a third.
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Ask.', background=True),
+                text('Done.'),
+                text('Done.'),
+            ),
+            capabilities=[controlled(researcher(asker)), recorder],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert result.output == 'Done.'
+        assert '<task_question' in task_texts(result.all_messages())[-1]
+        # Only listed once it asked, and cancelled when the run's owner closed.
+        assert [(work.on_end, work.state) for work in recorder.works] == [
+            ('drain', 'succeeded'),
+            ('detach', 'cancelled'),
+        ]
+
+    async def test_a_run_pausing_for_approval_waits_for_its_background_task(self) -> None:
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
+        recorder = InFlightRecorder()
+        settings, _ = traced(False, OpensOnWait(gate))
+
+        async def needs_approval() -> str:
+            """Needs approval."""
+            raise ApprovalRequired
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Slow.', background=True), call('needs_approval')
+            ),
+            output_type=[str, DeferredToolRequests],
+            tools=[needs_approval],
+            capabilities=[controlled(researcher(slow)), recorder],
+        )
+        parent.instrument = settings
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert isinstance(result.output, DeferredToolRequests)
+        # Not cancelled at the pause, as before: the run waited for it, and its report is in the history.
+        [work] = recorder.works
+        assert work.state == 'succeeded'
+        assert 'slow result' in task_texts(result.all_messages())[-1]
+
+    async def test_an_application_owner_task_outlives_the_run_and_settles(self) -> None:
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
+        recorder = InFlightRecorder()
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='researcher', task='Slow.', background=True), text('Waiting.')),
+            capabilities=[controlled(researcher(slow)), recorder],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with DelegationTasks().opened() as owner:
+                with owner.bind():
+                    await parent.run('Go.', conversation_id='session')
+                [work] = recorder.works
+                assert (work.on_end, work.state) == ('detach', 'running')
+                gate.opened.set()
+                await work.wait()
+        assert work.state == 'succeeded'
+        assert recorder.phases() == [('started', 'detach', 'running')]
+        [record] = owner.records.values()
+        assert (record.id, record.outcome) == (work.id, 'ok')
 
 
 class TestTaskControlTelemetry:
     @pytest.mark.parametrize('include_content', [False, True])
-    async def test_vetoes_backgrounding_and_waits_are_spans(self, include_content: bool) -> None:
+    async def test_vetoes_and_backgrounding_are_spans(self, include_content: bool) -> None:
         gate = Gate()
         slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
 
@@ -2170,7 +2565,6 @@ class TestTaskControlTelemetry:
                 {'sub_agents.agent_name': 'researcher', 'sub_agents.event': 'sub_agents.task_assigned', **reason},
             ),
             ('sub_agents task backgrounded', {'sub_agents.agent_name': 'researcher', 'sub_agents.reason': 'requested'}),
-            ('sub_agents wait for tasks', {'sub_agents.running_tasks': 1}),
         ]
 
     @pytest.mark.parametrize('include_content', [False, True])
@@ -2228,8 +2622,7 @@ class TestTaskControlTelemetry:
         with anyio.fail_after(WAIT):
             result = await parent.run('Go.')
         assert '">this</task_output>' in task_texts(result.all_messages())[-1]
-        spans = [span for span in decisions(exporter) if span[0] != 'sub_agents wait for tasks']
-        assert spans == [
+        assert decisions(exporter) == [
             (
                 'sub_agents vetoed',
                 {'sub_agents.agent_name': 'researcher', 'sub_agents.event': 'sub_agents.task_answer'},
@@ -2446,7 +2839,13 @@ class TestTaskControlEdges:
                 )
                 task_id = task_id_in(receipt)
                 await owner.asking.wait()
-                # Another process opening the same directory finds the task as a process exit left it.
+                # Another process opening the same directory finds the task as a process exit left it: saved
+                # running, by a process that is gone (a PID no process has).
+                saved = tmp_path / f'{task_id}.json'
+                adapter = TypeAdapter(DelegationTask)
+                saved.write_bytes(
+                    adapter.dump_json(replace(adapter.validate_json(saved.read_bytes()), owner_pid=2**22 + 12345))
+                )
                 restarted = DelegationTasks(directory=tmp_path)
                 async with restarted.opened():
                     interrupted = restarted.records[task_id]
@@ -3089,15 +3488,36 @@ class TestTaskControlBoundaries:
         assert 'outcome="cancelled"' in task_texts(result.all_messages())[-1]
         assert 'durable__capability__sub_agents.delegate' in {name for name, _ in durability.calls}
 
-    async def test_durable_tasks_get_distinct_ids_when_a_tool_call_id_is_reused(self) -> None:
+    async def test_task_ids_derive_from_the_run_and_the_tool_call(self) -> None:
+        def delegate(tool_call_id: str) -> ToolCallPart:
+            args = {'agent_name': 'researcher', 'task': 'Find x.'}
+            return ToolCallPart('delegate_task', args, tool_call_id=tool_call_id)
+
+        parent = Agent(
+            scripted(ModelResponse(parts=[delegate('call_a'), delegate('call_b')]), text('Done.')),
+            capabilities=[controlled()],
+        )
+        runs: list[list[str]] = []
+        for _ in range(2):
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                result = await parent.run('Go.', run_id='run-1')
+            runs.append(sorted(task_id_in(receipt) for receipt in tool_returns(result.all_messages())))
+        # Outside durable execution too, a rerun with the same `run_id` gives its tasks the same IDs.
+        expected = sorted(uuid5(NAMESPACE_URL, f'run-1:{tool_call_id}').hex for tool_call_id in ('call_a', 'call_b'))
+        assert runs[0] == runs[1] == expected
+        assert expected[0] != expected[1]
+
+    @pytest.mark.parametrize('durable', [False, True])
+    async def test_tasks_get_distinct_ids_when_a_tool_call_id_is_reused(self, durable: bool) -> None:
         def delegate(task: str) -> ModelResponse:
             args = {'agent_name': 'researcher', 'task': task, 'background': True}
             return ModelResponse(parts=[ToolCallPart('delegate_task', args, tool_call_id='call_0')])
 
         parent = Agent(
-            scripted(delegate('First.'), delegate('Second.'), text('Waiting.'), text('Done.')),
+            # Each report may get a turn of its own.
+            scripted(delegate('First.'), delegate('Second.'), text('Waiting.'), text('Done.'), text('Done.')),
             name='durable',
-            capabilities=[controlled(), RecordingDurability()],
+            capabilities=[controlled(), *([RecordingDurability()] if durable else [])],
         )
         with anyio.fail_after(WAIT):
             result = await parent.run('Go.')

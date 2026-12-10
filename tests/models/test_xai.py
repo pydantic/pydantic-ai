@@ -60,6 +60,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolCallPartDelta,
     ToolReturnPart,
+    UnsupportedSettingWarning,
     UserError,
     UserPromptPart,
     VideoUrl,
@@ -67,7 +68,7 @@ from pydantic_ai import (
     WebSearchTool,
 )
 from pydantic_ai.capabilities import NativeTool
-from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelEmptyResponseError, ModelHTTPError
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CachePoint,
@@ -328,6 +329,7 @@ async def test_xai_request_structured_response_tool_output(allow_model_requests:
                         tool_name='final_result',
                         args='{"city":"Mexico City","country":"Mexico"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(
@@ -349,6 +351,7 @@ async def test_xai_request_structured_response_tool_output(allow_model_requests:
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -1747,7 +1750,9 @@ async def test_xai_stream_structured(allow_model_requests: None):
     ]
     assert tool_events == snapshot(
         [
-            PartStartEvent(index=0, part=ToolCallPart(tool_name='final_result', tool_call_id='tool-123')),
+            PartStartEvent(
+                index=0, part=ToolCallPart(tool_name='final_result', tool_call_id='tool-123', tool_kind='output')
+            ),
             PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='{"first": "One', tool_call_id='tool-123')),
             PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='", "second": "Two"', tool_call_id='tool-123')),
             PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='}', tool_call_id='tool-123')),
@@ -1876,28 +1881,70 @@ async def test_xai_parallel_tool_calls(allow_model_requests: None, parallel_tool
     assert get_mock_chat_create_kwargs(mock_client)[0]['parallel_tool_calls'] == parallel_tool_calls
 
 
-async def test_xai_penalty_parameters(allow_model_requests: None) -> None:
+async def test_xai_penalties_are_not_sent(allow_model_requests: None, xai_provider: XaiProvider) -> None:
+    """Every Grok model rejects `presence_penalty` and `frequency_penalty` with a 400, so they're dropped silently.
+
+    The recording shows the request succeeds with them set. Its replay doesn't compare the `chat.create` arguments, so
+    `test_xai_penalties_are_not_passed_to_the_sdk` pins that they're left out.
+    """
+    m = XaiModel('grok-4.3', provider=xai_provider)
+    agent = Agent(m, model_settings=ModelSettings(temperature=0.7, presence_penalty=0.5, frequency_penalty=0.3))
+
+    result = await agent.run('Reply with just: ok')
+
+    assert result.output == snapshot('ok')
+
+
+async def test_xai_penalties_are_not_passed_to_the_sdk(allow_model_requests: None) -> None:
+    """A mock, since the xAI cassette replay doesn't compare the `chat.create` arguments this checks."""
     response = create_response(content='test response')
     mock_client = MockXai.create_mock([response])
     m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
+    agent = Agent(m, model_settings=ModelSettings(temperature=0.7, presence_penalty=0.5, frequency_penalty=0.3))
 
-    settings = ModelSettings(
-        temperature=0.7,
-        presence_penalty=0.5,
-        frequency_penalty=0.3,
-        parallel_tool_calls=False,
-    )
+    await agent.run('Hello')
 
-    agent = Agent(m, model_settings=settings)
-    result = await agent.run('Hello')
-
-    # Check that all settings were passed to the xAI SDK
     kwargs = get_mock_chat_create_kwargs(mock_client)[0]
     assert kwargs['temperature'] == 0.7
-    assert kwargs['presence_penalty'] == 0.5
-    assert kwargs['frequency_penalty'] == 0.3
-    assert kwargs['parallel_tool_calls'] is False
-    assert result.output == 'test response'
+    assert 'presence_penalty' not in kwargs
+    assert 'frequency_penalty' not in kwargs
+
+
+async def test_xai_reasoning_model_drops_stop_sequences(allow_model_requests: None, xai_provider: XaiProvider) -> None:
+    """Grok models other than the Grok 4.20 non-reasoning ones reject `stop_sequences`, so they're dropped with a warning."""
+    m = XaiModel('grok-4.3', provider=xai_provider)
+    agent = Agent(m, model_settings=ModelSettings(stop_sequences=['zzz']))
+
+    with pytest.warns(UnsupportedSettingWarning, match='`stop_sequences`'):
+        result = await agent.run('Reply with just: ok')
+
+    assert result.output == snapshot('ok')
+
+
+async def test_xai_reasoning_model_does_not_pass_stop_sequences_to_the_sdk(allow_model_requests: None) -> None:
+    """A mock, since the xAI cassette replay doesn't compare the `chat.create` arguments this checks."""
+    mock_client = MockXai.create_mock([create_response(content='ok')])
+    m = XaiModel('grok-4.3', provider=XaiProvider(xai_client=mock_client))
+    agent = Agent(m, model_settings=ModelSettings(stop_sequences=['zzz']))
+
+    with pytest.warns(UnsupportedSettingWarning, match='`stop_sequences`'):
+        await agent.run('Hello')
+
+    assert 'stop' not in get_mock_chat_create_kwargs(mock_client)[0]
+
+
+async def test_xai_non_reasoning_model_sends_stop_sequences(allow_model_requests: None) -> None:
+    """The Grok 4.20 non-reasoning models take `stop_sequences`, so they're sent.
+
+    A mock, since the xAI cassette replay doesn't compare the `chat.create` arguments this checks.
+    """
+    mock_client = MockXai.create_mock([create_response(content='ok')])
+    m = XaiModel('grok-4.20-non-reasoning', provider=XaiProvider(xai_client=mock_client))
+    agent = Agent(m, model_settings=ModelSettings(stop_sequences=['zzz']))
+
+    await agent.run('Hello')
+
+    assert get_mock_chat_create_kwargs(mock_client)[0]['stop'] == ['zzz']
 
 
 async def test_xai_instructions(allow_model_requests: None, xai_provider: XaiProvider):
@@ -2185,7 +2232,7 @@ async def test_xai_image_input(allow_model_requests: None):
 
 
 async def test_xai_image_url_force_download(allow_model_requests: None) -> None:
-    """Test that force_download=True calls download_item for ImageUrl in XaiModel."""
+    """Test that force_download=True calls _download_item for ImageUrl in XaiModel."""
     from unittest.mock import AsyncMock, patch
 
     response = create_response(content='done')
@@ -2193,7 +2240,7 @@ async def test_xai_image_url_force_download(allow_model_requests: None) -> None:
     model = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
     agent = Agent(model)
 
-    with patch('pydantic_ai.models.xai.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.xai._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {'data': 'data:image/png;base64,iVBORw==', 'data_type': 'png'}
         await agent.run(
             [
@@ -2227,7 +2274,7 @@ async def test_xai_image_url_force_download(allow_model_requests: None) -> None:
 
 
 async def test_xai_image_url_no_force_download(allow_model_requests: None) -> None:
-    """Test that force_download=False does not call download_item for ImageUrl in XaiModel."""
+    """Test that force_download=False does not call _download_item for ImageUrl in XaiModel."""
     from unittest.mock import AsyncMock, patch
 
     response = create_response(content='done')
@@ -2235,7 +2282,7 @@ async def test_xai_image_url_no_force_download(allow_model_requests: None) -> No
     model = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
     agent = Agent(model)
 
-    with patch('pydantic_ai.models.xai.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.xai._download_item', new_callable=AsyncMock) as mock_download:
         await agent.run(
             [
                 'Test image',
@@ -2286,7 +2333,13 @@ class DocumentUrlUploadCase:
                 b'\x00\x01\x02binary',
                 'https://93.184.215.14/file.bin',
                 'report',
-                'file-report',
+                'file-report.bin',
+            ),
+            id='unknown-application-media-type-uses-bin',
+        ),
+        pytest.param(
+            DocumentUrlUploadCase(
+                'text/x-pydantic-unknown', b'text', 'https://93.184.215.14/file', 'report', 'file-report'
             ),
             id='unknown-media-type-no-extension',
         ),
@@ -2299,6 +2352,12 @@ class DocumentUrlUploadCase:
                 'file-report.txt',
             ),
             id='extensionless-url-uses-downloaded-type-without-parameters',
+        ),
+        pytest.param(
+            DocumentUrlUploadCase(
+                'application/pdf', b'%PDF-1.4 test', 'https://93.184.215.14/report', 'report.PDF', 'file-report.PDF'
+            ),
+            id='identifier-already-has-the-extension',
         ),
     ],
 )
@@ -2487,7 +2546,7 @@ async def test_xai_stream_empty_response_raises(allow_model_requests: None):
     m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
     agent = Agent(m)
 
-    with pytest.raises(UnexpectedModelBehavior, match='Streamed response ended without content or tool calls'):
+    with pytest.raises(ModelEmptyResponseError, match='Streamed response ended without content or tool calls'):
         async with agent.run_stream(''):
             pass
 
@@ -3873,8 +3932,6 @@ async def test_xai_specific_model_settings(allow_model_requests: None):
             temperature=0.7,
             max_tokens=200,
             top_p=0.95,
-            presence_penalty=0.1,
-            frequency_penalty=0.2,
             seed=123,
             # xAI-specific settings
             xai_logprobs=True,
@@ -3904,8 +3961,6 @@ async def test_xai_specific_model_settings(allow_model_requests: None):
                 'temperature': 0.7,
                 'max_tokens': 200,
                 'top_p': 0.95,
-                'presence_penalty': 0.1,
-                'frequency_penalty': 0.2,
                 'seed': 123,
                 # xAI-specific settings (mapped from xai_* to SDK parameter names)
                 'logprobs': True,
@@ -5866,17 +5921,21 @@ async def test_xai_empty_usage_response(allow_model_requests: None):
     assert result.usage == snapshot(RunUsage(requests=1, cost=Decimal('0.00')))
 
 
-async def test_xai_parse_tool_args_invalid_json(allow_model_requests: None):
-    """Test that invalid JSON in tool arguments returns empty dict."""
-    # Create a server-side tool call with invalid JSON arguments
+@pytest.mark.parametrize(
+    'arguments',
+    [
+        pytest.param('not valid json {{{', id='invalid-json'),
+        pytest.param('{"a": ' + '1' * 5_000 + '}', id='oversized-integer'),
+    ],
+)
+async def test_xai_parse_tool_args_invalid_json(allow_model_requests: None, arguments: str):
+    """Test that tool arguments `json.loads` can't parse return empty dict."""
+    # Create a server-side tool call with unparsable JSON arguments
     invalid_tool_call = chat_pb2.ToolCall(
         id='invalid_001',
         type=chat_pb2.ToolCallType.TOOL_CALL_TYPE_WEB_SEARCH_TOOL,
         status=chat_pb2.ToolCallStatus.TOOL_CALL_STATUS_IN_PROGRESS,
-        function=chat_pb2.FunctionCall(
-            name='web_search',
-            arguments='not valid json {{{',  # Invalid JSON
-        ),
+        function=chat_pb2.FunctionCall(name='web_search', arguments=arguments),
     )
 
     response = create_mixed_tools_response([invalid_tool_call], text_content='Search complete')
@@ -5935,6 +5994,20 @@ async def test_xai_parse_tool_args_invalid_json(allow_model_requests: None):
             ),
         ]
     )
+
+
+async def test_xai_tool_result_unparsable_json_stays_string(allow_model_requests: None):
+    """A server-side tool result `json.loads` rejects for an integer past the digit limit stays a string."""
+    content = '{"a": ' + '1' * 5_000 + '}'
+    response = create_web_search_response(query='test query', content=content, assistant_text='done')
+    mock_client = MockXai.create_mock([response])
+    m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
+    agent = Agent(m, capabilities=[NativeTool(WebSearchTool())])
+
+    result = await agent.run('Search for test')
+
+    returns = [part for part in result.all_messages()[-1].parts if isinstance(part, NativeToolReturnPart)]
+    assert [part.content for part in returns] == [content]
 
 
 async def test_xai_stream_empty_tool_call_name(allow_model_requests: None):

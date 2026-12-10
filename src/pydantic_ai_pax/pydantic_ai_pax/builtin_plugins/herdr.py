@@ -23,8 +23,7 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.ask_user import AskUserAnsweredEvent, AskUserRequestedEvent
 from pydantic_ai_harness.compaction import ContextUsageMeasuredEvent
 from pydantic_ai_pax.builtin_plugins.herdr_client import SOURCE, HerdrClient
-from pydantic_ai_pax.cli.install import command_name
-from pydantic_ai_pax.config.settings_store import config_dir
+from pydantic_ai_pax.cli.install import resume_argv
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     NoSettings,
@@ -50,9 +49,7 @@ def _resume_argv(conversation_id: str, settings_database: Path | None, *, saved:
     """
     if settings_database is None:
         return None
-    argv = [command_name(), '--resume' if saved else '--session-id', conversation_id]
-    if settings_database.resolve() != (config_dir() / 'config.db').resolve():
-        argv += ['--database', str(settings_database.resolve())]
+    argv = resume_argv(conversation_id, database=settings_database, saved=saved)
     if any(_UNSAFE_ARGUMENT.search(argument) for argument in argv):
         return None
     return list[JsonValue](argv)
@@ -106,7 +103,7 @@ class _Reporter:
 
     def refresh(self) -> None:
         title = self.title()
-        total = session_usage(self.host.conversation.messages).total
+        total = session_usage(self.host.conversation.messages, auxiliary=self.host.conversation.auxiliary_usage).total
         tokens: dict[str, JsonValue] = {
             'model': self.host.status.model,
             'tokens': f'{total.total_tokens:,}',
