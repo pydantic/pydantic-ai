@@ -21,6 +21,7 @@ from pydantic_ai_pax.cli.self_update import Installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.ui.rendering.splash import Splash
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.cli_runner import CliRunner
 
 
@@ -41,7 +42,7 @@ def test_installed_entry_point_starts_and_exits(tmp_path: Path, monkeypatch: pyt
         text=True,
         capture_output=True,
         env=env,
-        timeout=15,
+        timeout=READINESS_WAIT_TIMEOUT,
         check=False,
     )
     assert result.returncode == 0, result.stderr
