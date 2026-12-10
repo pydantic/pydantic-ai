@@ -468,7 +468,7 @@ def _openai_chat_without_documents() -> Model:
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 def test_openai_chat_on_another_server_keeps_office_documents():
-    """Only OpenAI's own Chat Completions refuses Office files; another server behind `OpenAIChatModel` keeps them."""
+    """A server with a provider of its own, like Ollama, keeps Office files; only the `openai` provider narrows them."""
     model = OpenAIChatModel('llama3.2', provider=OllamaProvider(base_url='http://localhost:11434/v1'))
 
     assert sorted(model.profile.get('supported_document_media_types', ())) == ALL_DOCUMENTS
