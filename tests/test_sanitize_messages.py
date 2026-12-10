@@ -1243,7 +1243,7 @@ POLICY: dict[type, Fields | Dropped] = {
         }
     ),
     InstructionDeltaPart: Dropped(
-        'An instruction record, which speaks in the system voice and which the framework acts on. Dropped whatever `max_authority` is.',
+        "An instruction record, which speaks in the system voice and which the framework acts on. Dropped below `max_authority='operator'`, kept at `'operator'` (as the deprecated `strip_system_prompts=False` did).",
         (
             Sentinel(
                 before=[
@@ -1258,7 +1258,7 @@ POLICY: dict[type, Fields | Dropped] = {
         ),
     ),
     InstructionBaselinePart: Dropped(
-        'An instruction record, which speaks in the system voice and which the framework acts on. Dropped whatever `max_authority` is.',
+        "An instruction record, which speaks in the system voice and which the framework acts on. Dropped below `max_authority='operator'`, kept at `'operator'` (as the deprecated `strip_system_prompts=False` did).",
         (
             Sentinel(
                 before=[_request(InstructionBaselinePart(instructions=[]), _prompt('Hi.'))],
