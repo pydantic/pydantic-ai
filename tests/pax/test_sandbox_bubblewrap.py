@@ -171,6 +171,25 @@ async def test_a_workspace_passed_to_the_run_is_left_alone(folder: Path, bwrap_l
     assert probe.layers == [[LocalWorkspaceBackend]]
 
 
+async def test_only_the_workspace_the_run_takes_first_is_wrapped(folder: Path, bwrap_log: Path, tmp_path: Path) -> None:
+    """An agent's folder workspace behind another it takes first stays as it is: wrapping it would change which one runs."""
+    other = tmp_path / 'other'
+    other.mkdir()
+    probe = Probe()
+    agent = Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(other, id='a'), LocalWorkspace(folder, id='b')],
+    )
+    loaded = load(folder, {'bubblewrap': True})
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=folder)
+    session.agent_folder = folder
+    loaded.host.conversation = session
+    await session.prompt('go')
+    assert probe.layers == [[LocalWorkspaceBackend]]
+    assert (other / 'made.txt').exists() and not bwrap_log.exists()
+
+
 @pytest.mark.parametrize('grouped', [False, True])
 async def test_an_agent_that_sandboxes_its_own_workspace_keeps_its_sandbox(
     folder: Path, bwrap_log: Path, grouped: bool
