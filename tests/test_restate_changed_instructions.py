@@ -12,12 +12,15 @@ from dataclasses import dataclass
 import pytest
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai._instructions import lowered_instruction_id
+from pydantic_ai._instructions import loaded_instruction_id, lowered_instruction_id
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import (
     Authority,
+    CapabilityLoadDeltaPart,
     CapabilityPart,
+    InstructionBaselinePart,
     InstructionDeltaPart,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -282,3 +285,50 @@ def test_ministral_through_other_hosts_does_not_restate():
 def test_ministral_on_bedrock_does_not_restate():
     profile = BedrockProvider.model_profile('mistral.ministral-3-8b-instruct')
     assert profile is not None and not profile.get('restates_changed_instructions_last')
+
+
+def loaded_request(*parts: ModelRequestPart) -> ModelRequest:
+    return ModelRequest(parts=[UserPromptPart('Go on.'), *parts])
+
+
+def restatement(messages: list[ModelMessage]) -> str | None:
+    """The system message a restating model ends its last request with, if there is one."""
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]), profile=RESTATING)
+    last = model.prepare_messages(messages)[-1]
+    assert isinstance(last, ModelRequest)
+    scoped = [part for part in last.parts if isinstance(part, SystemPromptPart) and part.scope == 'request']
+    return scoped[-1].content if scoped else None
+
+
+def test_a_loaded_capabilitys_changed_block_is_restated_once_it_has_changed_after_its_first_statement():
+    """The first statement of a load isn't a change: only a later one is repeated at the end of the request."""
+    block = loaded_instruction_id('notes')
+    messages: list[ModelMessage] = [
+        loaded_request(CapabilityLoadDeltaPart(loaded=['notes'])),
+        ModelResponse(parts=[TextPart('ok')]),
+        loaded_request(InstructionDeltaPart(id=block, content='one')),
+    ]
+    assert restatement(messages) is None
+
+    messages += [ModelResponse(parts=[TextPart('ok')]), loaded_request(InstructionDeltaPart(id=block, content='two'))]
+    assert restatement(messages) == '<pyai:context id="capability:notes">\ntwo\n</pyai:context>'
+
+    # A withdrawn block restates nothing, as a withdrawn block of the prefix doesn't.
+    messages += [ModelResponse(parts=[TextPart('ok')]), loaded_request(InstructionDeltaPart(id=block, content=None))]
+    assert restatement(messages) is None
+
+
+def test_a_block_a_load_took_over_from_the_prefix_is_not_restated_with_its_earlier_text():
+    """A capability that was eager, then deferred and loaded, is stated by the load: the prefix's old text isn't repeated."""
+    block = loaded_instruction_id('notes')
+    baseline = InstructionBaselinePart(instructions=[InstructionPart(content='first', id=block, on_change='append')])
+    messages: list[ModelMessage] = [
+        loaded_request(baseline),
+        ModelResponse(parts=[TextPart('ok')]),
+        loaded_request(InstructionDeltaPart(id=block, content='second')),
+        ModelResponse(parts=[TextPart('ok')]),
+        loaded_request(CapabilityLoadDeltaPart(loaded=['notes']), InstructionDeltaPart(id=block, content='third')),
+        ModelResponse(parts=[TextPart('ok')]),
+        loaded_request(InstructionDeltaPart(id=block, content='fourth')),
+    ]
+    assert restatement(messages) == '<pyai:context id="capability:notes">\nfourth\n</pyai:context>'

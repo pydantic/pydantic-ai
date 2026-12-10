@@ -105,6 +105,7 @@ from .._instructions import (
     advance_instruction_window,
     instruction_window_start,
     is_lowered_statement,
+    loaded_instruction_id,
     window_boundary_index,
 )
 from .._json_schema import (
@@ -5841,6 +5842,9 @@ def _project_instruction_state(
                 # effect until the compaction that ends the load.
                 text = part.render(inline_system=inline_system, previous=loaded.apply(part))
                 parts.append(SystemPromptPart(content=text, timestamp=message.timestamp or _utils.now_utc()))
+                # The load owns the block now: what the prefix's window last said of it is superseded.
+                assert part.id is not None
+                values.values.pop(part.id, None)
             elif not isinstance(part, InstructionDeltaPart):
                 if in_loads_window:
                     loaded.observe(part)
@@ -5864,7 +5868,7 @@ def _project_instruction_state(
             message = replace(message, parts=parts, instructions=instructions)
         projected.append(message)
     return _restate_on_last_request(
-        projected, values, window, lowered, enabled=restate_changed, inline_system=inline_system
+        projected, values, window, loaded, lowered, enabled=restate_changed, inline_system=inline_system
     )
 
 
@@ -5872,6 +5876,7 @@ def _restate_on_last_request(
     messages: list[ModelMessage],
     values: InstructionValues,
     window: InstructionBaselinePart | None,
+    loaded: LoadedInstructionValues,
     lowered: LoweredInstructions,
     *,
     enabled: bool,
@@ -5879,7 +5884,8 @@ def _restate_on_last_request(
 ) -> list[ModelMessage]:
     """`messages` with request-scoped parts at the end of the last request that restate each block that has changed.
 
-    A block back at the value its window opened with, or withdrawn, restates nothing. The blocks at `'operator'`
+    A block back at the value its window opened with, or withdrawn, restates nothing, and a loaded capability's block
+    is restated once a change has followed its first statement. The blocks at `'operator'`
     authority share one system message; each lowered one is its own framed part. `messages` itself when there's nothing
     to restate, when it's not `enabled`, or when the history ends in a response.
     """
@@ -5892,6 +5898,14 @@ def _restate_on_last_request(
         for instruction_id, content in values.values.items()
         if content is not None and content != opening.get(instruction_id)
     ]
+    # A loaded capability's block has no window to open with, so it's restated once it has changed after its first statement.
+    operator.extend(
+        InstructionDeltaPart(id=loaded_instruction_id(capability_id), content=content).render(
+            inline_system=inline_system
+        )
+        for capability_id, content in loaded.values.items()
+        if capability_id in loaded.restated and content is not None
+    )
     restated: list[SystemPromptPart | CapabilityPart] = []
     if operator:
         restated.append(SystemPromptPart('\n\n'.join(operator), timestamp=timestamp, scope='request'))

@@ -521,6 +521,9 @@ class LoadedInstructionValues:
     _changed: set[str] = field(default_factory=set[str], repr=False)
     """The capabilities whose value an instruction change delivered, rather than their load return."""
 
+    restated: set[str] = field(default_factory=set[str], repr=False)
+    """The capabilities whose block an instruction change stated again after an earlier one was in effect."""
+
     _authorities: dict[str, Authority] = field(default_factory=dict[str, Authority], repr=False)
     """The authority of each loaded capability's block as an instruction change last delivered it."""
 
@@ -575,6 +578,7 @@ class LoadedInstructionValues:
                 if isinstance(block, InstructionPart) and (capability_id := _loaded_block_capability_id(block.id)):
                     self.values.pop(capability_id, None)
                     self._changed.discard(capability_id)
+                    self.restated.discard(capability_id)
                     self._unstated.pop(capability_id, None)
                     # The load no longer owns the block, so a later load of the capability counts again.
                     self._loads.forget(capability_id)
@@ -585,6 +589,7 @@ class LoadedInstructionValues:
             # Only a load return from an earlier version, or in a realtime session, carries the instructions.
             self.values[capability_id] = part.instructions if isinstance(part, LoadCapabilityReturnPart) else None
             self._changed.discard(capability_id)
+            self.restated.discard(capability_id)
             self._unstated.pop(capability_id, None)
         return loaded
 
@@ -601,6 +606,8 @@ class LoadedInstructionValues:
         """
         capability_id = _changed_capability_id(change)
         previous = self.values[capability_id] if capability_id in self._changed else None
+        if previous is not None:
+            self.restated.add(capability_id)
         self.values[capability_id] = change.content
         self._authorities[capability_id] = change.authority
         self._changed.add(capability_id)
