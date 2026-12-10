@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import re
+import subprocess
 import sys
 from collections.abc import Mapping, Set
 from pathlib import Path
@@ -16,7 +18,29 @@ from typing import Literal, Protocol
 
 from pr_gates import Commit, GateError, GhCli, Label
 from pydantic import BaseModel, Field, TypeAdapter
-from review_areas import LABEL_PREFIX, floor_areas, label_for, valid_claims
+
+
+def materialize_sibling(name: str, scripts_dir: Path = Path(__file__).resolve().parent) -> None:
+    """Check out `.github/scripts/<name>.py` from the commit already checked out, when a sparse checkout left it out.
+
+    A pull request runs its own branch's copy of this workflow but this script from the default branch. A branch
+    older than a new sibling module lists only the scripts this file used to need, so the import fails until the
+    branch merges main. The checkout is the trusted default-branch commit, so adding the path to its sparse checkout
+    reads the matching file from that same commit.
+    """
+    root = subprocess.run(
+        ['git', '-C', str(scripts_dir), 'rev-parse', '--show-toplevel'], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    rel = (scripts_dir / f'{name}.py').resolve().relative_to(Path(root).resolve()).as_posix()
+    subprocess.run(['git', '-C', root, 'sparse-checkout', 'add', rel], check=True, capture_output=True, text=True)
+    importlib.invalidate_caches()
+
+
+try:
+    from review_areas import LABEL_PREFIX, floor_areas, label_for, valid_claims
+except ModuleNotFoundError:  # a branch from before #16568 runs a workflow whose sparse checkout lacks review_areas.py
+    materialize_sibling('review_areas')
+    from review_areas import LABEL_PREFIX, floor_areas, label_for, valid_claims
 
 CONTEXT = 'PR Review Checks'
 RUN_LABEL = 'trusted:ci-run'
