@@ -3,14 +3,19 @@
 import asyncio
 import io
 import re
+import sys
 import threading
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 
 import anyio
 import pytest
+import termflow.tui.menu as menu_module
+import termflow.tui.pager as pager_module
+import termflow.tui.textinput as textinput_module
 from pydantic import BaseModel
 from rich.console import Console
+from rich.text import Text
 from termflow.ansi import make_link
 from termflow.tui import MenuItem
 from termflow.tui.menu import Menu, MenuResult
@@ -74,6 +79,107 @@ async def test_nested_dialogs_inherit_keyboard_in_worker_threads_and_restore_it(
     enter = 'Return' if keyboard == 'mac' else 'Enter'
     assert shown == [f'{enter} select - Esc back', f'{enter} save - Esc cancel']
     assert ControlHints(context='transcript').hint('page-down').label == 'PgDn/Fn+↓'
+
+
+@pytest.mark.parametrize('widget_kind', ['choice', 'confirm', 'text', 'pager', 'wait'])
+async def test_dialog_widgets_refit_their_hints_on_resize_without_consuming_input(
+    monkeypatch: pytest.MonkeyPatch, widget_kind: str
+) -> None:
+    dimensions: list[int] = [24 if widget_kind == 'pager' else 14, 24]
+    events = iter([(80, 24), (8, 24)])
+    frames: list[tuple[tuple[int, int], str]] = []
+    menu_cursors: list[int] = []
+    text_values: list[str] = []
+    pager_positions: list[int] = []
+    output = io.StringIO()
+
+    def size() -> tuple[int, int]:
+        return dimensions[0], dimensions[1]
+
+    def read_key() -> str:
+        try:
+            width, height = next(events)
+        except StopIteration:
+            return 'q' if widget_kind == 'pager' else 'enter'
+        dimensions[:] = [width, height]
+        return ''
+
+    monkeypatch.setattr(dialogs, 'menu_key', read_key)
+    monkeypatch.setattr(dialogs, 'terminal_size', size)
+    monkeypatch.setattr(menu_module, 'terminal_size', size)
+    monkeypatch.setattr(textinput_module, 'terminal_size', size)
+    monkeypatch.setattr(pager_module, 'terminal_size', size)
+    monkeypatch.setattr(sys, 'stdout', output)
+
+    def capture(widget: Menu | TextInput | Pager) -> None:
+        widget._output = output  # pyright: ignore[reportPrivateUsage]
+        paint = widget._paint  # pyright: ignore[reportPrivateUsage]
+
+        def repaint() -> None:
+            paint()
+            rendered = Text.from_ansi('\n'.join(widget._frame())).plain  # pyright: ignore[reportPrivateUsage]
+            frames.append((size(), rendered))
+
+        widget._paint = repaint  # pyright: ignore[reportPrivateUsage]
+
+    def run_choice(menu: Menu) -> MenuResult:
+        capture(menu)
+        result = menu._loop()  # pyright: ignore[reportPrivateUsage]
+        menu_cursors.append(menu._cursor)  # pyright: ignore[reportPrivateUsage]
+        return result
+
+    def run_text(widget: TextInput) -> TextInputResult:
+        capture(widget)
+        result = widget._loop()  # pyright: ignore[reportPrivateUsage]
+        text_values.append(widget.text)
+        return result
+
+    def run_pager(pager: Pager) -> None:
+        capture(pager)
+        pager._top = 2  # pyright: ignore[reportPrivateUsage]
+        pager._loop()  # pyright: ignore[reportPrivateUsage]
+        pager_positions.append(pager.top)
+
+    terminal = TerminalDialogs(Runners(run_choice=run_choice, run_text=run_text, run_pager=run_pager))
+    if widget_kind == 'choice':
+        result = await terminal.choose(
+            title='Choose', options=[Option(value='a', label='First'), Option(value='b', label='Second')], current='b'
+        )
+        assert result == 'b'
+        assert menu_cursors == [1]
+        wide_hint, narrow_words = 'Enter select - Esc back', ('select', 'back')
+    elif widget_kind == 'confirm':
+        result = await terminal.confirm(title='Confirm?', yes='Yes', no='No')
+        assert result is False
+        assert menu_cursors == [0]
+        wide_hint, narrow_words = 'Enter select - Esc back', ('select', 'back')
+    elif widget_kind == 'text':
+        result = await terminal.text(title='Name', initial='preserved')
+        assert result == 'preserved'
+        assert text_values == ['preserved']
+        wide_hint, narrow_words = 'Enter save - Esc cancel', ('save', 'cancel')
+    elif widget_kind == 'pager':
+        await terminal.view(title='Help', text='\n'.join(f'line {index}' for index in range(100)))
+        assert pager_positions == [2]
+        wide_hint, narrow_words = '↑↓ scroll - Q/Esc close', ('Q/Esc close',)
+    else:
+
+        async def running(show: Callable[[str], None]) -> None:
+            show('working')
+            await anyio.sleep_forever()
+
+        assert not await terminal.wait(title='Wait', description='Working', task=running)
+        assert menu_cursors == [0]
+        wide_hint, narrow_words = 'Enter/Esc cancel', ('Enter/Esc',)
+
+    wide_frame = next(frame for dimensions, frame in frames if dimensions == (80, 24))
+    narrow_frame = next(frame for dimensions, frame in frames if dimensions == (8, 24))
+    assert wide_hint in wide_frame
+    if widget_kind == 'pager':
+        medium_frame = next(frame for dimensions, frame in frames if dimensions == (24, 24))
+        assert '↑↓ scroll' in medium_frame
+        assert 'Q/Esc clos' not in medium_frame, 'the position indicator must not truncate a control'
+    assert all(word not in narrow_frame for word in narrow_words)
 
 
 async def test_choose_marks_the_current_option_and_shows_descriptions() -> None:

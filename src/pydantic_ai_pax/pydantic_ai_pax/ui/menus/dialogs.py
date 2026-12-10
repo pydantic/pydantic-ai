@@ -9,7 +9,9 @@ from functools import partial
 from anyio import to_thread
 from termflow.ansi import make_link
 from termflow.tui import MenuBuilder, MenuItem, PagerBuilder, TextInputBuilder, terminal_size
+from termflow.tui.menu import Menu
 from termflow.tui.pager import Pager
+from termflow.tui.textinput import TextInput
 
 from pydantic_ai_pax.plugins.menus import Action, Option, SettingsMenu
 from pydantic_ai_pax.ui.control_hints import ControlAction, ControlHints, HintContext
@@ -25,7 +27,16 @@ _REDRAW = 'dialogs:changed'
 
 def _footer(context: HintContext, actions: Sequence[ControlAction]) -> str:
     """Fit the dialog's controls to the terminal where its widget opens."""
-    return ControlHints(context=context).footer(actions, width=terminal_size()[0] - 1)
+    # Pager appends a separator and a three-column position (Top, Bot, All or a percentage).
+    position = 6 if context == 'pager' else 0
+    return ControlHints(context=context).footer(actions, width=terminal_size()[0] - 1 - position)
+
+
+def _dialog_key(widget: Menu | TextInput | Pager, context: HintContext, actions: Sequence[ControlAction]) -> str:
+    """Refit hints after polling input, before termflow repaints a resized widget."""
+    key = menu_key()
+    widget._footer_hint = _footer(context, actions)  # pyright: ignore[reportPrivateUsage]
+    return key
 
 
 class TerminalDialogs:
@@ -52,7 +63,7 @@ class TerminalDialogs:
             .searchable(len(options) > 8)
             .initial_index(values.index(current) if current in values else 0)
             .footer_hint(_footer('choice', ('select', 'back')))
-            .key_source(menu_key)
+            .key_source(lambda: _dialog_key(menu, 'choice', ('select', 'back')))
         )
         details = {option.value: option.description for option in options}
         if description or any(details.values()):
@@ -90,7 +101,7 @@ class TerminalDialogs:
             .placeholder(placeholder)
             .initial(initial)
             .footer_hint(_footer('text', ('save', 'cancel')))
-            .key_source(menu_key)
+            .key_source(lambda: _dialog_key(widget, 'text', ('save', 'cancel')))
         )
         if check is not None:
             builder.validator(partial(_checked, check))
@@ -127,7 +138,7 @@ class TerminalDialogs:
             .style(markdown_style())
             .items([MenuItem(no, value=False), MenuItem(yes, value=True)])
             .footer_hint(_footer('choice', ('select', 'back')))
-            .key_source(menu_key)
+            .key_source(lambda: _dialog_key(menu, 'choice', ('select', 'back')))
         )
         if description:
             builder.preview(lambda item: description)
@@ -148,10 +159,11 @@ class TerminalDialogs:
 
         def read_key() -> str:
             # Termflow calls this on the menu's own thread every 50 ms, so a repaint here never races a paint.
-            if changed.is_set():
+            key = _dialog_key(screen, 'wait', ('cancel',))
+            if not key and changed.is_set():
                 changed.clear()
                 return _REDRAW
-            return menu_key()
+            return key
 
         screen = (
             MenuBuilder(title)
@@ -233,14 +245,15 @@ def wrap(text: str, width: int) -> list[str]:
 
 def build_pager(title: str, text: str) -> Pager:
     """A scrollable, read-only view of `text`."""
-    return (
+    pager = (
         PagerBuilder(title)
         .style(markdown_style())
         .reflow(lambda width: wrap(text, width))
         .footer_hint(_footer('pager', ('scroll', 'close')))
-        .key_source(menu_key)
+        .key_source(lambda: _dialog_key(pager, 'pager', ('scroll', 'close')))
         .build()
     )
+    return pager
 
 
 def _checked(check: Callable[[str], str | None], text: str) -> str | None:
