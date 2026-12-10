@@ -494,8 +494,9 @@ async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
 
     resumed, output = _shell(workspace, db_dir, _removing_agent(ran), plugins=(approval_handler(approve_session),))
     resumed.send_input(f'/resume {conversation_id}')
-    # Resume falls back interrupted (the settled call is not re-asked); the new prompt is new work that
-    # asks through the handler once, remembers, and a repeat then runs without asking again.
+    # Resume falls back interrupted (the settled call is not re-asked, no tool replayed). The first new
+    # prompt only reports the interrupted call (`Tool said: The tool call was interrupted...`) and clears
+    # the row; the second prompt is new work that asks through the handler once, remembers, and runs.
     resumed.send_input('clean up again')
     resumed.send_input('clean up yet again')
     resumed.send_input('/exit')
@@ -506,7 +507,7 @@ async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
     assert await store.get(conversation_id) is None
 
     assert [req.subject for req in asked] == [COMMAND]
-    assert ran == [COMMAND]
+    assert ran == [COMMAND]  # only the second prompt runs the tool; the first reports the interruption
     assert f'Tool said: ran {COMMAND}' in output.getvalue()
 
 
