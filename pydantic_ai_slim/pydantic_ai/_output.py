@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import inspect
 import json
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Awaitable, Callable, Container, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -231,24 +232,23 @@ def is_tool_call_cut_off(response: _messages.ModelResponse, call: _messages.Tool
       the event that ends it, so only the terminal event is missing), which the response records when it's built.
       A response without that record, such as one from a provider with no such signal, counts every call as cut off.
     """
+    cut_off = cut_off_tool_call_ids(response)
+    return bool(cut_off) if call is None else call.tool_call_id in cut_off
+
+
+def cut_off_tool_call_ids(response: _messages.ModelResponse) -> frozenset[str]:
+    """The IDs of the response's tool calls that were cut off (see `is_tool_call_cut_off`), found in one pass."""
     if response.finish_reason == 'length':
-        return bool(
-            response.parts
-            and isinstance(tool_call := response.parts[-1], _messages.ToolCallPart)
-            and (call is None or call.tool_call_id == tool_call.tool_call_id)
-            and are_tool_call_args_cut_off(tool_call)
-        )
+        last = response.parts[-1] if response.parts else None
+        if isinstance(last, _messages.ToolCallPart) and are_tool_call_args_cut_off(last):
+            return frozenset((last.tool_call_id,))
+        return frozenset()
     if response.state != 'incomplete':
-        return False
+        return frozenset()
+    ids = Counter(part.tool_call_id for part in response.parts if isinstance(part, _messages.ToolCallPart))
     # The record is by id, so an id that two tool calls share can't certify either of them.
-    tool_call_ids = [part.tool_call_id for part in response.parts if isinstance(part, _messages.ToolCallPart)]
-    finished = {i for i in _finished_tool_call_ids(response) if tool_call_ids.count(i) == 1}
-    return any(
-        isinstance(part, _messages.ToolCallPart)
-        and part.tool_call_id not in finished
-        and (call is None or call.tool_call_id == part.tool_call_id)
-        for part in response.parts
-    )
+    finished = {i for i in _finished_tool_call_ids(response) if ids[i] == 1}
+    return frozenset(i for i in ids if i not in finished)
 
 
 def truncated_output_message(max_tokens: int | None) -> str:

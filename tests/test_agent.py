@@ -7261,7 +7261,8 @@ def test_incomplete_response_cuts_off_each_tool_call_whose_own_block_did_not_fin
 
     if len(finished) == 2:
         assert agent.run_sync('Hello').output == 'done'
-        assert ran == ['Lyon', 'Paris']
+        # The two calls run concurrently, so they can finish in either order.
+        assert sorted(ran) == ['Lyon', 'Paris']
     else:
         with pytest.raises(IncompleteToolCall, match=_STREAM_ENDED_MATCH):
             agent.run_sync('Hello')
