@@ -599,11 +599,35 @@ async def test_run_hook_history_edits_reach_the_seed() -> None:
     assert 'secret' not in str(replayed)
 
 
+def _system_prompts(message: ModelMessage) -> list[str]:
+    return [part.content for part in message.parts if isinstance(part, SystemPromptPart)]
+
+
+async def test_empty_processed_seed_uses_agent_system_prompt() -> None:
+    """A seed emptied by a history processor opens the session with the agent's system prompt."""
+    agent: Agent[None, str] = Agent(system_prompt='Agent system prompt.', deps_type=type(None))
+    model = _RecordingModel()
+
+    async with agent.realtime(
+        model,
+        capabilities=[ProcessHistory(lambda messages: [])],
+        message_history=_SECRET_HISTORY,
+    ).session() as session:
+        async for _event in session:
+            pass
+
+    assert model.messages is not None
+    assert _system_prompts(model.messages[0]) == ['Agent system prompt.']
+    assert _system_prompts(session.all_messages()[0]) == ['Agent system prompt.']
+    assert 'secret' not in str(model.messages)
+    assert 'secret' not in str(session.all_messages())
+
+
 async def test_process_history_sees_reevaluated_dynamic_system_prompts() -> None:
     """Seeded dynamic system prompts are re-evaluated before the processors run, as in a standard run.
 
     So a processor that redacts what a dynamic system prompt injects also redacts its current content, and a
-    processor that empties the history doesn't make the session add the agent's fresh system prompts.
+    processor that empties the history opens a fresh session with the agent's system prompts.
     """
     agent = Agent(deps_type=type(None))
 
@@ -613,7 +637,7 @@ async def test_process_history_sees_reevaluated_dynamic_system_prompts() -> None
 
     @agent.system_prompt
     def fresh() -> str:
-        return 'Fresh system prompt.'  # pragma: no cover
+        return 'Fresh system prompt.'
 
     seeded: list[ModelMessage] = [
         ModelRequest(parts=[SystemPromptPart('Account secret-00.', dynamic_ref=account.__qualname__)]),
@@ -635,11 +659,12 @@ async def test_process_history_sees_reevaluated_dynamic_system_prompts() -> None
     assert 'secret-99' in seen[0]
     assert model.messages is not None
     assert 'secret' not in str(model.messages)
+    assert 'Fresh system prompt.' not in str(model.messages)
 
     model = _RecordingModel()
     await _drain(agent, model, capabilities=[ProcessHistory(lambda messages: [])], message_history=seeded)
     assert model.messages is not None
-    assert 'Fresh system prompt.' not in str(model.messages)
+    assert _system_prompts(model.messages[0]) == ['Account secret-99.', 'Fresh system prompt.']
 
     # A processor reading `ctx.messages` rather than its argument sees the re-evaluated prompt too.
     from_ctx: list[str] = []
