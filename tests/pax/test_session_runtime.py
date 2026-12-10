@@ -430,15 +430,16 @@ async def test_close_still_closes_plugins_when_saving_an_unsaved_turn_raises(
     assert runtime.tasks not in process.tasks.views
 
 
-async def test_reload_takes_no_arguments_and_plan_approvals_are_built_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
-    runtime, _ = runtime_over(process, tmp_path / 'project')
+async def test_reload_takes_no_arguments_and_plan_approvals_are_built_once(tmp_path: Path) -> None:
+    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
     with pytest.raises(ValueError, match='Usage: /reload'):
         runtime.request_reload(['now'])
     handler = runtime._plan_approval_handler()  # pyright: ignore[reportPrivateUsage]
     assert runtime._plan_approval_handler() is handler  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_wake_reaches_the_editor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
     woken: list[bool] = []
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         editor = LivePrompt(
@@ -452,11 +453,16 @@ async def test_reload_takes_no_arguments_and_plan_approvals_are_built_once(
     monkeypatch.setattr(editor, 'wake', lambda: woken.append(True))
     runtime.editor = editor
     assert runtime.wake() and woken == [True]
-    runtime.editor = None
-    # A session saved nowhere forks without a `run_code` REPL to copy.
+
+
+async def test_fork_without_saved_conversations_has_no_repl_states(tmp_path: Path) -> None:
+    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
     runtime.session.conversations = None
     assert (await runtime.fork_session(None, [])).repl_states is None
-    runtime.session.conversations = process.conversations
+
+
+async def test_run_returns_the_exit_reason(tmp_path: Path) -> None:
+    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
     runtime.send_input('/exit')
     assert await runtime.run() == 'exit'
 
