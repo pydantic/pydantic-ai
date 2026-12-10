@@ -21,8 +21,8 @@ try:
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai import Agent, ModelSettings
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UserError
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.fallback import FallbackModel
@@ -33,6 +33,7 @@ from pydantic_ai_harness.compaction import (
     SummarizingCompaction,
     TieredCompaction,
 )
+from pydantic_ai_harness.compaction._nested import StrategyFailure
 
 pytestmark = [pytest.mark.xdist_group(name='harness-dbos')]
 
@@ -99,12 +100,7 @@ def _summarizer(
             raise ModelHTTPError(503, label, 'unavailable')
         return ModelResponse(parts=[TextPart(f'{label} summary')])
 
-    return SummarizingCompaction(
-        model=FunctionModel(summarize),
-        max_messages=1,
-        keep_messages=keep_messages,
-        preserve_first_user_message=False,
-    )
+    return SummarizingCompaction(model=FunctionModel(summarize), keep_messages=keep_messages)
 
 
 def _all_candidates_down(label: str) -> SummarizingCompaction[None]:
@@ -116,9 +112,7 @@ def _all_candidates_down(label: str) -> SummarizingCompaction[None]:
 
     return SummarizingCompaction(
         model=FallbackModel(FunctionModel(down), FunctionModel(down)),
-        max_messages=1,
         keep_messages=1,
-        preserve_first_user_message=False,
     )
 
 
@@ -131,14 +125,16 @@ def _agent(name: str, *capabilities: AbstractCapability[None]) -> Agent[None, st
         FunctionModel(_respond),
         name=name,
         deps_type=type(None),
-        capabilities=[*capabilities, DBOSDurability[None]()],
+        capabilities=[CompactionThreshold(tokens=1), *capabilities, DBOSDurability[None]()],
     )
 
 
-def _workflow(name: str, agent: Agent[None, str]) -> Callable[[], Coroutine[object, object, list[str]]]:
+def _workflow(
+    name: str, agent: Agent[None, str], *, compact: bool = False
+) -> Callable[[], Coroutine[object, object, list[str]]]:
     @DBOS.workflow(name=name)
     async def run() -> list[str]:
-        result = await agent.run('continue', message_history=_history())
+        result = await agent.run('continue', message_history=_history(), compact=compact)
         return [
             part.content
             for message in result.all_messages()
@@ -159,7 +155,7 @@ _tiered = _workflow(
 )
 _fallback = _workflow(
     'nested_fallback',
-    _agent('nested_fallback', FallbackCompaction([_summarizer('chain')], max_tokens=1, id='chain')),
+    _agent('nested_fallback', FallbackCompaction([_summarizer('chain')], id='chain')),
 )
 _tiered_fallback = _workflow(
     'nested_tiered_fallback',
@@ -188,7 +184,8 @@ _cheap_tiers_only = _workflow(
 )
 _exhausted = _workflow(
     'exhausted_fallback',
-    _agent('exhausted_fallback', FallbackCompaction([_summarizer('down', fail=True)], max_tokens=1, id='chain')),
+    _agent('exhausted_fallback', FallbackCompaction([_summarizer('down', fail=True)], id='chain')),
+    compact=True,
 )
 _local_error = _workflow(
     'local_error_fallback',
@@ -197,7 +194,6 @@ _local_error = _workflow(
         FallbackCompaction(
             [_summarizer('timeout', error=_SummaryTimeout), _summarizer('next')],
             fallback_on=(_SummaryError,),
-            max_tokens=1,
             id='chain',
         ),
     ),
@@ -206,8 +202,9 @@ _group_error = _workflow(
     'group_error_fallback',
     _agent(
         'group_error_fallback',
-        FallbackCompaction([_all_candidates_down('group'), _summarizer('next')], max_tokens=1, id='chain'),
+        FallbackCompaction([_all_candidates_down('group'), _summarizer('next')], id='chain'),
     ),
+    compact=True,
 )
 _fallback_around_tiered = _workflow(
     'fallback_around_tiered',
@@ -218,10 +215,10 @@ _fallback_around_tiered = _workflow(
                 TieredCompaction(tiers=[_summarizer('tier', fail=True)], target_tokens=1),
                 _summarizer('backup'),
             ],
-            max_tokens=1,
             id='outer',
         ),
     ),
+    compact=True,
 )
 _needs_args = _workflow(
     'needs_args_fallback',
@@ -229,15 +226,55 @@ _needs_args = _workflow(
         'needs_args_fallback',
         FallbackCompaction(
             [_summarizer('odd', error=lambda label: _NeedsArgs(label, 1)), _summarizer('next')],
-            max_tokens=1,
             id='chain',
         ),
     ),
+    compact=True,
 )
-_anonymous = _workflow(
-    'anonymous_nested_summarizer',
-    _agent('anonymous_nested_summarizer', TieredCompaction(tiers=[_summarizer('tier')], target_tokens=1)),
+_anonymous_tiered = _workflow(
+    'anonymous_nested_tiered',
+    _agent('anonymous_nested_tiered', TieredCompaction(tiers=[_summarizer('tier')], target_tokens=1)),
 )
+_anonymous_fallback = _workflow(
+    'anonymous_nested_fallback',
+    _agent('anonymous_nested_fallback', FallbackCompaction([_summarizer('chain')])),
+)
+
+_settings_observed: list[ModelSettings | None] = []
+
+
+def _respond_recording_settings(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _settings_observed.append(info.model_settings)
+    if any(
+        isinstance(part, UserPromptPart) and isinstance(part.content, str) and '<messages>' in part.content
+        for message in messages
+        for part in message.parts
+    ):
+        return ModelResponse(parts=[TextPart('summary with settings')])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_nested_settings_agent: Agent[None, str] = Agent(
+    FunctionModel(_respond_recording_settings),
+    name='nested_summary_settings',
+    deps_type=type(None),
+    capabilities=[
+        CompactionThreshold(tokens=1),
+        TieredCompaction(tiers=[SummarizingCompaction(keep_messages=1)], target_tokens=1, id='tiers'),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow(name='nested_summary_settings')
+async def _nested_settings_workflow() -> str:
+    return (
+        await _nested_settings_agent.run(
+            'continue',
+            message_history=_history(),
+            model_settings=ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none', temperature=1.0),
+        )
+    ).output
 
 
 async def _run_twice(
@@ -308,7 +345,8 @@ async def test_exhausted_fallback_reraises_the_original_error_class(dbos: DBOS) 
         with pytest.raises(ModelHTTPError) as raised:
             await _exhausted()
     assert type(raised.value) is ModelHTTPError
-    assert (raised.value.status_code, raised.value.model_name, raised.value.body) == (503, 'down', 'unavailable')
+    # The provider's body stays out of workflow history.
+    assert (raised.value.status_code, raised.value.model_name, raised.value.body) == (503, 'down', None)
     assert _summary_calls == ['down']
 
 
@@ -325,7 +363,10 @@ async def test_anonymous_composite_holding_a_summarizer_asks_for_an_id(dbos: DBO
     _summary_calls.clear()
     with SetWorkflowID(str(uuid.uuid4())):
         with pytest.raises(UserError, match=r'`TieredCompaction` holds a strategy with durable operations'):
-            await _anonymous()
+            await _anonymous_tiered()
+    with SetWorkflowID(str(uuid.uuid4())):
+        with pytest.raises(UserError, match=r'`FallbackCompaction` holds a strategy with durable operations'):
+            await _anonymous_fallback()
     assert _summary_calls == []
 
 
@@ -339,10 +380,7 @@ async def test_fallback_matches_an_exception_group_after_crossing_the_step(dbos:
 
 
 async def test_an_outer_fallback_moves_on_from_a_tier_that_raised(dbos: DBOS) -> None:
-    """A tier that raises inside the step is captured for the outer `FallbackCompaction`, which falls back.
-
-    `TieredCompaction` doesn't skip errors here, so only the outer composite handles it.
-    """
+    """A tier that raises inside the step is captured for the outer `FallbackCompaction`, which falls back."""
     summaries, operations = await _run_twice(dbos, _fallback_around_tiered)
 
     assert summaries == ['backup summary']
@@ -357,3 +395,24 @@ async def test_an_error_that_cant_be_rebuilt_falls_back_to_a_base_class(dbos: DB
     assert summaries == ['next summary']
     assert _summary_calls == ['odd', 'next']
     assert operations == ['needs_args_fallback__capability__chain.compact_strategy'] * 2
+
+
+async def test_nested_summarizer_inherits_allowlisted_run_settings(dbos: DBOS) -> None:
+    _settings_observed.clear()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await _nested_settings_workflow() == 'done'
+    with SetWorkflowID(workflow_id):
+        assert await _nested_settings_workflow() == 'done'
+
+    assert _settings_observed == [
+        ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none'),
+        ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none', temperature=1.0),
+    ]
+
+
+def test_a_failure_never_imports_a_recorded_class() -> None:
+    """A class name outside the handled and framework errors restores as a plain `Exception`, without an import."""
+    failure = StrategyFailure(error_types=['os:system'], attributes={}, exceptions=[])
+
+    assert type(failure.restore((_SummaryError,))) is Exception

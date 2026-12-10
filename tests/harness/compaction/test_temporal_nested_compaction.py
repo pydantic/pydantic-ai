@@ -2,19 +2,21 @@
 
 A nested summarizer runs as its outermost composite's `compact_strategy` activity, named by its path,
 and replays without calling the model again. Every other strategy stays in workflow code, where a
-sliding window's receipt can read the run's capabilities. A model failure in the activity comes back
-as data, so `skip_on` and `fallback_on` still match it instead of an `ActivityError`.
+sliding window's receipt can read the run's capabilities. A model failure handled by a composite
+comes back as data, so `fallback_on` still matches it instead of an `ActivityError`.
 """
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from uuid import uuid4
 
+import httpx2
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -30,7 +32,6 @@ from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxR
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
 from pydantic_ai_harness.compaction import (
     ClearToolResults,
-    CompactionReceiptPart,
     FallbackCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
@@ -47,18 +48,22 @@ pytestmark = [
 ]
 
 summary_calls: list[str] = []
+_http_port = 0
+_http_requests = 0
 
 
-def _summarizer(label: str, *, fail: bool = False) -> SummarizingCompaction[None]:
-    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+def _summarizer(label: str, *, fail: bool = False, loopback_http: bool = False) -> SummarizingCompaction[None]:
+    async def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         summary_calls.append(label)
+        if loopback_http:
+            async with httpx2.AsyncClient(timeout=3) as client:
+                response = await client.get(f'http://127.0.0.1:{_http_port}/summary')
+                response.raise_for_status()
         if fail:
             raise ModelAPIError(label, 'unavailable')
         return ModelResponse(parts=[TextPart(f'{label} summary')])
 
-    return SummarizingCompaction(
-        model=FunctionModel(summarize), max_messages=1, keep_messages=1, preserve_first_user_message=False
-    )
+    return SummarizingCompaction(model=FunctionModel(summarize), keep_messages=1)
 
 
 def _respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -67,35 +72,62 @@ def _respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 
 def _agent(name: str, capability: AbstractCapability[None]) -> Agent[None, str]:
     return Agent(
-        FunctionModel(_respond), name=name, deps_type=type(None), capabilities=[capability, TemporalDurability[None]()]
+        FunctionModel(_respond),
+        name=name,
+        deps_type=type(None),
+        capabilities=[
+            CompactionThreshold(tokens=1),
+            capability,
+            TemporalDurability[None](activity_config={'start_to_close_timeout': timedelta(seconds=10)}),
+        ],
     )
 
 
-agents = [
-    _agent('tiered', TieredCompaction(tiers=[ClearToolResults(), _summarizer('tier')], target_tokens=1, id='tiers')),
-    _agent('fallback', FallbackCompaction([_summarizer('chain')], max_tokens=1, id='chain')),
-    _agent(
-        'nested',
-        TieredCompaction(
-            tiers=[ClearToolResults(), FallbackCompaction([_summarizer('inner')])], target_tokens=1, id='outer'
+agents: list[tuple[Agent[None, str], bool]] = [
+    (
+        _agent(
+            'tiered',
+            TieredCompaction(
+                tiers=[ClearToolResults(), _summarizer('tier', loopback_http=True)], target_tokens=1, id='tiers'
+            ),
         ),
+        False,
     ),
-    # Macroscope's case: the sliding window succeeds in workflow code, receipt and all.
-    _agent(
-        'receipts',
-        FallbackCompaction(
-            [SlidingWindowCompaction(keep_messages=1, receipts=True), _summarizer('unused')], max_tokens=1, id='chain'
+    (_agent('fallback', FallbackCompaction([_summarizer('chain')], id='chain')), False),
+    (
+        _agent(
+            'nested',
+            TieredCompaction(
+                tiers=[ClearToolResults(), FallbackCompaction([_summarizer('inner')])], target_tokens=1, id='outer'
+            ),
         ),
+        False,
     ),
-    _agent(
-        'skip',
-        TieredCompaction(tiers=[_summarizer('down', fail=True), _summarizer('up')], target_tokens=1, id='tiers'),
-    ),
-    _agent(
-        'fall_back',
-        FallbackCompaction(
-            [_summarizer('failing', fail=True), SlidingWindowCompaction(keep_messages=1)], max_tokens=1, id='chain'
+    # The sliding window succeeds in workflow code, receipt and all, without calling the nested summarizer.
+    (
+        _agent(
+            'receipts',
+            FallbackCompaction(
+                [SlidingWindowCompaction(keep_messages=1, receipts=True), _summarizer('unused')], id='chain'
+            ),
         ),
+        False,
+    ),
+    (
+        _agent(
+            'skip',
+            TieredCompaction(tiers=[_summarizer('down', fail=True), _summarizer('up')], target_tokens=1, id='tiers'),
+        ),
+        False,
+    ),
+    (
+        _agent(
+            'fall_back',
+            FallbackCompaction(
+                [_summarizer('failing', fail=True), SlidingWindowCompaction(keep_messages=1)], id='chain'
+            ),
+        ),
+        True,
     ),
 ]
 
@@ -119,58 +151,63 @@ def _summaries(messages: list[ModelMessage]) -> list[str]:
     ]
 
 
-def _has_receipt(messages: list[ModelMessage]) -> bool:
-    return any(
-        isinstance(part, CompactionReceiptPart)
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-    )
-
-
 @workflow.defn
 class NestedCompactionWorkflow(PydanticAIWorkflow):
-    __pydantic_ai_agents__ = agents
+    __pydantic_ai_agents__ = [agent for agent, _ in agents]
 
     @workflow.run
-    async def run(self) -> list[tuple[list[str], bool]]:
-        results: list[tuple[list[str], bool]] = []
-        for agent in agents:
-            messages = (await agent.run('continue', message_history=_history())).all_messages()
-            results.append((_summaries(messages), _has_receipt(messages)))
+    async def run(self) -> list[list[str]]:
+        results: list[list[str]] = []
+        for agent, compact in agents:
+            messages = (await agent.run('continue', message_history=_history(), compact=compact)).all_messages()
+            results.append(_summaries(messages))
         return results
 
 
+async def _http_server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    global _http_requests
+    await reader.readuntil(b'\r\n\r\n')
+    _http_requests += 1
+    writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok')
+    await writer.drain()
+    writer.close()
+    await writer.wait_closed()
+
+
 async def test_nested_strategies_under_temporal() -> None:
+    global _http_port, _http_requests
+    _http_requests = 0
+    summary_calls.clear()
+    server = await asyncio.start_server(_http_server, '127.0.0.1', 0)
+    _http_port = server.sockets[0].getsockname()[1]
     runner = SandboxedWorkflowRunner(
         restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
     )
-    summary_calls.clear()
-    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
-        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
-        workflow_id = uuid4().hex
-        async with Worker(
-            client, task_queue='nested-compaction', workflows=[NestedCompactionWorkflow], workflow_runner=runner
-        ):
-            summaries = await client.execute_workflow(
-                NestedCompactionWorkflow.run,
-                id=workflow_id,
-                task_queue='nested-compaction',
-                execution_timeout=timedelta(seconds=60),
-            )
-        history = await client.get_workflow_handle(workflow_id).fetch_history()
+    try:
+        async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+            client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+            workflow_id = uuid4().hex
+            async with Worker(
+                client, task_queue='nested-compaction', workflows=[NestedCompactionWorkflow], workflow_runner=runner
+            ):
+                summaries = await client.execute_workflow(
+                    NestedCompactionWorkflow.run,
+                    id=workflow_id,
+                    task_queue='nested-compaction',
+                    execution_timeout=timedelta(seconds=60),
+                )
+            history = await client.get_workflow_handle(workflow_id).fetch_history()
+    finally:
+        server.close()
+        await server.wait_closed()
 
-    assert [summary for summary, _ in summaries] == [
-        ['tier summary'],
-        ['chain summary'],
-        ['inner summary'],
-        [],
-        ['up summary'],
-        [],
-    ]
+    assert _http_requests == 1
+    assert summaries[:3] == [['tier summary'], ['chain summary'], ['inner summary']]
     # The receipts agent's sliding window wrote its receipt in workflow code, where `ctx.capabilities` is available;
-    # inside an activity it would have raised instead.
-    assert [receipt for _, receipt in summaries] == [False, False, False, True, False, False]
+    # inside an activity `discover_transcript_handle` would have raised instead.
+    assert len(summaries[3]) == 1 and summaries[3][0].startswith('[History before this point')
+    assert summaries[4] == ['up summary']
+    assert len(summaries[5]) == 1 and 'were left out.' in summaries[5][0]
     assert summary_calls == ['tier', 'chain', 'inner', 'down', 'up', 'failing']
     activities = [
         event.activity_task_scheduled_event_attributes.activity_type.name
@@ -191,12 +228,12 @@ async def test_nested_strategies_under_temporal() -> None:
     assert summary_calls == ['tier', 'chain', 'inner', 'down', 'up', 'failing'], 'the replay asked a summarizer again'
 
 
-# `TieredCompaction` doesn't skip a failing tier when it's nested, so only the outer `FallbackCompaction` handles it.
+# A `TieredCompaction` tier that raises on `'manual'` compaction (`compact=True`) is captured for the outer
+# `FallbackCompaction`, which falls back across the real activity boundary.
 fallback_around_tiered = _agent(
     'fallback_around_tiered',
     FallbackCompaction(
         [TieredCompaction(tiers=[_summarizer('tier', fail=True)], target_tokens=1), _summarizer('backup')],
-        max_tokens=1,
         id='outer',
     ),
 )
@@ -208,7 +245,9 @@ class FallbackAroundTieredWorkflow(PydanticAIWorkflow):
 
     @workflow.run
     async def run(self) -> list[str]:
-        return _summaries((await fallback_around_tiered.run('continue', message_history=_history())).all_messages())
+        return _summaries(
+            (await fallback_around_tiered.run('continue', message_history=_history(), compact=True)).all_messages()
+        )
 
 
 async def test_an_outer_fallback_moves_on_from_a_tier_that_raised_in_the_activity() -> None:
