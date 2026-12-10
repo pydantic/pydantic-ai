@@ -18,7 +18,6 @@ from pydantic_ai_harness.permissions._rules import (
     PermissionRule,
     PermissionRuleSpec,
     PermissionVerdict,
-    command_matches,
     parse_permission_rule,
     parse_permission_rules,
 )
@@ -36,7 +35,6 @@ __all__ = (
     'Permissions',
     'RememberedApproval',
     'approval_ask',
-    'command_matches',
     'ask_permissions',
     'denial_message',
     'parse_permission_rule',

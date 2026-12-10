@@ -53,9 +53,9 @@ from pydantic_ai_harness.permissions import (
     PermissionRule,
     Permissions,
     ask_permissions,
-    command_matches,
     permission_requests,
 )
+from pydantic_ai_harness.permissions._rules import command_matches as _command_matches
 from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests, plan_mode_guards
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -272,8 +272,7 @@ class RuleFilePermissions(Permissions[AgentDepsT]):
                 DeferredToolRequests(approvals=[call], metadata={call.tool_call_id: metadata})
             )
             others = [path for path in self.protected_paths if path not in self.rule_files]
-            protected = [PermissionRule('ask', command=command) for command in self.protected_commands]
-            note = await _note(ctx, request, self.rule_files, others, protected)
+            note = await _note(ctx, request, self.rule_files, others, self.protected_commands)
             if note is None:
                 raise
             raise ApprovalRequired(metadata={**metadata, _RULE_FILE_KEY: note.model_dump()}) from None
@@ -284,7 +283,7 @@ async def _note(
     request: PermissionRequest,
     globs: Sequence[str],
     others: Sequence[str],
-    protected: Sequence[PermissionRule[Any]],
+    protected: Sequence[str],
 ) -> _RuleFileNote | None:
     """What the question about a held call shows, when it changes a rule file; the diff only when small enough."""
     posix = ctx.workspace.platform != 'windows'
@@ -305,18 +304,24 @@ def _command_note(
     command: str,
     globs: Sequence[str],
     others: Sequence[str],
-    protected: Sequence[PermissionRule[Any]],
+    protected: Sequence[str],
     *,
     posix: bool,
 ) -> _RuleFileNote | None:
     """The rule files `command` names; none when it also names another protected path or a protected command."""
-    if len(command) > _COMMAND_LIMIT or command_matches(protected, command, posix=posix):
+    if len(command) > _COMMAND_LIMIT or _matches_protected(command, protected, posix=posix):
         return None
     words = dict.fromkeys(_words(command, posix=posix))
     if any(_matched(word, others) for word in words):
         return None
     matched: list[tuple[str, RuleFileKind]] = [(word, kind) for word in words if (kind := _kind(word, globs))]
     return _RuleFileNote(kind=matched[0][1], paths=[word for word, _ in matched[:_LISTED_LIMIT]]) if matched else None
+
+
+def _matches_protected(command: str, rules: Sequence[str], *, posix: bool) -> bool:
+    """Whether `command` matches one of the protected command strings, as `Permissions` matches its own."""
+    protected = [PermissionRule('ask', command=rule) for rule in rules]
+    return _command_matches(protected, command, posix=posix)
 
 
 def _kind(path: str, globs: Sequence[str]) -> RuleFileKind | None:
