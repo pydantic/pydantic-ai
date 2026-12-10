@@ -1,10 +1,14 @@
 """Draft selection through editing state, terminal decoding, and the live surface."""
 
+from collections.abc import Callable
+
 import anyio
 import pytest
 from termflow.ansi import make_clipboard_copy
+from termflow.tui.completion import Completion
 
 from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
+from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
 from tests.pax.surface_terminal import SurfaceTerminal
 from tests.pax.test_live_prompt import editor
 
@@ -266,3 +270,39 @@ def test_select_all_from_any_line(key: str, cursor: int) -> None:
     buffer = PromptBuffer(text='one\ntwo\nthree', cursor=cursor)
     buffer.edit(key)
     assert buffer.selected_text == 'one\ntwo\nthree'
+
+
+def test_triple_click_on_newline_stops_at_that_line() -> None:
+    buffer = PromptBuffer(text='a\nb', cursor=1)
+    buffer.rows(width=20, limit=4)
+    assert buffer.cell_span(0, 1, unit='line') == (0, 2)
+
+
+async def test_mouse_cursor_movement_does_not_accept_a_stale_completion(monkeypatch: pytest.MonkeyPatch) -> None:
+    computed = anyio.Event()
+
+    async def compute(self: CompletionWorker, operation: Callable[[], list[Completion]]) -> list[Completion]:
+        result = operation()
+        computed.set()
+        return result
+
+    monkeypatch.setattr(CompletionWorker, 'run', compute)
+    terminal = SurfaceTerminal(width=80, height=24)
+    async with editor(output=terminal) as (live, _, _):
+        live.buffer.replace('/he')
+        live.refresh_completions()
+        await computed.wait()
+        row = next(index + 1 for index, line in enumerate(terminal.lines()) if line.startswith('❯ '))
+        live.feed('mouse', f'\x1b[<0;3;{row}M')
+        live.feed('mouse', f'\x1b[<0;3;{row}m')
+        live.feed('enter')
+        assert live.buffer.text == ''
+        assert await live.read() == '/he'
+
+
+def test_selection_highlight_excludes_the_cursor_character() -> None:
+    buffer = PromptBuffer(text='one', cursor=0)
+    buffer.select(0, 2)
+    row = buffer.rows(width=20, limit=1)[0]
+    assert row.startswith('\x1b[7mo\x1b[27m\x1b[7mn\x1b[27m')
+    assert '\x1b[7me' not in row
