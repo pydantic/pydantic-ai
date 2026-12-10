@@ -16,7 +16,13 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, LocalWorkspace
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CombinedCapability,
+    DynamicCapability,
+    LocalWorkspace,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
@@ -194,12 +200,14 @@ async def test_a_bare_fallback_beside_the_agents_sandbox_stays_behind_it(folder:
     """A bare workspace after the agent's sandboxed one isn't promoted, so the sandboxed one stays the default."""
     probe = Probe()
     restricted = BubblewrappedWorkspace[None](LocalWorkspace(folder, id='restricted'), network=False)
-    agent = Agent(
-        TestModel(call_tools=[]),
-        deps_type=type(None),
-        capabilities=[restricted, LocalWorkspace(folder, id='fallback')],
-    )
+    fallback = LocalWorkspace[None](folder, id='fallback')
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[restricted, fallback])
     loaded = load(folder, {'bubblewrap': True})
+    assert not runs_unwrapped([restricted, fallback, *loaded.capabilities], [], agent_folder=folder)
+    # Nor after a capability function: its capability may supply the workspace, so the footer can't vouch for it.
+    sandboxing = DynamicCapability[None](lambda ctx: restricted)
+    assert agent_workspaces([sandboxing, fallback, *loaded.capabilities], folder) == []
+    assert runs_unwrapped([sandboxing, fallback, *loaded.capabilities], [], agent_folder=folder)
     session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=folder)
     session.agent_folder = folder
     loaded.host.conversation = session

@@ -381,15 +381,16 @@ def runs_unwrapped(
 
     True when Pax attaches the directory and nothing wraps it, and when only a capability function might
     supply the workspace instead, since what it supplies is known only once the run starts. With `agent_folder`
-    (`--agent`), Pax attaches nothing: true when the agent keeps a bare `LocalWorkspace` that `agent_workspaces`
-    leaves bare too.
+    (`--agent`), Pax attaches nothing: true when the agent's first workspace provider is a bare `LocalWorkspace`
+    that `agent_workspaces` leaves bare, or a capability function the agent keeps a bare one beside.
     """
     if agent_folder is not None:
         if _conversation_supplies(configured, messages):
             return False
         at_folder = _workspaces_at(configured, agent_folder) if _local_wrappers(configured) else []
-        wrapped = {id(workspace) for workspace in at_folder}
-        return any(id(workspace) not in wrapped for workspace in _bare_local_workspaces(configured))
+        bare = [w for w in _bare_local_workspaces(configured) if not any(w is promoted for promoted in at_folder)]
+        first = _first_workspace_provider(configured)
+        return bool(bare) if isinstance(first, DynamicCapability) else any(first is workspace for workspace in bare)
     return not _supplies_workspace(configured, include_dynamic=False, messages=messages) and not _local_wrappers(
         configured
     )
@@ -790,11 +791,20 @@ def _workspaces_at(configured: Sequence[AgentCapability[DepsT]], folder: Path) -
         for workspace in _bare_local_workspaces(configured)
         if workspace.id is not None and Path(os.path.normpath(workspace.working_dir)) == folder
     ]
-    providers = (
-        c for c in registered_capabilities(configured) if type(c).get_workspace is not AbstractCapability.get_workspace
-    )
-    first = next(providers, None)
+    first = _first_workspace_provider(configured)
     return at_folder if any(first is workspace for workspace in at_folder) else []
+
+
+def _first_workspace_provider(configured: Sequence[AgentCapability[DepsT]]) -> AbstractCapability[DepsT] | None:
+    """The leaf, loaded up front, the agent takes its workspace from by default: a capability function's counts."""
+    return next(
+        (
+            c
+            for c in registered_capabilities(configured)
+            if not c.defer_loading and _overrides_get_workspace(c, include_dynamic=True, messages=())
+        ),
+        None,
+    )
 
 
 def _bare_local_workspaces(configured: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
