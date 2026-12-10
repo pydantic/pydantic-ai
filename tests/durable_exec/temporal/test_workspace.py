@@ -9,6 +9,7 @@ re-imports the scenario module and can construct a backend, but only an activity
 
 from __future__ import annotations
 
+import json
 import sys
 import uuid
 from datetime import timedelta
@@ -43,8 +44,9 @@ try:
     from temporalio.client import Client, WorkflowExecutionStatus, WorkflowFailureError, WorkflowHandle, WorkflowHistory
     from temporalio.common import RetryPolicy
     from temporalio.testing import ActivityEnvironment
-    from temporalio.worker import Replayer, Worker
+    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
     from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
+    from temporalio.workflow import ActivityConfig
 
     from pydantic_ai.durable_exec._workspace import WorkspaceCall
     from pydantic_ai.durable_exec.prefect import PrefectDurability
@@ -257,12 +259,13 @@ async def test_workspace_calls_from_workflow_code_are_activities_and_replay_disp
 async def test_workspace_runs_draw_their_run_id_without_the_stable_id_patch(client: Client) -> None:
     """Workspace agents drew a default `run_id` before every durable run did, so they draw without the patch.
 
-    Their histories from before therefore replay unchanged, and new ones carry no patch marker.
+    Their histories from before therefore replay unchanged, and new ones carry no marker for that patch.
     """
     provider.reset()
     (generated, _, engine_id), history = await _execute(client, 'run_id')
     assert generated.startswith(f'{engine_id.split(":")[1]}:')
-    assert not any(event.HasField('marker_recorded_event_attributes') for event in history.events)
+    # The only marker is the workspace create token's, which the run's `ensure` drew.
+    assert _patch_ids(history) == {'pydantic_ai:replay_stable_workspace_token'}
 
     replay = await Replayer(workflows=[ScenarioWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
     assert replay.replay_failure is None
@@ -324,3 +327,94 @@ def test_activity_run_context_rebuilds_the_workspace_from_the_serialized_ref() -
         {'run_id': 'r', 'workspace_ref': {'provider': 'other', 'id': 'x'}}, None
     )
     assert foreign.workspace.ref is None
+
+
+# --- The replay-stable workspace create token ---------------------------------------------------
+
+named_provider = InMemoryProvider('named', in_unit=activity.in_activity, named_creates=True)
+token_agent = Agent(
+    TestModel(),
+    name='token',
+    capabilities=[
+        named_provider.capability(),
+        TemporalDurability(
+            activity_config=ActivityConfig(
+                start_to_close_timeout=timedelta(seconds=60),
+                retry_policy=RetryPolicy(maximum_attempts=2, initial_interval=timedelta(milliseconds=1)),
+            )
+        ),
+    ],
+)
+
+
+@workflow.defn
+class TokenWorkflow:
+    @workflow.run
+    async def run(self, run_id: str) -> str | None:
+        ref = (await token_agent.run('go', run_id=run_id)).workspace.ref
+        return ref.id if ref else None
+
+
+async def _execute_token(client: Client, run_id: str, **worker_options: Any) -> tuple[str | None, WorkflowHistory]:
+    async with Worker(
+        client, task_queue=TASK_QUEUE, workflows=[TokenWorkflow], plugins=[AgentPlugin(token_agent)], **worker_options
+    ):
+        handle = await client.start_workflow(
+            TokenWorkflow.run,
+            args=[run_id],
+            id=f'token-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=30),
+        )
+        return await handle.result(), await handle.fetch_history()
+
+
+def _patch_ids(history: WorkflowHistory) -> set[str]:
+    """The IDs of the `workflow.patched()` markers recorded in `history`."""
+    return {
+        json.loads(event.marker_recorded_event_attributes.details['patch-data'].payloads[0].data)['id']
+        for event in history.events
+        if event.marker_recorded_event_attributes.marker_name == 'core_patch'
+    }
+
+
+async def test_a_retried_ensure_activity_finds_the_environment_the_failed_attempt_created(client: Client) -> None:
+    """The token is in the activity's input, so the retry, which rebuilds the backend, names the environment alike."""
+    named_provider.reset()
+    named_provider.crash_after_create = RuntimeError('worker lost')
+    created, history = await _execute_token(client, 'run-1')
+    assert named_provider.log == [f'create:{created}', f'found:{created}']
+    assert _patch_ids(history) == {'pydantic_ai:replay_stable_workspace_token'}
+
+    replay = await Replayer(workflows=[TokenWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+async def test_workflows_given_the_same_run_id_create_their_own_environments(client: Client) -> None:
+    named_provider.reset()
+    first, _ = await _execute_token(client, 'chosen')
+    second, _ = await _execute_token(client, 'chosen')
+    assert first != second
+    assert len(named_provider.environments) == 2
+
+
+async def test_a_history_recorded_before_the_token_patch_replays_without_the_draw(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Faking `workflow.patched` off for the token patch stands in for the code before the upgrade."""
+    named_provider.reset()
+    real_patched = workflow.patched
+
+    def before_the_patch(patch_id: str) -> bool:
+        return patch_id != 'pydantic_ai:replay_stable_workspace_token' and real_patched(patch_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow, 'patched', before_the_patch)
+        created, history = await _execute_token(client, 'run-1', workflow_runner=UnsandboxedWorkflowRunner())
+    # Without a token the environment is named as before, and the history carries no marker for it.
+    assert created == 'env-1'
+    assert _patch_ids(history) == set()
+
+    replay = await Replayer(workflows=[TokenWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert named_provider.log == ['create:env-1']

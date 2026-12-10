@@ -41,6 +41,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_timeout,
     command_argv,
     command_deadline,
+    new_create_name,
     require_asyncio,
     run_to_completion,
     running_on_asyncio,
@@ -582,7 +583,7 @@ class DaytonaSandboxBackend(
     async def _create(self, client: AsyncDaytona) -> AsyncSandbox:
         """Create a sandbox under a name kept across retries, so a lost reply is found rather than duplicated."""
         if self._create_name is None:
-            self._create_name = f'pydantic-ai-{uuid.uuid4().hex}'
+            self._create_name = new_create_name()
         name = self._create_name
         if (existing := await self._lookup(client, name)) is not None:
             if not _in_deleted_state(existing):

@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import math
 import posixpath
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import TypeVar
+from uuid import uuid4
 
 import anyio
 
+from pydantic_ai.durable_exec._workspace import workspace_create_token
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.workspaces import WorkspaceCommand, WorkspaceRef, WorkspaceTimeoutError
@@ -83,24 +84,17 @@ def check_provider(ref: WorkspaceRef, provider: str) -> None:
         raise ValueError(f'unsupported workspace provider {ref.provider!r}; expected {provider!r}')
 
 
-def run_create_name(
-    provider: str, capability_id: str | None, run_id: str | None, conversation_id: str | None
-) -> str | None:
-    """The name for the sandbox a run creates through a capability, or `None` without a `run_id`.
+def new_create_name() -> str:
+    """The name for a sandbox a backend is about to create: `pydantic-ai-` and 32 hex digits.
 
-    A durable `ensure` that fails after the provider created the sandbox, but before its ref was
-    journaled, is retried with a new backend built from the same run context, possibly in another
-    worker. A name derived from the run lets that retry find the sandbox by name instead of creating a
-    second one. The name is per run, not per conversation, because a sandbox is created per run: a later
-    run reaches it through the `WorkspaceRef` in its message history or `workspace=`, never by name.
-    The provider and the capability's `id` are part of it, so capabilities with different ids in one run
-    get their own sandboxes. Runs given the same `run_id` and `conversation_id` share the sandbox, as a
-    retry of the same run must. The IDs are hashed so the name fits the providers' name rules.
+    Inside a durable `ensure` whose engine draws a replay-stable token, the name is derived from it, so a
+    retry of that `ensure`, in another worker included, finds the sandbox an earlier attempt created
+    instead of creating a second one. The token is hashed so the name fits the providers' name rules.
+    Anywhere else the name is random.
     """
-    if run_id is None:
-        return None
-    key = json.dumps([provider, capability_id, conversation_id, run_id])
-    return f'pydantic-ai-{hashlib.sha256(key.encode()).hexdigest()[:32]}'
+    if (token := workspace_create_token()) is None:
+        return f'pydantic-ai-{uuid4().hex}'
+    return f'pydantic-ai-{hashlib.sha256(token.encode()).hexdigest()[:32]}'
 
 
 # asyncio holds only weak references to tasks, so a detached stop needs a strong one until it ends.

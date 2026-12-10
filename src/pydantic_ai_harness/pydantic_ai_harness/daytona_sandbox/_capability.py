@@ -20,7 +20,6 @@ from pydantic_ai_harness._workspace_provider import (
     check_provider,
     check_working_dir,
     reject_defer_loading,
-    run_create_name,
 )
 from pydantic_ai_harness.computer_use._display import checked_desktop_size
 from pydantic_ai_harness.daytona_sandbox._backend import DaytonaSandboxBackend, destroy_sandbox, secrets_error
@@ -34,12 +33,9 @@ if TYPE_CHECKING:
 class _SuppliedBackend(DaytonaSandboxBackend):
     """The backend `DaytonaSandbox` built for one run; the capability closes its client when that run ends."""
 
-    def __init__(self, *, run_id: str | None, create_name: str | None, **kwargs: Any) -> None:
+    def __init__(self, *, run_id: str | None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.run_id = run_id
-        # Named for the run, so a retried durable `ensure` in another worker finds the sandbox an
-        # earlier attempt created instead of creating a second one.
-        self._create_name = create_name
         # Until a run claims it, nothing closes this backend: Temporal builds one per activity and
         # drops it, so its own client closes after each operation instead.
         self._close_after_operation = True
@@ -197,7 +193,6 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
             return None
         return _SuppliedBackend(
             run_id=ctx.run_id,
-            create_name=run_create_name('daytona', self.id, ctx.run_id, ctx.conversation_id),
             client=self.client,
             ref=ref,
             snapshot=self.snapshot,

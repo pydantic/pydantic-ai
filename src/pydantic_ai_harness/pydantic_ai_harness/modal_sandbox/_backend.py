@@ -52,6 +52,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_timeout,
     command_argv,
     command_deadline,
+    new_create_name,
     require_asyncio,
     safe_credential_reason,
     stop_shielded,
@@ -508,7 +509,7 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         sandbox: modal.Sandbox | None = None
         create_attempted = False
         if self._create_name is None:
-            self._create_name = f'pydantic-ai-{uuid4().hex}'
+            self._create_name = new_create_name()
         name = self._create_name
         try:
             # Shielded so that a caller cancelled mid-create still gets the sandbox Modal made:

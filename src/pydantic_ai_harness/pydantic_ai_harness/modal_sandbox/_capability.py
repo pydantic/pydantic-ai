@@ -20,7 +20,6 @@ from pydantic_ai_harness._workspace_provider import (
     check_provider,
     check_working_dir,
     reject_defer_loading,
-    run_create_name,
 )
 from pydantic_ai_harness.computer_use._display import checked_desktop_size
 from pydantic_ai_harness.modal_sandbox._backend import (
@@ -141,16 +140,6 @@ def _removed_arguments_message(names: list[str]) -> str:
         f'{moves}\n'
         f'See {UPGRADE_DOCS_URL}'
     )
-
-
-class _RunBackend(ModalSandboxBackend):
-    """The backend `ModalSandbox` builds for one run, which creates its sandbox under a name derived from the run."""
-
-    def __init__(self, *, create_name: str | None, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        # Named for the run, so a retried durable `ensure` in another worker finds the sandbox an
-        # earlier attempt created instead of creating a second one.
-        self._create_name = create_name
 
 
 def _sandbox_id_ref(sandbox_id: object) -> WorkspaceRef | None:
@@ -382,10 +371,10 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
 
     def _run_backend(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """Build a backend without performing Modal I/O."""
+        del ctx
         if ref is not None and ref.provider != 'modal':
             return None
-        return _RunBackend(
-            create_name=run_create_name('modal', self.id, ctx.run_id, ctx.conversation_id),
+        return ModalSandboxBackend(
             ref=ref or self._sandbox_id_ref,
             image=self.image,
             app_name=self.app_name,

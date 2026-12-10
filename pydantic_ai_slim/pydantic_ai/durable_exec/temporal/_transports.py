@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
-from pydantic import ConfigDict, with_config
+from pydantic import ConfigDict, Field, with_config
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._instrumentation import (
@@ -529,6 +529,8 @@ class _WorkspaceCallWire:
     call: WorkspaceCall
     ref: WorkspaceRef | None
     serialized_run_context: Any
+    # Left out when unset, so the input of a call without a token, recorded before it existed included, is unchanged.
+    create_token: Annotated[str | None, Field(exclude_if=lambda token: token is None)] = None
 
 
 class _WorkspaceCallTransport(TemporalParameterTransport[WorkspaceCallParams, tuple[_WorkspaceCallWire, Any]]):
@@ -542,13 +544,16 @@ class _WorkspaceCallTransport(TemporalParameterTransport[WorkspaceCallParams, tu
         ctx = params.run_context
         serialized_run_context = self._durability.run_context_type.serialize_run_context(ctx)
         return _WorkspaceCallWire(
-            call=params.call, ref=params.ref, serialized_run_context=serialized_run_context
+            call=params.call,
+            ref=params.ref,
+            serialized_run_context=serialized_run_context,
+            create_token=params.create_token,
         ), ctx.deps
 
     def load(self, payload: tuple[_WorkspaceCallWire, Any], *, runtime: object) -> WorkspaceCallParams:
         wire, deps = payload
         ctx = self._durability.deserialize_operation_run_context(wire.serialized_run_context, deps)
-        return WorkspaceCallParams(run_context=ctx, ref=wire.ref, call=wire.call)
+        return WorkspaceCallParams(run_context=ctx, ref=wire.ref, call=wire.call, create_token=wire.create_token)
 
 
 class TemporalParameterTransports(ParameterTransports):

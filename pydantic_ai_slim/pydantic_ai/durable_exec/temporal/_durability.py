@@ -113,6 +113,9 @@ _MAX_DELIVERY_ROUNDS = 100
 _RECORD_WRAPPER_TOOLSET_LEAVES_PATCH = 'pydantic_ai:record_wrapper_toolset_leaves'
 """`workflow.patched()` ID marking histories in which a capability's `get_wrapper_toolset` leaves ran in activities."""
 
+_REPLAY_STABLE_WORKSPACE_TOKEN_PATCH = 'pydantic_ai:replay_stable_workspace_token'
+"""`workflow.patched()` ID marking histories in which an `ensure` that may create an environment drew its create token."""
+
 _BATCHED_EVENT_DISPATCH_PATCH = 'pydantic_ai:batched_event_dispatch'
 """`workflow.patched()` ID marking histories in which tool call events that became ready together share one event-handler activity."""
 
@@ -657,6 +660,14 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         if not drew_before and not workflow.patched(_STABLE_DEFAULT_RUN_ID_PATCH):
             return None
         return f'{workflow.info().run_id}:{workflow.uuid4()}'
+
+    async def _replay_stable_token(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        # `workflow.uuid4()` draws from the workflow's random sequence, which a replay draws again in the same
+        # order. A history recorded before the patch drew nothing here, so it replays without the draw, and the
+        # later draws (such as a default `run_id`) keep the values they were recorded with.
+        if not self.in_durable_context or not workflow.patched(_REPLAY_STABLE_WORKSPACE_TOKEN_PATCH):
+            return None
+        return workflow.uuid4().hex
 
     def _counts_tokens_in_durable_unit(self) -> bool:
         return workflow.patched(_DURABLE_COUNT_TOKENS_PATCH)

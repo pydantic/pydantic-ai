@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,6 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.durable_exec import JSON_CODEC, DurableRunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -26,7 +26,7 @@ from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from .._recording_durability import RecordingDurability
+from .._recording_durability import TokenDrawingDurability
 from .._tool_calls import call_tools
 from .fake_daytona import FakeDaytona
 
@@ -403,33 +403,19 @@ def test_auto_stop_interval_is_a_deprecated_form_of_idle_timeout() -> None:
         DaytonaSandbox[None](auto_stop_interval=30, idle_timeout=60)
 
 
-def _run_ctx(run_id: str) -> RunContext[None]:
-    return RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id=run_id, conversation_id='conversation-1')
+def _durable_agent(durability: TokenDrawingDurability) -> Agent[None, str]:
+    """An agent whose `ensure` runs as a unit that rebuilds the backend, as on a worker in another process."""
+    return Agent(TestModel(), name='daytona_retry', capabilities=[DaytonaSandbox(), durability])
 
 
-def _in_another_worker(ctx: RunContext[None]) -> RunContext[Any]:
-    """`ctx` as a durable unit in another worker gets it: serialized to JSON and restored."""
-    payload = JSON_CODEC.dump(dict[str, object], DurableRunContext.serialize_run_context(ctx))
-    return DurableRunContext.restore(
-        JSON_CODEC.load(dict[str, object], payload),
-        deps=None,
-        agent=None,
-        engine_spec=RecordingDurability.engine_spec,
-    )
-
-
-async def _crash_after_create(
-    fake_daytona: FakeDaytona, capability: DaytonaSandbox[None], ctx: RunContext[None]
-) -> None:
-    """Run a durable `ensure` attempt that dies after Daytona created the sandbox, before any ref was recorded."""
+async def _crash_after_create(fake_daytona: FakeDaytona, agent: Agent[None, str]) -> None:
+    """Run the agent until its `ensure` dies after Daytona created the sandbox, before the ref was recorded."""
     fake_daytona.create_gate = gate = asyncio.Event()
     fake_daytona.create_started.clear()
-    crashed = capability.get_workspace(ctx, ref=None)
-    assert crashed is not None
 
     async def attempt() -> None:
         with pytest.raises(daytona.DaytonaConnectionError, match=r'^create response lost$'):
-            await Workspace(crashed).working_dir()
+            await agent.run('go', run_id='run-1')
 
     async with anyio.create_task_group() as group:
         group.start_soon(attempt)
@@ -445,72 +431,63 @@ async def _crash_after_create(
     fake_daytona.get_error = None
 
 
-async def _ensure(capability: DaytonaSandbox[None], ctx: RunContext[Any]) -> WorkspaceRef | None:
-    """Run a durable `ensure` attempt as the unit does: a new backend from `get_workspace(ctx, ref=None)`."""
-    backend = capability.get_workspace(ctx, ref=None)
-    assert backend is not None
-    await Workspace(backend).working_dir()
-    return backend.ref
+async def _retry(agent: Agent[None, str]) -> WorkspaceRef | None:
+    return (await agent.run('go', run_id='run-1')).workspace.ref
 
 
-async def test_a_retried_ensure_in_a_new_worker_reuses_the_sandbox_a_crashed_attempt_created(
-    fake_daytona: FakeDaytona,
-) -> None:
-    # A durable `ensure` unit builds its backend with `get_workspace(ctx, ref=None)` on every attempt. A
-    # retry in another worker after a crash that followed Daytona's create has the same run context, but
-    # none of the crashed backend's state.
-    capability = DaytonaSandbox[None]()
-    await _crash_after_create(fake_daytona, capability, _run_ctx('run-1'))
+async def test_a_retried_ensure_reuses_the_sandbox_a_crashed_attempt_created(fake_daytona: FakeDaytona) -> None:
+    # The retry replays the token the crashed attempt drew, and its unit names the sandbox from it.
+    agent = _durable_agent(durability := TokenDrawingDurability())
+    await _crash_after_create(fake_daytona, agent)
     assert len(fake_daytona.sandboxes) == 1
 
-    assert await _ensure(capability, _in_another_worker(_run_ctx('run-1'))) == WorkspaceRef(
-        provider='daytona', id=fake_daytona.sandboxes[0].id
-    )
+    assert await _retry(agent) == WorkspaceRef(provider='daytona', id=fake_daytona.sandboxes[0].id)
     assert len(fake_daytona.sandboxes) == 1
-
-    await _ensure(capability, _in_another_worker(_run_ctx('run-2')))
-    assert len(fake_daytona.sandboxes) == 2
+    assert len(durability.tokens) == 1
 
 
 @pytest.mark.parametrize('state', [daytona.SandboxState.STOPPED, daytona.SandboxState.ARCHIVED])
 async def test_a_retry_starts_the_sandbox_daytona_stopped_since_the_crash(
     fake_daytona: FakeDaytona, state: daytona.SandboxState
 ) -> None:
-    capability = DaytonaSandbox[None]()
-    await _crash_after_create(fake_daytona, capability, _run_ctx('run-1'))
+    agent = _durable_agent(TokenDrawingDurability())
+    await _crash_after_create(fake_daytona, agent)
     [sandbox] = fake_daytona.sandboxes
     # A retry can come long after the crash, once Daytona stopped the idle sandbox.
     sandbox.state = state
 
-    assert await _ensure(capability, _in_another_worker(_run_ctx('run-1'))) == WorkspaceRef(
-        provider='daytona', id=sandbox.id
-    )
+    assert await _retry(agent) == WorkspaceRef(provider='daytona', id=sandbox.id)
     assert fake_daytona.sandboxes == [sandbox]
     assert sandbox.start_calls == [60.0]
     assert sandbox.state == daytona.SandboxState.STARTED
 
 
 async def test_a_retry_creates_a_new_sandbox_when_the_crashed_one_is_being_deleted(fake_daytona: FakeDaytona) -> None:
-    capability = DaytonaSandbox[None]()
-    await _crash_after_create(fake_daytona, capability, _run_ctx('run-1'))
+    agent = _durable_agent(TokenDrawingDurability())
+    await _crash_after_create(fake_daytona, agent)
     [deleted] = fake_daytona.sandboxes
     await deleted.delete()
 
-    ref = await _ensure(capability, _in_another_worker(_run_ctx('run-1')))
+    ref = await _retry(agent)
     [_, created] = fake_daytona.sandboxes
     assert ref == WorkspaceRef(provider='daytona', id=created.id)
     # The deleted sandbox may hold the run's name until Daytona finishes deleting it.
     assert created.name != deleted.name
 
 
-async def test_capabilities_with_different_ids_in_one_run_each_retry_into_their_own_sandbox(
-    fake_daytona: FakeDaytona,
-) -> None:
-    capabilities = [DaytonaSandbox[None](id='first'), DaytonaSandbox[None](id='second', snapshot='python')]
-    for capability in capabilities:
-        await _crash_after_create(fake_daytona, capability, _run_ctx('run-1'))
-    assert len(fake_daytona.sandboxes) == 2
+async def test_executions_given_the_same_run_id_get_their_own_sandboxes(fake_daytona: FakeDaytona) -> None:
+    agent = _durable_agent(durability := TokenDrawingDurability())
+    first = await agent.run('go', run_id='chosen')
+    durability.new_execution()
+    second = await agent.run('go', run_id='chosen')
+    assert first.workspace.ref != second.workspace.ref
+    assert len({sandbox.name for sandbox in fake_daytona.sandboxes}) == 2
 
-    refs = [await _ensure(capability, _in_another_worker(_run_ctx('run-1'))) for capability in capabilities]
-    assert len(fake_daytona.sandboxes) == 2
-    assert refs == [WorkspaceRef(provider='daytona', id=sandbox.id) for sandbox in fake_daytona.sandboxes]
+
+async def test_a_run_outside_durable_execution_names_its_sandbox_at_random(fake_daytona: FakeDaytona) -> None:
+    agent = Agent(TestModel(), capabilities=[DaytonaSandbox()])
+    for _ in range(2):
+        await (await agent.run('go', run_id='chosen')).workspace.working_dir()
+    names = [params.name for params in fake_daytona.create_params]
+    assert len(set(names)) == 2
+    assert all(re.fullmatch(r'pydantic-ai-[0-9a-f]{32}', name or '') for name in names)
