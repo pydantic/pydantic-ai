@@ -78,7 +78,7 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `-m`, `--model MODEL` | Use this model for this run, without saving it |
 | `pax PROMPT`, `-p`, `--prompt [TEXT]` | Run one prompt without interaction and print only the answer; see [Headless mode](#headless-mode) |
 | `--output-format text\|json` | With a prompt, how the answer is printed; see [Headless mode](#headless-mode) |
-| `-a`, `--agent MODULE:ATTR\|FILE` | Chat with your own Pydantic AI agent or an agent spec file such as `agent.yml`; see [Your own agent](#your-own-agent) |
+| `-a`, `--agent MODULE:ATTR\|FILE` | Chat with your own Pydantic AI agent, the agent and deps a factory returns, or an agent spec file such as `agent.yml`; see [Your own agent](#your-own-agent) |
 | `--minimal` | Load only the `coder`, `ask_user`, and `persistence` plugins for this launch; see [Startup](#startup) |
 | `-x`, `--plugin NAME` | Load this plugin for this launch only, even if disabled, without saving it; repeatable; with `--agent`, only these plugins load; see [Plugins for one launch](#plugins-for-one-launch) |
 | `--resume [SESSION-ID]` | Restore a saved session; no ID opens the browser |
@@ -4827,11 +4827,39 @@ instance instead of Pax's default agent. Pax appends the launch directory to
 resolves without installing it. It does so only when nothing installed has the
 module's top-level name. A module there whose top-level name is also installed
 resolves against the installed package instead, so it usually fails with "module
-not found". `ATTR` must
-name an instance, not a class; the agent runs with `deps=None`. An agent whose
-`deps_type` is `None`, `object`, `Any`, or a union that includes `None` (such as
-`Deps | None`) runs as is; any other `deps_type` is refused at launch, before any
-model request, naming the type.
+not found". `ATTR` names an
+agent instance, or a function that takes no arguments and returns an agent or an
+`(agent, deps)` tuple, for an agent with a `deps_type`:
+
+```python
+from dataclasses import dataclass
+
+from pydantic_ai import Agent, RunContext
+
+
+@dataclass
+class Deps:
+    repository: str
+
+
+reviewer = Agent('anthropic:claude-sonnet-4-6', deps_type=Deps)
+
+
+@reviewer.tool
+def repository_name(ctx: RunContext[Deps]) -> str:
+    return ctx.deps.repository
+
+
+def make_reviewer() -> tuple[Agent[Deps], Deps]:
+    return reviewer, Deps(repository='pydantic/pydantic-ai')
+```
+
+With that in `my_agents.py`, `pax --agent my_agents:make_reviewer` runs the agent with
+those deps in the terminal, with `-p` and with `--web`, where every browser session shares
+the one deps object the factory returned at launch. An agent named
+on its own runs with `deps=None`. One whose `deps_type` is `None`, `object`, `Any`, or a
+union that includes `None` (such as `Deps | None`) runs as is; any other `deps_type` is
+refused at launch, before any model request, naming the type.
 
 A path ending in `.yaml`, `.yml`, or `.json` is an
 [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) instead, loaded with
@@ -4899,8 +4927,8 @@ launch, and `/reload` and `/update` keep the launch's restriction. Pax does not 
 plugins' tools against the agent's own, so a plugin that adds a tool the agent already has
 fails with the usual duplicate tool name error. If the agent already configures history
 compaction, Pax skips the `compaction` plugin with a notice instead of running a second
-compaction chain. To pass deps or plugins from code instead, write a launcher that calls
-`chat` (see `customization.md`).
+compaction chain. To pass plugins from code instead, write a launcher that calls `chat`
+(see `customization.md`).
 
 ### Headless mode
 

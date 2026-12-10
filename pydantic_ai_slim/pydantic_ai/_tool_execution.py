@@ -464,11 +464,11 @@ async def process_tool_calls(
     tool_calls: list[_messages.ToolCallPart],
     tool_call_results: dict[str, DeferredToolResult | Literal['skip']] | None,
     tool_call_metadata: dict[str, dict[str, Any]] | None,
+    tool_call_answered_by: dict[str, str] | None,
     final_result: result.FinalResult[NodeRunEndT] | None,
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     output_parts: list[_messages.ModelRequestPart],
     output_final_result: deque[result.FinalResult[NodeRunEndT]] | None = None,
-    tool_call_answered_by: dict[str, str] | None = None,
 ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
     """Process a model response's tool calls, honoring the `end_strategy`.
 
@@ -519,10 +519,10 @@ async def process_tool_calls(
         tool_calls=tool_calls,
         tool_call_results=tool_call_results,
         tool_call_metadata=tool_call_metadata,
+        tool_call_answered_by=dict(tool_call_answered_by or {}),
         ctx=ctx,
         output_parts=output_parts,
         final_result=final_result,
-        tool_call_answered_by=dict(tool_call_answered_by or {}),
     )
     async with aclosing(processor.run()) as events:
         async for event in events:
@@ -931,7 +931,12 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             try:
                 if isinstance(deferred_result, ToolApproved):
                     metadata = self.tool_call_metadata.get(call.tool_call_id) if self.tool_call_metadata else None
-                    validated = await self._validate_approved_call(call, approved=deferred_result, metadata=metadata)
+                    validated = await self._validate_approved_call(
+                        call,
+                        approved=deferred_result,
+                        metadata=metadata,
+                        answered_by=self.tool_call_answered_by.get(call.tool_call_id),
+                    )
                 else:
                     validated = await self.tool_manager.validate_tool_call(call)
             except exceptions.UnexpectedModelBehavior:
@@ -948,6 +953,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         *,
         approved: ToolApproved,
         metadata: dict[str, Any] | None,
+        answered_by: str | None,
     ) -> ValidatedToolCall[DepsT]:
         """Validate an approved tool call, applying any handler-supplied `override_args`.
 
@@ -956,7 +962,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         validate_call = call
         if approved.override_args is not None:
             validate_call = dataclasses.replace(call, args=approved.override_args)
-        return await self.tool_manager.validate_tool_call(validate_call, approved=True, metadata=metadata)
+        validated = await self.tool_manager.validate_tool_call(validate_call, approved=True, metadata=metadata)
+        if answered_by is None:
+            return validated
+        # Carried on the call's context for the `execute_tool` span, which a denied call never opens.
+        return dataclasses.replace(validated, ctx=dataclasses.replace(validated.ctx, _answered_by=answered_by))
 
     async def _run_function_calls(
         self, calls: list[_messages.ToolCallPart]
@@ -1609,7 +1619,10 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             call_metadata = handler_results.metadata.get(call.tool_call_id)
             try:
                 handler_validated_calls[call.tool_call_id] = await self._validate_approved_call(
-                    call, approved=handler_result, metadata=call_metadata
+                    call,
+                    approved=handler_result,
+                    metadata=call_metadata,
+                    answered_by=handler_results.answered_by.get(call.tool_call_id),
                 )
             except exceptions.UnexpectedModelBehavior:  # pragma: no cover
                 # Defensive: only reached if the handler's override_args fail validation after

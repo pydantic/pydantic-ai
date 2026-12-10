@@ -257,7 +257,8 @@ class DeferredToolResults:
     Reported as given in the [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent]
     and recorded on the [`ToolReturnPart.answered_by`][pydantic_ai.messages.ToolReturnPart.answered_by] of each
     answered call's return in the message history, whether a handler answered it during the run or the results
-    were passed to a new run with `deferred_tool_results`. Pydantic AI doesn't check it, so authorize whoever
+    were passed to a new run with `deferred_tool_results`. An approved call's `execute_tool` span also records it
+    as the `pydantic_ai.approval.answered_by` attribute. Pydantic AI doesn't check it, so authorize whoever
     answers before you record who they are.
     """
 
