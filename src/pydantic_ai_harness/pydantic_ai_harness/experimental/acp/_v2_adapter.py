@@ -13,7 +13,6 @@ import asyncio
 import contextlib
 import json
 import logging
-import re
 from collections.abc import AsyncIterable, Callable, Hashable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -101,29 +100,24 @@ from pydantic_ai_harness.experimental.acp._v2_session import (
     V2SessionState,
 )
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
+from pydantic_ai_harness.shell._limits import parse_exit_code
 
 _logger = logging.getLogger(__name__)
-_EXIT_CODE_RE = re.compile(r'^\[exit code: (-?\d+)\]$', re.MULTILINE)
-_TIMED_OUT_RE = re.compile(r'^\[[Cc]ommand timed out after [^\]\n]+\]$', re.MULTILINE)
 
 
 def _terminal_exit_code(
     tool_call_id: str,
+    tool_name: str,
     status: str,
     raw_output: object,
     recorded: dict[str, int | None],
 ) -> int | None:
-    """Return the exit code for a terminal: recorded event code, parsed trailer, or status default."""
+    """Return a known exit code for a terminal, or `None` when none was reported."""
     if tool_call_id in recorded:
         return recorded[tool_call_id]
-    if status != 'completed':
-        return None
-    if isinstance(raw_output, str):
-        if _TIMED_OUT_RE.search(raw_output.rstrip().rsplit('\n', 1)[-1]):
-            return None
-        if matches := list(_EXIT_CODE_RE.finditer(raw_output)):
-            return int(matches[-1].group(1))
-    return 0
+    if status == 'completed' and isinstance(raw_output, str):
+        return parse_exit_code(raw_output, default_zero=tool_name == 'run_command')
+    return None
 
 
 def _to_v2_usage(usage: RunUsage) -> v2_schema.Usage:
@@ -933,12 +927,12 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
 
         content: list[V2ToolCallContent] | None = None
         if part.tool_call_id in turn.terminals_started:
-            await self._finish_terminal(turn, part.tool_call_id, status, raw_output)
+            await self._finish_terminal(turn, part.tool_call_id, part.tool_name, status, raw_output)
         elif part.tool_call_id in turn.terminal_calls and status == 'completed':
             await self._attach_and_start_terminal(
                 turn, part.tool_call_id, turn.terminal_commands.get(part.tool_call_id)
             )
-            await self._finish_terminal(turn, part.tool_call_id, status, raw_output)
+            await self._finish_terminal(turn, part.tool_call_id, part.tool_name, status, raw_output)
         elif part.tool_call_id not in turn.calls_with_content:
             if (text := _output_text(raw_output)) is not None:
                 content = [v2_schema.ContentToolCallContent(content=v2_schema.TextContentBlock(text=text))]
@@ -956,7 +950,12 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         )
 
     async def _finish_terminal(
-        self, turn: _V2TurnState, tool_call_id: str, status: Literal['completed', 'failed'], raw_output: object
+        self,
+        turn: _V2TurnState,
+        tool_call_id: str,
+        tool_name: str,
+        status: Literal['completed', 'failed'],
+        raw_output: object,
     ) -> None:
         if (
             tool_call_id not in turn.streamed_terminal_calls
@@ -968,7 +967,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                     turn,
                     v2_schema.SessionTerminalOutputChunk(terminal_id=tool_call_id, data=encoded),
                 )
-        exit_code = _terminal_exit_code(tool_call_id, status, raw_output, turn.terminal_exit_codes)
+        exit_code = _terminal_exit_code(tool_call_id, tool_name, status, raw_output, turn.terminal_exit_codes)
         turn.terminals_closed.add(tool_call_id)
         await self._send_update(
             turn,

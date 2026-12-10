@@ -640,6 +640,12 @@ class TestV2ToolsAndTerminalStreaming:
                 3: DeltaToolCall(name='custom_exec', json_args=json.dumps({}), tool_call_id='c-lazy'),
                 4: DeltaToolCall(name='custom_out', json_args=json.dumps({}), tool_call_id='c-lazy-out'),
                 5: DeltaToolCall(name='failing_exec', json_args=json.dumps({}), tool_call_id='c-fail'),
+                6: DeltaToolCall(
+                    name='run_command', json_args=json.dumps({'command': 'cat log'}), tool_call_id='c-mid'
+                ),
+                7: DeltaToolCall(
+                    name='check_command', json_args=json.dumps({'command_id': 'job-1'}), tool_call_id='c-check'
+                ),
             }
 
         toolset = FunctionToolset[None]()
@@ -657,7 +663,13 @@ class TestV2ToolsAndTerminalStreaming:
         def run_command(command: str) -> str:
             if command == 'sleep':
                 return '[exit code: 0]\n[Command timed out after 30s]'
+            if command == 'cat log':
+                return 'before\n[exit code: 1]\nafter'
             return '[exit code: 0]\nboom\n[exit code: 2]'
+
+        @toolset.tool_plain
+        def check_command(command_id: str) -> str:
+            return f'{command_id}: still running'
 
         @toolset.tool
         async def custom_exec(ctx: RunContext[None]) -> str:
@@ -713,10 +725,18 @@ class TestV2ToolsAndTerminalStreaming:
         lazy_out_chunks = [base64.b64decode(c.data).decode() for c in chunks if c.terminal_id == 'c-lazy-out']
         assert ''.join(lazy_out_chunks) == 'streamed'
         lazy_out_terms = [u for u in term_updates if u.terminal_id == 'c-lazy-out']
-        assert lazy_out_terms[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=0)
+        assert lazy_out_terms[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=None)
 
         fail_terms = [u for u in term_updates if u.terminal_id == 'c-fail']
         assert fail_terms[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=None)
+
+        # Mid-output `[exit code: 1]` on a zero-exit `run_command` is content, not a trailing exit code.
+        mid_terms = [u for u in term_updates if u.terminal_id == 'c-mid']
+        assert mid_terms[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=0)
+
+        # Background `check_command` without an exit-code trailer reports `exit_code=None` (not `0`).
+        check_terms = [u for u in term_updates if u.terminal_id == 'c-check']
+        assert check_terms[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=None)
 
     async def test_denied_execute_call_never_opens_terminal(self) -> None:
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:

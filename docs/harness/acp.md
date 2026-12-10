@@ -137,6 +137,36 @@ The factory runs once per session with the client's `ACPSession` setup (its `cwd
 
 Use `capabilities` for session behavior so hooks, instructions, ordering constraints, and capability event ownership are preserved. Keep `toolsets` for bare toolsets such as MCP servers. Session capabilities and toolsets are added to the agent's own configuration.
 
+To access native ACP v2 session fields (`ACPv2Session`, including `ACPv2Client` and v2 `mcp_servers`) alongside a v1 `session_config`, pass `v2_session_config` to `run_acp_stdio` / `run_acp_stdio_sync` or `create_acp_router`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.workspaces import LocalWorkspaceBackend
+from pydantic_ai_harness.experimental.acp import (
+    ACPSession,
+    ACPSessionConfig,
+    ACPv2Session,
+    create_acp_router,
+)
+from pydantic_ai_harness.file_system import FileSystem
+from pydantic_ai_harness.shell import Shell
+
+agent = Agent('{{ anthropic:medium }}')
+
+
+def session_config(session: ACPSession) -> ACPSessionConfig[None]:
+    workspace = LocalWorkspaceBackend(session.cwd)
+    return ACPSessionConfig(deps=None, capabilities=[FileSystem[None](), Shell[None]()], workspace=workspace)
+
+
+def v2_session_config(session: ACPv2Session) -> ACPSessionConfig[None]:
+    workspace = LocalWorkspaceBackend(session.cwd)
+    return ACPSessionConfig(deps=None, capabilities=[FileSystem[None](), Shell[None]()], workspace=workspace)
+
+
+router = create_acp_router(agent, session_config=session_config, v2_session_config=v2_session_config)
+```
+
 ## Editor-native filesystem and shell (optional)
 
 The local [`FileSystem`](filesystem.md) and [`Shell`](shell.md) above operate on the session's workspace (with `LocalWorkspaceBackend`, the agent machine's own disk and subprocesses). An editor's source of truth is different: unsaved buffers, its own view of the workspace layout, and (for a remote or containerized editor) the machine where the code lives. When the client advertises support, `acp_filesystem` and `acp_terminal` give the agent `read_file`/`write_file`/`run_command` tools that route through the client, so it acts where the user is:
