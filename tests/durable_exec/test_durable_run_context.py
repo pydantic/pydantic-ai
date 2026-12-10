@@ -12,12 +12,15 @@ from typing import Annotated, Any, Literal, cast
 import pytest
 from inline_snapshot import snapshot
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     AliasPath,
     BaseModel,
     BeforeValidator,
+    ConfigDict,
     Field,
     Json,
+    RootModel,
     Secret,
     SecretBytes,
     SecretStr,
@@ -27,6 +30,7 @@ from pydantic import (
     computed_field,
     field_serializer,
     model_serializer,
+    with_config,
 )
 from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict
@@ -887,6 +891,167 @@ async def test_dump_json_function_args_pairs_a_reordered_dict_by_key():
     dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
 
     assert dumped == snapshot({'accounts': {'keys': {'2': 'key2', '1': 'key1'}, 'names': {'b': 'key-b', 'a': 'key-a'}}})
+
+
+class Base64Keys(BaseModel):
+    model_config = ConfigDict(ser_json_bytes='base64', val_json_bytes='base64')
+    key: SecretBytes
+    generic: Secret[bytes]
+    plain: bytes
+
+
+class HexKeys(BaseModel):
+    model_config = ConfigDict(ser_json_bytes='hex', val_json_bytes='hex')
+    key: SecretBytes
+    generic: Secret[bytes]
+    plain: bytes
+
+
+@dataclass
+@with_config(ConfigDict(ser_json_bytes='hex', val_json_bytes='hex'))
+class HexVault:
+    key: SecretBytes
+
+
+@with_config(ConfigDict(ser_json_bytes='base64', val_json_bytes='base64'))
+class Base64Note(TypedDict):
+    key: SecretBytes
+
+
+@with_config(ConfigDict(ser_json_bytes='base64', val_json_bytes='base64'))
+class Base64Label(TypedDict):
+    label: SecretBytes
+
+
+class Base64Chain(BaseModel):
+    model_config = ConfigDict(ser_json_bytes='base64', val_json_bytes='base64')
+    key: SecretBytes
+    parent: Base64Chain | None = None
+
+
+class Utf8Keys(BaseModel):
+    key: SecretBytes
+
+
+class HexRoot(RootModel[SecretBytes]):
+    model_config = ConfigDict(ser_json_bytes='hex', val_json_bytes='hex')
+
+
+class Base64Tree(BaseModel):
+    """Containers and wrapper schemas between the model's config and its secrets."""
+
+    model_config = ConfigDict(ser_json_bytes='base64', val_json_bytes='base64', extra='allow')
+    __pydantic_extra__: dict[str, SecretBytes] = Field(init=False)  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    items: list[SecretBytes]
+    pair: tuple[SecretBytes, int]
+    many: tuple[SecretBytes, ...]
+    by_name: dict[str, SecretBytes]
+    by_number: dict[int, SecretBytes]
+    either: Utf8Keys | HexVault | SecretBytes | None = None
+    nested: HexRoot
+    checked: Annotated[SecretBytes, AfterValidator(lambda v: v)]
+    sized: tuple[SecretBytes] | tuple[SecretBytes, SecretBytes]
+    notes: list[Utf8Keys | Base64Label]
+
+
+class Cat(BaseModel):
+    model_config = ConfigDict(ser_json_bytes='hex', val_json_bytes='hex')
+    kind: Literal['cat']
+    key: SecretBytes
+
+
+class Dog(BaseModel):
+    kind: Literal['dog']
+    key: SecretBytes
+
+
+def store(
+    b64: Base64Keys,
+    hexed: HexKeys,
+    vault: HexVault,
+    note: Base64Note,
+    chain: Base64Chain,
+    plain: Utf8Keys,
+    top: SecretBytes,
+    tree: Base64Tree,
+    pet: Annotated[Cat | Dog, Field(discriminator='kind')],
+    **extra: HexKeys,
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_does(round_trip: bool):
+    """A revealed `SecretBytes` or `Secret[bytes]` is written with the `ser_json_bytes` that applies to its position.
+
+    That's the `config` of the nearest model, dataclass or `TypedDict`, which a nested model doesn't inherit, and
+    which the worker's `val_json_bytes` matches. The non-UTF-8 values can only cross as base64 or hex. Not a VCR
+    test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([store])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['store']
+    keys = {'key': b'\xff\x00', 'generic': Secret(b'\xfe\x01'), 'plain': b'\xfd\x02'}
+    validated = tool.args_validator.validate_python(
+        {
+            'b64': keys,
+            'hexed': keys,
+            'vault': {'key': b'\xff\x00'},
+            'note': {'key': b'\xff\x00'},
+            'chain': {'key': b'\xff\x00', 'parent': {'key': b'\xff\x01'}},
+            'plain': {'key': b'text'},
+            'top': b'text',
+            'tree': {
+                'items': [b'\xff\x02'],
+                'pair': (b'\xff\x03', 1),
+                'many': (b'\xff\x04',),
+                'by_name': {'a': b'\xff\x05'},
+                'by_number': {1: b'\xff\x0b'},
+                'either': SecretBytes(b'\xff\x06'),
+                'nested': b'\xff\x07',
+                'checked': b'\xff\x08',
+                'sized': (b'\xff\x0c', b'\xff\x0d'),
+                'notes': [{'label': b'\xff\x0e'}, Utf8Keys(key=SecretBytes(b'text'))],
+                'extra_key': b'\xff\x09',
+            },
+            'pet': {'kind': 'cat', 'key': b'\xff\x0a'},
+            'spare': keys,
+        }
+    )
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams('store', tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated)
+    assert dumped == snapshot(
+        {
+            'b64': {'key': '_wA=', 'generic': '_gE=', 'plain': '_QI='},
+            'hexed': {'key': 'ff00', 'generic': 'fe01', 'plain': 'fd02'},
+            'vault': {'key': 'ff00'},
+            'note': {'key': '_wA='},
+            'chain': {'key': '_wA=', 'parent': {'key': '_wE=', 'parent': None}},
+            'plain': {'key': b'text'},
+            'top': b'text',
+            'tree': {
+                'items': ['_wI='],
+                'pair': ['_wM=', 1],
+                'many': ['_wQ='],
+                'by_name': {'a': '_wU='},
+                'by_number': {'1': '_ws='},
+                'either': '_wY=',
+                'nested': 'ff07',
+                'checked': '_wg=',
+                'sized': ['_ww=', '_w0='],
+                'notes': [{'label': '_w4='}, {'key': b'text'}],
+                'extra_key': '_wk=',
+            },
+            'pet': {'kind': 'cat', 'key': 'ff0a'},
+            'spare': {'key': 'ff00', 'generic': 'fe01', 'plain': 'fd02'},
+        }
+    )
 
 
 async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_are():
