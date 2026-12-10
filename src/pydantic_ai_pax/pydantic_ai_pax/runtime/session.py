@@ -297,8 +297,9 @@ class _GateAroundGroup(WrapperCapability[DepsT]):
     """Gate a sole `CombinedCapability` group without flattening it (#16708).
 
     A second run-level sibling would make core flatten the group and discard its overrides
-    (incl. `get_workspace`). Wrapping it keeps the group intact; `wrap_tool_execute` delegates
-    to the gate's barrier so the strict delete still precedes execution.
+    (incl. `get_workspace`). Wrapping it keeps the group intact; `wrap_tool_execute` runs the
+    gate's checkpoint-delete barrier first, then delegates through the wrapped group's hooks
+    (ToolBudgets etc.) around the downstream handler.
     """
 
     def __init__(self, gate: _PendingCheckpointGate[DepsT], wrapped: AbstractCapability[DepsT]) -> None:
@@ -315,7 +316,13 @@ class _GateAroundGroup(WrapperCapability[DepsT]):
         args: dict[str, Any],
         handler: Callable[[dict[str, Any]], Awaitable[Any]],
     ) -> Any:
-        return await self._gate.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
+        async def gated(args: dict[str, Any]) -> Any:
+            # After the checkpoint-delete barrier inside `handler` completes its await, run the wrapped
+            # group's hooks around the downstream handler. Composing the wrapped hook outside the
+            # gate would run group execution hooks before the strict delete commits.
+            return await self.wrapped.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
+
+        return await self._gate.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=gated)
 
 
 class _FallbackWrapUp(WrapUpAtLimits[DepsT]):

@@ -3,7 +3,7 @@
 import io
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import cast
@@ -1191,3 +1191,48 @@ async def test_concurrent_restored_calls_share_one_checkpoint_delete() -> None:
     release_delete.set()
     assert await asyncio.gather(first, second) == ['ok', 'ok']
     assert order == ['delete-start', 'delete-done', 'handler', 'handler']
+
+
+async def test_gate_around_group_runs_wrapped_hooks_after_delete() -> None:
+    """A sole-group wrap runs the group's execution hooks after the checkpoint delete.
+
+    Regression: bypassing `wrapped.wrap_tool_execute` skipped ToolBudgets enforcement on resume.
+    """
+    from typing import Any, cast
+
+    from pydantic_ai.capabilities import AbstractCapability
+    from pydantic_ai.messages import ToolCallPart
+    from pydantic_ai.tools import RunContext, ToolDefinition
+    from pydantic_ai_pax.runtime.session import _GateAroundGroup, _PendingCheckpointGate  # pyright: ignore[reportPrivateUsage]
+
+    order: list[str] = []
+
+    async def delete() -> None:
+        order.append('delete')
+
+    class _Group(AbstractCapability[object]):
+        async def wrap_tool_execute(
+            self,
+            ctx: RunContext[object],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, Any],
+            handler: Callable[[dict[str, Any]], Awaitable[Any]],
+        ) -> Any:
+            order.append('group-before')
+            result = await handler(args)
+            order.append('group-after')
+            return result
+
+    async def handler(args: dict[str, Any]) -> str:
+        order.append('handler')
+        return 'ok'
+
+    ctx = cast(RunContext[object], object())
+    call = ToolCallPart(tool_name='remove_file', tool_call_id='a', args={})
+    tool_def = ToolDefinition(name='remove_file', parameters_json_schema={'type': 'object', 'properties': {}})
+    gate = _PendingCheckpointGate[object](delete, frozenset({'a'}))
+    around = _GateAroundGroup[object](gate, _Group())
+    assert await around.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args={}, handler=handler) == 'ok'
+    assert order == ['delete', 'group-before', 'handler', 'group-after']
