@@ -218,7 +218,9 @@ async def test_missing_exit_code_does_not_assume_liveness_and_failed_probe_stays
         backend.fail_probe = True
         assert await observer.refresh() == BackgroundCommandCounts(running=0, unknown=1)
         assert workspace.ref is not None
-        key1 = (workspace.ref, CommandHandle.from_event(workspace, event1).directory)
+        handle1 = CommandHandle.from_event(workspace, event1)
+        assert handle1 is not None
+        key1 = (workspace.ref, handle1.directory)
         assert store.statuses('conv-1')[key1] == CommandStatus(state='unknown')
 
         # Recovery restores running count; second job with failed probe yields mixed (running=1, unknown=1).
@@ -504,7 +506,9 @@ async def test_background_observer_refreshes_outside_rendering_and_stops_without
 
                 # Exit `opened()` while the job is STILL running: observation stops without killing the job!
             assert observer.running is False
-        assert await CommandHandle.from_event(workspace, event).status() == CommandStatus(state='running')
+        handle = CommandHandle.from_event(workspace, event)
+        assert handle is not None
+        assert await handle.status() == CommandStatus(state='running')
 
         # Re-open observer with field enabled, kill job with SIGKILL, verify periodic poll detects abrupt loss.
         enabled[0] = True
@@ -570,7 +574,7 @@ async def test_footer_menu_visibility_ordering_and_layout_reset(tmp_path: Path) 
         await shell.close('exit')
 
 
-async def test_rejects_status_paths_outside_workspace_shell_directory(tmp_path: Path) -> None:
+async def test_rejects_forwarded_out_of_workspace_status_paths_without_probing(tmp_path: Path) -> None:
     store = BackgroundCommandStore()
     work = tmp_path / 'work'
     work.mkdir()
@@ -578,6 +582,7 @@ async def test_rejects_status_paths_outside_workspace_shell_directory(tmp_path: 
     other.mkdir()
     backend = _ControllableWorkspace(work)
     workspace = Workspace(backend)
+    observer = BackgroundCommandObserver(store=store, conversation_id=lambda: 'conv-1')
 
     job_id = 'a' * 32
 
@@ -586,70 +591,155 @@ async def test_rejects_status_paths_outside_workspace_shell_directory(tmp_path: 
             pid=1, output_path='out.log', status_path=status_path, exit_code=None, truncated=False
         )
 
-    # Reject relative paths, traversal, non-shell paths, invalid/NUL job IDs, UNC-like paths, and other workspaces.
-    for bad_path in (
-        f'.pydantic-ai-harness/shell/{job_id}/status.json',
-        str(work / 'status.json'),
-        str(work / f'.pydantic-ai-harness/shell/{job_id}/other.json'),
-        str(work / '.pydantic-ai-harness/shell/../../etc/status.json'),
-        str(work / f'.pydantic-ai-harness/shell/{job_id}/nested/status.json'),
-        str(work / '.pydantic-ai-harness/shell/not-a-job-id/status.json'),
-        str(work / f'.pydantic-ai-harness/shell/{"a" * 16}\x00{"a" * 15}/status.json'),
-        str(other / f'.pydantic-ai-harness/shell/{job_id}/status.json'),
-        f'//evil/share/.pydantic-ai-harness/shell/{job_id}/status.json',
-    ):
-        assert store.record('conv-1', workspace, _event(bad_path)) is False
-
-    # Forwarded remote-style TaskProgressEvent through TaskRouter.observe with an out-of-workspace path is ignored.
     router = TaskRouter(directory=None, on_shell_command=store.record)
     record = DelegationTask(id='t-bad', conversation_id='conv-1', agent_name='remote', prompt='p', status='running')
-    await router.observe(
-        DelegationTaskEvent(
-            task=record,
-            event=TaskProgressEvent(
-                task_id='t-bad',
-                agent_name='remote',
-                event=_event(str(other / f'.pydantic-ai-harness/shell/{job_id}/status.json')),
-            ),
-            workspace=workspace,
+    try:
+        for bad_path in (
+            str(other / f'.pydantic-ai-harness/shell/{job_id}/status.json'),
+            str(work / 'status.json'),
+            f'//evil/share/.pydantic-ai-harness/shell/{job_id}/status.json',
+            str(work / f'.pydantic-ai-harness/shell/{"a" * 16}\x00{"a" * 15}/status.json'),
+        ):
+            assert store.record('conv-1', workspace, _event(bad_path)) is False
+            await router.observe(
+                DelegationTaskEvent(
+                    task=record,
+                    event=TaskProgressEvent(task_id='t-bad', agent_name='remote', event=_event(bad_path)),
+                    workspace=workspace,
+                )
+            )
+        assert await observer.refresh() == BackgroundCommandCounts()
+        assert (backend.read_calls, backend.run_calls) == (0, 0)
+    finally:
+        observer.close()
+
+
+async def test_quit_and_resume_in_new_process_starts_count_at_zero(tmp_path: Path) -> None:
+    """Tracking is process-scoped: quitting Pax and resuming in a new process starts at zero even for live jobs."""
+    work = tmp_path / 'work'
+    work.mkdir()
+    db_path = tmp_path / 'config.db'
+
+    def _open(model: FunctionModel | TestModel):
+        proc = ClaiProcess[None].open(SettingsStore(db_path))
+        shell = create_shell(
+            Agent(model),
+            deps=None,
+            plugins=[Shell(denied_commands=[], allow_interactive=True, tools=['shell'])],
+            usage_limits=None,
+            console=Console(file=io.StringIO()),
+            settings=Settings(model=None, footer_fields=['activity', 'background_commands']),
+            store=None,
+            process=proc,
+            builtin_plugins=(),
+            project=ProjectSettings(),
+            workspace=work,
+            headless=True,
+            load_plugins=False,
         )
+        return proc, shell
+
+    proc1, shell1 = _open(_shell_call_model([{'command': 'sleep 60', 'mode': 'background'}]))
+    job_dirs: list[str] = []
+    conv_id = ''
+    try:
+        result = await shell1.run_turn(TurnStart(text='start server'), headless=True)
+        assert result.outcome == 'completed', result.error
+        assert await shell1.background_commands.refresh() == BackgroundCommandCounts(running=1)
+        assert shell1.status.text() == 'ready | bg cmds: 1'
+        conv_id = shell1.session.summary.id
+        job_dirs = [directory for _, directory in proc1.background_commands.statuses(conv_id)]
+        assert len(job_dirs) == 1
+    finally:
+        await shell1.close('exit')
+
+    _, shell2 = _open(TestModel(custom_output_text='hi'))
+    try:
+        await shell2.session.resume(conv_id)
+        # The detached job is still running, but the new Pax process does not restore prior process-memory tracking.
+        live_handle = CommandHandle(
+            workspace=Workspace(LocalWorkspaceBackend(work)),
+            status_path=str(Path(job_dirs[0]) / 'status.json'),
+        )
+        assert await live_handle.status() == CommandStatus(state='running')
+        assert await shell2.background_commands.refresh() == BackgroundCommandCounts()
+        assert shell2.status.text() == 'ready'
+    finally:
+        for directory in job_dirs:
+            await _kill_job_dir(directory)
+        await shell2.close('exit')
+
+
+async def test_observer_backs_off_repeatedly_unknown_entries(tmp_path: Path) -> None:
+    """Repeated `unknown` probes back off exponentially without dropping the entry or delaying healthy jobs."""
+    backend = _ControllableWorkspace(tmp_path)
+    workspace = Workspace(backend)
+    store = BackgroundCommandStore()
+    now = [0.0]
+    observer = BackgroundCommandObserver(
+        store=store,
+        conversation_id=lambda: 'conv-1',
+        poll_interval=2.0,
+        max_unknown_backoff=10.0,
+        clock=lambda: now[0],
     )
-    assert store.counts('conv-1') == BackgroundCommandCounts()
-    assert (backend.read_calls, backend.run_calls) == (0, 0)
 
-    # Windows workspace rejects UNC, drive-relative, and cross-workspace paths, while accepting its own shell dir.
-    class _WindowsStub(LocalWorkspaceBackend):
-        workspace_platform = 'windows'
-
-        @property
-        def ref(self) -> WorkspaceRef:
-            return WorkspaceRef(provider='windows', id='C:\\work')
-
-    win_ws = Workspace(_WindowsStub(work))
-    for bad_win in (
-        f'\\\\evil\\share\\.pydantic-ai-harness\\shell\\{job_id}\\status.json',
-        f'\\work\\.pydantic-ai-harness\\shell\\{job_id}\\status.json',
-        f'C:\\other\\.pydantic-ai-harness\\shell\\{job_id}\\status.json',
-    ):
-        assert store.record('conv-win', win_ws, _event(bad_win)) is False
-    assert store.record('conv-win', win_ws, _event(f'C:\\work\\.pydantic-ai-harness\\shell\\{job_id}\\status.json'))
-
-    # Non-host workspace ref (e.g. container) accepts canonical `.pydantic-ai-harness/shell/<id>/status.json`.
-    class _RemoteStub(LocalWorkspaceBackend):
-        @property
-        def ref(self) -> WorkspaceRef:
-            return WorkspaceRef(provider='docker', id='container-1')
-
-    remote_ws = Workspace(_RemoteStub(work))
-    assert (
-        store.record('conv-remote', remote_ws, _event(f'/workspace/.pydantic-ai-harness/shell/{job_id}/status.json'))
-        is True
+    bad_dir = tmp_path / '.pydantic-ai-harness' / 'shell' / ('b' * 32)
+    bad_dir.mkdir(parents=True)
+    bad_status = bad_dir / 'status.json'
+    bad_status.write_text('not-json', encoding='utf-8')
+    bad_event = CommandFinishedEvent(
+        pid=99,
+        output_path=str(bad_dir / 'output.log'),
+        status_path=str(bad_status),
+        exit_code=None,
+        truncated=False,
     )
-    assert store.record('conv-remote', remote_ws, _event('/etc/status.json')) is False
-    assert (
-        store.record('conv-remote', remote_ws, _event(f'/work\x00/.pydantic-ai-harness/shell/{job_id}/status.json'))
-        is False
-    )
+    good_dir, good_event = await _launch_detached(workspace, 'sleep 60')
+    try:
+        assert store.next_wait('conv-1', now=0.0, poll_interval=2.0) is None
+        store.record('conv-1', workspace, bad_event)
+        store.record('conv-1', workspace, good_event)
+
+        # t=0: both jobs are due; healthy becomes running, corrupt stays unknown with 4s backoff (next due at t=4).
+        assert await observer._refresh(due_only=True) == BackgroundCommandCounts(running=1, unknown=1)  # pyright: ignore[reportPrivateUsage]
+        assert store.next_wait('conv-1', now=0.0, poll_interval=2.0) == 2.0
+
+        # t=2: only the healthy job is due; corrupt job is skipped (no probe read for bad_status).
+        now[0] = 2.0
+        assert len(store.active('conv-1', now=now[0])) == 1
+        assert await observer._refresh(due_only=True) == BackgroundCommandCounts(running=1, unknown=1)  # pyright: ignore[reportPrivateUsage]
+
+        # Once the healthy job finishes, only the backed-off unknown entry remains; wait honors remaining backoff.
+        await _kill_job_dir(good_dir, sig=signal.SIGTERM)
+        assert await observer._refresh(due_only=True) == BackgroundCommandCounts(running=0, unknown=1)  # pyright: ignore[reportPrivateUsage]
+        assert store.next_wait('conv-1', now=2.0, poll_interval=2.0) == 2.0
+
+        # Before t=4: due_only pass performs zero workspace I/O and keeps unknown=1 (no false zero).
+        reads_before = backend.read_calls
+        now[0] = 3.0
+        assert await observer._refresh(due_only=True) == BackgroundCommandCounts(running=0, unknown=1)  # pyright: ignore[reportPrivateUsage]
+        assert backend.read_calls == reads_before
+
+        # t=4: streak 2 -> 8s backoff (next due at t=12); t=12: streak 3 -> capped at max_unknown_backoff (10s).
+        now[0] = 4.0
+        assert await observer._refresh(due_only=True) == BackgroundCommandCounts(running=0, unknown=1)  # pyright: ignore[reportPrivateUsage]
+        assert backend.read_calls == reads_before + 1
+        assert store.next_wait('conv-1', now=4.0, poll_interval=2.0) == 8.0
+
+        now[0] = 12.0
+        assert await observer._refresh(due_only=True) == BackgroundCommandCounts(running=0, unknown=1)  # pyright: ignore[reportPrivateUsage]
+        assert store.next_wait('conv-1', now=12.0, poll_interval=2.0) == 10.0
+
+        # A new event for the same job resets backoff immediately; once status.json finishes, entry drops cleanly.
+        store.record('conv-1', workspace, bad_event)
+        assert store.next_wait('conv-1', now=12.0, poll_interval=2.0) == 2.0
+        bad_status.write_text('{"pid": 99, "exit_code": 0}', encoding='utf-8')
+        assert await observer._refresh(due_only=True) == BackgroundCommandCounts()  # pyright: ignore[reportPrivateUsage]
+        assert store.next_wait('conv-1', now=12.0, poll_interval=2.0) is None
+    finally:
+        observer.close()
+        await _kill_job_dir(good_dir)
 
 
 async def test_observer_contains_backend_exceptions_and_caps_probe_concurrency(tmp_path: Path) -> None:

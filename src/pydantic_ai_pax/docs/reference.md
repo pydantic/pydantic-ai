@@ -2347,7 +2347,7 @@ Every field is independently selectable and reorderable:
 | `output` | Streamed output estimate, then reported output tokens |
 | `cost` | Retained-history cost; hidden until priced usage exists |
 | `activity` | Current activity, including the tool name while one runs and the sub-agent it belongs to |
-| `background_commands` | Live background shell commands owned by this conversation and its native descendant tasks (`bg cmds: N`, with `?` for unverified or failed probes); hidden when zero |
+| `background_commands` | Live background shell commands started in this Pax process for this conversation and its native descendant tasks (`bg cmds: N`, with `?` for unverified or failed probes); hidden when zero |
 | `plugins` | All plugin status fragments as one group, in registration order; hidden when empty |
 | `updates` | Available-update notice; hidden when none is available |
 | `live` | Live-session indicator; hidden with only one live session |
@@ -2401,8 +2401,12 @@ Histories without that metadata fall back to the last nonempty textual response'
 means no age figure. It uses the existing editor refresh cycle, not another timer.
 
 The `background_commands` field counts unique logical shell jobs surviving a
-tool's wait (including foreground timeouts) owned by the active conversation and
-its native descendant tasks, excluding unrelated sessions in the same directory.
+tool's wait (including foreground timeouts) started in this Pax process by the
+active conversation and its native descendant tasks, excluding unrelated
+sessions in the same directory. Tracking is held in process memory: switching
+conversations and resuming within the same Pax process keeps the count, whereas
+quitting Pax and resuming in a new process starts at zero even for detached
+commands that are still running (the model can still inspect or stop them).
 Status refreshes run outside rendering through harness `CommandHandle.status()`,
 distinguishing running, finished, lost, and unknown jobs (`bg cmds: 2`,
 `bg cmds: 1?`, or `bg cmds: 2+1?`), and stop on session close without stopping

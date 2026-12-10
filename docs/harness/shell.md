@@ -392,8 +392,9 @@ saved under it still loads.
 
 To observe whether a detached job is still running without parsing tool output
 or scanning the workspace, build a [`CommandHandle`][pydantic_ai_harness.shell.CommandHandle]
-from the workspace and `CommandFinishedEvent` (`CommandHandle.from_event(workspace, event)`)
-and await `handle.status()`. It returns a [`CommandStatus`][pydantic_ai_harness.shell.CommandStatus]
+from the workspace and `CommandFinishedEvent` (`CommandHandle.from_event(workspace, event)`),
+which returns `None` if `event.status_path` is not a shell job inside `workspace`, and await
+`handle.status()`. It returns a [`CommandStatus`][pydantic_ai_harness.shell.CommandStatus]
 whose `state` ([`CommandState`][pydantic_ai_harness.shell.CommandState]) is one of
 `'running'`, `'finished'`, `'lost'`, or `'unknown'`, plus `exit_code` when finished.
 
@@ -417,10 +418,13 @@ handles: dict[tuple[object, str], CommandHandle] = {}
 
 async def track_background(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
     async for event in events:
-        if isinstance(event, CommandFinishedEvent) and event.exit_code is None:
-            handle = CommandHandle.from_event(ctx.workspace, event)
-            if ctx.workspace.ref is not None:
-                handles[(ctx.workspace.ref, handle.directory)] = handle
+        if (
+            isinstance(event, CommandFinishedEvent)
+            and event.exit_code is None
+            and ctx.workspace.ref is not None
+            and (handle := CommandHandle.from_event(ctx.workspace, event)) is not None
+        ):
+            handles[(ctx.workspace.ref, handle.directory)] = handle
 
 
 agent = Agent(

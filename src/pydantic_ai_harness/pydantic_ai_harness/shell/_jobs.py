@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import heapq
 import json
+import re
 import shlex
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -27,6 +28,7 @@ import anyio
 
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.workspaces import Workspace, WorkspaceCommand, WorkspaceError
+from pydantic_ai_harness._workspace import METADATA_DIR
 from pydantic_ai_harness.shell import _powershell
 from pydantic_ai_harness.shell._events import CommandFinishedEvent
 from pydantic_ai_harness.shell._limits import LIMIT_FUNCTION
@@ -659,6 +661,37 @@ class CommandStatus:
     exit_code: int | None = None
 
 
+JOB_ID_PATTERN = re.compile(r'[0-9a-f]{32}')
+"""Harness shell job directory name: 32 lowercase hex characters (`uuid4().hex` or truncated SHA-256)."""
+
+
+def _is_workspace_shell_status(workspace: Workspace, status_path: str) -> bool:
+    """Whether `status_path` normalizes to `<root>/.pydantic-ai-harness/shell/<job_id>/status.json` in `workspace`."""
+    if '\x00' in status_path:
+        return False
+    paths = workspace.paths
+    norm = paths.normpath(status_path)
+    if (
+        not paths.isabs(norm)
+        or norm.startswith(('\\\\', '//'))
+        or (workspace.platform == 'windows' and not paths.splitdrive(norm)[0])
+    ):
+        return False
+    job_dir = paths.dirname(norm)
+    shell_dir = paths.dirname(job_dir)
+    meta_dir = paths.dirname(shell_dir)
+    if (
+        paths.normcase(paths.basename(norm)) != 'status.json'
+        or JOB_ID_PATTERN.fullmatch(paths.basename(job_dir)) is None
+        or paths.normcase(paths.basename(shell_dir)) != 'shell'
+        or paths.normcase(paths.basename(meta_dir)) != paths.normcase(METADATA_DIR)
+    ):
+        return False
+    if (ref := workspace.ref) is not None and ref.provider in ('local', 'windows'):
+        return paths.normcase(paths.dirname(meta_dir)) == paths.normcase(paths.normpath(ref.id))
+    return True
+
+
 @dataclass(kw_only=True)
 class CommandHandle:
     """Observe one detached shell job's status through `Job.status()` and `Job.alive()`."""
@@ -673,8 +706,13 @@ class CommandHandle:
         self._directory = self.workspace.paths.dirname(self.status_path)
 
     @classmethod
-    def from_event(cls, workspace: Workspace, event: CommandFinishedEvent) -> CommandHandle:
-        """Build an observation handle for the detached job named by `event` in `workspace`."""
+    def from_event(cls, workspace: Workspace, event: CommandFinishedEvent) -> CommandHandle | None:
+        """Build an observation handle for the detached job named by `event` in `workspace`.
+
+        Returns `None` when `event.status_path` does not name a shell job status file inside `workspace`.
+        """
+        if not _is_workspace_shell_status(workspace, event.status_path):
+            return None
         return cls(workspace=workspace, status_path=event.status_path)
 
     @property

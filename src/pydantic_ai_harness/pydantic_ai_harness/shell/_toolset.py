@@ -6,7 +6,6 @@ import fnmatch
 import hashlib
 import os
 import posixpath
-import re
 import shlex
 import uuid
 import weakref
@@ -26,7 +25,7 @@ from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, W
 from pydantic_ai_harness._output import truncate_tail
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
-from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, LOST, Job, past_secrets, secret_spans
+from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, JOB_ID_PATTERN, LOST, Job, past_secrets, secret_spans
 from pydantic_ai_harness.shell._limits import (
     JOB_DIR_CLEANUP_DENIED,
     format_exit_code,
@@ -50,9 +49,6 @@ SHELL_TOOL_NAMES: tuple[str, ...] = (*RUN_SCOPED_TOOL_NAMES, PERSISTENT_TOOL_NAM
 _OUTPUT_BYTES_PER_CHAR = 4
 """UTF-8 bytes per character at most: reading `4 * max_output_chars` bytes of a log keeps every character the cap keeps."""
 
-
-_COMMAND_ID = re.compile(r'[0-9a-f]{32}')
-"""A background command's ID: the name of its job directory."""
 
 _LOST_STATUS = f'[status: lost; {LOST}]'
 
@@ -433,7 +429,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
 
     async def _job(self, ctx: RunContext[AgentDepsT], command_id: str) -> Job | None:
         """The background command `command_id` names in the workspace, started by this run or an earlier one."""
-        if not _COMMAND_ID.fullmatch(command_id):
+        if not JOB_ID_PATTERN.fullmatch(command_id):
             return None
         directory = ctx.workspace.paths.join(await self._jobs_base(ctx), command_id)
         return await Job.attach(ctx.workspace, directory, combined=False)

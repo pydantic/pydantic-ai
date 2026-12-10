@@ -2144,11 +2144,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.turning = True
         self.live_session.changed()
         try:
-            ended = await self._run_turn(start, images=images, headless=headless, automated=automated)
+            return await self._run_turn(start, images=images, headless=headless, automated=automated)
         finally:
             self.turning = False
             self.live_session.changed()
-        return ended
 
     async def _run_turn(
         self, start: TurnStart, *, images: Sequence[BinaryContent], headless: bool, automated: bool

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import re
+import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -25,6 +25,9 @@ DEFAULT_PROBE_TIMEOUT = 5.0
 DEFAULT_MAX_CONCURRENT_PROBES = 8
 """Maximum concurrent liveness probes per observer refresh pass."""
 
+DEFAULT_MAX_UNKNOWN_BACKOFF = 60.0
+"""Upper bound in seconds on exponential backoff between retries for repeatedly-`unknown` entries."""
+
 CommandKey = tuple[WorkspaceRef, str]
 
 
@@ -35,45 +38,22 @@ def shell_finished_event(event: AgentStreamEvent | None) -> CommandFinishedEvent
     return event if isinstance(event, CommandFinishedEvent) else None
 
 
-_JOB_ID = re.compile(r'[0-9a-f]{32}')
-"""Harness shell job directory name: 32 lowercase hex characters (`uuid4().hex` or truncated SHA-256)."""
-
-
-def _is_workspace_shell_status(workspace: Workspace, ref: WorkspaceRef, status_path: str) -> bool:
-    """Whether `status_path` normalizes to `<root>/.pydantic-ai-harness/shell/<job_id>/status.json`."""
-    paths = workspace.paths
-    norm = paths.normpath(status_path)
-    if '\x00' in norm or not paths.isabs(norm) or norm.startswith(('\\\\', '//')):
-        return False
-    job_dir = paths.dirname(norm)
-    shell_dir = paths.dirname(job_dir)
-    meta_dir = paths.dirname(shell_dir)
-    if (
-        paths.normcase(paths.basename(norm)) != 'status.json'
-        or _JOB_ID.fullmatch(paths.basename(job_dir)) is None
-        or paths.normcase(paths.basename(shell_dir)) != 'shell'
-        or paths.normcase(paths.basename(meta_dir)) != '.pydantic-ai-harness'
-    ):
-        return False
-    if ref.provider in ('local', 'windows'):
-        return paths.normcase(paths.dirname(meta_dir)) == paths.normcase(paths.normpath(ref.id))
-    return True
-
-
 @dataclass(kw_only=True)
 class _TrackedCommand:
     handle: CommandHandle
     state: Literal['running', 'unknown'] = 'unknown'
     generation: int = 0
+    unknown_streak: int = 0
+    next_probe_at: float = 0.0
 
 
 class BackgroundCommandStore:
-    """Process-level registry of conversation-owned detached shell jobs.
+    """In-memory, process-scoped registry of conversation-owned detached shell jobs.
 
     Jobs are keyed per conversation by `(workspace.ref, handle.directory)`, isolating unrelated sessions sharing
     a working directory and deduplicating replays and reattachments without scanning the workspace.
-    Finished or lost jobs are dropped immediately, releasing their workspace handles, and conversations
-    are cleared on deletion.
+    State does not persist across Pax restarts. Finished or lost jobs are dropped immediately, releasing their
+    workspace handles, and conversations are cleared on deletion.
     """
 
     def __init__(self) -> None:
@@ -104,10 +84,10 @@ class BackgroundCommandStore:
         """
         if workspace is None or (ref := workspace.ref) is None:
             return False
-        if not _is_workspace_shell_status(workspace, ref, event.status_path):
+        handle = CommandHandle.from_event(workspace, event)
+        if handle is None:
             return False
 
-        handle = CommandHandle.from_event(workspace, event)
         key: CommandKey = (ref, handle.directory)
         if event.exit_code is not None:
             return self._record_finished(conversation_id, key)
@@ -117,6 +97,8 @@ class BackgroundCommandStore:
             if existing.handle.workspace is not workspace:
                 existing.handle = handle
             existing.generation += 1
+            existing.unknown_streak = 0
+            existing.next_probe_at = 0.0
             changed = False
         else:
             jobs[key] = _TrackedCommand(handle=handle)
@@ -155,12 +137,25 @@ class BackgroundCommandStore:
         """Whether `conversation_id` has any job needing initial or periodic liveness checks."""
         return bool(self._by_conversation.get(conversation_id))
 
-    def active(self, conversation_id: str) -> list[tuple[CommandKey, _TrackedCommand, int]]:
+    def active(
+        self, conversation_id: str, *, now: float | None = None
+    ) -> list[tuple[CommandKey, _TrackedCommand, int]]:
         """Entries needing a probe in `conversation_id`, paired with their key and current generation."""
         jobs = self._by_conversation.get(conversation_id)
         if not jobs:
             return []
-        return [(key, entry, entry.generation) for key, entry in jobs.items()]
+        return [
+            (key, entry, entry.generation) for key, entry in jobs.items() if now is None or entry.next_probe_at <= now
+        ]
+
+    def next_wait(self, conversation_id: str, *, now: float, poll_interval: float) -> float | None:
+        """Seconds until the next due probe for `conversation_id`, or `None` when no jobs remain."""
+        jobs = self._by_conversation.get(conversation_id)
+        if not jobs:
+            return None
+        if any(entry.state == 'running' or entry.next_probe_at <= now for entry in jobs.values()):
+            return poll_interval
+        return min(entry.next_probe_at for entry in jobs.values()) - now
 
     def apply(
         self,
@@ -169,6 +164,10 @@ class BackgroundCommandStore:
         entry: _TrackedCommand,
         generation: int,
         result: CommandStatus,
+        *,
+        now: float,
+        backoff_base: float = DEFAULT_POLL_INTERVAL,
+        max_backoff: float = DEFAULT_MAX_UNKNOWN_BACKOFF,
     ) -> bool:
         """Apply `result` if no newer event superseded `generation`; returns whether counts changed."""
         jobs = self._by_conversation.get(conversation_id)
@@ -179,6 +178,13 @@ class BackgroundCommandStore:
             if not jobs:
                 del self._by_conversation[conversation_id]
             return True
+        if result.state == 'running':
+            entry.unknown_streak = 0
+            entry.next_probe_at = 0.0
+        else:
+            entry.unknown_streak += 1
+            delay = min(backoff_base * (1 << min(entry.unknown_streak, 30)), max_backoff)
+            entry.next_probe_at = now + delay
         changed = entry.state != result.state
         entry.state = result.state
         return changed
@@ -208,6 +214,8 @@ class BackgroundCommandObserver:
     poll_interval: float = DEFAULT_POLL_INTERVAL
     probe_timeout: float = DEFAULT_PROBE_TIMEOUT
     max_concurrent_probes: int = DEFAULT_MAX_CONCURRENT_PROBES
+    max_unknown_backoff: float = DEFAULT_MAX_UNKNOWN_BACKOFF
+    clock: Callable[[], float] = time.monotonic
     _wake: anyio.Event = field(default_factory=anyio.Event, init=False, repr=False)
     _probe_lock: anyio.Lock | None = field(default=None, init=False, repr=False)
     _limiter: anyio.CapacityLimiter = field(init=False, repr=False)
@@ -260,18 +268,32 @@ class BackgroundCommandObserver:
 
     async def refresh(self) -> BackgroundCommandCounts:
         """Run one probe pass over all active jobs of the current conversation."""
+        return await self._refresh(due_only=False)
+
+    async def _refresh(self, *, due_only: bool) -> BackgroundCommandCounts:
         async with self._lock():
             cid = self.conversation_id()
-            targets = self.store.active(cid)
+            now = self.clock()
+            targets = self.store.active(cid, now=now if due_only else None)
             if not targets:
                 return self.store.counts(cid)
             results: list[CommandStatus] = [CommandStatus(state='unknown')] * len(targets)
             async with anyio.create_task_group() as group:
                 for index, (_, entry, _) in enumerate(targets):
                     group.start_soon(self._probe_into, results, index, entry)
+            finished_at = self.clock()
             changed = False
             for (key, entry, generation), result in zip(targets, results):
-                if self.store.apply(cid, key, entry, generation, result):
+                if self.store.apply(
+                    cid,
+                    key,
+                    entry,
+                    generation,
+                    result,
+                    now=finished_at,
+                    backoff_base=self.poll_interval,
+                    max_backoff=self.max_unknown_backoff,
+                ):
                     changed = True
             if changed:
                 self.notify_changed()
@@ -303,7 +325,16 @@ class BackgroundCommandObserver:
                 await wake.wait()
                 continue
             wake = self._wake = anyio.Event()
-            await self.refresh()
-            if self.enabled() and self.has_active() and not wake.is_set():
-                with anyio.move_on_after(self.poll_interval):
+            await self._refresh(due_only=True)
+            if (
+                self.enabled()
+                and not wake.is_set()
+                and (
+                    wait := self.store.next_wait(
+                        self.conversation_id(), now=self.clock(), poll_interval=self.poll_interval
+                    )
+                )
+                is not None
+            ):
+                with anyio.move_on_after(wait):
                     await wake.wait()

@@ -181,6 +181,7 @@ async def test_running_background_job_foreground_timeout_and_clean_finish(tmp_pa
 
     workspace = Workspace(LocalWorkspaceBackend(tmp_path))
     handle = CommandHandle.from_event(workspace, event)
+    assert handle is not None
     assert handle.directory == str(Path(event.status_path).parent)
 
     pid, pgid = _read_handle(handle.directory)
@@ -202,6 +203,7 @@ async def test_running_background_job_foreground_timeout_and_clean_finish(tmp_pa
     timeout_event = recorder.finished
     assert timeout_event.exit_code is None
     timeout_handle = CommandHandle.from_event(workspace, timeout_event)
+    assert timeout_handle is not None
     t_pid, t_pgid = _read_handle(timeout_handle.directory)
     try:
         assert await timeout_handle.status() == CommandStatus(state='running')
@@ -220,6 +222,7 @@ async def test_finished_status_uses_fast_path_without_running_probe(tmp_path: Pa
 
     backend = _FaultyWorkspace(tmp_path)
     handle = CommandHandle.from_event(Workspace(backend), event)
+    assert handle is not None
     assert await handle.status() == CommandStatus(state='finished', exit_code=0)
     assert backend.run_calls == 0
 
@@ -229,6 +232,7 @@ async def test_abrupt_loss_and_pid_reuse_report_lost(tmp_path: Path) -> None:
     await shell(tmp_path, {'command': 'sleep 60', 'mode': 'background'}, capabilities=[recorder])
     workspace = Workspace(LocalWorkspaceBackend(tmp_path))
     handle = CommandHandle.from_event(workspace, recorder.finished)
+    assert handle is not None
     pid, pgid = _read_handle(handle.directory)
     try:
         assert await handle.status() == CommandStatus(state='running')
@@ -259,6 +263,7 @@ async def test_leaderless_process_group_legacy_identity_and_deleted_directory(tm
     )
     workspace = Workspace(LocalWorkspaceBackend(tmp_path))
     handle = CommandHandle.from_event(workspace, recorder.finished)
+    assert handle is not None
     pid, pgid = _read_handle(handle.directory)
     try:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -282,6 +287,7 @@ async def test_leaderless_process_group_legacy_identity_and_deleted_directory(tm
     recorder = Recorder()
     await shell(tmp_path, {'command': 'sleep 60', 'mode': 'background'}, capabilities=[recorder])
     legacy = CommandHandle.from_event(workspace, recorder.finished)
+    assert legacy is not None
     l_pid, l_pgid = _read_handle(legacy.directory)
     try:
         (Path(legacy.directory) / 'identity').unlink()
@@ -312,6 +318,7 @@ async def test_completion_race_resolves_finished_and_recheck_error_reports_unkno
                 )
             )
             handle = CommandHandle.from_event(race_workspace, event)
+            assert handle is not None
             assert await handle.status() == expected
         finally:
             await _kill_job(pid, pgid)
@@ -333,6 +340,7 @@ async def test_probe_failures_timeouts_and_missing_handles_do_not_falsely_report
             _FaultyWorkspace(tmp_path, hang_run=True),
         ):
             handle = CommandHandle.from_event(Workspace(backend), event)
+            assert handle is not None
             assert await handle.status(timeout=0.05) == CommandStatus(state='unknown')
     finally:
         await _kill_job(pid, pgid)
@@ -400,28 +408,114 @@ async def test_probe_failures_timeouts_and_missing_handles_do_not_falsely_report
 
 
 async def test_windows_workspace_reports_unknown_while_pending() -> None:
+    job_dir = f'C:\\work\\.pydantic-ai-harness\\shell\\{"a" * 32}'
     pending_backend = _FakeWindowsBackend(
         {
-            'C:\\work\\job\\status.json': b'{"pid": 42, "exit_code": null}',
-            'C:\\work\\job\\handle': b'42 -',
+            f'{job_dir}\\status.json': b'{"pid": 42, "exit_code": null}',
+            f'{job_dir}\\handle': b'42 -',
         }
     )
     pending_handle = CommandHandle.from_event(
         Workspace(pending_backend),
         CommandFinishedEvent(
             pid=42,
-            output_path='C:\\work\\job\\output.log',
-            status_path='C:\\work\\job\\status.json',
+            output_path=f'{job_dir}\\output.log',
+            status_path=f'{job_dir}\\status.json',
             exit_code=None,
             truncated=False,
         ),
     )
+    assert pending_handle is not None
     assert await pending_handle.status() == CommandStatus(state='unknown')
 
-    finished_backend = _FakeWindowsBackend({'C:\\work\\job\\status.json': b'{"pid": 42, "exit_code": 0}'})
-    finished_handle = CommandHandle(workspace=Workspace(finished_backend), status_path='C:\\work\\job\\status.json')
+    finished_backend = _FakeWindowsBackend({f'{job_dir}\\status.json': b'{"pid": 42, "exit_code": 0}'})
+    finished_handle = CommandHandle(workspace=Workspace(finished_backend), status_path=f'{job_dir}\\status.json')
     assert await finished_handle.status() == CommandStatus(state='finished', exit_code=0)
 
     gone_backend = _FakeWindowsBackend({})
-    gone_handle = CommandHandle(workspace=Workspace(gone_backend), status_path='C:\\work\\job\\status.json')
+    gone_handle = CommandHandle(workspace=Workspace(gone_backend), status_path=f'{job_dir}\\status.json')
     assert await gone_handle.status() == CommandStatus(state='lost')
+
+
+def test_from_event_rejects_paths_outside_workspace_shell_directory(tmp_path: Path) -> None:
+    work = tmp_path / 'work'
+    work.mkdir()
+    other = tmp_path / 'other'
+    other.mkdir()
+    workspace = Workspace(LocalWorkspaceBackend(work))
+    job_id = 'a' * 32
+
+    def _event(status_path: str) -> CommandFinishedEvent:
+        return CommandFinishedEvent(
+            pid=1, output_path='out.log', status_path=status_path, exit_code=None, truncated=False
+        )
+
+    valid = str(work / f'.pydantic-ai-harness/shell/{job_id}/status.json')
+    handle = CommandHandle.from_event(workspace, _event(valid))
+    assert handle is not None
+    assert handle.directory == str(work / f'.pydantic-ai-harness/shell/{job_id}')
+
+    for bad_path in (
+        f'.pydantic-ai-harness/shell/{job_id}/status.json',
+        str(work / 'status.json'),
+        str(work / f'.pydantic-ai-harness/shell/{job_id}/other.json'),
+        str(work / '.pydantic-ai-harness/shell/../../etc/status.json'),
+        str(work / f'.pydantic-ai-harness/shell/{job_id}/nested/status.json'),
+        str(work / '.pydantic-ai-harness/shell/not-a-job-id/status.json'),
+        str(work / f'.pydantic-ai-harness/shell/{"a" * 16}\x00{"a" * 15}/status.json'),
+        str(other / f'.pydantic-ai-harness/shell/{job_id}/status.json'),
+        f'//evil/share/.pydantic-ai-harness/shell/{job_id}/status.json',
+    ):
+        assert CommandHandle.from_event(workspace, _event(bad_path)) is None
+
+    win_ws = Workspace(_FakeWindowsBackend({}))
+    for bad_win in (
+        f'\\\\evil\\share\\.pydantic-ai-harness\\shell\\{job_id}\\status.json',
+        f'\\work\\.pydantic-ai-harness\\shell\\{job_id}\\status.json',
+        f'C:\\other\\.pydantic-ai-harness\\shell\\{job_id}\\status.json',
+    ):
+        assert CommandHandle.from_event(win_ws, _event(bad_win)) is None
+    assert (
+        CommandHandle.from_event(win_ws, _event(f'C:\\work\\.pydantic-ai-harness\\shell\\{job_id}\\status.json'))
+        is not None
+    )
+
+    class _RemoteWindowsBackend(_FakeWindowsBackend):
+        ref = WorkspaceRef(provider='remote-win', id='vm-1')
+
+    remote_win_ws = Workspace(_RemoteWindowsBackend({}))
+    assert (
+        CommandHandle.from_event(remote_win_ws, _event(f'\\work\\.pydantic-ai-harness\\shell\\{job_id}\\status.json'))
+        is None
+    )
+    assert (
+        CommandHandle.from_event(
+            remote_win_ws, _event(f'D:\\sandbox\\.pydantic-ai-harness\\shell\\{job_id}\\status.json')
+        )
+        is not None
+    )
+
+    class _RemotePosixBackend(LocalWorkspaceBackend):
+        @property
+        def ref(self) -> WorkspaceRef:
+            return WorkspaceRef(provider='docker', id='container-1')
+
+    remote_ws = Workspace(_RemotePosixBackend(work))
+    assert (
+        CommandHandle.from_event(remote_ws, _event(f'/workspace/.pydantic-ai-harness/shell/{job_id}/status.json'))
+        is not None
+    )
+    assert CommandHandle.from_event(remote_ws, _event('/etc/status.json')) is None
+    assert (
+        CommandHandle.from_event(remote_ws, _event(f'/work\x00/.pydantic-ai-harness/shell/{job_id}/status.json'))
+        is None
+    )
+
+    class _ReflessBackend(LocalWorkspaceBackend):
+        @property
+        def ref(self) -> WorkspaceRef | None:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return None
+
+    refless_ws = Workspace(_ReflessBackend(work))
+    assert CommandHandle.from_event(refless_ws, _event(valid)) is not None
+    assert CommandHandle.from_event(refless_ws, _event('/etc/status.json')) is None
