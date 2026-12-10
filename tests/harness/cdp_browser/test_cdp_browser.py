@@ -1747,15 +1747,11 @@ class TestCDPBrowserProfile:
         profile = tmp_path / 'shared'
         started, peer_attached, release = anyio.Event(), anyio.Event(), anyio.Event()
         waiting, closed = anyio.Event(), anyio.Event()
-        wait_for_peers = client_module._wait_for_peers  # pyright: ignore[reportPrivateUsage]
+        wait_closed = client_module.CDPClient.wait_closed
 
-        async def wait_for_peers_seen(
-            lock: anyio.Condition, launch: client_module.ProfileLaunch, client: client_module.CDPClient
-        ) -> None:
-            waiting.set()  # the test resumes only once the real wait blocks
-            await wait_for_peers(lock, launch, client)
-
-        monkeypatch.setattr(client_module, '_wait_for_peers', wait_for_peers_seen)
+        async def wait_closed_seen(client: client_module.CDPClient) -> None:
+            waiting.set()
+            await wait_closed(client)
 
         async def held(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             peer_attached.set()
@@ -1772,6 +1768,8 @@ class TestCDPBrowserProfile:
             async with anyio.create_task_group() as tg:
                 tg.start_soon(launch)
                 await started.wait()
+                # Only the wait for peers calls this from here on, so the launching run is then blocked in it.
+                monkeypatch.setattr(client_module.CDPClient, 'wait_closed', wait_closed_seen)
                 tg.start_soon(Agent(FunctionModel(held), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
                 await waiting.wait()
                 assert not closed.is_set()
