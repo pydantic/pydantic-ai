@@ -2361,7 +2361,7 @@ def _decision_events(exporter: 'InMemorySpanExporter', operation_name: str) -> l
         for span in exporter.get_finished_spans()
         if (span.attributes or {}).get('gen_ai.operation.name') == operation_name
         for event in span.events
-        if event.name == 'pydantic_ai.tool.approval_decision'
+        if event.name == 'pydantic_ai.approval.decision'
     ]
 
 
@@ -2395,15 +2395,15 @@ def test_deferred_tool_approval_recorded_on_tool_span():
         [
             (
                 'execute_tool my_tool',
-                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': True},
+                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'pydantic_ai.approval.approved': True},
             )
         ]
     )
     spans = exporter.get_finished_spans()
     tool_span = next(span for span in spans if (span.attributes or {}).get('gen_ai.operation.name') == 'execute_tool')
-    assert 'pydantic_ai.tool.approval_decision' in [event.name for event in tool_span.events]
+    assert 'pydantic_ai.approval.decision' in [event.name for event in tool_span.events]
     run_span = next(span for span in spans if (span.attributes or {}).get('gen_ai.operation.name') == 'invoke_agent')
-    assert 'pydantic_ai.tool.approval_decision' not in [event.name for event in run_span.events]
+    assert 'pydantic_ai.approval.decision' not in [event.name for event in run_span.events]
 
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
@@ -2429,7 +2429,11 @@ def test_deferred_tool_denial_recorded_on_run_span(end_strategy: EndStrategy):
         [
             (
                 'invoke_agent agent',
-                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
+                {
+                    'gen_ai.tool.call.id': 'call-1',
+                    'gen_ai.tool.name': 'my_tool',
+                    'pydantic_ai.approval.approved': False,
+                },
             )
         ]
     )
@@ -2495,7 +2499,11 @@ def test_deferred_tool_denial_recorded_when_sibling_tool_raises():
         [
             (
                 'invoke_agent agent',
-                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
+                {
+                    'gen_ai.tool.call.id': 'call-1',
+                    'gen_ai.tool.name': 'my_tool',
+                    'pydantic_ai.approval.approved': False,
+                },
             )
         ]
     )
@@ -2503,7 +2511,11 @@ def test_deferred_tool_denial_recorded_when_sibling_tool_raises():
         [
             (
                 'execute_tool other_tool',
-                {'gen_ai.tool.call.id': 'call-2', 'gen_ai.tool.name': 'other_tool', 'approved': True},
+                {
+                    'gen_ai.tool.call.id': 'call-2',
+                    'gen_ai.tool.name': 'other_tool',
+                    'pydantic_ai.approval.approved': True,
+                },
             )
         ]
     )
@@ -2533,7 +2545,7 @@ def test_deferred_tool_denial_recorded_before_sibling_tool_runs():
         for span in spans
         if (span.attributes or {}).get('gen_ai.operation.name') == 'invoke_agent'
         for event in span.events
-        if event.name == 'pydantic_ai.tool.approval_decision'
+        if event.name == 'pydantic_ai.approval.decision'
     ]
     sibling_span_starts = [span.start_time for span in spans if span.name == 'execute_tool other_tool']
     assert len(denial_event_times) == 1
@@ -2565,11 +2577,11 @@ def test_deferred_tool_approvals_recorded_for_whole_batch():
     assert len(events) == 2
     assert (
         'execute_tool my_tool',
-        {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': True},
+        {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'pydantic_ai.approval.approved': True},
     ) in events
     assert (
         'execute_tool other_tool',
-        {'gen_ai.tool.call.id': 'call-2', 'gen_ai.tool.name': 'other_tool', 'approved': True},
+        {'gen_ai.tool.call.id': 'call-2', 'gen_ai.tool.name': 'other_tool', 'pydantic_ai.approval.approved': True},
     ) in events
 
 
@@ -2649,7 +2661,11 @@ def test_deferred_tool_denial_recorded_when_handler_denies_inline():
         [
             (
                 'invoke_agent agent',
-                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
+                {
+                    'gen_ai.tool.call.id': 'call-1',
+                    'gen_ai.tool.name': 'my_tool',
+                    'pydantic_ai.approval.approved': False,
+                },
             )
         ]
     )
@@ -2701,7 +2717,11 @@ def test_deferred_tool_denial_recorded_on_single_call_path():
         [
             (
                 'execute_tool outer',
-                {'gen_ai.tool.call.id': 'inner-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
+                {
+                    'gen_ai.tool.call.id': 'inner-1',
+                    'gen_ai.tool.name': 'my_tool',
+                    'pydantic_ai.approval.approved': False,
+                },
             )
         ]
     )
@@ -2748,7 +2768,11 @@ def test_deferred_tool_denial_recorded_with_instrumentation_version_2():
     assert executed == []
     events = _decision_events(exporter, 'invoke_agent')
     assert len(events) == 1
-    assert events[0][1] == {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False}
+    assert events[0][1] == {
+        'gen_ai.tool.call.id': 'call-1',
+        'gen_ai.tool.name': 'my_tool',
+        'pydantic_ai.approval.approved': False,
+    }
     assert _execute_tool_span_names(exporter) == []
 
 
@@ -2785,7 +2809,7 @@ def test_deferred_tool_denial_not_recorded_without_instrumentation():
         event.name
         for span in exporter.get_finished_spans()
         for event in span.events
-        if event.name == 'pydantic_ai.tool.approval_decision'
+        if event.name == 'pydantic_ai.approval.decision'
     ] == []
 
 
@@ -2842,7 +2866,7 @@ def test_deferred_tool_denial_not_recorded_when_context_names_another_run():
         event.name
         for span in exporter.get_finished_spans()
         for event in span.events
-        if event.name == 'pydantic_ai.tool.approval_decision'
+        if event.name == 'pydantic_ai.approval.decision'
     ] == []
 
 

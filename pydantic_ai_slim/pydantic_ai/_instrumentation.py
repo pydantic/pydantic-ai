@@ -1602,11 +1602,11 @@ def record_approval_decision(span: Span, *, tool_name: str, tool_call_id: str, a
     who answered is the `pydantic_ai.approval.answered_by` span attribute.
     """
     span.add_event(
-        'pydantic_ai.tool.approval_decision',
+        'pydantic_ai.approval.decision',
         attributes={
             'gen_ai.tool.call.id': tool_call_id,
             'gen_ai.tool.name': tool_name,
-            'approved': approved,
+            'pydantic_ai.approval.approved': approved,
         },
     )
 
@@ -1615,8 +1615,8 @@ def record_denied_tool_call(ctx: RunContext[Any], call: ToolCallPart) -> None:
     """Record a denied deferred tool call's approval decision on the run's own current span.
 
     A denied call never executes, so it has no `execute_tool` span of its own to carry
-    the decision, and none is opened for it: the `pydantic_ai.tool.approval_decision`
-    event, with `approved=False`, goes on the span the run currently has open where the
+    the decision, and none is opened for it: the `pydantic_ai.approval.decision`
+    event, with `pydantic_ai.approval.approved=False`, goes on the span the run currently has open where the
     denial is applied — the run span itself for a batch's supplied results, the calling
     tool's span for a call resolved on its own through `handle_call` — so the trace shows
     that a decision was obtained for the call and what it was. Only the decision is

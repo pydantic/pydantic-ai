@@ -972,8 +972,14 @@ async def test_approval_decisions_of_a_resumed_run_are_recorded_on_its_spans(
         ((span.attributes or {}).get('gen_ai.operation.name'), dict(event.attributes or {}))
         for span in _resumed_spans.get_finished_spans()
         for event in span.events
-        if event.name == 'pydantic_ai.tool.approval_decision'
+        if event.name == 'pydantic_ai.approval.decision'
     ] == [
-        ('execute_tool', {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'delete', 'approved': True}),
-        ('invoke_agent', {'gen_ai.tool.call.id': 'call-2', 'gen_ai.tool.name': 'delete', 'approved': False}),
+        (
+            'execute_tool',
+            {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'delete', 'pydantic_ai.approval.approved': True},
+        ),
+        (
+            'invoke_agent',
+            {'gen_ai.tool.call.id': 'call-2', 'gen_ai.tool.name': 'delete', 'pydantic_ai.approval.approved': False},
+        ),
     ]
