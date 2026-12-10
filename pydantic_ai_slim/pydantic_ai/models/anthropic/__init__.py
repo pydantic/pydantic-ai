@@ -270,6 +270,7 @@ try:
         thread_error_code,
     )
     from ._message_passes import (
+        THINKING_BLOCK_TYPES,
         anchor_system_messages,
         drop_unpaired_native_tool_calls,
         end_tool_results_before_system_messages,
@@ -3676,7 +3677,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         if not advisor_gap or len(assistant_content_params) == emitted:
             return advisor_gap
         last_two = assistant_content_params[-2:]
-        if len(last_two) == 2 and all(block['type'] in ('thinking', 'redacted_thinking') for block in last_two):
+        if len(last_two) == 2 and all(block['type'] in THINKING_BLOCK_TYPES for block in last_two):
             assistant_content_params.pop()
             return True
         return False
