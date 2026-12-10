@@ -126,8 +126,9 @@ class TestRequireVerification:
         assert (tmp_path / 'app.py').read_text() == 'x = 1\n'
         assert _redirects(result.new_messages()) == [(DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS, 1)]
 
-    async def test_a_passing_check_after_the_last_edit_ends_the_run(self, tmp_path: Path) -> None:
-        agent = _agent(tmp_path, _write(), _run('pytest -q'), 'Done.')
+    @pytest.mark.parametrize('output', ['(no output)', ToolReturn('ok')])
+    async def test_a_passing_check_after_the_last_edit_ends_the_run(self, tmp_path: Path, output: object) -> None:
+        agent = _agent(tmp_path, _write(), _run('pytest -q'), 'Done.', outputs=lambda command: output)
 
         result = await agent.run('Fix the bug')
 
@@ -295,14 +296,17 @@ class TestRequireVerification:
             'partial\n[output truncated]\n[terminated by signal SIGKILL]',
             'PID: 7 (supervisor)\nOutput: /tmp/o\nStatus: /tmp/s\n{"pid": 7, "exit_code": 1}',
             'FAILED x\n1 failed\nPID: 7 (supervisor)\nOutput: /tmp/o\nStatus: /tmp/s\n{"pid": 7, "exit_code": 1}',
+            ToolReturn('FAILED test_app.py\n[exit code: 1]'),
         ],
     )
-    async def test_a_failed_check_is_not_evidence(self, tmp_path: Path, output: str) -> None:
-        agent = _agent(tmp_path, _write(), _run('pytest -q'), 'Done.', outputs=lambda command: output)
+    async def test_a_failed_check_is_not_evidence(self, tmp_path: Path, output: object) -> None:
+        events, hooks = _unverified()
+        agent = _agent(tmp_path, _write(), _run('pytest -q'), 'Done.', outputs=lambda command: output, extra=[hooks])
 
         result = await agent.run('Fix the bug')
 
         assert _attempts(result.new_messages()) == [1]
+        assert [(event.attempts, event.failed_commands) for event in events] == [(1, ['pytest -q'])]
 
     @pytest.mark.parametrize(
         'output',
