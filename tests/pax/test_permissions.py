@@ -11,8 +11,8 @@ import anyio
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenied
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, Tool, ToolDenied
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, LocalWorkspace
 from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -854,28 +854,66 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
     assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None
 
 
-def test_wait_for_approval() -> None:
-    """`wait_for_approval` reports `TOOL_APPROVAL_WAIT` by default or the given wait reason on the handled session."""
-    assert TOOL_APPROVAL_WAIT == 'a tool approval'
-    assert PLAN_APPROVAL_WAIT == 'a plan approval'
-
-    with wait_for_approval():
-        pass
-
-    live = LiveRuntime(
-        live_id='perm-live',
+def _live_runtime(live_id: str = 'perm-live') -> LiveRuntime:
+    return LiveRuntime(
+        live_id=live_id,
         host=PluginHost[None](name='test', console=Console(file=io.StringIO(), color_system=None), settings={}),
         running=lambda: True,
     )
+
+
+async def test_browser_approve_call_reports_tool_approval_wait() -> None:
+    """`BrowserAnswerer.approve_call` reports `TOOL_APPROVAL_WAIT` while open and clears it on reply."""
+    live = _live_runtime('call-live')
+    opened = anyio.Event()
+    answerer = BrowserAnswerer(
+        publish=lambda message, _session: opened.set() if isinstance(message, QuestionAsked) else None,
+        terminal=None,
+    )
+    ran: list[str] = []
+    publish = Tool(lambda: ran.append('publish') or 'published', name='publish', requires_approval=True)
+
+    async def handle(_ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults | None:
+        return await ask_call_approvals(requests, answerer.approve_call)
+
+    agent: Agent[None, str] = Agent(
+        calling(('publish', {})),
+        deps_type=type(None),
+        tools=[publish],
+        capabilities=[HandleDeferredToolCalls[None](handle)],
+    )
+    observed: list[str | None] = []
+
+    async def reply_when_open() -> None:
+        await opened.wait()
+        observed.append(live.waiting_for)
+        [questions] = answerer.questions
+        answerer.reply(questions.id, [AskUserAnswer(header=HEADER, selected=(APPROVE,))])
+
+    output = ''
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(reply_when_open)
+        with handling(live):
+            output = (await agent.run('publish it')).output
+    assert output == 'Tool said: published'
+    assert ran == ['publish']
+    assert observed == [TOOL_APPROVAL_WAIT]
+    assert live.waiting_for is None
+
+
+def test_wait_for_approval() -> None:
+    """`wait_for_approval` reports the given wait reason on the handled session and clears it on exit or error."""
+    with wait_for_approval(TOOL_APPROVAL_WAIT):
+        pass
+
+    live = _live_runtime()
     seen: list[str | None] = []
     unlisten = live.listen(lambda: seen.append(live.waiting_for))
     try:
         with handling(live):
-            with wait_for_approval():
-                assert live.waiting_for == TOOL_APPROVAL_WAIT
-            assert live.waiting_for is None
             with wait_for_approval(TOOL_APPROVAL_WAIT):
                 assert live.waiting_for == TOOL_APPROVAL_WAIT
+            assert live.waiting_for is None
             with wait_for_approval(PLAN_APPROVAL_WAIT):
                 assert live.waiting_for == PLAN_APPROVAL_WAIT
             with pytest.raises(RuntimeError, match='boom'), wait_for_approval(PLAN_APPROVAL_WAIT):
@@ -885,8 +923,6 @@ def test_wait_for_approval() -> None:
     finally:
         unlisten()
     assert seen == [
-        TOOL_APPROVAL_WAIT,
-        None,
         TOOL_APPROVAL_WAIT,
         None,
         PLAN_APPROVAL_WAIT,

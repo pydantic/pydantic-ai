@@ -251,7 +251,7 @@ PLAN_APPROVAL_WAIT = 'a plan approval'
 
 
 @contextmanager
-def wait_for_approval(reason: str = TOOL_APPROVAL_WAIT) -> Generator[None]:
+def wait_for_approval(reason: str, /) -> Generator[None]:
     """Report an approval user wait on the handled live session until the block exits."""
     session = handled_session()
     if session is None:
