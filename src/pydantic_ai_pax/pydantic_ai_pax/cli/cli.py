@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
-from pydantic_ai_pax.dotenv_loading import loading_after_trust
+from pydantic_ai_pax.dotenv_loading import load_project_dotenv, loading_after_trust, untrusted_notice
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.ui.rendering.splash import Splash
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
@@ -503,7 +503,6 @@ def _load_trusted_dotenv(args: argparse.Namespace, store: 'SettingsStore') -> No
     The terminal session asks about a folder you never decided about, and loads its `.env` on Yes; nowhere else is
     anyone asked, so there the `.env` stays unloaded, with a notice.
     """
-    from pydantic_ai_pax.dotenv_loading import load_project_dotenv, untrusted_notice
     from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 
     trust = WorkspaceTrust.saved(store, Path.cwd())

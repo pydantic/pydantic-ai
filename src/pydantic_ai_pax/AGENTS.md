@@ -269,9 +269,10 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   `runtime/permissions.py`'s `protected_paths` and `PROTECTED_COMMANDS` make every change to
   Pax's own settings ask; extend them when Pax keeps settings somewhere new. Unapproved `instructions` go to the model as
   `ProjectInstructions` user-channel data, never as `Session.instructions`.
-  A folder's `.env` follows the same rule: `dotenv_loading.py` loads it only once the
-  folder is trusted (saved as trusted, or after Yes at the trust prompt), and never lets it set the
-  variables that locate Pax's own folders. [Environment variables](docs/reference.md#environment-variables)
+  A folder's `.env` is gated by folder trust rather than per-value approval: `dotenv_loading.py`
+  loads it only once the folder is trusted (saved as trusted, or after Yes at the trust prompt), so a
+  changed `.env` in a trusted folder applies at the next start without asking again. It never lets a
+  `.env` set the variables that locate Pax's own folders. [Environment variables](docs/reference.md#environment-variables)
   documents the scope and opt-out.
 - **A load failure leaves the session as it was.** Import, construction, or
   `get_*` errors are reported and the plugin stays unloaded; nothing it declared

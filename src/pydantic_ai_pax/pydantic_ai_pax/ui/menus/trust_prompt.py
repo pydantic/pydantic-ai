@@ -28,12 +28,12 @@ def _choice(label: str, *, selected: bool) -> str:
 
 @dataclass(kw_only=True)
 class TrustPrompt:
-    """Two-line inline trust prompt: one question with Yes / No, and one dim detail line."""
+    """Inline trust prompt: one question with Yes / No, and a dim row for each line of detail."""
 
     target: str
     """Folder path shown in the question, abbreviated and sanitized for the terminal."""
     detail: str
-    """Single dim line below the question summarizing what answering No leaves untrusted."""
+    """Dim lines below the question summarizing what answering No leaves untrusted, one row each."""
     trusted: bool = False
     """Highlighted choice; defaults to `No`."""
 
@@ -97,7 +97,7 @@ class TrustPrompt:
 
 
 async def ask_trust(details: str, *, console: Console, target: str = 'this folder') -> bool | None:
-    """Ask whether you trust `target` with one dim `details` line; `None` when dismissed with Esc or Ctrl+C."""
+    """Ask whether you trust `target`, with a dim row for each line of `details`; `None` when dismissed with Esc or Ctrl+C."""
     prompt = TrustPrompt(target=target, detail=details)
     with question_input() as key_source:
         return await run_worker(partial(prompt.run, console=console, key_source=key_source), inline=True)

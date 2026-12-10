@@ -483,10 +483,11 @@ For providers that use an API key, set the usual environment variable before you
 Pax, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. You can also put them in a `.env`
 file. Pax loads the nearest `.env` from the folder you start in, or one of its parents within the same repository, once
 you trust that folder: right after you answer **Yes** at the trust question (which lists the `.env`'s variable names, never their values), or at once for a
-folder you already trusted. `pax -p` loads it only for a folder you already trusted; for any
+folder you already trusted. `pax -p` and `pax --web` load it only for a folder you already trusted; for any
 other folder Pax skips the `.env` and says how to trust the folder. Variables already set in
-your shell win, and a `.env` cannot move Pax's own folders, so its `XDG_CONFIG_HOME` and
-`XDG_STATE_HOME` are ignored. `PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely.
+your shell win, and a `.env` cannot move Pax's own folders, so its `XDG_CONFIG_HOME`,
+`XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE` and `HOMEPATH` are ignored.
+`PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely.
 
 Shell commands the agent runs do not see your provider API keys.
 

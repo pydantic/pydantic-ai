@@ -67,12 +67,12 @@ def loads_after_trust() -> bool:
     return _AFTER_TRUST.get()
 
 
-def _nearest_dotenv(folder: Path) -> str | None:
-    """The nearest `.env` from `folder` up to the root, as `find_dotenv` walks."""
+def _nearest_dotenv(folder: Path) -> Path | None:
+    """The nearest `.env` from `folder` up to the root that is a regular file, as `find_dotenv` walks."""
     for directory in (folder, *folder.parents):
         candidate = directory / '.env'
         if candidate.is_file():
-            return str(candidate)
+            return candidate
     return None
 
 
@@ -98,17 +98,17 @@ def _loadable_dotenv(
         return None
     start = (folder or Path.cwd()).resolve()
     path = _nearest_dotenv(start)
-    if not path or not Path(path).is_file():
+    if path is None:
         return None
     covered = (trust.decided_for or trust.scope.key) if trust is not None else trust_scope(start).key
-    if not Path(path).parent.resolve().is_relative_to(covered.resolve()):
+    if not path.parent.resolve().is_relative_to(covered.resolve()):
         if report_outside:
             print(
-                f"Not loading the `.env` at {path!r}: it is outside the folder's trust, which covers {str(covered)!r}.",
+                f"Not loading the `.env` at {str(path)!r}: it is outside the folder's trust, which covers {str(covered)!r}.",
                 file=sys.stderr,
             )
         return None
-    return path
+    return str(path)
 
 
 def untrusted_notice(
@@ -120,7 +120,8 @@ def untrusted_notice(
     """
     try:
         path = _loadable_dotenv(trust=trust, folder=folder)
-    except OSError:  # pragma: no cover -- unreadable folders have no `.env` to mention.
+    # Unreadable folders have no `.env` to mention.
+    except OSError:  # pragma: no cover
         return None
     if path is None:
         return None
@@ -228,14 +229,12 @@ def load_project_dotenv(*, trust: 'WorkspaceTrust | None' = None, folder: Path |
     try:
         path = _loadable_dotenv(report_outside=True, trust=trust, folder=folder)
         if path is not None:
-            before = {name: os.environ.get(name) for name in PATH_VARIABLES}
+            unset = {name for name in PATH_VARIABLES if name not in os.environ}
             load_dotenv(path)
-            ignored = [name for name in PATH_VARIABLES if os.environ.get(name) != before[name]]
+            # `load_dotenv` keeps what the environment already sets, so only a variable that was unset can change.
+            ignored = [name for name in PATH_VARIABLES if name in unset and name in os.environ]
             for name in ignored:
-                if (value := before[name]) is None:
-                    del os.environ[name]
-                else:  # pragma: no cover -- `load_dotenv` keeps a value the environment already sets.
-                    os.environ[name] = value
+                del os.environ[name]
             if ignored:
                 print(
                     f"Ignoring {', '.join(ignored)} in the `.env` at {path!r}: it cannot move Pax's own folders. "
