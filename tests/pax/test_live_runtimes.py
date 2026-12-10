@@ -298,6 +298,7 @@ async def test_no_unix_sockets_serves_silently(
     monkeypatch.setattr(os, 'name', 'nt')
     async with fleet.live.serving():
         assert fleet.live.registry.socket_path is None
+    assert await live_listing(directory=tmp_path) == []
     monkeypatch.undo()
     assert caplog.records == []
     assert capsys.readouterr() == ('', '')
