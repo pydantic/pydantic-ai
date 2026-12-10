@@ -113,11 +113,12 @@ async def test_codex_profiles_sign_in_and_run_on_separate_accounts(monkeypatch: 
     with pytest.raises(UserError, match='Run /login openai-codex@home'):
         await CodexCredentials(account='openai-codex@home').load()
 
-    default, work = auth.model('openai-codex:gpt-6'), auth.model('openai-codex@work:gpt-6')
+    default = await auth.model('openai-codex:gpt-6')
+    work = await auth.model('openai-codex@work:gpt-6')
     assert default.model_name == work.model_name == 'gpt-6'
     assert default.provider is auth.provider
     assert work.provider is not default.provider
-    assert auth.model('openai-codex@work:gpt-5').provider is work.provider
+    assert (await auth.model('openai-codex@work:gpt-5')).provider is work.provider
     for args in (['openai-codex', 'extra'], ['github-copilot@work']):
         with pytest.raises(ValueError, match=r'Usage: /login openai-codex\[@PROFILE\]'):
             await auth.login(args)

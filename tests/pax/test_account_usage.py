@@ -151,7 +151,7 @@ async def test_each_account_maps_to_its_providers_usage() -> None:
     providers: list[str] = []
     profiles: list[str | None] = []
 
-    def codex(login: str) -> OpenAICodexProvider:
+    async def codex(login: str) -> OpenAICodexProvider:
         providers.append(login)
         return codex_provider(lambda request: httpx2.Response(200, json={}))
 
@@ -170,11 +170,8 @@ async def test_each_account_maps_to_its_providers_usage() -> None:
     assert codex_fetch is not None and await codex_fetch() == AccountUsage(windows=())
     assert providers == ['openai-codex@work']
 
-    async def async_codex(login: str) -> OpenAICodexProvider:
-        return codex(login)
-
-    async_fetch = usage_fetcher(account('openai-codex', 'home'), codex=async_codex, plugins=plugins)
-    assert async_fetch is not None and await async_fetch() == AccountUsage(windows=())
+    home_fetch = fetcher(account('openai-codex', 'home'))
+    assert home_fetch is not None and await home_fetch() == AccountUsage(windows=())
     assert providers == ['openai-codex@work', 'openai-codex@home']
     assert fetcher(account('quiet', plugin_login='quiet')) is None  # the plugin reports no usage
     assert fetcher(account('gone', plugin_login='unloaded')) is None

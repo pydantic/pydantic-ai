@@ -223,7 +223,7 @@ class ModelResolver:
             return await to_thread.run_sync(partial(build[ref.provider], name, **endpoint), abandon_on_cancel=True)
         if ref.provider == 'openai-codex':
             auth = self.codex_auth()
-            return await auth.hold_model(auth.model(name, **endpoint))
+            return await auth.model(name, **endpoint)
         if provider is not None:
             if ref.profile is None:
                 resolve = partial(provider.resolve, ref.name)

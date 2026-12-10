@@ -14,7 +14,6 @@ from rich.text import Text
 from termflow.tui import MenuBuilder, MenuItem
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.models import Model
 from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.providers.openai_codex import (
     OpenAICodexCredentials,
@@ -438,16 +437,11 @@ class CodexAuth:
         """Hold one entry on `provider` for the owning process's lifetime, when a hold hook is wired."""
         return await self._hold(provider) if self._hold is not None else provider
 
-    async def hold_model(self, model: Model) -> Model:
-        """Hold `model`'s Codex provider when it uses one, returning `model` unchanged."""
-        if isinstance(model.provider, OpenAICodexProvider):
-            await self.hold_provider(model.provider)
-        return model
-
-    def model(self, name: str, *, base_url: str | None = None) -> OpenAICodexModel:
+    async def model(self, name: str, *, base_url: str | None = None) -> OpenAICodexModel:
         """Reuse each profile's core provider so it owns refresh and credential persistence."""
         ref = parse_model(name)
-        return OpenAICodexModel(ref.name, provider=self.account_provider(ref.account, base_url))
+        provider = await self.hold_provider(self.account_provider(ref.account, base_url))
+        return OpenAICodexModel(ref.name, provider=provider)
 
     def account_provider(self, account: str, base_url: str | None = None) -> OpenAICodexProvider:
         """The core provider for `openai-codex` or `openai-codex@PROFILE`, shared by models and usage checks.

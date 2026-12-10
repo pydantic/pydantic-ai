@@ -37,7 +37,7 @@ TIMEOUT = 10
 def usage_fetcher(
     item: Account,
     *,
-    codex: Callable[[str], 'Awaitable[OpenAICodexProvider] | OpenAICodexProvider'],
+    codex: Callable[[str], 'Awaitable[OpenAICodexProvider]'],
     plugins: Mapping[str, PluginLogin],
 ) -> UsageFetch | None:
     """How to fetch `item`'s usage, or `None` when its provider does not report any."""
@@ -55,11 +55,8 @@ def usage_fetcher(
     return None
 
 
-async def _fetch_codex_usage(
-    codex: Callable[[str], 'Awaitable[OpenAICodexProvider] | OpenAICodexProvider'], login: str
-) -> AccountUsage:
-    provider = codex(login)
-    return await codex_usage(await provider if isinstance(provider, Awaitable) else provider)
+async def _fetch_codex_usage(codex: Callable[[str], 'Awaitable[OpenAICodexProvider]'], login: str) -> AccountUsage:
+    return await codex_usage(await codex(login))
 
 
 class _CodexWindow(BaseModel):
