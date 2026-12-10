@@ -16,18 +16,20 @@ import sqlite3
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from functools import partial
 from pathlib import Path
-from typing import TypeVar, cast
+from typing import Any, TypeVar
 
-from anyio import move_on_after
 from anyio.to_thread import run_sync
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError
+from typing_extensions import TypeIs
 
 from pydantic_ai import AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability
-from pydantic_ai.exceptions import ToolFailed
+from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
+from pydantic_ai.external_events import ExternalEventError, wait_for_external_event
 from pydantic_ai.messages import (
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
@@ -36,9 +38,9 @@ from pydantic_ai.messages import (
     ToolCallPart,
 )
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
+from pydantic_ai_harness._callable import takes_context
 from pydantic_ai_harness.ask_user import (
     TIMED_OUT,
-    Answerer,
     AskUser,
     AskUserAnsweredEvent,
     AskUserRequest,
@@ -47,7 +49,12 @@ from pydantic_ai_harness.ask_user import (
     ContextAnswerer,
     ask_user_result,
 )
-from pydantic_ai_harness.media import SqliteMediaStore, externalize_media, restore_media
+from pydantic_ai_harness.ask_user._toolset import (
+    OWNER_METADATA_KEY,
+    QUESTIONS_METADATA_KEY,
+    REQUEST_ID_METADATA_KEY,
+)
+from pydantic_ai_harness.ask_user._types import TOOL_NAME, AnyAnswerer, TokenAnswerer, rebuild_request
 from pydantic_ai_harness.step_persistence._helpers import ensure_private_file
 from pydantic_ai_pax.plugins.compatibility import parts
 from pydantic_ai_pax.runtime.auxiliary_usage import is_lock_error
@@ -55,18 +62,18 @@ from pydantic_ai_pax.runtime.permissions import UNANSWERED, is_capability
 
 DepsT = TypeVar('DepsT')
 
-_MEDIA_THRESHOLD = 64 * 1024
 _REQUESTS_ADAPTER = TypeAdapter(DeferredToolRequests)
 _MESSAGES_ADAPTER = TypeAdapter(list[ModelMessage], config=ConfigDict(ser_json_bytes='base64'))
+_ASK_USER_RESPONSE_ADAPTER = TypeAdapter(AskUserResponse)
 _UNANSWERED_CALL = 'No one could be asked to answer this call here.'
 
 
-def _dump_requests(requests: DeferredToolRequests) -> str:
-    """Serialize `requests` to JSON, falling back to escaped ASCII if lone surrogates are present."""
+def _dump_json(adapter: TypeAdapter[Any], value: object) -> str:
+    """Serialize `value` to JSON, falling back to escaped ASCII if lone surrogates are present."""
     try:
-        return _REQUESTS_ADAPTER.dump_json(requests).decode()
+        return adapter.dump_json(value).decode()
     except PydanticSerializationError:
-        return json.dumps(_REQUESTS_ADAPTER.dump_python(requests, mode='json'))
+        return json.dumps(adapter.dump_python(value, mode='json'))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -100,7 +107,6 @@ class PendingDeferredStore:
     def __init__(self, *, database: Path) -> None:
         """Bind to `database` without creating it until a pending pause is written."""
         self.database = database
-        self.media = SqliteMediaStore(database=database)
 
     @contextmanager
     def _connection(self, *, create: bool) -> Generator[sqlite3.Connection | None]:
@@ -139,10 +145,8 @@ class PendingDeferredStore:
         messages: Sequence[ModelMessage],
     ) -> None:
         """Record `requests` and pause-time `messages` for `conversation_id`, replacing any earlier row."""
-        requests_json = await run_sync(_dump_requests, requests)
-        tree = await run_sync(partial(_MESSAGES_ADAPTER.dump_python, mode='json'), list(messages))
-        externalized = await externalize_media(tree, media_store=self.media, threshold_bytes=_MEDIA_THRESHOLD)
-        messages_json = json.dumps(externalized)
+        requests_json = await run_sync(_dump_json, _REQUESTS_ADAPTER, requests)
+        messages_json = await run_sync(_dump_json, _MESSAGES_ADAPTER, list(messages))
         await run_sync(self._save, conversation_id, run_id, requests_json, messages_json)
 
     def _save(self, conversation_id: str, run_id: str, requests_json: str, messages_json: str) -> None:
@@ -166,8 +170,7 @@ class PendingDeferredStore:
             return None
         run_id, requests_json, messages_json = row
         requests = await run_sync(_REQUESTS_ADAPTER.validate_python, json.loads(requests_json))
-        restored = await restore_media(json.loads(messages_json), media_store=self.media)
-        messages = await run_sync(ModelMessagesTypeAdapter.validate_python, restored)
+        messages = await run_sync(ModelMessagesTypeAdapter.validate_python, json.loads(messages_json))
         return PendingDeferred(run_id=run_id, requests=requests, messages=messages)
 
     def _get(self, conversation_id: str) -> tuple[str, str, str] | None:
@@ -278,7 +281,9 @@ async def _answer_questions(
         if requests.kind(call.tool_call_id) != 'question':
             continue
         meta = requests.metadata.get(call.tool_call_id, {})
-        owner = next((cap for cap in ask_users if 'ask_user' in meta and meta['ask_user'] == cap.id), None)
+        owner = next(
+            (cap for cap in ask_users if OWNER_METADATA_KEY in meta and meta[OWNER_METADATA_KEY] == cap.id), None
+        )
         if owner is not None:
             calls[call.tool_call_id] = await _answer_question(owner, call, meta, ctx, notify=notify)
     return DeferredToolResults(calls=calls)
@@ -292,46 +297,62 @@ async def _answer_question(
     *,
     notify: Callable[[AgentStreamEvent], Awaitable[None]],
 ) -> object:
-    request = AskUserRequest.from_tool_call(call)
-    if isinstance(request_id := meta.get('request_id'), str):
-        request = replace(request, id=request_id)
+    request = rebuild_request(
+        call, questions=meta.get(QUESTIONS_METADATA_KEY), request_id=meta.get(REQUEST_ID_METADATA_KEY)
+    )
     await notify(AskUserRequestedEvent(request=request))
     call_ctx = replace(ctx, tool_name=call.tool_name, tool_call_id=call.tool_call_id)
-    response = await _ask_answerer(owner, call_ctx, request)
-    if response is None:
+    try:
+        payload = await wait_for_external_event(
+            TOOL_NAME,
+            ask=partial(_invoke_answerer, owner, call_ctx, request),
+            timeout=None if owner.timeout is None else timedelta(seconds=owner.timeout),
+        )
+        response = _ASK_USER_RESPONSE_ADAPTER.validate_python(payload)
+    except ExternalEventError:
         await notify(
             AskUserAnsweredEvent(request_id=request.id, response=AskUserResponse(cancelled=True), timed_out=True)
         )
         return TIMED_OUT
+    except Exception as error:
+        await notify(AskUserAnsweredEvent(request_id=request.id, response=AskUserResponse(cancelled=True), failed=True))
+        if isinstance(error, ModelRetry):
+            return error
+        if isinstance(error, ValidationError):
+            raise UserError(
+                f'The answer sent for question {request.id!r} is not an `AskUserResponse`: {error}'
+            ) from error
+        raise
     await notify(AskUserAnsweredEvent(request_id=request.id, response=response))
     return ask_user_result(request, response)
 
 
-async def _ask_answerer(
-    owner: AskUser[DepsT], ctx: RunContext[DepsT], request: AskUserRequest
-) -> AskUserResponse | None:
-    """Invoke `owner.answerer` respecting `owner.timeout`; `None` on timeout."""
+async def _invoke_answerer(
+    owner: AskUser[DepsT], ctx: RunContext[DepsT], request: AskUserRequest, token: str
+) -> JsonValue:
+    """Invoke `owner.answerer` using the same signature dispatch as `AskUser`."""
     answerer = owner.answerer
     assert answerer is not None
-    response: AskUserResponse | None = None
-    with move_on_after(owner.timeout) as scope:
-        if _takes_context(answerer):
-            response = await cast('ContextAnswerer[DepsT]', answerer)(ctx, request)
-        else:
-            response = await cast(Answerer, answerer)(request)
-    return None if scope.cancelled_caught else response
+    response: AskUserResponse | None
+    if _takes_token(answerer):
+        response = await answerer(ctx, request, token)
+    elif _takes_context(answerer):
+        response = await answerer(ctx, request)
+    else:
+        response = await answerer(request)
+    return None if response is None else _ASK_USER_RESPONSE_ADAPTER.dump_python(response, mode='json')
 
 
-def _takes_context(answerer: object) -> bool:
-    """Whether `answerer` expects `(ctx, request)` rather than `(request,)`."""
-    if not callable(answerer):  # pragma: no cover -- AskUser only accepts callables.
-        return False
+def _takes_token(answerer: AnyAnswerer[DepsT]) -> TypeIs[TokenAnswerer[DepsT]]:
     try:
-        params = [
-            p
-            for p in inspect.signature(answerer).parameters.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
+        parameters = tuple(inspect.signature(answerer).parameters.values())
     except ValueError:  # pragma: no cover
         return False
-    return len(params) >= 2 and params[1].default is inspect.Parameter.empty
+    positional = [
+        p for p in parameters if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return len(positional) >= 3 and positional[2].default is inspect.Parameter.empty
+
+
+def _takes_context(answerer: AnyAnswerer[DepsT]) -> TypeIs[ContextAnswerer[DepsT]]:
+    return takes_context(answerer) is True

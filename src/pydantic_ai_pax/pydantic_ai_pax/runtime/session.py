@@ -12,6 +12,7 @@ from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, n
 from contextvars import ContextVar
 from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path
@@ -2361,18 +2362,22 @@ class _StepDeferredTracker:
     """Collects completed sibling tool returns for the current model response before a deferred pause."""
 
     def __init__(self) -> None:
-        self._response: ModelResponse | None = None
+        self._response_key: tuple[int, tuple[str, ...], datetime] | None = None
         self._call_ids: set[str] = set()
         self._seen_ids: set[str] = set()
         self._parts: list[ModelRequestPart] = []
 
     def advance(self, latest: ModelResponse | None, messages: Sequence[ModelMessage]) -> None:
-        if latest is self._response:
+        if latest is None:
             return
-        self._response = latest
+        index = next((i for i in range(len(messages) - 1, -1, -1) if messages[i] is latest), len(messages))
+        key = (index, tuple(call.tool_call_id for call in latest.tool_calls), latest.timestamp)
+        if key == self._response_key:
+            return
+        self._response_key = key
         self._parts.clear()
-        self._call_ids = {call.tool_call_id for call in latest.tool_calls} if latest is not None else set()
-        self._seen_ids = _returned_ids_after(messages, latest) if latest is not None else set()
+        self._call_ids = {call.tool_call_id for call in latest.tool_calls}
+        self._seen_ids = _returned_ids_after(messages, index)
 
     def record_result(self, event: ToolResultEvent) -> None:
         call_id = event.tool_call_id
@@ -2392,9 +2397,8 @@ class _StepDeferredTracker:
         return captured
 
 
-def _returned_ids_after(messages: Sequence[ModelMessage], response: ModelResponse) -> set[str]:
-    """Tool call IDs already returned in requests following `response` in `messages`."""
-    index = next((i for i in range(len(messages) - 1, -1, -1) if messages[i] is response), len(messages))
+def _returned_ids_after(messages: Sequence[ModelMessage], index: int) -> set[str]:
+    """Tool call IDs already returned in requests following `messages[index]`."""
     return {
         part.tool_call_id
         for message in messages[index + 1 :]

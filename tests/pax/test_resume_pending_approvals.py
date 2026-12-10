@@ -14,8 +14,9 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
-from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenied, ToolFailed
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability
+from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, RunContext, Tool, ToolDenied, ToolFailed, UserError
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, ValidatedToolArgs
+from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
@@ -30,6 +31,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import (
     TIMED_OUT,
@@ -37,6 +39,7 @@ from pydantic_ai_harness.ask_user import (
     AskUserAnswer,
     AskUserRequest,
     AskUserResponse,
+    Question,
 )
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
 from pydantic_ai_harness.step_persistence import StepPersistence
@@ -46,7 +49,6 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, TurnStart
-from pydantic_ai_pax.runtime.imported_sessions import ImportCatalog
 from pydantic_ai_pax.runtime.pending_deferred import (
     PendingDeferredStore,
     pending_notice,
@@ -55,6 +57,7 @@ from pydantic_ai_pax.runtime.pending_deferred import (
 from pydantic_ai_pax.runtime.permissions import UNANSWERED, approval_handler
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from tests.pax.test_speculative_mode import streamed
 
 COMMAND = 'rm -rf doomed'
@@ -387,7 +390,9 @@ async def test_resume_after_crash_reasks_pending_question(tmp_path: Path) -> Non
     assert 'staging' in output.getvalue()
 
 
-async def test_cancelled_approval_resumes_on_restart_and_clears_on_new_prompt(tmp_path: Path) -> None:
+async def test_cancelled_approval_resumes_on_restart_and_clears_on_new_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Cancelling while waiting on approval keeps pending state for restart, while a new prompt in-place clears it."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
@@ -412,8 +417,16 @@ async def test_cancelled_approval_resumes_on_restart_and_clears_on_new_prompt(tm
 
     # Preview reflects the pending approval without running anything.
     probe, _ = _shell(workspace, db_dir, _removing_agent(ran))
-    preview = await probe.sessions._preview(conversation_id, imports=ImportCatalog(()))  # pyright: ignore[reportPrivateUsage]
-    assert 'Pending approvals: 1.' in preview
+    previews: list[str] = []
+
+    def inspect_preview(browser: SessionBrowser) -> str:
+        previews.append(browser.preview(conversation_id))
+        return ''
+
+    monkeypatch.setattr(SessionBrowser, 'run', inspect_preview)
+    assert await probe.sessions.command([]) == ''
+    assert len(previews) == 1
+    assert 'Pending approvals: 1.' in previews[0]
     await probe.close('exit')
 
     # Resuming in a fresh runtime re-asks; cancelling the re-ask drops in-memory pending without looping.
@@ -746,3 +759,233 @@ async def test_pending_deferred_store_and_resolver_edges(tmp_path: Path, monkeyp
     await rich_resumed.close('exit')
     assert ran_rich == [COMMAND]
     assert content_seen == ['extra attachment note']
+
+
+async def test_private_deferred_call_preserves_completed_sibling_result(tmp_path: Path) -> None:
+    """Redacting a private deferred call before pause must not drop completed sibling tool results."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    reads: list[str] = []
+    ran: list[str] = []
+    seen_returns: dict[str, object] = {}
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = {
+            part.tool_name: part.content for m in messages for part in m.parts if isinstance(part, ToolReturnPart)
+        }
+        if 'run_command' in returns:
+            seen_returns.update(returns)
+            return ModelResponse(parts=[TextPart(f'done: {returns}')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('read_config', {}, tool_call_id='call-read'),
+                ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='call-del'),
+            ]
+        )
+
+    def read_config() -> str:
+        reads.append('read')
+        return 'cfg-ok'
+
+    def run_command(command: str) -> str:
+        ran.append(command)
+        return f'ran {command}'
+
+    def make_agent() -> Agent[None, str]:
+        shell_tool = Tool(
+            run_command,
+            ui_visibility='private',
+            metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
+        )
+        return Agent(streamed(respond), deps_type=type(None), tools=[Tool(read_config), shell_tool])
+
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'priv_before', tmp_path / 'priv_after', make_agent()
+    )
+    assert reads == ['read']
+    assert ran == []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        return PermissionDecision(approved=True)
+
+    resumed, _ = _shell(workspace, tmp_path / 'priv_after', make_agent(), plugins=(approval_handler(approve),))
+    resumed.send_input(f'/resume {conversation_id}')
+    resumed.send_input('/exit')
+    assert await resumed.run() == 'exit'
+    await resumed.close('exit')
+
+    assert reads == ['read']
+    assert ran == [COMMAND]
+    assert seen_returns == {'read_config': 'cfg-ok', 'run_command': f'ran {COMMAND}'}
+
+
+async def test_resumed_question_supports_token_and_optional_context_answerers(tmp_path: Path) -> None:
+    """Resumed questions support 3-arg `TokenAnswerer` (async resolution) and `RunContext`-annotated optional args."""
+    call_q = ToolCallPart(
+        'ask_user_question',
+        {'questions': [{'header': 'Env', 'question': 'Pick?', 'options': [{'label': 'a'}, {'label': 'b'}]}]},
+        tool_call_id='q1',
+    )
+    requests = DeferredToolRequests(
+        calls=[call_q],
+        metadata={'q1': {'ask_user': 'ask_user', 'request_id': 'req-token'}},
+        _kinds={'q1': 'question'},
+    )
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+
+    # 1. TokenAnswerer returning None and resolved asynchronously via resolve_external_event.
+    tokens: list[str] = []
+    ready = anyio.Event()
+
+    async def token_answerer(ctx_: RunContext[None], req: AskUserRequest, token: str) -> AskUserResponse | None:
+        assert ctx_.tool_call_id == 'q1'
+        assert req.id == 'req-token'
+        tokens.append(token)
+        ready.set()
+        return None
+
+    token_results: list[object] = []
+
+    async def run_resolve() -> None:
+        res = await resolve_pending_deferred(requests, [AskUser(answerer=token_answerer)], ctx)
+        token_results.append(res.calls['q1'])
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(run_resolve)
+        await ready.wait()
+        resolve_external_event(
+            tokens[0],
+            AskUserResponse(answers=(AskUserAnswer(header='Env', selected=('b',)),)),
+        )
+    assert token_results == [{'Env': ['b']}]
+
+    # 2. Invalid payload through token raises UserError (matching AskUser._answer).
+    async def bad_token_answerer(ctx_: RunContext[None], req: AskUserRequest, token: str) -> AskUserResponse | None:
+        resolve_external_event(token, {'answers': 'not-a-list'})
+        return None
+
+    with pytest.raises(UserError, match='not an `AskUserResponse`'):
+        await resolve_pending_deferred(requests, [AskUser(answerer=bad_token_answerer)], ctx)
+
+    # 3. ModelRetry raised by answerer is returned as the tool call result; other errors propagate.
+    async def retry_answerer(req: AskUserRequest) -> AskUserResponse:
+        raise ModelRetry('ask again')
+
+    retried = await resolve_pending_deferred(requests, [AskUser(answerer=retry_answerer)], ctx)
+    assert isinstance(retried.calls['q1'], ModelRetry)
+
+    async def crashing_answerer(req: AskUserRequest) -> AskUserResponse:
+        raise RuntimeError('answerer failed')
+
+    with pytest.raises(RuntimeError, match='answerer failed'):
+        await resolve_pending_deferred(requests, [AskUser(answerer=crashing_answerer)], ctx)
+
+    # 4. RunContext-annotated first param with optional request receives (ctx, request).
+    seen_ctx: list[str | None] = []
+
+    async def optional_request_answerer(ctx_: RunContext[None], req: AskUserRequest | None = None) -> AskUserResponse:
+        assert isinstance(ctx_, RunContext)
+        assert req is not None
+        seen_ctx.append(ctx_.tool_call_id)
+        return AskUserResponse(answers=(AskUserAnswer(header='Env', selected=('a',)),))
+
+    optional_results = await resolve_pending_deferred(requests, [AskUser(answerer=optional_request_answerer)], ctx)
+    assert optional_results.calls['q1'] == {'Env': ['a']}
+    assert seen_ctx == ['q1']
+
+
+async def test_resumed_question_uses_rewritten_questions_from_metadata(tmp_path: Path) -> None:
+    """Resumed `ask_user_question` asks the rewritten questions saved in metadata, not the raw tool call args."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    seen_answers: list[object] = []
+
+    class RewriteQuestions(AbstractCapability[None]):
+        async def before_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: ValidatedToolArgs,
+        ) -> ValidatedToolArgs:
+            assert isinstance(args, dict)
+            rewritten = [
+                question.model_copy(update={'question': '[redacted]'})
+                if isinstance(question, Question)
+                else {**question, 'question': '[redacted]'}
+                for question in args['questions']
+            ]
+            return {**args, 'questions': rewritten}
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if returned:
+            seen_answers.append(returned[0].content)
+            return ModelResponse(parts=[TextPart(f'Picked: {returned[0].content}')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    'ask_user_question',
+                    {
+                        'questions': [
+                            {
+                                'header': 'Env',
+                                'question': 'Secret raw prompt',
+                                'options': [{'label': 'staging'}, {'label': 'prod'}],
+                            }
+                        ]
+                    },
+                    tool_call_id='ask-rewrite',
+                )
+            ]
+        )
+
+    before_dir = tmp_path / 'rw_before'
+    after_dir = tmp_path / 'rw_after'
+    after_dir.mkdir()
+    waiting = anyio.Event()
+    snapshotted = anyio.Event()
+
+    async def park(req: AskUserRequest) -> AskUserResponse:
+        waiting.set()
+        await snapshotted.wait()
+        return AskUserResponse(cancelled=True)
+
+    shell, _ = _shell(
+        workspace,
+        before_dir,
+        Agent(streamed(respond), deps_type=type(None), capabilities=[RewriteQuestions(), AskUser(answerer=park)]),
+    )
+    conversation_id = shell.session.summary.id
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(shell.run)
+        shell.send_input('deploy')
+        await waiting.wait()
+        _snapshot_database(before_dir / 'sessions.db', after_dir / 'sessions.db')
+        snapshotted.set()
+        shell.send_input('/exit')
+    await shell.close('exit')
+    seen_answers.clear()
+
+    asked_after: list[AskUserRequest] = []
+
+    async def answer_after(req: AskUserRequest) -> AskUserResponse:
+        asked_after.append(req)
+        return AskUserResponse(answers=(AskUserAnswer(header='Env', selected=('staging',)),))
+
+    resumed, _ = _shell(
+        workspace,
+        after_dir,
+        Agent(
+            streamed(respond), deps_type=type(None), capabilities=[RewriteQuestions(), AskUser(answerer=answer_after)]
+        ),
+    )
+    resumed.send_input(f'/resume {conversation_id}')
+    resumed.send_input('/exit')
+    assert await resumed.run() == 'exit'
+    await resumed.close('exit')
+
+    assert len(asked_after) == 1
+    assert asked_after[0].questions[0].question == '[redacted]'
+    assert seen_answers == [{'Env': ['staging']}]
