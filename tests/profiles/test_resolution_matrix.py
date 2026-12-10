@@ -2733,6 +2733,7 @@ def test_github_copilot_moonshotai_kimi_k3():
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'ignore_streamed_leading_whitespace': True,
             'supports_thinking': True,
+            'needs_sealed_system_blocks': True,
             'openai_chat_supports_max_completion_tokens': True,
         }
     )
@@ -3320,7 +3321,10 @@ def test_ollama_gpt_oss():
 @pytest.mark.parametrize('model_name', ['kimi-k3:cloud', 'kimi-k2-thinking:cloud'])
 def test_ollama_kimi(model_name: str):
     """Kimi ids get the Moonshot family profile, and keep Ollama's `reasoning` thinking field."""
-    assert _normalize(OllamaProvider.model_profile(model_name)) == snapshot(
+    profile = _normalize(OllamaProvider.model_profile(model_name))
+    # Only Kimi K3 seals its system blocks; see `test_moonshotai.py`.
+    assert profile.pop('needs_sealed_system_blocks', False) is model_name.startswith('kimi-k3')
+    assert profile == snapshot(
         {
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'ignore_streamed_leading_whitespace': True,
@@ -3494,6 +3498,7 @@ def test_cerebras_kimi_k3_always_on_reasoning():
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'ignore_streamed_leading_whitespace': True,
             'openai_unsupported_model_settings': ('logit_bias',),
+            'needs_sealed_system_blocks': True,
             'supports_thinking': True,
             'thinking_always_enabled': True,
             'openai_reasoning_efforts': frozenset({'high', 'low', 'max'}),
@@ -3609,7 +3614,10 @@ def test_fireworks_unprofiled():
 )
 def test_fireworks_kimi(model_name: str):
     """Kimi ids get the Moonshot family profile, with Fireworks' `p` spelling read as a version dot."""
-    assert _normalize(FireworksProvider.model_profile(model_name)) == snapshot(
+    profile = _normalize(FireworksProvider.model_profile(model_name))
+    # Only Kimi K3 seals its system blocks; see `test_moonshotai.py`.
+    assert profile.pop('needs_sealed_system_blocks', False) is ('kimi-k3' in model_name)
+    assert profile == snapshot(
         {
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'ignore_streamed_leading_whitespace': True,
@@ -4063,6 +4071,7 @@ def test_openai_compatible_groq_route_keeps_json_mode_unset():
                     'json_schema_transformer': OpenAIJsonSchemaTransformer,
                     'ignore_streamed_leading_whitespace': True,
                     'supports_thinking': True,
+                    'needs_sealed_system_blocks': True,
                     'may_tokenize_special_tokens_in_content': True,
                 }
             ),
@@ -4617,7 +4626,10 @@ def test_vercel_unknown_bare_name():
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize('model_name', ['moonshotai/kimi-k3', 'moonshotai/kimi-k3.1-pro'])
 def test_vercel_moonshotai_kimi(model_name: str):
-    assert _normalize(VercelProvider.model_profile(model_name)) == snapshot(
+    profile = _normalize(VercelProvider.model_profile(model_name))
+    # Only Kimi K3 seals its system blocks, not the unmeasured K3.1 Pro; see `test_moonshotai.py`.
+    assert profile.pop('needs_sealed_system_blocks', False) is (model_name == 'moonshotai/kimi-k3')
+    assert profile == snapshot(
         {
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'ignore_streamed_leading_whitespace': True,
