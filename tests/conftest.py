@@ -597,10 +597,10 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
         'pydantic_ai_harness/_monty_exec.py',
         ('get_session', 'call_monty', '_enter_monty', '_release_monty'),
     ),
-    # `/sandbox local smol` looks for the `smolvm` CLI in the `PATH` directories, a few stats, to say what to install when
-    # the user runs `/sandbox local` or `/sandbox local smol`, or a run reopens its VM.
+    # `/workspace local smol` looks for the `smolvm` CLI in the `PATH` directories, a few stats, to say what to install when
+    # the user runs `/workspace local` or `/workspace local smol`, or a run reopens its VM.
     *((func, 'pydantic_ai_harness/_smolvm_cli.py', 'find_cli') for func in ('os.stat', 'os.access')),
-    # `/sandbox kubernetes` on Windows stats one file, `kubectl.exe` in Pax's working directory, when it asks whether
+    # `/workspace kubernetes` on Windows stats one file, `kubectl.exe` in Pax's working directory, when it asks whether
     # the provider can start, including from the sync open of a resumed conversation's sandbox.
     ('os.stat', 'pydantic_ai_pax/runtime/processes.py', 'working_directory_program'),
     # Capabilities resolve their executables, and clients their package versions, once when they're built.
@@ -811,7 +811,7 @@ BLOCKBUSTER_LIBRARY_SETUP: tuple[tuple[str, str], ...] = (
     # files synchronously (its exec credential plugins run as asyncio subprocesses and stay covered).
     ('k8s_agent_sandbox/async_k8s_helper.py', '_ensure_initialized'),
     # Render's SDK reads its own package metadata for the User-Agent of each client it builds. Pax's
-    # `/sandbox render` builds one in its synchronous `reopen`, which cannot offload it, so that the key
+    # `/workspace render` builds one in its synchronous `reopen`, which cannot offload it, so that the key
     # can come from `/keys`.
     ('render/version.py', 'get_version'),
     # MCP SDK v2 imports `jsonschema` on its first tool-result validation, which happens inside a call
