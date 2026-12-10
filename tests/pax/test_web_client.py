@@ -369,14 +369,13 @@ async def test_unknown_approval_action_does_not_crash_client(tmp_path: Path) -> 
                 )
                 hub = served.web.service.hub
                 hub.send(hub.connected(), payload)
-                received: QuestionAsked | None = None
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                    async for message in messages:
+                    while True:
+                        message = await anext(messages)
                         if isinstance(message, QuestionAsked):
                             received = message
                             break
                     await asked_seen.wait()
-            assert received is not None
             approval = received.questions.approval
             assert approval is not None and approval.action == 'future_action'
             assert await view.wait(timeout=READINESS_WAIT_TIMEOUT) == 'asking'
@@ -458,7 +457,8 @@ async def test_unknown_wire_enum_values_do_not_crash_stream(tmp_path: Path) -> N
                     hub.send(hub.connected(), json.dumps(frame))
                 seen: dict[type[object], object] = {}
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                    async for message in messages:
+                    while True:
+                        message = await anext(messages)
                         seen[type(message)] = message
                         if isinstance(message, TurnEnded):
                             break
