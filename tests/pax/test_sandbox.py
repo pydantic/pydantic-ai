@@ -632,7 +632,7 @@ class TestCommand:
         """`/workspace DIRECTORY` switched directories under `pax --web`: it never reads as a provider now."""
         with pytest.raises(
             ValueError,
-            match=r'^/workspace DIRECTORY is now /cd DIRECTORY; /workspace runs a conversation in a sandbox\.$',
+            match=r'^Under pax --web, /workspace DIRECTORY is now /cd DIRECTORY; /workspace runs a conversation in a sandbox\.$',
         ):
             await load(checkout).commands.execute_async(f'/workspace {path}')
         assert provider.created == []

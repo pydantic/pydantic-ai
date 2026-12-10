@@ -624,7 +624,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             case [first, *_] if _is_directory(first):
                 # `/workspace DIRECTORY` switched directories under `pax --web` before it was `/cd`.
                 raise ValueError(
-                    '/workspace DIRECTORY is now /cd DIRECTORY; /workspace runs a conversation in a sandbox.'
+                    'Under pax --web, /workspace DIRECTORY is now /cd DIRECTORY; /workspace runs a conversation in a sandbox.'
                 )
             case _:
                 raise ValueError(f'Usage: /workspace [{" | ".join(PROVIDERS)} | bubblewrap [on | off] | delete]')
