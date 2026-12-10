@@ -3,6 +3,7 @@
 import os
 from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
+from typing import cast
 
 from anyio import CancelScope, create_task_group, get_cancelled_exc_class, to_thread
 from rich.console import Console
@@ -35,7 +36,8 @@ async def run_web(
     store: SettingsStore,
     project: ProjectSettings,
     console: Console,
-    agent: AbstractAgent[None, object] | None = None,
+    agent: AbstractAgent[object, object] | None = None,
+    deps: object = None,
     resume: str | None = None,
     resume_from: ImportSource | None = None,
     session_id: str | None = None,
@@ -45,13 +47,15 @@ async def run_web(
     restart: WebHandoff | None = None,
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
+    agent_folder: Path | None = None,
 ) -> None:
     """Load the stock plugins and `web`, start the web UI, and run turns the browser enters until Ctrl+C.
 
     `console` gets the transcript as plain text. Nothing saved changes: `web` loads for this launch only, as do
     `launch_plugins`, in every session.
-    `agent`, from `--agent`, replaces the stock agent in every session, which then loads no plugin but `web`,
-    as `pax --agent` loads none.
+    `agent`, from `--agent`, replaces the stock agent in every session, which then loads no plugin but `web`
+    unless `only_plugins` is passed (pass `only_plugins=('web',)` with `launch_plugins` to load `web` and the
+    launched ones, as `pax --web --agent ... -x NAME` does); it runs with `deps`.
     `resume`, `session_id`, and `fork_session` work as for `chat`, except that `resume` needs an ID.
     `only_plugins` loads only those plugins, as for `chat`; name `web` among them.
 
@@ -81,12 +85,16 @@ async def run_web(
         console=console,
         workspace=workspace,
         agent=agent,
+        deps=deps,
         store=store,
         only_plugins=only_plugins,
         launch_plugins=launch_plugins,
+        agent_folder=agent_folder,
     )
     if (notice := undecided_notice(shell.session.trust)) is not None:
         console.print(notice, markup=False)
+    # Sessions opened from the browser name the input they drop here, as no terminal shows them.
+    shell.process.live.shown_console = console
     with open(os.devnull, 'w', encoding='utf-8') as sink:
         # Sessions opened from the browser log nothing: their output would interleave with this one's.
         shell.process.live.build = lambda directory: _web_session(
@@ -97,7 +105,9 @@ async def run_web(
             console=Console(file=sink, force_terminal=False),
             workspace=directory or launched_in,
             agent=agent,
+            deps=deps,
             process=shell.process,
+            agent_folder=agent_folder,
         )
         await _serve_web(
             shell,
@@ -119,20 +129,27 @@ def _web_session(
     project: ProjectSettings,
     console: Console,
     workspace: Path | None,
-    agent: AbstractAgent[None, object] | None,
+    agent: AbstractAgent[object, object] | None,
+    deps: object = None,
     store: SettingsStore | None = None,
-    process: ClaiProcess[None] | None = None,
+    process: ClaiProcess[object] | None = None,
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
-) -> SessionRuntime[None, object]:
+    agent_folder: Path | None = None,
+) -> SessionRuntime[object, object]:
     """A session of `pax --web` in `workspace`: over a new process with `store`, or joining `process`.
 
-    With `agent`, the session runs it with no plugin but `web`; without, a new stock agent with the plugins.
+    With `agent`, the session runs it with `web` (and, when `only_plugins` is set, the allowed and launched
+    plugins); without, a new stock agent with the plugins.
     """
     settings = settings_for(project)
+    load_plugins = agent is None or (
+        process.plugins.only is not None if process is not None else only_plugins is not None
+    )
     shell = create_shell(
-        create_stock_agent() if agent is None else agent,
-        deps=None,
+        # The stock agent runs with `deps=None`, as `--agent` is what passes deps.
+        cast('AbstractAgent[object, object]', create_stock_agent()) if agent is None else agent,
+        deps=deps,
         plugins=(),
         usage_limits=UsageLimits(request_limit=settings.request_limit),
         console=console,
@@ -141,8 +158,9 @@ def _web_session(
         builtin_plugins=() if process is not None else STOCK_PLUGINS if agent is None else DEFAULT_PLUGINS,
         project=project,
         headless=True,
-        load_plugins=agent is None,
+        load_plugins=load_plugins,
         workspace=workspace,
+        agent_folder=agent_folder,
         process=process,
         # Ctrl+C reaches the session Pax started with, which ends Pax; the others are interrupted from the browser.
         signals=process is None,
@@ -164,7 +182,7 @@ def _web_session(
 
 
 async def _serve_web(
-    shell: SessionRuntime[None, object],
+    shell: SessionRuntime[object, object],
     *,
     console: Console,
     resume: str | None,
