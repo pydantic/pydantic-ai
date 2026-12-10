@@ -1038,6 +1038,42 @@ class TestSkillValidation:
             warnings.simplefilter('error')
             await _run(Skills('skills'), tmp_path)
 
+    async def test_oversized_skill_file_is_skipped_before_reading(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'skills', 'good', description='Valid skill.')
+        huge_dir = tmp_path / 'skills' / 'huge'
+        huge_dir.mkdir(parents=True)
+        huge_file = huge_dir / 'SKILL.md'
+        with huge_file.open('wb') as handle:
+            handle.write(b'---\ndescription: Huge.\n---\n\n')
+            handle.truncate(1024 * 1024 + 1)
+
+        class CountingBackend(LocalWorkspaceBackend):
+            def __init__(self, root: Path) -> None:
+                super().__init__(root)
+                self.read_paths: list[str] = []
+
+            async def read_bytes(self, path: str) -> bytes:
+                self.read_paths.append(path)
+                return await super().read_bytes(path)
+
+        backend = CountingBackend(tmp_path)
+        catalog = await Skills('skills').load(backend)
+
+        assert [skill.name for skill in catalog.skills] == ['good']
+        assert [(entry.reason, entry.message) for entry in catalog.skipped] == [
+            ('invalid', IsStr(regex=r'.*huge/SKILL\.md is 1,048,577 bytes, over the 1,048,576-byte limit\.'))
+        ]
+        assert not any(path.endswith('huge/SKILL.md') for path in backend.read_paths)
+
+    async def test_many_blank_lines_after_frontmatter_trim_cleanly(self, tmp_path: Path) -> None:
+        body = '\n' * 100_000 + 'Actual body.' + '\n' * 1_000
+        _write_skill(tmp_path / 'skills', 'spaced', description='Spaced.', body=body)
+
+        catalog = await Skills('skills').load(LocalWorkspaceBackend(tmp_path))
+
+        assert len(catalog.skills) == 1
+        assert catalog.skills[0].body == 'Actual body.'
+
 
 class TestSkillLibraryLayering:
     """Conventional libraries layered the way coding agents use them: project over personal, `.agents` over `.claude`."""

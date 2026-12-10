@@ -8,6 +8,8 @@ from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, get_args
 
+import anyio.lowlevel
+
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ValidatedToolArgs, WrapperCapability
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import InstructionPart, ToolCallPart
@@ -29,6 +31,7 @@ from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
 from pydantic_ai_harness.skills import Skills
+from pydantic_ai_harness.skills._capability import confine_to_working_dir, has_other_for_run_skills
 from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
 from pydantic_ai_harness.sub_agents._tasks import ASK_PARENT_TOOL_NAME
 from pydantic_ai_harness.sub_agents._toolset import CONTROL_TOOL_NAMES, CREATE_AGENT_TOOL_NAME, delegation_depth
@@ -237,25 +240,30 @@ class _SkillsInWorkspace(WrapperCapability[AgentDepsT]):
     yield_to_bound: bool = False
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
-        if not ctx.workspace.attached or (self.yield_to_bound and self._run_binds_other_skills(ctx)):
+        if not ctx.workspace.attached or (self.yield_to_bound and await self._run_binds_other_skills(ctx)):
             return CombinedCapability([])
         return await super().for_run(ctx)
 
-    def _run_binds_other_skills(self, ctx: RunContext[AgentDepsT]) -> bool:
+    async def _run_binds_other_skills(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether the run binds a `Skills` that isn't one of the `Skills` this wraps."""
-        if ctx.root_capability is None:
-            return False
         own: list[AbstractCapability[AgentDepsT]] = []
         self.wrapped.apply(own.append)
-        bound: list[AbstractCapability[AgentDepsT]] = []
-        ctx.root_capability.apply(bound.append)
-        return any(
-            isinstance(capability, Skills) and not any(capability is mine for mine in own) for capability in bound
-        )
+        own_ids = frozenset(id(capability) for capability in own)
+        if ctx.root_capability is not None:
+            bound: list[AbstractCapability[AgentDepsT]] = []
+            ctx.root_capability.apply(bound.append)
+            return any(isinstance(capability, Skills) and id(capability) not in own_ids for capability in bound)
+        # Core leaves `ctx.root_capability` unset when no static workspace was selected before `for_run`
+        # (e.g. a capability function supplied it). Yield so sibling `Skills.for_run` tasks in the same
+        # gather register before deciding whether to step aside.
+        await anyio.lowlevel.checkpoint()
+        return has_other_for_run_skills(ctx, own_ids)
 
 
 def _workspace_skills() -> Skills[AgentDepsT]:
-    return Skills[AgentDepsT](SKILL_FOLDERS, missing_directories='skip', duplicate_names='keep_first')
+    return confine_to_working_dir(
+        Skills[AgentDepsT](SKILL_FOLDERS, missing_directories='skip', duplicate_names='keep_first')
+    )
 
 
 _CapabilityT = TypeVar('_CapabilityT', bound=AbstractCapability[Any])

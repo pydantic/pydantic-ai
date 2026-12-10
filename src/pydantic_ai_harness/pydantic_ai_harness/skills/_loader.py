@@ -242,6 +242,10 @@ class SkillCatalog:
     """
 
 
+_MAX_SKILL_BYTES = 1024 * 1024
+"""Maximum size in bytes of a `SKILL.md` file read during discovery."""
+
+
 def _extract_frontmatter(text: str, source: str) -> tuple[str, str]:
     lines = text.splitlines()
     if not lines or lines[0] != '---':
@@ -252,12 +256,13 @@ def _extract_frontmatter(text: str, source: str) -> tuple[str, str]:
         raise ValueError(f'{source} has unclosed YAML frontmatter.')
 
     frontmatter = '\n'.join(lines[1:closing])
-    body_lines = lines[closing + 1 :]
-    while body_lines and not body_lines[0].strip():
-        body_lines.pop(0)
-    while body_lines and not body_lines[-1].strip():
-        body_lines.pop()
-    body = '\n'.join(body_lines)
+    start = closing + 1
+    end = len(lines)
+    while start < end and not lines[start].strip():
+        start += 1
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    body = '\n'.join(lines[start:end])
     return frontmatter, body
 
 
@@ -310,12 +315,53 @@ async def _is_file(workspace: Workspace, path: str) -> bool:
     return entry is not None and not entry.is_dir
 
 
+async def _is_within(workspace: Workspace, root: str, path: str) -> bool:
+    """Whether `path` resolves inside `root` with every symlink followed."""
+    target = await workspace.realpath(path)
+    paths = workspace.paths
+    norm_root = paths.normcase(root)
+    norm_target = paths.normcase(target)
+    prefix = norm_root.rstrip(paths.sep) + paths.sep
+    if norm_target != norm_root and not norm_target.startswith(prefix):
+        return False
+    # A resolution that stopped at its symlink limit still holds a link, so resolving it again moves it.
+    return paths.normcase(await workspace.realpath(target)) == norm_target
+
+
+def _outside_workspace(path: str) -> SkippedSkill:
+    return SkippedSkill(
+        path=path,
+        reason='invalid',
+        message=f'Skipping {path}: it resolves outside the workspace working directory.',
+    )
+
+
+async def _inspect_skill_file(
+    workspace: Workspace, directory: str, skill_file: str, confined_root: str | None
+) -> tuple[int | None, SkippedSkill | None, bool]:
+    """Return `(size, skipped, found)` for one candidate `SKILL.md`."""
+    try:
+        entry = await stat_or_none(workspace, skill_file)
+    except PermissionError:
+        # Like an invalid `SKILL.md`, a skill the workspace denies reading must not make the others unusable.
+        message = f'Skipping {directory}: it is not readable.'
+        return None, SkippedSkill(path=directory, reason='unreadable', message=message), False
+    if entry is None or entry.is_dir:
+        return None, None, False
+    if confined_root is not None and not await _is_within(workspace, confined_root, skill_file):
+        return None, _outside_workspace(skill_file), False
+    return entry.size, None, True
+
+
 async def _discover_skills(
-    workspace: Workspace, libraries: Sequence[tuple[str, Sequence[FileEntry]]]
-) -> tuple[list[tuple[str, str]], list[SkippedSkill]]:
-    """Each skill package's name and `SKILL.md`, and each skill directory left out because it cannot be read."""
-    discovered: list[tuple[str, str]] = []
-    skipped: list[SkippedSkill] = []
+    workspace: Workspace,
+    libraries: Sequence[tuple[str, Sequence[FileEntry]]],
+    *,
+    confined_root: str | None = None,
+) -> tuple[list[tuple[str, str, int | None]], list[tuple[str, SkippedSkill]]]:
+    """Each skill package's name, `SKILL.md`, and byte size, plus each skipped skill with its directory name."""
+    discovered: list[tuple[str, str, int | None]] = []
+    skipped: list[tuple[str, SkippedSkill]] = []
     for library, children in libraries:
         # Sorted by name so the catalog, and so the instructions, are the same for every run over the same files.
         for child in sorted(children, key=lambda entry: entry.name):
@@ -323,59 +369,98 @@ async def _discover_skills(
                 continue
             directory = posixpath.join(library, child.name)
             skill_file = posixpath.join(directory, 'SKILL.md')
-            try:
-                is_skill = await _is_file(workspace, skill_file)
-            except PermissionError:
-                # Like an invalid `SKILL.md`, a skill the workspace denies reading must not make the others unusable.
-                message = f'Skipping {directory}: it is not readable.'
-                skipped.append(SkippedSkill(path=directory, reason='unreadable', message=message))
-                continue
-            if is_skill:
-                discovered.append((normalize_skill_name(child.name), skill_file))
+            size, skip, found = await _inspect_skill_file(workspace, directory, skill_file, confined_root)
+            if skip is not None:
+                skipped.append((normalize_skill_name(child.name), skip))
+            elif found:
+                discovered.append((normalize_skill_name(child.name), skill_file, size))
     return discovered, skipped
 
 
 async def _libraries(
-    workspace: Workspace, directories: Sequence[str | Path], missing_directories: MissingDirectories
-) -> tuple[list[tuple[str, Sequence[FileEntry]]], list[SkippedSkill]]:
+    workspace: Workspace,
+    directories: Sequence[str | Path],
+    missing_directories: MissingDirectories,
+    *,
+    confine_to_working_dir: bool = False,
+) -> tuple[list[tuple[str, Sequence[FileEntry]]], list[SkippedSkill], str | None]:
     """The configured libraries that exist, in order, each listed once with its entries, and the paths skipped."""
     libraries: list[tuple[str, Sequence[FileEntry]]] = []
     skipped: list[SkippedSkill] = []
     seen: set[str] = set()
+    confined_root: str | None = None
     for configured in directories:
         library = await workspace.resolve(workspace_path(Path(configured)))
         if library in seen:
             continue
         seen.add(library)
-        try:
-            entry, children = await _read_library(workspace, library)
-        except PermissionError:
-            # Permissions can change mid-session, so with 'skip' it must not fail every later run. A shell-backed
-            # workspace raises this only when `stat` is denied; a listing it is denied raises `WorkspaceError`.
-            if missing_directories == 'error':
-                raise
-            message = f'Skipping {library}: it is not readable.'
-            skipped.append(SkippedSkill(path=library, reason='unreadable', message=message))
-            continue
-        if entry is None:
-            if missing_directories == 'skip':
-                continue
-            raise ValueError(f'Skill library directory does not exist in the workspace: {configured}')
+        children, skip, confined_root = await _inspect_library(
+            workspace,
+            configured,
+            library,
+            missing_directories,
+            confine_to_working_dir=confine_to_working_dir,
+            confined_root=confined_root,
+        )
         if children is not None:
             libraries.append((library, children))
-            continue
-        skipped.append(
-            _skip_non_library(configured, library, is_dir=entry.is_dir, missing_directories=missing_directories)
+        elif skip is not None:
+            skipped.append(skip)
+    return libraries, skipped, confined_root
+
+
+async def _inspect_library(
+    workspace: Workspace,
+    configured: str | Path,
+    library: str,
+    missing_directories: MissingDirectories,
+    *,
+    confine_to_working_dir: bool,
+    confined_root: str | None,
+) -> tuple[Sequence[FileEntry] | None, SkippedSkill | None, str | None]:
+    try:
+        entry, children, outside, confined_root = await _read_library(
+            workspace, library, confine_to_working_dir=confine_to_working_dir, confined_root=confined_root
         )
-    return libraries, skipped
+    except PermissionError:
+        # Permissions can change mid-session, so with 'skip' it must not fail every later run. A shell-backed
+        # workspace raises this only when `stat` is denied; a listing it is denied raises `WorkspaceError`.
+        if missing_directories == 'error':
+            raise
+        message = f'Skipping {library}: it is not readable.'
+        return None, SkippedSkill(path=library, reason='unreadable', message=message), confined_root
+    if outside is not None or children is not None:
+        return children, outside, confined_root
+    if entry is None:
+        if missing_directories == 'skip':
+            return None, None, confined_root
+        raise ValueError(f'Skill library directory does not exist in the workspace: {configured}')
+    return (
+        None,
+        _skip_non_library(configured, library, is_dir=entry.is_dir, missing_directories=missing_directories),
+        confined_root,
+    )
 
 
-async def _read_library(workspace: Workspace, library: str) -> tuple[FileEntry | None, Sequence[FileEntry] | None]:
-    """The entry at `library`, and its children when it is a library: a directory without a `SKILL.md` of its own."""
+async def _read_library(
+    workspace: Workspace,
+    library: str,
+    *,
+    confine_to_working_dir: bool,
+    confined_root: str | None,
+) -> tuple[FileEntry | None, Sequence[FileEntry] | None, SkippedSkill | None, str | None]:
+    """The entry at `library`, its children when it is a library, any confinement skip, and the resolved root."""
     entry = await stat_or_none(workspace, library)
-    if entry is None or not entry.is_dir or await _is_file(workspace, posixpath.join(library, 'SKILL.md')):
-        return entry, None
-    return entry, await workspace.list_dir(library)
+    if entry is None or not entry.is_dir:
+        return entry, None, None, confined_root
+    if confine_to_working_dir:
+        if confined_root is None:
+            confined_root = await workspace.realpath(await workspace.working_dir())
+        if not await _is_within(workspace, confined_root, library):
+            return entry, None, _outside_workspace(library), confined_root
+    if await _is_file(workspace, posixpath.join(library, 'SKILL.md')):
+        return entry, None, None, confined_root
+    return entry, await workspace.list_dir(library), None, confined_root
 
 
 def _skip_non_library(
@@ -482,6 +567,7 @@ async def load_skill_libraries(
     missing_directories: MissingDirectories,
     duplicate_names: DuplicateNames,
     unknown_names: UnknownNames,
+    confine_to_working_dir: bool = False,
 ) -> tuple[list[SkillDefinition], list[SkippedSkill]]:
     """Discover immediate child skill packages under configured directories in `workspace`.
 
@@ -490,22 +576,27 @@ async def load_skill_libraries(
     library or skill directory or as a byte-identical `SKILL.md`, counts once. Names are compared
     after parsing, so an invalid `SKILL.md` does not hide a valid one with the same name.
     """
-    libraries, skipped = await _libraries(workspace, directories, missing_directories)
-    discovered, unreadable = await _discover_skills(workspace, libraries)
-    # An unreadable skill directory still names a skill, so selecting it reports it as skipped, not unknown.
-    unreadable_named = [(normalize_skill_name(posixpath.basename(entry.path)), entry) for entry in unreadable]
-    available_names = frozenset(name for name, _ in discovered).union(name for name, _ in unreadable_named)
-    selected_names = _selected_names(
-        available_names, include=include, exclude=exclude, unknown_names=unknown_names, skipped=[*skipped, *unreadable]
+    libraries, skipped, confined_root = await _libraries(
+        workspace, directories, missing_directories, confine_to_working_dir=confine_to_working_dir
     )
-    # Like an invalid `SKILL.md` below, an unreadable skill the user left out stays quiet.
-    skipped.extend(entry for name, entry in unreadable_named if name in selected_names)
+    discovered, skipped_discovered = await _discover_skills(workspace, libraries, confined_root=confined_root)
+    # A skipped skill directory still names a skill, so selecting it reports it as skipped, not unknown.
+    available_names = frozenset(name for name, _, _ in discovered).union(name for name, _ in skipped_discovered)
+    selected_names = _selected_names(
+        available_names,
+        include=include,
+        exclude=exclude,
+        unknown_names=unknown_names,
+        skipped=[*skipped, *(entry for _, entry in skipped_discovered)],
+    )
+    # Like an invalid `SKILL.md` below, a skipped skill the user left out stays quiet.
+    skipped.extend(entry for name, entry in skipped_discovered if name in selected_names)
 
     by_name: dict[str, SkillDefinition] = {}
-    for name, skill_file in discovered:
+    for name, skill_file, size in discovered:
         if name not in selected_names:
             continue
-        skill = await _read_or_skip(workspace, skill_file)
+        skill = await _read_or_skip(workspace, skill_file, size=size)
         if isinstance(skill, SkippedSkill):
             skipped.append(skill)
             continue
@@ -533,20 +624,24 @@ def _selected_names(
     return normalized_include if normalized_include is not None else available_names.difference(normalized_exclude)
 
 
-async def _read_or_skip(workspace: Workspace, skill_file: str) -> SkillDefinition | SkippedSkill:
+async def _read_or_skip(
+    workspace: Workspace, skill_file: str, *, size: int | None = None
+) -> SkillDefinition | SkippedSkill:
     """The skill at `skill_file`, or the entry that leaves it out because it is invalid or cannot be read.
 
     A model-editable skill should not make unrelated valid skills unusable.
     """
     try:
-        return await _read_skill(workspace, skill_file)
+        return await _read_skill(workspace, skill_file, size=size)
     except ValueError as error:
         return SkippedSkill(path=skill_file, reason='invalid', message=f'Skipping {skill_file}: {error}')
     except PermissionError:
         return SkippedSkill(path=skill_file, reason='unreadable', message=f'Skipping {skill_file}: it is not readable.')
 
 
-async def _read_skill(workspace: Workspace, skill_file: str) -> SkillDefinition:
+async def _read_skill(workspace: Workspace, skill_file: str, *, size: int | None = None) -> SkillDefinition:
+    if size is not None and size > _MAX_SKILL_BYTES:
+        raise ValueError(f'{skill_file} is {size:,} bytes, over the {_MAX_SKILL_BYTES:,}-byte limit.')
     try:
         text = await workspace.read_text(skill_file)
     except UnicodeDecodeError as error:
