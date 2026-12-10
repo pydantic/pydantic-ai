@@ -2939,7 +2939,7 @@ async def test_google_timeout(allow_model_requests: None, google_provider: Googl
 
 @pytest.mark.parametrize('model_class', [GoogleModel, GoogleDecisionsModel])
 @pytest.mark.parametrize('timeout,sent', [(0, 0.001), (0.0005, 0.001), (0.001, 0.001), (1.5, 1.5)])
-async def test_google_timeout_below_one_millisecond(
+async def test_google_timeout_sent_to_httpx(
     allow_model_requests: None,
     model_class: type[GoogleModel] | type[GoogleDecisionsModel],
     timeout: float,
@@ -2947,7 +2947,8 @@ async def test_google_timeout_below_one_millisecond(
 ):
     """The SDK takes whole milliseconds and reads `0` as no timeout, so a shorter one is sent as 1 ms.
 
-    Not a VCR test: a recording doesn't hold the timeout httpx is handed.
+    The 1 ms and 1.5 s cases check that those are sent unchanged. Not a VCR test: a recording doesn't hold the
+    timeout httpx is handed, and neither does `request_capture`.
     """
     timeouts: list[dict[str, float | None]] = []
 
