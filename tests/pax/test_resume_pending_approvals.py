@@ -1,6 +1,5 @@
 """Resuming a session interrupted while waiting on an approval or question re-asks and continues."""
 
-import asyncio
 import io
 import json
 import sqlite3
@@ -1208,8 +1207,8 @@ async def test_concurrent_restored_calls_share_one_checkpoint_delete() -> None:
     """
 
     order: list[str] = []
-    delete_started = asyncio.Event()
-    release_delete = asyncio.Event()
+    delete_started = anyio.Event()
+    release_delete = anyio.Event()
 
     async def slow_delete() -> None:
         order.append('delete-start')
@@ -1235,12 +1234,19 @@ async def test_concurrent_restored_calls_share_one_checkpoint_delete() -> None:
             handler=handler,
         )
 
-    first = asyncio.create_task(call_once())
-    second = asyncio.create_task(call_once())
-    await asyncio.wait_for(delete_started.wait(), READINESS_WAIT_TIMEOUT)
-    assert order == ['delete-start']
-    release_delete.set()
-    assert await asyncio.gather(first, second) == ['ok', 'ok']
+    results: list[str] = []
+
+    async def run_once() -> None:
+        results.append(await call_once())
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(run_once)
+        tg.start_soon(run_once)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await delete_started.wait()
+        assert order == ['delete-start']
+        release_delete.set()
+    assert results == ['ok', 'ok']
     assert order == ['delete-start', 'delete-done', 'handler', 'handler']
 
 
