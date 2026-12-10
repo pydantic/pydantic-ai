@@ -1,5 +1,6 @@
 """Load project environment variables before Pax startup consumes them."""
 
+import argparse
 import os
 import runpy
 import subprocess
@@ -129,7 +130,11 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'launcher-config'))
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'launcher-state'))
     monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
-    monkeypatch.setattr(pydantic_ai_pax.cli.cli, '_serve_acp', lambda args, store: None)
+
+    def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None:
+        return None
+
+    monkeypatch.setattr(pydantic_ai_pax.cli.cli, '_serve_acp', serve_acp_stub)
     observed: list[tuple[str | None, str | None, str | None, str | None]] = []
     real_init = SettingsStore.__init__
 
