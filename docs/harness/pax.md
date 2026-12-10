@@ -36,7 +36,7 @@ Pax adds what a terminal session needs around that: the TUI and its plugins, ses
 model and account switching. Two things it does not do by default are worth knowing. **Pax runs the agent's
 actions without asking you first**; [`Permissions`](permissions.md) is the capability that adds an
 approval step when you compose an agent yourself. And Pax works in the directory you started it in until
-you run [`/sandbox`](#sandboxes), which starts a conversation somewhere isolated instead: a micro-VM
+you run [`/workspace`](#sandboxes), which starts a conversation somewhere isolated instead: a micro-VM
 on your own machine with [smol](smol-sandbox.md), or a cloud sandbox with [Modal](modal-sandbox.md).
 
 
@@ -54,12 +54,13 @@ loads that agent on its own without Pax's plugins, unless you name some with `-x
 ## Why Pax
 
 - **Your agent, in a coding terminal.** `pax --agent my_module:agent` runs an agent you wrote,
-  with Pax's sessions and models around it. When it behaves, deploy the same object.
+  with Pax's sessions and models around it; its file and shell tools use the workspace it brings.
+  When it behaves, deploy the same object.
 - **Everything is a plugin, the coding agent included.** Add tools, commands and menus without
   forking anything, or swap any piece out. Sandboxes and workspaces are plugins too.
 - **Any model, any account.** Switch models mid-conversation, sign in to several accounts, and
   let a fallback chain move on to the next model when one fails with an error.
-- **Run it in a sandbox.** `/sandbox` starts a conversation inside a micro-VM on your machine or
+- **Run it in a sandbox.** `/workspace` starts a conversation inside a micro-VM on your machine or
   a hosted sandbox, with the same file and shell tools either way.
 - **Fewer model turns with code mode.** The model calls many tools from one Python snippet
   instead of one per turn, and Pax runs each statement as the model writes it. Turn on
@@ -107,7 +108,7 @@ a little longer installing so the first start is quicker; `/update now` always i
 Pax comes with the OpenAI, Anthropic, and Google SDKs. Every other model provider has a Pax
 extra of the same name as its `pydantic-ai-slim` extra, such as `bedrock`, `groq`, or `typesafe`
 (TypeSafe's Jev), and `/model` tells you which one when you pick the model. `all` installs every
-provider and every `/sandbox` provider but `local`:
+provider and every `/workspace` provider but `local`:
 
 ```bash
 uv tool install 'pydantic-ai-pax[groq]'
@@ -274,7 +275,7 @@ remember-my-choice option. It never approves tools: approvals require explicitly
 ### Run a shell command: `!`
 
 Start a line with `!` to run it as a shell command, without asking the model. The command and
-its output are saved, so the model sees them on your next prompt. In a `/sandbox` conversation it runs in
+its output are saved, so the model sees them on your next prompt. In a `/workspace` conversation it runs in
 the sandbox. Use `!!` for interactive programs, such as `!!python`, to give them the whole terminal.
 
 ![Running git log and the project's CLI with !](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/shell.png)
@@ -382,19 +383,19 @@ and the session to resume if you want to continue it.
 
 ## Sandboxes
 
-By default Pax works in the directory you started it in, as you. `/sandbox` starts a new
+By default Pax works in the directory you started it in, as you. `/workspace` starts a new
 conversation somewhere else instead: a micro-VM on your own machine, with [smol](smol-sandbox.md) or [BoxLite](boxlite-sandbox.md), or
 a hosted sandbox with [E2B](e2b-sandbox.md), [boxd](boxd-sandbox.md), [Daytona](daytona-sandbox.md), [OpenSandbox](opensandbox-sandbox.md), [Modal](modal-sandbox.md), [Render](render-sandbox.md), [Sprites](sprites-sandbox.md) or [Kubernetes](kubernetes-sandbox.md). The file and shell tools are the same either way, and `!`
 runs your command inside the sandbox rather than on your machine.
 
-The sandbox stands in for the launch directory for that conversation, and `/sandbox delete`
+The sandbox stands in for the launch directory for that conversation, and `/workspace delete`
 removes it when you are done. A conversation stays in the sandbox its first turn ran in, and
 forked, resumed and background copies open that same sandbox.
 
-The sandbox's files take the folder trust of the folder you ran `/sandbox` from: in an untrusted
+The sandbox's files take the folder trust of the folder you ran `/workspace` from: in an untrusted
 folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
 its agent folders are not loaded, as they would not be on this machine. Once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the rest of that
-conversation, including resumes and forks; `/trust no` lowers it, and a new `/sandbox` picks up the new decision.
+conversation, including resumes and forks; `/trust no` lowers it, and a new `/workspace` picks up the new decision.
 
 The sandbox gets your branch, its unpushed commits and your uncommitted changes, untracked files
 included. Your own checkout is not changed: the uncommitted files go into a commit made with a
@@ -411,10 +412,10 @@ If your origin is not on GitHub, pushing from the sandbox needs credentials the 
 have. For what a sandboxed workspace can and cannot reach, and for
 running your own agent the same way, see [the workspace docs](../workspace.md#run-it-in-a-sandbox).
 
-On Linux, `/sandbox bubblewrap` is the lighter option: it keeps your conversations where they are and
+On Linux, `/workspace bubblewrap` is the lighter option: it keeps your conversations where they are and
 runs the agent's commands and file tools in a [bubblewrap](bubblewrap-sandbox.md) wrapper around the folder,
 where they can write only inside it. It needs the `bwrap` command, and is best effort, not a security
-boundary: commands still run as you, can read your files, and share your network. `/sandbox bubblewrap off`
+boundary: commands still run as you, can read your files, and share your network. `/workspace bubblewrap off`
 turns it off. In `/permissions auto`, the status row says `auto mode (no sandbox)` while neither is in place.
 
 ## Models and accounts

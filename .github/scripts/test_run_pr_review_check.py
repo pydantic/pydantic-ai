@@ -37,7 +37,10 @@ from douwebot_opencode_run import (
     AnswerInvalid,
     AnswerRejected,
     Provider,
+    run_opencode,
+    run_vibe,
     run_with_fallback,
+    step_tokens,
 )
 from pr_review_checks import AREA_LABELER, CHECKS, GENERAL, ReviewCheck, changed_files, select
 from review_areas import AREAS
@@ -46,9 +49,6 @@ from run_pr_review_check import (
     build_prompt,
     check_result,
     report_privately,
-    run_opencode,
-    run_vibe,
-    step_tokens,
     strip_instructions,
     write_context,
 )
@@ -319,7 +319,7 @@ def expire_budget(monkeypatch: pytest.MonkeyPatch) -> list[float]:
         def cancel(self) -> None:
             pass
 
-    monkeypatch.setattr(run_pr_review_check.threading, 'Timer', ImmediateTimer)
+    monkeypatch.setattr(douwebot_opencode_run.threading, 'Timer', ImmediateTimer)
     return budgets
 
 
@@ -542,9 +542,27 @@ def _runs_of(review: dict[str, object], runs: list[dict[str, object]]) -> list[d
 
 
 def _run(
-    provider: Provider, attempt: int, failure: Mapping[str, object], *, steps: int, tokens: int
+    provider: Provider,
+    attempt: int,
+    failure: Mapping[str, object],
+    *,
+    steps: int,
+    tokens: int,
+    input_tokens: int | None = None,
+    output_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    reasoning_tokens: int = 0,
 ) -> dict[str, object]:
     """The attributes of a run's span; `failure` names how its process failed, without the attribute prefix."""
+    if input_tokens is None:
+        # `_step(10)` emits 10 input, 1 output and 10 cache-read (total 21); `vibe_export` emits 10/5/20 (total 35).
+        if tokens == 21:
+            input_tokens, output_tokens, cache_read_tokens = 10, 1, 10
+        elif provider.cli == 'vibe' and tokens in (35, 70):
+            factor = tokens // 35
+            input_tokens, output_tokens, cache_read_tokens = 10 * factor, 5 * factor, 20 * factor
+        else:
+            input_tokens = tokens
     return {
         **REVIEW_ATTRIBUTES,
         'github.job': 'review',
@@ -554,6 +572,10 @@ def _run(
         'opencode_fallback.model': provider.model,
         'opencode_fallback.steps': str(steps),
         'opencode_fallback.tokens': str(tokens),
+        'opencode_fallback.input_tokens': str(input_tokens),
+        'opencode_fallback.output_tokens': str(output_tokens),
+        'opencode_fallback.cache_read_tokens': str(cache_read_tokens),
+        'opencode_fallback.reasoning_tokens': str(reasoning_tokens),
         **{f'opencode_fallback.{key}': value for key, value in failure.items()},
     }
 
@@ -1175,7 +1197,7 @@ def test_correction_turn_stopped_at_its_time_budget_ends_the_review_incomplete(
     Its run served, so its span marks the turn without marking the run rejected.
     """
     _fake_opencode(tmp_path, monkeypatch, _correcting_go(tmp_path, _in_session('ses_review', 'Still reading.', 7), []))
-    review = run_pr_review_check.run_opencode
+    review = douwebot_opencode_run.run_opencode
 
     def stopped_turn(
         command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
@@ -1185,7 +1207,7 @@ def test_correction_turn_stopped_at_its_time_budget_ends_the_review_incomplete(
             return Usage(stopped=True)
         return review(command, prompt, cwd=cwd, env=env, log=log, seconds=seconds)
 
-    monkeypatch.setattr(run_pr_review_check, 'run_opencode', stopped_turn)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', stopped_turn)
     monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
     run_pr_review_check.main()
     assert (
@@ -1267,7 +1289,7 @@ def test_cancelled_review_exports_its_span(
         os.kill(os.getpid(), signum)
         raise AssertionError(f'{signum.name} did not interrupt the review')
 
-    monkeypatch.setattr(run_pr_review_check, 'run_opencode', cancelled)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', cancelled)
     with pytest.raises(KeyboardInterrupt):
         run_pr_review_check.main()
     run, span = exported
