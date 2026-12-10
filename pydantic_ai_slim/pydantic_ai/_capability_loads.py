@@ -113,6 +113,14 @@ def deferred_capability_ids(ctx: RunContext[AgentDepsT]) -> set[str] | None:
     return {capability_id for capability_id, capability in capabilities.items() if capability.defer_loading}
 
 
+def latest_compaction_index(messages: Sequence[ModelMessage]) -> int | None:
+    """The index of the latest message holding a `CompactionPart`, or `None` when none does."""
+    for index in range(len(messages) - 1, -1, -1):
+        if any(isinstance(part, CompactionPart) for part in messages[index].parts):
+            return index
+    return None
+
+
 def _insert_index(compacted: Sequence[ModelMessage], kept_from: int) -> int:
     """Where records go so they are inside the post-compaction window, without splitting a tool call from its result.
 
@@ -126,13 +134,12 @@ def _insert_index(compacted: Sequence[ModelMessage], kept_from: int) -> int:
     boundary here like a summary does.
     """
     last = len(compacted) - 1
-    for index in range(last, -1, -1):
-        if any(isinstance(part, CompactionPart) for part in compacted[index].parts):
-            after = index + 1
-            if isinstance(compacted[index], ModelResponse):
-                while after < last and isinstance(compacted[after], ModelRequest):
-                    after += 1
-            return after
+    if (index := latest_compaction_index(compacted)) is not None:
+        after = index + 1
+        if isinstance(compacted[index], ModelResponse):
+            while after < last and isinstance(compacted[after], ModelRequest):
+                after += 1
+        return after
     leading = next((i for i, message in enumerate(compacted) if isinstance(message, ModelResponse)), len(compacted))
     return min(leading, kept_from, last)
 

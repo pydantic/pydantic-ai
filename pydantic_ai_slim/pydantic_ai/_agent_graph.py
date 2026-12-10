@@ -108,7 +108,12 @@ from . import (
 )
 from ._appended_messages import AppendedMessages
 from ._cancel import RunCancellation
-from ._capability_loads import deferred_capability_ids, keep_loaded_state, keep_lowered_instructions
+from ._capability_loads import (
+    deferred_capability_ids,
+    keep_loaded_state,
+    keep_lowered_instructions,
+    latest_compaction_index,
+)
 from ._capability_parts import has_capability_parts
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
@@ -6704,14 +6709,7 @@ def _keep_loaded_state_across_response_compaction(
     right after a `CapabilityLoadDeltaPart` would pass for what that load revealed.
     """
     history = ctx.state.message_history
-    index = next(
-        (
-            index
-            for index in reversed(range(len(history)))
-            if any(isinstance(part, _messages.CompactionPart) for part in history[index].parts)
-        ),
-        None,
-    )
+    index = latest_compaction_index(history)
     # Only a response a run committed, which has its `run_id`: a history assembled by hand keeps what it records.
     if index is None or not isinstance(response := history[index], _messages.ModelResponse) or response.run_id is None:
         return delivered

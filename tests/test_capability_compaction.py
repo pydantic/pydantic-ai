@@ -3162,7 +3162,8 @@ async def test_records_from_the_hook_path_are_not_repeated():
     def native(request: CompactionRequest) -> CompactionResult:
         part = CompactionPart(provider_name='openai', provider_details={'encrypted_content': 'gAAA'})
         return CompactionResult(
-            messages=[ModelResponse(parts=[part], provider_name='openai'), *request.messages[-3:]],
+            # With the `run_id` of a response a run committed, so the restore looks at it too.
+            messages=[ModelResponse(parts=[part], provider_name='openai', run_id='earlier'), *request.messages[-3:]],
             part=part,
             handler='native',
             kept_from=1,
