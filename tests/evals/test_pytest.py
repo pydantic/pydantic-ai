@@ -412,13 +412,29 @@ def test_eval_mark_passes_evaluate_kwargs(pytester: pytest.Pytester) -> None:
     result.stdout.fnmatch_lines(['*Evaluation Summary: custom*', '*basic [[]1/2]*', '*basic [[]2/2]*'])
 
 
-def test_eval_mark_allows_failures_when_flag_disabled(pytester: pytest.Pytester) -> None:
+@pytest.mark.parametrize(
+    'marker_arguments',
+    [
+        'no_evaluators, require_assertions=False',
+        'dataset, fail_on_task_failures=False, require_assertions=False, task_factory=True',
+        'raising, fail_on_evaluator_failures=False',
+        'raising_report, fail_on_report_evaluator_failures=False',
+    ],
+)
+def test_eval_mark_allows_failures_when_flag_disabled(pytester: pytest.Pytester, marker_arguments: str) -> None:
+    task_factory = 'task_factory=True' in marker_arguments
+    test = (
+        'def test_uppercase():\n    def task(text: str) -> str:\n        raise ValueError\n\n    return task'
+        if task_factory
+        else 'def test_uppercase(text: str) -> str:\n    return text.upper()'
+    )
     pytester.makepyfile(
         _with_dataset(
             """
             from dataclasses import dataclass
 
             from pydantic_evals.evaluators import Evaluator
+            from pydantic_evals.evaluators.report_evaluator import ReportEvaluator
 
 
             @dataclass
@@ -427,15 +443,48 @@ def test_eval_mark_allows_failures_when_flag_disabled(pytester: pytest.Pytester)
                     raise RuntimeError('evaluator boom')
 
 
-            raising = Dataset(
-                name='raising',
-                cases=[Case(name='basic', inputs='hello', expected_output='HELLO')],
-                evaluators=[EqualsExpected(), Raising()],
+            @dataclass
+            class RaisingReport(ReportEvaluator):
+                def evaluate(self, ctx):
+                    raise RuntimeError('report evaluator boom')
+
+
+            cases = [Case(name='basic', inputs='hello', expected_output='HELLO')]
+            no_evaluators = Dataset(name='no-evaluators', cases=cases)
+            raising = Dataset(name='raising', cases=cases, evaluators=[EqualsExpected(), Raising()])
+            raising_report = Dataset(
+                name='raising-report', cases=cases, evaluators=[EqualsExpected()], report_evaluators=[RaisingReport()]
             )
+            """
+        )
+        + f'\n\n@pytest.mark.eval({marker_arguments})\n{test}\n'
+    )
+
+    result = _run(pytester)
+
+    result.assert_outcomes(passed=1)
 
 
-            @pytest.mark.eval(raising, fail_on_evaluator_failures=False)
-            async def test_uppercase(text: str) -> str:
+def test_eval_mark_failure_omits_reasons_when_disabled(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            """
+            from dataclasses import dataclass
+
+            from pydantic_evals.evaluators import EvaluationReason, Evaluator
+
+
+            @dataclass
+            class FailWithReason(Evaluator):
+                def evaluate(self, ctx):
+                    return EvaluationReason(value=False, reason='because reasons')
+
+
+            reasoned = Dataset(name='reasoned', cases=[Case(name='basic', inputs='hello')], evaluators=[FailWithReason()])
+
+
+            @pytest.mark.eval(reasoned, include_reasons=False)
+            def test_uppercase(text: str) -> str:
                 return text.upper()
             """
         )
@@ -443,7 +492,9 @@ def test_eval_mark_allows_failures_when_flag_disabled(pytester: pytest.Pytester)
 
     result = _run(pytester)
 
-    result.assert_outcomes(passed=1)
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(['*basic: FailWithReason*'])
+    assert 'because reasons' not in result.stdout.str()
 
 
 def test_eval_report_failures_mode_shows_reports_failing_report_check(pytester: pytest.Pytester) -> None:

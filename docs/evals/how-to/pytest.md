@@ -162,7 +162,10 @@ By default every assertion must pass, and a run whose evaluators produce no asse
 `require_assertions=False` to let such a run pass: without assertions there's no pass rate to check.
 These criteria are the ones [`assert_passed()`][pydantic_evals.reporting.EvaluationReport.assert_passed] takes:
 `min_assertion_pass_rate`, `require_assertions` and the `fail_on_*` arguments, which control whether task, evaluator and
-report evaluator failures fail the test. The `include_*` arguments control what the report shows.
+report evaluator failures fail the test.
+
+The marker also controls what the report shows. `include_output`, `include_expected_output` and `include_reasons`
+default to `True`; `include_input`, `include_metadata` and `include_error_stacktrace` default to `False`.
 
 Every [`Dataset.evaluate()`][pydantic_evals.dataset.Dataset.evaluate] keyword argument except the task can be passed
 through the marker, such as `max_concurrency`, `repeat`, `retry_task` and `task_timeout`. The assertion pass rate
@@ -177,7 +180,8 @@ pytest --pydantic-evals-report=none     # disable terminal-summary eval reports
 ```
 
 Use `report_check` for project-specific checks that need the full
-[`EvaluationReport`][pydantic_evals.reporting.EvaluationReport]:
+[`EvaluationReport`][pydantic_evals.reporting.EvaluationReport]. It's called once the other
+criteria pass, and fails the test by raising:
 
 ```python
 import pytest

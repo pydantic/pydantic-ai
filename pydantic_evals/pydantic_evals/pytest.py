@@ -221,22 +221,35 @@ def _evaluate(
 
     report = config.dataset.evaluate_sync(task, **config.evaluate_kwargs)
     test_config = config.test_config
+    rendered = report.render(
+        width=120,
+        include_input=test_config.include_input,
+        include_metadata=test_config.include_metadata,
+        include_output=test_config.include_output,
+        include_expected_output=test_config.include_expected_output,
+        include_reasons=test_config.include_reasons,
+        include_error_stacktrace=test_config.include_error_stacktrace,
+    )
     pyfuncitem.stash[_ITEM_SUMMARY_KEY] = _EvalReportSummary(
         dataset_name=config.dataset.name,
-        rendered=report.render(
-            width=120,
-            include_input=test_config.include_input,
-            include_metadata=test_config.include_metadata,
-            include_output=test_config.include_output,
-            include_expected_output=test_config.include_expected_output,
-            include_reasons=test_config.include_reasons,
-            include_error_stacktrace=test_config.include_error_stacktrace,
-        ),
+        rendered=rendered,
         logfire_url=_logfire_eval_url(report),
     )
-    # The terminal summary shows a failed eval test's report unless it's turned off, so the failure message needn't.
-    in_summary = pyfuncitem.config.getoption(_EVAL_REPORT_OPTION) != 'none'
-    _assert_report_passes(report, config.test_config, include_report=not in_summary)
+    try:
+        report.assert_passed(
+            min_assertion_pass_rate=test_config.min_assertion_pass_rate,
+            require_assertions=test_config.require_assertions,
+            fail_on_task_failures=test_config.fail_on_task_failures,
+            fail_on_evaluator_failures=test_config.fail_on_evaluator_failures,
+            fail_on_report_evaluator_failures=test_config.fail_on_report_evaluator_failures,
+            include_reasons=test_config.include_reasons,
+        )
+    except AssertionError as e:
+        # The terminal summary shows a failed eval test's report unless it's turned off, so the message needn't.
+        in_summary = pyfuncitem.config.getoption(_EVAL_REPORT_OPTION) != 'none'
+        pytest.fail(str(e) if in_summary else f'{e}\n\n{rendered}', pytrace=False)
+    if test_config.report_check is not None:
+        test_config.report_check(report)
 
 
 @pytest.hookimpl(wrapper=True)
@@ -305,36 +318,6 @@ def _call_task_factory(factory: Callable[..., Any], fixtures: dict[str, Any]) ->
     if not callable(task):
         raise TypeError('A `pytest.mark.eval(..., task_factory=True)` test must return the task callable.')
     return task
-
-
-def _assert_report_passes(
-    report: EvaluationReport[InputsT, OutputT, MetadataT], config: _EvaluationTestConfig, *, include_report: bool = True
-) -> None:
-    try:
-        report.assert_passed(
-            min_assertion_pass_rate=config.min_assertion_pass_rate,
-            require_assertions=config.require_assertions,
-            fail_on_task_failures=config.fail_on_task_failures,
-            fail_on_evaluator_failures=config.fail_on_evaluator_failures,
-            fail_on_report_evaluator_failures=config.fail_on_report_evaluator_failures,
-            include_reasons=config.include_reasons,
-        )
-    except AssertionError as e:
-        message = str(e)
-        if include_report:
-            rendered = report.render(
-                width=120,
-                include_input=config.include_input,
-                include_metadata=config.include_metadata,
-                include_output=config.include_output,
-                include_expected_output=config.include_expected_output,
-                include_reasons=config.include_reasons,
-                include_error_stacktrace=config.include_error_stacktrace,
-            )
-            message = f'{message}\n\n{rendered}'
-        pytest.fail(message, pytrace=False)
-    if config.report_check is not None:
-        config.report_check(report)
 
 
 def _get_eval_mark(obj: object) -> pytest.Mark | None:
