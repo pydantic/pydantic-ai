@@ -1006,4 +1006,5 @@ async def test_holding_a_deferred_groups_sources_back_reads_the_active_capabilit
         await agent.run('Hi')
         return len(reads)
 
-    assert await reads_with(1) == await reads_with(8)
+    # Read at all, and as often for one member as for eight: other callers read it too, so the count isn't 1.
+    assert 0 < await reads_with(1) == await reads_with(8)
