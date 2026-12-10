@@ -464,11 +464,6 @@ class _ProjectSkills(WrapperCapability[DepsT]):
             return CombinedCapability([])
 
 
-async def _repository(directory: Path) -> tuple[Path, ...]:
-    """`directory`, resolved, then its parents up to the git root."""
-    return tuple(await anyio.to_thread.run_sync(repository_directories, directory))
-
-
 class CoderPlugin(Plugin[CoderSettings, DepsT]):
     """Harness `Coder` and `Skills`, a `/command` per skill, and a field editor for the preferences."""
 
@@ -510,7 +505,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if not self.settings.skill_folders or not supports_local_workspace():
             return
         directory = self.host.workspace
-        self._skills_repository = await _repository(directory)
+        self._skills_repository = await self._repository(directory)
         libraries = await self._skill_libraries(self._skills_repository)
         self._skill_workspace = LocalWorkspaceBackend(directory)
         listed = Skills[DepsT](libraries, missing_directories='skip', duplicate_names='keep_first')
@@ -526,6 +521,11 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         # Only skipped skills are reported. Fields such as `allowed-tools` belong to other clients that share
         # the skill folders, so naming them at every launch would be a warning nobody can act on.
         self._skill_notices = tuple(skipped.message for skipped in catalog.skipped)
+
+    @staticmethod
+    async def _repository(directory: Path) -> tuple[Path, ...]:
+        """`directory`, resolved, then its parents up to the git root."""
+        return tuple(await anyio.to_thread.run_sync(repository_directories, directory))
 
     async def _skill_libraries(self, directories: Sequence[Path]) -> list[str]:
         """`skill_folders` for a directory and its parents up to the git root; the directory itself stays relative."""
@@ -552,7 +552,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         The git root is found again each run, as launching Pax there would. The run's workspace gives each skill
         file its authority, as for the session's own folder.
         """
-        directories = await _repository(directory)
+        directories = await self._repository(directory)
         if directories == self._skills_repository:
             return self._skills
         return self._model_skills(await self._skill_libraries(directories))

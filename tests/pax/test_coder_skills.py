@@ -351,7 +351,7 @@ class TestSkillFoldersAboveTheLaunchDirectory:
         assert [command.name for command in collect(plugin).commands] == ['release']
 
     async def test_a_run_elsewhere_reads_its_own_repositorys_skills(self, tmp_path: Path, project: Path) -> None:
-        """A run in another directory, such as an ACP session's, walks up to its own git root, not the launch one's."""
+        """A run whose local workspace is elsewhere, an ACP session's or a supplied agent's, walks up to its own git root."""
         (project / '.git').mkdir()
         write_skill(project / '.agents' / 'skills', 'launch', description='Launch repo.')
         other = tmp_path / 'other'
@@ -611,6 +611,7 @@ class TestSkillCatalog:
         monkeypatch.setattr(Skills, 'for_run', fail_in_broken)
         loaded, output = await load_coder()
 
+        assert bound_types(loaded)[:2] == [Coder, WarnOnCacheBusts]
         assert output.getvalue().startswith('Skills are off: [Errno 13] Permission denied')
         assert list(loaded.commands) == []
         seen = await run_once(loaded, project)
