@@ -24,7 +24,6 @@ from pydantic_ai.workspaces import ReadOnlyWorkspace, Workspace, WorkspaceReadOn
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
-from pydantic_ai_harness.daytona_sandbox._backend import _LIFECYCLE_TIMEOUT  # pyright: ignore[reportPrivateUsage]
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._recording_durability import TokenDrawingDurability
@@ -461,7 +460,8 @@ async def test_a_retry_starts_the_sandbox_daytona_stopped_since_the_crash(
 
     assert await _retry(agent) == WorkspaceRef(provider='daytona', id=sandbox.id)
     assert fake_daytona.sandboxes == [sandbox]
-    assert sandbox.start_calls == [_LIFECYCLE_TIMEOUT]
+    # Started once, with the backend's lifecycle timeout.
+    assert sandbox.start_calls == [60.0]
     assert sandbox.state == daytona.SandboxState.STARTED
 
 
