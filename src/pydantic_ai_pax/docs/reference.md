@@ -1177,6 +1177,11 @@ versions before this setting ignore it and send to the provider's default endpoi
 if you depend on a gateway, also set the provider's environment variable or don't
 downgrade.
 
+In `/model settings`, choose **API Key** to select a saved key, or choose **Add API key...**
+to name and enter a new one through the masked editor. The new key is saved in `/keys`
+and selected for this model. Esc at any prompt keeps the current selection. Reset the
+row to return to the default credential.
+
 Set `api_key` to the name of a `/keys` entry for a model to use that key instead of
 the provider's environment variable. Only the name is saved; the key stays in `/keys`
 and is read each time the model is built, so deleting or renaming the key in `/keys`

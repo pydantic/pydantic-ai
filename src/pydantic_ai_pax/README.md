@@ -491,6 +491,10 @@ Variables already set in your shell win. In a folder you do not trust, start Pax
 
 Shell commands the agent runs do not see your provider API keys.
 
+In `/model settings`, choose **API Key** to select a saved key or **Add API key...**
+to name and enter a new one. Creating a key selects it for that model. Press
+<kbd>Esc</kbd> to keep the current choice, or reset the row to use the default credential.
+
 `/keys` keeps named API keys in an encrypted store. vLLM and OpenRouter connections,
 `/login PROVIDER@PROFILE`, a model's `api_key` in `/model settings`, and plugins such as
 Linear and Notion can use a saved key by name, so you change it in one place. The names are labels: Pax does not set them as
