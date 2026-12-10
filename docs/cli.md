@@ -15,6 +15,33 @@ servers from a configuration file, running a custom agent, and reusing message h
     [`Agent.to_cli()`](#custom-agents), which opens Pax when it is installed, and [`Agent.to_web()`](web.md) are not
     deprecated.
 
+## Moving to Pax {#moving-to-pax}
+
+`clai` and `clai web` are removed in Pydantic AI v3. Each flag and command, and its Pax equivalent:
+
+| `clai` | Pax |
+|--------|-----|
+| `prompt` | `pax "..."` or `pax -p "..."`; `pax -p -` reads stdin |
+| `-m`, `--model` | `pax -m provider:model`, or `/model` in a session |
+| `-a`, `--agent` | `pax --agent module:variable`, or an [agent spec](agent-spec.md) file |
+| `-t`, `--code-theme` | `/theme` |
+| `--no-stream` | Not supported: Pax streams every turn; for scripting, `pax -p` prints only the answer |
+| `--mcp-config` | Not supported: add servers with `/mcp`, or put them in a repository's `.mcp.json` or `.pax/mcp_servers.json` |
+| `-l`, `--list-models` | Not supported: `/model add` lists each provider's models |
+| `--version` | `pax --version` |
+| `/exit` | `/exit` |
+| `/markdown` | Not supported |
+| `/multiline` | <kbd>Ctrl</kbd>+<kbd>J</kbd> inserts a newline at any time |
+| `/cp` | Not supported yet: select the text to copy it |
+| `/usage` | `/usage`, a table per turn |
+| `/usage --json` | Not supported |
+| `clai web --agent` | `pax --agent module:variable --web` |
+| `clai web --port` | `pax --web --port` |
+| `clai web -m` | `pax -m provider:model --web` (one model) |
+| `clai web --host` | The `web.host` setting (one address) |
+| `clai web -t`, `-i`, repeated `-m`, `--html-source`, `--allowed-host` | Not supported |
+| `Agent.to_cli()` `prog_name`, `message_history`, `model`, `model_settings` | Not supported: they keep running `clai`, and are removed with it in v3 |
+
 ## Installation
 
 You can run the `clai` using [`uvx`](https://docs.astral.sh/uv/guides/tools/):
