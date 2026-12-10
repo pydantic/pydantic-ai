@@ -986,8 +986,8 @@ class TestSpritesSandbox:
         monkeypatch.setattr(WSCommand, 'wait', observed_wait)
         transport.exec_latency = 0.5
 
-        # The deadline is compared rather than raced: a short `timeout` would also bound how fast the runner
-        # runs the command's subprocess.
+        # The deadline is compared rather than raced: a short `timeout` would also bound the fake exec socket's
+        # local subprocess.
         assert (await backend.run(['echo', 'ok'], timeout=60)).stdout == 'ok\n'
         # The 60 s count from when the socket opened, so the handshake used none of them.
         assert connected_at[0] + 60 <= deadlines[0] <= anyio.current_time() + 60
