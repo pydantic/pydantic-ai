@@ -2,7 +2,7 @@
 
 import io
 import re
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -345,7 +345,7 @@ class MarkdownBlock(io.StringIO):
         vars(block).setdefault('_revision', 0)
         vars(block).setdefault('_extra_chars', 0)
         # Blocks from before a reload have no wrap flags, so render their rows again.
-        block._rows, block._continued = ((), ()), ()
+        block.drop_rows()
         return block
 
     def extend(self, markdown: str) -> None:
@@ -408,8 +408,12 @@ class MarkdownBlock(io.StringIO):
         self._resized_while_streaming = False
         self.expanded = None
         self._extra_chars = 0
-        self._rows, self._continued = ((), ()), ()
+        self.drop_rows()
         self.changed()
+
+    def drop_rows(self) -> None:
+        """Drop cached rows and wrap flags; the next read renders them again."""
+        self._rows, self._continued = ((), ()), ()
 
     def _lines(self, *, width: int) -> list[_Line]:
         key = (width, theme.name())
@@ -479,6 +483,8 @@ class TranscriptBuffer:
         """Whether blocks with an expanded rendering show it; see `toggle_details`."""
         self._chars = 0
         self._lines = 0
+        self._row_cache: OrderedDict[MarkdownBlock, int] = OrderedDict()
+        self._cached_rows = 0
         self.changed: Callable[[], None] = _ignore
         """Asks for a frame once a Markdown part changes; the surface showing the transcript sets it."""
         self._pending = ''
@@ -511,6 +517,8 @@ class TranscriptBuffer:
         vars(transcript).setdefault('_pending_theme', theme.name())
         vars(transcript).setdefault('details', False)
         vars(transcript).setdefault('changed', _ignore)
+        transcript._row_cache = OrderedDict()
+        transcript._cached_rows = 0
         for index, item in enumerate(transcript._items):
             # StringIO is a stable dependency type across Pax reloads.
             if isinstance(item, io.StringIO):
@@ -536,9 +544,29 @@ class TranscriptBuffer:
         self._lines += sign * size[1]
         while self._lines > self.max_lines or self._chars > self.max_chars:
             self._first += 1
-            dropped = _size(self._items.popleft())
+            item = self._items.popleft()
+            self._evict_cache(item)
+            dropped = _size(item)
             self._chars -= dropped[0]
             self._lines -= dropped[1]
+
+    def _cache_rows(self, block: MarkdownBlock, count: int) -> None:
+        self._cached_rows -= self._row_cache.pop(block, 0)
+        if count > self.max_lines:
+            block.drop_rows()
+            return
+        if count > 0:
+            self._row_cache[block] = count
+            self._cached_rows += count
+        while self._cached_rows > self.max_lines:
+            evicted, evicted_count = self._row_cache.popitem(last=False)
+            self._cached_rows -= evicted_count
+            evicted.drop_rows()
+
+    def _evict_cache(self, item: _Item) -> None:
+        if isinstance(item, MarkdownBlock):
+            self._cached_rows -= self._row_cache.pop(item, 0)
+            item.drop_rows()
 
     def _watch(self, block: MarkdownBlock, *, item: int) -> Callable[[], None]:
         """Keep the limits' counts current as the block with id `item` changes, then ask for a frame."""
@@ -547,6 +575,7 @@ class TranscriptBuffer:
         def changed() -> None:
             nonlocal size
             if item >= self._first:
+                self._evict_cache(block)
                 self._count(size, -1)
                 size = _size(block)
                 self._count(size)
@@ -629,6 +658,8 @@ class TranscriptBuffer:
         for item in self._items:
             if isinstance(item, MarkdownBlock):
                 item.details = self.details
+                if item.expanded is not None:
+                    self._evict_cache(item)
         return self.details
 
     def printed_details(self) -> bool:
@@ -646,6 +677,9 @@ class TranscriptBuffer:
         """
         current = self._items[-1] if keep_current and self._items and not self._pending else None
         kept = current if isinstance(current, MarkdownBlock) else None
+        for block in list(self._row_cache):
+            if block is not kept:
+                self._evict_cache(block)
         self._first = self.end - (kept is not None)
         self._items.clear()
         self._chars = self._lines = 0
@@ -682,13 +716,21 @@ class TranscriptBuffer:
         """One item's rows; the unfinished line always has one, the writer's position."""
         if item == self.end:
             return _Line(self._tail(), theme_name=self._pending_theme).rows(width=width)
-        return self._items[item - self._first].rows(width=width)
+        entry = self._items[item - self._first]
+        rows = entry.rows(width=width)
+        if isinstance(entry, MarkdownBlock):
+            self._cache_rows(entry, len(rows))
+        return rows
 
     def continued(self, item: int, *, width: int) -> tuple[bool, ...]:
         """Per row of one item, whether it wraps on from the row above rather than starting a line."""
         if item == self.end:
             return _Line(self._tail(), theme_name=self._pending_theme).continued(width=width)
-        return self._items[item - self._first].continued(width=width)
+        entry = self._items[item - self._first]
+        flags = entry.continued(width=width)
+        if isinstance(entry, MarkdownBlock):
+            self._cache_rows(entry, len(flags))
+        return flags
 
     def _tail(self) -> Text:
         decoder = TranscriptDecoder()
@@ -706,9 +748,16 @@ class TranscriptBuffer:
 
     def frame(self, *, width: int, height: int) -> TranscriptFrame:
         """The last `height` rows, wrapped without performing any terminal IO."""
-        rows: deque[str] = deque(maxlen=max(1, height))
-        for item in self.ids():
-            rows.extend(self.rows(item, width=width))
+        limit = max(1, height)
+        rows: list[str] = []
+        for item in reversed(self.ids()):
+            item_rows = self.rows(item, width=width)
+            need = limit - len(rows)
+            if len(item_rows) >= need:
+                rows.extend(reversed(item_rows[-need:]))
+                break
+            rows.extend(reversed(item_rows))
+        rows.reverse()
         decoder = TranscriptDecoder()
         decoder.style = self._decoder.style
         complete = self._pending
