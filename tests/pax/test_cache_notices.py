@@ -46,7 +46,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     collect,
 )
-from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.plugins.loader import PluginLoader, plugin_summary
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import Tasks
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
@@ -549,10 +549,10 @@ async def test_task_renderers_skip_part_deltas_and_emit_on_held_start(
     host = PluginHost[None](name='label', console=Console(file=io.StringIO()), settings={})
     label_plugin = Label.from_host(host)
     loaded = collect(label_plugin)
-    assert loaded.summary() == '1 renderer'
+    assert plugin_summary(loaded) == '1 renderer'
 
     base = Plugin[NoSettings, None](host, NoSettings())
-    assert collect(base).summary() == 'nothing yet'
+    assert plugin_summary(collect(base)) == 'nothing yet'
     task = TaskInfo(
         id='t1',
         parent_id=None,

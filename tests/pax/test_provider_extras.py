@@ -47,7 +47,7 @@ OPT_IN: dict[str, str] = {
 """The mirrored extras `all` leaves out, each with the reason: install them by name."""
 
 LOCAL = 'local'
-"""The `/sandbox` extra `all` leaves out: its SDKs have no Windows wheel."""
+"""The `/workspace` extra `all` leaves out: its SDKs have no Windows wheel."""
 
 
 def _extras(path: Path) -> dict[str, list[str]]:
