@@ -42,7 +42,7 @@ from pydantic_ai_pax.runtime.permissions import approval_handler, session_permis
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests.conftest import no_leaked_tasks
-from tests.pax.test_speculative_mode import run_command_model, streamed
+from tests.pax.function_models import run_command_model, streamed
 
 
 class RecordingClient:

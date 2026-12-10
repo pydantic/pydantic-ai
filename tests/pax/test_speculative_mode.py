@@ -7,7 +7,7 @@ pytest.importorskip('pydantic_monty')
 import io
 import json
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
@@ -79,27 +79,7 @@ from pydantic_ai_pax.runtime.speculative_mode import (
     speculative_capabilities,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-
-
-def streamed(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) -> FunctionModel:
-    """Speculative runs stream, so replay each response as one delta per part."""
-
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-        for index, part in enumerate(respond(messages, info).parts):
-            if isinstance(part, TextPart):
-                yield part.content
-            else:
-                assert isinstance(part, ToolCallPart)
-                yield {index: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
-
-    return FunctionModel(respond, stream_function=stream)
-
-
-def run_command_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Call `run_command` once, then finish after its return."""
-    if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
-        return ModelResponse(parts=[TextPart('done')])
-    return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'rm -rf doomed'})])
+from tests.pax.function_models import streamed
 
 
 def fold_agent(model: FunctionModel, counters: SpeculationCounters, root: Path) -> Agent[None, str]:

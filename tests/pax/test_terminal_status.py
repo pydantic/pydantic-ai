@@ -38,7 +38,7 @@ from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
 from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests.pax.dialog_script import Finish, ScriptedDialogs
-from tests.pax.test_speculative_mode import run_command_model, streamed
+from tests.pax.function_models import run_command_model, streamed
 
 _REPORT = re.compile(r'\x1b\]7501;([^\x07\x1b]*)(?:\x1b\\|\x07)')
 _PAIR = re.compile(r'[a-z]+=[A-Za-z0-9_.,+/=-]+')

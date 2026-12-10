@@ -21,7 +21,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, TurnEnd, TurnOutcome, TurnStart, load_plugin
 from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from tests.pax.test_speculative_mode import run_command_model, streamed
+from tests.pax.function_models import run_command_model, streamed
 
 
 @pytest.fixture
