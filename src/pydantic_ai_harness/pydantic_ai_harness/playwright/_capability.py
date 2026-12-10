@@ -110,10 +110,10 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     Each blocks what the docs say it blocks, and nothing more. With the block on, a
     launched browser connects through a local proxy that resolves each name and
     connects only to addresses that pass it, so DNS rebinding cannot reach a private
-    address. A browser launched where a proxy is already set, or reached over
-    `cdp_url`, gets no local proxy, so there a record that changes after the check
-    still gets through. Set
-    `allowed_domains` when the agent may act on untrusted input.
+    address. A browser launched where the `http_proxy`, `https_proxy` or `all_proxy`
+    environment variable, in either case, or the macOS or Windows system proxy, already sets a proxy, or one
+    reached over `cdp_url`, gets no local proxy, so there a record that changes after the check still gets through.
+    Set `allowed_domains` when the agent may act on untrusted input.
 
     Set `proxy` -- or run under [`Egress`][pydantic_ai.capabilities.Egress] -- to
     send every connection the browser makes (`http`, `https`, `ws` and `wss`)
@@ -122,7 +122,8 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     credential, a header or a TLS setting, and it connects there or not at all. The
     hostname goes to the proxy, which resolves it and decides what may be reached,
     so a name that only resolves on its network works and DNS rebinding is its
-    problem; `allowed_domains` and the `policy`'s `blocked_domains` still apply. A `cdp_url`
+    problem; `blocked_domains` still applies; `allowed_domains` applies as far as the policy's `allowlist_reach`,
+    and always to WebSockets. A `cdp_url`
     browser is already running under its own network configuration, so it cannot
     be routed this way: pass `proxy=False` to attach it under `Egress`.
 
