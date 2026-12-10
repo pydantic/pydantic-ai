@@ -16,7 +16,6 @@ from typing import Literal, NamedTuple, Protocol
 from urllib.parse import urlencode
 
 from pr_gates import ChangedFile, Commit, GateError, GhCli, Label, Verdict
-from pr_review_checks import AREA_LANES, AreaId, AreaLane
 from publish_douwebot_review import (
     APPROVAL_BODY,
     DOUWEBOT_MARKER,
@@ -26,6 +25,7 @@ from publish_douwebot_review import (
 )
 from publish_pr_review_checks import MARKER as PR_REVIEW_CHECKS_MARKER
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from review_areas import AREA_LANES, AreaId, AreaLane
 
 # A head-level gate, or the id of an `AreaLane`.
 ReviewGate = Literal['douwebot', 'github-dir', 'dispositions'] | AreaId

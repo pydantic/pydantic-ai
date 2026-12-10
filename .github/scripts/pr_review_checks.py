@@ -10,7 +10,6 @@ import sys
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Literal
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -56,25 +55,6 @@ class ChangedFile:
     def matches(self, pattern: re.Pattern[str]) -> bool:
         return any(pattern.fullmatch(path) for path in (self.path, self.previous_path) if path)
 
-
-# The area lanes' ids. A new lane adds its id here and its entry to `AREA_LANES`; pyright then checks every gate key.
-AreaId = Literal['durable-exec']
-
-
-@dataclass(frozen=True, kw_only=True)
-class AreaLane:
-    """An area of the codebase whose changes need a sign-off, enforced by the `area: <id>` status of PR Review Gates.
-
-    `scripts/durable_exec_contract.py` decides what the only lane so far, `durable-exec`, covers and whether a
-    sign-off covers its changes.
-    """
-
-    id: AreaId
-    """Names the status, `area: <id>`."""
-
-
-# One entry per area. A lane adds the status `area: <id>`; it becomes enforced when a maintainer makes that status a required check.
-AREA_LANES: tuple[AreaLane, ...] = (AreaLane(id='durable-exec'),)
 
 # Checkout, context gathering and tool setup run before a review's own clock starts.
 SETUP_MINUTES = 10
