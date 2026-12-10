@@ -281,8 +281,15 @@ def test_eval_mark_accepts_every_dataset_evaluate_argument() -> None:
 
 
 def test_invalid_min_assertion_pass_rate_raises() -> None:
+    calls: list[str] = []
+
+    def task(text: str) -> str:  # pragma: no cover
+        calls.append(text)
+        return text
+
     with pytest.raises(ValueError, match=r'`min_assertion_pass_rate` must be between 0 and 1\.'):
-        assert_evaluation_passes_sync(_passing_dataset(), str.upper, min_assertion_pass_rate=2.0)
+        assert_evaluation_passes_sync(_passing_dataset(), task, min_assertion_pass_rate=2.0)
+    assert calls == []
 
 
 _DATASET_HEADER = """\

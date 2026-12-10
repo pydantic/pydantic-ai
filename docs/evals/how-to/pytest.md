@@ -58,6 +58,35 @@ load its cases from a file.
 Its keyword arguments adjust these criteria, for example `report.assert_passed(min_assertion_pass_rate=0.95)`. Call
 [`report.print()`][pydantic_evals.reporting.EvaluationReport.print] before it to see the full report.
 
+## Helper Functions
+
+[`assert_evaluation_passes()`][pydantic_evals.pytest.assert_evaluation_passes] and
+[`assert_evaluation_passes_sync()`][pydantic_evals.pytest.assert_evaluation_passes_sync] run the evaluation and check
+the report in one call, also without enabling the plugin. Compared to `assert_passed()`, their failure message includes
+the rendered report and no traceback, and `report_check` runs checks of your own. They need
+`pip install 'pydantic-evals[pytest]'`.
+
+```python
+import pytest
+
+from pydantic_evals import Case, Dataset
+from pydantic_evals.evaluators import EqualsExpected
+from pydantic_evals.pytest import assert_evaluation_passes
+
+dataset = Dataset(
+    name='uppercase',
+    cases=[
+        Case(name='basic', inputs='hello', expected_output='HELLO'),
+    ],
+    evaluators=[EqualsExpected()],
+)
+
+
+@pytest.mark.anyio
+async def test_uppercase_eval():
+    await assert_evaluation_passes(dataset, str.upper)
+```
+
 ## Use the `eval` Marker
 
 The optional plugin adds `pytest.mark.eval` to run a dataset as a test and show its report in pytest's terminal summary.
@@ -277,30 +306,6 @@ def test_uppercase_eval(task: Callable[[str], str]):
 ```
 
 A direct task can't be parametrized, as its only required parameter takes the case inputs.
-
-### Helper Functions
-
-In addition to the marker, [`assert_evaluation_passes()`][pydantic_evals.pytest.assert_evaluation_passes] and
-[`assert_evaluation_passes_sync()`][pydantic_evals.pytest.assert_evaluation_passes_sync] can be used from ordinary
-pytest tests:
-
-```python
-from pydantic_evals import Case, Dataset
-from pydantic_evals.evaluators import EqualsExpected
-from pydantic_evals.pytest import assert_evaluation_passes
-
-dataset = Dataset(
-    name='uppercase',
-    cases=[
-        Case(name='basic', inputs='hello', expected_output='HELLO'),
-    ],
-    evaluators=[EqualsExpected()],
-)
-
-
-async def test_uppercase_eval():
-    await assert_evaluation_passes(dataset, str.upper)
-```
 
 ## Logfire
 

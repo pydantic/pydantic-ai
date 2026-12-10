@@ -200,6 +200,21 @@ async def assert_evaluation_passes(
     Returns:
         The evaluation report, when it meets the criteria.
     """
+    # Built before evaluating, so invalid criteria raise without running the dataset.
+    config = _EvaluationTestConfig(
+        min_assertion_pass_rate=min_assertion_pass_rate,
+        require_assertions=require_assertions,
+        fail_on_task_failures=fail_on_task_failures,
+        fail_on_evaluator_failures=fail_on_evaluator_failures,
+        fail_on_report_evaluator_failures=fail_on_report_evaluator_failures,
+        include_input=include_input,
+        include_metadata=include_metadata,
+        include_output=include_output,
+        include_expected_output=include_expected_output,
+        include_reasons=include_reasons,
+        include_error_stacktrace=include_error_stacktrace,
+        report_check=report_check,
+    )
     report = await dataset.evaluate(
         task,
         name=name,
@@ -213,23 +228,7 @@ async def assert_evaluation_passes(
         lifecycle=lifecycle,
         task_timeout=task_timeout,
     )
-    _assert_report_passes(
-        report,
-        _EvaluationTestConfig(
-            min_assertion_pass_rate=min_assertion_pass_rate,
-            require_assertions=require_assertions,
-            fail_on_task_failures=fail_on_task_failures,
-            fail_on_evaluator_failures=fail_on_evaluator_failures,
-            fail_on_report_evaluator_failures=fail_on_report_evaluator_failures,
-            include_input=include_input,
-            include_metadata=include_metadata,
-            include_output=include_output,
-            include_expected_output=include_expected_output,
-            include_reasons=include_reasons,
-            include_error_stacktrace=include_error_stacktrace,
-            report_check=report_check,
-        ),
-    )
+    _assert_report_passes(report, config)
     return report
 
 
@@ -298,6 +297,21 @@ def assert_evaluation_passes_sync(
     Returns:
         The evaluation report, when it meets the criteria.
     """
+    # Built before evaluating, so invalid criteria raise without running the dataset.
+    config = _EvaluationTestConfig(
+        min_assertion_pass_rate=min_assertion_pass_rate,
+        require_assertions=require_assertions,
+        fail_on_task_failures=fail_on_task_failures,
+        fail_on_evaluator_failures=fail_on_evaluator_failures,
+        fail_on_report_evaluator_failures=fail_on_report_evaluator_failures,
+        include_input=include_input,
+        include_metadata=include_metadata,
+        include_output=include_output,
+        include_expected_output=include_expected_output,
+        include_reasons=include_reasons,
+        include_error_stacktrace=include_error_stacktrace,
+        report_check=report_check,
+    )
     report = dataset.evaluate_sync(
         task,
         name=name,
@@ -311,23 +325,7 @@ def assert_evaluation_passes_sync(
         lifecycle=lifecycle,
         task_timeout=task_timeout,
     )
-    _assert_report_passes(
-        report,
-        _EvaluationTestConfig(
-            min_assertion_pass_rate=min_assertion_pass_rate,
-            require_assertions=require_assertions,
-            fail_on_task_failures=fail_on_task_failures,
-            fail_on_evaluator_failures=fail_on_evaluator_failures,
-            fail_on_report_evaluator_failures=fail_on_report_evaluator_failures,
-            include_input=include_input,
-            include_metadata=include_metadata,
-            include_output=include_output,
-            include_expected_output=include_expected_output,
-            include_reasons=include_reasons,
-            include_error_stacktrace=include_error_stacktrace,
-            report_check=report_check,
-        ),
-    )
+    _assert_report_passes(report, config)
     return report
 
 
