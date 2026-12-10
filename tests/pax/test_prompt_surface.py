@@ -28,11 +28,11 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import (
     open_in_browser,
 )
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
-from pydantic_ai_pax.ui.prompt.transcript_view import SCROLLED_HINT
 from pydantic_ai_pax.ui.rendering import theme
 from tests.pax.surface_terminal import SurfaceTerminal
 
 ROWS = ('TOP', 'DRAFT', 'BOTTOM', 'FOOTER')
+SCROLLED_HINT = ' ↓ more below · PgDn/Fn+↓ page down '
 
 
 def test_terminal_fixture_returns_on_main_screen_newlines_only() -> None:
@@ -369,9 +369,11 @@ def test_scrolling_holds_the_view_while_output_arrives_and_returns_to_follow() -
     screen.surface.scroll(screen.surface.page)
     view = screen.lines()[:6]
     assert view == [f'line {index}' for index in range(10, 16)], 'the hint covers no transcript row'
-    assert screen.lines()[6:9] == [rule, 'DRAFT', rule[len(SCROLLED_HINT) :] + SCROLLED_HINT.rstrip()], (
-        'it sits in the rule below the draft'
-    )
+    assert screen.lines()[6:9] == [
+        rule,
+        'DRAFT',
+        rule[len(SCROLLED_HINT) :] + SCROLLED_HINT.rstrip(),
+    ], 'it sits in the rule below the draft'
     screen.write('line 20\n')
     assert screen.lines()[:5] == view[:5]
     screen.surface.scroll(100)
@@ -808,7 +810,7 @@ def test_a_triple_clicked_line_ends_at_the_hint_and_the_pinned_rows() -> None:
     screen.surface.paint(ROWS)
     screen.write(''.join(f'line {index}\n' for index in range(4)) + f'{long}\nend\n')
     screen.surface.scroll(2)
-    assert screen.lines()[3:6] == [long[:20], long[20:40], SCROLLED_HINT[:20].rstrip()]
+    assert screen.lines()[3:6] == [long[:20], long[20:40], long[40:47] + ' ↓ PgDn/Fn+↓']
     assert clicks(screen, 3, 4, 3) == long[:40]
     screen = Screen(width=20, height=10)
     screen.surface.paint(('TOP', '─' * 20, 'DRAFT'), select_pinned=True)
@@ -1034,7 +1036,9 @@ def test_a_url_cut_off_by_the_viewport_is_not_opened() -> None:
     screen.surface.paint(ROWS)
     screen.write(''.join(f'line {index}\n' for index in range(4)) + f'{url}\n')
     screen.surface.scroll(2)
-    assert screen.lines()[2:4] == [url[:20], SCROLLED_HINT.rstrip()], 'with no editor rule, the hint covers the URL'
+    assert screen.lines()[2:4] == [url[:20], url[20:27] + ' ↓ PgDn/Fn+↓'], (
+        'with no editor rule, the hint covers the URL'
+    )
     assert click(screen, 3, 3) == []
 
 

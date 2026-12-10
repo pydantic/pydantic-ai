@@ -12,6 +12,7 @@ from termflow.tui import MenuBuilder, MenuItem, PagerBuilder, TextInputBuilder, 
 from termflow.tui.pager import Pager
 
 from pydantic_ai_pax.plugins.menus import Action, Option, SettingsMenu
+from pydantic_ai_pax.ui.control_hints import ControlHints
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldMenu, Runners, run_flow_async
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, run_worker
 from pydantic_ai_pax.ui.prompt.prompt_selection import URL, trim_url
@@ -45,7 +46,7 @@ class TerminalDialogs:
             )
             .searchable(len(options) > 8)
             .initial_index(values.index(current) if current in values else 0)
-            .footer_hint('Enter select - Esc back')
+            .footer_hint(ControlHints(context='choice').footer(('select', 'back'), width=terminal_size()[0] - 1))
             .key_source(menu_key)
         )
         details = {option.value: option.description for option in options}
@@ -83,7 +84,7 @@ class TerminalDialogs:
             .prompt(f'{label}: ')
             .placeholder(placeholder)
             .initial(initial)
-            .footer_hint('Enter save - Esc cancel')
+            .footer_hint(ControlHints(context='text').footer(('save', 'cancel'), width=terminal_size()[0] - 1))
             .key_source(menu_key)
         )
         if check is not None:
@@ -120,7 +121,7 @@ class TerminalDialogs:
             MenuBuilder(title)
             .style(markdown_style())
             .items([MenuItem(no, value=False), MenuItem(yes, value=True)])
-            .footer_hint('Enter select - Esc back')
+            .footer_hint(ControlHints(context='choice').footer(('select', 'back'), width=terminal_size()[0] - 1))
             .key_source(menu_key)
         )
         if description:
@@ -152,7 +153,7 @@ class TerminalDialogs:
             .style(markdown_style())
             .items([MenuItem('Cancel', value=None)])
             .preview(lambda item: _linked('\n\n'.join([description, *shown]), width=_preview_width()))
-            .footer_hint('Enter or Esc cancel')
+            .footer_hint(ControlHints(context='wait').footer(('cancel',), width=terminal_size()[0] - 1))
             .key_source(read_key)
             .build()
         )
@@ -231,7 +232,7 @@ def build_pager(title: str, text: str) -> Pager:
         PagerBuilder(title)
         .style(markdown_style())
         .reflow(lambda width: wrap(text, width))
-        .footer_hint('↑↓ scroll - q close')
+        .footer_hint(ControlHints(context='pager').footer(('scroll', 'close'), width=terminal_size()[0] - 1))
         .key_source(menu_key)
         .build()
     )

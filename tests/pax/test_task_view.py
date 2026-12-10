@@ -98,7 +98,7 @@ def test_sidebar_shows_the_tree_and_the_transcript_follows_the_selection() -> No
     assert '❯ ⠋ Explore aaaaaaaa' in screen and '✗ Plan cccccccc' in screen
     assert 'Explore · aaaaaaaa · starting' in screen
     assert 'inspect a' in screen and '› Type to steer Explore, then Enter.' in screen
-    assert 'Ctrl+B background - Ctrl+X stop - Esc close - ↑↓ tasks - PgUp/PgDn scroll' in screen
+    assert 'Ctrl+B background - Ctrl+X stop - Esc close - ↑↓ tasks - PgUp/Fn+↑/PgDn/Fn+↓ scroll' in screen
 
     screen = driver.press('down', 'down', 'down')
     assert '❯ ✗ Plan cccccccc' in screen, 'the selection stops at the last task'
@@ -337,7 +337,7 @@ def test_a_small_terminal_gives_its_space_to_the_transcript(
     screen = Driver(record, size=size).screen()
     assert all(title in screen for title in shown) and not any(title in screen for title in hidden)
     assert ('1h 2m' in screen) == ('Tasks' in shown), 'a running task shows how long it has run'
-    assert ('PgUp/PgDn scroll' in screen) == (size[0] == 110), 'the footer keeps the hints that fit'
+    assert ('PgUp/Fn+↑/PgDn/Fn+↓ scroll' in screen) == (size[0] == 110), 'the footer keeps the hints that fit'
 
 
 async def test_perform_steers_while_running_then_offers_a_prompt() -> None:
