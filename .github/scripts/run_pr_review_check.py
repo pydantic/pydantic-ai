@@ -32,13 +32,23 @@ from douwebot_opencode_run import (
     run_with_fallback,
     step_tokens,
 )
-from pr_review_checks import HUNK, INSTRUCTION_DIRECTORIES, ReviewCheck, changed_files, check_named, select
-from publish_pr_review_checks import CheckResult, ReviewFinding, Severity
+from pr_review_checks import (
+    AREA_LABELER,
+    HUNK,
+    INSTRUCTION_DIRECTORIES,
+    ReviewCheck,
+    changed_files,
+    check_named,
+    select_checks,
+)
+from publish_pr_review_checks import AreaClaim, CheckResult, ReviewFinding, Severity
 from pydantic import BaseModel, Field, ValidationError
+from review_areas import AREA_IDS, AREAS, prompt_table
 
 PROMPTS = Path('.github/pr-review-checks/prompts')
 REVIEW_CONTEXT = Path('.github/.review-context')
 MAX_FINDINGS = 20
+MAX_CLAIMS = 2 * len(AREAS)
 # The instruction layer an agent could load from the head checkout. Their changes stay reviewable in the diffs.
 INSTRUCTION_NAMES = frozenset({'AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'THREAT_MODEL.md', '.mcp.json'})
 _TSV_ESCAPES: dict[str, str] = {'\\': '\\', 't': '\t', 'n': '\n', 'r': '\r'}
@@ -64,6 +74,8 @@ class ModelResult(BaseModel):
 
     outcome: Literal['COMPLETE', 'INCOMPLETE']
     findings: list[ReviewFinding] = Field(max_length=MAX_FINDINGS)
+    # Unbounded here so a stray entry can't fail any check's answer; the labeler keeps at most MAX_CLAIMS known ids.
+    areas: list[AreaClaim] = Field(default_factory=list[AreaClaim])
     coverage: str
     private_report: str
 
@@ -186,6 +198,7 @@ def build_prompt(
             (workspace / PROMPTS / f'{name}.md').read_text(encoding='utf-8').strip()
             for name in (['security'] if check.security_rubric else []) + [check.name]
         ),
+        '{areas}': prompt_table(),
         '{schema}': json.dumps(ModelResult.model_json_schema(), separators=(',', ':')),
     }
     prompt = (workspace / PROMPTS / 'shared.md').read_text(encoding='utf-8')
@@ -292,6 +305,7 @@ def check_result(
     findings: list[ReviewFinding] = []
     dropped: Counter[Severity] = Counter()
     private_report = ''
+    areas: list[AreaClaim] = []
     at_step_budget = usage.steps >= check.max_steps
     if usage.stopped:
         coverage = f'Review stopped at its time budget of {check.max_minutes} minutes.'
@@ -311,12 +325,15 @@ def check_result(
             # The result artifact is public, and a finding on a line the pull request did not change can describe a
             # weakness it did not add. A finding on a file outside this check is misplaced. Only the severity of
             # either leaves this job, so the publisher can fail a blocking one.
-            for finding in result.findings:
+            # The labeler reports areas, never findings.
+            for finding in [] if check.name == AREA_LABELER.name else result.findings:
                 if finding.path in files and (finding.side, finding.line) in changed.get(finding.path, frozenset()):
                     findings.append(finding)
                 else:
                     dropped[finding.severity] += 1
             coverage, private_report = result.coverage, result.private_report
+            if check.name == AREA_LABELER.name:
+                areas, private_report = [c for c in result.areas if c.area in AREA_IDS][:MAX_CLAIMS], ''
             # OpenCode withdraws the tools at the step budget, so a review that reached it may have stopped short.
             if at_step_budget:
                 coverage = f'Review reached its step budget of {check.max_steps}. {coverage}'
@@ -332,6 +349,7 @@ def check_result(
         steps=usage.steps,
         tokens=usage.tokens,
         seconds=usage.seconds,
+        areas=areas,
     ), private_report
 
 
@@ -386,7 +404,7 @@ def main() -> None:
         workspace = Path(env['GITHUB_WORKSPACE']).resolve(strict=True)
         head = workspace / 'pr-head'
         changes = changed_files(head, env['BASE_SHA'], env['HEAD_SHA'])
-        selected = select(changes)
+        selected = select_checks(changes)
         files = selected[check.name]
         strip_instructions(head)
         check_symlinks(workspace, skip_pr_head=True)
@@ -408,7 +426,7 @@ def main() -> None:
             output=stream,
             steps=check.max_steps,
             attributes=attributes,
-            # The `detect` job builds the matrix in `select` order.
+            # The `detect` job builds the matrix in `select_checks` order, area labeler first.
             matrix_index=list(selected).index(check.name),
             attempts=attempts,
             trace_id=trace_id,

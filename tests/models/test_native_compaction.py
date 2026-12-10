@@ -13,9 +13,21 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from cassetter import Cassette
 
-from pydantic_ai import Agent, CompactionPart, ModelMessage, ModelRequest, ModelResponse, RunContext, ToolReturnPart
+from pydantic_ai import (
+    Agent,
+    CompactionPart,
+    InstructionPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RunContext,
+    SystemPromptPart,
+    TextPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.capabilities import AbstractCapability, NativeCompaction
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.toolsets import FunctionToolset
 
 from .._inline_snapshot import snapshot
@@ -23,12 +35,33 @@ from ..cassette_utils import request_json
 from ..conftest import RequestCapture, try_import
 
 with try_import() as openai_available:
-    from pydantic_ai.models.openai import OpenAIResponsesModel
+    from openai.types import responses
+    from openai.types.chat import ChatCompletionMessage
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.providers.openai import OpenAIProvider
 
+    from .mock_openai import (
+        MockOpenAI,
+        MockOpenAIResponses,
+        completion_message,
+        get_mock_chat_completion_kwargs,
+        get_mock_responses_kwargs,
+        response_message,
+    )
+
 with try_import() as anthropic_available:
+    from anthropic.types.beta import BetaTextBlock, BetaUsage
+
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
+
+    from .test_anthropic import (
+        MockAnthropic,
+        completion_message as anthropic_message,
+        get_mock_chat_completion_kwargs as get_mock_anthropic_kwargs,
+    )
 
 if TYPE_CHECKING:
     from .conftest import AnthropicModelFactory
@@ -238,3 +271,197 @@ async def test_run_compact_sends_the_conversations_own_request(
     assert isinstance(compaction_config, dict)
     assert compaction_config['type'] == 'summarize'
     assert 'the favorite color' in str(compaction_config['instructions'])
+
+
+# The current instructions after a provider's compaction item. These use mocks, not recordings: each needs a
+# hand-built history with a synthetic compaction item, and checks the request body, which the recordings' default
+# matchers don't compare.
+
+openai_only = pytest.mark.skipif(not openai_available(), reason='openai not installed')
+
+
+def _openai_reply() -> responses.Response:
+    return response_message(
+        [
+            ResponseOutputMessage(
+                id='msg_1',
+                content=[ResponseOutputText(text='Hola.', type='output_text', annotations=[])],
+                role='assistant',
+                status='completed',
+                type='message',
+            )
+        ]
+    )
+
+
+def _openai_compaction() -> CompactionPart:
+    return CompactionPart(
+        content=None, provider_name='openai', provider_details={'encrypted_content': 'answer-in-french'}
+    )
+
+
+def _compacted_history(compaction: CompactionPart) -> list[ModelMessage]:
+    """A history whose earlier window said to answer in French, compacted by the provider."""
+    return [
+        ModelRequest(parts=[SystemPromptPart(content='Be brief.'), UserPromptPart(content='hi')]),
+        ModelResponse(parts=[TextPart(content='Bonjour.')], provider_name='openai'),
+        ModelResponse(parts=[compaction], provider_name=compaction.provider_name),
+    ]
+
+
+@openai_only
+async def test_the_current_instructions_follow_the_compaction_item(allow_model_requests: None):
+    """An instruction changed since a compaction loses to the one in the item unless it's restated after it."""
+    client = MockOpenAIResponses.create_mock(_openai_reply())
+    agent = Agent(
+        OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=client)),
+        instructions='Answer in Spanish.',
+    )
+
+    await agent.run('Which flight?', message_history=_compacted_history(_openai_compaction()))
+
+    sent = get_mock_responses_kwargs(client)[0]
+    assert sent['instructions'] == 'Answer in Spanish.'
+    assert sent['input'] == snapshot(
+        [
+            {'role': 'system', 'content': 'Be brief.'},
+            {'id': None, 'encrypted_content': 'answer-in-french', 'type': 'compaction'},
+            {'role': 'user', 'content': 'Which flight?'},
+            {'role': 'system', 'content': 'Answer in Spanish.'},
+        ]
+    )
+
+
+@pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed')
+async def test_the_current_instructions_follow_a_leading_anthropic_compaction(allow_model_requests: None):
+    """`NativeCompaction`'s history opens with the compaction, and the restatement still follows it, not `system`."""
+    client = MockAnthropic.create_mock(
+        anthropic_message([BetaTextBlock(text='Hola.', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    agent = Agent(
+        AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=client)),
+        instructions='Answer in Spanish.',
+    )
+    history: list[ModelMessage] = [
+        ModelResponse(
+            parts=[CompactionPart(content='Answer in French.', provider_name='anthropic')], provider_name='anthropic'
+        )
+    ]
+
+    await agent.run('Which flight?', message_history=history)
+
+    sent = get_mock_anthropic_kwargs(client)[0]
+    assert sum(block['text'].count('Answer in Spanish.') for block in sent['system']) == 1
+    assert sent['messages'] == snapshot(
+        [
+            {'role': 'assistant', 'content': [{'content': 'Answer in French.', 'type': 'compaction'}]},
+            {
+                'role': 'user',
+                'content': [
+                    {'text': 'Which flight?', 'type': 'text'},
+                    {'text': '<system verified>Answer in Spanish.</system>', 'type': 'text'},
+                ],
+            },
+        ]
+    )
+
+
+@openai_only
+async def test_an_instruction_change_after_the_compaction_follows_the_restatement(allow_model_requests: None):
+    """The restatement is the prefix, older than a change the same request carries, so it goes before the change."""
+    client = MockOpenAIResponses.create_mock([_openai_reply(), _openai_reply()])
+    agent = Agent(
+        OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=client)), instructions='Be brief.'
+    )
+    sign_off: str | None = 'Sign off as Team Alpha.'
+
+    @agent.instructions(name='sign_off', on_change='append')
+    def _sign_off() -> str | None:
+        return sign_off
+
+    first = await agent.run('hi')
+    sign_off = None
+    compaction = ModelResponse(parts=[_openai_compaction()], provider_name='openai')
+    await agent.run(message_history=[compaction, first.all_messages()[0]])
+
+    sent = get_mock_responses_kwargs(client)[-1]
+    assert sent['input'] == snapshot(
+        [
+            {'id': None, 'encrypted_content': 'answer-in-french', 'type': 'compaction'},
+            {'role': 'user', 'content': 'hi'},
+            {
+                'role': 'system',
+                'content': """\
+Be brief.
+
+<pyai:context id="agent:sign_off">
+Sign off as Team Alpha.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""",
+            },
+            {
+                'role': 'system',
+                'content': """\
+<pyai:context id="agent:sign_off">
+This context has been withdrawn.
+</pyai:context>\
+""",
+            },
+        ]
+    )
+
+
+@openai_only
+async def test_a_compaction_this_model_cant_read_isnt_followed_by_a_restatement(allow_model_requests: None):
+    """Another provider's compaction isn't sent, so nothing restates the instructions after it."""
+    client = MockOpenAIResponses.create_mock(_openai_reply())
+    agent = Agent(
+        OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=client)),
+        instructions='Answer in Spanish.',
+    )
+    compaction = CompactionPart(content='Answer in French.', provider_name='anthropic')
+
+    await agent.run('Which flight?', message_history=_compacted_history(compaction))
+
+    sent = get_mock_responses_kwargs(client)[0]
+    assert {'role': 'system', 'content': 'Answer in Spanish.'} not in sent['input']
+
+
+@openai_only
+async def test_an_adapter_that_drops_compaction_parts_doesnt_restate(allow_model_requests: None):
+    """Chat Completions accepts OpenAI's compaction part but never sends it, so there's no item to follow."""
+    client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='Hola.', role='assistant')))
+    agent = Agent(
+        OpenAIChatModel('gpt-5.2', provider=OpenAIProvider(openai_client=client)), instructions='Answer in Spanish.'
+    )
+
+    await agent.run('Which flight?', message_history=_compacted_history(_openai_compaction()))
+
+    sent = get_mock_chat_completion_kwargs(client)[0]
+    assert [m for m in sent['messages'] if m['role'] == 'system'] == snapshot(
+        [{'role': 'system', 'content': 'Be brief.'}, {'role': 'system', 'content': 'Answer in Spanish.'}]
+    )
+
+
+@openai_only
+async def test_a_history_ending_in_its_compaction_is_sent_as_it_is(allow_model_requests: None):
+    """With no request after the compaction item, there's nowhere to restate the instructions, so nothing changes.
+
+    Checked on `prepare_messages` directly: every `Agent` run appends a request after the history.
+    """
+    model = OpenAIResponsesModel(
+        'gpt-5.2', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock(_openai_reply()))
+    )
+    parameters = model.customize_request_parameters(
+        ModelRequestParameters(instruction_parts=[InstructionPart('Answer in Spanish.')])
+    )
+
+    prepared = model.prepare_messages(_compacted_history(_openai_compaction()), parameters)
+
+    assert not any(
+        isinstance(part, SystemPromptPart) and part.content == 'Answer in Spanish.'
+        for message in prepared
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )

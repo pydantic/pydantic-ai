@@ -71,6 +71,15 @@ own environment; wrappers such as `BubblewrappedWorkspace` have none), configure
 directory (absolute paths and `..` reach any file the environment can read), so check a path from the client or the
 model with `realpath` against `working_dir()` first.
 
+`move(src, dst)` and `copy(src, dst)` take `dst` as the new path (never a directory to put `src` in), replace a file
+there and raise `IsADirectoryError` for a directory there (`NotADirectoryError` for a file there when `src` is a directory).
+They use the backend's optional `SupportsMove` / `SupportsCopy` (the local backend's `os.replace` is atomic within one
+filesystem, and its copy is renamed into place; a backend with only `SupportsCopy` moves by copying and removing `src`),
+else read/write/remove through its file methods (never a shell command), which isn't atomic, copies what a symlink leads to,
+and refuses a directory symlink inside a tree before writing anything. A `WrapperWorkspace` subclass that overrides
+`read_bytes`, `write_bytes`, `make_dir`, `remove` or `resolve` gets `move` and `copy` built from those overrides, so its
+policy holds; if a wrapper inside it overrides only `move` or `copy`, the built one raises `UserError` instead of bypassing it.
+
 Pydantic AI Harness's `ComputerUse` gives the model a `computer` tool that drives the screen of the run's workspace.
 The workspace's backend must have a screen, as the harness's sandbox desktops do. The protocols a screen implements
 are in `pydantic_ai_harness.computer_use`. `LocalWorkspace` has no screen.
