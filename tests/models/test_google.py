@@ -2937,11 +2937,11 @@ async def test_google_timeout(allow_model_requests: None, google_provider: Googl
         await agent.run('Hello!', model_settings={'timeout': Timeout(10)})
 
 
-@pytest.mark.parametrize('model_class', [GoogleModel, GoogleDecisionsModel])
+@pytest.mark.parametrize('decisions', [False, True])
 @pytest.mark.parametrize('timeout,sent', [(0, 0.001), (0.0005, 0.001), (0.001, 0.001), (1.5, 1.5)])
 async def test_google_timeout_sent_to_httpx(
     allow_model_requests: None,
-    model_class: type[GoogleModel] | type[GoogleDecisionsModel],
+    decisions: bool,
     timeout: float,
     sent: float,
 ):
@@ -2960,6 +2960,7 @@ async def test_google_timeout_sent_to_httpx(
         raise Sent
 
     http_client = HTTPX2AsyncClient(event_hooks={'request': [stop_at_send]})
+    model_class = GoogleDecisionsModel if decisions else GoogleModel
     model = model_class('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key', http_client=http_client))
     agent = Agent(model, instructions='Is this a greeting?', output_type=bool)
 
