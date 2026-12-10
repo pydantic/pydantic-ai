@@ -6,7 +6,7 @@ import warnings
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Annotated, Any, get_args, overload
+from typing import Annotated, Any, Self, get_args, overload
 from weakref import WeakValueDictionary, finalize
 
 from pydantic import Field
@@ -100,6 +100,7 @@ class _SkillSource:
     scanner: ArtifactScanner | None
     read_files: bool
     confine_to_working_dir: bool = False
+    max_skill_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -324,6 +325,20 @@ class Skills(AbstractCapability[AgentDepsT]):
         )
         self._toolset = self._build_toolset()
         self._runs = WeakValueDictionary()
+
+    @classmethod
+    def _bundled(
+        cls,
+        directories: str | Path | Sequence[str | Path],
+        *,
+        max_skill_bytes: int | None = None,
+    ) -> Self:
+        """Build a bundled-discovery `Skills`: missing folders skipped, first duplicate kept, confined to `working_dir`."""
+        skills = cls(directories, missing_directories='skip', duplicate_names='keep_first')
+        sources = tuple(
+            replace(source, confine_to_working_dir=True, max_skill_bytes=max_skill_bytes) for source in skills._sources
+        )
+        return replace_no_init(skills, _sources=sources)
 
     @classmethod
     def from_spec(
@@ -610,6 +625,7 @@ class Skills(AbstractCapability[AgentDepsT]):
                 # A name read again need not be in every library.
                 unknown_names=source.unknown_names if only is None else 'skip',
                 confine_to_working_dir=source.confine_to_working_dir,
+                max_skill_bytes=source.max_skill_bytes,
             )
             messages.extend(skipped)
             for skill in skills:
@@ -652,15 +668,6 @@ class Skills(AbstractCapability[AgentDepsT]):
         if ignored:
             advice.append('Ignoring unsupported Agent Skill behavioral frontmatter fields: ' + '; '.join(ignored))
         return advice
-
-
-def confine_to_working_dir(skills: Skills[AgentDepsT]) -> Skills[AgentDepsT]:
-    """Return `skills` with bundled-discovery symlink confinement to the workspace working directory."""
-    skills._sources = tuple(  # pyright: ignore[reportPrivateUsage]
-        replace(source, confine_to_working_dir=True)
-        for source in skills._sources  # pyright: ignore[reportPrivateUsage]
-    )
-    return skills
 
 
 async def _read_text(entry: _Entry, path: str) -> str:

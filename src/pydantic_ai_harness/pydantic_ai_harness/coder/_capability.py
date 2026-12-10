@@ -31,7 +31,7 @@ from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
 from pydantic_ai_harness.skills import Skills
-from pydantic_ai_harness.skills._capability import confine_to_working_dir, has_other_for_run_skills
+from pydantic_ai_harness.skills._capability import has_other_for_run_skills
 from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
 from pydantic_ai_harness.sub_agents._tasks import ASK_PARENT_TOOL_NAME
 from pydantic_ai_harness.sub_agents._toolset import CONTROL_TOOL_NAMES, CREATE_AGENT_TOOL_NAME, delegation_depth
@@ -260,10 +260,12 @@ class _SkillsInWorkspace(WrapperCapability[AgentDepsT]):
         return has_other_for_run_skills(ctx, own_ids)
 
 
+_MAX_BUNDLED_SKILL_BYTES = 1024 * 1024
+"""Maximum size in bytes of an auto-discovered `SKILL.md` read by `Coder`'s bundled `Skills`."""
+
+
 def _workspace_skills() -> Skills[AgentDepsT]:
-    return confine_to_working_dir(
-        Skills[AgentDepsT](SKILL_FOLDERS, missing_directories='skip', duplicate_names='keep_first')
-    )
+    return Skills[AgentDepsT]._bundled(SKILL_FOLDERS, max_skill_bytes=_MAX_BUNDLED_SKILL_BYTES)  # pyright: ignore[reportPrivateUsage]
 
 
 _CapabilityT = TypeVar('_CapabilityT', bound=AbstractCapability[Any])

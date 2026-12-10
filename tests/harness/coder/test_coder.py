@@ -388,6 +388,33 @@ async def test_coder_bundled_skills_allow_intra_workspace_symlinks(tmp_path: Pat
     assert instructions.count('- review: Project review.') == 1
 
 
+async def test_coder_bundled_skills_skip_oversized_skill_files_before_reading(tmp_path: Path) -> None:
+    _write_skill(tmp_path / '.agents' / 'skills', 'good', 'Valid skill.')
+    huge_dir = tmp_path / '.agents' / 'skills' / 'huge'
+    huge_dir.mkdir(parents=True)
+    huge_file = huge_dir / 'SKILL.md'
+    with huge_file.open('wb') as handle:
+        handle.write(b'---\ndescription: Huge.\n---\n\n')
+        handle.truncate(1024 * 1024 + 1)
+
+    class CountingBackend(LocalWorkspaceBackend):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.read_paths: list[str] = []
+
+        async def read_bytes(self, path: str) -> bytes:
+            self.read_paths.append(path)
+            return await super().read_bytes(path)
+
+    backend = CountingBackend(tmp_path)
+    with pytest.warns(UserWarning, match=r'huge/SKILL\.md is 1,048,577 bytes, over the 1,048,576-byte limit\.'):
+        instructions, _ = await _first_request(backend)
+
+    assert '- good: Valid skill.' in instructions
+    assert 'huge' not in instructions
+    assert not any(path.endswith('huge/SKILL.md') for path in backend.read_paths)
+
+
 async def test_coder_uses_a_given_sub_agents_in_place_of_the_bundled_one(tmp_path: Path) -> None:
     mine = SubAgents[object](
         include_self=True,

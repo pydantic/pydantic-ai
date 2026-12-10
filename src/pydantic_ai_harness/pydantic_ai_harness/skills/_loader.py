@@ -242,10 +242,6 @@ class SkillCatalog:
     """
 
 
-_MAX_SKILL_BYTES = 1024 * 1024
-"""Maximum size in bytes of a `SKILL.md` file read during discovery."""
-
-
 def _extract_frontmatter(text: str, source: str) -> tuple[str, str]:
     lines = text.splitlines()
     if not lines or lines[0] != '---':
@@ -568,6 +564,7 @@ async def load_skill_libraries(
     duplicate_names: DuplicateNames,
     unknown_names: UnknownNames,
     confine_to_working_dir: bool = False,
+    max_skill_bytes: int | None = None,
 ) -> tuple[list[SkillDefinition], list[SkippedSkill]]:
     """Discover immediate child skill packages under configured directories in `workspace`.
 
@@ -596,7 +593,7 @@ async def load_skill_libraries(
     for name, skill_file, size in discovered:
         if name not in selected_names:
             continue
-        skill = await _read_or_skip(workspace, skill_file, size=size)
+        skill = await _read_or_skip(workspace, skill_file, size=size, max_skill_bytes=max_skill_bytes)
         if isinstance(skill, SkippedSkill):
             skipped.append(skill)
             continue
@@ -625,23 +622,25 @@ def _selected_names(
 
 
 async def _read_or_skip(
-    workspace: Workspace, skill_file: str, *, size: int | None = None
+    workspace: Workspace, skill_file: str, *, size: int | None = None, max_skill_bytes: int | None = None
 ) -> SkillDefinition | SkippedSkill:
     """The skill at `skill_file`, or the entry that leaves it out because it is invalid or cannot be read.
 
     A model-editable skill should not make unrelated valid skills unusable.
     """
     try:
-        return await _read_skill(workspace, skill_file, size=size)
+        return await _read_skill(workspace, skill_file, size=size, max_skill_bytes=max_skill_bytes)
     except ValueError as error:
         return SkippedSkill(path=skill_file, reason='invalid', message=f'Skipping {skill_file}: {error}')
     except PermissionError:
         return SkippedSkill(path=skill_file, reason='unreadable', message=f'Skipping {skill_file}: it is not readable.')
 
 
-async def _read_skill(workspace: Workspace, skill_file: str, *, size: int | None = None) -> SkillDefinition:
-    if size is not None and size > _MAX_SKILL_BYTES:
-        raise ValueError(f'{skill_file} is {size:,} bytes, over the {_MAX_SKILL_BYTES:,}-byte limit.')
+async def _read_skill(
+    workspace: Workspace, skill_file: str, *, size: int | None = None, max_skill_bytes: int | None = None
+) -> SkillDefinition:
+    if max_skill_bytes is not None and size is not None and size > max_skill_bytes:
+        raise ValueError(f'{skill_file} is {size:,} bytes, over the {max_skill_bytes:,}-byte limit.')
     try:
         text = await workspace.read_text(skill_file)
     except UnicodeDecodeError as error:
