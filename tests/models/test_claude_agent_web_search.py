@@ -5,7 +5,7 @@ Like `test_claude_agent.py`, these run the real Claude Agent SDK against `claude
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -267,7 +267,7 @@ async def test_a_redacted_search_result_starts_a_new_session():
         ]
         for part in response.parts:
             if isinstance(part, NativeToolReturnPart):
-                for link in cast(list[dict[str, str]], part.content):
+                for link in part.content:
                     link['url'] = 'https://redacted.invalid'
         await agent.run('Really?', message_history=history)
 
