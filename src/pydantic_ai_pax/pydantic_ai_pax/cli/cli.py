@@ -287,10 +287,10 @@ def _restore_acp_config_dir_env(args: argparse.Namespace) -> None:
     """Restore launcher config-directory variables before `pax acp` builds its settings store."""
     if args.command != 'acp':
         return
-    from pydantic_ai_pax.__main__ import LAUNCHER_ENV_VARS, restore_config_dir_env
+    from pydantic_ai_pax.cli import config_env
 
-    if LAUNCHER_ENV_VARS is not None:
-        restore_config_dir_env(LAUNCHER_ENV_VARS)
+    if config_env.LAUNCHER_ENV_VARS is not None:
+        config_env.restore_config_dir_env(config_env.LAUNCHER_ENV_VARS)
 
 
 def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: Splash | None) -> None:

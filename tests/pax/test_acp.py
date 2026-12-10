@@ -2077,3 +2077,36 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
     re_enabled_instructions = await prompt_acp(store)
     assert 'Global ACP rule.' in re_enabled_instructions
     assert 'Untrusted repo rule.' not in re_enabled_instructions
+
+
+async def test_acp_prompt_binds_the_live_session_while_a_permission_is_open(tmp_path: Path) -> None:
+    """An ACP prompt runs under `handling(live_session)`, so the handled session is that live runtime.
+
+    `_ManagedPaxACPAgent.prompt` wraps each prompt in `handling(live_session)`; the model stream
+    (server-side, inside the prompt) observes that session as handled (the wait-reason publication
+    itself is pinned by `test_wait_for_approval` in test_permissions).
+    """
+    from pydantic_ai_pax.plugins.process_plugins import handled_session
+
+    store = SettingsStore(tmp_path / 'config.db')
+    handled: list[object] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            yield f'ran {answer.strip()}'
+            return
+        handled.append(handled_session())
+        yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': 'pwd'}), tool_call_id='pwd')}
+
+    async with open_acp_agent(
+        workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        managed_context = adapter._session_context  # type: ignore[attr-defined]
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            _agent, live, _preview = managed_context(session.session_id)
+            response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('Where are you?')])
+    assert response.stop_reason == 'end_turn'
+    assert client.asked == ['pwd']
+    assert handled == [live]

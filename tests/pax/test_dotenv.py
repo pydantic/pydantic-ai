@@ -180,3 +180,42 @@ def test_acp_dotenv_cannot_set_config_dir_vars(
 
 async def _noop() -> None:
     return None
+
+
+@pytest.mark.subprocess(reason='needs a fresh `python -m pydantic_ai_pax acp` process to pin the module-launch guard')
+def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path) -> None:
+    """`python -m pydantic_ai_pax acp` (module launch) also ignores `.env` config-dir variables.
+
+    With `python -m`, `__main__` is a separate module from `pydantic_ai_pax.__main__`; the launcher
+    snapshot therefore lives in `cli.config_env`, shared by both. The child prints the variables as
+    `SettingsStore` sees them: `.env` values must be gone, the sentinel must survive.
+    """
+    (tmp_path / '.env').write_text(
+        'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nCLAI_DOTENV_TEST=ok\n', encoding='utf-8'
+    )
+    script = """
+import os, sys
+import pydantic_ai_pax.cli.cli as cli
+cli._serve_acp = lambda args, store: print('ENV', os.getenv('XDG_CONFIG_HOME'), os.getenv('XDG_STATE_HOME'), os.getenv('CLAI_DOTENV_TEST'))
+from pydantic_ai_pax.__main__ import main
+main()
+"""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ('XDG_CONFIG_HOME', 'XDG_STATE_HOME') and not k.startswith('COVERAGE_')
+    }
+    env['PYTHON_DOTENV_DISABLED'] = '0'
+    env['PYDANTIC_AI_NO_BANNER'] = '1'
+    result = subprocess.run(
+        [sys.executable, '-c', script, 'acp'],
+        cwd=tmp_path,
+        env=env,
+        input=script,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=READINESS_WAIT_TIMEOUT,
+    )
+    assert result.returncode == 0, result.stderr
+    assert 'ENV None None ok' in result.stdout, result.stdout
