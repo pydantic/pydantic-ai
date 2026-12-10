@@ -869,6 +869,7 @@ async def test_a_streamed_run_records_its_descriptions_for_the_next_turn():
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 async def test_file_understanding_describing_run_is_traced_under_the_agent_run(capfire: CaptureLogfire) -> None:
+    """Not a VCR test: it asserts the spans the local tracer exports and how they nest, which no provider exchange shows."""
     text_only = TestModel(profile=ModelProfile(supports_image_input=False))
     describer = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('a chart')]))
     agent = Agent(
