@@ -476,6 +476,35 @@ class TestSummaryUsage:
         assert [record.handler for record in result.compactions] == (['summarizing'] if summarized else [])
         assert result.usage.requests == (2 if summarized else 1)
 
+    @pytest.mark.parametrize(
+        ('reason', 'summarized'),
+        [
+            ('cache_expiry', False),
+            ('model_switch', False),
+            ('my_trigger', False),
+            ('manual', True),
+            ('context_overflow', True),
+        ],
+    )
+    async def test_an_automatic_summary_declines_when_it_would_spend_the_last_turn(
+        self, reason: str, summarized: bool
+    ) -> None:
+        """Every automatic reason wraps up on the run's last turn; one asked for by hand, or recovering from an overflow, compacts."""
+        summaries: list[str] = []
+        agent = Agent(
+            FunctionModel(lambda messages, info: _reply('done')),
+            capabilities=[SummarizingCompaction(_summarizer(summaries), keep_messages=2)],
+        )
+        result = await agent.run(
+            'next',
+            message_history=_tool_turns(3),
+            compact={'reason': reason},
+            usage_limits=UsageLimits(request_limit=2),
+        )
+        assert result.output == 'done'
+        assert bool(summaries) == summarized
+        assert [record.reason for record in result.compactions] == ([reason] if summarized else [])
+
     async def test_a_summary_the_model_asks_for_declines_when_it_would_spend_the_last_turn(self) -> None:
         """A summary the model asks for through the tool on its last turn isn't written: the run wraps up."""
         summaries: list[str] = []

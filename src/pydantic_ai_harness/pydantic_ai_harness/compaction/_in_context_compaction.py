@@ -224,8 +224,9 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] for an unparsable record, and any
     other reason leaves the request to the next capability that compacts, as it does a compacted history that isn't
     estimated smaller. A `'context_overflow'` is always left to it, since this request carries the whole history.
-    The record request counts as a request of the run, against its `request_limit` too, and on a `'threshold'` or
-    `'model_requested'` compaction it's not made when it would leave no request after the one being compacted for.
+    The record request counts as a request of the run, against its `request_limit` too, and on a compaction asked for
+    automatically (any reason but `'manual'` or `'context_overflow'`) it's not made when it would leave no request after
+    the one being compacted for.
 
     ```python
     from pydantic_ai import Agent

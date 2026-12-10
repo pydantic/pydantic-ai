@@ -646,7 +646,7 @@ left as it was), recorded on a `compact_messages` span with `compaction.skipped=
 `'no_record'`. A result that isn't estimated smaller is left to it the same way (`'not_smaller'`),
 and applied on a `'manual'` compaction. A `'context_overflow'` is always left to it, as is a turn
 that holds a provider's compaction. The record request counts in `usage.requests` and against
-`request_limit`, like a summary's, and on a `'threshold'` or `'model_requested'` compaction it isn't
+`request_limit`, like a summary's, and on an automatic compaction (any reason but `'manual'` or `'context_overflow'`) it isn't
 made when it would leave no request after the one it precedes (`'request_limit'`). A record a
 `FallbackModel` rejected was billed too, so its tokens and cost count in the run and are checked
 against its usage limits, as core counts a rejected response, though not as a request. A compaction
@@ -733,7 +733,7 @@ instance by task and step content, so a later compaction with the same task judg
 the judge agent is built once at construction, changing `judge_capabilities` afterward has no
 effect. A compaction's judge requests count as one request against a `UsageLimits` request limit,
 checked before any is sent; their tokens are the compaction's usage, added to run usage and checked
-against token and cost limits. Like `SummarizingCompaction`, it declines a `'threshold'` or `'model_requested'` compaction
+against token and cost limits. Like `SummarizingCompaction`, it declines an automatic compaction (any reason but `'manual'` or `'context_overflow'`)
 whose judge or summary request would leave no request after the one it precedes under
 `request_limit`, recording `compaction.skipped='request_limit'`. A long history's first compaction sends many judge requests, so with a
 slow judge model it can take minutes.
@@ -1322,7 +1322,7 @@ catch a runaway compaction and request or iteration limiters count compaction ca
 cost are the compaction's `CompactionResult.usage`, which Pydantic AI adds to the run's usage and
 checks against its token and cost limits. The nested summary run inherits the parent usage limits,
 with a finite request limit reduced by one so it can't spend the slot approved for the pending
-parent request. On a `'threshold'` or `'model_requested'` compaction, a summary that would leave no request after the one
+parent request. On an automatic compaction (any reason but `'manual'` or `'context_overflow'`), a summary that would leave no request after the one
 it precedes under `request_limit` isn't written: running out of requests means wrapping up, not
 summarizing. The strategy then leaves the request to the next capability and records
 `compaction.skipped='request_limit'` on a `compact_messages` span. It is filed
@@ -1389,7 +1389,7 @@ cardinality low:
 | `compaction.tokens_after` | int | Estimated token count after compaction |
 | `compaction.model_requested` | bool | `PruneToolResults` only: `true`, as the model asked for the prune |
 | `compaction.background` | str | Only with `background_start`: `used`, `stale`, or `failed`, what became of the background result |
-| `compaction.skipped` | str | On an attempt that left the request to the next capability: `summary_failed` when a summary or judgement failed, `no_record` when `InContextCompaction`'s reply had no summary, `not_smaller` when the result was discarded for not being smaller, or `request_limit` when a `'threshold'` or `'model_requested'` compaction's model call would have left no request after the one it precedes; with `not_smaller`, the `*_after` attributes describe the discarded result. Absent otherwise |
+| `compaction.skipped` | str | On an attempt that left the request to the next capability: `summary_failed` when a summary or judgement failed, `no_record` when `InContextCompaction`'s reply had no summary, `not_smaller` when the result was discarded for not being smaller, or `request_limit` when the model call of an automatic compaction (any reason but `'manual'` or `'context_overflow'`) would have left no request after the one it precedes; with `not_smaller`, the `*_after` attributes describe the discarded result. Absent otherwise |
 | `error.type` | str | With `compaction.skipped='summary_failed'` or `'no_record'`: the exception's fully qualified class name |
 | `compaction.summary_calls` | int | When the summarized history was split into chunks to fit the summarizer's window: the number of summary requests. Absent when one request was enough |
 | `compaction.target_unreached` | bool | `TieredCompaction` only: `true` when every tier ran and the history is still estimated above the target. Absent otherwise |

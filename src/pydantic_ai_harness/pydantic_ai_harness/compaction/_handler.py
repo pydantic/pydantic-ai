@@ -575,12 +575,13 @@ def declines_for_request_limit(
 ) -> bool:
     """Whether a compaction that spends model requests should leave the request to the next handler.
 
-    It does, for one a size threshold or the model asked for, when the run's `request_limit` leaves no turn after the
-    request being compacted once the compaction's own request is counted: running out of room means wrapping up, not
-    summarizing. That's recorded on a `compact_messages` span. A compaction asked for by hand, or one that recovers
-    from an overflow, goes ahead, and fails on the limit as any nested request would.
+    It does, for one asked for automatically (any reason but `'manual'` and `'context_overflow'`), when the run's
+    `request_limit` leaves no turn after the request being compacted once the compaction's own request is counted:
+    running out of room means wrapping up, not summarizing. That's recorded on a `compact_messages` span. A compaction
+    asked for by hand, or one that recovers from an overflow, goes ahead, and fails on the limit as any nested request
+    would.
     """
-    if request.reason not in ('threshold', 'model_requested') or leaves_a_turn_after_nested_request(ctx):
+    if request.reason in ('manual', 'context_overflow') or leaves_a_turn_after_nested_request(ctx):
         return False
     with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
         span.set_attributes(

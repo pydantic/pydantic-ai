@@ -365,7 +365,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         assert [record.handler for record in result.compactions] == ['in_context']
 
-    @pytest.mark.parametrize('reason', ['threshold', 'model_requested'])
+    @pytest.mark.parametrize('reason', ['threshold', 'model_requested', 'cache_expiry', 'model_switch', 'my_trigger'])
     async def test_declines_when_it_would_spend_the_last_turn(self, reason: str):
         recorder = Recorder()
         summarize = Summarize()
