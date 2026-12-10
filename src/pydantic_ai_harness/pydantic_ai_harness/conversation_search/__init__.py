@@ -1,8 +1,11 @@
-"""Conversation search capability: BM25 recall over persisted step history."""
+"""Conversation search capability: recall over persisted conversation history."""
 
 from pydantic_ai_harness.conversation_search._capability import ConversationSearch
+from pydantic_ai_harness.conversation_search._fts import SqliteIndexedHistorySource
 from pydantic_ai_harness.conversation_search._source import (
+    HistoryMatch,
     HistorySource,
+    SearchableHistorySource,
     SnapshotHistorySource,
     SnapshotStore,
 )
@@ -11,8 +14,11 @@ from pydantic_ai_harness.conversation_search._toolset import ConversationSearchT
 __all__ = [
     'ConversationSearch',
     'ConversationSearchToolset',
+    'HistoryMatch',
     'HistorySource',
     'SearchScope',
+    'SearchableHistorySource',
     'SnapshotHistorySource',
     'SnapshotStore',
+    'SqliteIndexedHistorySource',
 ]

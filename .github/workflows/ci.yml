@@ -1101,14 +1101,21 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
         shard: ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[1]' || '[1, 2]') }}
-        # 3.11 and 3.14 collect coverage, 3.13 enforces the per-test budget and 3.15 is the newest,
-        # so a pull request skips only 3.12 (see the `test` job's matrix).
+        # 3.11 and 3.14 collect coverage and 3.13 enforces the per-test budget, so a pull request skips
+        # 3.12, and 3.15 unless it changes only `pydantic-ai-harness`: the `test` job runs the newest
+        # Python on a pull request, but not for that route, where this one-shard leg is the only 3.15
+        # run of `tests/harness` and `tests/pax`. The merge queue and `main` run every version here
+        # (see the `test` job's matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
+        harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         include: >-
           ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
+          - pull_request: "true"
+            harness_only: "false"
+            python-version: "3.15"
     env:
       CI: true
       # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
@@ -1833,7 +1840,8 @@ jobs:
     needs: classify
     if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 10
+    # The Temporal replay suite starts a dev server, which may first download its binary.
+    timeout-minutes: 15
     env:
       CI: true
       # No other job installs `browser-use`, so the `coverage` job sees `BrowserUse` only from here.
@@ -1854,6 +1862,16 @@ jobs:
 
       - run: mkdir .coverage
 
+      # See the matching step in `test-durable-exec`: the Temporal replay suite below downloads the dev-server binary.
+      # Restore-only: this job installs `browser-use` outside `uv.lock`, so it never saves the shared cache.
+      - name: restore Temporal dev-server binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/temporal-dev-server
+          key: temporal-cli-${{ runner.os }}-${{ runner.arch }}-locked-${{ hashFiles('**/uv.lock') }}
+          restore-keys: |
+            temporal-cli-${{ runner.os }}-${{ runner.arch }}-locked-
+
       - run: uv sync --all-packages --all-extras --group lint
       # `--no-config`: the project's `exclude-dependencies` would otherwise drop the package too.
       - run: uv pip install --no-config "browser-use>=0.13.6,<0.14"
@@ -1862,6 +1880,13 @@ jobs:
       - run: uv run --no-sync coverage run -m pytest -rs tests/harness/browser_use tests/harness/test_spec_conformance.py
       # The capability contracts skip `BrowserUse` on every other job.
       - run: uv run --no-sync coverage run -m pytest tests/harness/test_capability_contracts.py -k BrowserUse
+      # Likewise the durable conformance suites, which `--all-extras` gives DBOS and Temporal (#14802).
+      - run: uv run --no-sync coverage run -m pytest tests/harness/test_durable_tool_io.py -k BrowserUse
+      - run: uv run --no-sync coverage run -m pytest tests/harness/test_durable_temporal_replay.py -k BrowserUse
+        env:
+          # As in `test-durable-exec`, which runs this suite for every other case.
+          BLOCKBUSTER_ENABLED: false
+          TEMPORAL_DEBUG: '1'
       - run: uv run --no-sync pyright -p tests/harness/browser_use
         env:
           PYRIGHT_PYTHON_IGNORE_WARNINGS: 1
