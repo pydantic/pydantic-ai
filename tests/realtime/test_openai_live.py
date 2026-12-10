@@ -185,6 +185,12 @@ def test_live_model_names_route_to_the_live_protocol(env: Any) -> None:
     assert isinstance(infer_realtime_model('openai:gpt-realtime'), OpenAIRealtimeModel)
 
 
+def test_a_webrtc_attach_does_not_take_the_connect_instructions() -> None:
+    """GPT-Live can't be reconfigured after the offer, so a session it attaches to announces ahead of the first note."""
+    assert OpenAILiveModel._webrtc_attach_ignores_connect_instructions  # pyright: ignore[reportPrivateUsage]
+    assert not OpenAIRealtimeModel._webrtc_attach_ignores_connect_instructions  # pyright: ignore[reportPrivateUsage]
+
+
 def test_profile(model: OpenAILiveModel) -> None:
     """Live is far more constrained than the Realtime API, and the profile is what says so."""
     assert model.profile == RealtimeModelProfile(
