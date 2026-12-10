@@ -300,3 +300,9 @@ def test_inherit_mcp_typed_in_the_editor(tmp_path: Path, typed: str, saved: bool
     source.apply(row, typed)
     assert context.store.model_settings(model) == {INHERIT_MCP: saved}
     assert ModelSettingsForm.model_validate({INHERIT_MCP: saved}).to_model_settings() == {INHERIT_MCP: saved}
+
+
+@pytest.mark.parametrize('typed', [',', ' , ', []])
+def test_inherit_mcp_rejects_no_names(typed: str | list[str]) -> None:
+    with pytest.raises(ValueError, match='name at least one server'):
+        ModelSettingsForm.model_validate({INHERIT_MCP: typed})

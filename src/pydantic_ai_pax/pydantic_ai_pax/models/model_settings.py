@@ -191,8 +191,12 @@ class ModelSettingsForm(BaseModel):
     @field_validator('claude_agent_inherit_mcp_servers', mode='before')
     @classmethod
     def server_names(cls, value: object) -> object:
-        """Take comma-separated names as typed in the settings menu."""
-        return [name.strip() for name in value.split(',') if name.strip()] if isinstance(value, str) else value
+        """Take comma-separated names as typed in the settings menu; `false` is the one way to say off."""
+        if isinstance(value, str):
+            value = [name.strip() for name in value.split(',') if name.strip()]
+        if value == []:
+            raise ValueError('name at least one server, or use true/false')
+        return value
 
     @field_validator('custom_params')
     @classmethod
