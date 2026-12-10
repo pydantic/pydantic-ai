@@ -817,9 +817,11 @@ workflow, so that does not start `ci-full-tier.yml` again. The sender check runs
 the rerun job holds the per-PR concurrency group, so an unrelated or unauthorized label event never cancels a rerun
 already in flight.
 
-Known gap: until the full rerun's `check` finishes, the earlier fast `check` is the latest result on that commit. The
-merge group runs everything, so a fast pass that a full run would have failed costs a merge-group run, never
-correctness. Adding a job to the fast tier changes `FAST_SKIPPED_JOBS` in `.github/scripts/test_ci_matrix.py`.
+Known gap: a fast `check` passes without coverage or most Python versions, and stays the latest result on its commit
+until a full rerun finishes. A pull request that never gets `ci:full` or `douwebot` has its first full run in the merge
+group, so the merge bar in `.agents/skills/pushing-commits-to-the-repo/SKILL.md` asks for a full-tier pass before
+`CI` counts. The merge group runs everything, so a fast pass that a full run would have failed costs a merge-group run,
+never correctness. Adding a job to the fast tier changes `FAST_SKIPPED_JOBS` in `.github/scripts/test_ci_matrix.py`.
 
 # A copy of the repository picks the `CI` Linux runner
 
