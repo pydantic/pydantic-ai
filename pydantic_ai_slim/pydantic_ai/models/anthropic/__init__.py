@@ -307,7 +307,7 @@ try:
     )
     from ._request_params import (
         MAX_NON_STREAMING_TOKENS,
-        MIN_TOKENS_AFTER_THINKING_BUDGET,
+        MIN_TOKENS_AFTER_THINKING_BUDGET as _MIN_TOKENS_AFTER_THINKING_BUDGET,
         CountTokensArgs,
         MessagesCreateArgs,
         PreparedMessagesCreate,
@@ -2192,7 +2192,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         ):
             thinking = thinking.copy()
             thinking['budget_tokens'] = max(
-                _MIN_THINKING_BUDGET, explicit_max_tokens - MIN_TOKENS_AFTER_THINKING_BUDGET
+                _MIN_THINKING_BUDGET, explicit_max_tokens - _MIN_TOKENS_AFTER_THINKING_BUDGET
             )
             effective_thinking = resolve_effective_thinking(model_settings, thinking)
         stop_sequences = model_settings.get('stop_sequences', OMIT)
