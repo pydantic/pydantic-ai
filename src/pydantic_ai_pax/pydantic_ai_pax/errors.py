@@ -24,12 +24,13 @@ def _chain(error: BaseException) -> Iterator[BaseException]:
         current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
 
 
-def _connection_message(*, error: 'ModelConnectionError', message: str, chain: list[BaseException]) -> str:
+def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseException]) -> str:
     """Format a connection error with its model, phase and innermost OS/transport cause.
 
     Only OS and transport exceptions show their message text, so SDK/provider wrapper text (which may embed
     credential material) stays hidden; mirrors core's `_TRANSPORT_PHASES` package matching.
     """
+    message = str(error)
     normalized = ' '.join(message.split())
     causes = [
         text
@@ -75,5 +76,5 @@ def error_message(error: BaseException) -> str:
             )
     message = str(error)
     if isinstance(error, ModelConnectionError) and not isinstance(error, ModelHTTPError):
-        return _connection_message(error=error, message=message, chain=chain)
+        return _connection_message(error=error, chain=chain)
     return message
