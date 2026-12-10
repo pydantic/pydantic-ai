@@ -1,8 +1,9 @@
-"""Every regular expression `pydantic_ai_pax` ships scans repeated adversarial input in linear time.
+"""Check `pydantic_ai_pax` regular expressions for linear-time scanning of repeated adversarial input.
 
 Mirrors `tests/test_regex_linearity.py` and `tests/harness/test_regex_linearity.py` using `PackageScan` and
 `linearity_failure`. Calls whose pattern is imported, computed at runtime, or compiled from `bytes` are listed in
-`RUNTIME_PATTERNS`, with built-in string patterns checked through `PATTERN_TABLES`.
+`RUNTIME_PATTERNS`, with built-in string patterns checked through `PATTERN_TABLES`. Pre-existing patterns that still
+fail are listed in `KNOWN_NONLINEAR` as strict xfails, tracked in https://github.com/pydantic/pydantic-ai/issues/17179.
 """
 
 from __future__ import annotations
@@ -54,7 +55,7 @@ KNOWN_NONLINEAR: dict[str, str] = {
     'ui/rendering/command_syntax.py::_LITERAL': 'pre-existing shell comment lookbehind pattern',
     'ui/rendering/command_syntax.py::_VERSION': 'pre-existing trailing version-suffix pattern',
 }
-"""Pre-existing `pydantic_ai_pax` patterns outside this PR that currently fail `linearity_failure`."""
+"""Pre-existing `pydantic_ai_pax` patterns that still fail `linearity_failure`, tracked in https://github.com/pydantic/pydantic-ai/issues/17179."""
 
 _SCAN = PackageScan(Path(pydantic_ai_pax.__file__).parent)
 _CHECKED = _SCAN.checked_patterns(PATTERN_TABLES)
