@@ -78,13 +78,11 @@ _FILE_SHAPED: dict[str, JsonValue] = {
     'url': 'https://example.com/chart.png',
     'media_type': 'image/png',
 }
+"""Tool output that is data shaped like a serialized `ImageUrl`, not a file item."""
 
 
 def _tool_return_contents(messages: list[ModelMessage]) -> list[object]:
     return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
-
-
-"""Tool output that is data shaped like a serialized `ImageUrl`, not a file item."""
 
 
 def _make_model(counter: dict[str, int] | None = None, text: str = 'ok') -> FunctionModel:

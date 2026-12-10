@@ -13,6 +13,7 @@ from pydantic_ai.durable_exec import (
     RoleBasedOperationConfig,
     ToolsetCallToolId,
 )
+from pydantic_ai.messages import _FILE_DIGESTS_KEY  # pyright: ignore[reportPrivateUsage]
 
 from .._non_retryable import (
     is_recorded_failure,
@@ -32,11 +33,12 @@ from ._context import current_async_task_context
 
 # A tool-call checkpoint holds the raw return value. A `ToolReturn`, a result carrying `side_effects`, or a result
 # holding file items (whose record a raw value can't carry) has no raw form, so it goes under this key.
+#
+# `_FILE_DIGESTS_KEY` names the record of the file items in a tool result, which tells them apart from data shaped
+# like them when it loads. A raw checkpoint holds no file items, so it loads with an empty record and file-shaped data
+# in it stays data.
 _ENVELOPE_KEY = '__pydantic_ai_harness_absurd_tool_result__'
 _RAW_RESULT_KINDS = frozenset({'tool_return', 'tool_content_result'})
-# The record of the file items in a tool result, which tells them apart from data shaped like them when it loads.
-# A raw checkpoint holds no file items, so it loads with an empty record and file-shaped data in it stays data.
-_FILE_DIGESTS_KEY = 'content_file_digests'
 # Control flow (`ModelRetry`, `CallDeferred`, ...) is checkpointed whole, under a key of its own, so a replay serves
 # the recorded outcome instead of running the call, and its I/O, again. A tool's own return value shaped like this is
 # enveloped, so it reads back as itself. One case reads back as control flow: a task in flight across this change whose
