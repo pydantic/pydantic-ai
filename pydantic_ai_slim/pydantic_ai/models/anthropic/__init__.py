@@ -904,12 +904,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     # request size here — but it also keeps a `tool_result` whose `tool_use` was trimmed away from
     # 400ing, since validation runs even on ignored content.
     #
-    # Both declarations match the inherited defaults, restated because they're what makes this
-    # adapter's trim correct rather than an accident: the summary is plaintext message content, so
-    # there is no encrypted blob to require, and the standing prompt travels in the top-level
-    # `system` parameter, rebuilt from the opening `SystemPromptPart`s on every request, so the trim
-    # has to re-insert them.
-    compaction_requires_encrypted_content = False
+    # Matches the inherited default, restated because it's what makes this adapter's trim correct
+    # rather than an accident: the standing prompt travels in the top-level `system` parameter,
+    # rebuilt from the opening `SystemPromptPart`s on every request, so the trim has to re-insert them.
     compaction_retains_standing_prompt = False
     _honors_compaction_boundaries = True
     # The Messages API has no audio or video block, and its document block takes a PDF or plain text.
@@ -2211,6 +2208,15 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             inference_geo=OMIT if count_tokens else self._effective_inference_geo(model_settings, anthropic_profile),
         )
 
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        # A message thread is resolved from, and recorded with a digest of, the whole history.
+        merged = cast(AnthropicModelSettings, merge_model_settings(self.settings, model_settings) or {})
+        if merged.get('anthropic_previous_message_id') is not None:
+            return messages
+        return self._trim_plain_history_before_compaction(messages)
+
     def _stale_thinking_block_recovery_history(
         self, messages: list[ModelMessage]
     ) -> tuple[list[ModelMessage], ModelResponse | None]:
@@ -2698,8 +2704,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     items.append(
                         CompactionPart(
                             content=item.content,
+                            encrypted_content=item.encrypted_content,
                             provider_name=self.system,
-                            provider_details=compaction_provider_details(item.encrypted_content, item.signature),
+                            provider_details=compaction_provider_details(item.signature),
                         )
                     )
                 case _:
@@ -3567,6 +3574,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         late_return_ids = self._late_native_tool_return_ids(message)
         # The blocks that open the content and are all results for native calls made in an earlier response.
         late_results = 0
+        # Whether an advisor block was left out since the last block that was sent.
+        advisor_gap = False
         for response_part in message.parts:
             emitted = len(assistant_content_params)
             match response_part:
@@ -3592,6 +3601,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     raise _unconverted_speech_part_error()
                 case _:
                     assert_never(response_part)
+            advisor_gap = self._leave_out_joined_thinking(
+                response_part, assistant_content_params, emitted, advisor_gap, map_context
+            )
             if (
                 late_results == emitted
                 and isinstance(response_part, NativeToolReturnPart)
@@ -3601,6 +3613,38 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         self._append_model_response_turns(
             assistant_content_params, carried_thinking_params, late_results, map_context.anthropic_messages
         )
+
+    @staticmethod
+    def _leave_out_joined_thinking(
+        part: ModelResponsePart,
+        assistant_content_params: list[_AssistantContentBlockParam],
+        emitted: int,
+        advisor_gap: bool,
+        map_context: _MapMessagesContext,
+    ) -> bool:
+        """Take back a thinking block that leaving out advisor blocks put directly after another one.
+
+        `part` was just mapped, onto the `emitted` blocks before it. Returns whether an advisor block has been left
+        out since the last block that is sent.
+
+        Anthropic rejects signed thinking blocks that end up side by side after the blocks between them are removed:
+        "`thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified" (verified live
+        on Claude Haiku 5.5 and Sonnet 4.6). Leaving the later ones out is accepted:
+        https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/change-tools-or-instructions
+        """
+        if (
+            not map_context.advisor_active
+            and isinstance(part, (NativeToolCallPart, NativeToolReturnPart))
+            and part.tool_name == AdvisorTool.kind
+        ):
+            return True
+        if not advisor_gap or len(assistant_content_params) == emitted:
+            return advisor_gap
+        last_two = assistant_content_params[-2:]
+        if len(last_two) == 2 and all(block['type'] in ('thinking', 'redacted_thinking') for block in last_two):
+            assistant_content_params.pop()
+            return True
+        return False
 
     @staticmethod
     def _append_model_response_turns(
@@ -3726,10 +3770,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         # The same predicate `_trim_before_compaction` drops history before a compaction part by.
         if self.accepts_stateless_artifacts(message, part):  # pragma: no branch
             compaction_block = BetaCompactionBlockParam(content=part.content, type='compaction')
-            details = part.provider_details or {}
-            if (encrypted_content := details.get('encrypted_content')) is not None:
-                compaction_block['encrypted_content'] = encrypted_content
-            if (signature := details.get('signature')) is not None:
+            if part.encrypted_content is not None:
+                compaction_block['encrypted_content'] = part.encrypted_content
+            if (signature := (part.provider_details or {}).get('signature')) is not None:
                 compaction_block['signature'] = signature
             assistant_content_params.append(compaction_block)
 

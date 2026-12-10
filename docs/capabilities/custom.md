@@ -937,7 +937,7 @@ print(logger.nodes)
 
 You can also use `wrap_node_run` to modify graph progression — for example, limiting the number of model requests per run:
 
-```python {title="node_modification_example.py" test="skip" lint="skip"}
+```python {title="node_modification_example.py" test="skip - AgentNode[Any] raises at runtime, see #16646" lint="skip"}
 from dataclasses import dataclass
 from typing import Any
 
@@ -974,6 +974,7 @@ See [Iterating Over an Agent's Graph](../agent.md#iterating-over-an-agents-graph
 
 | Hook | Signature | Purpose |
 |---|---|---|
+| [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, messages: list[`[`ModelMessage`][pydantic_ai.messages.ModelMessage]`]) -> list[`[`ModelMessage`][pydantic_ai.messages.ModelMessage]`]` | Rewrite the message history before the request step's attempts, keeping the result (see [processing history](#processing-history)) |
 | [`before_model_request`][pydantic_ai.capabilities.AbstractCapability.before_model_request] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, request_context: `[`ModelRequestContext`][pydantic_ai.models.ModelRequestContext]`) -> `[`ModelRequestContext`][pydantic_ai.models.ModelRequestContext] | Modify messages, settings, parameters, or model before the model call |
 | [`prepare_model_request`][pydantic_ai.capabilities.AbstractCapability.prepare_model_request] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, request_context: `[`ModelRequestContext`][pydantic_ai.models.ModelRequestContext]`) -> `[`ModelRequestContext`][pydantic_ai.models.ModelRequestContext] | Prepare each attempt at the request for the model about to serve it (see [attempts](#model-request-attempts)) |
 | [`after_model_request`][pydantic_ai.capabilities.AbstractCapability.after_model_request] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, *, request_context: `[`ModelRequestContext`][pydantic_ai.models.ModelRequestContext]`, response: `[`ModelResponse`][pydantic_ai.messages.ModelResponse]`) -> `[`ModelResponse`][pydantic_ai.messages.ModelResponse] | Modify the model's response |
@@ -990,6 +991,49 @@ To skip the model call entirely and provide a replacement response, raise [`Skip
 `before_model_request` hooks see the full `request_context.messages` list, including any [message history](../message-history.md) passed to `agent.run()`. See [Changing what the model sees](#steering-messages-and-reminders) for how to add steering messages and reminders, and how to change only what one request sends.
 
 To change the [instructions](../agent.md#instruction-parts) for a request, rewrite `request_context.model_request_parameters.instruction_parts` — that's what the model is sent, and the [`ModelRequest`][pydantic_ai.messages.ModelRequest] recorded in message history is re-rendered from it once the hooks have run, so history and traces show what was actually sent. Assigning to that message's `instructions` is not propagated back into the parts and does not reach the model. The parts also include the instructions of any [on-demand capability](on-demand.md) the model has loaded, which reach the model through message history rather than the prefix: [`instruction_visibility_of(part)`][pydantic_ai.models.ModelRequestParameters.instruction_visibility_of] is `'via_history'` for those, and a change you make to them is [appended](on-demand.md) as an update.
+
+#### Processing history {#processing-history}
+
+[`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] rewrites the message history before it's sent, to filter, redact or trim it. It runs once per request step, right before the same capability's `before_model_request`, and what it returns is both sent and kept: it replaces the run's history, so later requests and [`all_messages()`][pydantic_ai.agent.AgentRunResult.all_messages] start from it.
+
+```python {title="redact_emails.py"}
+import re
+from dataclasses import dataclass, replace
+from typing import Any
+
+from pydantic_ai import Agent, ModelMessage, ModelRequest, RunContext, UserPromptPart
+from pydantic_ai.capabilities import AbstractCapability
+
+EMAIL = re.compile(r'[\w.+-]+@[\w-]+(\.[\w-]+)+')
+
+
+def redacted(message: ModelMessage) -> ModelMessage:
+    if not isinstance(message, ModelRequest):
+        return message
+    parts = [
+        replace(part, content=EMAIL.sub('[email]', part.content))
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        else part
+        for part in message.parts
+    ]
+    return replace(message, parts=parts)
+
+
+@dataclass
+class RedactEmails(AbstractCapability[Any]):
+    async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [redacted(message) for message in messages]
+
+
+agent = Agent('{{ openai:medium }}', capabilities=[RedactEmails()])
+result = agent.run_sync('Write to me at jane@example.com.')
+request = result.all_messages()[0]
+assert isinstance(request, ModelRequest)
+print([part.content for part in request.parts if isinstance(part, UserPromptPart)])
+#> ['Write to me at [email].']
+```
+
+Return new message and part objects for what you change, as `dataclasses.replace` does here, rather than mutating the ones the history holds. [`ProcessHistory`](process-history.md) runs a history processor function as this hook. A [realtime session](../realtime/capabilities.md#processing-seeded-history) runs it once over the history it's seeded with, before it connects. [Which hook to use for the history](../hooks.md#which-hook-when) compares it with compaction and request-only changes.
 
 #### Changing what the model sees: steering messages and reminders {#steering-messages-and-reminders}
 
@@ -1038,7 +1082,8 @@ Unlike [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], which starts a new ste
 
 ```text
 wrap_model_request(handler)              once per step
-  └─ handler: before_model_request      once per step
+  └─ handler: process_history,          once per step, for each capability in turn
+              before_model_request
        └─ for each attempt:
             prepare_model_request        the model about to serve this attempt is known
             compact_history              only when compaction was requested
@@ -1047,7 +1092,7 @@ wrap_model_request(handler)              once per step
               └─ success → after_model_request ────┴─ RetryModelRequest → next attempt
 ```
 
-Everything that depends on which model serves the request runs per attempt: `prepare_model_request`, the model's own message preparation, and token counting for [`UsageLimits.count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request]. An attempt at another model than the one `before_model_request` left the request on also resolves the agent's and capabilities' instructions and the model settings again, including [`get_instructions`][pydantic_ai.capabilities.AbstractCapability.get_instructions] and [`get_model_settings`][pydantic_ai.capabilities.AbstractCapability.get_model_settings] callables, with that model as `ctx.model`; settings and instruction parts a `before_model_request` hook changed are kept. That happens before `prepare_model_request` runs, so to move an attempt to another model with that model's instructions and settings, raise `RetryModelRequest(model)` rather than assigning `request_context.model`. Each attempt starts from the request `before_model_request` produced, so an attempt never inherits preparation done for a different model. Put per-model work like context-window fitting in `prepare_model_request`, and work that should happen once per step, like a history processor or an injected message, in `before_model_request`; compaction has a hook of its own, [`compact_history`](compaction.md#the-compaction-hook), which runs after `prepare_model_request`, so it sees the instructions and settings resolved for the model serving the attempt. Changes `prepare_model_request` makes to `request_context` shape the request that is sent for that attempt and are not persisted to message history, including on an attempt that compacts it: see [request-only changes and compaction](#request-only-changes-and-compaction). Changes made through [`RunContext.messages`][pydantic_ai.tools.RunContext.messages], the run's persistent history, do persist and are not rolled back for a further attempt: use them for state that doesn't depend on the attempt, such as a record later turns should reuse.
+Everything that depends on which model serves the request runs per attempt: `prepare_model_request`, the model's own message preparation, and token counting for [`UsageLimits.count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request]. An attempt at another model than the one `before_model_request` left the request on also resolves the agent's and capabilities' instructions and the model settings again, including [`get_instructions`][pydantic_ai.capabilities.AbstractCapability.get_instructions] and [`get_model_settings`][pydantic_ai.capabilities.AbstractCapability.get_model_settings] callables, with that model as `ctx.model`; settings and instruction parts a `before_model_request` hook changed are kept. That happens before `prepare_model_request` runs, so to move an attempt to another model with that model's instructions and settings, raise `RetryModelRequest(model)` rather than assigning `request_context.model`. Each attempt starts from the request `before_model_request` produced, so an attempt never inherits preparation done for a different model. Put per-model work like context-window fitting in `prepare_model_request`, and work that should happen once per step in `process_history`, for a history processor, or `before_model_request`, for an injected message; compaction has a hook of its own, [`compact_history`](compaction.md#the-compaction-hook), which runs after `prepare_model_request`, so it sees the instructions and settings resolved for the model serving the attempt. Changes `prepare_model_request` makes to `request_context` shape the request that is sent for that attempt and are not persisted to message history, including on an attempt that compacts it: see [request-only changes and compaction](#request-only-changes-and-compaction). Changes made through [`RunContext.messages`][pydantic_ai.tools.RunContext.messages], the run's persistent history, do persist and are not rolled back for a further attempt: use them for state that doesn't depend on the attempt, such as a record later turns should reuse.
 
 A response that was rejected never reaches history, but its tokens and cost still count toward the run's usage and its token and cost limits. `usage.requests` counts the step once. A streamed request can be re-attempted only while the stream is being opened: raising `RetryModelRequest` from `after_model_request` on a streamed request raises [`UserError`][pydantic_ai.exceptions.UserError], because the response has already been streamed. A step can make at most 100 attempts, after which a `UserError` is raised.
 
@@ -1308,7 +1353,7 @@ Error hooks use **raise-to-propagate, return-to-recover** semantics:
 
 With multiple capabilities, `on_*_error` hooks fire in **reverse** capability order (like `after_*`). The first capability to return a result **recovers** the error — remaining capabilities' error hooks are not called. If a handler re-raises or raises a new exception, the next capability in the chain sees that exception. [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] is the exception: it answers for the whole chain and propagates straight away, rather than being handed to the next capability as its error.
 
-```python {title="error_hooks_example.py" test="skip" lint="skip"}
+```python {title="error_hooks_example.py" lint="skip"}
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -1405,7 +1450,7 @@ A run that ends with an error, is [cancelled](../agent.md#cancelling-a-run), [ti
 
 Each run has its own registry, which a run started from inside it doesn't share. Call `ctx.in_flight` from the asyncio event loop running the agent, such as from an async tool or a hook; from another thread, schedule a call to `settle()` on that loop, captured with `asyncio.get_running_loop()` where you registered the work. Once the run has ended, `'detach'` work can be settled from anywhere. Other async backends, such as Trio, aren't supported. It raises a `UserError` inside a durable execution engine's activity, step or task, where work it started would be lost on replay.
 
-In a [durable run](../durable_execution/overview.md), `ctx.in_flight` works in the durable container's own code, such as a capability hook or a tool that runs there, where [`ctx.in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context] is `True`. The work runs on the container's event loop, and the durable units it calls are recorded like the run's own. That code is replayed on recovery, so the work must be deterministic too: it calls durable units, such as tools, and the engine's own primitives, such as a Temporal timer, rather than doing I/O itself. Temporal records when each activity and timer completes, so a replay sees the work finish at the same point. Prefect doesn't record when work finishes relative to its tasks, so a replay can make the run's wait for `'drain'` work end at a different point. Prefect identifies tasks by their arguments, so the run still gets each task's own result. On Prefect, run work that must finish before the run goes on in the tool call itself. `ctx.in_flight` raises a `UserError` on an engine that identifies each recorded unit by the order it starts in, DBOS, AWS Lambda, Absurd and pgtask, until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500) lands: on recovery, recorded units return straight away, so the work and the run could start units in a different order and read each other's recorded results. On Azure Durable Task, each dispatch of the orchestration runs the agent again from its history and stops its tasks at the end of the dispatch, so a `finally` in started work runs once per dispatch. When a durable run waits for an external event that the engine records, such as an answer to a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler that takes a resume token, the wait applies each piece of work's `on_end`. `'cancel'` work is cancelled before the wait. `'drain'` work keeps running through it, and the run only goes on once that work has finished too. `'detach'` work is left alone. On an engine that refuses the wait, the wait still raises its error, after cancelling the `'cancel'` work. This wait emits no `'draining'` or `'drained'` events and opens no span: the run is not ending.
+In a [durable run](../durable_execution/overview.md), `ctx.in_flight` works in the durable container's own code, such as a capability hook or a tool that runs there, where [`ctx.in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context] is `True`. The work runs on the container's event loop, and the durable units it calls are recorded like the run's own. That code is replayed on recovery, so the work must be deterministic too: it calls durable units, such as tools, and the engine's own primitives, such as a Temporal timer, rather than doing I/O itself. Temporal records when each activity and timer completes, so a replay sees the work finish at the same point. Prefect doesn't record when work finishes relative to its tasks, so a replay can make the run's wait for `'drain'` work end at a different point. Prefect identifies tasks by their arguments, so the run still gets each task's own result. On Prefect, run work that must finish before the run goes on in the tool call itself. `ctx.in_flight` raises a `UserError` on an engine that identifies each recorded unit by the order it starts in, DBOS, Hatchet, AWS Lambda, Absurd and pgtask, until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500) lands: on recovery, recorded units return straight away, so the work and the run could start units in a different order and read each other's recorded results. On Azure Durable Task, each dispatch of the orchestration runs the agent again from its history and stops its tasks at the end of the dispatch, so a `finally` in started work runs once per dispatch. When a durable run waits for an external event that the engine records, such as an answer to a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler that takes a resume token, the wait applies each piece of work's `on_end`. `'cancel'` work is cancelled before the wait. `'drain'` work keeps running through it, and the run only goes on once that work has finished too. `'detach'` work is left alone. On an engine that refuses the wait, the wait still raises its error, after cancelling the `'cancel'` work. This wait emits no `'draining'` or `'drained'` events and opens no span: the run is not ending.
 
 ## Durable capability operations {#durable-capability-operations}
 
@@ -1559,7 +1604,7 @@ Prefer this over raising from a hook. A `for_agent` that looks for a durability 
 
 [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] wraps another capability and delegates all methods to it — similar to [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] for toolsets. Subclass it to override specific methods while delegating the rest:
 
-```python {title="wrapper_capability_example.py" test="skip" lint="skip"}
+```python {title="wrapper_capability_example.py" lint="skip"}
 from dataclasses import dataclass
 from typing import Any
 
@@ -2012,7 +2057,7 @@ RateLimit = "my_package.capabilities:RateLimit"
 
 Override [`from_spec`][pydantic_ai.capabilities.AbstractCapability.from_spec] when the constructor takes types that can't be represented in YAML/JSON. The spec fields should mirror the dataclass fields, but with serializable types:
 
-```python {title="from_spec_override_example.py" test="skip" lint="skip"}
+```python {title="from_spec_override_example.py" lint="skip"}
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any

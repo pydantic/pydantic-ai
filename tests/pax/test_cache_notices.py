@@ -46,7 +46,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     collect,
 )
-from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.plugins.loader import PluginLoader, plugin_summary
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import Tasks
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
@@ -156,7 +156,7 @@ def test_cache_notice_formatting_and_sanitization() -> None:
         model_name='claude-sonnet-4-5',
     )
     assert cache_footer_label(miss) == 'cache miss 0/166k'
-    assert cache_footer_label(miss, subagent=True) == 'sub-agent cache miss 0/166k'
+    assert cache_footer_label(miss, sub_agent=True) == 'sub-agent cache miss 0/166k'
     assert cache_notice_row(miss).plain == (
         'Prompt cache: request 2 reused 0 of ~166,000 previously cached tokens (anthropic/claude-sonnet-4-5).'
     )
@@ -173,8 +173,8 @@ def test_cache_notice_formatting_and_sanitization() -> None:
         model_name=None,
     )
     assert cache_footer_label(drop) == 'cache drop 41k/1.5m'
-    assert cache_footer_label(drop, subagent=True) == 'sub-agent cache drop 41k/1.5m'
-    assert cache_notice_row(drop, subagent='Explore [12345678]').plain == (
+    assert cache_footer_label(drop, sub_agent=True) == 'sub-agent cache drop 41k/1.5m'
+    assert cache_notice_row(drop, sub_agent='Explore [12345678]').plain == (
         'Prompt cache (Explore [12345678]): request 1 reused 41,000 of ~1,500,000 tokens cached in an earlier turn.'
     )
 
@@ -549,10 +549,10 @@ async def test_task_renderers_skip_part_deltas_and_emit_on_held_start(
     host = PluginHost[None](name='label', console=Console(file=io.StringIO()), settings={})
     label_plugin = Label.from_host(host)
     loaded = collect(label_plugin)
-    assert loaded.summary() == '1 renderer'
+    assert plugin_summary(loaded) == '1 renderer'
 
     base = Plugin[NoSettings, None](host, NoSettings())
-    assert collect(base).summary() == 'nothing yet'
+    assert plugin_summary(collect(base)) == 'nothing yet'
     task = TaskInfo(
         id='t1',
         parent_id=None,
