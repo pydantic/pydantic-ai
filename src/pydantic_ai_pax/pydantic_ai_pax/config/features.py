@@ -27,6 +27,7 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'logfire-variables-key',
         'compaction-background',
         'compaction-threshold-tokens',
+        'compaction-search-history',
         'mcp-defer-loading',
         'aoe-titles',
         'sandbox-bubblewrap',
