@@ -103,11 +103,11 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
                 # `asyncio.wait` never forwards our own cancellation into `runner`, so a
                 # `CancelledError` here is external and must propagate after draining `runner`.
                 await asyncio.wait((runner,))
-            except asyncio.CancelledError:
+            except asyncio.CancelledError:  # pragma: lax no cover -- a cancel landing while the runner closes.
                 runner.cancel()
                 await asyncio.wait((runner,))
                 raise
-            if not runner.cancelled():
+            if not runner.cancelled():  # pragma: no branch -- only the loop shutting down cancels the runner.
                 runner.result()
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:

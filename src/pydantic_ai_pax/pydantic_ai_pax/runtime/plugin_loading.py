@@ -122,7 +122,7 @@ class _Served(AbstractToolset[DepsT]):
     )
 
     @property
-    def id(self) -> str | None:
+    def id(self) -> str | None:  # pragma: no cover -- required by `AbstractToolset`; nothing reads a step toolset's id.
         return None
 
     async def for_run(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT]:
@@ -171,9 +171,6 @@ class _ToolsOnly(WrapperToolset[DepsT]):
     """The tools alone, while their plugin stays loaded: instructions arrive with its binding on the next prompt."""
 
     loaded: Callable[[], bool]
-
-    async def get_instructions(self, ctx: RunContext[DepsT]) -> None:
-        return None
 
     async def get_tools(self, ctx: RunContext[DepsT]) -> dict[str, ToolsetTool[DepsT]]:
         return await super().get_tools(ctx) if self.loaded() else {}

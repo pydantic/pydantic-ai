@@ -6,7 +6,7 @@ import signal
 import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import anyio
 import pytest
@@ -19,11 +19,19 @@ from rich.console import Console
 from rich.style import Style
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.ask_user import AskUserAnsweredEvent, AskUserResponse
+from pydantic_ai_harness.ask_user import (
+    AskUserAnsweredEvent,
+    AskUserRequest,
+    AskUserRequestedEvent,
+    AskUserResponse,
+    Question,
+    QuestionOption,
+)
 from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
     DelegationStartedEvent,
@@ -430,12 +438,25 @@ async def test_close_still_closes_plugins_when_saving_an_unsaved_turn_raises(
     assert runtime.tasks not in process.tasks.views
 
 
-async def test_reload_takes_no_arguments_and_plan_approvals_are_built_once(tmp_path: Path) -> None:
+async def test_reload_takes_no_arguments(tmp_path: Path) -> None:
     runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
     with pytest.raises(ValueError, match='Usage: /reload'):
         runtime.request_reload(['now'])
-    handler = runtime._plan_approval_handler()  # pyright: ignore[reportPrivateUsage]
-    assert runtime._plan_approval_handler() is handler  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_every_run_binds_the_same_terminal_plan_approval(tmp_path: Path) -> None:
+    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    runtime.console = Console(file=io.StringIO(), force_terminal=True)
+    runtime.plan_mode.set_active(True)
+    [first], [second] = (
+        [
+            cast(object, capability)
+            for capability in runtime.run_plugins()
+            if isinstance(capability, HandleDeferredToolCalls)
+        ]
+        for _ in range(2)
+    )
+    assert first is second
 
 
 async def test_wake_reaches_the_editor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -471,6 +492,12 @@ async def test_an_answer_to_a_question_not_waited_on_ends_no_wait(tmp_path: Path
     runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
     status = QuestionStatus[None](session=runtime.live_session)
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run')
-    answered = AskUserAnsweredEvent(request_id='unknown', response=AskUserResponse(cancelled=True))
-    await status._answered(ctx, answered)  # pyright: ignore[reportPrivateUsage]
-    assert status.waits == {}
+    question = Question(
+        header='Pick', question='Which?', options=(QuestionOption(label='A'), QuestionOption(label='B'))
+    )
+    await status.on_event(ctx, event=AskUserRequestedEvent(request=AskUserRequest(id='asked', questions=(question,))))
+    cancelled = AskUserResponse(cancelled=True)
+    await status.on_event(ctx, event=AskUserAnsweredEvent(request_id='unknown', response=cancelled))
+    assert list(status.waits['run']) == ['asked']
+    await status.on_event(ctx, event=AskUserAnsweredEvent(request_id='asked', response=cancelled))
+    assert status.waits['run'] == {}

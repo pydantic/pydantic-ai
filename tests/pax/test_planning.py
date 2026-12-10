@@ -29,7 +29,14 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.planning import PlanCreatedEvent, PlanItem, Planning, SqlitePlanStore, TaskStatus
+from pydantic_ai_harness.planning import (
+    InMemoryPlanStore,
+    PlanCreatedEvent,
+    PlanItem,
+    Planning,
+    SqlitePlanStore,
+    TaskStatus,
+)
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.app import create_stock_agent
@@ -648,8 +655,13 @@ async def test_the_disabled_builtin_adds_no_tools(tmp_path: Path) -> None:
     assert (tmp_path / PLAN_DATABASE).exists()
 
 
-async def test_a_plan_change_without_a_tool_call_draws_nothing() -> None:
+class UnreadPlans(InMemoryPlanStore):
+    async def get_items(self) -> list[PlanItem]:
+        raise AssertionError('A plan change without a tool call has no panel to draw.')
+
+
+async def test_a_plan_change_without_a_tool_call_reads_no_plan() -> None:
     panels = PlanPanels[None]()
-    event = PlanCreatedEvent(item=PlanItem(content='Plan'), tool_call_id=None)
-    await panels._changed(RunContext(deps=None, model=TestModel(), usage=RunUsage()), event)  # pyright: ignore[reportPrivateUsage]
-    assert panels._panels == {}  # pyright: ignore[reportPrivateUsage]
+    panels.track('run', UnreadPlans())
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run')
+    await panels.on_event(ctx, event=PlanCreatedEvent(item=PlanItem(content='Plan'), tool_call_id=None))

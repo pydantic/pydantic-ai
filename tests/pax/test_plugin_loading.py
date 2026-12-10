@@ -27,7 +27,9 @@ from pydantic_ai.messages import (
     InstructionPart,
     ModelMessage,
     ModelRequest,
+    ModelResponse,
     PartStartEvent,
+    TextPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -59,7 +61,6 @@ from pydantic_ai_pax.runtime.plugin_loading import (
     LoadAuthoredPlugin,
     _Owned,  # pyright: ignore[reportPrivateUsage]
     _Served,  # pyright: ignore[reportPrivateUsage]
-    _ToolsOnly,  # pyright: ignore[reportPrivateUsage]
     is_plain,
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
@@ -1056,24 +1057,31 @@ def test_loading_plugins_offers_nothing_outside_a_session() -> None:
     assert load_plugin(PluginLoadingPlugin, host).capabilities == ()
 
 
-async def test_served_toolsets_have_no_id_and_loaded_tools_bring_no_instructions() -> None:
-    assert _Served[None](serving=list).id is None
-    tools = _ToolsOnly[None](FunctionToolset(), loaded=lambda: True)
-    assert await tools.get_instructions(RunContext(deps=None, model=TestModel(), usage=RunUsage())) is None
-
-
-def test_appended_instructions_mark_parts_and_functions_to_append() -> None:
+async def test_appended_instructions_mark_parts_and_functions_to_append() -> None:
     def later(ctx: RunContext[None]) -> str:
-        raise NotImplementedError
+        return 'later'
 
+    sent: list[InstructionPart] = []
+
+    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.extend(info.model_request_parameters.instruction_parts or ())
+        return ModelResponse(parts=[TextPart('done')])
+
+    wrapped = Capability[None](instructions=[InstructionPart('part'), later])
+    agent = Agent(
+        FunctionModel(reply), deps_type=type(None), capabilities=[AppendedInstructions(wrapped, key='plugin:x')]
+    )
+    await agent.run('hi')
+    assert [(part.content.splitlines()[1], part.dynamic, part.on_change) for part in sent] == [
+        ('part', True, 'append'),
+        ('later', True, 'append'),
+    ]
+
+
+def test_a_capability_function_is_not_plain() -> None:
     def per_run(ctx: RunContext[None]) -> None:
         raise NotImplementedError
 
-    wrapped = Capability[None](instructions=[InstructionPart('part'), later])
-    collected = AppendedInstructions(wrapped, key='plugin:x')._collect_instructions()  # pyright: ignore[reportPrivateUsage]
-    assert [(sourced.dynamic, sourced.on_change) for sourced in collected] == [(True, 'append'), (True, 'append')]
-    assert collected[0].instruction == InstructionPart('part', dynamic=True, on_change='append')
-    assert collected[1].instruction is later
     assert not is_plain(per_run)
 
 

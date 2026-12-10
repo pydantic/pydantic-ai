@@ -21,12 +21,7 @@ from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
-from pydantic_ai_pax.cli.acp import (
-    TERMINAL_AUTH_ID,
-    PaxACPAgent,
-    _runs_terminal_auth,  # pyright: ignore[reportPrivateUsage]
-    open_acp_agent,
-)
+from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -701,6 +696,9 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
     assert 'Untrusted repo rule.' not in re_enabled_instructions
 
 
-def test_a_client_without_capabilities_gets_no_terminal_auth() -> None:
-    """The SDK passes defaults rather than `None` over the wire, so this is checked directly."""
-    assert not _runs_terminal_auth(None)
+async def test_a_client_without_capabilities_gets_no_terminal_auth(tmp_path: Path) -> None:
+    """The SDK passes defaults rather than `None` over the wire, so the adapter is initialized directly."""
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        response = await adapter.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=None)
+    assert not response.auth_methods

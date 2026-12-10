@@ -71,7 +71,7 @@ def _rebind(context: CommandContext, action: InputAction, key: str) -> tuple[str
         values[holder] = replaced
     try:
         saved = context.set_setting(['input.bindings', json.dumps(values)])
-    except ValueError as exc:
+    except ValueError as exc:  # pragma: no cover -- offered keys and defaults always validate.
         return (str(exc),)
     if holder is None:
         return (saved,)

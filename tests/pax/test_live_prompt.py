@@ -1451,7 +1451,7 @@ async def test_idle_descriptions_and_queue_actions_without_a_turn() -> None:
         live.choose_delivery()
         await anyio.lowlevel.checkpoint()
         live.feed('x')
-        live._set_queue([])  # pyright: ignore[reportPrivateUsage]
+        live.take_queued()
         live.wake()
         with pytest.raises(PromptWakeup):
             await live.read()

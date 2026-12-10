@@ -188,7 +188,7 @@ class WorkspaceTools:
         The session itself, not the view: it moves before its snapshot reaches the view.
         """
         session = live_session(self.service, live_id)
-        if session is None:
+        if session is None:  # pragma: lax no cover -- only between the session closing and its view seeing it.
             return False
         return works_in(session.workspace, (await self.workspaces().get(workspace_id)).path)
 
