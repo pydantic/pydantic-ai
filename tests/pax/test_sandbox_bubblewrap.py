@@ -16,7 +16,7 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
@@ -142,6 +142,33 @@ async def test_a_capability_function_beside_it_keeps_the_folder_wrapped(folder: 
     await session.prompt('go')
     assert probe.layers == [[BubblewrapWorkspace, AuthorityWorkspace, LocalWorkspaceBackend]]
     assert bwrap_log.exists()
+
+
+async def test_an_agent_from_pax_agent_has_its_own_folder_wrapped(folder: Path, bwrap_log: Path) -> None:
+    """`--agent` adds no workspace, so bubblewrap wraps the agent's own `LocalWorkspace` at the folder it came from."""
+    probe = Probe()
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[LocalWorkspace(folder)])
+    loaded = load(folder, {'bubblewrap': True})
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=folder)
+    session.agent_folder = folder
+    loaded.host.conversation = session
+    await session.prompt('go')
+    assert probe.layers == [[BubblewrapWorkspace, LocalWorkspaceBackend]]
+    assert bwrap_log.exists()
+
+
+@pytest.mark.parametrize(
+    ('on', 'at_folder', 'unwrapped'), [(True, True, False), (False, True, True), (True, False, True)]
+)
+def test_the_footer_of_an_agent_from_pax_agent(
+    folder: Path, tmp_path: Path, on: bool, at_folder: bool, unwrapped: bool
+) -> None:
+    """Bubblewrap reaches only the agent's workspace at the folder it came from; one elsewhere runs unwrapped."""
+    own = LocalWorkspace[None](folder if at_folder else tmp_path)
+    configured = [own, *load(folder, {'bubblewrap': on}).capabilities]
+    assert runs_unwrapped(configured, [], agent_folder=folder) is unwrapped
+    # An agent with no workspace runs no commands.
+    assert not runs_unwrapped(configured[1:], [], agent_folder=folder)
 
 
 async def test_off_by_default(folder: Path, bwrap_log: Path) -> None:

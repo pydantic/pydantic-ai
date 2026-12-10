@@ -86,7 +86,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, local_workspace_roots
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, local_workspace_roots, registered_local_workspaces
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -368,12 +368,19 @@ def _local_wrappers(configured: Sequence[AgentCapability[DepsT]]) -> list['Local
     return [wrapper for supplier in _conversation_workspaces(configured) if (wrapper := supplier.local_wrapper())]
 
 
-def runs_unwrapped(configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]) -> bool:
+def runs_unwrapped(
+    configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage], *, agent_folder: Path | None = None
+) -> bool:
     """Whether a run continuing `messages` runs its commands straight in the session's directory, as the footer says.
 
     True when Pax attaches the directory and nothing wraps it, and when only a capability function might
-    supply the workspace instead, since what it supplies is known only once the run starts.
+    supply the workspace instead, since what it supplies is known only once the run starts. With `agent_folder`
+    (`--agent`), Pax attaches nothing: true when the agent keeps a `LocalWorkspace` that `agent_workspaces` leaves bare.
     """
+    if agent_folder is not None:
+        at_folder = _workspaces_at(configured, agent_folder) if _local_wrappers(configured) else []
+        wrapped = {id(capability) for capability in at_folder}
+        return any(id(registered) not in wrapped for registered, _ in registered_local_workspaces(configured))
     return not _supplies_workspace(configured, include_dynamic=False, messages=messages) and not _local_wrappers(
         configured
     )
@@ -737,19 +744,42 @@ def local_workspace(
         else (WindowsWorkspace[DepsT], _WindowsFallback[DepsT])
     )
     wrappers = _local_wrappers(configured)
-
-    def wrapped(capability: AbstractCapability[DepsT]) -> AbstractCapability[DepsT]:
-        for wrapper in wrappers:
-            capability = wrapper(capability)
-        return capability
-
     if _supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
-        fallback = wrapped(
-            fallback_type(directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority)
+        fallback = _wrapped(
+            fallback_type(directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority),
+            wrappers,
         )
         return DynamicCapability[DepsT](lambda ctx: fallback)
-    return wrapped(local(directory, env=_command_env(), authority=authority, path_authority=path_authority))
+    return _wrapped(local(directory, env=_command_env(), authority=authority, path_authority=path_authority), wrappers)
+
+
+def agent_workspaces(configured: Sequence[AgentCapability[DepsT]], folder: Path) -> list[AbstractCapability[DepsT]]:
+    """The agent's `LocalWorkspace`s rooted at `folder`, in what each `ConversationWorkspace.local_wrapper` wraps them in.
+
+    Added to an `--agent` run, each replaces the agent's own under its `id`, so `/sandbox bubblewrap` wraps the
+    workspace at the folder Pax imported the agent from, as Pax's own was. Empty when nothing wraps it.
+    """
+    if not (wrappers := _local_wrappers(configured)):
+        return []
+    return [_wrapped(capability, wrappers) for capability in _workspaces_at(configured, folder)]
+
+
+def _workspaces_at(configured: Sequence[AgentCapability[DepsT]], folder: Path) -> list[AbstractCapability[DepsT]]:
+    """The capabilities registered for the `LocalWorkspace`s rooted at `folder`, with an `id` a run-level one replaces."""
+    return [
+        registered
+        for registered, workspace in registered_local_workspaces(configured)
+        if registered.id is not None and Path(os.path.normpath(workspace.working_dir)) == folder
+    ]
+
+
+def _wrapped(
+    capability: AbstractCapability[DepsT], wrappers: Sequence[LocalWrapper[DepsT]]
+) -> AbstractCapability[DepsT]:
+    for wrapper in wrappers:
+        capability = wrapper(capability)
+    return capability
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -1729,7 +1759,8 @@ class Session(Generic[DepsT, OutputT]):
     async def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
-        None is added for an `--agent` agent. It reads `trust` once, for that workspace and for the run's
+        For an `--agent` agent, none is added: its own workspace at `agent_folder` is, wrapped, when a
+        `ConversationWorkspace.local_wrapper` wraps the folder. It reads `trust` once, for that workspace and for the run's
         `folder_authority`, inside `_folder_authority`.
         """
         configured = self.configured_capabilities
@@ -1744,15 +1775,13 @@ class Session(Generic[DepsT, OutputT]):
             )
         )
         set_folder_authority(self.workspace, authority, path_authority)
-        if (
-            self.agent_folder is not None
-            or (
-                local := local_workspace(
-                    configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
-                )
-            )
-            is None
-        ):
+        if self.agent_folder is not None:
+            capabilities.extend(agent_workspaces(configured, self.agent_folder))
+            return False
+        local = local_workspace(
+            configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
+        )
+        if local is None:
             return False
         capabilities.append(local)
         return True

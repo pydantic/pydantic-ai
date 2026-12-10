@@ -4879,6 +4879,8 @@ spec's `capabilities`). `LocalWorkspace('.')` pins its root when Pax imports the
 agent, so `--worktree` and `--resume` move the session but not the agent's
 tools, which stay in the launch directory, also when a resumed conversation last
 worked in another folder. To work in a worktree, start Pax inside it.
+`/sandbox bubblewrap` wraps a `LocalWorkspace` rooted in the launch directory,
+as it wrapped Pax's own folder; the footer says `(no sandbox)` for one elsewhere.
 
 If your agent pairs [`LocalWorkspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/)
 with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,

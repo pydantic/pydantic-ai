@@ -60,21 +60,30 @@ def folder_pax_picked(session_folder: Path, *, agent_folder: Path | None) -> Pat
     return session_folder if agent_folder is None else agent_folder
 
 
-def _local_workspaces(capabilities: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
-    """Each `LocalWorkspace` a run with `capabilities` keeps, read through plain wrappers: the last one per `id`, as in core."""
+def registered_local_workspaces(
+    capabilities: Sequence[AgentCapability[DepsT]],
+) -> list[tuple[AbstractCapability[DepsT], LocalWorkspace[DepsT]]]:
+    """Each `LocalWorkspace` a run with `capabilities` keeps, with the capability registered for it (itself or a wrapper).
+
+    Read through plain wrappers: the last one per `id`, as in core.
+    """
     registered: list[AbstractCapability[DepsT]] = []
     for capability in capabilities:
         if isinstance(capability, AbstractCapability):
             capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
-    found: dict[object, LocalWorkspace[DepsT]] = {}
+    found: dict[object, tuple[AbstractCapability[DepsT], LocalWorkspace[DepsT]]] = {}
     for outer in registered:
         inner = outer
         while isinstance(inner, WrapperCapability):
             inner = inner.wrapped
         if isinstance(inner, LocalWorkspace) and not inner.defer_loading:
             # Keyed by the registered capability's `id`, which a wrapper may set apart from its workspace's.
-            found[id(outer) if outer.id is None else outer.id] = inner
+            found[id(outer) if outer.id is None else outer.id] = (outer, inner)
     return list(found.values())
+
+
+def _local_workspaces(capabilities: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
+    return [workspace for _, workspace in registered_local_workspaces(capabilities)]
 
 
 def local_workspace_roots(capabilities: Sequence[AgentCapability[DepsT]]) -> set[str]:
