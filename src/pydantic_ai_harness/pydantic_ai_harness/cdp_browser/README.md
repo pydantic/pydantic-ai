@@ -276,8 +276,9 @@ That window is an ordinary Chrome for the person: it has no DevTools port, so no
 none of the run's guards apply to it, nor to where the site sends it. It opens only the page's origin, since its URL
 goes on Chrome's command line, which other local users can read, and only if the egress policy allows that URL, and
 `about:blank` otherwise, and runs with Chrome's sandbox even under `chrome_sandbox=False`. While it is open it
-holds the profile, so a run on the same `user_data_dir` fails until the person closes it. A run that attached to
-another run's Chrome cannot keep it open.
+holds the profile, so a run on the same `user_data_dir` fails until the person closes it. What the person saves
+there stays in the profile for later runs, so a password Chrome saves there can be autofilled into a page the model
+reads: sign in without saving it. A run that attached to another run's Chrome cannot keep it open.
 
 ## Two of them
 

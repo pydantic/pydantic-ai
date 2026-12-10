@@ -556,30 +556,32 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         if self._entered == 0:
             raise RuntimeError('`CDPBrowserToolset` must be entered (by an agent run) before its tool is called')
         async with self._start_lock:
-            if self._open() and wanted != self._running_headless:
-                if self._in_shared_chrome:
-                    raise ModelRetry(
-                        'This run uses a browser another run started, so it cannot switch `headless`: '
-                        'leave `headless` out of the call.'
-                    )
-                await self._close(hand_off=False)
-            if not self._open():
-                exited = self._exit_stack is not None
-                if exited and self.session_scope == 'run':
-                    raise ConnectionError('Chrome DevTools connection closed')
-                # In `'agent'` scope a Chrome that exited is replaced rather than left failing every later run.
-                await self._close(hand_off=False)
-                try:
-                    await self._start(wanted)
-                except (OSError, RuntimeError) as e:
-                    raise ModelRetry(f'Could not start Chrome: {e}') from None
-                if exited:
-                    gone = (
-                        'page and history are' if self.user_data_dir is not None else 'page, history and sign-ins are'
-                    )
-                    raise ModelRetry(f'Chrome exited and was relaunched: the previous {gone} gone, so navigate again')
+            await self._reopen(wanted)
             assert self._tab is not None
             return self._tab
+
+    async def _reopen(self, wanted: bool) -> None:
+        """Start Chrome in the `wanted` mode unless it is already open in it; call under `_start_lock`."""
+        if self._open() and wanted != self._running_headless:
+            if self._in_shared_chrome:
+                raise ModelRetry(
+                    'This run uses a browser another run started, so it cannot switch `headless`: '
+                    'leave `headless` out of the call.'
+                )
+            await self._close(hand_off=False)
+        if not self._open():
+            exited = self._exit_stack is not None
+            if exited and self.session_scope == 'run':
+                raise ConnectionError('Chrome DevTools connection closed')
+            # In `'agent'` scope a Chrome that exited is replaced rather than left failing every later run.
+            await self._close(hand_off=False)
+            try:
+                await self._start(wanted)
+            except (OSError, RuntimeError) as e:
+                raise ModelRetry(f'Could not start Chrome: {e}') from None
+            if exited:
+                gone = 'page and history are' if self.user_data_dir is not None else 'page, history and sign-ins are'
+                raise ModelRetry(f'Chrome exited and was relaunched: the previous {gone} gone, so navigate again')
 
     async def __aenter__(self) -> Self:
         # Under the lock, so concurrent runs of an `'agent'`-scoped toolset start one Chrome.
