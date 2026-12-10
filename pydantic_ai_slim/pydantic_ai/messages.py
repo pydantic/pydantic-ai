@@ -3693,6 +3693,10 @@ class InstructionDeltaPart(_SerializesItself):
     [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] at that authority is, never in the application's voice.
     A compaction ends it.
 
+    A lowered block from a capability with no `id` records `':<snake_class_name>'` as its `capability_id`. It is derived
+    from the block id, so it stays the same across runs, unlike the run-local key `ctx.enqueue` uses, and the leading
+    `:` keeps it from matching any real capability id, which can't contain a colon.
+
     The constructor also takes the deprecated `authority=`, which stands for the matching source; a history stored
     before `source` existed, with `authority` in place of it, loads the same way.
     """
@@ -3815,7 +3819,11 @@ def _delta_source_for_authority(
 
 
 def _lowered_capability_id(instruction_id: InstructionId | str | dict[str, Any] | None) -> str:
-    """The id of the capability whose lowered block `instruction_id` keys (`capability:<id>`), or `''` if it keys none."""
+    """The id of the capability whose lowered block `instruction_id` keys (`capability:<id>`), or `''` if it keys none.
+
+    A capability with no `id` is keyed `capability::<snake_class_name>`, which gives `':<snake_class_name>'`: stable
+    across runs, and never a real capability id, since those can't contain a colon.
+    """
     id_text = str(instruction_id) if instruction_id is not None else ''
     return id_text.removeprefix('capability:') if id_text.startswith('capability:') else ''
 
