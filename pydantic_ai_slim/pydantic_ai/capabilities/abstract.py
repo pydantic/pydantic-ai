@@ -563,6 +563,19 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return self._handles_compact_history(ctx) and _serves_compaction_for(self, handlers)
 
+    async def _compact_history_for(
+        self, ctx: RunContext[AgentDepsT], request: CompactionRequest
+    ) -> CompactionResult | None:
+        """`compact_history`, for a request that may be scoped to [`handlers`][pydantic_ai.capabilities.CompactionRequest.handlers].
+
+        Core calls it on the run's root capability. A single capability compacts whole when the request is for any
+        capability, allows a fallback, or is for one it is, wraps or is part of. Overridden by
+        [`CombinedCapability`][pydantic_ai.capabilities.CombinedCapability] to pick among its children, in order.
+        """
+        scope = request.handlers
+        serves = scope is None or request.fallback or _serves_compaction_for(self, scope)
+        return await self.compact_history(ctx, request) if serves else None
+
     def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether a `handle_deferred_tool_calls` hook can run in this run: one is overridden and, if deferred, loaded.
 

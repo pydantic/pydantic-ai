@@ -941,7 +941,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 continue
             if not _serves_compaction_for(capability, handlers):
                 others.append((capability, cap_ctx))
-            elif (result := await capability.compact_history(cap_ctx, request)) is not None:
+            elif (result := await capability._compact_history_for(cap_ctx, request)) is not None:
                 return result
         if request.fallback:
             for capability, cap_ctx in others:

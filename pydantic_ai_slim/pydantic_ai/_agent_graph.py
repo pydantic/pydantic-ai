@@ -77,7 +77,6 @@ from pydantic_ai._utils import (
 from pydantic_ai._uuid import uuid7
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
 from pydantic_ai.capabilities.abstract import AbstractCapability, ModelSelector
-from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
 from pydantic_ai.models import (
     CompletedStreamedResponse,
@@ -5164,9 +5163,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ),
         )
         try:
-            # The agent's root capability combines the others, and picks the ones a scoped request is for.
-            compact = root._compact_history_for if isinstance(root, CombinedCapability) else root.compact_history  # pyright: ignore[reportPrivateUsage]
-            result = await compact(run_context, request)
+            result = await root._compact_history_for(run_context, request)  # pyright: ignore[reportPrivateUsage]
         except exceptions.ModelAPIError as error:
             # A failed attempt, like an error from the model it's for, so `ModelFallback` can move on to another one.
             compaction.error = error
