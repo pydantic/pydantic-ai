@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 import pytest
+from anyio import to_thread
 from rich.console import Console
 
 from pydantic_ai import Agent
@@ -17,9 +18,11 @@ from pydantic_ai_pax.config.api_keys import KeyReference, save_key
 from pydantic_ai_pax.config.credential_store import save_codex_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import key_profiles
+from pydantic_ai_pax.models.accounts import accounts, login_choices, sign_out
 from pydantic_ai_pax.models.model_catalog import catalog, check_installed, runnable_providers
 from pydantic_ai_pax.models.model_options import model_options
 from pydantic_ai_pax.models.resolver import ModelResolver
+from pydantic_ai_pax.plugins import PluginLogin
 
 
 @pytest.mark.vcr
@@ -103,6 +106,27 @@ async def test_login_saves_and_resolves_the_selected_account(
     assert isinstance(model, OpenAIChatModel)
     assert model.client.api_key == 'saved-key'
     assert str(model.client.base_url) == endpoint
+
+
+@pytest.mark.parametrize(('provider', 'endpoint'), SERVICES)
+async def test_default_login_is_listed_and_can_sign_out(
+    provider: str, endpoint: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def prompt_api_key(*, prompt: object, label: str) -> KeyReference:
+        return KeyReference(name='SERVICE_KEY')
+
+    save_key(name='SERVICE_KEY', value='saved-key')
+    monkeypatch.setattr(key_profiles, 'prompt_api_key', prompt_api_key)
+    monkeypatch.delenv(f'{provider.upper()}_API_KEY', raising=False)
+    await login_command([provider], codex=CodexAuth(Console(file=io.StringIO())))
+    store = SettingsStore(tmp_path / 'settings.db')
+    [item] = [item for item in accounts(store) if item.provider == provider]
+    assert (item.profile, item.signed_in) == (None, True)
+    # In a thread, as the menu does: it imports every provider's SDK.
+    choices = await to_thread.run_sync(login_choices, dict[str, PluginLogin]())
+    assert next(choice for choice in choices if choice.provider == provider).has_default
+    assert sign_out(store, item) == f'Signed out of {provider}.'
+    assert not [item for item in accounts(store) if item.provider == provider]
 
 
 @pytest.mark.parametrize(('provider', 'endpoint'), SERVICES)

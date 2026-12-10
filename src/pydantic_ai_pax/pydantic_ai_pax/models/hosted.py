@@ -14,10 +14,16 @@ if TYPE_CHECKING:
 InferenceProvider: TypeAlias = 'Provider[object] | OpenAICompatibleProvider'
 """A core provider class, or the named OpenAI-compatible provider these services use."""
 
+# Each link documents the service's base URL and API key. Pax reads the key from `PROVIDER_API_KEY`.
+# OrcaRouter and Synthetic are checked against their docs and model lists only, with no live inference call.
 ENDPOINTS = {
+    # https://docs.orcarouter.ai/compatibility/openai-sdk.md
     'orcarouter': 'https://api.orcarouter.ai/v1',
+    # https://docs.refuseless.com/quickstart.md
     'refuseless': 'https://api.refuseless.com/v1',
+    # https://dev.synthetic.new/docs/api/overview
     'synthetic': 'https://api.synthetic.new/openai/v1',
+    # https://deepinfra.com/docs/openai_api
     'deepinfra': 'https://api.deepinfra.com/v1/openai',
 }
 
