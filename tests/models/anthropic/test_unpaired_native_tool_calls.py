@@ -383,7 +383,8 @@ THINKING_CASES = [
         snapshot([['thinking:a', 'thinking:b', 'text']]),
     ),
     ThinkingCase(
-        # Anthropic checks consecutive assistant messages as one turn, but no drop joins these two.
+        # Sent as it is because no drop joins these two, though Anthropic checks consecutive assistant messages
+        # as one turn and can reject this.
         'two-responses-without-a-drop',
         [[_thinking('a')], [_thinking('b'), TextPart('Done.')]],
         snapshot([['thinking:a'], ['thinking:b', 'text']]),

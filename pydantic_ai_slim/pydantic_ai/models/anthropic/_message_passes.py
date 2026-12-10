@@ -116,7 +116,9 @@ def leave_out_thinking_joined_by_drops(
     Anthropic rejects signed thinking blocks that end up side by side after the blocks between them are removed:
     "`thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified". It checks
     consecutive assistant messages as one turn. Leaving out the whole later run is accepted (both verified live on
-    Claude Haiku 5.5). Thinking blocks that are already side by side stay as they are.
+    Claude Haiku 5.5):
+    https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/change-tools-or-instructions
+    Thinking blocks that are already side by side stay as they are.
 
     Runs before the calls are dropped, so it can tell which blocks a drop is about to join.
     """
