@@ -25,7 +25,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai import Agent, AgentRunResult, RunContext, ToolOutput
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools, on_event
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
@@ -552,6 +552,44 @@ class TestSubAgentsTaskControl:
         assert tool_returns(result.all_messages())[1].startswith('Message sent to task ')
         assert seen[-1] == 'Focus on y.'
         assert instructions[-1].endswith('That agent may send you further messages about it while you work.')
+
+    async def test_an_output_while_a_task_runs_is_refused_until_its_report_arrives(self) -> None:
+        """The parent can't finish while a background task it started is running (#16679).
+
+        Its output tool call is refused while the task runs, and the parent gives its output once it has read the
+        task's report. The first refusal goes back at once; a second one waits for the report.
+        """
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('child done')), tools=[gate.pause])
+        attempts = 0
+
+        async def finish(messages: list[ModelMessage]) -> ModelResponse:
+            nonlocal attempts
+            attempts += 1
+            await gate.entered.wait()
+            if attempts == 2:
+                # Released on the second attempt: refused again for the same task, or for its report if that
+                # already arrived, so the next request carries the report either way.
+                gate.opened.set()
+            reports = task_texts(messages)
+            return call('final_result', response=f'done after: {reports[-1]}' if reports else 'early')
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Slow.', background=True),
+                finish,
+                finish,
+                finish,
+            ),
+            output_type=ToolOutput(str),
+            capabilities=[controlled(researcher(slow))],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+
+        assert result.output.startswith('done after: ') and 'child done' in result.output
+        refusal = tool_returns(result.all_messages())[1]
+        assert 'Output not used as the final result - work this run started is still running.' in refusal
 
     async def test_cancel_task_stops_a_running_task(self) -> None:
         gate = Gate()
