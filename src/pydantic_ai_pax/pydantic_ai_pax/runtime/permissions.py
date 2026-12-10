@@ -67,7 +67,7 @@ MODES: dict[PermissionMode, str] = {
     'full': 'Full access: everything runs without asking.',
     'auto': (
         'Auto: file edits and commands run; commands that delete, push, install, or reach the network ask first, '
-        "changes to Pax's own settings always ask, and run_code gets the workspace read-only."
+        "changes to Pax's own settings and rule files always ask, and run_code gets the workspace read-only."
     ),
     'read-only': 'Read only: every file write and command asks first.',
 }
@@ -95,8 +95,9 @@ _COMMAND_LIMIT = 65536
 """Characters of a held command past which its question doesn't look for rule files, as `Permissions` doesn't."""
 _LISTED_LIMIT = 10
 """Rule files a command's question names at most."""
-PROTECTED = "This may change Pax's own settings, which only you can approve."
+PROTECTED = "This may change Pax's own settings or a rule file, which only you can approve."
 """The reason a call `Permissions` holds for `protected_paths` or `PROTECTED_COMMANDS` gives in its question."""
+RULE_FILE_REASON = 'This changes a rule file, which only you can approve.'
 
 _PROGRAMS = ('pax', 'pydantic-ai-pax', 'clai2', 'pydantic-clai2', 'pydantic_ai_pax', 'pydantic_clai2')
 """The names `pax` runs under: its commands, the deprecated ones, and their modules for `python -m`."""
@@ -266,22 +267,19 @@ class RuleFilePermissions(Permissions[AgentDepsT]):
             [request] = permission_requests(
                 DeferredToolRequests(approvals=[call], metadata={call.tool_call_id: metadata})
             )
-            note = await _note(ctx, request, self.rule_files)
+            others = [path for path in self.protected_paths if path not in self.rule_files]
+            note = await _note(ctx, request, self.rule_files, others)
             if note is None:
                 raise
             raise ApprovalRequired(metadata={**metadata, _RULE_FILE_KEY: note.model_dump()}) from None
 
 
-async def _note(ctx: RunContext[Any], request: PermissionRequest, globs: Sequence[str]) -> _RuleFileNote | None:
+async def _note(
+    ctx: RunContext[Any], request: PermissionRequest, globs: Sequence[str], others: Sequence[str]
+) -> _RuleFileNote | None:
     """What the question about a held call shows, when it changes a rule file; the diff only when small enough."""
     if request.action == 'command':
-        if len(request.subject) > _COMMAND_LIMIT:
-            return None
-        words = dict.fromkeys(_words(request.subject, posix=ctx.workspace.platform != 'windows'))
-        matched: list[tuple[str, RuleFileKind]] = [(word, kind) for word in words if (kind := _kind(word, globs))]
-        return (
-            _RuleFileNote(kind=matched[0][1], paths=[word for word, _ in matched[:_LISTED_LIMIT]]) if matched else None
-        )
+        return _command_note(request.subject, globs, others, posix=ctx.workspace.platform != 'windows')
     path = request.subject
     real, current = await _current(ctx, path)
     kind = _kind(path, globs) or (_kind(real, globs) if real else None)
@@ -292,8 +290,27 @@ async def _note(ctx: RunContext[Any], request: PermissionRequest, globs: Sequenc
     return _RuleFileNote(kind=kind, paths=[path], diff=_diff(request, current))
 
 
+def _command_note(command: str, globs: Sequence[str], others: Sequence[str], *, posix: bool) -> _RuleFileNote | None:
+    """The rule files `command` names; none when it also names another of `protected_paths` (`others`)."""
+    if len(command) > _COMMAND_LIMIT:
+        return None
+    words = dict.fromkeys(_words(command, posix=posix))
+    if any(_matched(word, others) for word in words):
+        return None
+    matched: list[tuple[str, RuleFileKind]] = [(word, kind) for word in words if (kind := _kind(word, globs))]
+    return _RuleFileNote(kind=matched[0][1], paths=[word for word, _ in matched[:_LISTED_LIMIT]]) if matched else None
+
+
 def _kind(path: str, globs: Sequence[str]) -> RuleFileKind | None:
-    """The kind of rule file `path` is, by the first of `globs` matching it, its end, or a folder it is in.
+    """The kind of rule file `path` is, by the first of `globs` matching it."""
+    if (matched := _matched(path, globs)) is None:
+        return None
+    parts = PurePosixPath(matched).parts
+    return 'skill' if 'skills' in parts else 'agent' if 'agents' in parts else 'instruction'
+
+
+def _matched(path: str, globs: Sequence[str]) -> str | None:
+    """The first of `globs`, folded, matching `path`, its end, or a folder it is in.
 
     Matched as `Permissions.protected_paths` is, case-insensitively with `*` crossing `/`; a `path` with wildcards,
     as a command's word may be, also matches a glob it could expand to, by its last name.
@@ -304,8 +321,7 @@ def _kind(path: str, globs: Sequence[str]) -> RuleFileKind | None:
         folded = pattern.lower().rstrip('/')
         forms = (folded, f'{folded}/*', f'*/{folded}', f'*/{folded}/*')
         if any(fnmatchcase(location, form) for form in forms) or any(fnmatchcase(folded, name) for name in names):
-            parts = PurePosixPath(folded).parts
-            return 'skill' if 'skills' in parts else 'agent' if 'agents' in parts else 'instruction'
+            return folded
     return None
 
 
@@ -661,7 +677,9 @@ def shown_in_full(request: PermissionRequest) -> bool:
 
 
 def approval_reason(request: PermissionRequest) -> str:
-    """Why `request` asks, as the terminal and the web UI show it: `PROTECTED` for a change to Pax's own settings."""
+    """Why `request` asks, as the terminal and the web UI show it: `RULE_FILE_REASON` or `PROTECTED` for a person's."""
+    if isinstance(request, _RuleFileRequest):
+        return RULE_FILE_REASON
     return PROTECTED if request.person_only else request.reason
 
 

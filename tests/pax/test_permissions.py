@@ -49,10 +49,12 @@ from pydantic_ai_pax.runtime.permissions import (
     HEADER,
     PROTECTED,
     RULE_FILE_HEADER,
+    RULE_FILE_REASON,
     RULE_FILE_UNANSWERED,
     UNANSWERED,
     approval_handler,
     approval_question,
+    approval_reason,
     ask_call_approvals,
     call_approval_question,
     decision,
@@ -195,7 +197,7 @@ async def test_permissions_command_shows_and_sets_the_mode(tmp_path: Path) -> No
     text = output.getvalue()
     auto = (
         'Permissions: Auto: file edits and commands run; commands that delete, push, install, or reach the network ask '
-        "first, changes to Pax's own settings always ask, and run_code gets the workspace read-only."
+        "first, changes to Pax's own settings and rule files always ask, and run_code gets the workspace read-only."
     )
     assert auto in ' '.join(text.split())
     assert '/permissions auto' in text
@@ -754,6 +756,7 @@ async def test_auto_asks_once_before_a_write_to_a_rule_file(
     assert question.question.startswith(f'The agent wants to change `{path}`, which {kind}. Approve only if')
     assert '+{}' in question.question
     assert [option.label for option in question.options] == [APPROVE, DENY]
+    assert approval_reason(asked) == RULE_FILE_REASON
     assert not (tmp_path / path).exists()
 
 
@@ -829,6 +832,16 @@ async def test_a_command_question_names_each_rule_file_once_and_at_most_ten(tmp_
     [asked] = (await run(tmp_path, ('run_command', {'command': f'rm AGENTS.md AGENTS.md {files}'}))).asked
     listed = ', '.join(f'`{path}`' for path in ['AGENTS.md', *(f'd{i}/AGENTS.md' for i in range(9))])
     assert approval_question(asked).questions[0].question.startswith(f'The agent wants to change {listed}, which ')
+
+
+async def test_a_command_that_also_changes_paxs_settings_asks_as_a_settings_change(
+    tmp_path: Path, config_home: Path
+) -> None:
+    [asked] = (await run(tmp_path, ('run_command', {'command': 'cp AGENTS.md .pax/settings.json'}))).asked
+    [question] = approval_question(asked).questions
+    assert question.header == HEADER
+    assert question.question.startswith(f'{PROTECTED} Run this command?')
+    assert RAN == []
 
 
 async def test_a_command_too_long_to_check_asks_without_naming_rule_files(tmp_path: Path, config_home: Path) -> None:
