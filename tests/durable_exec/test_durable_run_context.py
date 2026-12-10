@@ -6,7 +6,7 @@ import copy
 import json
 import warnings
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, dataclass, field, replace
 from typing import Annotated, Any, Literal, cast
 
 import pytest
@@ -941,6 +941,7 @@ class Base64Tree(BaseModel):
     """Containers and wrapper schemas between the model's config and its secrets."""
 
     model_config = ConfigDict(ser_json_bytes='base64', val_json_bytes='base64', extra='allow')
+    # Typing the extra items narrows `BaseModel`'s `dict[str, Any] | None`.
     __pydantic_extra__: dict[str, SecretBytes] = Field(init=False)  # pyright: ignore[reportIncompatibleVariableOverride]
 
     items: list[SecretBytes]
@@ -1074,6 +1075,29 @@ async def test_dump_json_function_args_writes_a_secret_shared_by_two_encodings_a
     )
 
     assert dumped == {'keys': [{'key': b'text'}, {'key': b'text'}]}
+
+
+@dataclass
+class SaltedKey:
+    key: SecretBytes
+    salt: InitVar[str]
+
+
+async def test_dump_json_function_args_sends_a_secret_beside_an_init_var():
+    """A dataclass with an `InitVar`, which isn't stored on the instance, still sends the secret beside it.
+
+    Not a VCR test: no model request is involved.
+    """
+
+    def sign_in(login: SaltedKey) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([sign_in])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['sign_in']
+    validated = tool.args_validator.validate_python({'login': {'key': b'k3y', 'salt': 'x'}})
+
+    assert dump_json_function_args(toolset, tool, validated, by_alias=True) == {'login': {'key': b'k3y'}}
 
 
 async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_are():

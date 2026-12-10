@@ -218,8 +218,10 @@ class FunctionSchema:
             # one returns stays masked: the durable unit computes it again.
             kept = serializer.to_python(value, by_alias=by_alias, exclude_computed_fields=True, warnings=False)
             bytes_modes: dict[int, _BytesMode] = {}
-            if schemas is not None and argument_schema is not None:
-                _find_bytes_modes(value, argument_schema, 'utf8', schemas.definitions_by_ref, bytes_modes)
+            # A secret serializer is only built from the arguments' schemas.
+            assert schemas is not None and argument_schema is not None
+            # `function_schema` sets no `ser_json_bytes`, so the top level is UTF-8.
+            _find_bytes_modes(value, argument_schema, 'utf8', schemas.definitions_by_ref, bytes_modes)
             dumped = _with_revealed_secrets(
                 dumped, kept, name, masked, by_position=not moves_secrets, bytes_modes=bytes_modes
             )
@@ -599,7 +601,7 @@ def _schema_children(
     Every choice of a union is tried: one that doesn't fit `value` yields nothing, or the walk stops at its class.
     """
     match schema:
-        case {'type': 'definition-ref', 'schema_ref': ref}:
+        case {'type': 'definition-ref', 'schema_ref': ref} if ref in definitions:
             yield value, definitions[ref]
         case {'type': 'model', 'root_model': True, 'schema': inner}:
             yield value.root, inner
@@ -632,7 +634,8 @@ def _schema_fields(
 ) -> Iterator[tuple[Any, core_schema.CoreSchema]]:
     """`_schema_children` for the fields of a model, dataclass or `TypedDict`, and its extra items."""
     if schema['type'] == 'dataclass-args':
-        yield from ((getattr(value, f['name']), f['schema']) for f in schema['fields'])
+        # An `InitVar` isn't stored on the instance.
+        yield from ((getattr(value, f['name']), f['schema']) for f in schema['fields'] if not f.get('init_only'))
         return
     if schema['type'] == 'model-fields':
         fields, extra = value.__dict__, value.__pydantic_extra__
