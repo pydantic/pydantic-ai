@@ -55,8 +55,9 @@ def _run_ctx(
     trace_include_content: bool = False,
     tracer: Tracer | None = None,
     tool_call_approved: bool = False,
+    capability: AbstractCapability[object] | None = None,
 ) -> RunContext[object]:
-    return RunContext(
+    ctx = RunContext(
         deps=None,
         model=TestModel(),
         usage=RunUsage(),
@@ -64,6 +65,8 @@ def _run_ctx(
         tracer=tracer if tracer is not None else NoOpTracer(),
         tool_call_approved=tool_call_approved,
     )
+    # A guardrail records its decisions as the capability whose hook is running.
+    return ctx if capability is None else ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
 
 
 def _only_span(exporter: InMemorySpanExporter) -> ReadableSpan:
@@ -1175,11 +1178,12 @@ class TestTracing:
         guard = ToolGuardrail[object](guard=_deny)
 
         with pytest.raises(SkipToolExecution):
-            await _guard_args(guard, {}, ctx=_run_ctx(trace_include_content=True, tracer=tracer))
+            await _guard_args(guard, {}, ctx=_run_ctx(capability=guard, trace_include_content=True, tracer=tracer))
 
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked tool args'
         assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.namespace': 'guardrail',
             'pydantic_ai.guardrail.direction': 'tool args',
             'pydantic_ai.guardrail.action': 'block',
             'pydantic_ai.guardrail.guard': '_deny',
@@ -1191,11 +1195,12 @@ class TestTracing:
         tracer, exporter = _recording_tracer()
         guard = ToolGuardrail[object](result_guard=_deny)
 
-        await _guard_result(guard, 'x', ctx=_run_ctx(tracer=tracer))
+        await _guard_result(guard, 'x', ctx=_run_ctx(capability=guard, tracer=tracer))
 
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked tool result'
         assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.namespace': 'guardrail',
             'pydantic_ai.guardrail.direction': 'tool result',
             'pydantic_ai.guardrail.action': 'block',
             'pydantic_ai.guardrail.guard': '_deny',
@@ -1206,11 +1211,12 @@ class TestTracing:
         tracer, exporter = _recording_tracer()
         guard = ToolGuardrail[object](result_guard=lambda _: GuardrailResult.replace('clean'))
 
-        await _guard_result(guard, 'dirty', ctx=_run_ctx(trace_include_content=True, tracer=tracer))
+        await _guard_result(guard, 'dirty', ctx=_run_ctx(capability=guard, trace_include_content=True, tracer=tracer))
 
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted tool result'
         assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.namespace': 'guardrail',
             'pydantic_ai.guardrail.direction': 'tool result',
             'pydantic_ai.guardrail.action': 'replace',
             'pydantic_ai.guardrail.tool': 'lookup',
@@ -1221,11 +1227,12 @@ class TestTracing:
         tracer, exporter = _recording_tracer()
         guard = ToolGuardrail[object](guard=lambda _: GuardrailResult.replace({'query': 'clean'}))
 
-        await _guard_args(guard, {'query': 'dirty'}, ctx=_run_ctx(tracer=tracer))
+        await _guard_args(guard, {'query': 'dirty'}, ctx=_run_ctx(capability=guard, tracer=tracer))
 
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted tool args'
         assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.namespace': 'guardrail',
             'pydantic_ai.guardrail.direction': 'tool args',
             'pydantic_ai.guardrail.action': 'replace',
             'pydantic_ai.guardrail.tool': 'lookup',
@@ -1236,11 +1243,14 @@ class TestTracing:
         guard = ToolGuardrail[object](guard=_ask_approval)
 
         with pytest.raises(ApprovalRequired):
-            await _guard_args(guard, {'q': 'x'}, ctx=_run_ctx(trace_include_content=True, tracer=tracer))
+            await _guard_args(
+                guard, {'q': 'x'}, ctx=_run_ctx(capability=guard, trace_include_content=True, tracer=tracer)
+            )
 
         span = _only_span(exporter)
         assert span.name == 'guardrail deferred tool args'
         assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.namespace': 'guardrail',
             'pydantic_ai.guardrail.direction': 'tool args',
             'pydantic_ai.guardrail.action': 'approve',
             'pydantic_ai.guardrail.guard': '_ask_approval',
@@ -1254,9 +1264,10 @@ class TestTracing:
         guard = ToolGuardrail[object](guard=_ask_approval)
 
         with pytest.raises(ApprovalRequired):
-            await _guard_args(guard, {'q': 'x'}, ctx=_run_ctx(tracer=tracer))
+            await _guard_args(guard, {'q': 'x'}, ctx=_run_ctx(capability=guard, tracer=tracer))
 
         assert dict(_only_span(exporter).attributes or {}) == {
+            'pydantic_ai.capability.namespace': 'guardrail',
             'pydantic_ai.guardrail.direction': 'tool args',
             'pydantic_ai.guardrail.action': 'approve',
             'pydantic_ai.guardrail.guard': '_ask_approval',
