@@ -272,10 +272,19 @@ def test_select_all_from_any_line(key: str, cursor: int) -> None:
     assert buffer.selected_text == 'one\ntwo\nthree'
 
 
-def test_triple_click_on_newline_stops_at_that_line() -> None:
-    buffer = PromptBuffer(text='a\nb', cursor=1)
-    buffer.rows(width=20, limit=4)
-    assert buffer.cell_span(0, 1, unit='line') == (0, 2)
+async def test_triple_click_on_newline_stops_at_that_line() -> None:
+    terminal = SurfaceTerminal(width=80, height=24)
+    async with editor(output=terminal) as (live, _, _):
+        live.buffer.replace('a\nb')
+        live.buffer.cursor = 1
+        live.paint()
+        row = next(index + 1 for index, line in enumerate(terminal.lines()) if line.startswith('❯ '))
+        for _ in range(3):
+            live.feed('mouse', f'\x1b[<0;4;{row}M')
+            live.feed('mouse', f'\x1b[<0;4;{row}m')
+        await anyio.sleep(0)
+        assert live.buffer.selected_text == 'a\n'
+        assert make_clipboard_copy('a\n') in terminal.getvalue()
 
 
 async def test_mouse_cursor_movement_does_not_accept_a_stale_completion(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -331,6 +340,11 @@ async def test_transcript_scrolling_keeps_draft_selection(key: str, data: str) -
         live.buffer.replace('draft')
         live.buffer.select(1, 4)
         live.paint()
+        if key == 'pagedown':
+            live.feed('pageup')
+            assert live.output.view.anchor is not None
+        anchor = live.output.view.anchor
         live.feed(key, data)
         await anyio.sleep(0)
+        assert live.output.view.anchor != anchor
         assert live.buffer.selected_text == 'raf'
