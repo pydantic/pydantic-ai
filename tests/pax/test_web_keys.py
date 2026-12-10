@@ -135,7 +135,7 @@ async def test_key_operations_ask_through_dialogs(monkeypatch: pytest.MonkeyPatc
     assert (add.key, source.current(add)) == (ADD, '')
     # A credential store that fails says so, without the error's text, which could hold a secret.
 
-    def broken(*, name: str, value: str) -> str:
+    def broken(*, name: str, value: str, replace: bool = True) -> str:
         raise KeyringError('secret-in-error')
 
     monkeypatch.setattr(api_keys, 'save_key', broken)
