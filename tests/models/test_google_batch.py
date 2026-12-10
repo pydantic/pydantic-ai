@@ -20,6 +20,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, ModelRequest, ModelResponse, ToolDefinition, UserPromptPart
+from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import BatchModelRequests
 from pydantic_ai.direct import model_request_batch
 from pydantic_ai.exceptions import (
@@ -416,6 +417,44 @@ def test_gemini_batch_error_suggests_a_known_model_for_an_unknown_one() -> None:
 
 
 _OK_RESPONSE = {'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Hi!'}]}, 'finishReason': 'STOP'}]}
+
+
+@pytest.mark.parametrize(
+    ('usage_metadata', 'expected_service_tier'),
+    [
+        ({'promptTokenCount': 6, 'serviceTier': 'SERVICE_TIER_STANDARD'}, 'standard'),
+        ({'promptTokenCount': 6, 'serviceTier': 'SERVICE_TIER_PRIORITY'}, 'priority'),
+        ({'promptTokenCount': 6, 'serviceTier': 'standard'}, 'standard'),
+        ({'promptTokenCount': 6}, None),
+        (None, None),
+    ],
+)
+def test_gemini_batch_decode_service_tier_spellings(
+    monkeypatch: pytest.MonkeyPatch, usage_metadata: dict[str, object] | None, expected_service_tier: str | None
+) -> None:
+    """The batch output file's `SERVICE_TIER_<NAME>` spelling reaches google-genai's parser as the lowercase `ServiceTier`.
+
+    Not a VCR test: the cassette tests in `test_google_batch_vcr.py` replay the real `SERVICE_TIER_STANDARD` body, but
+    google-genai < 3.8 ignores `serviceTier`, so on the locked SDK they pass with or without the rewrite. This one
+    asserts the value handed to the parser, which holds on every SDK version, along with the spellings the recordings
+    don't reach.
+    """
+    service_tiers: list[object] = []
+    parse = google_batch._GenerateContentResponse_from_mldev  # pyright: ignore[reportPrivateUsage]
+
+    def spy(body: dict[str, object]) -> dict[str, object]:
+        usage = body.get('usageMetadata')
+        service_tiers.append(usage.get('serviceTier') if is_str_dict(usage) else None)
+        return parse(body)
+
+    monkeypatch.setattr(google_batch, '_GenerateContentResponse_from_mldev', spy)
+    model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(api_key='test-key'))
+    body: dict[str, object] = {**_OK_RESPONSE}
+    if usage_metadata is not None:
+        body['usageMetadata'] = usage_metadata
+    result = BatchResult(custom_id='item', status='succeeded', body=json.dumps(body))
+    assert model.batch_decode(result, _request()).text == 'Hi!'
+    assert service_tiers == [expected_service_tier]
 
 
 def _fake_jobs(

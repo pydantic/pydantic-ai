@@ -2,7 +2,7 @@
 
 This guide describes the installed pydantic_ai_pax shell. Read relevant installed
 source before editing: versions of Pydantic AI and Termflow can differ. Do not
-invent registration APIs. PLUGINS.md in the Pax repository is the full plugin
+invent registration APIs. `read_pax_docs('writing-plugins')` is the full plugin
 contract; this guide is shipped with the package for use without a checkout.
 
 ## Choose the extension point
@@ -206,23 +206,23 @@ questions somewhere other than the terminal, declare ask_user again with a
 module whose Plugin returns AskUser(answerer=...) from get_capabilities with your
 own async answerer; see PLUGINS.md.
 
-With input.questions set to composer, pending questions and approvals instead leave
-composer focus, cursor, undo history, draft and attachments intact. F2 explicitly focuses
-the question's choices; F2 returns to the composer. Sending a draft while a question waits
-then offers Answer this question or Queue follow-up. Remember my choice saves only input.question_submit; /input edits or
+With input.questions set to composer, pending questions and approvals keep
+composer focus, cursor, undo history, draft and attachments intact. F2
+(configurable) focuses choices and returns to the composer. Sending a draft while a question waits
+offers Answer this question or Queue follow-up. Remember my choice saves only input.question_submit; /input edits or
 resets it. Each later question in a batch requires review or an explicit routing
 choice. Generic send, steering, queued prompts, custom text and this preference
-never approve tools. Approvals require explicit F2 focus before choosing an
+never approve tools. Approvals require explicit focus before choosing an
 approval option. The live composer uses one input reader for all these controls;
 standalone answerers keep their exclusive picker handoff.
 
-/input configures send, steer and newline bindings and Mac/PC/neutral labels.
+/input configures send, steer, newline, question and queue bindings and Mac/PC/neutral labels.
 Labels do not detect key transport or recover modifiers lost over SSH. /input test
-explicitly shows decoded keys/actions without submitting, interrupting, or
+shows decoded keys/actions without submitting, interrupting, or
 showing draft/paste contents. Ctrl+G closes testing. Ctrl+J is the newline
 fallback in the composer and custom answers, never question confirmation, except
 on Windows, where Ctrl+Enter and Ctrl+J steer.
-F4 shows the queue's Edit, Remove and Steer actions. See the reference's
+F4 (configurable) shows the queue's Edit, Remove and Steer actions. See the reference's
 Keyboard setup and Prompt area sections for the complete controls.
 
 The inline `ask_user_question` picker also offers `Other (type answer)`.
@@ -646,15 +646,14 @@ terminal owned until the worker restores its screen. Do not fire-and-forget a
 thread that is still reading input. If a menu key needs an async action, follow
 plugin_menu.py's bridge back to the main event loop.
 
-Pass during_turn=True to Command when the menu is safe to open mid-turn, so the
-bare command opens at once instead of queueing behind the running turn. While
-run_worker runs, Pax leaves the live panel temporarily. The turn's output stays
-in the transcript and paints when the menu closes.
-Only opt in when the running turn cannot observe what the menu changes.
-during_turn_subcommands=('add',) does the same for a bare subcommand such as
-/model add. Pass args_during_turn=True when every form of the command is safe
-mid-turn; it then runs at once with arguments too, ahead of queued follow-ups,
-as /plugins does.
+Pass during_turn=True to Command when the bare command is safe mid-turn:
+read-only status queries, menus whose changes apply next turn, or controls whose
+edits apply to the running turn's next request. While run_worker runs a menu,
+Pax hides the live panel and paints buffered output when it closes.
+during_turn_subcommands=('add',) covers bare subcommands such as /model add or
+/project list. Pass args_during_turn=True when every form is safe mid-turn; it
+then runs with arguments ahead of queued follow-ups, as /plugins, /effort, and
+/fast do.
 
 Pass live=True to Command for a slow handler that only prints, such as /compact,
 so the editor stays live while it runs: the working spinner shows, Esc or Ctrl+C
@@ -662,7 +661,7 @@ cancels it, and Enter queues a follow-up. Leave it off for anything that reads
 keys or opens a menu; those need the suspended editor.
 
 Pass ahead=True for a command that queued prompts should run after, as /compact
-and /auto-compact do: it queues before the prompts entered since the last
+and /auto-compact VALUE do: it queues before the prompts entered since the last
 command or ! line, never before a command.
 
 For named validated fields, reuse FieldSource, FieldMenu and run_flow in
@@ -723,18 +722,18 @@ https://pydantic.dev/docs/ai/models/overview/ and inspect installed core abstrac
 classes for required methods. Supply that Model instance to Agent as above.
 To run an existing Agent without a launcher, pass pax --agent MODULE:ATTR (or
 -a), e.g. pax --agent pydantic_ai.main:my_cool_agent, or a .yaml/.yml/.json
-agent spec (https://pydantic.dev/docs/ai/core-concepts/agent-spec/). ATTR must
-name an Agent instance, not a class or factory; Pax appends the launch directory
-to sys.path after installed packages only when nothing installed shares the
-module's top-level name (otherwise the installed package wins). Either runs with
-deps=None, so an agent with required deps_type or deps_schema is refused at
-launch. For that session only (without changing saved settings), Pax loads no
-plugins (no built-in Coder/ask_user, user, or project plugins) and /plugins
-reports them off. The agent keeps its model unless -m or PAX_MODEL/CLAI_MODEL
-overrides it (saved/project models do not). Code mode starts off until /set
-run.code_mode true. -p, --resume, and --worktree work as usual; --agent cannot
-combine with the config or plugins subcommands. Use a launcher to pass deps,
-plugins, or builtin_plugins.
+agent spec (https://pydantic.dev/docs/ai/core-concepts/agent-spec/). ATTR names
+an Agent instance, or a zero-argument function that returns an agent or an
+(agent, deps) tuple; Pax appends the launch directory to sys.path after
+installed packages only when nothing installed shares the module's top-level
+name (otherwise the installed package wins). An agent with a required deps_type
+or deps_schema and no deps is refused at launch. For that session only (without
+changing saved settings), Pax loads no plugins (no built-in Coder/ask_user,
+user, or project plugins) and /plugins reports them off. The agent keeps its
+model unless -m or PAX_MODEL/CLAI_MODEL overrides it (saved/project models do
+not). Code mode starts off until /set run.code_mode true. -p and --resume work
+as usual; --worktree, config and plugins reject --agent. Use a launcher to pass
+plugins or builtin_plugins. Pax adds no workspace: use LocalWorkspace('.').
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
@@ -774,7 +773,8 @@ ValueError.
 `/effort high` (or another listed value) saves it for that model; `/effort reset`
 removes the native effort override. Custom parameters stay unchanged: remove any
 that override effort with `/model settings` first. Models without an effort
-control say so. Like `/fast`, `/effort` waits for the current turn to finish.
+control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
+model's next request.
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs
@@ -802,7 +802,7 @@ While the active model starts with `openai-codex:`, `/fast` toggles between
 standard and the model's default speed: ultrafast where it is offered, fast
 elsewhere. `/fast on` selects fast, `/fast off` standard, and
 `/fast ultrafast` ultrafast. It saves the active model's speed for subsequent
-prompts and sessions, without changing reasoning effort or other preferences. It
+requests and sessions, without changing reasoning effort or other preferences. It
 is absent from help and Tab completion on other models, and typing it there
 reports an unknown command. If a custom `service_tier` parameter is set, `/fast`
 asks you to remove it first with `/model settings` rather than saving an
@@ -829,8 +829,8 @@ builders headlessly, with injected runners instead of a real terminal.
 
 In a Pax checkout run Ruff format/check, strict Pyright on changed source/tests,
 and focused pytest tests. Check /plugins list for loading errors, reload after
-edits, and verify disable removes your commands and tools. Keep README.md, docs/reference.md, and
-PLUGINS.md aligned with user-facing API changes. For UI capabilities not exposed
+edits, and verify disable removes your commands and tools. Keep README.md, PLUGINS.md, and docs/*.md
+aligned with user-facing API changes. For UI capabilities not exposed
 by Plugin or PluginHost, state that limitation and propose a focused source change rather
 than monkeypatching a private global registry.
 

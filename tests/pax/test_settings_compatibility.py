@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, model_validator
 from rich.console import Console
 
 from pydantic_ai import Agent, FunctionToolCallEvent, FunctionToolResultEvent
@@ -46,9 +46,10 @@ from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING
+from pydantic_ai_pax.ui.menus.input_menu import input_menu
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
-from tests.pax.dialog_script import ScriptedDialogs, Type
+from tests.pax.dialog_script import Pick, ScriptedDialogs, Type
 from tests.pax.test_logfire import Recorder, observability_loader, recorder as recorder
 
 
@@ -303,6 +304,8 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
     assert store.load().update_channel == 'stable'
     # Databases from before grouped tool calls keep one line per call.
     assert store.load().tool_calls == 'detailed'
+    # Databases from before compact transcript mode keep the full transcript layout.
+    assert store.load().transcript == 'full'
     # Databases without a saved `run.permissions` now default to `auto`.
     assert store.load().permissions == 'auto'
     # Older databases show the model in delegated-task rows unless the user turns it off.
@@ -427,6 +430,25 @@ def test_full_screen_preference_defaults_off_and_survives_reopen(tmp_path: Path)
     assert reopened.overrides() == {'display.thinking': False, 'display.full_screen': True}
     reopened.reset('display.full_screen')
     assert SettingsStore(path).overrides() == {'display.thinking': False}
+
+
+def test_diff_blocks_defaults_off_and_survives_reopen(tmp_path: Path) -> None:
+    path = tmp_path / 'config.db'
+    with closing(sqlite3.connect(path)) as connection, connection:
+        # A database from a build without the setting.
+        connection.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+        connection.execute('INSERT INTO settings VALUES (?, ?)', ('display.thinking', 'false'))
+    store = SettingsStore(path)
+    assert store.load().diff_blocks is False
+    assert store.overrides() == {'display.thinking': False}
+    store.set('display.diff_blocks', True)
+    reopened = SettingsStore(path)
+    assert reopened.load().diff_blocks is True
+    assert reopened.overrides() == {'display.thinking': False, 'display.diff_blocks': True}
+    reopened.reset('display.diff_blocks')
+    reset = SettingsStore(path)
+    assert reset.load().diff_blocks is False
+    assert reset.overrides() == {'display.thinking': False}
 
 
 def test_task_model_display_preference_survives_reopen(tmp_path: Path) -> None:
@@ -602,6 +624,21 @@ def test_session_import_is_on_for_databases_from_before_the_setting(tmp_path: Pa
         connection.execute("INSERT INTO settings VALUES ('sessions.import_external', 'false')")
     loaded = SettingsStore(path).load()
     assert loaded.session_import_external is False and loaded.session_namer is False
+
+
+def test_transcript_display_defaults_to_full_and_persists_compact(tmp_path: Path) -> None:
+    """Older databases have no `display.transcript` row and stay `full`; saving `compact` preserves `display.tool_calls`."""
+    path = tmp_path / 'config.db'
+    store = SettingsStore(path)
+    store.set('display.tool_calls', 'grouped')
+    assert store.load().transcript == 'full'
+    assert store.load().tool_calls == 'grouped'
+    store.set('display.transcript', 'compact')
+    reopened = SettingsStore(path).load()
+    assert reopened.transcript == 'compact'
+    assert reopened.tool_calls == 'grouped'
+    store.reset('display.transcript')
+    assert SettingsStore(path).load().transcript == 'full'
 
 
 @pytest.mark.parametrize('value_json', ['false', 'true'])
@@ -2307,7 +2344,17 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     assert reopened.load().question_submit == 'answer'
     assert reopened.load().busy_delivery == 'next-checkpoint'
     assert reopened.load().question_placement == 'composer'
-    assert reopened.load().input_bindings.send == 'ctrl-s'
+    assert reopened.load().input_bindings == InputBindings(
+        send='ctrl-s', steer='alt-enter', newline='shift-enter', question='f2', queue='f4'
+    )
+    store.set(
+        'input.bindings',
+        {'send': 'ctrl-s', 'steer': 'alt-enter', 'newline': 'shift-enter', 'question': 'alt-a', 'queue': 'ctrl-t'},
+    )
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(
+        send='ctrl-s', steer='alt-enter', newline='shift-enter', question='alt-a', queue='ctrl-t'
+    )
+    reopened = SettingsStore(store.path)
     saved = reopened.overrides()
     with pytest.raises(ValidationError, match='collide'):
         reopened.set('input.bindings', {'send': 'enter', 'newline': 'ctrl-enter'})
@@ -2325,6 +2372,165 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     inputs = {key: value for key, value in saved.items() if key.startswith('input.')}
     assert len(inputs) == 5
     assert SettingsStore(store.path).overrides() == inputs
+
+
+async def test_extended_input_bindings_stay_compatible_with_v278_and_future_builds(tmp_path: Path) -> None:
+    """Saving question/queue or new keys keeps `input.bindings` valid for v2.78/v2.79 and tolerates future fields."""
+    legacy_keys = {
+        'enter',
+        'alt-enter',
+        'shift-enter',
+        'super-enter',
+        'alt-shift-enter',
+        'super-shift-enter',
+        'ctrl-s',
+        'alt-s',
+        'alt-n',
+        'f3',
+    }
+    legacy_aliases = {
+        'ctrl-m': 'enter',
+        'ctrl-enter': 'enter',
+        'ctrl-shift-enter': 'enter',
+        'option-enter': 'alt-enter',
+        'cmd-enter': 'super-enter',
+    }
+
+    class LegacyInputBindings(BaseModel):
+        """Exact `InputBindings` schema shipped in v2.78.0 / v2.79.0."""
+
+        model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+        send: str = 'enter'
+        steer: str = 'alt-enter'
+        newline: str = 'shift-enter'
+
+        @model_validator(mode='after')
+        def distinct_actions(self) -> 'LegacyInputBindings':
+            keys = tuple(legacy_aliases.get(k.lower(), k.lower()) for k in (self.send, self.steer, self.newline))
+            assert all(k in legacy_keys for k in keys) and len(set(keys)) == len(keys)
+            return self
+
+    def load_as_v278(path: Path) -> LegacyInputBindings:
+        with closing(sqlite3.connect(path)) as connection:
+            row = connection.execute("SELECT value_json FROM settings WHERE key = 'input.bindings'").fetchone()
+        return LegacyInputBindings.model_validate_json(row[0]) if row is not None else LegacyInputBindings()
+
+    store = SettingsStore(tmp_path / 'settings.db')
+    context = CommandContext(settings=store.load(), store=store, apply_setting=lambda key, settings: None)
+    menu = input_menu(context, start_test=lambda: None)
+
+    # Rebinding send via `/input` keeps the database clean for v2.78/v2.79 without writing a companion row.
+    await menu.actions['send'](ScriptedDialogs([Pick(value='ctrl-s')]))
+    assert load_as_v278(store.path) == LegacyInputBindings(send='ctrl-s')
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(send='ctrl-s')
+
+    # Rebinding question/queue via `/input` keeps `input.bindings` v2.78-safe while restoring all five keys here.
+    await menu.actions['question'](ScriptedDialogs([Pick(value='alt-a')]))
+    await menu.actions['queue'](ScriptedDialogs([Pick(value='ctrl-t')]))
+    assert load_as_v278(store.path) == LegacyInputBindings(send='ctrl-s')
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(
+        send='ctrl-s', question='alt-a', queue='ctrl-t'
+    )
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert connection.execute(
+            "SELECT key FROM settings WHERE key LIKE 'input.bindings%' ORDER BY key"
+        ).fetchall() == [
+            ('input.bindings',),
+            ('input.bindings.v2',),
+        ]
+
+    # Saving legacy-only bindings deletes an existing companion row instead of leaving stale `.v2` overrides behind.
+    store.set('input.bindings', {'send': 'ctrl-s', 'steer': 'alt-enter', 'newline': 'shift-enter'})
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert connection.execute(
+            "SELECT key FROM settings WHERE key LIKE 'input.bindings%' ORDER BY key"
+        ).fetchall() == [
+            ('input.bindings',),
+        ]
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(send='ctrl-s')
+
+    # Binding send to a new key (`ctrl-t`) and newline to `enter` (which collides with v2.78's default send)
+    # must omit both from the legacy row so v2.78 does not crash on collision, while this build restores all five.
+    store.set('input.bindings', {'send': 'ctrl-t', 'newline': 'enter', 'question': 'alt-a', 'queue': 'alt-q'})
+    assert load_as_v278(store.path) == LegacyInputBindings(steer='alt-enter')
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(
+        send='ctrl-t', steer='alt-enter', newline='enter', question='alt-a', queue='alt-q'
+    )
+
+    # Cascading two-hop eviction: omitting send (`ctrl-t`) defaults send to `enter`, evicting newline (`enter`),
+    # whose default `shift-enter` then evicts steer (`shift-enter`) so v2.78 sees no collision.
+    store.set('input.bindings', {'send': 'ctrl-t', 'steer': 'shift-enter', 'newline': 'enter'})
+    assert load_as_v278(store.path) == LegacyInputBindings()
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(
+        send='ctrl-t', steer='shift-enter', newline='enter'
+    )
+
+    # Resetting `input.bindings` clears both the legacy row and the companion row.
+    store.reset('input.bindings')
+    assert store.overrides() == {}
+    assert load_as_v278(store.path) == LegacyInputBindings()
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert connection.execute("SELECT key FROM settings WHERE key LIKE 'input.bindings%'").fetchall() == []
+
+    # An older build resetting `input.bindings` deletes only the main row; ignore the stale companion row.
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings.v2', ?)",
+            ('{"question": "alt-a", "queue": "alt-q"}',),
+        )
+    assert store.overrides() == {}
+    assert SettingsStore(store.path).load().input_bindings == InputBindings()
+
+    # An older build editing `input.bindings` wins over stale legacy keys in `.v2`, while `.v2` question/queue survive.
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('DELETE FROM settings')
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings', ?)",
+            ('{"send": "f3", "steer": "alt-enter", "newline": "shift-enter"}',),
+        )
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings.v2', ?)",
+            ('{"send": "ctrl-t", "question": "alt-a", "queue": "alt-q"}',),
+        )
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(
+        send='f3', steer='alt-enter', newline='shift-enter', question='alt-a', queue='alt-q'
+    )
+
+    # A future build saving unknown action names, unknown keys, or cross-version collisions loads gracefully here.
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('DELETE FROM settings')
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings', ?)",
+            ('{"send": "f3"}',),
+        )
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings.v2', ?)",
+            ('{"question": "f3", "queue": "f9", "future_action": "alt-p"}',),
+        )
+    assert SettingsStore(store.path).load().input_bindings == InputBindings(send='f3')
+
+    # Known actions with non-string types still fail strict validation rather than falling back silently.
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('DELETE FROM settings')
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings', ?)",
+            ('{"steer": 123}',),
+        )
+    with pytest.raises(ValidationError):
+        SettingsStore(store.path).load()
+
+    # Dropping an unknown future key back to its default resolves any collision with another explicit action.
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('DELETE FROM settings')
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings', ?)",
+            ('{"send": "alt-enter"}',),
+        )
+        connection.execute(
+            "INSERT INTO settings VALUES ('input.bindings.v2', ?)",
+            ('{"steer": "f9"}',),
+        )
+    assert SettingsStore(store.path).load().input_bindings == InputBindings()
 
 
 @pytest.mark.parametrize('supported', [True, False], ids=['this-build', 'build-without-stale-files'])

@@ -5,7 +5,7 @@ description: "Let a Pydantic AI agent search its past conversation history, incl
 
 # Conversation Search
 
-Give the model a `search_conversation_history` tool that BM25-ranks the history a `StepPersistence` capability already persists: earlier turns that compaction dropped from the live context, and past runs in the same conversation by default. It can instead search [your own index](#indexed-search).
+Give the model a `search_conversation_history` tool that BM25-ranks the history a `StepPersistence` capability already persists: earlier turns that compaction dropped from the live context, and past runs in the same conversation by default. It can instead search [an index](#indexed-search).
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/conversation_search/)
 
@@ -81,7 +81,36 @@ Compaction keeps the live history inside the context window, so an exact detail 
 
 ## Indexed search
 
-A search over a `HistorySource` loads every in-scope run and scores only the newest `max_scanned_messages`. To search the whole history without loading it, pass a [`SearchableHistorySource`][pydantic_ai_harness.conversation_search.SearchableHistorySource] instead: a source with a `search` method that finds and ranks matches in its own index, such as SQLite FTS5, PostgreSQL full-text search or a vector store. Pydantic AI Harness ships no searchable source; you write one against your own storage.
+A search over a `HistorySource` loads every in-scope run and scores only the newest `max_scanned_messages`. To search the whole history without loading and ranking all of it, pass a [`SearchableHistorySource`][pydantic_ai_harness.conversation_search.SearchableHistorySource] instead: a source with a `search` method that finds and ranks matches in its own index, such as SQLite FTS5, PostgreSQL full-text search or a vector store. Pydantic AI Harness ships one for a `SqliteStepStore`; for other storage, [write your own](#your-own-searchable-source).
+
+### SQLite step store
+
+[`SqliteIndexedHistorySource(store)`][pydantic_ai_harness.conversation_search.SqliteIndexedHistorySource] keeps an [FTS5](https://www.sqlite.org/fts5.html) index in the store's database file:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import ConversationSearch, StepPersistence
+from pydantic_ai_harness.conversation_search import SqliteIndexedHistorySource
+from pydantic_ai_harness.step_persistence import SqliteStepStore
+
+store = SqliteStepStore(database='sessions.db')
+agent = Agent(
+    '{{ openai:medium }}',
+    capabilities=[
+        StepPersistence(store=store),
+        ConversationSearch(SqliteIndexedHistorySource(store), scope='conversation'),
+    ],
+)
+```
+
+- **Setup.** Construction raises a `UserError` unless the store is a `SqliteStepStore` itself (not a subclass) created with `database=` and the default `media_store` or `None`, and Python's SQLite has FTS5.
+- **Ranking.** BM25 with `k1=1.5` and `b=0.75` over every in-scope message, using the statistics of those messages alone, so other conversations cannot change the order. FTS5 query operators are not interpreted. The scope, `run_id` and inherited-history rules are the scan's.
+- **Index.** The first search indexes the in-scope runs; later searches re-index runs whose registration, `complete` snapshot state, or index format version (which includes the Pydantic AI and Harness versions) changed. Processes on different package versions that share a database re-index each other's runs on every search. The index is the tables and triggers named `conversation_search_*`, one trigger being on `runs`; the tables hold the words of each message but no binary content. A search reloads the runs that have a match, and drops a match whose run changed in the meantime. Deleting a run's row removes its messages. To remove the index, drop the `conversation_search_runs_delete` trigger, then the `conversation_search_*` tables.
+- **Cost.** A search reads every in-scope row that holds one of its terms, so a common term in a large history reads many rows, and the first search indexes every stale run.
+- **Errors.** A SQLite error, such as `database is locked` after the 30-second busy timeout, propagates like any other tool error. So does a `ValueError` for an in-scope run id holding a NUL character.
+- **Deleting runs.** Once the index exists, deleting a run needs FTS5, so a process whose SQLite lacks it cannot delete runs from that database. FTS5 can keep words of a deleted message in its own tables until it merges them away.
+
+### Your own searchable source
 
 ```python
 from collections.abc import Sequence
@@ -137,9 +166,12 @@ A run's `conversation_id` is the explicit `conversation_id=` argument, else the 
 The value is trusted as given. UI adapters set it from client input (AG-UI's thread ID, Vercel AI's chat ID), so in a multi-tenant app derive it on the server from the authenticated user; see the [threat model](https://github.com/pydantic/pydantic-ai/blob/main/THREAT_MODEL.md#persistent-state-and-tenant-identity):
 
 ```python
+import json
+
+
 async def ask(question: str, user_id: str, chat_id: str) -> str:
     # Bind the conversation to the authenticated user, not a raw client-supplied id.
-    result = await agent.run(question, conversation_id=f'{user_id}:{chat_id}')
+    result = await agent.run(question, conversation_id=json.dumps([user_id, chat_id]))
     return result.output
 ```
 
@@ -208,3 +240,5 @@ use two, give each its own `id` and wrap them in [PrefixTools](../capabilities/p
 ::: pydantic_ai_harness.conversation_search.SearchableHistorySource
 
 ::: pydantic_ai_harness.conversation_search.HistoryMatch
+
+::: pydantic_ai_harness.conversation_search.SqliteIndexedHistorySource

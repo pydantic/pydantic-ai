@@ -160,6 +160,7 @@ class OrdinalPlugin(Plugin[OrdinalSettings, DepsT]):
                 description='Show how Ordinal signs in, or sign in or out in the browser (/ordinal login|logout).',
                 handler=self._command,
                 complete=lambda args: SUBCOMMANDS if len(args) <= 1 else (),
+                during_turn=True,
             ),
         )
 

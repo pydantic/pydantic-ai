@@ -233,7 +233,7 @@ def _format_capability_part(part: CapabilityPart, *, terms: frozenset[str] | Non
     return f'[{part.kind}]: {clip(capability_part_text(part), _EXCERPT_CHARS, terms)}'
 
 
-def _format_message(message: ModelMessage, *, terms: frozenset[str] | None) -> str:
+def format_message(message: ModelMessage, *, terms: frozenset[str] | None) -> str:
     """Render one message to text.
 
     `terms=None` keeps content full-length so the BM25 index matches terms past the display
@@ -283,7 +283,7 @@ def _display_line(message: ModelMessage, position: int | None, terms: frozenset[
     thinking-only response) gets a placeholder so excerpts do not show bare numbered blanks.
     """
     number = '' if position is None else f'[{position}] '
-    return f'{number}{_format_message(message, terms=terms) or "[no text content]"}'
+    return f'{number}{format_message(message, terms=terms) or "[no text content]"}'
 
 
 @dataclass
@@ -342,7 +342,7 @@ def _newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: i
             _RunSection(
                 label=label,
                 messages=kept,
-                index_lines=[_format_message(message, terms=None) for message in kept],
+                index_lines=[format_message(message, terms=None) for message in kept],
                 first_index=first_index + skipped,
             )
         )

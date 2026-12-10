@@ -419,7 +419,7 @@ def test_agent_data_uses_content_only_route(tmp_path: Path, changed_files: list[
         ('pydantic_ai_slim/pydantic_ai/ui/__init__.py', 'false'),
         ('pydantic_ai_slim/pydantic_ai/realtime/__init__.py', 'false'),
         ('pydantic_ai_slim/pydantic_ai/common_tools/webfetch.py', 'false'),
-        ('pydantic_ai_slim/pydantic_ai/_ssrf.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/_ssrf.py', 'true'),
         ('pydantic_ai_slim/pydantic_ai/retries.py', 'false'),
         ('pydantic_ai_slim/pydantic_ai/new_module.py', 'true'),
         ('pydantic_evals/pydantic_evals/evaluators/llm_as_a_judge.py', 'false'),
@@ -657,6 +657,14 @@ def test_python_test_jobs_use_content_only_output():
     for name in ('quality', 'complexity'):
         job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs[name])
         assert job['if'] == "needs.classify.outputs.content_only != 'true'"
+
+
+def test_harness_integration_changes_skips_where_no_live_job_can_run():
+    jobs = _workflow()['jobs']
+    assert DEPENDENT_JOB_ADAPTER.validate_python(jobs['harness-integration-changes']).get('needs') == 'classify'
+    job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs['harness-integration-changes'])
+    for output in ('content_only', 'clai2_only'):
+        assert f"needs.classify.outputs.{output} != 'true'" in job['if']
 
 
 def test_docs_only_job_runs_docs_and_skill_example_tests():

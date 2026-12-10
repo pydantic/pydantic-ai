@@ -7,7 +7,7 @@ pytest.importorskip('pydantic_monty')
 import io
 import json
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
@@ -79,20 +79,7 @@ from pydantic_ai_pax.runtime.speculative_mode import (
     speculative_capabilities,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-
-
-def streamed(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) -> FunctionModel:
-    """Speculative runs stream, so replay each response as one delta per part."""
-
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-        for index, part in enumerate(respond(messages, info).parts):
-            if isinstance(part, TextPart):
-                yield part.content
-            else:
-                assert isinstance(part, ToolCallPart)
-                yield {index: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
-
-    return FunctionModel(respond, stream_function=stream)
+from tests.pax.function_models import streamed
 
 
 def fold_agent(model: FunctionModel, counters: SpeculationCounters, root: Path) -> Agent[None, str]:
@@ -739,6 +726,35 @@ class TestWorkspaceMount:
         mounted = 'read-only' if mode == 'read-only' else 'read-write'
         assert all(f'mounted {mounted}' in (text or '') for text in instructions)
         assert secret.read_text() == ('original' if mode == 'read-only' else 'overwritten')
+
+    @pytest.mark.parametrize(('mode', 'seen'), [('auto', 'original PermissionError'), ('full', 'original')])
+    async def test_protected_paths_mount_read_only_outside_full(
+        self, tmp_path: Path, mode: PermissionMode, seen: str
+    ) -> None:
+        """`pathlib` would write a protected path without the person-only ask the file tools make."""
+        settings = tmp_path.resolve() / '.pax' / 'settings.json'
+        settings.parent.mkdir()
+        settings.write_text('original')
+        calls = iter([ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path=str(settings))})])
+        returned: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returned.extend(
+                part.content
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
+            )
+            return ModelResponse(parts=[next(calls, TextPart('done'))])
+
+        file_system = FileSystem[object](read_only_patterns=[])
+        permissions = Permissions[object](mode, protected_paths=['.pax/*'])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
+        await Agent(streamed(respond), capabilities=[file_system, permissions, *sandbox, LocalWorkspace(tmp_path)]).run(
+            'go'
+        )
+        assert returned == [seen]
+        assert settings.read_text() == ('original' if mode == 'auto' else 'overwritten')
 
     @pytest.mark.parametrize(
         ('table', 'expected'),

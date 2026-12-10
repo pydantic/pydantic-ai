@@ -24,7 +24,7 @@ from pydantic_ai_pax.config.credential_store import has_credentials, save_codex_
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.errors import error_message
-from pydantic_ai_pax.models import accounts as accounts_module, key_profiles
+from pydantic_ai_pax.models import SignInCancelled, accounts as accounts_module, key_profiles
 from pydantic_ai_pax.models.accounts import (
     Account,
     LoginChoice,
@@ -186,7 +186,9 @@ async def test_login_records_accounts_it_signs_in(tmp_path: Path, monkeypatch: p
     monkeypatch.setattr(key_profiles, 'prompt_api_key', prompt_api_key)
     assert (await login_command(['openai@work'], codex=codex, store=store)).startswith('openai@work connected')
     # A cancelled prompt saves nothing, so nothing is listed.
-    assert await login_command(['openai@side'], codex=codex, store=store) == 'Sign-in cancelled.'
+    cancelled = await login_command(['openai@side'], codex=codex, store=store)
+    assert cancelled == 'Sign-in cancelled.'
+    assert isinstance(cancelled, SignInCancelled)
     plugins = {'claude': plugin_login()}
     assert await login_command(['claude@work'], codex=codex, plugins=plugins, store=store) == 'Signed in as work.'
     assert await login_command(['claude'], codex=codex, plugins=plugins, store=store) == 'Signed in.'

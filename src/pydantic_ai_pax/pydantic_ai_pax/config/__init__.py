@@ -18,10 +18,12 @@ from pydantic import (
 
 from pydantic_ai_pax.config.input_bindings import (
     BusyDelivery,
+    InputAction,
     InputBindings,
     KeyboardLabels,
     QuestionPlacement,
     QuestionSubmit,
+    canonical_key,
 )
 from pydantic_ai_pax.config.theme_names import names
 
@@ -35,6 +37,8 @@ STORED_MAIN_CHANNEL = 'bleeding'
 """`main`'s former name, still what is saved for it: older builds accept only this name."""
 ToolCallDisplay = Literal['detailed', 'grouped']
 TOOL_CALL_DISPLAYS: tuple[ToolCallDisplay, ...] = get_args(ToolCallDisplay)
+TranscriptDisplay = Literal['full', 'compact']
+TRANSCRIPT_DISPLAYS: tuple[TranscriptDisplay, ...] = get_args(TranscriptDisplay)
 TrustLevel = Literal['trusted', 'untrusted']
 FooterField = Literal[
     'model',
@@ -174,7 +178,7 @@ class Settings(BaseModel):
     )
     input_bindings: InputBindings = Field(
         default=InputBindings(),
-        description='Decoded send, steer and newline keys. /input test checks your terminal.',
+        description='Decoded send, steer, newline, question and queue keys. /input test checks your terminal.',
     )
     keyboard_labels: KeyboardLabels = Field(
         default='neutral',
@@ -195,7 +199,7 @@ class Settings(BaseModel):
         default='picker',
         description=(
             'Where questions and tool approvals wait: picker takes the keys as each one arrives; composer keeps '
-            'your draft and keys, and F2 reviews the choices.'
+            'your draft and keys, and the question binding (F2 by default) reviews the choices.'
         ),
     )
     request_limit: int = Field(
@@ -249,7 +253,8 @@ class Settings(BaseModel):
         default='auto',
         description=(
             'What runs without asking: full runs everything; auto asks before commands that delete, push, '
-            'install, or reach the network; read-only asks before every file write and command. /permissions sets it.'
+            "install, or reach the network, always asks before changes to Pax's own settings, and gives run_code "
+            'the workspace read-only; read-only asks before every file write and command. /permissions sets it.'
         ),
     )
     instructions: str = Field(
@@ -327,6 +332,10 @@ class Settings(BaseModel):
             'Use /set to configure the layout or reset it. assistant_age is off by default.'
         ),
     )
+    diff_blocks: bool = Field(
+        default=False,
+        description='Fill added and removed diff lines across the terminal width, instead of only behind their text.',
+    )
     thinking: bool = Field(default=True, description="Show the model's thinking as it streams.")
     task_models: bool = Field(
         default=True,
@@ -343,6 +352,15 @@ class Settings(BaseModel):
             'and growing as the session needs room. Takes effect next start.'
         ),
     )
+    transcript: TranscriptDisplay = Field(
+        default='full',
+        description=(
+            'How each turn renders: full prints thinking, intermediate text, tool calls, and file diffs as '
+            'they arrive; compact folds a turn into a bounded process summary between the prompt and final '
+            'reply that Ctrl+O expands, overriding display.tool_calls, display.tool_output, and '
+            'display.grep_lines while clipping expanded shell output to display.shell_lines.'
+        ),
+    )
     tool_calls: ToolCallDisplay = Field(
         default='detailed',
         description=(
@@ -354,7 +372,11 @@ class Settings(BaseModel):
         ),
     )
     tool_output: bool = Field(
-        default=False, description='Show shell and grep output below tool summaries. File diffs are always shown.'
+        default=False,
+        description=(
+            'Show shell and grep output below tool summaries. File diffs are always shown, except that '
+            'display.transcript compact folds them under Ctrl+O.'
+        ),
     )
     shell_lines: int = Field(
         default=20, ge=0, le=1000, description='Shell preview lines when display.tool_output is enabled.'
@@ -449,10 +471,12 @@ SETTING_FIELDS = {
     'display.thinking': 'thinking',
     'display.task_models': 'task_models',
     'display.theme': 'theme',
+    'display.diff_blocks': 'diff_blocks',
     'display.spinner': 'spinner',
     'display.footer_fields': 'footer_fields',
     'display.splash': 'splash',
     'display.full_screen': 'full_screen',
+    'display.transcript': 'transcript',
     'display.tool_calls': 'tool_calls',
     'display.tool_output': 'tool_output',
     'display.shell_lines': 'shell_lines',
@@ -515,6 +539,7 @@ STRING_SETTINGS = frozenset(
         'run.permissions',
         'display.theme',
         'display.spinner',
+        'display.transcript',
         'display.tool_calls',
         'updates.channel',
     }
@@ -522,7 +547,53 @@ STRING_SETTINGS = frozenset(
 """Keys whose typed value is taken as text rather than parsed as JSON."""
 
 NULLABLE_STRING_SETTINGS = frozenset({'sessions.naming_model', 'run.decision_model'})
-"""Keys whose typed value is taken as text, except `null`, which resets them."""
+"""Keys whose typed value is taken as text, except `null`, which resets them, and a JSON string."""
+
+
+def parse_setting_text(key: str, raw: str) -> JsonValue:
+    """The value that text typed for `key` stands for, before it is checked against `Settings`."""
+    json_form = raw.strip() == 'null' or raw.lstrip().startswith('"')
+    if key in STRING_SETTINGS or (key in NULLABLE_STRING_SETTINGS and not json_form):
+        return raw
+    adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+    return adapter.validate_json(raw)
+
+
+_BINDING_ACTIONS: tuple[InputAction, ...] = ('send', 'steer', 'newline', 'question', 'queue')
+
+
+def _colliding_bindings(chosen: dict[InputAction, str], defaults: InputBindings) -> set[InputAction]:
+    seen: dict[str, InputAction] = {}
+    drop: set[InputAction] = set()
+    for action in _BINDING_ACTIONS:
+        key = chosen.get(action, defaults.key(action))
+        if key in seen:
+            drop.add(action if action in chosen else seen[key])
+        else:
+            seen[key] = action
+    return drop
+
+
+def _sanitize_stored_bindings(raw: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Drop future actions, future keys, and cross-version collisions; preserve invalid types for validation."""
+    chosen: dict[InputAction, str] = {}
+    invalid: dict[str, JsonValue] = {}
+    for action in _BINDING_ACTIONS:
+        if action not in raw:
+            continue
+        value = raw[action]
+        if not isinstance(value, str):
+            invalid[action] = value
+            continue
+        try:
+            chosen[action] = canonical_key(value)
+        except ValueError:
+            continue
+    defaults = InputBindings()
+    while drop := _colliding_bindings(chosen, defaults):
+        for action in drop:
+            chosen.pop(action, None)
+    return {**chosen, **invalid}
 
 
 def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -> Settings:
@@ -535,6 +606,8 @@ def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -
         # Project and store overrides remain raw; only the effective snapshot skips future names.
         fields = _STORED_FOOTER_FIELDS.validate_python(values['footer_fields'], strict=True)
         values['footer_fields'] = [field for name in fields for field in FOOTER_FIELDS if field == name]
+    if stored and isinstance(stored_bindings := values.get('input_bindings'), dict):
+        values['input_bindings'] = _sanitize_stored_bindings(stored_bindings)
     return Settings.model_validate(values)
 
 

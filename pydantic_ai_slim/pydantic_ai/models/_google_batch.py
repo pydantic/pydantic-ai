@@ -293,8 +293,19 @@ async def batch_cancel(model: GoogleModel, batch: Batch) -> Batch:
 def batch_decode(model: GoogleModel, result: BatchResult, request: BatchRequest) -> ModelResponse:
     if result.status == 'succeeded':
         assert result.body is not None
+        body = json.loads(result.body)
+        # The batch output file names enum values as the proto does (`SERVICE_TIER_STANDARD`), while the REST response
+        # uses the lowercase ones (`standard`) that google-genai's `ServiceTier` parses: since 3.8.0 it would warn.
+        # https://github.com/pydantic/pydantic-ai/issues/16858
+        if (
+            is_str_dict(body)
+            and is_str_dict(usage := body.get('usageMetadata'))
+            and isinstance(tier := usage.get('serviceTier'), str)
+            and tier.startswith('SERVICE_TIER_')
+        ):
+            usage['serviceTier'] = tier.removeprefix('SERVICE_TIER_').lower()
         response = GenerateContentResponse._from_response(  # pyright: ignore[reportPrivateUsage]
-            response=_GenerateContentResponse_from_mldev(json.loads(result.body)), kwargs={}
+            response=_GenerateContentResponse_from_mldev(body), kwargs={}
         )
         _, model_request_parameters = prepare_decode(model, request)
         model_response = model._process_response(response, model_request_parameters, request.messages)  # pyright: ignore[reportPrivateUsage]

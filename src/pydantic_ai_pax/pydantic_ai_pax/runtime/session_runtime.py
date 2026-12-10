@@ -129,6 +129,8 @@ from pydantic_ai_pax.runtime.session import (
     current_session_id,
     runs_unwrapped,
     shell_line_workspace,
+    supplies_workspace,
+    wrapped_shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
@@ -162,13 +164,21 @@ from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.input_history import input_history
 from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
-from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptRewind, PromptWakeup
+from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptRewind
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
-from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, QueuedPrompt, can_steer, find_queued, input_kind
+from pydantic_ai_pax.ui.prompt.prompt_queue import (
+    PromptInbox,
+    PromptWakeup,
+    QueuedPrompt,
+    can_steer,
+    find_queued,
+    input_kind,
+)
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
@@ -280,7 +290,7 @@ def _fast_command(
         on = 'ultrafast' if model_defaults(model=settings_as).get('codex_speed') == 'ultrafast' else 'fast'
         speed = on if form.codex_speed in (None, 'standard') else 'standard'
     store.save_model_settings(model, with_codex_speed(saved, speed))
-    return f'Codex speed {speed} for {model}. Applies on the next prompt.' + (
+    return f'Codex speed {speed} for {model}. Applies on the next request.' + (
         ' Uses more ChatGPT credits; availability depends on your model and account.' if speed != 'standard' else ''
     )
 
@@ -307,10 +317,13 @@ def _attach_trust(
             description="Show whether you trust this session's folder, or change it: /trust [yes|no]",
             handler=lambda args: _trust_command(session, process, args),
             complete=lambda args: ('yes', 'no') if len(args) <= 1 else (),
+            during_turn=True,
         )
     )
     if not needs_folder_trust(
-        session.configured_capabilities, folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder)
+        session.configured_capabilities,
+        folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder),
+        workspaceless=session.agent_folder is not None and not supplies_workspace(session.configured_capabilities),
     ):
         session.folder_trust = process.trust_for(Path(session.workspace))
         return
@@ -333,7 +346,7 @@ def _attach_trust(
 
 PINNED_TRUST_NOTE = (
     "Your agent's own workspace keeps the authority it declares; "
-    'this decision applies to what Pax copies from this folder, such as `/sandbox` and `!` lines.'
+    'this decision applies to what Pax copies from this folder, such as `/workspace` and `!` lines.'
 )
 
 
@@ -464,6 +477,8 @@ def create_shell(
             description='View or set reasoning effort: /effort [VALUE|reset]',
             handler=lambda args: effort_command(context, args, model=session.model or _model_label(agent)),
             complete=lambda args: effort_completions(context, args, model=session.model or _model_label(agent)),
+            during_turn=True,
+            args_during_turn=True,
             menu=effort_menu,
         )
     )
@@ -476,6 +491,8 @@ def create_shell(
             available=lambda: (
                 provider_of(context.settings_model(session.model or _model_label(agent))) == 'openai-codex'
             ),
+            during_turn=True,
+            args_during_turn=True,
         )
     )
     commands.register(
@@ -529,6 +546,8 @@ def create_shell(
             description='Review what .pax/settings.json sets: /project [approve NAME...|all | revoke NAME...|all]',
             handler=context.project_command,
             complete=context.project_completions,
+            during_turn=True,
+            during_turn_subcommands=('list',),
         )
     )
     commands.register(
@@ -604,7 +623,13 @@ def create_shell(
         )
     )
     commands.register(
-        Command(name='help', description='Show commands', handler=lambda args: f'{commands.help(args)}\n{SHELL_HELP}')
+        Command(
+            name='help',
+            description='Show commands',
+            handler=lambda args: f'{commands.help(args)}\n{SHELL_HELP}',
+            during_turn=True,
+            args_during_turn=True,
+        )
     )
 
     def reset_screen() -> None:
@@ -668,6 +693,8 @@ def create_shell(
             description='show|get|set|reset settings',
             handler=lambda args: config_command(store, args),
             complete=config_completions,
+            during_turn=True,
+            args_during_turn=True,
         )
     )
     screen = Screen()
@@ -745,6 +772,7 @@ def create_shell(
             handler=lambda args: spinner_command(context, spinners, args),
             complete=lambda args: spinner_completions(spinners, args),
             during_turn=True,
+            args_during_turn=True,
             menu=lambda: settings_menu(context, keys=('display.spinner',), title='Working animation'),
         )
     )
@@ -827,7 +855,9 @@ def create_shell(
             during_turn=True,
         )
     )
-    commands.register(Command(name='forks', description='Show background forks', handler=shell.forks.status_command))
+    commands.register(
+        Command(name='forks', description='Show background forks', handler=shell.forks.status_command, during_turn=True)
+    )
     commands.register(
         Command(
             name='monty',
@@ -1152,7 +1182,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.process.live.leaving(self)
         try:
             try:
-                await self.session.save_unsaved_turn()
+                try:
+                    await self.session.save_unsaved_turn()
+                finally:
+                    await self.session.close_models()
             finally:
                 await self.loader.close(reason)
         finally:
@@ -1264,7 +1297,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         self.status.plan_mode = lambda: self.plan_mode.active
         self.permissions = session_permissions(
-            lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions
+            lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions,
+            store=self.context.store,
         )
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:
@@ -1637,7 +1671,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     def bind(self, editor: LivePrompt | None) -> None:
         """Read from `editor`, the open editor of the terminal showing this session; `None` stops that."""
-        # Focus taken with F2 never outlives the screen it was taken on: a key read later must not answer unseen.
+        # Question focus never outlives the screen it was taken on: a key read later must not answer unseen.
         self.questions.focused = self.questions.routing = False
         if self.editor is not None and editor is None:
             # Prompts queued for this session stay its own while the terminal shows another.
@@ -1721,7 +1755,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return (self.editor.suspended if self.editor is not None else bare_screen)()
 
     def run_now(self, text: str) -> bool:
-        """Open a bare `during_turn` command's menu over a streaming turn instead of queueing it.
+        """Run a `during_turn` command over a streaming turn instead of queueing it.
 
         Key handlers call this from an input reader callback, which runs on the event loop but
         outside any task, so it hands the command to the turn's task rather than spawning one.
@@ -1894,32 +1928,52 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await self._command(text)
         return await self._prompt(text)
 
-    def _workspace_capabilities(self) -> list[AgentCapability[DepsT]]:
-        """The capabilities a run's workspace is chosen from: the agent's own, then the next run's."""
-        return [*(agent_capabilities(self.session.agent) or ()), *self.run_plugins()]
-
     def runs_unwrapped(self) -> bool:
         """Whether the conversation's next run works straight in this machine's folder, with no sandbox around it.
 
         Read on every footer paint, so it skips `run_plugins`: what it adds besides the supplied capabilities,
         such as speculation's code mode, supplies no workspace.
         """
-        supplied = (*(agent_capabilities(self.session.agent) or ()), *self.plugins, *self.loader.run_capabilities())
-        return runs_unwrapped(supplied, self.session.messages)
+        run_level = (*self.plugins, *self.loader.run_capabilities())
+        supplied = (*(agent_capabilities(self.session.agent) or ()), *run_level)
+        folder = folder_pax_picked(Path(self.session.workspace), agent_folder=self.session.agent_folder)
+        return runs_unwrapped(
+            supplied,
+            self.session.messages,
+            folder=folder,
+            attaches=self.session.agent_folder is None,
+            run_level=run_level,
+            linked=self.session.linked_root(folder),
+        )
 
     async def _shell_line(self, command: str) -> str | None:
-        """Run a `!` line where the conversation's runs work, its sandbox or this machine; return what to save."""
-        configured = self._workspace_capabilities()
+        """Run a `!` line where the conversation's runs work, its sandbox, wrapper or this machine; return what to save."""
+        session = self.session
+        # What a run's workspace is chosen from: the agent's own capabilities, then the next run's.
+        run_level = self.run_plugins()
+        configured = [*(agent_capabilities(session.agent) or ()), *run_level]
         try:
-            with self.session.shell_line_scope():
-                place = shell_line_workspace(configured, self.session.messages)
+            with session.shell_line_scope():
+                place = shell_line_workspace(configured, session.messages)
+            if place is None:
+                place = await to_thread.run_sync(
+                    partial(
+                        wrapped_shell_line_workspace,
+                        configured,
+                        folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder),
+                        session.workspace,
+                        session.messages,
+                        attaches=session.agent_folder is None,
+                        run_level=run_level,
+                    )
+                )
         except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None
         if place is not None:
             return await run_workspace_command(command, place=place, console=self.console, interrupts=self.interrupts)
         return await run_shell_command(
-            command, console=self.console, interrupts=self.interrupts, cwd=Path(self.session.workspace)
+            command, console=self.console, interrupts=self.interrupts, cwd=Path(session.workspace)
         )
 
     async def _prompt(self, text: str) -> bool:
@@ -2192,7 +2246,8 @@ def _stream_renderer(
     console: Console, *, settings: Settings, renderers: Sequence[Renderer], smooth: bool = True
 ) -> StreamRenderer:
     """The renderer for a turn's events, configured by the display settings."""
-    return StreamRenderer(
+    renderer_cls = CompactStreamRenderer if settings.transcript == 'compact' else StreamRenderer
+    return renderer_cls(
         console,
         stop_loading=lambda: None,
         show_thinking=settings.thinking,
@@ -2340,7 +2395,7 @@ async def _run_prompt(
     @asynccontextmanager
     async def take_screen() -> AsyncGenerator[None]:
         async with render_lock:
-            await renderer.finish()
+            await renderer.pause()
         async with status_line.paused():
             yield
 
