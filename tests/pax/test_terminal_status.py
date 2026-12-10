@@ -765,3 +765,42 @@ async def test_settings_menu_and_osc_helper_guards() -> None:
 
     orphan_agent = Agent(TestModel(), deps_type=type(None), capabilities=[_OrphanPlanEmitter(), *plugin.capabilities])
     await orphan_agent.run('hi', conversation_id=plugin.host.conversation.conversation_id)
+
+
+async def test_conversation_switch_resets_failed_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('TERM', 'xterm-ghostty')
+    output = _Tty()
+    console = Console(file=output)
+    shell = status_shell(tmp_path, console)
+    await shell.loader.load_all()
+
+    await shell.loader.fire(TurnStart(text='prompt'))
+    await shell.loader.fire(TurnEnd(text='prompt', outcome='failed'))
+    assert progresses(output)[-1] == '2;100'
+
+    # Retitling the same conversation keeps error progress without re-emitting it.
+    before_retitle = progresses(output)
+    await shell.loader.fire(ConversationChanged(conversation_id=shell.session.conversation_id, title='Still failed'))
+    assert progresses(output) == before_retitle
+
+    # Switching conversations clears the failed outcome and emits cleared progress.
+    await shell.loader.fire(ConversationChanged(conversation_id='new-conversation', title='Fresh'))
+    assert progresses(output)[-1] == '0'
+
+    # Later wait and focus reports on the new conversation must not resurrect ERROR.
+    class Example:
+        service = 'Example'
+
+        async def sign_in(self, *, show: object) -> None:
+            pass
+
+    with handling(shell.loader.live_session):
+        assert await wait_for_sign_in(Example(), ScriptedDialogs([Finish()]))
+    assert progresses(output)[-2:] == ['4', '0']
+
+    console.file = io.StringIO()
+    shell.loader.live_session.changed()
+    console.file = output
+    shell.loader.live_session.changed()
+    assert progresses(output)[-1] == '0'
+    await shell.loader.close('exit')

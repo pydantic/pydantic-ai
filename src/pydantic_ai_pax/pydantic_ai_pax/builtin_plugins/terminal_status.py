@@ -326,13 +326,13 @@ class TerminalStatusPlugin(Plugin[TerminalStatusSettings]):
         self._status.report()
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
-        plan_cleared = False
-        if event.conversation_id != self._status.conversation_id:
+        switched = event.conversation_id != self._status.conversation_id
+        if switched:
             self._status.conversation_id = event.conversation_id
-            plan_cleared = bool(self._status.plan_items)
             self._status.plan_items = ()
+            self._status.last_outcome = None
         self._status.conversation_title = event.title
-        self._status.report(include_status=False, include_progress=plan_cleared)
+        self._status.report(include_status=False, include_progress=switched)
 
     async def on_turn_start(self, event: TurnStart) -> None:
         self._status.turns += 1
