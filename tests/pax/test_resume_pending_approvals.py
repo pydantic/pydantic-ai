@@ -1,12 +1,12 @@
 """Resuming a session interrupted while waiting on an approval or question re-asks and continues."""
 
+import asyncio
 import io
 import json
 import sqlite3
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
-from typing import cast
 
 import anyio
 import pytest
@@ -16,7 +16,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenied, ToolFailed
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, ValidatedToolArgs, WrapToolExecuteHandler
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
     ModelMessage,
@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import (
     AskUser,
     AskUserAnswer,
@@ -53,10 +54,11 @@ from pydantic_ai_pax.runtime.pending_deferred import (
 )
 from pydantic_ai_pax.runtime.permissions import UNANSWERED, approval_handler
 from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.session import _GateAroundGroup, _PendingCheckpointGate  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.pax.test_speculative_mode import streamed
+from tests.pax.function_models import streamed
 
 COMMAND = 'rm -rf doomed'
 
@@ -1032,7 +1034,9 @@ async def test_cancelled_resume_before_deferred_event_keeps_pending_checkpoint(t
     assert f'Tool said: ran {COMMAND}' not in output.getvalue()
 
 
-async def test_locked_delete_at_deferred_results_blocks_executing_approved_call(tmp_path: Path) -> None:
+async def test_locked_delete_at_deferred_results_blocks_executing_approved_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A lock error deleting the checkpoint at `DeferredToolResultsEvent` stops the approved call from running.
 
     Core executes approved deferred calls right after that event, so the delete is fail-closed here:
@@ -1063,7 +1067,7 @@ async def test_locked_delete_at_deferred_results_blocks_executing_approved_call(
             raise sqlite3.OperationalError('database is locked')
         await real_delete(target)
 
-    store.delete = locked_delete  # type: ignore[method-assign]
+    monkeypatch.setattr(store, 'delete', locked_delete)
     with pytest.raises(sqlite3.OperationalError, match='database is locked'):
         await resumed.session.prompt(None)
     assert ran == []
@@ -1147,12 +1151,10 @@ async def test_concurrent_restored_calls_share_one_checkpoint_delete() -> None:
     """Two restored calls executing concurrently share one checkpoint delete.
 
     Neither handler runs before the delete completes, and the delete coroutine is awaited once:
-    a slow delete cannot let a second call slip past while the first is still deleting.
+    a slow delete cannot let a second call slip past while the first is still deleting. This drives
+    the gate directly because the shell path cannot hold a delete open across two concurrent
+    restored calls or observe the single shared delete.
     """
-    import asyncio
-
-    from pydantic_ai.tools import ToolDefinition
-    from pydantic_ai_pax.runtime.session import _PendingCheckpointGate  # pyright: ignore[reportPrivateUsage]
 
     order: list[str] = []
     delete_started = asyncio.Event()
@@ -1166,18 +1168,16 @@ async def test_concurrent_restored_calls_share_one_checkpoint_delete() -> None:
 
     tool_def = ToolDefinition(name='remove_file', parameters_json_schema={'type': 'object', 'properties': {}})
 
-    async def handler(args: dict[str, object]) -> str:
+    async def handler(args: ValidatedToolArgs) -> str:
         order.append('handler')
         return 'ok'
 
-    class _Ctx:
-        pass
-
     gate = _PendingCheckpointGate[object](slow_delete, frozenset({'a'}))
+    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
 
     async def call_once() -> str:
         return await gate.wrap_tool_execute(
-            cast('RunContext[object]', _Ctx()),
+            ctx,
             call=ToolCallPart(tool_name='remove_file', tool_call_id='a', args={}),
             tool_def=tool_def,
             args={},
@@ -1197,13 +1197,9 @@ async def test_gate_around_group_runs_wrapped_hooks_after_delete() -> None:
     """A sole-group wrap runs the group's execution hooks after the checkpoint delete.
 
     Regression: bypassing `wrapped.wrap_tool_execute` skipped ToolBudgets enforcement on resume.
+    This drives the composition directly because the shell path cannot observe the delete landing
+    before the wrapped group's hooks.
     """
-    from typing import Any, cast
-
-    from pydantic_ai.capabilities import AbstractCapability
-    from pydantic_ai.messages import ToolCallPart
-    from pydantic_ai.tools import RunContext, ToolDefinition
-    from pydantic_ai_pax.runtime.session import _GateAroundGroup, _PendingCheckpointGate  # pyright: ignore[reportPrivateUsage]
 
     order: list[str] = []
 
@@ -1217,19 +1213,19 @@ async def test_gate_around_group_runs_wrapped_hooks_after_delete() -> None:
             *,
             call: ToolCallPart,
             tool_def: ToolDefinition,
-            args: dict[str, Any],
-            handler: Callable[[dict[str, Any]], Awaitable[Any]],
-        ) -> Any:
+            args: ValidatedToolArgs,
+            handler: WrapToolExecuteHandler,
+        ) -> str:
             order.append('group-before')
             result = await handler(args)
             order.append('group-after')
             return result
 
-    async def handler(args: dict[str, Any]) -> str:
+    async def handler(args: ValidatedToolArgs) -> str:
         order.append('handler')
         return 'ok'
 
-    ctx = cast(RunContext[object], object())
+    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
     call = ToolCallPart(tool_name='remove_file', tool_call_id='a', args={})
     tool_def = ToolDefinition(name='remove_file', parameters_json_schema={'type': 'object', 'properties': {}})
     gate = _PendingCheckpointGate[object](delete, frozenset({'a'}))
