@@ -420,7 +420,7 @@ async def test_progress_follows_plan_steps_and_titles(monkeypatch: pytest.Monkey
         if step == 2:
             items = [
                 {'id': 'a', 'content': 'Write tests', 'status': 'completed'},
-                {'id': 'b', 'content': 'Implement fix', 'active_form': 'Implementing fix', 'status': 'in_progress'},
+                {'id': 'b', 'content': 'Implement fix', 'status': 'in_progress'},
                 {'id': 'c', 'content': 'Verify', 'status': 'pending'},
                 {'id': 'd', 'content': 'Drop me', 'status': 'cancelled'},
             ]
@@ -437,8 +437,8 @@ async def test_progress_follows_plan_steps_and_titles(monkeypatch: pytest.Monkey
     # Step 1: 0 completed -> indeterminate ('3'); Step 2: 1 of 3 active completed -> '1;33'; TurnEnd -> '0'.
     assert '1;33' in progresses(output)
     assert progresses(output)[-1] == '0'
-    # Title starts on conversation title, shows active plan tasks during the turn, then returns to conversation title.
-    assert titles(output) == ['Auth refactor', 'Writing tests', 'Implementing fix', 'Auth refactor']
+    # Title starts on conversation title, shows active plan tasks (`active_form`, then `content` fallback), then returns.
+    assert titles(output) == ['Auth refactor', 'Writing tests', 'Implement fix', 'Auth refactor']
     # Plan updates do not emit redundant OSC 7501 reports.
     assert reports(output) == [IDLE, WORKING, DONE]
 
