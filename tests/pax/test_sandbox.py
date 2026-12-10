@@ -1,4 +1,4 @@
-"""`/sandbox` moves a new conversation into a cloud sandbox holding a copy of the checkout.
+"""`/workspace` moves a new conversation into a cloud sandbox holding a copy of the checkout.
 
 A fake provider makes each sandbox a local folder, so the real seed script rebuilds the checkout there
 with real Git. Its global Git config sends the GitHub URL to a local bare repository, as the provider's
@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -19,6 +20,7 @@ import sys
 import uuid
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import closing
 from dataclasses import dataclass, field
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec
@@ -31,6 +33,7 @@ import pytest
 from anyio import to_thread
 from pydantic import JsonValue
 from rich.console import Console
+from termflow.tui.completion import CompleteEvent, Document
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
@@ -46,7 +49,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import (
     CommandResult,
@@ -98,6 +101,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.seed import (
     seed,
     snapshot,
 )
+from pydantic_ai_pax.builtin_plugins.sandbox.trust_store import SandboxTrustStore
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, Settings
 from pydantic_ai_pax.config.api_keys import load_keys, save_key
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -107,6 +111,7 @@ from pydantic_ai_pax.plugins import (
     LoadedPlugin,
     PluginHost,
     SessionEnd,
+    SessionStart,
     Transcript,
     collect,
     load_plugin,
@@ -341,12 +346,14 @@ def load(
     *,
     terminal: bool = False,
     settings: Mapping[str, JsonValue] | None = None,
+    database: Path | None = None,
 ) -> LoadedPlugin[None]:
     """The plugin on a host whose Pax `settings` (a test may change them) default to `/permissions full`."""
     host = PluginHost[None](
         name='sandbox',
         console=Console(file=io.StringIO(), force_terminal=terminal),
         settings={},
+        settings_database=database,
         conversation=conversation or Transcript(),
         workspace=lambda: directory,
         setting=(settings or {PERMISSIONS_SETTING: 'full'}).__getitem__,
@@ -546,7 +553,7 @@ class TestCommand:
         loaded = load(checkout)
         plugin = plugin_of(loaded)
         assert await plugin.command([]) == (
-            'This conversation runs on this machine. /sandbox fake moves a new conversation into a sandbox.'
+            'This conversation runs on this machine. /workspace fake moves a new conversation into a sandbox.'
         )
         message = await plugin.command(['fake'])
         head = git(checkout, 'rev-parse', '--short=7', 'HEAD')
@@ -573,14 +580,14 @@ class TestCommand:
         assert (response.parts, response.workspace_ref) == ([], WorkspaceRef(provider='fake', id='sbx-1'))
         assert [segment() for segment in loaded.status_segments] == ['fake sandbox', '']
         assert await plugin.command([]) == (
-            'This conversation runs in Fake sandbox sbx-1, in /home/user/workspace. /sandbox delete deletes it.'
+            'This conversation runs in Fake sandbox sbx-1, in /home/user/workspace. /workspace delete deletes it.'
         )
         assert await plugin.command(['fake']) == 'This conversation already runs in Fake sandbox sbx-1.'
 
     async def test_refused_once_the_conversation_has_run(self, checkout: Path, provider: FakeProvider) -> None:
         history = worked_in(WorkspaceRef(provider='local', id=str(checkout)))
         plugin = plugin_of(load(checkout, Transcript(messages=history)))
-        with pytest.raises(ValueError, match=r'already run on this machine.*Run /new, then /sandbox fake'):
+        with pytest.raises(ValueError, match=r'already run on this machine.*Run /new, then /workspace fake'):
             await plugin.command(['fake'])
         assert provider.created == []
 
@@ -603,8 +610,32 @@ class TestCommand:
         'args', [['nope'], ['fake', 'extra'], ['bubblewrap', 'maybe'], ['bubblewrap', 'on', 'now']]
     )
     async def test_usage(self, checkout: Path, provider: FakeProvider, args: list[str]) -> None:
-        with pytest.raises(ValueError, match=r'^Usage: /sandbox \[fake \| bubblewrap \[on \| off\] \| delete\]$'):
+        with pytest.raises(ValueError, match=r'^Usage: /workspace \[fake \| bubblewrap \[on \| off\] \| delete\]$'):
             await plugin_of(load(checkout)).command(args)
+
+    async def test_sandbox_is_a_deprecated_alias(self, checkout: Path, provider: FakeProvider) -> None:
+        commands = load(checkout).commands
+        help_text = commands.help([])
+        assert '/workspace: Run a new conversation in a sandbox (fake;' in help_text
+        assert '/sandbox: Deprecated: use /workspace' in help_text
+        assert await commands.execute_async('/sandbox') == await commands.execute_async('/workspace')
+        for name in ('workspace', 'sandbox'):
+            completions = commands.get_completions(Document(f'/{name} '), CompleteEvent())
+            assert [completion.text for completion in completions] == ['fake', 'bubblewrap', 'delete']
+        await commands.execute_async('/sandbox fake')
+        assert await commands.execute_async('/workspace') == (
+            'This conversation runs in Fake sandbox sbx-1, in /home/user/workspace. /workspace delete deletes it.'
+        )
+
+    @pytest.mark.parametrize('path', ['/tmp/project', '~/project', r'\\server\project', r'C:\project', 'C:/project'])
+    async def test_a_directory_points_to_cd(self, checkout: Path, provider: FakeProvider, path: str) -> None:
+        """`/workspace DIRECTORY` switched directories under `pax --web`: it never reads as a provider now."""
+        with pytest.raises(
+            ValueError,
+            match=r'^Under pax --web, /workspace DIRECTORY is now /cd DIRECTORY; /workspace runs a conversation in a sandbox\.$',
+        ):
+            await load(checkout).commands.execute_async(f'/workspace {path}')
+        assert provider.created == []
 
     def test_complete(self, checkout: Path, provider: FakeProvider) -> None:
         plugin = plugin_of(load(checkout))
@@ -653,7 +684,7 @@ class TestCommand:
         message = await plugin_of(load(checkout)).command(['fake'])
         assert (
             'gh has no GitHub login here, so the sandbox cannot push or reach private repositories. '
-            'Run /sandbox delete and gh auth login, then /new and /sandbox fake again.'
+            'Run /workspace delete and gh auth login, then /new and /workspace fake again.'
         ) in message
         assert provider.created == [None]
         # The whole history went over in the bundle instead of a clone.
@@ -704,7 +735,7 @@ class TestCommand:
         plugin = plugin_of(load(checkout))
         with pytest.raises(RuntimeError, match='network down'):
             await plugin.command(['fake'])
-        # Still in the history, so `/sandbox delete` can try again.
+        # Still in the history, so `/workspace delete` can try again.
         assert history_sandbox(plugin.host.conversation.messages) == WorkspaceRef(provider='fake', id='sbx-1')
         assert provider.closed
 
@@ -762,7 +793,7 @@ class TestLifecycle:
         provider.delete_error = OSError('boxd is down')
         with pytest.raises(OSError, match='boxd is down'):
             await plugin.command(['delete'])
-        # Still known, so `/sandbox delete` can try again.
+        # Still known, so `/workspace delete` can try again.
         provider.delete_error = None
         assert await plugin.command(['delete']) == 'Deleted Fake sandbox sbx-1. Run /new to start another conversation.'
         assert provider.deleted == provider.closed == [WorkspaceRef(provider='fake', id='sbx-1')]
@@ -775,7 +806,7 @@ class TestLifecycle:
             while not provider.created:
                 await anyio.sleep(0)
             tasks.cancel_scope.cancel()
-            # The provider finishes creating after `/sandbox` was cancelled.
+            # The provider finishes creating after `/workspace` was cancelled.
             provider.creating.set()
         assert provider.deleted == provider.closed == [WorkspaceRef(provider='fake', id='sbx-1')]
         assert plugin.current() is None
@@ -914,7 +945,7 @@ async def test_runs_use_the_sandbox(checkout: Path, provider: FakeProvider) -> N
     session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
     loaded.host.conversation = session
     await session.prompt('here')
-    # A conversation with history refuses `/sandbox`, so start the sandboxed one fresh.
+    # A conversation with history refuses `/workspace`, so start the sandboxed one fresh.
     session.replace_messages([])
     await plugin.command(['fake'])
     result = await session.prompt('there')
@@ -1082,7 +1113,7 @@ async def test_a_fork_before_the_first_answer_runs_in_the_sandbox(checkout: Path
     loaded.host.conversation = Transcript(conversation_id='shown')
     result = await fork.prompt('in the background')
     assert result.response.workspace_ref == WorkspaceRef(provider='fake', id='sbx-1')
-    # The fork's run opened the sandbox, so leaving the conversation `/sandbox` made it for keeps it.
+    # The fork's run opened the sandbox, so leaving the conversation `/workspace` made it for keeps it.
     await loaded.dispatch(ConversationChanged(conversation_id='shown', title=None))
     assert provider.deleted == []
 
@@ -1229,7 +1260,7 @@ class TestRequestEnv:
         model, _ = steps(ASK, ('start_command', {'command': 'true'}), 'done')
         session = on_screen(loaded, checkout, model=model, shell=True)
         await plugin_of(loaded).command(['fake'])
-        launched.clear()  # `/sandbox`'s own setup commands.
+        launched.clear()  # `/workspace`'s own setup commands.
         await session.prompt('start the server')
         assert launched and all(env is not None and env['ANTHROPIC_API_KEY'] == 'sk-typed' for env in launched)
 
@@ -1668,7 +1699,7 @@ async def test_a_provider_that_puts_the_token_in_the_sandbox_says_so(checkout: P
     provider.token_in_sandbox = True
     loaded = load(checkout)
     message = await plugin_of(loaded).command(['fake'])
-    # `/sandbox` wrote the login into the sandbox's home, which the fake shares with the test.
+    # `/workspace` wrote the login into the sandbox's home, which the fake shares with the test.
     assert (Path(os.environ['HOME']) / '.config/clai/github-token').read_text(encoding='utf-8') == 'gho_secret'
     assert (
         'The token is saved in the sandbox, where anything run there can read it, until the sandbox is deleted.'
@@ -2452,6 +2483,32 @@ class TestKubernetes:
             "Kubernetes support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[kubernetes]'."
         )
 
+    @pytest.mark.parametrize(
+        ('platform', 'filename', 'refused'),
+        [
+            ('win32', 'kubectl.exe', True),
+            # Windows appends only `.exe` to a bare `kubectl`.
+            ('win32', 'kubectl.cmd', False),
+            ('win32', 'kubectl', False),
+            ('linux', 'kubectl.exe', False),
+        ],
+    )
+    async def test_a_kubectl_in_the_working_directory(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str, filename: str, refused: bool
+    ) -> None:
+        """Windows would start it instead of the `kubectl` on `PATH`, and the SDK takes no path to `kubectl`."""
+        monkeypatch.setattr(kubernetes_provider.shutil, 'which', installed)
+        monkeypatch.setattr(kubernetes_provider, 'sys', SimpleNamespace(platform=platform))
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / filename).write_text('')
+        message = (
+            'The folder Pax runs in holds kubectl.exe, which Windows would run instead of the kubectl on PATH. '
+            'Move it out, or start Pax from another folder.'
+        )
+        # On the event loop, where `/workspace` asks.
+        assert kubernetes_provider.KubernetesProvider().missing() == (message if refused else None)
+
     async def test_create_reopen_delete(self, fake_cluster: 'FakeCluster', monkeypatch: pytest.MonkeyPatch) -> None:
         fake_cluster.pools.add('pax-pool')
         monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pax-pool')
@@ -2461,7 +2518,7 @@ class TestKubernetes:
         ref, backend = await provider.create(github=GITHUB)
         [(namespace, claim)] = fake_cluster.claims
         assert ref == backend.ref == WorkspaceRef(provider='kubernetes', id=f'{namespace}/{claim}')
-        # No time limit: the claim lives until `/sandbox delete`.
+        # No time limit: the claim lives until `/workspace delete`.
         assert fake_cluster.created == [
             ('pax-pool', 'pax-sandboxes', {'shutdown_after_seconds': None, 'sandbox_ready_timeout': 180})
         ]
@@ -2503,19 +2560,19 @@ LocalEngine = Literal['smolmachines', 'smolvm CLI', 'boxlite']
 
 @dataclass
 class LocalHost:
-    """A host `/sandbox local` runs on, the engine it runs the VM with, and its VMs' states, by name."""
+    """A host `/workspace local` runs on, the engine it runs the VM with, and its VMs' states, by name."""
 
     engine: LocalEngine
     provider: type[local_provider.SmolProvider] | type[local_provider.BoxLiteProvider]
     harness: str
-    """The provider name the harness gives its own VMs' refs, which `/sandbox` must not take for its own."""
+    """The provider name the harness gives its own VMs' refs, which `/workspace` must not take for its own."""
     states: Callable[[], dict[str, str]]
     stop: Callable[[str], None]
     """Stop a VM, as it is after this machine restarts."""
 
     @property
     def words(self) -> list[str]:
-        """What the user types after `/sandbox`."""
+        """What the user types after `/workspace`."""
         return self.provider().name.split()
 
 
@@ -2540,7 +2597,7 @@ def fake_smolvm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 'FakeSmolvm'
 def local_host(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_smolvm: 'FakeSmolvm'
 ) -> Iterator[LocalHost]:
-    """A host of each OS each `/sandbox local` engine runs on: smolmachines has no Windows wheel, BoxLite no Windows build.
+    """A host of each OS each `/workspace local` engine runs on: smolmachines has no Windows wheel, BoxLite no Windows build.
 
     smolmachines' and BoxLite's VMs are the harness's fakes, whose commands run here; the `smolvm` CLI is `fake_smolvm`.
     """
@@ -2599,13 +2656,13 @@ def local_host(
 VM_NAME = r'pydantic-ai-[0-9a-f]{32}'
 
 LOCAL_CHOICE = (
-    '/sandbox local runs a new conversation in a VM on this machine. Pick its engine: '
-    '/sandbox local smol (SmolVM) or /sandbox local boxlite (BoxLite).'
+    '/workspace local runs a new conversation in a VM on this machine. Pick its engine: '
+    '/workspace local smol (SmolVM) or /workspace local boxlite (BoxLite).'
 )
 
 
 class TestLocal:
-    """`/sandbox local smol` and `/sandbox local boxlite`: a VM on this machine, on Linux, macOS, and Windows."""
+    """`/workspace local smol` and `/workspace local boxlite`: a VM on this machine, on Linux, macOS, and Windows."""
 
     async def test_offered_with_a_choice_of_engine(self, checkout: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         smol, boxlite = sandbox.PROVIDERS['local smol'], sandbox.PROVIDERS['local boxlite']
@@ -2613,22 +2670,23 @@ class TestLocal:
         assert (boxlite.name, boxlite.title, boxlite.token_in_sandbox) == ('local boxlite', 'BoxLite', True)
         assert 'local' not in sandbox.PROVIDERS
         plugin = plugin_of(load(checkout))
-        [command, computer_use_command] = plugin.get_commands()
-        assert computer_use_command.name == 'computer-use'
+        [command, alias, computer_use_command] = plugin.get_commands()
+        assert (command.name, alias.name, computer_use_command.name) == ('workspace', 'sandbox', 'computer-use')
         assert command.description == (
             'Run a new conversation in a sandbox (local smol, local boxlite, e2b, boxd, daytona, opensandbox, modal, '
             "render, sprites, kubernetes; local ones run a VM on this machine), wrap this folder's commands in "
             'bubblewrap on Linux, or show where it runs'
         )
         assert await plugin.command([]) == (
-            'This conversation runs on this machine. /sandbox local smol or /sandbox local boxlite or /sandbox e2b or '
-            '/sandbox boxd or /sandbox daytona or /sandbox opensandbox or /sandbox modal or /sandbox render or '
-            '/sandbox sprites or /sandbox kubernetes moves a new conversation into a sandbox.'
+            'This conversation runs on this machine. /workspace local smol or /workspace local boxlite or '
+            '/workspace e2b or /workspace boxd or /workspace daytona or /workspace opensandbox or /workspace modal '
+            'or /workspace render or /workspace sprites or /workspace kubernetes moves a new conversation into a '
+            'sandbox.'
         )
         assert list(plugin.complete(['local', ''])) == ['smol', 'boxlite']
         assert list(plugin.complete(['e2b', ''])) == []
         assert list(plugin.complete(['local', 'smol', ''])) == []
-        # `/sandbox local` alone asks which engine, saying what each still needs here, and moves nothing.
+        # `/workspace local` alone asks which engine, saying what each still needs here, and moves nothing.
         monkeypatch.setattr(local_provider, 'find_spec', installed)
         assert await plugin.command(['local']) == LOCAL_CHOICE
         monkeypatch.setattr(local_provider, 'find_spec', not_installed)
@@ -2639,7 +2697,7 @@ class TestLocal:
         )
         assert plugin.host.conversation.messages == []
         with pytest.raises(
-            ValueError, match=r'^Usage: /sandbox \[local smol \| local boxlite \| e2b \| .* \| delete\]$'
+            ValueError, match=r'^Usage: /workspace \[local smol \| local boxlite \| e2b \| .* \| delete\]$'
         ):
             await plugin.command(['local', 'smolvm'])
         with pytest.raises(ValueError, match=r'^Usage: '):
@@ -2673,7 +2731,7 @@ class TestLocal:
         assert smol.missing() == (
             'Install SmolVM: unzip the windows-x86_64 release from https://github.com/smol-machines/smolvm/releases '
             'into a folder on PATH. It needs the Windows Hypervisor Platform. '
-            '/sandbox local smol on Windows has not been tested on a Windows host yet.'
+            '/workspace local smol on Windows has not been tested on a Windows host yet.'
             if platform == 'win32'
             else 'SmolVM runs only on Macs with Apple silicon.'
             if on_intel_mac
@@ -2720,7 +2778,7 @@ class TestLocal:
         assert local_host.states() == {}
         with pytest.raises(WorkspaceUnavailableError, match='no longer exists'):
             await provider.reopen(ref).run(['true'])
-        # Closing a deleted VM's workspace, as `/sandbox delete` does, has nothing left to write back.
+        # Closing a deleted VM's workspace, as `/workspace delete` does, has nothing left to write back.
         await provider.close(reopened)
 
     async def test_closing_boots_no_vm(self, local_host: LocalHost, tmp_path: Path) -> None:
@@ -2760,19 +2818,19 @@ class TestLocal:
         result = await session.prompt('where?')
         assert result.response.workspace_ref == ref
         assert plugin_of(loaded).get_status_segments()[0]() == f'{provider.name} sandbox'
-        # A VM of the user's own `SmolSandbox` or `BoxLiteSandbox` is not a `/sandbox` sandbox.
+        # A VM of the user's own `SmolSandbox` or `BoxLiteSandbox` is not a `/workspace` sandbox.
         assert history_sandbox(worked_in(WorkspaceRef(provider=local_host.harness, id=ref.id))) is None
         assert await plugin_of(loaded).command(['delete']) == (
             f'Deleted {provider.title} sandbox {ref.id}. Run /new to start another conversation.'
         )
 
 
-BOXLITE_ON_WINDOWS = 'BoxLite does not run on Windows: use /sandbox local smol.'
+BOXLITE_ON_WINDOWS = 'BoxLite does not run on Windows: use /workspace local smol.'
 
 
 @pytest.fixture
 def windows(monkeypatch: pytest.MonkeyPatch, fake_smolvm: 'FakeSmolvm') -> 'FakeSmolvm':
-    """A Windows host, where `/sandbox local smol` drives the `smolvm` CLI."""
+    """A Windows host, where `/workspace local smol` drives the `smolvm` CLI."""
     monkeypatch.setattr(local_provider.sys, 'platform', 'win32')
     monkeypatch.setattr(local_provider, 'find_spec', not_installed)
     monkeypatch.setattr(local_provider, 'SANDBOX_ENV', {**SANDBOX_ENV, 'HOME': os.environ['HOME']})
@@ -2780,7 +2838,7 @@ def windows(monkeypatch: pytest.MonkeyPatch, fake_smolvm: 'FakeSmolvm') -> 'Fake
 
 
 class TestLocalCli:
-    """What `/sandbox local smol` adds to the harness's `SmolvmCliBackend`, where smolmachines has no wheel, as on Windows."""
+    """What `/workspace local smol` adds to the harness's `SmolvmCliBackend`, where smolmachines has no wheel, as on Windows."""
 
     async def test_close_stops_the_vm(self, windows: 'FakeSmolvm', tmp_path: Path) -> None:
         provider = local_provider.SmolProvider(working_dir=str(tmp_path.resolve() / 'workspace'))
@@ -2825,7 +2883,7 @@ class TestLocalCli:
         assert provider.missing() == (
             'Install SmolVM: unzip the windows-x86_64 release from https://github.com/smol-machines/smolvm/releases '
             'into a folder on PATH. It needs the Windows Hypervisor Platform. '
-            '/sandbox local smol on Windows has not been tested on a Windows host yet.'
+            '/workspace local smol on Windows has not been tested on a Windows host yet.'
         )
         with pytest.raises(WorkspaceUnavailableError, match='smolvm was not found on PATH'):
             await provider.create(github=None)
@@ -3277,6 +3335,173 @@ async def test_rewinding_past_a_run_never_raises_the_trust_the_sandbox_ran_with(
     assert seen == ['none', 'none']
 
 
+@pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
+@pytest.mark.parametrize('ending', ['responded', 'failed', 'failed after a shell line'])
+async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_sandbox_ran_with(
+    checkout: Path, provider: FakeProvider, tmp_path: Path, ending: str
+) -> None:
+    """The lowest trust is saved beside the history when a run starts, so a rewind and a restart can't raise it.
+
+    A run that fails before the model responds records nothing in the history, but its trust is saved all the same,
+    as is the trust a `!` line held the sandbox to before the folder was trusted.
+    """
+    database = tmp_path / 'settings.db'
+    session, plugin, _ = trust_session(
+        checkout, database, trusted=False, stream=_respond if ending == 'responded' else _fail
+    )
+    await plugin.command(['fake'])
+    started = len(session.messages)
+    if ending == 'failed after a shell line':
+        # A `!` line held the sandbox to the untrusted folder's trust, then the user trusted the folder.
+        ref = history_sandbox(session.messages)
+        assert ref is not None
+        plugin.sandbox(ref).hold('none')
+        session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    if ending == 'responded':
+        await session.prompt('go')
+    else:
+        with pytest.raises(RuntimeError, match='failed'):
+            await session.prompt('go')
+        assert not any(isinstance(m, ModelResponse) for m in session.messages[started:])
+
+    assert await _trusted_run(checkout, session.messages[:started], database) == ['none']
+
+
+async def _respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'done'
+
+
+async def _fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    raise RuntimeError('failed')
+    yield  # pragma: no cover
+
+
+def trust_session(
+    checkout: Path,
+    database: Path | None,
+    *,
+    trusted: bool,
+    messages: list[ModelMessage] | None = None,
+    stream: StreamFunctionDef = _respond,
+) -> tuple[Session[None, str], SandboxPlugin, list[Authority]]:
+    """A session in `checkout` with the sandbox plugin loaded on `database`, and the trust each run's workspace had."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    loaded = load(checkout, database=database)
+    agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
+    session.replace_messages(messages or [])
+    loaded.host.conversation = session
+    return session, plugin_of(loaded), seen
+
+
+async def _trusted_run(checkout: Path, messages: list[ModelMessage], database: Path | None) -> list[Authority]:
+    """The trust a run sees from a trusted `checkout`, after a fresh Pax loads with `messages` and `database`."""
+    session, plugin, seen = trust_session(checkout, database, trusted=True, messages=messages)
+    await plugin.on_session_start(SessionStart(agent=session.agent))
+    await session.prompt('again')
+    return seen
+
+
+@pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
+async def test_resuming_saves_the_trust_the_history_recorded_before_a_rewind_can_remove_it(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """A history from a build that saved no trust has it saved when it is resumed, before it can be rewound."""
+    older_session, older, _ = trust_session(checkout, None, trusted=False)
+    await older.command(['fake'])
+    started = len(older_session.messages)
+    await older_session.prompt('go')
+
+    database = tmp_path / 'settings.db'
+    resumed = load(checkout, database=database)
+    resumed.host.conversation = Transcript(messages=older_session.messages)
+    await plugin_of(resumed).on_session_start(SessionStart(agent=older_session.agent))
+
+    assert await _trusted_run(checkout, older_session.messages[:started], database) == ['none']
+
+
+@pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
+async def test_a_recorded_trust_that_could_not_be_saved_on_resume_survives_a_rewind(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """A failed save on resume keeps the history's trust for the next save, so rewinding past it can't raise it."""
+    older_session, older, _ = trust_session(checkout, None, trusted=False)
+    agent = older_session.agent
+    await older.command(['fake'])
+    started = len(older_session.messages)
+    await older_session.prompt('go')
+
+    database = tmp_path / 'settings.db'
+    (tmp_path / 'sessions.db').mkdir()
+    resumed = load(checkout, database=database)
+    resumed.host.conversation = Transcript(messages=older_session.messages)
+    await plugin_of(resumed).on_session_start(SessionStart(agent=agent))
+    (tmp_path / 'sessions.db').rmdir()
+    rewound = Session(agent, deps=None, plugins=resumed.capabilities, workspace=checkout)
+    rewound.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    rewound.replace_messages(older_session.messages[:started])
+    resumed.host.conversation = rewound
+    await rewound.prompt('again')
+
+    assert await _trusted_run(checkout, older_session.messages[:started], database) == ['none']
+
+
+@pytest.mark.parametrize('trusted', [False, True])
+async def test_a_sandbox_run_stops_when_its_trust_cannot_be_read_or_saved(
+    checkout: Path, provider: FakeProvider, tmp_path: Path, trusted: bool
+) -> None:
+    """A failing `sessions.db` stops the run before the model, but not the plugin load or the session start.
+
+    The unknown trust is never saved or recorded as if a run had it: once the database answers, runs get what it says.
+    """
+    (tmp_path / 'sessions.db').mkdir()
+    session, plugin, seen = trust_session(checkout, tmp_path / 'settings.db', trusted=trusted)
+    await plugin.command(['fake'])
+    started = len(session.messages)
+    await plugin.on_session_start(SessionStart(agent=session.agent))
+    with pytest.raises(UserError, match="Could not read or save this sandbox's trust"):
+        await session.prompt('go')
+
+    (tmp_path / 'sessions.db').rmdir()
+    # Trusting the folder now can't raise the trust the failed save was for.
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    await session.prompt('again')
+    await session.prompt('once more')
+    # Rewound past every run, so only `sessions.db` can say what trust they had.
+    restarted, plugin, restarted_seen = trust_session(
+        checkout, tmp_path / 'settings.db', trusted=True, messages=session.messages[:started]
+    )
+    await plugin.on_session_start(SessionStart(agent=restarted.agent))
+    await restarted.prompt('after a restart')
+    seen += restarted_seen
+
+    expected: Authority = 'operator' if trusted else 'none'
+    # The run that finds the database again had its workspace attached while its trust was still unknown.
+    assert seen == ['none', expected, expected]
+
+
+@pytest.mark.parametrize('existing', [False, True])
+async def test_trusted_sandbox_runs_save_nothing(
+    checkout: Path, provider: FakeProvider, tmp_path: Path, existing: bool
+) -> None:
+    """Only a lowered trust is saved: a session that never ran a sandbox untrusted makes no `sessions.db` or table."""
+    if existing:
+        (tmp_path / 'sessions.db').touch()
+    loaded = load(checkout)
+    loaded.host.conversation = transcript = Transcript()
+    await plugin_of(loaded).command(['fake'])
+
+    assert await _trusted_run(checkout, transcript.messages, tmp_path / 'settings.db') == ['operator']
+    assert (tmp_path / 'sessions.db').exists() == existing
+    assert not existing or (tmp_path / 'sessions.db').stat().st_size == 0
+
+
 @pytest.mark.moves_cache_prefix(reason='the test hand-edits a saved session by appending a response to its history')
 @pytest.mark.parametrize('recorded', [[], {}, 1, 'root'])
 async def test_a_recorded_trust_that_is_not_a_level_is_skipped(
@@ -3305,3 +3530,37 @@ async def test_a_recorded_trust_that_is_not_a_level_is_skipped(
     await session.prompt('again')
 
     assert seen == ['operator', 'operator']
+
+
+@pytest.mark.parametrize('stored', [-1, 3, 'operator'])
+async def test_a_saved_trust_that_is_not_a_level_stops_the_run(
+    checkout: Path, provider: FakeProvider, tmp_path: Path, stored: object
+) -> None:
+    """A hand-edited `sessions.db` can't grant trust: a value that isn't a level stops the run."""
+    session, plugin, _ = trust_session(checkout, tmp_path / 'settings.db', trusted=True)
+    await plugin.command(['fake'])
+    await session.prompt('go')
+    ref = history_sandbox(session.messages)
+    assert ref is not None
+    await SandboxTrustStore(tmp_path / 'sessions.db').lower(ref, 'none')
+    with closing(sqlite3.connect(tmp_path / 'sessions.db')) as connection, connection:
+        connection.execute('UPDATE pax_sandbox_trust SET level = ?', (stored,))
+    with pytest.raises(UserError, match='is not a trust level'):
+        await session.prompt('again')
+
+
+async def test_a_run_stops_when_another_session_lowers_its_sandbox_as_it_starts(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """A workspace attached before another session saved a lower trust isn't run with: the next run gets the lower one."""
+    session, plugin, seen = trust_session(checkout, tmp_path / 'settings.db', trusted=True)
+    await plugin.command(['fake'])
+    await session.prompt('go')
+    ref = history_sandbox(session.messages)
+    assert ref is not None
+    await SandboxTrustStore(tmp_path / 'sessions.db').lower(ref, 'none')
+    with pytest.raises(UserError, match='Another session lowered'):
+        await session.prompt('again')
+    assert plugin.sandbox(ref).hold() == 'none'
+    await session.prompt('once more')
+    assert seen[0] == 'operator' and seen[-1] == 'none'

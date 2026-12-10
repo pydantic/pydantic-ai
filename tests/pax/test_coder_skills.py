@@ -916,7 +916,7 @@ class TestSkillCommands:
 
     def test_load_plugin_refuses_a_plugin_it_cannot_prepare(self) -> None:
         host = PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings={})
-        with pytest.raises(TypeError, match=r'CoderPlugin overrides `prepare`.*await plugin.prepare\(\)'):
+        with pytest.raises(TypeError, match=r'CoderPlugin overrides `prepare`.*await prepare_plugin'):
             load_plugin(CoderPlugin, host)
 
     def test_submit_prompt_needs_a_shell(self) -> None:
