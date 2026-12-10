@@ -28,6 +28,8 @@ If you're upgrading across several V2 minor releases at once, these are the chan
 
 Release notes have had a Compatibility Notes section since v2.33.0, so for v2.1.0 through v2.32.2, read each release's notes on GitHub Releases. Later releases not listed below have no compatibility notes.
 
+To find which of these notes affect your code, and what the releases in between add that could replace code you wrote, have your coding agent run the bundled [`advising-pydantic-ai-repos` skill](coding-agent-skills.md#review-your-repository).
+
 ### [v2.78.0](https://github.com/pydantic/pydantic-ai/releases/tag/v2.78.0)
 
 - Attach a workspace a capability function supplies before `for_run`, so `for_run` can read `ctx.workspace`. A `for_run` now sees a workspace a capability function supplies, where it used to see an unattached placeholder. When nothing else supplies the workspace, the run now calls its capability functions before the other capabilities' `for_run` instead of alongside them, and under durable execution a capability whose `for_run` reads `ctx.workspace` only when it's `.attached`, next to such a function, now adds steps to the history of a run already in flight. In `pax`, a plugin that wraps its workspace factory in another capability, such as `BubblewrappedWorkspace(DynamicCapability(...))`, and returns a sandbox now fails the run instead of running in the sandbox: return the workspace capability from the capability function directly, or supply it up front ([#10528](https://github.com/pydantic/pydantic-ai/pull/10528))
