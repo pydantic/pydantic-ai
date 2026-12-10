@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from pydantic_ai.capabilities import CompactionRequest, CompactionResult
+from pydantic_ai.durable_exec._utils import DurableModel
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
     CompactionPart,
@@ -25,6 +26,8 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     SystemPromptPart,
 )
+from pydantic_ai.models import AbstractModel, Model
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness._usage import leaves_a_turn_after_nested_request
@@ -171,16 +174,40 @@ def is_manual(reason: CompactionReason) -> bool:
     return reason == 'manual'
 
 
+def _durable_model(model: Model) -> DurableModel | None:
+    candidate: Model = model
+    while isinstance(candidate, WrapperModel):
+        if isinstance(candidate, DurableModel):
+            return candidate
+        candidate = candidate.wrapped
+    return None
+
+
+def _unwrap_model(model: AbstractModel) -> AbstractModel:
+    while isinstance(model, WrapperModel):
+        model = model.wrapped
+    return model
+
+
 def context_for_compaction(ctx: RunContext[AgentDepsT], request: CompactionRequest) -> RunContext[AgentDepsT]:
     """The run context as it applies to the request being compacted for.
 
     Under `ModelFallback`, or another capability that replaced the request's model, the compacted history is for
-    another model than the run's: a summary written with the request's model uses that one, and its settings.
+    another model than the run's: a summary written with the request's model uses that one, and its settings, and
+    carries the routed model's cross-boundary identifier across durable operations.
     """
     conversation = request.conversation_request
     if conversation.model is ctx.model and conversation.settings is ctx.model_settings:
         return ctx
-    return replace(ctx, model=conversation.model, model_settings=conversation.settings)
+    if not isinstance(ctx, RunContext):
+        return replace(ctx, model=conversation.model, model_settings=conversation.settings)
+    if (durable := _durable_model(conversation.model)) is not None:
+        model_id = durable.durable_model_id
+    elif _unwrap_model(conversation.model) is _unwrap_model(ctx.model):
+        model_id = ctx.model_id
+    else:
+        model_id = None
+    return replace(ctx, model=conversation.model, model_settings=conversation.settings, _model_id=model_id)
 
 
 def split_standing_prompt(messages: Sequence[ModelMessage]) -> tuple[list[SystemPromptPart], list[ModelMessage]]:

@@ -29,6 +29,8 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
+    ModelFallback,
+    ResolveModelId,
     durable_operation,
 )
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UserError
@@ -42,6 +44,7 @@ from pydantic_ai.messages import (
     TextPart,
     UserPromptPart,
 )
+from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
@@ -52,7 +55,6 @@ from pydantic_ai_harness.compaction import (
     SummarizingCompaction,
     TieredCompaction,
 )
-from pydantic_ai_harness.compaction._nested import StrategyFailure
 
 pytestmark = [pytest.mark.xdist_group(name='harness-dbos')]
 
@@ -106,6 +108,16 @@ class _NeedsArgs(ModelAPIError):
 
     def __init__(self, model_name: str, extra: int) -> None:
         super().__init__(model_name, 'needs args')
+
+
+class _UnrebuildableError(Exception):
+    """A direct `Exception` subclass whose `__new__` requires an argument, so restoring it falls through to `Exception`."""
+
+    def __new__(cls, extra: int) -> _UnrebuildableError:
+        return super().__new__(cls, f'unrebuildable {extra}')
+
+    def __init__(self, extra: int) -> None:
+        super().__init__(f'unrebuildable {extra}')
 
 
 def _summarizer(
@@ -285,6 +297,18 @@ _needs_args = _workflow(
     ),
     compact=True,
 )
+_unrebuildable = _workflow(
+    'unrebuildable_fallback',
+    _agent(
+        'unrebuildable_fallback',
+        FallbackCompaction(
+            [_summarizer('unrebuildable', error=lambda _: _UnrebuildableError(1)), _summarizer('next')],
+            fallback_on=(_UnrebuildableError,),
+            id='chain',
+        ),
+    ),
+    compact=True,
+)
 _custom_durable_fallback = _workflow(
     'custom_durable_fallback',
     _agent(
@@ -343,6 +367,103 @@ async def _nested_settings_workflow() -> str:
             model_settings=ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none', temperature=1.0),
         )
     ).output
+
+
+_routed_calls: list[tuple[str, str, dict[str, str] | None]] = []
+
+
+def _is_summary_prompt(messages: list[ModelMessage]) -> bool:
+    return any(
+        isinstance(part, UserPromptPart) and isinstance(part.content, str) and '<messages>' in part.content
+        for message in messages
+        for part in message.parts
+    )
+
+
+def _routed_model(name: str, *, fail_conversation: bool = False) -> FunctionModel:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        kind = 'summary' if _is_summary_prompt(messages) else 'conversation'
+        headers = info.model_settings.get('extra_headers') if info.model_settings else None
+        _routed_calls.append((name, kind, dict(headers) if headers else None))
+        if fail_conversation and kind == 'conversation':
+            raise ModelAPIError(name, 'primary down')
+        return ModelResponse(parts=[TextPart(f'{name} {kind}')])
+
+    return FunctionModel(respond, model_name=name)
+
+
+@dataclass
+class _TagBackupHeaders(AbstractCapability[None]):
+    """Attach endpoint-specific `extra_headers` and request compaction once `ModelFallback` routes to `backup`."""
+
+    async def prepare_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if request_context.model.model_name == 'backup':
+            request_context.model_settings = ModelSettings(extra_headers={'x-endpoint': 'backup'})
+            ctx.request_compaction(reason='threshold')
+        return request_context
+
+
+def _resolve_routed_alias(_ctx: ModelResolutionContext[None], model_id: str) -> Model | None:
+    if model_id == 'primary':
+        return _routed_model('primary', fail_conversation=True)
+    if model_id == 'backup':
+        return _routed_model('backup')
+    return None  # pragma: no cover
+
+
+_fallback_routed_agent: Agent[None, str] = Agent(
+    'primary',
+    name='fallback_routed_compaction',
+    deps_type=type(None),
+    capabilities=[
+        ResolveModelId(_resolve_routed_alias),
+        ModelFallback('backup'),
+        _TagBackupHeaders(),
+        TieredCompaction(tiers=[SummarizingCompaction(keep_messages=1)], target_tokens=1, id='tiers'),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow(name='fallback_routed_compaction')
+async def _fallback_routed_workflow() -> str:
+    return (await _fallback_routed_agent.run('continue', message_history=_history())).output
+
+
+_hook_primary_model = _routed_model('hook_primary')
+_hook_backup_model = _routed_model('hook_backup')
+
+
+@dataclass
+class _RouteToRegisteredBackup(AbstractCapability[None]):
+    """Swap `request_context.model` to a registered model without touching `request_context.model_id`."""
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        request_context.model = _hook_backup_model
+        request_context.model_settings = ModelSettings(extra_headers={'x-endpoint': 'hook-backup'})
+        return request_context
+
+
+_hook_routed_agent: Agent[None, str] = Agent(
+    'primary',
+    name='hook_routed_compaction',
+    deps_type=type(None),
+    capabilities=[
+        _RouteToRegisteredBackup(),
+        CompactionThreshold(tokens=1),
+        FallbackCompaction([SummarizingCompaction(keep_messages=1)], id='chain'),
+        DBOSDurability[None](models={'primary': _hook_primary_model, 'backup': _hook_backup_model}),
+    ],
+)
+
+
+@DBOS.workflow(name='hook_routed_compaction')
+async def _hook_routed_workflow() -> str:
+    return (await _hook_routed_agent.run('continue', message_history=_history())).output
 
 
 _TAIL_SENTINEL = 'RETAINED_TAIL_SENTINEL_NEVER_IN_SUMMARY_OP'
@@ -595,8 +716,42 @@ async def test_nested_summarizer_records_bounded_prompts_not_full_history(dbos: 
         assert sum(len(prompt) for prompt in _bounded_prompts) < whole_history_bytes // 2
 
 
-def test_a_failure_never_imports_a_recorded_class() -> None:
-    """A class name outside the handled and framework errors restores as a plain `Exception`, without an import."""
-    failure = StrategyFailure(error_types=['os:system'], attributes={}, exceptions=[])
+async def test_unrebuildable_root_error_falls_back_to_plain_exception(dbos: DBOS) -> None:
+    """An unrebuildable `fallback_on` class with no handled base restores as a plain `Exception` and aborts the chain."""
+    _summary_calls.clear()
+    with SetWorkflowID(str(uuid.uuid4())):
+        with pytest.raises(Exception) as raised:
+            await _unrebuildable()
+    assert type(raised.value) is Exception
+    assert _summary_calls == ['unrebuildable']
 
-    assert type(failure.restore((_SummaryError,))) is Exception
+
+async def test_nested_summarizer_uses_fallback_routed_model_not_initial_model_id(dbos: DBOS) -> None:
+    """When `ModelFallback` routes from string model A to B, a nested summarizer calls B with B's headers, not A."""
+    _routed_calls.clear()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await _fallback_routed_workflow() == 'backup conversation'
+    with SetWorkflowID(workflow_id):
+        assert await _fallback_routed_workflow() == 'backup conversation'
+
+    assert _routed_calls == [
+        ('primary', 'conversation', None),
+        ('backup', 'summary', {'x-endpoint': 'backup'}),
+        ('backup', 'conversation', {'x-endpoint': 'backup'}),
+    ]
+
+
+async def test_nested_summarizer_uses_hook_routed_registered_model(dbos: DBOS) -> None:
+    """When a hook swaps `request_context.model` to registered model B, a nested summarizer calls B, not A."""
+    _routed_calls.clear()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await _hook_routed_workflow() == 'hook_backup conversation'
+    with SetWorkflowID(workflow_id):
+        assert await _hook_routed_workflow() == 'hook_backup conversation'
+
+    assert _routed_calls == [
+        ('hook_backup', 'summary', {'x-endpoint': 'hook-backup'}),
+        ('hook_backup', 'conversation', {'x-endpoint': 'hook-backup'}),
+    ]
