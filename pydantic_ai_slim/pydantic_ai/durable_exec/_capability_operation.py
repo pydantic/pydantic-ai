@@ -8,6 +8,7 @@ from functools import partial, update_wrapper, wraps
 from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
 
+from pydantic_ai._enqueue import RecordedSideEffects
 from pydantic_ai._function_schema import (
     FunctionSchema,
     extract_return_schema_type,
@@ -78,6 +79,7 @@ class CapabilityOperationResult(Generic[ResultT]):
     value: ResultT
     _: KW_ONLY
     usage_delta: RunUsage
+    side_effects: RecordedSideEffects = field(default=None, compare=False)
 
 
 def capability_operation_result_type(result_type: object) -> type[CapabilityOperationResult[Any]]:

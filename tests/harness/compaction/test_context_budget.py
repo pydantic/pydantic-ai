@@ -38,6 +38,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
@@ -109,9 +110,12 @@ def _ctx(model: Any = None, *, messages: list[ModelMessage] | None = None) -> An
         messages: list[ModelMessage] = dataclasses.field(default_factory=list[ModelMessage])
         usage_limits: UsageLimits | None = None
         model: Model = dataclasses.field(default_factory=TestModel)
+        model_settings: ModelSettings | None = None
         deps: None = None
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
+        # Like a context outside an agent run's event stream, so no compaction events are emitted.
+        _event_stream_buffer: None = None
         emitted: list[Any] = dataclasses.field(default_factory=list[Any])
         enqueued: list[Any] = dataclasses.field(default_factory=list[Any])
 
@@ -1416,7 +1420,7 @@ class TestCompactNowSpan:
         assert len(spans) == 1
         attrs = spans[0]['attributes']
         assert attrs['gen_ai.conversation.compacted'] is True
-        assert attrs['compaction.strategy'] == 'SlidingWindowCompaction'
+        assert attrs['compaction.strategy'] == 'sliding_window'
         assert attrs['compaction.messages_before'] > attrs['compaction.messages_after']
 
     async def test_the_span_is_measured_with_the_tokenizer_it_was_given(self, capfire: CaptureLogfire):
@@ -1451,7 +1455,7 @@ class TestCompactNowSpan:
 
         await compact_now(tiered, _history(6), model=TestModel(), focus='auth', tracer=get_tracer('test'))
 
-        assert self._spans(capfire)[0]['attributes']['compaction.strategy'] == 'TieredCompaction'
+        assert self._spans(capfire)[0]['attributes']['compaction.strategy'] == 'tiered'
 
     async def test_a_default_tracer_records_nothing(self, capfire: CaptureLogfire):
         strategy: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_tokens=1, keep_messages=2)

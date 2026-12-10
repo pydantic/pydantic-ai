@@ -65,6 +65,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
     _dangling_tool_calls_by_response,  # pyright: ignore[reportPrivateUsage]
     _drop_compaction_parts,  # pyright: ignore[reportPrivateUsage]
+    _is_request_compaction_part,  # pyright: ignore[reportPrivateUsage]
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
     _sanitize_messages,  # pyright: ignore[reportPrivateUsage]
 )
@@ -298,12 +299,15 @@ def compaction_payload(part: CompactionPart, *, canonical_system: str | None = N
     The payload is faithful — `provider_details` travels verbatim, provenance stamp included.
     Trust is enforced on the load side: client-submitted messages pass through
     [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], which strips the stamp.
-    `canonical_system` is the response's, from `part_canonical_system`.
+    `canonical_system` is the response's, from `part_canonical_system`. `encrypted_content` travels in
+    `provider_details`, which mirrors it, and loads back into the field.
     """
+    # TODO(v3): add `encrypted_content` when `provider_details` stops mirroring it.
     return {
         key: value
         for key, value in {
             'content': part.content,
+            'kind': part.kind,
             'id': part.id,
             'provider_name': part.provider_name,
             'provider_details': part.provider_details,
@@ -404,7 +408,7 @@ def structured_content_from_payload(payload: object, text: str) -> StructuredCon
 
 def is_request_compaction_part(part: CompactionPart) -> bool:
     """Whether *part* can sit in a `ModelRequest`: a summary no provider produced, with no provider data."""
-    return part.provider_name is None and part.id is None and part.provider_details is None
+    return _is_request_compaction_part(part)
 
 
 def tool_availability_delta_payload(part: ToolAvailabilityDeltaPart) -> dict[str, Any]:
@@ -1159,6 +1163,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     [`FileUrl`][pydantic_ai.messages.FileUrl] parts. This applies both to uploaded files in
     user content and to those nested in tool return parts.
 
+    The same goes for a `FileUrl` that names a file some model passes on for its provider to resolve
+    with the application's credentials rather than fetching publicly: Gemini Files API URLs in any
+    form, including a bare `files/<id>` name, Cloud Storage URLs on `storage.googleapis.com`, and
+    any URL without a scheme. Ordinary public `http(s)` URLs are kept.
+
     Like a non-HTTP `FileUrl`, an `UploadedFile` references an object that the model provider
     fetches using the server-side IAM role or service account, so a client that can supply
     arbitrary file references can read anything that identity can reach. Uploaded files should
@@ -1712,6 +1721,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -1861,6 +1871,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.
@@ -1962,6 +1973,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request.

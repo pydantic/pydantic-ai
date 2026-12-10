@@ -190,7 +190,15 @@ updated task still runs. These settings are fixed when tasks register and cannot
 
 For task configuration, see [Task options and tool opt-out](#task-options-and-tool-opt-out).
 
-A failed chained task run can retry while the entry task run waits. Retrying the entry task run restarts
+A chained task run whose operation raises an error a retry can't fix
+([`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS], such as `UserError` or `UsageLimitExceeded`)
+isn't retried: a task's `Retry` applies to every failure, so the task run finishes with the error as its result instead,
+and the calling task run raises it again: its class, or the listed class it subclasses, with its message. A
+`FallbackExceptionGroup` whose every error is one of these, an `UnsupportedSettingWarning` raised for a `fallback_on`
+that names it, a `PydanticUserError` or a `WorkspaceOutputLimitError` comes back as a `UserError` that names it, and
+other attributes of the error are dropped.
+
+Any other failed chained task run can retry while the entry task run waits. Retrying the entry task run restarts
 `agent.run(...)`, so model and tool calls that already finished may run again. The Render SDK also does not let this
 integration assign stable idempotency keys to chained calls.
 Either kind of retry can repeat an external action performed before its result was recorded; use application-level
@@ -475,6 +483,9 @@ arguments](../durable_execution/overview.md#secrets-in-tool-arguments).
 - **Streaming and cancellation:** Model responses and events are buffered until the chained task run finishes;
   provider tokens do not stream live to the caller. Pydantic AI cancellation tokens are unsupported inside a
   workflow, so use Render's native task cancellation. Cancellation does not undo external tool side effects.
+- **Execution attempts:** The Render SDK doesn't tell a running task which attempt it is, so the
+  [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on the
+  [`origin`](../agent.md#replaced-responses) of a retried model request's events stays `1`.
 - **Waits between checks:** Render Workflows has no durable timer, so the waits between checks of a background
   response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are plain sleeps in the entry task: it has to stay up for as
   long as the batch takes, within its timeout, and a retried entry task submits a waiting request again in a new

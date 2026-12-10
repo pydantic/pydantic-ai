@@ -378,7 +378,7 @@ The sandbox is as isolated as the server's runtime makes it. A Docker container 
 
 <span id="how-commands-run"></span>
 
-- Each command takes about a fifth of a second. File operations run as commands, so a large file takes several seconds per MiB. Keep large data out of the workspace, or fetch it from inside the sandbox.
+- Each command takes about a fifth of a second. File operations use the sandbox's file API, so a file's size doesn't add commands. Resolving a symlink, and every write, listing or removal, runs one command to resolve the path, and the first new file one more to read the sandbox's umask. Removing a symlink, or any operation on a path containing `$`, which that API would expand, runs as shell commands instead.
 - Creating the sandbox, including pulling the image, isn't bounded by a command's `timeout`.
 - On a timeout or cancellation, the command and the processes it started are stopped.
 - The OpenSandbox SDK needs asyncio. Under Trio, the capability raises `UserError`.
