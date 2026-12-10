@@ -17,6 +17,7 @@ from pydantic_ai_harness import (
     ClampOversizedMessages,
     ClearToolResults,
     CodeMode,
+    Coder,
     DeduplicateFileReads,
     ExaSearch,
     FileSystem,
@@ -37,6 +38,7 @@ from pydantic_ai_harness import (
     ToolGuardrail,
     ToolOutputLimits,
     WarnNearLimits,
+    WarnOnCacheBusts,
 )
 from pydantic_ai_harness.guardrails import ToolCallInfo
 from pydantic_ai_harness.memory import InMemoryMemoryStore
@@ -187,6 +189,16 @@ CASES: tuple[_Case, ...] = (
         'Macroscope',
         lambda: Macroscope('main', 'macroscope'),  # pyright: ignore[reportCallIssue]
         lambda: Macroscope(base='main', command='macroscope'),
+    ),
+    _Case(
+        'Coder',
+        lambda: Coder('elsewhere'),  # pyright: ignore[reportCallIssue]
+        lambda: Coder(working_dir='elsewhere'),
+    ),
+    _Case(
+        'WarnOnCacheBusts',
+        lambda: WarnOnCacheBusts(0.25),  # pyright: ignore[reportCallIssue]
+        lambda: WarnOnCacheBusts(min_missed_ratio=0.25),
     ),
 )
 
