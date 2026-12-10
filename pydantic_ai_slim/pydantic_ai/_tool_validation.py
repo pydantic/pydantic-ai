@@ -17,15 +17,16 @@ ToolArgsValidationFailureKind = Literal[
     'not_json',
     'unknown_keys_only',
     'type_mismatch_only',
-    'missing_required',
+    'missing_required_only',
     'mixed',
 ]
 """Coarse classification of why a tool call's arguments failed validation.
 
 - `not_json`: the raw arguments string could not be parsed as JSON at all.
-- `unknown_keys_only`: every error is an unexpected/extra key (the Ronacher class).
+- `unknown_keys_only`: every error is an unexpected/extra key: a payload that is otherwise correct but has keys
+  the schema doesn't define.
 - `type_mismatch_only`: every error is a type/coercion error (no missing or extra keys).
-- `missing_required`: every error is a missing required field.
+- `missing_required_only`: every error is a missing required field.
 - `mixed`: any other combination of the above.
 """
 
@@ -55,7 +56,7 @@ def classify_tool_args_validation_failure(error: ValidationError) -> ToolArgsVal
     # Anything that isn't an extra or missing key (int_parsing, string_type, list_type, ...) is a type mismatch.
     kind_by_error_type: dict[str, ToolArgsValidationFailureKind] = {
         'extra_forbidden': 'unknown_keys_only',
-        'missing': 'missing_required',
+        'missing': 'missing_required_only',
     }
     kinds: set[ToolArgsValidationFailureKind] = {
         kind_by_error_type.get(err['type'], 'type_mismatch_only') for err in errors

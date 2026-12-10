@@ -14,7 +14,7 @@ from dirty_equals import IsJson, IsList
 # `StatusCode` lives in `opentelemetry-api`, a core dependency, so it needs no guard.
 from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.trace import StatusCode
-from pydantic import BaseModel, TypeAdapter, ValidationError, model_serializer
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, model_serializer
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -1940,40 +1940,75 @@ def test_tool_argument_validation_failure_emits_span(
         assert 'private-invalid-value' not in str(capfire.exporter.exported_spans_as_dict())
 
 
+class _ToolArgsEntry(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    a: int
+
+
+def _raise_extra_key_without_location(ctx: RunContext[Any], x: int, entries: dict[str, _ToolArgsEntry] | None) -> None:
+    # A hand-built error, as an args validator might raise: it names no location, so there is no key to record.
+    raise ValidationError.from_exception_data('args', [{'type': 'extra_forbidden', 'loc': (), 'input': 1}])
+
+
+_KIND = 'pydantic_ai.tool.validation_failure.kind'
+_UNKNOWN_KEYS = 'pydantic_ai.tool.validation_failure.unknown_keys'
+
+
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize(
-    ('args', 'include_content', 'expected'),
+    ('args', 'include_content', 'args_validator', 'expected'),
     [
         pytest.param(
             {'x': 1, 'requireUnique': True, 'oldText2': 'a'},
             True,
-            {
-                'pydantic_ai.tool.validation_failure.kind': 'unknown_keys_only',
-                'pydantic_ai.tool.validation_failure.unknown_keys': ('requireUnique', 'oldText2'),
-            },
+            None,
+            {_KIND: 'unknown_keys_only', _UNKNOWN_KEYS: ('requireUnique', 'oldText2')},
             id='unknown-keys',
         ),
         pytest.param(
             {'x': 1, 'requireUnique': True},
             False,
-            {'pydantic_ai.tool.validation_failure.kind': 'unknown_keys_only'},
+            None,
+            {_KIND: 'unknown_keys_only'},
             id='unknown-keys-without-content',
         ),
         pytest.param(
-            {'x': 'not-an-int'},
+            {'x': 1, **{f'k{i}': i for i in range(9)}},
             True,
-            {'pydantic_ai.tool.validation_failure.kind': 'type_mismatch_only'},
-            id='type-mismatch',
+            None,
+            {_KIND: 'unknown_keys_only', _UNKNOWN_KEYS: ('k0', 'k1', 'k2', 'k3', 'k4')},
+            id='unknown-keys-bounded-to-five',
         ),
+        pytest.param(
+            {'x': 1, 'entries': {'e1': {'a': 1, 'bogus': 2}, 'e2': {'a': 1, 'bogus': 3}}},
+            True,
+            None,
+            {_KIND: 'unknown_keys_only', _UNKNOWN_KEYS: ('bogus',)},
+            id='nested-unknown-key-by-leaf-name-once',
+        ),
+        pytest.param(
+            {'x': 1},
+            True,
+            _raise_extra_key_without_location,
+            {_KIND: 'unknown_keys_only'},
+            id='args-validator-unknown-key-without-location',
+        ),
+        pytest.param({'x': 'not-an-int'}, True, None, {_KIND: 'type_mismatch_only'}, id='type-mismatch'),
+        pytest.param({}, True, None, {_KIND: 'missing_required_only'}, id='missing-required'),
+        pytest.param({'bogus': 1}, True, None, {_KIND: 'mixed'}, id='mixed-missing-and-unknown'),
+        pytest.param({'x': 'not-an-int', 'bogus': 1}, True, None, {_KIND: 'mixed'}, id='mixed-type-and-unknown'),
+        pytest.param('{not valid json', True, None, {_KIND: 'not_json'}, id='not-json'),
     ],
 )
 def test_tool_argument_validation_failure_span_classifies_the_failure(
     capfire: CaptureLogfire,
-    args: dict[str, Any],
+    args: dict[str, Any] | str,
     include_content: bool,
+    args_validator: Callable[..., None] | None,
     expected: dict[str, Any],
 ) -> None:
-    """The span of a call that failed schema validation records the failure's shape; the key names need content capture."""
+    """The span of a call whose arguments raised a `ValidationError` records the failure's shape; key names need content capture."""
     model_calls = 0
 
     def call_tool(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
@@ -1988,9 +2023,9 @@ def test_tool_argument_validation_failure_span_classifies_the_failure(
         capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=include_content))],
     )
 
-    # The model never sends valid arguments, so the tool body never runs.
-    @agent.tool_plain
-    def double(x: int) -> int:  # pragma: no cover
+    # The model never sends arguments that pass validation, so the tool body never runs.
+    @agent.tool_plain(args_validator=args_validator)
+    def double(x: int, entries: dict[str, _ToolArgsEntry] | None = None) -> int:  # pragma: no cover
         return x * 2
 
     agent.run_sync('Use the tool')

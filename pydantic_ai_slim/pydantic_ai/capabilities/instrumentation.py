@@ -682,7 +682,7 @@ class Instrumentation(AbstractCapability[Any]):
         ) as span:
             # Like any retry, recorded whether or not content is captured: why and which attempt, never what.
             _record_retry(span, names, error, ctx)
-            if isinstance(error, ValidationError):
+            if isinstance(error, ValidationError) and span.is_recording():
                 failure = classify_tool_args_validation_failure(error)
                 span.set_attribute(names.tool_validation_failure_kind_attr, failure.kind)
                 if failure.unknown_keys and self.settings.include_content:
