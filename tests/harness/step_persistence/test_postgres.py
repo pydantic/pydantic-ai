@@ -641,3 +641,23 @@ class TestPostgresStepStoreStoresEachMessageOnce:
         with pytest.raises(ValueError, match='missing stored instructions'):
             await store.latest_snapshot(run_id='r1')
         assert await store.list_snapshots(run_id='r1') == []
+
+    async def test_corrupt_refs_row_skips_only_that_snapshot_in_list(
+        self, pool: SqlitePool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        store = PostgresStepStore(pool, table='steps', media_store=None)
+        good = growing_histories(1)[0]
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=good))
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=good))
+        async with pool.acquire() as connection:
+            await connection.execute(
+                'UPDATE steps_snapshots SET messages = $1 WHERE run_id = $2 AND step_index = 0',
+                '{corrupt',
+                'r1',
+            )
+
+        with caplog.at_level(logging.WARNING):
+            listed = await store.list_snapshots(run_id='r1')
+        assert [s.step_index for s in listed] == [1]
+        assert [s.messages for s in listed] == [good]
+        assert any('unparsable' in record.message for record in caplog.records)

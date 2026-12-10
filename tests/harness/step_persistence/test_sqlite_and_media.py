@@ -1233,6 +1233,34 @@ class TestSqliteStoresEachMessageOnce:
         shutil.rmtree(tmp_path / 'runs' / 'r1')
         assert not inst_dir.exists()
 
+    async def test_file_store_unreadable_instruction_file_skips_only_affected_snapshot(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An invalid-UTF-8 instruction file skips only snapshots referencing it in `list_snapshots`."""
+        inst_a = 'Instruction set A. ' * 200
+        inst_b = 'Instruction set B. ' * 200
+        store = FileStepStore(tmp_path / 'runs', media_store=None)
+        snap_a: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q0')], instructions=inst_a)]
+        snap_b: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q1')], instructions=inst_b)]
+
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=snap_a))
+        inst_dir = tmp_path / 'runs' / 'r1' / 'instructions'
+        [inst_a_file] = list(inst_dir.glob('*.json'))
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=snap_b))
+        [inst_b_file] = [path for path in inst_dir.glob('*.json') if path != inst_a_file]
+
+        # Corrupt snap_a's instruction file with invalid UTF-8: snap_b must still return from list_snapshots.
+        inst_a_file.write_bytes(b'\xff\xfe')
+        with caplog.at_level(logging.WARNING):
+            listed = await store.list_snapshots(run_id='r1')
+        assert [s.messages for s in listed] == [snap_b]
+        assert any('unreadable instruction file' in record.message for record in caplog.records)
+
+        # Corrupting the latest snapshot's instruction file still surfaces on latest_snapshot.
+        inst_b_file.write_bytes(b'\xff\xfe')
+        with pytest.raises(UnicodeDecodeError):
+            await store.latest_snapshot(run_id='r1')
+
     async def test_caller_owned_connection_round_trips(self, tmp_path: Path) -> None:
         conn = sqlite3.connect(tmp_path / 'runs.db', check_same_thread=False)
         try:

@@ -335,10 +335,14 @@ class TestMongoStepStoreProtocol:
         await store.register_run(RunRecord(run_id='r1'))
         msgs: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='x')])]
         await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=msgs))
+        saved_doc = await client['t']['snapshots'].find_one({'run_id': 'r1'})
+        assert saved_doc is not None
         await client['t']['snapshots'].update_one({'run_id': 'r1'}, {'$set': {'timestamp': 123}})
         with pytest.raises(ValueError, match='snapshot document has wrong types'):
             await store.latest_snapshot(run_id='r1')
-        await client['t']['snapshots'].update_one({'run_id': 'r1'}, {'$set': {'messages': 123}})
+        await client['t']['snapshots'].update_one(
+            {'run_id': 'r1'}, {'$set': {'timestamp': saved_doc['timestamp'], 'messages': 123}}
+        )
         with pytest.raises(ValueError, match='snapshot document has wrong types'):
             await store.latest_snapshot(run_id='r1')
 
@@ -713,3 +717,19 @@ class TestMongoStepStoreStoresEachMessageOnce:
         await client['t']['snapshot_instructions'].update_many({}, {'$set': {'instructions': 42}})
         with pytest.raises(ValueError, match='missing stored instructions'):
             await store.latest_snapshot(run_id='r1')
+
+    async def test_corrupt_refs_document_skips_only_that_snapshot_in_list(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = _mock_client()
+        store = MongoStepStore(client=client, database='t', media_store=None)
+        good = growing_histories(1)[0]
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=good))
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=good))
+        await client['t']['snapshots'].update_one({'run_id': 'r1', 'step_index': 0}, {'$set': {'messages': '{corrupt'}})
+
+        with caplog.at_level(logging.WARNING):
+            listed = await store.list_snapshots(run_id='r1')
+        assert [s.step_index for s in listed] == [1]
+        assert [s.messages for s in listed] == [good]
+        assert any('unparsable' in record.message for record in caplog.records)

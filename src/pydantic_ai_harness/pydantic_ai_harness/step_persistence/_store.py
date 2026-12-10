@@ -481,17 +481,22 @@ def _referenced_instructions(conn: sqlite3.Connection, seqs_sql: str, params: tu
     }
 
 
-def _read_file_instructions(run_dir: Path, refs: set[str]) -> dict[str, str]:
+def _read_file_instructions(run_dir: Path, refs: set[str], *, skip_unreadable: bool = False) -> dict[str, str]:
     """Read the `<run_dir>/instructions/<sha256>.json` files named in `refs` that exist."""
     if not refs:
         return {}
     inst_dir = run_dir / 'instructions'
     stored: dict[str, str] = {}
     for sha256 in refs:
+        path = inst_dir / f'{sha256}.json'
         try:
-            stored[sha256] = (inst_dir / f'{sha256}.json').read_text(encoding='utf-8')
+            stored[sha256] = path.read_text(encoding='utf-8')
         except FileNotFoundError:
             pass
+        except (OSError, UnicodeDecodeError):
+            if not skip_unreadable:
+                raise
+            _logger.warning('Skipping unreadable instruction file %s', path, exc_info=True)
     return stored
 
 
@@ -1135,7 +1140,7 @@ class FileStepStore:
                 refs |= instruction_refs(_load_json_object(text).get('messages'))
             except (ValueError, ValidationError):
                 continue
-        return texts, _read_file_instructions(run_dir, refs)
+        return texts, _read_file_instructions(run_dir, refs, skip_unreadable=True)
 
     async def record_tool_effect(self, record: ToolEffectRecord) -> None:
         await anyio.to_thread.run_sync(self._sync_record_tool_effect, record)

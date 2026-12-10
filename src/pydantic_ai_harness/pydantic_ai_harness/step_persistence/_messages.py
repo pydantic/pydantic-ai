@@ -145,7 +145,10 @@ def collect_snapshot_refs(messages_texts: Iterable[object]) -> tuple[set[str], s
     for text in messages_texts:
         if not isinstance(text, str):
             continue
-        parsed = snapshot_refs(text)
+        try:
+            parsed = snapshot_refs(text)
+        except ValueError:
+            continue
         if parsed is not None:
             msg_refs.update(parsed['message_refs'])
             inst_refs.update(parsed.get('instruction_refs', ()))
