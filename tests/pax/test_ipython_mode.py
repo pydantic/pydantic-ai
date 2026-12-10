@@ -40,11 +40,16 @@ from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.speculation import Speculation
+from pydantic_ai_pax.runtime.speculative_mode import sandboxed_tool
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 from tests.conftest import try_import
 
 with try_import() as ipython_imports_successful:
-    from pydantic_ai_pax.runtime.ipython_mode import SessionIPythonKernel, ipython_capabilities
+    from pydantic_ai_pax.runtime.ipython_mode import (
+        SessionIPythonKernel,
+        WorkspaceIPythonCodeMode,
+        ipython_capabilities,
+    )
 
 requires_ipython = pytest.mark.skipif(
     not (ipython_imports_successful() and importlib.util.find_spec('ipykernel') is not None),
@@ -551,4 +556,7 @@ class TestIPythonCodeModeBehavior:
         assert 'within this run' in script.instructions[0]
         assert script.tool_names == [['run_code']]
         # Passing `granted=None` (e.g. an opaque agent) leaves static permissions empty.
-        assert ipython_capabilities(None)
+        opaque_bundle = ipython_capabilities(None)
+        assert isinstance(opaque_bundle[0], WorkspaceIPythonCodeMode)
+        assert opaque_bundle[0] == WorkspaceIPythonCodeMode(tools=sandboxed_tool)
+        assert opaque_bundle[0].permissions == ()
