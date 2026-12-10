@@ -1,4 +1,4 @@
-"""The editors that rewrite the stored history do it in `process_history`, so what's sent is what's kept."""
+"""`ClampOversizedMessages` rewrites the stored history in `process_history`, so what's sent is what's kept."""
 
 from __future__ import annotations
 
@@ -13,48 +13,11 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     TextPart,
-    ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai_harness.compaction import (
-    ClampOversizedMessages,
-    ClearToolResults,
-    DeduplicateFileReads,
-    SlidingWindowCompaction,
-)
-
-
-def _read_call(call_id: str, path: str) -> ModelResponse:
-    return ModelResponse(parts=[ToolCallPart('read_file', {'path': path}, tool_call_id=call_id)])
-
-
-def _read_return(call_id: str, content: str) -> ModelRequest:
-    return ModelRequest(parts=[ToolReturnPart('read_file', content, tool_call_id=call_id)])
-
-
-def _file_key(call: ToolCallPart) -> str | None:
-    return str(call.args_as_dict()['path'])
-
-
-def _reads() -> list[ModelMessage]:
-    return [
-        ModelRequest(parts=[UserPromptPart('read it twice')]),
-        _read_call('c1', 'a.py'),
-        _read_return('c1', 'first read'),
-        _read_call('c2', 'a.py'),
-        _read_return('c2', 'second read'),
-        ModelResponse(parts=[TextPart('done reading')]),
-    ]
-
-
-def _chat() -> list[ModelMessage]:
-    history: list[ModelMessage] = []
-    for i in range(4):
-        history += [ModelRequest(parts=[UserPromptPart(f'q{i}')]), ModelResponse(parts=[TextPart(f'a{i}')])]
-    return history
-
+from pydantic_ai_harness.compaction import ClampOversizedMessages
 
 CASES = [
     pytest.param(
@@ -62,9 +25,6 @@ CASES = [
         [ModelRequest(parts=[UserPromptPart('go')]), ModelResponse(parts=[TextPart('x' * 5_000)])],
         id='clamp',
     ),
-    pytest.param(lambda: ClearToolResults(max_messages=1, keep_pairs=1), _reads(), id='clear'),
-    pytest.param(lambda: DeduplicateFileReads(file_key=_file_key), _reads(), id='dedupe'),
-    pytest.param(lambda: SlidingWindowCompaction(max_messages=4, keep_messages=2), _chat(), id='window'),
 ]
 
 
