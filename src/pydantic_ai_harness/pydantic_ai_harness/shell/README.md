@@ -337,6 +337,8 @@ saved under it still loads.
 reports (`None` while the command is still running). Core copies it to
 `ToolReturnPart.metadata` without sending it to the model, so callers and UIs
 can read the outcome from saved history without parsing the result text.
+Direct callers of `ShellToolset.shell` that previously expected a `str` should
+read `result.return_value` for the text.
 
 ## Working directory
 
