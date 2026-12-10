@@ -1236,19 +1236,16 @@ async def test_a_session_without_saved_conversations_runs_plainly() -> None:
 async def test_the_selection_fallback_leaves_models_off_the_selection_alone() -> None:
     fallback = SelectionFallback[None]('test')
     assert fallback.get_model() is None
-    model = TestModel()
-    response = ModelResponse(parts=[])
-    after = await fallback.after_model_request(
-        RunContext(deps=None, model=TestModel(), usage=RunUsage()),
-        request_context=ModelRequestContext(
-            model=WrapperModel(model),
-            messages=[],
-            model_settings=None,
-            model_request_parameters=ModelRequestParameters(),
-        ),
-        response=response,
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    request_context = ModelRequestContext(
+        model=WrapperModel(TestModel()),
+        messages=[],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(),
     )
-    assert after is response
+    assert await fallback.prepare_model_request(ctx, request_context) is request_context
+    response = ModelResponse(parts=[])
+    assert await fallback.after_model_request(ctx, request_context=request_context, response=response) is response
 
 
 def test_a_conversation_workspace_runs_shell_lines_locally_by_default() -> None:
