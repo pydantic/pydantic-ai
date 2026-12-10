@@ -430,15 +430,27 @@ def live_model_overrides(store: 'SettingsStore', model: str) -> Callable[[object
     return resolve
 
 
-def family_model_defaults(store: 'SettingsStore', selected_model: str | None) -> Callable[[str], ModelSettings | None]:
-    """Family defaults for a model; for `selected_model`, only those its saved overrides leave unset.
+def family_model_defaults(
+    store: 'SettingsStore',
+    selected_model: str | None,
+    *,
+    account_settings: Callable[[str], Mapping[str, JsonValue]] | None = None,
+) -> Callable[[str], ModelSettings | None]:
+    """Family defaults and account settings for a model; for `selected_model`, only those its saved overrides leave unset.
 
     Merged beneath `live_model_overrides`, they make the full model settings. Saved overrides
     are read again on each call, so a field saved or reset mid-turn moves between the two.
     """
+    from pydantic_ai.settings import merge_model_settings
 
     def defaults(name: str) -> ModelSettings | None:
         saved = store.model_settings(selected_model) if selected_model is not None else {}
-        return default_model_settings(model=name, saved=saved if name == selected_model else {}, selected=saved)
+        own = saved if name == selected_model else {}
+        account = account_settings(name) if account_settings is not None else {}
+        family = default_model_settings(model=name, saved={**account, **own}, selected={**account, **saved})
+        if not account:
+            return family
+        below = model_settings_from_json({key: value for key, value in account.items() if key not in own})
+        return merge_model_settings(family, below.to_model_settings())
 
     return defaults

@@ -45,6 +45,7 @@ from pydantic_ai_pax.config import SETTING_FIELDS, Settings, resolve_settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.hooks import PROJECT_HOOKS
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.accounts import account_settings
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.model_settings import family_model_defaults, live_model_overrides
@@ -59,9 +60,10 @@ from pydantic_ai_pax.runtime.session import (
     SelectionFallback,
     SessionModels,
     StockAgent,
-    global_files_authority,
     local_workspace,
     resolve_model_name,
+    set_folder_authority,
+    workspace_path_authority,
 )
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
@@ -212,10 +214,6 @@ def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
     return (capabilities.field_meta or {}).get('terminal-auth') is True
 
 
-def _as_capability(capability: AgentCapability[None]) -> AbstractCapability[None]:
-    return DynamicCapability[None](capability) if callable(capability) else capability
-
-
 async def _session_config(
     session: ACPSession,
     *,
@@ -225,23 +223,41 @@ async def _session_config(
 ) -> ACPSessionConfig[None]:
     """Root a session's tools at the folder the client opened, with the trust you gave that folder before.
 
+    As in the terminal app, vendored code, git submodules and `workspace.untrusted_paths` get no authority there.
+
     Pax does not put its trust question to an ACP client, so, as with `pax -p`, a folder you never decided about
     stays untrusted, and stderr says so. The MCP servers a client offers are not connected yet; stderr names them.
     If a loaded plugin already supplies a workspace, it is kept instead of replacing it with a local workspace.
     """
     folder = Path(session.cwd)
     trust = await to_thread.run_sync(lambda: WorkspaceTrust.saved(store, folder))
+    resolved = str(await to_thread.run_sync(folder.resolve))
     if (notice := undecided_notice(trust)) is not None:
         print(notice, file=sys.stderr)
     if session.mcp_servers:
         names = ', '.join(server.name for server in session.mcp_servers)
         print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
-    path_authority = global_files_authority(global_file_paths, working_dir=folder)
-    workspace: AgentCapability[None] | None = local_workspace(
-        configured, folder, authority=trust.authority, path_authority=path_authority
-    )
-    capabilities: list[AbstractCapability[None]] = [_as_capability(workspace)] if workspace is not None else []
-    return ACPSessionConfig(deps=None, capabilities=capabilities)
+
+    async def workspace(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        # Built each turn, so a `workspace.untrusted_paths` you change applies from the next prompt.
+        path_authority = await to_thread.run_sync(
+            lambda: workspace_path_authority(
+                global_file_paths, store.load().workspace_untrusted_paths, working_dir=folder, authority=trust.authority
+            )
+        )
+        # For `folder_authority` and Review, as `Session` sets it in the terminal.
+        set_folder_authority(resolved, trust.authority, path_authority)
+        local: AgentCapability[None] | None = local_workspace(
+            configured, folder, authority=trust.authority, path_authority=path_authority
+        )
+        if isinstance(local, DynamicCapability):
+            resolved_local = local.capability_func(ctx)
+            assert not isinstance(resolved_local, Awaitable)
+            return resolved_local
+        assert not callable(local)
+        return local
+
+    return ACPSessionConfig(deps=None, capabilities=[DynamicCapability[None](workspace)])
 
 
 @dataclass
@@ -296,9 +312,11 @@ async def _open_session_agent(
 ) -> tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, ACPSessionConfig[None]]:
     """Load per-session plugins rooted at `session.cwd`, bind them onto a `StockAgent`, and return its ACP config."""
     folder = Path(session.cwd).resolve()
-    models = ModelResolver(console=console, store=store, pool_accounts=lambda: effective.pool_accounts)
+    models = ModelResolver(console=console, store=store, settings=lambda: effective)
     loader: SessionPlugins[None]
-    model_defaults = ModelDefaults[None](family_model_defaults(store, model_name))
+    model_defaults = ModelDefaults[None](
+        family_model_defaults(store, model_name, account_settings=partial(account_settings, effective.accounts))
+    )
     loader = SessionPlugins[None](
         process=process,
         console=console,

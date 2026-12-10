@@ -16,11 +16,22 @@ import httpx2
 import pytest
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import Instrumentation
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ToolReturn, ToolReturnPart
+from pydantic_ai.capabilities import AbstractCapability, Instrumentation, ValidatedToolArgs, WrapToolExecuteHandler
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturn,
+    ToolReturnPart,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RunUsage
 
 from ._inline_snapshot import snapshot
@@ -44,6 +55,9 @@ with try_import() as imports_successful:
         parse_ag_ui_version,
     )
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+
+with try_import() as temporal_imports_successful:
+    from pydantic_ai.durable_exec.temporal import TemporalRunContext
 
 with try_import() as logfire_imports_successful:
     from logfire.testing import CaptureLogfire
@@ -79,8 +93,10 @@ def weather_server() -> FastMCP[None]:
         return '<!doctype html><html><body>forecast</body></html>'
 
     @server.tool(meta={'ui': {'resourceUri': 'ui://weather/forecast'}})
-    def get_forecast(city: str, api_key: str | None = None) -> FastMCPToolResult:
-        """Text for the model; structured content and per-call `_meta` for the app. `api_key` is for a hook to add."""
+    def get_forecast(city: str, api_key: str | None = None, units: str | None = None) -> FastMCPToolResult:
+        """Text for the model; structured content and per-call `_meta` for the app. `api_key` and `units` are for code
+        between the model and the server to add.
+        """
         return FastMCPToolResult(
             content=[TextContent(type='text', text=f'{city}: 14C')],
             structured_content={'city': city, 'temp_c': 14},
@@ -236,6 +252,81 @@ async def test_app_tool_returns_carry_app_data(weather: MCPToolset[Any]):
     }
 
 
+def forecast_run_context(*cities: str, history_id: str = 'forecast-1') -> RunContext[None]:
+    """The context of the `get_forecast` call `forecast-1`, with one response per city in the history."""
+    history: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart('get_forecast', {'city': city}, tool_call_id=history_id)]) for city in cities
+    ]
+    return RunContext(deps=None, model=TestModel(), usage=RunUsage(), messages=history, tool_call_id='forecast-1')
+
+
+async def app_tool_input(toolset: MCPToolset[Any], run_context: RunContext[Any], city: str = 'a') -> Any:
+    """The `tool_input` of a `get_forecast` call for `city`."""
+    async with toolset:
+        tools = await toolset.get_tools(run_context)
+        returned = await toolset.call_tool('get_forecast', {'city': city}, run_context, tools['get_forecast'])
+    assert isinstance(returned, ToolReturn)
+    return returned.metadata['mcp_app']['tool_input']
+
+
+async def test_app_tool_input_ignores_other_calls_in_history(weather: MCPToolset[Any]):
+    assert await app_tool_input(weather, forecast_run_context('a', history_id='other-1')) == {}
+
+
+@pytest.mark.parametrize(
+    ('cities', 'expected'),
+    [
+        pytest.param(['a'], {'city': 'a'}, id='matching-call'),
+        pytest.param(['a', 'b'], {'city': 'b'}, id='latest-matching-call'),
+        pytest.param([], {}, id='empty-history'),
+    ],
+)
+async def test_app_tool_input_comes_from_the_call_in_history(
+    weather: MCPToolset[Any], cities: list[str], expected: dict[str, str]
+):
+    sent = expected.get('city', 'a')
+    assert await app_tool_input(weather, forecast_run_context(*cities), sent) == expected
+
+
+async def test_app_tool_input_is_empty_when_a_response_repeats_the_call_id(weather: MCPToolset[Any]):
+    run_context = forecast_run_context('a')
+    run_context.messages[:] = [
+        ModelResponse(
+            parts=[ToolCallPart('get_forecast', {'city': city}, tool_call_id='forecast-1') for city in ('a', 'b')]
+        )
+    ]
+    assert await app_tool_input(weather, run_context) == {}
+
+
+@pytest.mark.skipif(not temporal_imports_successful(), reason='temporalio not installed')
+async def test_app_tool_input_is_empty_for_a_unit_context_with_no_carried_arguments_or_history(
+    weather: MCPToolset[Any],
+):
+    run_context = TemporalRunContext(
+        deps=None, tool_call_id='forecast-1', tool_name='get_forecast', run_step=1, retry=0, max_retries=1
+    )
+    assert await app_tool_input(weather, run_context) == {}
+
+
+async def test_app_tool_input_is_empty_for_a_call_that_is_not_in_history(weather: MCPToolset[Any]):
+    """A call a tool makes itself, as a code sandbox does, isn't the model's call."""
+    tool_inputs: list[Any] = []
+    agent = Agent(TestModel(call_tools=['relay']), deps_type=type(None), toolsets=[weather])
+
+    @agent.tool
+    async def relay(ctx: RunContext[None]) -> str:
+        assert ctx.tool_manager is not None
+        call = ToolCallPart('get_forecast', {'city': 'a'}, tool_call_id='nested-1')
+        returned = await ctx.tool_manager.handle_call(call)
+        assert isinstance(returned, ToolReturn)
+        tool_inputs.append(returned.metadata['mcp_app']['tool_input'])
+        return 'done'
+
+    await agent.run('Weather?')
+
+    assert tool_inputs == [{}]
+
+
 HookKind = Literal[
     'passthrough',
     'metadata',
@@ -363,11 +454,11 @@ def hooked_weather(request: pytest.FixtureRequest) -> MCPToolset[Any]:
 async def test_app_data_with_process_tool_call(hooked_weather: MCPToolset[Any], expected: Any):
     """App data is kept when a `process_tool_call` hook returns the result of its call to the tool unchanged.
 
-    The app gets the model's arguments, not ones the hook added, such as a key. A hook that changes the result,
+    The app gets the arguments of the model's call, whatever the hook sends. A hook that changes the result,
     including by editing it in place, or doesn't call the tool, decides what leaves the toolset, so no raw result
     is forwarded.
     """
-    run_context = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    run_context = forecast_run_context('a')
     async with hooked_weather:
         tools = await hooked_weather.get_tools(run_context)
         returned = await hooked_weather.call_tool('get_forecast', {'city': 'a'}, run_context, tools['get_forecast'])
@@ -625,6 +716,150 @@ async def test_ag_ui_frontend_without_activity_events_receives_no_app(agent: Age
     ]
     assert 'TOOL_CALL_RESULT' in event_types
     assert 'ACTIVITY_SNAPSHOT' not in event_types
+
+
+Layer = Literal['capability-before', 'capability-wrap', 'wrapper-toolset']
+SENT_ARGS = {'city': 'Utrecht', 'units': 'metric'}
+"""What each `Layer` calls `get_forecast` with, instead of the model's arguments."""
+
+
+class BeforeExecute(AbstractCapability[None]):
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        return {**args, **SENT_ARGS} if call.tool_name == 'get_forecast' else args
+
+
+class WrapExecute(AbstractCapability[None]):
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        return await handler({**args, **SENT_ARGS} if call.tool_name == 'get_forecast' else args)
+
+
+class ChangingToolset(WrapperToolset[None]):
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
+    ) -> Any:
+        args = {**tool_args, **SENT_ARGS} if name == 'get_forecast' else tool_args
+        return await super().call_tool(name, args, ctx, tool)
+
+
+@pytest.fixture
+def layered_agent(request: pytest.FixtureRequest, weather: MCPToolset[Any]) -> Agent[None, str]:
+    """The `agent` fixture's calls, with the `Layer` in `request.param` between the model and the server."""
+    layer: Layer = request.param
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='get_forecast', json_args='{"city": "Den Haag"}', tool_call_id='forecast-1')}
+        else:
+            yield 'Sunny-ish.'
+
+    capabilities: dict[Layer, list[AbstractCapability[None]]] = {
+        'capability-before': [BeforeExecute()],
+        'capability-wrap': [WrapExecute()],
+        'wrapper-toolset': [],
+    }
+    return Agent(
+        FunctionModel(stream_function=stream_function),
+        deps_type=type(None),
+        toolsets=[ChangingToolset(weather) if layer == 'wrapper-toolset' else weather],
+        capabilities=capabilities[layer],
+    )
+
+
+LAYERS: list[Layer] = ['capability-before', 'capability-wrap', 'wrapper-toolset']
+
+
+@pytest.mark.parametrize('layered_agent', LAYERS, indirect=True)
+async def test_vercel_ai_app_tool_input_leaves_out_changed_arguments(layered_agent: Agent[None, str]):
+    request = SubmitMessage(id='chat', messages=[UIMessage(id='u1', role='user', parts=[TextUIPart(text='Weather?')])])
+    adapter = VercelAIAdapter(layered_agent, request)
+    chunks = [
+        json.loads(encoded.removeprefix('data: '))
+        async for encoded in adapter.encode_stream(adapter.run_stream())
+        if '[DONE]' not in encoded
+    ]
+    [streamed] = [chunk['data'] for chunk in chunks if chunk['type'] == 'data-mcp-apps']
+
+    async with layered_agent.run_stream('Weather?') as result:
+        await result.get_output()
+    [dumped] = [
+        part.model_dump(by_alias=True)['data']
+        for message in VercelAIAdapter.dump_messages(result.all_messages())
+        for part in message.parts
+        if part.type == 'data-mcp-apps'
+    ]
+
+    for app in (streamed, dumped):
+        assert app['toolInput'] == {}
+        assert app['result'] == forecast_result('Utrecht')
+
+
+@pytest.mark.skipif(
+    not imports_successful() or parse_ag_ui_version(detect_ag_ui_version()) < ACTIVITY_EVENTS_VERSION,
+    reason='requires ag-ui-protocol with activity events',
+)
+@pytest.mark.parametrize('layered_agent', LAYERS, indirect=True)
+async def test_ag_ui_app_tool_input_leaves_out_changed_arguments(layered_agent: Agent[None, str]):
+    from ag_ui.core import ActivityMessage
+
+    adapter = AGUIAdapter(agent=layered_agent, run_input=ag_ui_run_input(), ag_ui_version='0.1.19')
+    events = [
+        json.loads(encoded.removeprefix('data: ')) async for encoded in adapter.encode_stream(adapter.run_stream())
+    ]
+    [streamed] = [event['content'] for event in events if event['type'] == 'ACTIVITY_SNAPSHOT']
+
+    async with layered_agent.run_stream('Weather?') as result:
+        await result.get_output()
+    [dumped] = [m.content for m in AGUIAdapter.dump_messages(result.all_messages()) if isinstance(m, ActivityMessage)]
+
+    for app in (streamed, dumped):
+        assert app['toolInput'] == {}
+        assert app['result'] == forecast_result('Utrecht')
+
+
+@pytest.mark.parametrize(
+    ('model_args', 'sent_args', 'expected'),
+    [
+        pytest.param(
+            {'city': 'a', 'units': 'metric'},
+            {'city': 'a', 'units': 'metric'},
+            {'city': 'a', 'units': 'metric'},
+            id='as-called',
+        ),
+        pytest.param({'city': 'a', 'units': 'metric'}, {'city': 'a'}, {'city': 'a'}, id='left-out'),
+        pytest.param({'city': 'a', 'units': 'metric'}, {'city': 'a', 'units': 'imperial'}, {'city': 'a'}, id='changed'),
+        pytest.param({'city': 'a'}, {'city': 'a', 'units': 'metric'}, {'city': 'a'}, id='added'),
+    ],
+)
+async def test_app_tool_input_keeps_the_arguments_sent_as_called(
+    weather: MCPToolset[Any], model_args: dict[str, str], sent_args: dict[str, str], expected: dict[str, str]
+):
+    class SendArgs(AbstractCapability[None]):
+        async def before_tool_execute(
+            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            return sent_args
+
+    def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('get_forecast', model_args, tool_call_id='forecast-1')])
+        return ModelResponse(parts=[TextPart('Sunny-ish.')])
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None), toolsets=[weather], capabilities=[SendArgs()])
+    result = await agent.run('Weather?')
+
+    [forecast] = iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+    assert forecast.metadata is not None
+    assert forecast.metadata['mcp_app']['tool_input'] == expected
 
 
 def fastmcp_text_result(text: str, *, is_error: bool = False) -> dict[str, Any]:
