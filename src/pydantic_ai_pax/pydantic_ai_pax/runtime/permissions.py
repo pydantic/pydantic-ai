@@ -79,15 +79,17 @@ APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
 RULE_FILE_UNANSWERED = (
-    "{paths} is a rule file, and editing one needs a person's approval, which no one could give in this session. "
+    "{paths} changes a rule file, and editing one needs a person's approval, which no one could give in this session. "
     'Say what you would change instead.'
 )
-RuleFileKind = Literal['instruction', 'skill', 'agent']
+RuleFileKind = Literal['instruction', 'skill', 'agent', 'custom']
 _RULE_FILE_KINDS: dict[RuleFileKind, str] = {
     'instruction': 'instructs every future session in this project',
     'skill': 'is a skill the agent can load',
     'agent': 'defines a sub-agent the agent can delegate to',
+    'custom': 'steers future sessions in this project',
 }
+_DEFAULT_GLOBS = frozenset(glob.lower() for glob in DEFAULT_RULE_FILES)
 _RULE_FILE_KEY = 'pax_rule_file'
 _PREVIEW_LIMIT = 100_000
 """Characters of file and arguments past which a rule-file question shows the path instead of a diff."""
@@ -302,9 +304,11 @@ def _command_note(command: str, globs: Sequence[str], others: Sequence[str], *, 
 
 
 def _kind(path: str, globs: Sequence[str]) -> RuleFileKind | None:
-    """The kind of rule file `path` is, by the first of `globs` matching it."""
+    """The kind of rule file `path` is, by the first of `globs` matching it; `custom` for a glob not in the defaults."""
     if (matched := _matched(path, globs)) is None:
         return None
+    if matched not in _DEFAULT_GLOBS:
+        return 'custom'
     parts = PurePosixPath(matched).parts
     return 'skill' if 'skills' in parts else 'agent' if 'agents' in parts else 'instruction'
 

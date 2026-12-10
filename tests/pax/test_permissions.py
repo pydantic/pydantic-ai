@@ -873,7 +873,9 @@ async def test_a_rule_file_asks_on_every_edit_even_when_approved_for_the_session
 async def test_a_custom_rule_file_glob_matches_as_protected_paths_do(tmp_path: Path, config_home: Path) -> None:
     (tmp_path / 'rules' / 'team').mkdir(parents=True)
     [asked] = (await run(tmp_path, write('rules/team/guide.md'), rule_files=['rules/*.md'])).asked
-    assert approval_question(asked).questions[0].header == RULE_FILE_HEADER
+    [question] = approval_question(asked).questions
+    assert question.header == RULE_FILE_HEADER
+    assert 'which steers future sessions in this project.' in question.question
 
 
 @pytest.mark.parametrize(('mode', 'rule_files'), [('full', DEFAULT_RULE_FILES), ('auto', ['.agents/skills'])])
