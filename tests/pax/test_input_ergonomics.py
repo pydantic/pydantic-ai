@@ -796,10 +796,12 @@ async def test_physical_enter_labels_follow_effective_bindings(
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(live.questions.ask, question_request())
             await anyio.wait_all_tasks_blocked()
-            assert f'{alt}+Shift+{enter}' in live.questions.hint(
-                send_label=live.key_label('send'),
-                newline_label=live.key_label('newline'),
-                question_label=live.key_label('question'),
+            assert f'{alt}+Shift+{enter}' in ' - '.join(
+                live.questions.hints(
+                    send_label=live.key_label('send'),
+                    newline_label=live.key_label('newline'),
+                    question_label=live.key_label('question'),
+                )
             )
             tasks.cancel_scope.cancel()
 

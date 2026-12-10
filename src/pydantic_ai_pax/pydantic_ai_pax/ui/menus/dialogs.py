@@ -12,7 +12,7 @@ from termflow.tui import MenuBuilder, MenuItem, PagerBuilder, TextInputBuilder, 
 from termflow.tui.pager import Pager
 
 from pydantic_ai_pax.plugins.menus import Action, Option, SettingsMenu
-from pydantic_ai_pax.ui.control_hints import ControlHints
+from pydantic_ai_pax.ui.control_hints import ControlAction, ControlHints, HintContext
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldMenu, Runners, run_flow_async
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, run_worker
 from pydantic_ai_pax.ui.prompt.prompt_selection import URL, trim_url
@@ -21,6 +21,11 @@ from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 _REDRAW = 'dialogs:changed'
 """A key no keyboard sends and no handler takes: termflow repaints after it, showing the new text."""
+
+
+def _footer(context: HintContext, actions: Sequence[ControlAction]) -> str:
+    """Fit the dialog's controls to the terminal where its widget opens."""
+    return ControlHints(context=context).footer(actions, width=terminal_size()[0] - 1)
 
 
 class TerminalDialogs:
@@ -46,7 +51,7 @@ class TerminalDialogs:
             )
             .searchable(len(options) > 8)
             .initial_index(values.index(current) if current in values else 0)
-            .footer_hint(ControlHints(context='choice').footer(('select', 'back'), width=terminal_size()[0] - 1))
+            .footer_hint(_footer('choice', ('select', 'back')))
             .key_source(menu_key)
         )
         details = {option.value: option.description for option in options}
@@ -84,7 +89,7 @@ class TerminalDialogs:
             .prompt(f'{label}: ')
             .placeholder(placeholder)
             .initial(initial)
-            .footer_hint(ControlHints(context='text').footer(('save', 'cancel'), width=terminal_size()[0] - 1))
+            .footer_hint(_footer('text', ('save', 'cancel')))
             .key_source(menu_key)
         )
         if check is not None:
@@ -121,7 +126,7 @@ class TerminalDialogs:
             MenuBuilder(title)
             .style(markdown_style())
             .items([MenuItem(no, value=False), MenuItem(yes, value=True)])
-            .footer_hint(ControlHints(context='choice').footer(('select', 'back'), width=terminal_size()[0] - 1))
+            .footer_hint(_footer('choice', ('select', 'back')))
             .key_source(menu_key)
         )
         if description:
@@ -153,7 +158,7 @@ class TerminalDialogs:
             .style(markdown_style())
             .items([MenuItem('Cancel', value=None)])
             .preview(lambda item: _linked('\n\n'.join([description, *shown]), width=_preview_width()))
-            .footer_hint(ControlHints(context='wait').footer(('cancel',), width=terminal_size()[0] - 1))
+            .footer_hint(_footer('wait', ('cancel',)))
             .key_source(read_key)
             .build()
         )
@@ -232,7 +237,7 @@ def build_pager(title: str, text: str) -> Pager:
         PagerBuilder(title)
         .style(markdown_style())
         .reflow(lambda width: wrap(text, width))
-        .footer_hint(ControlHints(context='pager').footer(('scroll', 'close'), width=terminal_size()[0] - 1))
+        .footer_hint(_footer('pager', ('scroll', 'close')))
         .key_source(menu_key)
         .build()
     )

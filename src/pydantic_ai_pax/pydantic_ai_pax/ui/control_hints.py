@@ -73,6 +73,7 @@ CONTROLS: tuple[ControlBinding, ...] = (
     ControlBinding(action='close', keys=('escape',), contexts=('tasks',), description='close'),
     ControlBinding(action='close', keys=('q', 'escape'), contexts=('pager',), description='close'),
     ControlBinding(action='scroll', keys=('up', 'down'), contexts=('pager',), description='scroll'),
+    ControlBinding(action='scroll', keys=('pageup', 'pagedown'), contexts=('tasks',), description='scroll'),
 )
 
 
@@ -80,8 +81,6 @@ CONTROLS: tuple[ControlBinding, ...] = (
 class ControlHint:
     """An available action, its effective decoded keys, and its displayed label."""
 
-    context: HintContext
-    action: ControlAction
     keys: tuple[str, ...]
     label: str
     description: str
@@ -113,9 +112,16 @@ class ControlHints:
                 raise ValueError(f'{action!r} has no binding in {self.context!r}.')
             keys = binding.keys
             text = binding.description if description is None else description
-        separator = '' if keys == ('up', 'down') else '/'
-        label = separator.join(key_label(key, keyboard=self.keyboard) for key in keys)
-        return ControlHint(context=self.context, action=action, keys=keys, label=label, description=text)
+        grouped: dict[tuple[str, ...], str] = {
+            ('up', 'down'): '↑↓',
+            ('pageup', 'pagedown'): {
+                'mac': 'Fn+↑/↓',
+                'pc': 'PgUp/PgDn',
+                'neutral': 'PgUp/PgDn (Fn+↑/↓)',
+            }[self.keyboard],
+        }
+        label = grouped.get(keys, '/'.join(key_label(key, keyboard=self.keyboard) for key in keys))
+        return ControlHint(keys=keys, label=label, description=text)
 
     def _composer_key(self, action: InputAction) -> str:
         """Resolve transport fallbacks before applying the user's keyboard labels."""

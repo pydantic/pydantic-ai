@@ -691,10 +691,12 @@ class LivePrompt:
                     case 'choose-save':
                         return 'choose save delivery'
                     case 'question':
-                        return self.questions.hint(
-                            send_label=self.key_label('send'),
-                            newline_label=self.key_label('newline'),
-                            question_label=self.key_label('question'),
+                        return ' - '.join(
+                            self.questions.hints(
+                                send_label=self.key_label('send'),
+                                newline_label=self.key_label('newline'),
+                                question_label=self.key_label('question'),
+                            )
                         )
                     case 'choose':
                         return 'choose delivery'
@@ -1301,7 +1303,7 @@ class LivePrompt:
         # Hints use spare space, without displacing the draft, pinned status, or pending work. Until an input
         # setting changes, they show only while a question waits in the composer.
         if len(rows) < height - 2 and (self.input_changed() or self.questions.menu is not None):
-            rows.insert(-1 - bool(pinned), muted + fit_hints(self.input_hint().split(' - '), width=width) + reset)
+            rows.insert(-1 - bool(pinned), muted + self.input_hint(width=width) + reset)
         return tuple(rows)
 
     def _working_title(self, width: int, *, muted: str) -> str:
@@ -1354,11 +1356,9 @@ class LivePrompt:
                 'Clear it to remove',
             ]
         if self.questions.menu is not None:
-            return [
-                self.questions.hint(
-                    send_label=send, newline_label=self.key_label('newline'), question_label=self.key_label('question')
-                )
-            ]
+            return self.questions.hints(
+                send_label=send, newline_label=self.key_label('newline'), question_label=self.key_label('question')
+            )
         if not (self.queued_messages or self.buffer.text.strip()):
             return []
         route = self.send_route()
@@ -1370,23 +1370,33 @@ class LivePrompt:
             action = 'send at next checkpoint' if route == 'next-checkpoint' else 'queue after turn'
         return [f'{send} to {action}', f'{self.key_label("steer")} to steer']
 
-    def input_hint(self) -> str:
+    def input_hint(self, *, width: int | None = None) -> str:
         """Keep effective controls discoverable without truncating notices or model status."""
         send, newline = self.key_label('send'), self.key_label('newline')
+        hints: list[str]
         if self._editing is not None:
             steer = self.key_label('steer')
             action = 'Choose delivery' if self.send_route() == 'choose-save' else 'Save/requeue'
             stop = self.control_hints().hint('stop-editing', 'Stop editing').render(separator=': ')
-            return f'{send}: {action} - {stop} - {steer}: Steer/send - Clear to remove'
-        if self.questions.menu is not None:
-            return self.questions.hint(
+            hints = [f'{send}: {action}', stop, f'{steer}: Steer/send', 'Clear to remove']
+        elif self.questions.menu is not None:
+            hints = self.questions.hints(
                 send_label=send, newline_label=newline, question_label=self.key_label('question')
             )
-        queue = self.key_label('queue')
-        if self.queued_messages:
-            return f'{queue} Queue: Edit / Remove / Steer / Delivery - {newline} newline - /input setup'
-        action = self.binding_action('send')
-        return f'{send}: {action} - {queue} Delivery - {newline} newline - /input'
+        elif self.queued_messages:
+            hints = [
+                f'{self.key_label("queue")} Queue: Edit / Remove / Steer / Delivery',
+                f'{newline} newline',
+                '/input setup',
+            ]
+        else:
+            hints = [
+                f'{send}: {self.binding_action("send")}',
+                f'{self.key_label("queue")} Delivery',
+                f'{newline} newline',
+                '/input',
+            ]
+        return ' - '.join(hints) if width is None else fit_hints(hints, width=width)
 
     def _footer(self, width: int, *, muted: str) -> str:
         """The bottom row: the history search, or else a notice or the toolbar, with the queue's length."""

@@ -17,8 +17,10 @@ from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.pager import Pager
 from termflow.tui.textinput import TextInput, TextInputResult
 
+from pydantic_ai_pax.config.input_bindings import KEYBOARD_LABELS, KeyboardLabels
 from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.ui.control_hints import ControlHints, keyboard_hints
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, build_pager, run_settings_menu, wrap
 from pydantic_ai_pax.ui.menus.field_menu import Runners
@@ -48,6 +50,30 @@ def preview(menu: Menu, item: MenuItem) -> str:
     render = menu._preview  # pyright: ignore[reportPrivateUsage]
     assert render is not None
     return render(item)
+
+
+@pytest.mark.parametrize('keyboard', KEYBOARD_LABELS)
+async def test_nested_dialogs_inherit_keyboard_in_worker_threads_and_restore_it(keyboard: KeyboardLabels) -> None:
+    shown: list[str] = []
+
+    def choose(menu: Menu) -> MenuResult:
+        shown.append(menu._footer_hint or '')  # pyright: ignore[reportPrivateUsage]
+        return pick('yes')
+
+    def text(widget: TextInput) -> TextInputResult:
+        shown.append(widget._footer_hint or '')  # pyright: ignore[reportPrivateUsage]
+        return typed('saved')
+
+    runners = Runners(run_choice=choose, run_text=text)
+    with keyboard_hints(lambda: keyboard):
+        dialogs = TerminalDialogs(runners)
+        assert await dialogs.choose(title='Choose', options=[Option(value='yes', label='Yes')]) == 'yes'
+        assert await dialogs.text(title='Text') == 'saved'
+        nested = await asyncio.to_thread(lambda: ControlHints(context='transcript').hint('page-down').label)
+        assert nested == ('Fn+↓' if keyboard == 'mac' else 'PgDn' if keyboard == 'pc' else 'PgDn/Fn+↓')
+    enter = 'Return' if keyboard == 'mac' else 'Enter'
+    assert shown == [f'{enter} select - Esc back', f'{enter} save - Esc cancel']
+    assert ControlHints(context='transcript').hint('page-down').label == 'PgDn/Fn+↓'
 
 
 async def test_choose_marks_the_current_option_and_shows_descriptions() -> None:

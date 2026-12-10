@@ -285,7 +285,7 @@ class TaskView:
             *_hints(row, controls),
             controls.hint('close', 'clear message' if self.draft else 'close').render(),
             controls.hint('task-move').render(),
-            f'{controls.hint("page-up").label}/{controls.hint("page-down").label} scroll',
+            controls.hint('scroll').render(),
         ]
         self.app.hints = fit_hints(hints, width=self.size()[0] - len(self.app.title) - _STATUS_EDGES)
         if row is None:

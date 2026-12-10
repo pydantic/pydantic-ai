@@ -58,13 +58,9 @@ _UNFINISHED_OSC = re.compile(r'(?:\x1b\][^\x07\x1b]*\x1b?|\x1b)\Z')
 """An OSC, or a lone ESC that may start one, still waiting for its terminator at the end of a write."""
 MAX_HELD_OSC = 4096
 """An unterminated control longer than this is malformed and dropped, as the transcript does."""
-TRANSCRIPT_KEYS = frozenset(
-    {
-        *ControlHints(context='transcript').hint('page-up').keys,
-        *ControlHints(context='transcript').hint('page-down').keys,
-        'mouse',
-    }
-)
+_PAGE_UP = ControlHints(context='transcript').hint('page-up').keys
+_PAGE_DOWN = ControlHints(context='transcript').hint('page-down').keys
+TRANSCRIPT_KEYS = frozenset({*_PAGE_UP, *_PAGE_DOWN, 'mouse'})
 """Decoded keys that scroll the transcript or select painted text rather than act as widget input."""
 WHEEL_ROWS = 3
 
@@ -280,8 +276,7 @@ class PromptSurface(io.StringIO):
         as text, opens it here; the second click of a double-click selects instead.
         """
         if key != 'mouse':
-            up = ControlHints(context='transcript').hint('page-up')
-            self.scroll(self.page if key in up.keys else -self.page)
+            self.scroll(self.page if key in _PAGE_UP else -self.page)
             return None
         report = mouse_report(data)
         if report is None:
