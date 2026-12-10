@@ -21,10 +21,12 @@ import anyio
 
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ModelRetry, ToolFailed
+from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspaceTimeoutError
 from pydantic_ai_harness._output import truncate_tail
+from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
 from pydantic_ai_harness.shell._background import (
@@ -214,7 +216,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
 
     def _register_tools(self) -> None:
         command_metadata = {'code_arg_name': 'command', 'code_arg_language': 'shell'}
-        registrations: dict[str, Callable[..., Awaitable[str]]] = {
+        registrations: dict[str, Callable[..., Awaitable[str | ToolReturn[str]]]] = {
             'run_command': self.run_command,
             'start_command': self.start_command,
             'check_command': self.check_command,
@@ -302,21 +304,24 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
 
         Tools place control metadata (status, exit code, `start_command`'s ID
         line) at the end of their responses, so keeping the tail preserves it
-        without any per-tool cases here. Only `str` results, `ModelRetry` and
-        `ToolFailed` messages are masked and capped; a future tool returning rich
-        content (e.g. `ToolReturn`) needs this seam extended.
+        without any per-tool cases here. `str` results, `ToolReturn` string
+        `return_value`s, and `ModelRetry`/`ToolFailed` messages are masked and
+        capped; a future tool returning rich `ToolReturn.content` needs this
+        seam extended.
         """
         try:
-            result = await super().call_tool(name, tool_args, ctx, tool)
+            result: object = await super().call_tool(name, tool_args, ctx, tool)
         except (ModelRetry, ToolFailed) as exc:
             if (masked := self._redact(exc.message)) == exc.message:
                 raise
             raise type(exc)(masked) from None
-        if not isinstance(result, str):
+        text = result.return_value if is_tool_return(result) else result
+        if not isinstance(text, str):
             return result
         if self._secret_values:
-            result = self._redact_tail(result)
-        return truncate_tail(result, self._max_output_chars)
+            text = self._redact_tail(text)
+        text = truncate_tail(text, self._max_output_chars)
+        return replace(result, return_value=text) if is_tool_return(result) else text
 
     def _redact_tail(self, text: str) -> str:
         """`text` masked, or as much of its end as the output cap needs, so masking a large output costs little.
@@ -579,7 +584,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         *,
         mode: CommandMode = 'foreground',
         timeout: float | None = None,
-    ) -> str:
+    ) -> ToolReturn[str]:
         """Run a shell command and return its output.
 
         Foreground (the default) waits up to `timeout` seconds (at most 270) and

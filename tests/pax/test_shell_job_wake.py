@@ -21,7 +21,7 @@ from rich.console import Console
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Hooks
-from pydantic_ai.messages import ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import ToolReturn, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -299,6 +299,7 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
         if turn_step == 3:
             last_request = messages[-1]
             assert isinstance(last_request, ModelRequest)
+            # Core renders `ShellJobFinishedPart` into a `UserPromptPart` before `Model.request_stream`.
             notice_text = '\n'.join(
                 part.content
                 for part in last_request.parts
@@ -1726,10 +1727,14 @@ async def test_shell_job_settle_and_stop_condition_edge_cases() -> None:
             args={'command': 'kill 4242'},
             result='ok',
         )
-        # Non-kill, malformed quotes, signal-0 probes (`-0`, `-s 0`), non-matching signal/PID, and non-str result.
+        # Non-kill, malformed quotes, quoted/commented `kill`, signal-0 probes, non-matching PIDs, and non-str result.
         for cmd in (
             'echo "unterminated',
             'echo 4242',
+            "printf '%s' 'example;kill 4242;end'",
+            'echo "a; kill 4242"',
+            'echo ";" kill 4242',
+            'echo hi # ; kill 4242',
             'kill -0 4242',
             'kill -s 0 -- -4242',
             'kill -s TERM -- -9999',
@@ -1756,7 +1761,7 @@ async def test_shell_job_settle_and_stop_condition_edge_cases() -> None:
             tool_name='read_file',
             tool_call_id='read_2',
             args={'path': f'/ws/{job_id}/status.json'},
-            result='still waiting',
+            result='{"pid": 4242, "exit_code": 0}',
         )
         raise_status = True
         await watcher.settle_from_tool_call(
@@ -1764,21 +1769,57 @@ async def test_shell_job_settle_and_stop_condition_edge_cases() -> None:
             tool_name='read_file',
             tool_call_id='read_3',
             args={'path': f'/ws/{job_id}/status.json'},
-            result='status text',
+            result='{"pid": 4242, "exit_code": 0}',
         )
         raise_status = False
 
-        # Once the watched job finishes, reading its status via watched path settles it immediately.
+        # Merely listing `status.json` without finished-status JSON in the result must not settle even once finished.
         running_flag = False
         await watcher.settle_from_tool_call(
             conversation_id='conv-a',
-            tool_name='read_file',
+            tool_name='shell',
+            tool_call_id='ls_status',
+            args={'command': f'ls /ws/{job_id}/status.json'},
+            result=ToolReturn(f'/ws/{job_id}/status.json\n', metadata={'exit_code': 0}),
+        )
+        assert any(t.get_name() == f'pax-shell-job-{job_id[:8]}' for t in _watcher_tasks()) or watcher.waiting('conv-a')
+
+        # Reading finished status JSON via `shell` (`ToolReturn[str]`) settles the job.
+        await watcher.settle_from_tool_call(
+            conversation_id='conv-a',
+            tool_name='shell',
             tool_call_id='read_4',
-            args={'path': f'/ws/{job_id}/status.json'},
-            result='{"pid": 4242, "exit_code": 0}',
+            args={'command': f'cat /ws/{job_id}/status.json'},
+            result=ToolReturn('{"pid": 4242, "exit_code": 0}\n', metadata={'exit_code': 0}),
         )
         for _ in range(3):
             await anyio.lowlevel.checkpoint()
+        assert not watcher.waiting('conv-a')
+
+        # Chained shell commands with an unquoted separator settle the targeted PID.
+        chain_id = 'e' * 32
+        running_flag = True
+        watcher.on_job_started(
+            _fake_job(
+                job_id=chain_id,
+                pid=7373,
+                conversation_id='conv-a',
+                tool_name='shell',
+                tool_call_id='chain_launch',
+                status=poll_running_status,
+            )
+        )
+        await anyio.lowlevel.checkpoint()
+        await watcher.settle_from_tool_call(
+            conversation_id='conv-a',
+            tool_name='shell',
+            tool_call_id='chain_stop',
+            args={'command': 'echo stopping; kill -- -7373 && echo done'},
+            result=ToolReturn('stopping\ndone\n', metadata={'exit_code': 0}),
+        )
+        for _ in range(3):
+            await anyio.lowlevel.checkpoint()
+        assert not any(t.get_name() == f'pax-shell-job-{chain_id[:8]}' for t in _watcher_tasks())
         assert not watcher.waiting('conv-a')
 
         # Windows `stop.ps1` settles a watched job too.

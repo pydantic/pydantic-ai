@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import shlex
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Literal
@@ -34,11 +34,15 @@ from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
 from pydantic_ai.workspaces import WorkspaceError
+from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness.shell import BackgroundShellJob, ShellLaunchTool
 from pydantic_graph import End
 
 _LOGGER = logging.getLogger(__name__)
-_SHELL_CMD_SEP = re.compile(r'[;\n|&]+')
+_SHELL_CMD_SEP = re.compile(
+    r"""'[^']*(?:'|$)|"(?:\\.|[^"\\])*(?:"|$)|\\.|(?<![^\s;&|\n])#[^\n]*|([;&|\n]+)""",
+    re.DOTALL,
+)
 
 POLL_MIN = 0.05
 POLL_MAX = 1.0
@@ -122,12 +126,24 @@ def _completion_part(completion: _CompletedJob) -> ShellJobFinishedPart:
     )
 
 
+def _split_shell_commands(command: str) -> list[str]:
+    """Split `command` on unquoted, uncommented shell separators (`;`, `&`, `|`, newlines)."""
+    segments: list[str] = []
+    start = 0
+    for match in _SHELL_CMD_SEP.finditer(command):
+        if match.group(1) is not None:
+            segments.append(command[start : match.start()])
+            start = match.end()
+    segments.append(command[start:])
+    return segments
+
+
 def _killed_pids(command: str) -> set[int]:
     """PIDs or PGIDs targeted by a non-probe `kill` invocation in `command`."""
     pids: set[int] = set()
-    for segment in _SHELL_CMD_SEP.split(command):
+    for segment in _split_shell_commands(command):
         try:
-            tokens = shlex.split(segment)
+            tokens = shlex.split(segment, comments=True)
         except ValueError:
             continue
         if tokens and tokens[0].rsplit('/', 1)[-1] == 'kill':
@@ -158,19 +174,14 @@ def _kill_targets(args: list[str]) -> set[int]:
 
 
 async def _observed_shell_exit(
-    job_id: str,
     pid: int,
     watched_job: BackgroundShellJob | None,
-    arg_texts: Sequence[str],
     result_text: str,
 ) -> bool:
-    """Whether a tool call observed `job_id`'s finished status."""
+    """Whether a tool call observed `pid`'s finished status."""
     if f'"pid": {pid}, "exit_code": null' in result_text:
         return False
-    saw_status = f'"pid": {pid}, "exit_code": ' in result_text or any(
-        job_id in text and 'status.json' in text for text in arg_texts
-    )
-    if not saw_status:
+    if f'"pid": {pid}, "exit_code": ' not in result_text:
         return False
     if watched_job is None:
         return True
@@ -308,11 +319,11 @@ class ShellJobWatcher:
             return
         command = args.get('command') if tool_name == 'shell' else None
         killed = _killed_pids(command) if isinstance(command, str) else set[int]()
-        arg_texts = [value for value in args.values() if isinstance(value, str)]
-        result_text = result if isinstance(result, str) else ''
+        raw_result = result.return_value if is_tool_return(result) else result
+        result_text = raw_result if isinstance(raw_result, str) else ''
         for job_id, pid, watched_job in candidates:
             stopped = isinstance(command, str) and (pid in killed or (job_id in command and 'stop.ps1' in command))
-            if stopped or await _observed_shell_exit(job_id, pid, watched_job, arg_texts, result_text):
+            if stopped or await _observed_shell_exit(pid, watched_job, result_text):
                 self.on_job_collected(job_id, conversation_id=conversation_id)
 
     def _shell_jobs_for(

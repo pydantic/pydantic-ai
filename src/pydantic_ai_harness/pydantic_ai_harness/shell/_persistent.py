@@ -19,16 +19,17 @@ from typing import Generic, Literal
 import anyio
 
 from pydantic_ai import ModelRetry, RunContext
+from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._events import event_ctx
 from pydantic_ai_harness.shell._events import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_harness.shell._jobs import (
     CONTROL_TIMEOUT,
+    EXIT_CODE_METADATA_KEY,
     POLL_MAX,
     POLL_MIN,
     Job,
-    parse_status_exit_code,
     past_secrets,
     secret_spans,
 )
@@ -172,11 +173,10 @@ class _CommandOutput(Generic[AgentDepsT]):
         while await self.emit():
             pass
 
-    async def finish(self) -> None:
+    async def finish(self, *, exit_code: int | None) -> None:
         if self.ctx is None:
             return
-        # Status before size: once the job has exited, a size read after it is final.
-        running, exit_code = await self.job.status()
+        running = exit_code is None
         clears = await self._clears()
         size = await self.job.size(self.job.output_path)
         line_count = None if clears else await _count_lines(self.job)
@@ -215,7 +215,7 @@ async def run_persistent_command(
     secrets: Sequence[bytes] = (),
     redact: Callable[[str], str] = str,
     on_background: Callable[[Job], None] | None = None,
-) -> str:
+) -> ToolReturn[str]:
     """Start `command` as a detached job and return its PID, output log, and status file.
 
     Foreground waits up to `timeout` for the exit status, polling with a backoff from 50 ms to
@@ -249,21 +249,24 @@ async def run_persistent_command(
             else:
                 await _wait_on_clock(job, output, timeout, time_left)
             await output.drain()
-        await output.finish()
-        result, status = await _format_result(job, mode=mode, secrets=secrets)
+        # Status before size and output tail: once the job has exited, reads after it are final,
+        # and the event, result text, and return metadata all report the same snapshot.
+        status, exit_code = await job.read_status()
+        await output.finish(exit_code=exit_code)
+        result = await _format_result(job, mode=mode, secrets=secrets, status=status)
     except BaseException as error:
         # A cancelled or failed call cannot hand back its handles, so it stops the job it started, unless the engine
         # gave up on this attempt to run it again: the next attempt names the same job and attaches to it.
         if not unit_abandoned(ctx):
             await _stop_failed_call(job, error)
         raise
-    if on_background is not None and (mode == 'background' or parse_status_exit_code(status) is None):
+    if on_background is not None and (mode == 'background' or exit_code is None):
         on_background(job)
-    return result
+    return ToolReturn(result, metadata={EXIT_CODE_METADATA_KEY: exit_code})
 
 
-async def _format_result(job: Job, *, mode: CommandMode, secrets: Sequence[bytes]) -> tuple[str, str | None]:
-    """Build the `shell` tool's reply (output tail, handles, and status JSON) and return `(reply, status_text)`."""
+async def _format_result(job: Job, *, mode: CommandMode, secrets: Sequence[bytes], status: str | None) -> str:
+    """Build the `shell` tool's reply (output tail, handles, and status JSON)."""
     # Handles last: `ShellToolset.call_tool` keeps the tail of an over-long
     # result, and the PID and paths are what the model must not lose.
     result = ''
@@ -275,9 +278,9 @@ async def _format_result(job: Job, *, mode: CommandMode, secrets: Sequence[bytes
         f'{_handles_start(job.pid)}supervisor; use `{job.stop_command}` to stop the whole process tree)\n'
         f'Output: {job.output_path}\nStatus: {job.status_path}'
     )
-    if (status := await job.status_text()) is not None:
+    if status is not None:
         result += f'\n{status}'
-    return result, status
+    return result
 
 
 async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> None:

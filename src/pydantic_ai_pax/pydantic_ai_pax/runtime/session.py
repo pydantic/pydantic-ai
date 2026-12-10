@@ -20,7 +20,15 @@ from uuid import uuid4
 
 from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
 
-from pydantic_ai import Agent, AgentModelSettings, AgentRunResult, AgentStreamEvent, RunContext, capture_run_messages
+from pydantic_ai import (
+    Agent,
+    AgentModelSettings,
+    AgentRunResult,
+    AgentStreamEvent,
+    CompactionRunResult,
+    RunContext,
+    capture_run_messages,
+)
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import (
@@ -40,6 +48,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
     BinaryContent,
+    CompactionReason,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -1449,23 +1458,78 @@ class Session(Generic[DepsT, OutputT]):
             raise RuntimeError('Cannot replace the history of a running conversation')
         self._messages = list(messages)
 
+    async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
+        if self.conversations is not None:
+            summary = replace(self.summary, outcome='ready', run_id=None, model=self.model)
+            self.summary = await self.conversations.save(summary=await self._with_checkout(summary), messages=messages)
+            self._unsaved_turn = False
+        self._messages = list(messages)
+
     async def commit_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Persist a between-turn history replacement before publishing it."""
         if self._running:
             raise RuntimeError('Cannot replace the history of a running conversation')
         self._running = True
         try:
-            if self.conversations is not None:
-                summary = replace(self.summary, outcome='ready', run_id=None, model=self.model)
-                self.summary = await self.conversations.save(
-                    summary=await self._with_checkout(summary), messages=messages
-                )
-                self._unsaved_turn = False
-            self._messages = list(messages)
+            await self._persist_messages(messages)
         finally:
             self._running = False
         if self.on_usage_changed is not None:
             self.on_usage_changed()
+
+    async def compact_history(
+        self,
+        *,
+        focus: str | None = None,
+        reason: CompactionReason = 'manual',
+        capabilities: Sequence[AgentCapability[DepsT]] = (),
+    ) -> CompactionRunResult:
+        """Compact the retained history through the session's agent, committing only when compacted.
+
+        Mirrors `prompt` setup (model resolution, settings, instructions, workspace, and bound delegations) so
+        compaction sees the same request context as a turn. Commits and persists the result only when at least
+        one capability compacts (`result.compactions` is non-empty).
+        """
+        if self._running:
+            raise RuntimeError('Cannot compact a running conversation')
+        self._running = self._in_turn = True
+        committed = False
+        try:
+            with (
+                session_context(self.summary.id),
+                self._folder_authority(),
+                self.delegations.bind() if self.delegations is not None else nullcontext(),
+            ):
+                models = await self._models()
+                run_model, run_capabilities = self._bind(models)
+                await self._add_local_workspace(run_capabilities)
+                run_capabilities.extend(capabilities)
+                result = await self.agent.compact_history(
+                    self._messages,
+                    focus=focus,
+                    reason=reason,
+                    conversation_id=self.summary.id,
+                    model=run_model,
+                    instructions=self._user_instructions if self.agent is self._base_agent else None,
+                    deps=self.deps,
+                    model_settings=self._run_settings(models),
+                    usage_limits=self.usage_limits,
+                    capabilities=run_capabilities,
+                )
+                if result.compactions:
+                    await self._persist_messages(result.all_messages())
+                    committed = True
+        except Exception as exc:
+            self._report_setup_errors(exc)
+            raise
+        finally:
+            self._running = False
+            await self._end_turn_models()
+        if committed:
+            if self.on_usage_changed is not None:
+                self.on_usage_changed()
+            release_freed_memory_soon()
+        return result
 
     async def resume(
         self,
