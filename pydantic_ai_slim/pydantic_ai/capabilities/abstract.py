@@ -24,6 +24,7 @@ from pydantic_ai._instructions import (
     normalize_instructions,
     sourced_instruction,
 )
+from pydantic_ai._telemetry import RESERVED_NAMESPACE_ROOTS
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -158,7 +159,6 @@ _REALTIME_UNCALLED_HOOKS: tuple[str, ...] = (
     'after_node_run',
     'wrap_node_run',
     'on_node_run_error',
-    'process_history',
     'before_model_request',
     'prepare_model_request',
     'after_model_request',
@@ -374,6 +374,28 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return False
 
+    telemetry_namespace: ClassVar[str | None] = None
+    """The capability's stable telemetry namespace: snake_case, dotted if it needs levels, such as `acme.no_deletes`.
+
+    Shared by all instances of the class, and separate from the per-instance
+    [`id`][pydantic_ai.capabilities.AbstractCapability.id]. It is stamped on the spans the capability records through
+    [`RunContext.instrumentation`][pydantic_ai.tools.RunContext.instrumentation] as `pydantic_ai.capability.namespace`,
+    and prefixes the capability's own trace attributes. Those attributes must
+    start with `pydantic_ai.<namespace>.` for a capability that ships in Pydantic AI or the Pydantic AI Harness,
+    and with `<namespace>.` for any other. Its first segment can't be `pydantic_ai` or a namespace of the
+    OpenTelemetry attribute registry, such as `gen_ai`, `db` or `browser`.
+    """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        namespace = cls.__dict__.get('telemetry_namespace')
+        # An empty namespace, or one with an empty dotted segment, would make the attribute prefix `.` or `acme..`. A
+        # namespace under `pydantic_ai` or an OpenTelemetry registry root would claim keys that aren't the capability's.
+        if namespace is not None and (
+            not namespace or not all(namespace.split('.')) or namespace.split('.')[0] in RESERVED_NAMESPACE_ROOTS
+        ):
+            raise UserError(f'`{cls.__qualname__}` has an invalid `telemetry_namespace`: {namespace!r}.')
+
     _: KW_ONLY
 
     id: str | None = None
@@ -569,6 +591,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Asked only when a handler can run. A durability capability answers `False` for a run its engine recorded
         while `run_stream()` ended there, so the run replays as recorded.
+        """
+        return True
+
+    async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether an output tool call is refused while `'drain'` work runs or content is queued for the model.
+
+        Asked only when that holds. A durability capability answers `False` for a run its engine recorded before
+        the refusal existed, when the run ended on such an output, so the run replays as recorded.
         """
         return True
 
@@ -1397,6 +1427,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         so it gets the messages the capabilities ahead of it left, and the capabilities after it get its result.
         Every attempt of the step, such as each model [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] tries,
         is sent the same processed history, and the next step processes the history again, as it then stands.
+        A [realtime session](../realtime/capabilities.md#processing-seeded-history), which has no request steps, runs
+        it once over the history it's seeded with, before it connects.
 
         Compaction has a hook of its own,
         [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history], which runs per attempt,
