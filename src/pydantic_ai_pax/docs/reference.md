@@ -223,14 +223,16 @@ Windows, `NO_COLOR`, or `PAX_NO_SPLASH=1` (or `CLAI_NO_SPLASH=1`).
 ### File access and safety
 
 Pax file tools can access paths outside the workspace, including `/tmp`, and do
-not protect secret files or repository metadata. OS permissions still apply.
-Pax attaches the launch directory as the agent's workspace, so relative paths
-and commands start there. A plugin or agent capability that supplies its own
-workspace, such as a sandbox, takes the launch directory's place; a capability
-function that supplies none leaves the launch directory in use. Commands get
-Pax's environment minus LLM provider API keys. To keep the file tools inside the
-launch directory, set **Unrestricted filesystem** to `false` in
-`/plugins configure coder`. Shell commands are not restricted either way.
+not protect secret files or repository metadata. OS permissions still apply. Pax
+attaches the launch directory as the agent's workspace, so relative paths and
+commands start there; an agent you pass with `--agent` uses only the workspace
+it brings (see [Your own agent](#your-own-agent)). A plugin or agent capability
+that supplies its own workspace, such as a sandbox, takes the launch directory's
+place; a capability function that supplies none leaves the launch directory in
+use. Commands get Pax's environment minus LLM provider API keys. To keep the
+file tools inside the launch directory, set **Unrestricted filesystem** to
+`false` in `/plugins configure coder`. Shell commands are not restricted either
+way.
 
 ### Verifying edits
 
@@ -354,10 +356,12 @@ Where the decision is kept:
 
 With your own agent (`pax -a`), Pax asks only about a folder it picked:
 
-- When the agent brings no workspace, Pax gives it one in the launch directory, so it asks.
+- When the agent brings no workspace, Pax gives it none and does not ask; `!` lines and `/sandbox` copies
+  still follow your saved decision for the launch directory.
 - When the agent's `LocalWorkspace` works in the launch directory (`LocalWorkspace('.')`), or its root goes
   through a link that leads into the launch directory, and it leaves its `authority` alone, Pax asks. Your
-  answer doesn't change that workspace's authority yet; set `authority=` on it to lower what its files may say.
+  answer sets that workspace's authority, as it does for the workspace Pax attaches itself (see
+  [Your own agent](#your-own-agent)).
 - A `LocalWorkspace` with any other root named directly, such as `LocalWorkspace(ROOT)`, is a folder your
   agent's code chose. Pax does not ask and shows no `trusted` or `untrusted` marker. The workspace keeps the
   `authority` it declares, `'operator'` by default, exactly as it does outside Pax, and your saved decision for the
@@ -935,11 +939,17 @@ The currently configured model is kept in the list when upgrading.
 | `/model decision NAME` | Set `run.decision_model` to `NAME` |
 | `/model decision off` | Unset `run.decision_model` |
 | `/model settings` | Choose a saved model to configure |
-| `/model settings NAME` | Configure `NAME` |
+| `/model settings NAME` | Configure `NAME`, offering to add it first if needed |
 | `/model chains` | Open the picker on its fallback chains |
 
 `/add_model`, `/model_settings`, and `/chain` still work as deprecated spellings of
 `/model add`, `/model settings`, and `/model chains`.
+
+If `NAME` is neither saved nor the configured decision model, `/model settings NAME`
+asks **Create model** or **Cancel**. Creating it saves it to your model list and
+opens its settings without changing the active model. **Cancel** or Esc leaves the
+model list unchanged. A missing provider SDK or unknown fallback chain is reported
+before the prompt opens.
 
 To remove a model you no longer use, highlight it and press **Ctrl+D** or
 **Delete**, then confirm **Delete model**. This removes it from the saved list and
@@ -3842,10 +3852,12 @@ or digit and contain only ASCII letters, digits, hyphens, and underscores.
 
 After checkout succeeds, Pax adds `/.worktrees/` to Git's local `info/exclude`
 file to keep generated checkouts out of `git status`, without changing your
-tracked `.gitignore`.
-Uncommitted changes, ignored files, and untracked files are not copied. Project settings, repository instructions, and coding
-tools use the new worktree root. Your user settings and plugins stay available;
-a relative `--database` path still refers to the directory you launched from.
+tracked `.gitignore`. Uncommitted changes, ignored files, and untracked files
+are not copied. Project settings, repository instructions, and coding tools use
+the new worktree root. `--worktree` does not go with `--agent`, whose own
+workspace would stay where you launched Pax: start Pax inside the worktree
+instead. Your user settings and plugins stay available; a
+relative `--database` path still refers to the directory you launched from.
 
 Pax prints the path and branch below its logo; a headless `--prompt` run prints
 them on stderr instead. A startup error names the kept checkout. A directory at
@@ -4126,8 +4138,9 @@ not in the web UI.
 
 On Linux, `/sandbox bubblewrap` (or `/sandbox bubblewrap on`) runs the agent's commands and file tools in a
 [bubblewrap](../../../docs/harness/bubblewrap-sandbox.md) wrapper around the folder each conversation works in,
-from the next turn. Unlike `/sandbox PROVIDER`, it starts nothing new and copies nothing: every conversation on
-this machine keeps its history and its folder, and only how its commands run changes. `/sandbox bubblewrap off`
+from the next turn, including an agent's own `LocalWorkspace` in the launch directory (see [Your own
+agent](#your-own-agent)). Unlike `/sandbox PROVIDER`, it starts nothing new and copies nothing: every conversation
+on this machine keeps its history and its folder, and only how its commands run changes. `/sandbox bubblewrap off`
 turns it off, and `/sandbox` says whether it is on. The status row shows `bubblewrap` while it is.
 
 It is best effort, not a security boundary. It keeps a trusted agent from accidentally changing files outside
@@ -4886,17 +4899,37 @@ For that session only, no plugins load unless `-x` names some: no built-ins
 project plugins, and `/plugins` reports that they are off. Nothing saved
 changes, so plain `pax` loads plugins as before. The agent keeps its own model
 unless `-m` or `PAX_MODEL` selects another, and code mode starts off, whatever
-is saved; `/set run.code_mode true` turns it on. `-p`, `--resume`, `--web`, and
-`--worktree` still apply; `config` and `plugins` subcommands reject `--agent`.
-With `--web`, every session of the [web UI](#several-sessions-in-the-web-ui-alpha)
-runs the agent, including the ones the sidebar opens, and the model picker
-switches its model as `/model` does. The `web` plugin is the one plugin that
-loads unless `-x` names others, with its saved settings. It adds no tool or
-instructions of its own, so the model sees only the tools the agent defines. It
-asks in the browser about each call that needs approval, such as a call to a
-`requires_approval=True` tool: **Approve** runs it, and **Deny** or a typed
-reason tells the model it was denied. With `web`'s `ask_user` setting off, such
-calls are denied without asking.
+is saved; `/set run.code_mode true` turns it on. `-p`, `--resume`, and `--web`
+still apply, though `--resume` doesn't move the agent's own workspace (see
+below); `--worktree` and the `config` and `plugins` subcommands reject
+`--agent`. With `--web`, every session of the
+[web UI](#several-sessions-in-the-web-ui-alpha) runs the agent,
+including the ones the sidebar opens, and the model picker switches its model as
+`/model` does. The `web` plugin is the one plugin that loads unless `-x` names
+others, with its saved settings. It adds no tool or instructions of its own, so
+the model sees only the tools the agent defines. It asks in the browser about
+each call that needs approval, such as a call to a `requires_approval=True`
+tool: **Approve** runs it, and **Deny** or a typed reason tells the model it was
+denied. With `web`'s `ask_user` setting off, such calls are denied without
+asking.
+
+Pax gives your agent no workspace of its own: its file and shell tools use the workspace the agent supplies, such
+as `capabilities=[LocalWorkspace('.')]` for the folder you start Pax in, and an agent without one runs with none.
+Earlier versions gave every agent the session's folder when it had no workspace; to keep that, add
+`LocalWorkspace('.')` to the agent (or `LocalWorkspace: '.'` under a spec's `capabilities`).
+
+Pax sets up that workspace as it sets up its own, also for an agent a launcher passes to `chat()`: when it is the
+agent's first workspace, works in the launch directory, has an `id` (the default `'local_workspace'`, not
+`id=None`) and isn't inside a wrapper of the agent's, [`/sandbox bubblewrap`](#bubblewrap-sandbox-bubblewrap) wraps
+it (under `--agent`, load its plugin with `-x sandbox`). If it also leaves `authority` at its default, your [trust
+answer](#folder-trust) sets its authority and Pax lowers the same untrusted paths (vendored code, submodules,
+`workspace.untrusted_paths`), beneath any `path_authority=` entry you set; an `authority=` below `'operator'` is
+kept as you wrote it, with neither. Its commands get only `PATH`, `HOME`, the locale and the `env=` you pass, never
+Pax's own environment. An agent that already declared `LocalWorkspace('.')` now loses `'operator'` authority for
+its files in a folder you haven't trusted. `LocalWorkspace('.')` pins its root when Pax imports the agent, so
+`--resume` moves the session but not the agent's tools, which stay in the launch directory, also when a resumed
+conversation last worked in another folder. Pax refuses `--worktree` with `--agent`; to work in a worktree, start
+Pax inside it.
 
 If your agent pairs [`LocalWorkspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/)
 with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
@@ -4915,9 +4948,12 @@ tools scoped to `root`.
 
 Pax asks "Trust this folder?" for your own agent only about a folder it picked:
 
-- The agent has no workspace, or its `LocalWorkspace` is the launch directory (`'.'`, or a link leading into it)
+- The agent's `LocalWorkspace` is the launch directory (`'.'`, or a link leading into it)
   and leaves `authority` at its default.
 - A workspace whose root your agent's code names is yours, and keeps the authority it declares.
+- An agent with no workspace gets none from Pax, so there is no folder to ask about.
+
+Your answer then sets that workspace's authority.
 
 See [Folder trust](#folder-trust).
 
