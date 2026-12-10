@@ -4,9 +4,7 @@ import base64
 import dataclasses
 import difflib
 import hashlib
-import inspect
 import json
-import os
 import re
 import sys
 import warnings
@@ -1237,10 +1235,17 @@ _FILE_DIGESTS_KEY = 'content_file_digests'
 
 
 class _Unrecorded:
-    """The file record of a tool result serialized before records existed; see `_check_file_provenance`."""
+    """The file record of a tool result serialized before records existed."""
 
 
 _UNRECORDED = _Unrecorded()
+
+
+class _RebuildAll:
+    """The file record of a tool result saved before records existed, loaded with `rebuild_unrecorded_tool_files`."""
+
+
+_REBUILD_ALL = _RebuildAll()
 
 
 @dataclass
@@ -1257,7 +1262,9 @@ _dumped_file_digests: ContextVar[list[str] | None] = ContextVar('_dumped_file_di
 _content_file_record: ContextVar[_ContentFileRecord | None] = ContextVar('_content_file_record', default=None)
 """The record of the tool result being serialized, which its content's serializer fills."""
 
-_loaded_file_digests: ContextVar[frozenset[str] | _Unrecorded | None] = ContextVar('_loaded_file_digests', default=None)
+_loaded_file_digests: ContextVar[frozenset[str] | _Unrecorded | _RebuildAll | None] = ContextVar(
+    '_loaded_file_digests', default=None
+)
 """The file record of the tool result being validated, or `None` outside one."""
 
 _records_binary_files: ContextVar[bool] = ContextVar('_records_binary_files', default=False)
@@ -1399,14 +1406,7 @@ class _RecordsContentFiles:
                 raise PydanticCustomError('invalid_file_record', '`content_file_digests` must be a list of strings')
             own = frozenset(cast(list[str], entries))
         enclosing = _loaded_file_digests.get()
-        if enclosing is None and _asks_to_rebuild_unrecorded_tool_files(info.context):
-            warnings.warn(
-                "The `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}` validation context no longer "
-                'changes how a tool result loads, and can be removed.',
-                PydanticAIDeprecationWarning,
-                stacklevel=_stacklevel_outside_pydantic(),
-            )
-        record: frozenset[str] | _Unrecorded
+        record: frozenset[str] | _Unrecorded | _RebuildAll
         if isinstance(enclosing, frozenset):
             # A result nested in another one's content was serialized into that content, so the enclosing
             # record already holds its files. Its own record, which the enclosing data could have written,
@@ -1416,8 +1416,10 @@ class _RecordsContentFiles:
             record = _UNRECORDED
         elif own is not None:
             record = own
+        elif isinstance(enclosing, _RebuildAll) or _rebuilds_unrecorded_tool_files(info.context):
+            # History saved before records existed: its file-shaped data is rebuilt only when the caller asks.
+            record = _REBUILD_ALL
         else:
-            # History saved before records existed, whatever context it is loaded with.
             record = _UNRECORDED
         token = _loaded_file_digests.set(record)
         try:
@@ -1426,11 +1428,12 @@ class _RecordsContentFiles:
             _loaded_file_digests.reset(token)
 
 
-def _asks_to_rebuild_unrecorded_tool_files(context: Any) -> bool:
-    """Whether a validation context carries the deprecated `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}`.
+def _rebuilds_unrecorded_tool_files(context: Any) -> bool:
+    """Whether a validation context carries `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}`.
 
-    It once rebuilt every file-shaped mapping in a tool result saved without a file record. Such a result
-    now loads the same way with or without it.
+    Only an application passes it, for history it vouches for. Pydantic AI's own loaders, such as durable
+    execution's journal codec and the harness's stores, don't, so record-less tool results load there by
+    the default rules in `_check_file_provenance`.
     """
     if not isinstance(context, Mapping):
         return False
@@ -1438,25 +1441,6 @@ def _asks_to_rebuild_unrecorded_tool_files(context: Any) -> bool:
     return (
         isinstance(options, Mapping) and cast(Mapping[str, Any], options).get('rebuild_unrecorded_tool_files') is True
     )
-
-
-_PYDANTIC_DIRS = tuple(
-    f'{Path(module.__file__).parent}{os.sep}' for module in (pydantic, pydantic_core) if module.__file__
-)
-
-
-def _stacklevel_outside_pydantic() -> int:
-    """The `stacklevel` that points a warning raised in a validator at the code that started the validation.
-
-    Called from the validator itself, it skips the validator and then pydantic's own Python frames, such as
-    `TypeAdapter.validate_python` and the sequence validator a list of messages goes through.
-    """
-    frame = inspect.currentframe()
-    level = 0
-    while frame is not None and (level < 2 or frame.f_code.co_filename.startswith(_PYDANTIC_DIRS)):
-        frame = frame.f_back
-        level += 1
-    return level
 
 
 def _check_file_provenance(value: Any) -> Any:
@@ -1468,11 +1452,10 @@ def _check_file_provenance(value: Any) -> Any:
     History saved before records existed can't tell its files from mappings shaped like them. In it, such a
     mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: a URL that
     isn't a provider file URL (see `_utils.is_provider_file_url`), with `force_download` reset. An `UploadedFile`
-    or a provider file URL, such as a non-HTTP one, stays a mapping. This holds whatever context the history
-    is loaded with, a journal a durable engine decodes through pydantic or a store's own snapshot included.
+    or a provider file URL, such as a non-HTTP one, stays a mapping.
     """
     record = _loaded_file_digests.get()
-    if record is None or not isinstance(value, Mapping):
+    if record is None or isinstance(record, _RebuildAll) or not isinstance(value, Mapping):
         return value
     mapping = cast(Mapping[str, Any], value)
     if isinstance(record, _Unrecorded):
