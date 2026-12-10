@@ -13,10 +13,10 @@ originals, so reconciling what each snapshot carries forward against the
 accumulated history and excluding compaction artifacts recovers the durable record.
 Each snapshot is lined up with the messages that end the accumulated history, so
 byte-identical messages at distinct positions remain in the record, except where a
-snapshot that dropped messages also repeats the exchange that ends the accumulated
-history. A substrate that keeps an append-only entry log (the session-tree direction
-of pydantic/pydantic-ai#9001) can implement `HistorySource` directly via replay and
-replace the adapter without touching the search layer.
+snapshot that dropped messages also repeats an earlier one. A substrate that keeps an
+append-only entry log (the session-tree direction of pydantic/pydantic-ai#9001) can
+implement `HistorySource` directly via replay and replace the adapter without touching
+the search layer.
 
 A `SearchableHistorySource` is the alternative: it searches its own index and returns
 `HistoryMatch`es, so the search layer loads and ranks nothing.
@@ -36,6 +36,7 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
+    ModelResponse,
     SystemPromptPart,
 )
 from pydantic_ai_harness._provenance import harness_origin
@@ -219,11 +220,33 @@ def _kept_tail(record: list[str], snapshot: list[str]) -> tuple[int, int, int]:
     return record_end, snapshot_end, length
 
 
-def _content_hashes(message: ModelMessage) -> set[str]:
-    """Hashes of what `message` holds: one per part for a request, since compaction regroups requests' parts."""
+def _part_hashes(message: ModelMessage) -> set[str]:
+    """Return a hash of each part of `message`, without the instruction bookkeeping `message_hash` leaves out."""
     if isinstance(message, ModelRequest):
-        return {message_hash(ModelRequest(parts=[part])) for part in message.parts}
-    return {message_hash(message)}
+        return {
+            message_hash(ModelRequest(parts=[part]))
+            for part in message.parts
+            if not isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
+        }
+    return {message_hash(ModelResponse(parts=[part])) for part in message.parts}
+
+
+def _without_held_parts(messages: Sequence[ModelMessage], held: set[str]) -> list[ModelMessage]:
+    """*messages* without the parts whose hashes are in `held`, and without the messages that leaves empty.
+
+    Compared by part, since compaction regroups the parts of requests and edits one part next to others.
+    """
+    out: list[ModelMessage] = []
+    for message in messages:
+        if _part_hashes(message) <= held:
+            continue
+        if isinstance(message, ModelRequest):
+            kept = [part for part in message.parts if held.isdisjoint(_part_hashes(ModelRequest(parts=[part])))]
+            out.append(replace(message, parts=kept))
+        else:
+            kept = [part for part in message.parts if held.isdisjoint(_part_hashes(ModelResponse(parts=[part])))]
+            out.append(replace(message, parts=kept))
+    return out
 
 
 def without_compaction_artifacts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -274,8 +297,8 @@ class SnapshotHistorySource:
     yields the originals plus everything compaction never touched. A message that
     compaction keeps, such as the conversation's first request, is in the record once.
     Repeated byte-identical messages at distinct sequence positions are preserved, unless
-    a snapshot that dropped messages also repeats the exchange that ends the accumulated
-    history: the longest match then absorbs the repeat.
+    a snapshot that dropped messages also repeats an earlier one: the repeat can then be
+    taken for the message it repeats.
 
     The shipped stores' `list_snapshots` defaults to `complete` snapshots only
     (mirroring `latest_snapshot`), so `interrupted` captures -- which can carry
@@ -303,19 +326,24 @@ class SnapshotHistorySource:
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
         """Union one run's snapshots into its durable message record."""
-        record: list[tuple[str, ModelMessage]] = []
+        record: list[ModelMessage] = []
         recorded: set[str] = set()
         for snapshot in await self._store.list_snapshots(run_id=run_id):
-            entries = [(message_hash(message), message) for message in without_compaction_artifacts(snapshot.messages)]
-            record_end, snapshot_end, length = _kept_tail([key for key, _ in record], [key for key, _ in entries])
-            tail = entries[snapshot_end - length : snapshot_end]
-            # Ahead of the tail, a snapshot only holds what a compaction kept or wrote, so a message
+            messages = without_compaction_artifacts(snapshot.messages)
+            record_end, snapshot_end, length = _kept_tail(
+                [message_hash(message) for message in record], [message_hash(message) for message in messages]
+            )
+            # Ahead of the tail, a snapshot only holds what a compaction kept or wrote, so a part
             # the record already has there is the same one, not a repeat.
-            added = [entry for entry in entries[: snapshot_end - length] if not _content_hashes(entry[1]) <= recorded]
-            new = entries[snapshot_end:]
+            added = _without_held_parts(messages[: snapshot_end - length], recorded)
             # Keep the later copies of the tail: they carry what core added after the
             # earlier snapshot, such as an instruction change, which the hash leaves out.
+            tail = messages[snapshot_end - length : snapshot_end]
+            new = messages[snapshot_end:]
+            # A compaction edited or dropped these, so `new` can open with edited copies of them.
+            if replaced := record[record_end:]:
+                new = _without_held_parts(new, {key for message in replaced for key in _part_hashes(message)})
             record[record_end - length : record_end] = [*added, *tail]
             record.extend(new)
-            recorded.update(*(_content_hashes(message) for _, message in [*added, *new]))
-        return [message for _, message in record]
+            recorded.update(*map(_part_hashes, [*added, *new]))
+        return record

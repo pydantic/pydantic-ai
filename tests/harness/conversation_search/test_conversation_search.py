@@ -266,24 +266,34 @@ class TestSnapshotHistorySource:
         for query in ('ZEBRA', 'OTTER', 'HERONS'):
             assert (await _search(source, query, context_lines=0)).count('[score:') == 1
 
-    async def test_a_message_edited_in_place_does_not_duplicate_the_run(self) -> None:
-        """The record gains the edited copy, whether the edit is ahead of the newest message or the newest itself."""
+    async def test_parts_edited_in_place_do_not_duplicate_the_rest(self) -> None:
+        """The record gains only the edited part, whether the edit is ahead of the newest message or in it."""
         store = InMemoryStepStore()
-        prompt = _user('look it up')
-        call, other_call = _reply('calling'), _reply('calling again')
-        result, other_result = _user('the KESTREL'), _user('the OSPREY')
-        cleared, other_cleared = _user('[cleared]'), _user('[also cleared]')
-        reply = _reply('done')
+        prompt = _user('look them up')
+        call = ToolCallPart('lookup', {'bird': 'kestrel'}, tool_call_id='c1')
+        cleared_call = ToolCallPart('lookup', {}, tool_call_id='c1')
+        text, other_call = TextPart('looking'), ToolCallPart('lookup', {'bird': 'osprey'}, tool_call_id='c2')
+        result = ToolReturnPart('lookup', 'the KESTREL', tool_call_id='c1')
+        cleared_result = ToolReturnPart('lookup', '[cleared]', tool_call_id='c1')
+        other_result = ToolReturnPart('lookup', 'the OSPREY', tool_call_id='c2')
+        other_cleared_result = ToolReturnPart('lookup', '[cleared]', tool_call_id='c2')
+        calls = ModelResponse(parts=[text, call, other_call])
+        edited_calls = ModelResponse(parts=[text, cleared_call, other_call])
+        reply, final = _reply('found both'), _reply('done')
         await _seed_run(
             store,
             'r1',
-            [prompt, call, result, other_call, other_result],
-            [prompt, call, cleared, other_call, other_result],
-            [prompt, call, cleared, other_call, other_cleared, reply],
+            [prompt, calls, ModelRequest(parts=[result, other_result])],
+            [prompt, calls, ModelRequest(parts=[cleared_result, other_result])],
+            [prompt, calls, ModelRequest(parts=[cleared_result, other_result]), reply],
+            [prompt, edited_calls, ModelRequest(parts=[cleared_result, other_cleared_result]), reply, final],
         )
 
         history = await SnapshotHistorySource(store).run_history(run_id='r1')
-        assert history == [prompt, call, result, cleared, other_call, other_result, other_cleared, reply]
+        assert [message.parts for message in history] == [
+            *([*prompt.parts], [text, call, other_call], [result, other_result], [cleared_result]),
+            *([cleared_call], [other_cleared_result], [*reply.parts], [*final.parts]),
+        ]
 
     async def test_a_message_repeated_after_a_compaction_keeps_its_position(self) -> None:
         store = InMemoryStepStore()
