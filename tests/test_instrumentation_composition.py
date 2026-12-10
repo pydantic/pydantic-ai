@@ -501,7 +501,7 @@ class Keeper(AbstractCapability[Any]):
         kept = replace(self) if self.copies_on == 'for_run' else self
         return CombinedCapability([kept, Capability(id='other', instructions='Other.')])
 
-    def for_agent(self, agent: Any) -> AbstractCapability[Any]:
+    def for_agent(self, agent: AbstractAgent[Any, Any]) -> AbstractCapability[Any]:
         return replace(self) if self.copies_on == 'for_agent' else self
 
 
