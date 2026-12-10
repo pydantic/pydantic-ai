@@ -559,9 +559,9 @@ class Sessions(Generic[DepsT, OutputT]):
             saved = SavedConversation(summary=imported.summary, messages=await run_sync(imported.messages))
         meta = saved.summary
         effects = ''
-        if meta.run_id and meta.outcome in ('running', 'cancelled') and self.session.pending_deferred_store is not None:
+        if meta.run_id and meta.outcome == 'running' and self.session.pending_deferred_store is not None:
             pending = await self.session.pending_deferred_store.get(conversation_id)
-            if pending is not None and pending.run_id == meta.run_id:
+            if pending is not None and pending.run_id == meta.run_id and not pending.cancelled:
                 saved.messages = pending.messages
                 effects = (
                     f'Pending approvals: {len(pending.requests.approvals)}. '

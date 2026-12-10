@@ -1892,7 +1892,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             async with self.forks.busy():
                 exiting = await self._turn(None)
         if self.session.pending_deferred is not None:
-            self.session.dismiss_pending_deferred()
+            await self.session.dismiss_pending_deferred()
         return 'exit' if exiting else None
 
     async def _automated_turn(self) -> SessionEndReason | None:

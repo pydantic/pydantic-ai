@@ -60,10 +60,12 @@ from tests.pax.test_speculative_mode import streamed
 COMMAND = 'rm -rf doomed'
 
 
-def _snapshot_database(source: Path, dest: Path) -> None:
+def _snapshot_database(source: Path, dest: Path, *, keep_owner: bool = False) -> None:
     """Copy `sessions.db` mid-wait to simulate a hard crash, clearing `owner_pid` so the process appears dead."""
     with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(dest)) as dst:
         src.backup(dst)
+    if keep_owner:
+        return
     with closing(sqlite3.connect(dest)) as conn:
         for conversation_id, raw in conn.execute('SELECT id, metadata FROM conversations').fetchall():
             meta = json.loads(raw)
@@ -391,10 +393,10 @@ async def test_resume_after_crash_reasks_pending_question(tmp_path: Path) -> Non
     assert 'staging' in output.getvalue()
 
 
-async def test_cancelled_approval_resumes_on_restart_and_clears_on_new_prompt(
+async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cancelling while waiting on approval keeps pending state for restart, while a new prompt in-place clears it."""
+    """Cancelling while waiting on approval settles the pause: restart falls back interrupted and never re-asks, while a new prompt in-place clears it."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     ran: list[str] = []
@@ -416,7 +418,7 @@ async def test_cancelled_approval_resumes_on_restart_and_clears_on_new_prompt(
         shell.send_input('/exit')
     await shell.close('exit')
 
-    # Preview reflects the pending approval without running anything.
+    # A settled (cancelled) pause is not previewed as pending; the row stays `state='cancelled'` until cleared.
     probe, _ = _shell(workspace, db_dir, _removing_agent(ran))
     previews: list[str] = []
 
@@ -427,29 +429,21 @@ async def test_cancelled_approval_resumes_on_restart_and_clears_on_new_prompt(
     monkeypatch.setattr(SessionBrowser, 'run', inspect_preview)
     assert await probe.sessions.command([]) == ''
     assert len(previews) == 1
-    assert 'Pending approvals: 1.' in previews[0]
+    assert 'Pending approvals:' not in previews[0]
     await probe.close('exit')
 
-    # Resuming in a fresh runtime re-asks; cancelling the re-ask drops in-memory pending without looping.
-    reask_waiting = anyio.Event()
-
-    async def park_again(held: PermissionRequest) -> PermissionDecision:
-        reask_waiting.set()
-        await anyio.sleep_forever()
-        return PermissionDecision(approved=False)  # pragma: no cover
-
-    cancelled_resume, _ = _shell(workspace, db_dir, _removing_agent(ran), plugins=(approval_handler(park_again),))
+    cancelled_resume, _ = _shell(workspace, db_dir, _removing_agent(ran), plugins=())
     await cancelled_resume.sessions.resume(conversation_id)
-    assert cancelled_resume.session.pending_deferred is not None
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(cancelled_resume.run)
-        await reask_waiting.wait()
-        cancelled_resume.interrupts.cancel(exit_on_repeat=False)
-        cancelled_resume.send_input('/exit')
     assert cancelled_resume.session.pending_deferred is None
+    store = cancelled_resume.session.pending_deferred_store
+    assert store is not None
+    settled = await store.get(conversation_id)
+    assert settled is not None and settled.cancelled
     await cancelled_resume.close('exit')
+    assert ran == []
 
-    # Because re-ask was cancelled before answering, SQLite still holds the pending approval for another restart.
+    # The cancel settled the row, so this restart also falls back interrupted: `approve_session` never runs and
+    # the second prompt is new work that asks through the normal handler (exactly once, below).
     asked: list[PermissionRequest] = []
 
     async def approve_session(held: PermissionRequest) -> PermissionDecision:
@@ -458,15 +452,65 @@ async def test_cancelled_approval_resumes_on_restart_and_clears_on_new_prompt(
 
     resumed, output = _shell(workspace, db_dir, _removing_agent(ran), plugins=(approval_handler(approve_session),))
     resumed.send_input(f'/resume {conversation_id}')
-    # A second prompt running the same command succeeds without re-asking because `remember=True` carried over.
+    # Resume falls back interrupted (the settled call is not re-asked); the new prompt is new work that
+    # asks through the handler once, remembers, and a repeat then runs without asking again.
     resumed.send_input('clean up again')
+    resumed.send_input('clean up yet again')
     resumed.send_input('/exit')
     assert await resumed.run() == 'exit'
     await resumed.close('exit')
+    store = resumed.session.pending_deferred_store
+    assert store is not None
+    assert await store.get(conversation_id) is None
 
     assert [req.subject for req in asked] == [COMMAND]
-    assert ran == [COMMAND, COMMAND]
+    assert ran == [COMMAND]
     assert f'Tool said: ran {COMMAND}' in output.getvalue()
+
+
+async def test_busy_resume_fork_does_not_restore_pending(tmp_path: Path) -> None:
+    """Resuming a conversation a live process still runs forks it without restoring the pending pause."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    asked: list[PermissionRequest] = []
+    waiting = anyio.Event()
+
+    async def park(held: PermissionRequest) -> PermissionDecision:
+        asked.append(held)
+        waiting.set()
+        await anyio.sleep_forever()
+        return PermissionDecision(approved=False)  # pragma: no cover
+
+    live_dir = tmp_path / 'live_busy'
+    live, _ = _shell(workspace, live_dir, _removing_agent(ran), plugins=(approval_handler(park),))
+    conversation_id = live.session.summary.id
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(live.run)
+        live.send_input('clean up')
+        await waiting.wait()
+        # Snapshot mid-wait keeping the live `owner_pid`: a second Pax sees this conversation as busy.
+        busy_dir = tmp_path / 'busy_after'
+        busy_dir.mkdir(parents=True, exist_ok=True)
+        _snapshot_database(live_dir / 'sessions.db', busy_dir / 'sessions.db', keep_owner=True)
+        shell, _ = _shell(workspace, busy_dir, _removing_agent(ran))
+        await shell.sessions.resume(conversation_id)
+        # The fork lands interrupted with no restored pause and nothing re-asked or run.
+        assert shell.session.summary.id != conversation_id
+        assert shell.session.pending_deferred is None
+        assert shell.session.messages[-1].state == 'interrupted'
+        assert ran == []
+        assert len(asked) == 1
+        store = shell.session.pending_deferred_store
+        assert store is not None
+        assert await store.get(shell.session.summary.id) is None
+        # The original row is untouched for the live process that owns it.
+        original = await store.get(conversation_id)
+        assert original is not None and not original.cancelled
+        await shell.close('exit')
+        live.interrupts.cancel(exit_on_repeat=False)
+        live.send_input('/exit')
+    await live.close('exit')
 
 
 async def test_fork_delete_clear_commit_and_headless_handle_pending_safely(
@@ -648,9 +692,10 @@ async def test_pending_deferred_store_and_notice_edges(tmp_path: Path, monkeypat
     with monkeypatch.context() as mp:
         mp.setattr(sqlite3, 'connect', raise_lock)
         await store.save('x', run_id='r', requests=DeferredToolRequests(), messages=[])
-        # Deletes fail loud on locks (a surviving row could re-run an answered call); saves degrade.
+        # Deletes fail loud on locks (a surviving row could re-run an answered call); saves and settles degrade.
         with pytest.raises(sqlite3.OperationalError, match='database is locked'):
             await store.delete('x')
+        await store.settle('x')
     with monkeypatch.context() as mp:
         mp.setattr(sqlite3, 'connect', raise_other)
         with pytest.raises(sqlite3.OperationalError, match='disk I/O'):
@@ -938,7 +983,7 @@ async def test_resumed_question_runs_before_tool_execute_hook(tmp_path: Path) ->
 
 
 async def test_cancelled_resume_before_deferred_event_keeps_pending_checkpoint(tmp_path: Path) -> None:
-    """Cancelling a resumed `prompt(None)` before `DeferredToolRequestsEvent` keeps the checkpoint loadable."""
+    """Cancelling a resumed `prompt(None)` before `DeferredToolRequestsEvent` settles the pause: restart never re-asks it."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     ran: list[str] = []
@@ -977,9 +1022,9 @@ async def test_cancelled_resume_before_deferred_event_keeps_pending_checkpoint(t
     assert await restarted.run() == 'exit'
     await restarted.close('exit')
 
-    assert [req.subject for req in asked] == [COMMAND]
-    assert ran == [COMMAND]
-    assert f'Tool said: ran {COMMAND}' in output.getvalue()
+    assert asked == []
+    assert ran == []
+    assert f'Tool said: ran {COMMAND}' not in output.getvalue()
 
 
 async def test_cancel_after_tool_executes_clears_checkpoint_via_deferred_results(tmp_path: Path) -> None:

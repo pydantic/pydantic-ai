@@ -2,7 +2,8 @@
 
 Stored in `sessions.db`'s `pending_deferred` table beside `conversations`, so older Pax builds ignore it.
 When a run pauses at `DeferredToolRequestsEvent` and exits or crashes before `DeferredToolResultsEvent`,
-the saved `DeferredToolRequests` and pause-time message history survive restart. On interactive resume,
+the saved `DeferredToolRequests` and pause-time message history survive restart; a user cancel instead settles
+the row (`state='cancelled'`) so restart falls back to interrupted history and never re-asks it. On interactive resume,
 Pax continues inside a real `agent.run(None, message_history=...)` so core's `CallToolsNode` re-asks
 through the session's normal `Permissions` and `AskUser` capabilities. When a new prompt is given on top
 of a pending pause (such as headless `--resume`), unanswered calls fail closed via `deferred_tool_results`.
@@ -48,6 +49,8 @@ class PendingDeferred:
     run_id: str
     requests: DeferredToolRequests
     messages: list[ModelMessage]
+    cancelled: bool = False
+    """Whether the user already cancelled this pause, so restart must not re-ask it (see `settle`)."""
 
 
 def pending_notice(requests: DeferredToolRequests) -> str:
@@ -85,7 +88,8 @@ class PendingDeferredStore:
     def _connection(self, *, create: bool) -> Generator[sqlite3.Connection | None]:
         with SessionsDb(self.database, create=create).connection(
             'CREATE TABLE IF NOT EXISTS pending_deferred (conversation_id TEXT PRIMARY KEY, '
-            'run_id TEXT NOT NULL, requests_json TEXT NOT NULL, messages_json TEXT NOT NULL)'
+            'run_id TEXT NOT NULL, requests_json TEXT NOT NULL, messages_json TEXT NOT NULL, '
+            "state TEXT NOT NULL DEFAULT 'pending')"
         ) as conn:
             yield conn
 
@@ -102,13 +106,21 @@ class PendingDeferredStore:
         messages_json = await run_sync(_dump_json, ModelMessagesTypeAdapter, list(messages))
         await run_sync(self._save, conversation_id, run_id, requests_json, messages_json)
 
+    @staticmethod
+    def _ensure_state(conn: sqlite3.Connection) -> None:
+        """Add the `state` column to a `pending_deferred` table an older Pax created without one."""
+        columns = {row[1] for row in conn.execute('PRAGMA table_info(pending_deferred)')}
+        if columns and 'state' not in columns:
+            conn.execute("ALTER TABLE pending_deferred ADD COLUMN state TEXT NOT NULL DEFAULT 'pending'")
+
     def _save(self, conversation_id: str, run_id: str, requests_json: str, messages_json: str) -> None:
         try:
             with self._connection(create=True) as conn:
                 assert conn is not None
+                self._ensure_state(conn)
                 conn.execute(
                     'INSERT OR REPLACE INTO pending_deferred '
-                    '(conversation_id, run_id, requests_json, messages_json) VALUES (?, ?, ?, ?)',
+                    "(conversation_id, run_id, requests_json, messages_json, state) VALUES (?, ?, ?, ?, 'pending')",
                     (conversation_id, run_id, requests_json, messages_json),
                 )
         except sqlite3.OperationalError as exc:
@@ -121,22 +133,23 @@ class PendingDeferredStore:
         row = await run_sync(self._get, conversation_id)
         if row is None:
             return None
-        run_id, requests_json, messages_json = row
+        run_id, requests_json, messages_json, state = row
         requests = await run_sync(_REQUESTS_ADAPTER.validate_python, json.loads(requests_json))
         messages = await run_sync(ModelMessagesTypeAdapter.validate_python, json.loads(messages_json))
-        return PendingDeferred(run_id=run_id, requests=requests, messages=messages)
+        return PendingDeferred(run_id=run_id, requests=requests, messages=messages, cancelled=state == 'cancelled')
 
-    def _get(self, conversation_id: str) -> tuple[str, str, str] | None:
+    def _get(self, conversation_id: str) -> tuple[str, str, str, str] | None:
         with self._connection(create=False) as conn:
             if conn is None or not SessionsDb.has_table(conn, 'pending_deferred'):
                 return None
+            self._ensure_state(conn)
             row = conn.execute(
-                'SELECT run_id, requests_json, messages_json FROM pending_deferred WHERE conversation_id = ?',
+                'SELECT run_id, requests_json, messages_json, state FROM pending_deferred WHERE conversation_id = ?',
                 (conversation_id,),
             ).fetchone()
         if row is None:
             return None
-        return str(row[0]), str(row[1]), str(row[2])
+        return str(row[0]), str(row[1]), str(row[2]), str(row[3])
 
     async def delete(self, conversation_id: str) -> None:
         """Delete any pending pause row for `conversation_id`."""
@@ -149,3 +162,22 @@ class PendingDeferredStore:
             if conn is None or not SessionsDb.has_table(conn, 'pending_deferred'):
                 return
             conn.execute('DELETE FROM pending_deferred WHERE conversation_id = ?', (conversation_id,))
+
+    async def settle(self, conversation_id: str) -> None:
+        """Mark the pending pause `cancelled` after a user cancel, so restart never re-asks it."""
+        await run_sync(self._settle, conversation_id)
+
+    def _settle(self, conversation_id: str) -> None:
+        # Like `_save`, a locked settle only degrades: the row stays re-askable rather than blocking the cancel.
+        try:
+            with self._connection(create=False) as conn:
+                if conn is None or not SessionsDb.has_table(conn, 'pending_deferred'):
+                    return
+                self._ensure_state(conn)
+                conn.execute(
+                    "UPDATE pending_deferred SET state = 'cancelled' WHERE conversation_id = ?", (conversation_id,)
+                )
+        except sqlite3.OperationalError as exc:
+            if not is_lock_error(exc):
+                raise
+            logging.getLogger(__name__).info('Skipped settling cancelled pending deferred requests: %s', exc)
