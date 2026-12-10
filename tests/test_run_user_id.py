@@ -17,7 +17,7 @@ import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent import WrapperAgent
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, ValidatedToolArgs
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -478,7 +478,7 @@ async def test_run_stream_callbacks_start_nested_runs_as_the_streamed_runs_user_
 
     @dataclass
     class StartsRunBeforeNode(AbstractCapability[object]):
-        async def before_node_run(self, ctx: RunContext[object], *, node: Any) -> Any:
+        async def before_node_run(self, ctx: RunContext[object], *, node: AgentNode[object]) -> AgentNode[object]:
             await recorder.run('from before_node_run')
             return node
 
