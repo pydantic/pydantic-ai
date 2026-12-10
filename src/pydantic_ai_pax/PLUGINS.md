@@ -1677,7 +1677,7 @@ harness `WorkLog` over a `FileWorkLogStore` in `work-logs/` beside the settings 
 without one), the same instance `ResetCompaction` names in its notice; `run.decision_model` adds no
 `RelevanceCompaction` ahead of it, and `/compact` runs it too. `on_conversation_deleted` deletes a conversation's
 log whatever the strategy. A saved `reset` is tagged `compaction-reset` (only that value, so a build without it
-keeps a saved `truncation`). `search_history`, and its yielding to `session_recall`, don't depend on the strategy. With the experimental `background_compaction` on, the chain also gets harness's
+keeps a saved `truncation`). With the experimental `background_compaction` on, the chain also gets harness's
 `background_start`: it writes the summary in the background ahead of the threshold and swaps it in
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
 unloading the plugin cancels one still running. With `search_history` on and saved sessions, it also binds harness
@@ -1685,8 +1685,8 @@ unloading the plugin cancels one still running. With `search_history` on and sav
 can search what compaction dropped from the current conversation only; while `coder`'s `session_recall`
 (on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
 yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
-those provides it. `/plugins disable compaction` turns automatic compaction, `/compact`, and its context
-warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
+those provides it, whatever the strategy. `/plugins disable compaction` turns automatic compaction, `/compact`,
+and its context warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
 choices are shares of the window labelled with their tokens; bare `/auto-compact` opens that menu in the
 terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `threshold_tokens` and
 `/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,
