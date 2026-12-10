@@ -64,6 +64,12 @@ If you're using a web framework not based on Starlette (e.g. Django or Flask) or
     - You can also use [`UIAdapter.streaming_response()`][pydantic_ai.ui.UIAdapter.streaming_response] to generate a Starlette/FastAPI streaming response directly from the protocol-specific event stream returned by `run_stream()`.
     - While the run is quiet, for example during a long tool call, the SSE stream sends a `: keepalive` comment every 15 seconds so proxies and load balancers don't close the connection. Clients that follow the SSE spec, including the Vercel AI SDK and `@ag-ui/client`, ignore comments. Set [`keepalive_interval`][pydantic_ai.ui.UIAdapter.keepalive_interval] on the adapter to change the interval, or to `None` to turn it off; `dispatch_request()` and `from_request()` accept it as a keyword argument. Keepalives need asyncio; on Trio the stream is sent without them.
 
+!!! warning "Limits of keepalives"
+    With keepalives on, a separate task iterates the stream you pass to `encode_stream()`:
+
+    - If you stop iterating the encoded stream early, `aclose()` it, so your stream and the keepalive task shut down.
+    - If you've already started iterating your stream and it holds a cancel scope across its `yield`s, set `keepalive_interval=None`. Otherwise it fails with `RuntimeError: Attempted to exit cancel scope in a different task than it was entered in`.
+
 !!! note
     This example uses FastAPI, but can be modified to work with any web framework.
 

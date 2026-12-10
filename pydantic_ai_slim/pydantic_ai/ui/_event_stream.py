@@ -302,6 +302,12 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
         While the stream is quiet, an SSE stream also yields a `: keepalive` comment every
         [`keepalive_interval`][pydantic_ai.ui.UIEventStream.keepalive_interval] seconds.
+
+        With keepalives on:
+
+        - If you stop iterating early, `aclose()` the returned stream, so `stream` and the keepalive task shut down.
+        - `stream` is iterated in the keepalive task. If you've already started iterating it and it holds a cancel
+          scope across its `yield`s, set `keepalive_interval=None`.
         """
         keepalive_interval = self.keepalive_interval
         if keepalive_interval is not None and keepalive_interval <= 0:
