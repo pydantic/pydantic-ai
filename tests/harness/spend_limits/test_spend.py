@@ -208,9 +208,7 @@ def _spec_budgets(*entries: Any) -> list[Any]:
 
 
 async def _gate(guard: SpendLimits[Any], *, ctx: RunContext[Any] | None = None) -> None:
-    # As the agent passes it to the guard's hook, so its decisions are attributed to it.
-    run_ctx = (ctx if ctx is not None else _run_ctx())._attributed_to(guard)  # pyright: ignore[reportPrivateUsage]
-    await guard.before_model_request(run_ctx, _request_context())
+    await guard.before_model_request(_guard_ctx(guard, ctx), _request_context())
 
 
 def _recording_tracer() -> tuple[Tracer, InMemorySpanExporter]:
@@ -1507,7 +1505,7 @@ class TestTracing:
     )
     async def test_a_refusal_records_a_span(self, budget: Budget, expected: dict[str, object]):
         tracer, exporter = _recording_tracer()
-        guard = SpendLimits(budgets=[budget], price=lambda r: Decimal('1'), id='spend')
+        guard = SpendLimits(budgets=[budget], price=lambda r: Decimal('1'))
         await _record(guard)
 
         with pytest.raises(SpendLimitExceeded):
@@ -1516,7 +1514,7 @@ class TestTracing:
         span = _only_span(exporter)
         assert span.name == 'spend budget exhausted'
         assert dict(span.attributes or {}) == {
-            'pydantic_ai.capability.id': 'spend',
+            'pydantic_ai.capability.id': 'spend_limits',
             'pydantic_ai.capability.namespace': 'spend',
             'pydantic_ai.spend.budget': 'default',
             'pydantic_ai.spend.window': 'day',
