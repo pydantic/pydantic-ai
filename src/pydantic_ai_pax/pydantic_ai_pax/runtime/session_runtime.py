@@ -1255,7 +1255,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._question_status = QuestionStatus(self.live_session)
         # Stable capability identity keeps the stock agent bound across turns and layout edits.
         self._footer_activity = FooterActivity(status=self.status, run_id=lambda: self.session.summary.run_id)
-        self._write_diffs = WriteDiffs()
         self.tasks = Tasks(
             console=self.console,
             conversation_id=lambda: self.session.summary.id,
