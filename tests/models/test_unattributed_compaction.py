@@ -1051,7 +1051,10 @@ def test_other_parts_come_through_unchanged():
 
 
 async def test_an_instruction_before_a_stored_summary_is_not_replayed_after_it():
-    """The summary ends the instruction window before it, so a delta recorded then isn't sent as a current policy."""
+    """The summary ends the instruction window before it, so a delta recorded then isn't sent as a current policy.
+
+    Not a VCR test: it drives `Agent.run` through the in-memory `_EchoModel` double, so there is no provider request to record.
+    """
     model = _EchoModel()
     history: list[ModelMessage] = [
         ModelRequest(

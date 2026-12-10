@@ -1350,6 +1350,24 @@ async def test_a_compaction_summary_quoting_a_lookalike_gets_a_note_and_goes_out
     assert texts[note_at + 1 : note_at + 4] == ['<conversation_summary>', _QUOTED_LOOKALIKE, '</conversation_summary>']
 
 
+async def test_a_function_model_gets_the_summary_note_for_a_summary_quoting_a_lookalike():
+    """A model that keeps the `CompactionPart` is warned by the note worded for the summary and its summarizing model."""
+    seen: list[ModelMessage] = []
+
+    def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        seen.extend(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    history: list[ModelMessage] = [ModelRequest(parts=[CompactionPart(content=_QUOTED_LOOKALIKE)])]
+    model = FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=False))
+
+    await Agent(model).run('Carry on.', message_history=history)
+
+    texts = request_texts(seen)
+    note = lookalike_frame_note('summary', preceding=False, tags=['system'], system_role=True)
+    assert f'<system>{note}</system>' in texts
+
+
 def test_a_compaction_summary_with_no_lookalike_gets_no_note():
     messages: list[ModelMessage] = [
         ModelRequest(parts=[CompactionPart(content='They talked about tea.'), UserPromptPart('Carry on.')]),
