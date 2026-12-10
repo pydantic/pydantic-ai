@@ -4573,8 +4573,9 @@ the servers and runs the same form and subcommands in the page.
 ### Desktop notifications
 
 The built-in `notifications` plugin is enabled by default. Interactive sessions
-send a desktop notification when a turn finishes or fails, and when the model
-asks a question through `ask_user`. Cancelled turns do not notify. Messages use
+send a desktop notification when a turn finishes or fails, when `/permissions`
+holds a tool call for approval, and when the model asks a question through
+`ask_user`. Cancelled turns do not notify. Messages use
 the title `Pax` and generic status text, not prompts, answers, paths, or errors.
 
 macOS uses the system `osascript` notification service. Allow notifications for

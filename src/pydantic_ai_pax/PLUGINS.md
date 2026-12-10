@@ -387,13 +387,13 @@ No herdr-side integration install is needed. The plugin requires `HERDR_ENV=1`,
 Outside herdr, on Windows, or in a session without a terminal (such as `pax --web`),
 it contributes nothing and starts no worker.
 
-It reports `working` while agent runs are in flight, `blocked` while `AskUser`
-waits for an answer, and `idle` otherwise. Failed and cancelled runs return to
-`idle` too. Nested runs are counted; concurrent question waits are tracked by
-request ID. Tool names supply activity text, never tool arguments or results.
-User-opened menus do not report `blocked`. `AskUser` is the only built-in
-question that waits for the user during a run, since Pax asks for no tool
-approvals; a third-party plugin's own approval UI is not tracked. Herdr owns
+It reports `working` while agent runs are in flight, `blocked` while `/permissions`
+holds a tool call for approval or `AskUser` waits for an answer, and `idle` otherwise.
+Failed and cancelled runs return to `idle` too. Nested runs are counted; concurrent
+approval and question waits are tracked per run. Tool names supply activity text, never
+tool arguments or results. User-opened menus do not report `blocked`. Only `/permissions`
+approvals are tracked; other approval prompts, built-in or from a third-party plugin, are
+not. Herdr owns
 attention notifications; this plugin sends none. Pax's separate `notifications`
 plugin remains enabled by default and is not automatically disabled inside herdr.
 To avoid duplicate desktop alerts, use `/plugins disable notifications` if you
@@ -491,7 +491,7 @@ pane, such as from a `!` shell command, stays quiet so the outer one keeps repor
 the plugin writes it the way AoE's own hooks do, refusing a directory that is a
 symlink, owned by another user, or open to group or others. It reports `running`
 while a prompt's agent run is in progress (rewritten every minute, as AoE ignores an
-older `running`), `waiting` while an `ask_user` question is open, `error` after a
+older `running`), `waiting` while a `/permissions` approval or `ask_user` question is open, `error` after a
 failed turn until the next prompt's agent run starts, and `idle` otherwise. Background
 `/fork` runs do not count as `running`, but a failed fork is a failed turn and shows
 `error`; a fork starting or completing does not clear it.
@@ -564,8 +564,9 @@ promise an automatic wake-up. Settings: `max_timers` (default `10`), `max_recurr
 ## Desktop notifications
 
 The default-enabled `notifications` plugin (`pydantic_ai_pax.builtin_plugins.notifications`)
-observes `turn_end` for completed and failed turns and `AskUserRequestedEvent`
-before the answer picker waits. Cancelled turns do not notify. It registers no
+observes `turn_end` for completed and failed turns, `AskUserRequestedEvent`
+before the answer picker waits, and `DeferredToolRequestsEvent` when `/permissions`
+holds a tool call for approval. Cancelled turns do not notify. It registers no
 tools or instructions and has no plugin settings. Its title is `Pax`; its
 messages contain only generic status text, never conversation content or errors.
 
