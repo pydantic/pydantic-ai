@@ -4,7 +4,7 @@ Not VCR tests: cassettes match on method and URI only, so these assert on the re
 canned response.
 """
 
-from __future__ import annotations
+from __future__ import annotations as _annotations
 
 import json
 from typing import Any
@@ -85,6 +85,7 @@ async def test_google_cloud_service_tier(allow_model_requests: None):
         'pt_then_priority': {'google_cloud_service_tier': 'pt_then_priority'},
         'flex_only': {'google_cloud_service_tier': 'flex_only'},
         'priority_only': {'google_cloud_service_tier': 'priority_only'},
+        'both': {'service_tier': 'flex', 'google_cloud_service_tier': 'pt_only'},
     }
     sent: dict[str, dict[str, str]] = {}
     for name, settings in cases.items():
@@ -108,5 +109,6 @@ async def test_google_cloud_service_tier(allow_model_requests: None):
             'pt_then_priority': {'shared': 'priority'},
             'flex_only': {'request': 'shared', 'shared': 'flex'},
             'priority_only': {'request': 'shared', 'shared': 'priority'},
+            'both': {'request': 'dedicated'},
         }
     )
