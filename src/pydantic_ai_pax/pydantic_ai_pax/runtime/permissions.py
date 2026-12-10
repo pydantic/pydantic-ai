@@ -13,7 +13,8 @@ import difflib
 import glob
 import shlex
 import unicodedata
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
@@ -63,6 +64,7 @@ from pydantic_ai_pax.config import DEFAULT_RULE_FILES, PERMISSION_MODES, PERMISS
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir
+from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
 MODES: dict[PermissionMode, str] = {
@@ -450,6 +452,24 @@ class KeepDelegatesChecked(AbstractCapability[AgentDepsT]):
 
 class ApprovalHandler(HandleDeferredToolCalls[AgentDepsT]):
     """Answers the calls `Permissions` holds by asking someone; a session that binds one is attended."""
+
+
+TOOL_APPROVAL_WAIT = 'a tool approval'
+PLAN_APPROVAL_WAIT = 'a plan approval'
+
+
+@contextmanager
+def wait_for_approval(reason: str, /) -> Generator[None]:
+    """Report an approval user wait on the handled live session until the block exits."""
+    session = handled_session()
+    if session is None:
+        yield
+        return
+    finished = session.wait_for_user(reason)
+    try:
+        yield
+    finally:
+        finished()
 
 
 _TOOL_APPROVAL_KEY = 'pax_tool_approval'

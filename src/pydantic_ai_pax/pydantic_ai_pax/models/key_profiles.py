@@ -25,6 +25,7 @@ from pydantic_ai.models import Model, infer_model
 from pydantic_ai.providers import Provider, infer_provider_class
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, prompt_api_key, resolve_key, save_key_connection
 from pydantic_ai_pax.config.credential_store import credentials_path, load_codex_credentials
+from pydantic_ai_pax.models import SignInCancelled
 from pydantic_ai_pax.models.profiles import account, parse_model
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs
@@ -123,7 +124,7 @@ async def login(*, provider: str, profile: str | None, console: Console, dialogs
     else:
         saved = await _save_key(provider=provider, name=name)
     if not saved:
-        return 'Sign-in cancelled.'
+        return SignInCancelled('Sign-in cancelled.')
     path = credentials_path(account=name)
     storage = (
         f'saved in plaintext at {path}' if await to_thread.run_sync(path.exists) else 'saved in the OS credential store'

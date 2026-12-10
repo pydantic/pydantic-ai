@@ -351,6 +351,10 @@ class Settings(BaseModel):
             'Use /set to configure the layout or reset it. assistant_age is off by default.'
         ),
     )
+    diff_blocks: bool = Field(
+        default=False,
+        description='Fill added and removed diff lines across the terminal width, instead of only behind their text.',
+    )
     thinking: bool = Field(default=True, description="Show the model's thinking as it streams.")
     task_models: bool = Field(
         default=True,
@@ -486,6 +490,7 @@ SETTING_FIELDS = {
     'display.thinking': 'thinking',
     'display.task_models': 'task_models',
     'display.theme': 'theme',
+    'display.diff_blocks': 'diff_blocks',
     'display.spinner': 'spinner',
     'display.footer_fields': 'footer_fields',
     'display.splash': 'splash',

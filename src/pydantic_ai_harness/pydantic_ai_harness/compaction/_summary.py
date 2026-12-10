@@ -17,6 +17,7 @@ from pydantic_ai.messages import (
     ModelResponsePart,
     SystemPromptPart,
 )
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness._provenance import harness_origin
 
 SUMMARY_METADATA_KEY = 'pydantic-ai-harness.compaction.summary.v1'
@@ -44,6 +45,8 @@ class WrittenSummary:
     created_at: datetime
     summary_calls: int = 1
     """The number of requests the summary was written in; a result recorded before it was kept wrote it in one."""
+    usage: RequestUsage | None = None
+    """The tokens and cost of writing it; a result recorded before it was kept counted them in the run's usage."""
 
 
 def summary_request(summary: str, created_at: datetime | None = None) -> ModelRequest:

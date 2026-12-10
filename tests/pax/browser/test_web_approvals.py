@@ -209,7 +209,7 @@ async def test_a_rule_file_change_gives_the_rule_file_reason(page: Page, approva
     await send(page, approvals, 'Add a rule')
     card = page.locator('.approval-card')
     await expect(card.locator('.approval-reason')).to_have_text(RULE_FILE_REASON)
-    await expect(card.locator('.approval-subject')).to_have_text('AGENTS.md')
+    await expect(card.locator('.approval-subject')).to_have_text(RULE_FILE_COMMAND)
     await card.get_by_role('button', name='Deny', exact=True).click()
     await expect(card).to_have_count(0)
     assert not (approvals.folder / 'AGENTS.md').exists()
