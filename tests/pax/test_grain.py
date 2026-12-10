@@ -32,6 +32,7 @@ from pydantic_ai_pax.builtin_plugins.grain import (
     GrainForm,
     GrainPlugin,
     choose_token,
+    grain_command,
 )
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, api_keys
@@ -43,7 +44,6 @@ from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore, ht
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import Option
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import dialogs as terminal_dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
@@ -117,7 +117,7 @@ async def for_run(plugin: LoadedPlugin[None]) -> Grain[None] | None:
     """What the plugin gives the next run, from its per-run factory."""
     grain_plugin = plugin.plugin
     assert isinstance(grain_plugin, GrainPlugin)
-    assert list(plugin.capabilities) == [WorkspacelessCapability(grain_plugin.connection.capability)]
+    assert list(plugin.capabilities) == [grain_plugin.connection.capability]
     capability = await grain_plugin.connection.capability(run_context())
     assert capability is None or capability.defer_loading
     return capability
@@ -197,7 +197,7 @@ async def test_enabling_the_builtin_adds_grain_and_the_menu_saves_settings(
         store=store,
         console=terminal(),
         commands=commands,
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=[plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'grain'],
     )
     await loader.load_all()
@@ -231,7 +231,7 @@ async def test_turning_it_on_or_configuring_it_opens_the_menu(tmp_path: Path, mo
         store=store,
         console=terminal(),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=[plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'grain'],
     )
     await loader.load_all()
@@ -258,7 +258,7 @@ async def test_token_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv('GRAIN_ACCESS_TOKEN', 'grain-token')
     output = io.StringIO()
     plugin = load_grain(host(output=output))
-    await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=SettingsStore().load()))
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
     assert output.getvalue() == '', 'a token needs no sign-in, so there is nothing to say'
     plugin = load_grain(host({'read_only': False}))
     capability = await grain(plugin)
@@ -277,7 +277,7 @@ async def test_without_a_token_nothing_signs_in_until_asked() -> None:
     output = io.StringIO()
     with anyio.fail_after(5):
         plugin = load_grain(host(output=output))
-        await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=SettingsStore().load()))
+        await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
         assert await for_run(plugin) is None
     assert 'Not signed in to Grain. Run /grain login to sign in.' in output.getvalue()
     assert SignIn.attempts == 0
@@ -367,11 +367,19 @@ def test_settings_hold_no_secret(settings: dict[str, JsonValue]) -> None:
         load_grain(host(settings))
 
 
-def test_completes_subcommands() -> None:
+async def test_completes_subcommands() -> None:
     plugin = load_grain(host())
     [command] = plugin.commands
     assert list(command.complete([])) == ['key', 'login', 'logout', 'status']
     assert list(command.complete(['logout', ''])) == []
+
+
+async def test_grain_status_reports_signed_out() -> None:
+    plugin = load_grain(host())
+    assert isinstance(plugin.plugin, GrainPlugin)
+    assert (
+        await grain_command(['status'], plugin=plugin.plugin) == 'Not signed in to Grain. Run /grain login to sign in.'
+    )
 
 
 def run_context() -> RunContext[None]:
@@ -498,7 +506,7 @@ async def test_the_web_ui_runs_the_token_action_and_the_plugin_loads_again(tmp_p
         store=store,
         console=terminal(),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=[plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'grain'],
     )
     await loader.load_all()
@@ -522,7 +530,7 @@ async def test_the_menu_picks_a_key_and_changes_settings(monkeypatch: pytest.Mon
     api_keys.save_key(name='SHARED_GRAIN', value='shared-secret')
     output = io.StringIO()
     plugin = load_grain(host(output=output))
-    await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=SettingsStore().load()))
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
     assert '/grain picks a /keys token' in output.getvalue(), 'an unconfigured plugin says where to configure it'
     script = Script(
         lists=[

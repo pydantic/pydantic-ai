@@ -4,6 +4,8 @@ description: "Use Anthropic Claude models with Pydantic AI, with prompt caching,
 
 # Anthropic
 
+To choose between Anthropic's Claude models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=claude). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 To use `AnthropicModel`, install either `pydantic-ai` or `pydantic-ai-slim` with the `anthropic` optional group:
@@ -53,7 +55,7 @@ agent = Agent(model)
 
 ## Sampling settings
 
-The Claude models that aren't covered by the migration note above take `temperature`, `top_p` and `top_k`, with two limits Pydantic AI applies silently instead of sending a request Anthropic rejects: while the model thinks, `temperature` other than `1`, `top_p` below `0.95` and `top_k` are dropped, and Claude Haiku 4.5, Sonnet 4.5 and 4.6, and Opus 4.5 and 4.6 drop `top_p` when it's set together with `temperature`.
+The Claude models that aren't covered by the migration note above take `temperature`, `top_p` and `top_k`, with two limits Pydantic AI applies silently instead of sending a request Anthropic rejects: while the model thinks, `temperature` other than `1`, `top_p` below `0.95` and `top_k` are dropped, and Claude Haiku 4.5, Sonnet 4.5 and 4.6, and Opus 4.5 and 4.6 drop `top_p` when it's set together with `temperature`. Both limits apply to the request as it's sent, so they also cover thinking and sampling settings set in `extra_body`.
 
 This applies to the Messages API version `2023-06-01`, which `anthropic<2` sends. `anthropic>=2` sends `2026-10-21` by default, and on that version Anthropic [rejects `temperature`, `top_p` and `top_k` on every model](https://platform.claude.com/docs/en/api/migration-2026-10-21). When the client's `anthropic-version` header is `2026-10-21` or later, Pydantic AI drops them for every model, with the same warning as for the models above. To keep them on `anthropic>=2`, set the header to `2023-06-01` on the client:
 
@@ -152,7 +154,7 @@ You can use Anthropic models through cloud platforms by passing a custom client 
 
 To use Claude models via [AWS Bedrock](https://aws.amazon.com/bedrock/claude/), follow the [Anthropic documentation](https://platform.claude.com/docs/en/build-with-claude/claude-in-amazon-bedrock) on how to set up a Bedrock client and then pass it to `AnthropicProvider`. Both the newer `AsyncAnthropicBedrockMantle` client (recommended by Anthropic, using the Messages API) and the legacy `AsyncAnthropicBedrock` client (using the `InvokeModel` API with ARN-versioned model IDs) are supported:
 
-```python {test="skip" typecheck="skip - anthropic's __all__ omits this client, so pyright reports it as not exported"}
+```python {typecheck="skip - anthropic's __all__ omits this client, so pyright reports it as not exported"}
 from anthropic import AsyncAnthropicBedrockMantle
 
 from pydantic_ai import Agent
@@ -169,6 +171,8 @@ agent = Agent(model)
 !!! note "Bedrock vs BedrockConverseModel"
     This approach uses Anthropic's SDK with AWS Bedrock credentials. For an alternative using AWS SDK (boto3) directly, see [`BedrockConverseModel`](bedrock.md).
 
+With either client, a failed refresh of temporary AWS credentials raises a [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError], as on the [Converse route](bedrock.md#configuration). Missing credentials, and an AWS SSO profile whose login is missing or expired, raise the error the client raises instead.
+
 !!! note "Tool search on the legacy `AsyncAnthropicBedrock` client"
     On the `AsyncAnthropicBedrock` client, [`ToolSearch`][pydantic_ai.capabilities.ToolSearch] with no `strategy` uses the `'regex'` [tool search](../tools-advanced.md#tool-search) variant instead of `'bm25'`. Pass `ToolSearch(strategy='bm25')` to use BM25, which the legacy `InvokeModel` API also accepts. Claude Sonnet 4.5 needs the `tool-search-tool-2025-10-19` beta for either variant on this client: add it with `anthropic_betas=['tool-search-tool-2025-10-19']` in [`AnthropicModelSettings`][pydantic_ai.models.anthropic.AnthropicModelSettings]. A `bm25` search recorded in message history replays as `regex` on this client unless the run uses `ToolSearch(strategy='bm25')`.
 
@@ -182,7 +186,7 @@ agent = Agent(model)
 
 To use Claude models via [Google Cloud Vertex AI](https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models/use-claude), follow the [Anthropic documentation](https://docs.anthropic.com/en/api/claude-on-vertex-ai) on how to set up an `AsyncAnthropicVertex` client and then pass it to `AnthropicProvider`:
 
-```python {test="skip" typecheck="skip - anthropic's __all__ omits this client, so pyright reports it as not exported"}
+```python {typecheck="skip - anthropic's __all__ omits this client, so pyright reports it as not exported"}
 from anthropic import AsyncAnthropicVertex
 
 from pydantic_ai import Agent
@@ -200,7 +204,7 @@ agent = Agent(model)
 
 To use Claude models via [Microsoft Foundry](https://ai.azure.com/), follow the [Anthropic documentation](https://platform.claude.com/docs/en/build-with-claude/claude-in-microsoft-foundry) on how to set up an `AsyncAnthropicFoundry` client and then pass it to `AnthropicProvider`:
 
-```python {test="skip"}
+```python
 from anthropic import AsyncAnthropicFoundry
 
 from pydantic_ai import Agent
@@ -281,7 +285,7 @@ On Anthropic, `cache=True` (or a retention like `cache='1h'`) places cache break
 
 The Anthropic-specific way to use automatic caching is [`AnthropicModelSettings.anthropic_cache`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_cache]. This uses Anthropic's [automatic caching](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching#automatic-caching), passing a top-level `cache_control` parameter so the server automatically applies a cache breakpoint to the last cacheable block in each request:
 
-```python {test="skip"}
+```python {test="skip - prints Anthropic's cache token counts, which a mocked model does not report"}
 from pydantic_ai import Agent
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -309,7 +313,7 @@ The `AsyncAnthropicBedrockMantle`, `AsyncAnthropicVertex` and `AsyncAnthropicFou
 
 Whether a model uses automatic caching comes from its [profile](overview.md#models-and-providers)'s `supports_auto_cache`, for both `anthropic_cache` and the unified `cache` setting. If Pydantic AI doesn't yet know that a model or platform supports it, set the flag yourself:
 
-```python {test="skip" typecheck="skip - anthropic's __all__ omits this client, so pyright reports it as not exported"}
+```python {typecheck="skip - anthropic's __all__ omits this client, so pyright reports it as not exported"}
 from anthropic import AsyncAnthropicBedrock
 
 from pydantic_ai.models.anthropic import AnthropicModel
@@ -329,7 +333,7 @@ Setting it to `False` makes `anthropic_cache` use the per-block fallback, which 
 
 As an alternative to `anthropic_cache`, [`AnthropicModelSettings.anthropic_cache_messages`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_cache_messages] adds per-block `cache_control` to the last content block of the final message instead of using Anthropic's top-level automatic caching parameter. Use this with Anthropic-compatible gateways and proxies (such as MiniMax, OpenRouter, or LiteLLM) that accept the Anthropic message format but don't support top-level automatic caching:
 
-```python {test="skip"}
+```python
 from anthropic import AsyncAnthropic
 
 from pydantic_ai import Agent
@@ -354,6 +358,7 @@ agent = Agent(
 
 result = agent.run_sync('What is the capital of France?')
 print(result.output)
+#> The capital of France is Paris.
 ```
 
 You can also specify a custom TTL with `anthropic_cache_messages='1h'`. `anthropic_cache_messages` cannot be combined with `anthropic_cache`.
@@ -373,7 +378,7 @@ Anthropic rejects a request where a one-hour breakpoint comes after a five-minut
 
 Combine automatic caching with explicit breakpoints for maximum savings. Automatic caching handles the conversation, while explicit breakpoints pin system instructions and tool definitions:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -395,6 +400,7 @@ def search_docs(ctx: RunContext, query: str) -> str:
 
 result = agent.run_sync('Search for Python best practices')
 print(result.output)
+#> Follow PEP 8, write tests and use type hints.
 ```
 
 ### Smart Instruction Caching
@@ -403,7 +409,7 @@ When you use `anthropic_cache_instructions` with both static and dynamic [instru
 
 This means your stable, static instructions are cached efficiently, while dynamic instructions (which may change between requests) remain outside the cache boundary, so a change doesn't invalidate the cached static instructions. It does invalidate the cached conversation after them, so for instructions that change mid-conversation, use [`on_change='append'`](../agent.md#appending-instruction-changes), which appends each change to the history instead; [keep untrusted text out of instructions](../agent.md#untrusted-instruction-text).
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -424,6 +430,7 @@ def dynamic_context(ctx: RunContext[str]) -> str:  # (3)!
 
 result = agent.run_sync('What is your return policy?', deps='Alice')
 print(result.output)
+#> Alice, you can return any item within 30 days for a full refund.
 ```
 
 1. Static instructions are cached across requests.
@@ -434,7 +441,7 @@ print(result.output)
 
 Use manual `CachePoint` markers to control cache locations precisely:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, CachePoint
 
 agent = Agent(
@@ -449,13 +456,14 @@ result = agent.run_sync([
     'First question'
 ])
 print(result.output)
+#> The documentation answers it in its first section.
 ```
 
 ### Accessing Cache Usage Statistics
 
 Access cache usage statistics via `result.usage`:
 
-```python {test="skip"}
+```python {test="skip - prints Anthropic's cache token counts, which a mocked model does not report"}
 from pydantic_ai import Agent
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -479,7 +487,7 @@ print(f'Cache read tokens: {usage.cache_read_tokens}')
 
 When a request misses the cache unexpectedly, Anthropic's [cache diagnostics](https://platform.claude.com/docs/en/build-with-claude/cache-diagnostics) can tell you why. Set [`AnthropicModelSettings.anthropic_cache_diagnostics`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_cache_diagnostics] to `True`, and each request names the most recent Anthropic response in the message history as the one to compare against. When the prompt prefix diverged, the response's [`provider_details`][pydantic_ai.messages.ModelResponse.provider_details] has a `'cache_diagnostics'` key with Anthropic's result, such as `{'cache_miss_reason': {'type': 'tools_changed', 'cache_missed_input_tokens': 3713}}`:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -520,7 +528,7 @@ Each setting uses **at most 1 cache point**, except `anthropic_cache_instruction
 
 Define an agent with automatic caching plus explicit breakpoints:
 
-```python {test="skip"}
+```python {test="skip - prints Anthropic's cache token counts, which a mocked model does not report"}
 from pydantic_ai import Agent, CachePoint
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -557,7 +565,7 @@ When explicit cache points from all sources (settings + `CachePoint` markers) ex
 
 Define an agent with 2 explicit cache points from settings:
 
-```python {test="skip"}
+```python {test="skip - prints Anthropic's cache token counts, which a mocked model does not report"}
 from pydantic_ai import Agent, CachePoint
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -600,7 +608,7 @@ print(f'Cache read tokens: {usage.cache_read_tokens}')
 
 In a long conversation, every request normally sends the whole history again. With Anthropic's [message threads](https://platform.claude.com/docs/en/build-with-claude/message-threads), Anthropic keeps the conversation and each request sends only what's new, which keeps time to first token low as the conversation grows. Set [`AnthropicModelSettings.anthropic_previous_message_id`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_previous_message_id] to `'auto'` to use them:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -691,7 +699,7 @@ def require_type_annotations(ctx: RunContext) -> str:
 
 Keeping the instruction in place leaves the prefix ahead of it reusable, but it doesn't enable caching on its own — that still comes from [`anthropic_cache`](#automatic-caching), `anthropic_cache_messages`, or an explicit [`CachePoint`][pydantic_ai.messages.CachePoint]. A `CachePoint` at the end of an enqueued batch caches everything before it in that batch, the instruction included. One with more content after it caches up to where you put it and leaves the instruction outside: the instruction is sent after the content it accompanies, so it can't be inside a boundary that content is outside of.
 
-Support varies by model and by transport — the [Microsoft Foundry](#microsoft-foundry) integration doesn't serve the role, and some Claude models accept the entry without acting on it. Anthropic's [mid-conversation system messages docs](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) have the current list. Pydantic AI picks the rendering that works for the model and transport you're using, falling back to a `<system>`-tagged user message at the same position, so the instruction applies where you put it either way.
+Support varies by model, and some Claude models accept the entry without acting on it. Anthropic's [mid-conversation system messages docs](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) have the current list of models and platforms, which includes Bedrock, Vertex AI and [Microsoft Foundry](#microsoft-foundry). Pydantic AI picks the rendering that works for the model you're using, falling back to a `<system>`-tagged user message at the same position, so the instruction applies where you put it either way.
 
 The difference between the two shows up on instructions a model *should* be wary of taking from its user: given the native entry, Claude will lift a restriction its top-level prompt set, and given the identical text in a `<system>` tag it refuses. For an instruction with nothing to distrust, such as a change of format, both work.
 
@@ -804,7 +812,9 @@ Pydantic AI checks the explicit limits and recursion before it sends a request:
 
 The check applies to the Anthropic API, and to Claude on Amazon Bedrock through [`BedrockConverseModel`][pydantic_ai.models.bedrock.BedrockConverseModel] or an `AnthropicModel` with a Bedrock client. On Google Cloud and Microsoft Foundry, where the limits haven't been verified, Pydantic AI sends these requests for Anthropic to judge, unless you set [`anthropic_enforces_strict_schema_limits=True`][pydantic_ai.profiles.anthropic.AnthropicModelProfile.anthropic_enforces_strict_schema_limits] in the model's `profile`.
 
-A schema within the explicit limits can still exceed Anthropic's internal limits on grammar size, for example with deeply nested models or many optional or union-typed fields. The request then fails with a 400 saying that the compiled grammar is too large or that the schema is too complex, and that 400 can arrive immediately or only after the request has waited for up to Anthropic's 180-second compilation timeout. Pydantic AI raises that 400 as a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] (and a [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError]) whose [`hint`][pydantic_ai.exceptions.ModelHTTPError.hint] points here, without retrying it. If you set a [`timeout`][pydantic_ai.settings.ModelSettings.timeout] shorter than the compilation, the request times out before the error arrives, and the Anthropic SDK retries a timed-out request, twice by default, so a run can wait several times the timeout before it fails.
+A schema within the explicit limits can still exceed Anthropic's internal limits on grammar size, for example with deeply nested models or many optional or union-typed fields. The request then fails with a 400 saying that the compiled grammar is too large or that the schema is too complex, and that 400 can arrive immediately or only after the request has waited for up to Anthropic's 180-second compilation timeout. Pydantic AI raises that 400 as a [`ModelSchemaTooComplexError`][pydantic_ai.exceptions.ModelSchemaTooComplexError], which is also a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] and a [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError], with a [`hint`][pydantic_ai.exceptions.ModelHTTPError.hint] that points here. If you set a [`timeout`][pydantic_ai.settings.ModelSettings.timeout] shorter than the compilation, the request times out before the error arrives, and the Anthropic SDK retries a timed-out request, twice by default, so a run can wait several times the timeout before it fails.
+
+When the rejected schema is the Native Output that a bare structured `output_type` uses on a request that thinks, Pydantic AI doesn't raise the error: it sends the request again in [Tool Output](../output.md#tool-output), on the same model and within the same request step, with the output tool offered as it is for an over-limit schema above. The model never sees the rejected attempt, which the response records in its [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts], and the rest of the run uses Tool Output for that model too. With [`ModelFallback`](../capabilities/model-fallback.md), the same model is attempted in Tool Output before the next model is. A [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] handles the error itself instead, falling back to its next model by default and raising a [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup] when every model fails, so to have its models attempted in Tool Output, use `ModelFallback` or wrap the output type in [`ToolOutput`][pydantic_ai.output.ToolOutput]. An output mode you chose, like `NativeOutput(...)`, still raises the error, and so does the Tool Output attempt if Anthropic rejects that too, for example for its strict tools. Each run waits for the rejection once, so if you know an output type is too complex, wrap it in [`ToolOutput`][pydantic_ai.output.ToolOutput] to skip that wait.
 
 To stay within the limits, simplify the schema following [Anthropic's tips](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#tips-for-reducing-schema-complexity), such as making fields required and flattening nested models, and set `strict=True` only on the tools that need it. For a large output schema, wrap the output type in [`ToolOutput`][pydantic_ai.output.ToolOutput] without `strict=True` or in [`PromptedOutput`][pydantic_ai.output.PromptedOutput]: neither is compiled, so the model isn't constrained to the schema, and Pydantic AI validates its output and asks it to try again when validation fails.
 
@@ -896,7 +906,7 @@ The capability accepts:
 
 Alternatively, you can configure compaction directly via model settings using [`anthropic_context_management`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_context_management]:
 
-```python {title="anthropic_compaction_settings.py" test="skip"}
+```python {title="anthropic_compaction_settings.py"}
 from pydantic_ai import Agent
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -916,9 +926,11 @@ result = agent.run_sync(
 
 ### Compacting on demand
 
-To decide yourself when to compact, call [`compact_messages`][pydantic_ai.models.anthropic.AnthropicModel.compact_messages] on the model. It sends the conversation with Anthropic's [on-demand compaction](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand) parameter, which summarizes it instead of replying, and returns a [`ModelResponse`][pydantic_ai.messages.ModelResponse] holding one [`CompactionPart`][pydantic_ai.messages.CompactionPart]: a readable summary, with its signature in `provider_details`. Add it to the message history, and later requests send it in place of the messages before it:
+To compact on demand from an agent, add the [`NativeCompaction`](../capabilities/compaction.md#compacting-on-demand) capability and [request compaction](../capabilities/compaction.md#requesting-compaction), from the run or with `compact=` on the run method. It uses the API below for the model that serves the request, with the conversation's own settings and tools, and sends a focus as the instructions.
 
-```python {title="anthropic_compact_messages.py" test="skip"}
+To decide yourself when to compact without either, call [`compact_messages`][pydantic_ai.models.anthropic.AnthropicModel.compact_messages] on the model. It sends the conversation with Anthropic's [on-demand compaction](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand) parameter, which summarizes it instead of replying, and returns a [`ModelResponse`][pydantic_ai.messages.ModelResponse] holding one [`CompactionPart`][pydantic_ai.messages.CompactionPart]: a readable summary, with its signature in `provider_details`. Add it to the message history, and later requests send it in place of the messages before it:
+
+```python {title="anthropic_compact_messages.py" test="skip - compact_messages calls the Anthropic API, which a mocked model cannot do"}
 from pydantic_ai import Agent
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.anthropic import AnthropicModel
@@ -951,7 +963,7 @@ The compaction request is the conversation's own request with the `compaction` p
 
 The usage of the returned response is the compaction's, which Anthropic reports in `usage.iterations` rather than in the top-level counts. The context it leaves behind, as [`ctx.context_window_used`][pydantic_ai.tools.RunContext.context_window_used] reads it, is the summary alone. If Anthropic returns no summary, for example because `max_tokens` cut it off, [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] is raised rather than an empty part returned.
 
-Requests that carry the block send the `compact-2026-09-04` beta it needs, and don't get the default threshold compaction edit, which Anthropic rejects alongside it. For the same reason, don't combine on-demand compaction with [`AnthropicCompaction`][pydantic_ai.models.anthropic.AnthropicCompaction] or a `compact_20260112` edit of your own in one conversation: Anthropic rejects every request that carries both the block and the edit. The block works on every model that supports on-demand compaction, not only the one that wrote it: Claude Fable 5 and 5.1, Mythos 5, 5.1 and Preview, Opus 4.6 and later, Sonnet 4.6 and later, and Haiku 5.5. `compact_messages` raises a [`UserError`][pydantic_ai.exceptions.UserError] for other models, according to the [`anthropic_supports_on_demand_compaction`][pydantic_ai.profiles.anthropic.AnthropicModelProfile.anthropic_supports_on_demand_compaction] profile flag.
+Requests that carry the block send the `compact-2026-09-04` beta it needs, and don't get the default threshold compaction edit, which Anthropic rejects alongside it. For the same reason, don't combine on-demand compaction with [`AnthropicCompaction`][pydantic_ai.models.anthropic.AnthropicCompaction] or a `compact_20260112` edit of your own in one conversation: Anthropic rejects every request that carries both the block and the edit. The block works on every model that supports on-demand compaction, not only the one that wrote it: Claude Fable 5 and 5.1, Mythos 5, 5.1 and Preview, Opus 4.6 and later, Sonnet 4.6 and later, and Haiku 5.5. `compact_messages` raises a [`UserError`][pydantic_ai.exceptions.UserError] for other models, according to the [`supports_compaction_on_demand`][pydantic_ai.profiles.ModelProfile.supports_compaction_on_demand] profile flag.
 
 On-demand compaction works the same way on every client `AnthropicModel` takes, as long as the platform serves the model:
 

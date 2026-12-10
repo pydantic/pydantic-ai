@@ -12,7 +12,7 @@ import httpx2
 from pydantic_ai import _model_errors
 from pydantic_ai.exceptions import ContentFilterError, ModelHTTPError, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import BinaryImage, ImageUrl, UploadedFile
-from pydantic_ai.models import check_allow_model_requests, download_item
+from pydantic_ai.models import _download_item, check_allow_model_requests  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.models._decode_errors import check_json_response, map_decode_errors
 from pydantic_ai.native_tools import ImageQuality
 from pydantic_ai.providers import Provider, infer_provider
@@ -37,7 +37,12 @@ except ImportError as _import_error:
     ) from _import_error
 
 LatestOpenAIImageModelNames = Literal[
-    'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst', 'gpt-image-2', 'gpt-image-1.5', 'gpt-image-1-mini'
+    'gpt-image-2.6-flare',
+    'gpt-image-2.6-sunburst',
+    'gpt-image-2.5-flare',
+    'gpt-image-2',
+    'gpt-image-1.5',
+    'gpt-image-1-mini',
 ]
 """Latest OpenAI image generation models."""
 
@@ -118,8 +123,8 @@ class OpenAIImageGenerationModel(ImageGenerationModel):
     """OpenAI image generation model implementation.
 
     This model works with OpenAI's Images API and the GPT Image model family, such as
-    `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`, `gpt-image-2`, `gpt-image-1.5`, `gpt-image-1`, and
-    `gpt-image-1-mini`.
+    `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`, `gpt-image-2.5-flare`, `gpt-image-2`,
+    `gpt-image-1.5`, `gpt-image-1`, and `gpt-image-1-mini`.
 
     The `dall-e-2` and `dall-e-3` models are not supported and raise a
     [`UserError`][pydantic_ai.exceptions.UserError] on construction, even though they are part of the
@@ -308,7 +313,7 @@ class OpenAIImageGenerationModel(ImageGenerationModel):
                     'use `BinaryImage` or `ImageUrl` instead'
                 )
             elif isinstance(image, ImageUrl):
-                downloaded_image = await download_item(image, data_format='bytes')
+                downloaded_image = await _download_item(image, data_format='bytes')
                 data = downloaded_image['data']
                 media_type = downloaded_image['data_type']
             elif isinstance(image, BinaryImage):

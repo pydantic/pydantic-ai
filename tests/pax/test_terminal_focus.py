@@ -2,7 +2,8 @@
 
 import io
 import signal
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import ClassVar, cast
 
@@ -17,15 +18,21 @@ from rich.console import Console
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import BinaryContent, ModelMessage, UserContent, UserPromptPart
+from pydantic_ai.messages import BinaryContent, ModelMessage, ToolCallPart, UserContent, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserResponse
+from pydantic_ai_harness.permissions import PermissionRequest
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax import chat
+from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer
+from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config.input_bindings import QuestionPlacement
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import LiveSessions, Plugin, SessionStart
+from pydantic_ai_pax.plugins import LiveSessions, NoSettings, Plugin, PluginHost, SessionStart
+from pydantic_ai_pax.plugins.process_plugins import handling
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.menus import dialogs
@@ -37,14 +44,24 @@ from pydantic_ai_pax.ui.prompt.terminal import NOWHERE, Terminal
 from tests.pax.dialog_script import ScriptedDialogs
 from tests.pax.menu_script import Script, pick
 from tests.pax.surface_terminal import SurfaceTerminal
-from tests.pax.test_live_runtimes import Fleet, Recorder, blocked, until
+from tests.pax.test_input_ergonomics import question_request
+from tests.pax.test_live_runtimes import RECORDER, Fleet, Recorder, blocked, until
+from tests.pax.test_permissions import COMMAND, removing_agent
+from tests.pax.test_web_sessions import WEB
 
 
 class Desk(Fleet):
     """A terminal Pax: the session it started with, shown in a terminal, beside sessions the browser opens."""
 
-    def __init__(self, root: Path, *, agent: Agent[None, str] | None = None) -> None:
-        super().__init__(root)
+    def __init__(
+        self,
+        root: Path,
+        *,
+        agent: Agent[None, str] | None = None,
+        builtin: tuple[PluginSettings, ...] = (RECORDER,),
+        settings: Settings | None = None,
+    ) -> None:
+        super().__init__(root, builtin=builtin)
         self.screen = SurfaceTerminal(width=100, height=30)
         self.home = create_shell(
             agent or Agent(TestModel()),
@@ -53,7 +70,7 @@ class Desk(Fleet):
             usage_limits=None,
             # A terminal by `isatty`, as a real one: `force_terminal` would hide a file handed elsewhere.
             console=Console(file=self.screen, width=100, height=30),
-            settings=None,
+            settings=settings,
             store=None,
             builtin_plugins=(),
             project=ProjectSettings(),
@@ -325,6 +342,47 @@ async def test_ctrl_c_follows_the_terminal_between_running_operations() -> None:
     assert signal.getsignal(signal.SIGINT) is original
 
 
+async def test_a_hidden_session_lists_the_input_it_drops_in_the_terminal(tmp_path: Path) -> None:
+    """A session the terminal isn't showing prints nowhere, so it names what it drops on the terminal shown."""
+    started, release, calls = {'b': anyio.Event()}, {'b': anyio.Event()}, {'b': 0}
+    desk = Desk(tmp_path)
+    desk.agents = {'b': blocked('b', started, release, calls)}
+    await desk.process.conversations.listing()
+    async with desk.live.serving():
+        b = await desk.live.new(workspace=desk.folder('b'))
+        b.send_input('go')
+        await started['b'].wait()
+        b.send_input('queued in b')
+        b.send_input('x' * 5000)
+        for n in range(25):
+            b.send_input(f'more {n}')
+        conversation = b.conversation.conversation_id
+    shown = desk.shown()
+    assert f'Input that never ran in session {conversation} is dropped:\n  queued in b\n' in shown
+    assert f'  {"x" * 197}...  more 0' in shown.replace('\n', '')
+    assert 'more 17\n  ... and 7 more' in shown
+    assert 'queued in b' not in desk.outputs['b'].getvalue()
+    await desk.home.close('exit')
+
+
+async def test_a_console_that_cannot_print_the_dropped_input_still_closes_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desk = Desk(tmp_path)
+    async with desk.live.serving():
+        b = desk.runtimes[(await desk.live.new(workspace=desk.folder('b'))).id]
+        b.session.unread_steering = ['caf\u00e9']
+        shown = desk.live.shown_console = Console(file=io.StringIO())
+
+        def unencodable(*args: object, **kwargs: object) -> None:
+            raise UnicodeEncodeError('ascii', 'caf\u00e9', 3, 4, 'ordinal not in range')
+
+        monkeypatch.setattr(shown, 'print', unencodable)
+        await desk.live.close(b.live_session.id)
+        assert b.live_session not in desk.live.listing()
+    await desk.home.close('exit')
+
+
 async def test_line_mode_terminal_follows_the_session_shown(tmp_path: Path) -> None:
     """Without a terminal console, the line prompt completes the commands of the session shown."""
     desk = Desk(tmp_path)
@@ -339,6 +397,29 @@ async def test_line_mode_terminal_follows_the_session_shown(tmp_path: Path) -> N
         assert terminal.prompt is prompt and b.prompt is prompt and desk.home.prompt is None
         assert b.transcript is terminal.transcript and desk.home.transcript is None
         assert terminal._completer.commands is b.commands  # pyright: ignore[reportPrivateUsage]
+    await desk.home.close('exit')
+
+
+async def test_a_line_mode_terminal_has_no_composer_for_a_hidden_session_to_wait_for(tmp_path: Path) -> None:
+    desk = Desk(tmp_path, settings=Settings(model=None, question_placement='composer'))
+    terminal = Terminal[None, str](
+        console=Console(file=io.StringIO()), transcript=TranscriptBuffer(), history=InMemoryHistory()
+    )
+    answers: list[AskUserResponse | None] = []
+    async with desk.live.serving():
+        b = desk.runtimes[(await desk.live.new(workspace=desk.folder('b'))).id]
+        terminal.attach(desk.home)
+        terminal.attach(b)
+        assert desk.home.terminal is None and desk.live.focused == b.live_session.id
+
+        async def ask() -> None:
+            answers.append(await desk.home.ask_in_composer(question_request(), approval=False, preamble=None))
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            group.cancel_scope.cancel()
+    assert answers == [None], 'a line prompt never opens an editor, so nothing would ever show the request'
     await desk.home.close('exit')
 
 
@@ -468,6 +549,693 @@ async def test_a_session_shown_mid_answer_streams_the_rest_in_the_terminal(tmp_p
     assert 'half a line' in desk.shown() and 'late words' in desk.shown()
     assert 'early words' not in desk.shown(), 'streamed while hidden'
     await home.close('exit')
+
+
+HELD = 'waits for approval to run'
+
+
+async def settle(check: Callable[[], bool]) -> None:
+    """Let every task run until `check` holds."""
+    while not check():
+        await anyio.wait_all_tasks_blocked()
+
+
+async def test_a_session_shown_before_its_editor_opens_leaves_questions_to_the_picker(tmp_path: Path) -> None:
+    home = Desk(tmp_path, settings=Settings(model=None, question_placement='composer')).home
+    assert home.terminal is not None and home.editor is None
+    assert await home.ask_in_composer(question_request(), approval=False, preamble=None) is None
+
+
+@pytest.mark.parametrize('answerer', ['picker', 'composer'])
+async def test_questions_keep_the_picker_unless_the_composer_is_chosen(
+    tmp_path: Path, answerer: QuestionPlacement
+) -> None:
+    desk = Desk(tmp_path, settings=Settings(model=None, question_placement=answerer))
+    home, terminal = desk.home, desk.terminal
+
+    async def body() -> None:
+        (recorder,) = [
+            entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'recorder'
+        ]
+        await settle(lambda: terminal.editor is not None)
+        assert terminal.editor is not None
+        responses: list[AskUserResponse | None] = []
+
+        async def ask() -> None:
+            responses.append(await recorder.host.ask_in_composer(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await settle(lambda: bool(responses) or home.questions.menu is not None)
+            if answerer == 'picker':
+                assert responses == [None], 'no composer serves the session, so the picker asks'
+            else:
+                assert responses == [] and home.questions.menu is not None
+                terminal.editor.feed('f2')
+                await anyio.lowlevel.checkpoint()
+                terminal.editor.feed('ctrl-c')
+        if answerer == 'composer':
+            (response,) = responses
+            assert response is not None and response.cancelled
+        home.live_session.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+
+
+async def test_a_hidden_sessions_picker_waits_to_be_shown(tmp_path: Path) -> None:
+    """With the default picker, a session the terminal does not show asks only once shown: the picker reads the
+    terminal's keys, which are typed for the session it shows."""
+    desk = Desk(tmp_path, settings=Settings(model=None, question_placement='picker'))
+    home, terminal = desk.home, desk.terminal
+
+    async def body() -> None:
+        (recorder,) = [
+            entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'recorder'
+        ]
+        await settle(lambda: terminal.editor is not None)
+        b = await desk.live.new(workspace=desk.folder('b'))
+        await terminal.show(desk.runtimes[b.id])
+        responses: list[AskUserResponse | None] = []
+
+        async def ask() -> None:
+            responses.append(await recorder.host.ask_in_composer(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            assert responses == [], 'the picker would read keys typed for the session shown'
+            await terminal.show(home)
+            await settle(lambda: bool(responses))
+        assert responses == [None], 'once shown, the picker asks'
+        home.live_session.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+
+
+async def test_resuming_a_browser_session_with_a_held_command_opens_the_picker_on_its_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resuming a session that holds a command under the default picker suspends the editor and prints to its screen."""
+    ran: list[str] = []
+    desk = Desk(tmp_path, builtin=(RECORDER, WEB), settings=Settings(model=None, question_placement='picker'))
+    desk.agents['b'] = removing_agent(tmp_path, ran)
+    home, terminal = desk.home, desk.terminal
+
+    with create_pipe_input() as qpipe:
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: qpipe)
+
+        async def body() -> None:
+            (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
+            assert isinstance(web, WebPlugin)
+            answerer = web.service.answerer
+            b = await desk.live.new(workspace=desk.folder('b'))
+            other = desk.runtimes[b.id]
+            b.send_input('/permissions auto')
+            await until(desk.live, lambda: other.idle)
+            b.send_input('clean up')
+            await settle(lambda: bool(answerer.questions) or other.idle)
+            assert answerer.questions and ran == []
+            assert terminal.editor is not None and not terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
+            home.send_input(f'/resume {b.conversation.conversation_id}')
+            await until(desk.live, lambda: terminal.shown is other and home.idle)
+            await settle(lambda: f'run_command {HELD}:\n{COMMAND}' in desk.shown())
+            assert terminal.editor is not None and terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
+            qpipe.send_text('\r')
+            await until(desk.live, lambda: other.idle)
+            assert ran == [COMMAND]
+            assert not terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
+            b.send_input('/exit')
+
+        assert await desk.run(body) == 'exit'
+
+
+async def test_a_picker_waiting_on_an_overlay_does_not_open_after_focus_moves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When focus moves away while a held call waited for the screen, the picker never opens unseen."""
+    desk = Desk(tmp_path, builtin=(RECORDER, WEB), settings=Settings(model=None, question_placement='picker'))
+    home, terminal = desk.home, desk.terminal
+
+    with create_pipe_input() as qpipe:
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: qpipe)
+
+        async def body() -> None:
+            (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
+            assert isinstance(web, WebPlugin)
+            answerer = web.service.answerer
+            b = await desk.live.new(workspace=desk.folder('b'))
+            other = desk.runtimes[b.id]
+            await settle(lambda: home.editor is not None)
+            decisions: list[bool] = []
+            ask_now = anyio.Event()
+
+            async def approve() -> None:
+                await ask_now.wait()
+                with handling(home.live_session):
+                    decisions.append((await answerer.approve(held(COMMAND, 'call-1'))).approved)
+
+            async with anyio.create_task_group() as group:
+                # Start outside `overlay()` so `approve` does not inherit its re-entrancy contextvar, as a turn does.
+                group.start_soon(approve)
+                async with home.screen.overlay():
+                    ask_now.set()
+                    await settle(lambda: bool(answerer.questions))
+                    await anyio.wait_all_tasks_blocked()
+                    await terminal.show(other)
+                await anyio.wait_all_tasks_blocked()
+                assert answerer.questions and decisions == [], 'the approval stays pending in the browser'
+                assert terminal.editor is not None and not terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
+                assert COMMAND not in desk.shown()
+                qpipe.send_text('\r')
+                await anyio.wait_all_tasks_blocked()
+                assert decisions == [], 'Enter in the shown session never approves the hidden session'
+                (card,) = answerer.questions
+                answerer.reply(card.id, None)
+            assert decisions == [False]
+            b.send_input('/exit')
+
+        assert await desk.run(body) == 'exit'
+
+
+async def test_resuming_another_session_stops_a_background_forks_open_picker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/resume ID` stops a background fork's open picker and detaches its key reader without resolving the browser card."""
+    ran: list[str] = []
+    desk = Desk(
+        tmp_path,
+        agent=removing_agent(tmp_path, ran),
+        builtin=(RECORDER, WEB),
+        settings=Settings(model=None, question_placement='picker'),
+    )
+    home, terminal = desk.home, desk.terminal
+    opened, closed = anyio.Event(), anyio.Event()
+    order: list[str] = []
+
+    with create_pipe_input() as qpipe:
+        original_close = qpipe.close
+        original_attach = terminal.attach
+
+        def open_input() -> object:
+            opened.set()
+            return qpipe
+
+        def track_close() -> None:
+            order.append('closed')
+            closed.set()
+            original_close()
+
+        def track_attach(runtime: SessionRuntime[None, str]) -> None:
+            if runtime is not home:
+                order.append('attached')
+            original_attach(runtime)
+
+        monkeypatch.setattr(qpipe, 'close', track_close)
+        monkeypatch.setattr(terminal, 'attach', track_attach)
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', open_input)
+
+        async def body() -> None:
+            (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
+            assert isinstance(web, WebPlugin)
+            answerer = web.service.answerer
+            b = await desk.live.new(workspace=desk.folder('b'))
+            other = desk.runtimes[b.id]
+            await settle(lambda: home.editor is not None)
+            home.send_input('/permissions auto')
+            await until(desk.live, lambda: home.idle)
+            home.send_input('/fork clean up')
+            await opened.wait()
+            assert answerer.questions and ran == []
+            assert terminal.editor is not None and terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
+            home.send_input(f'/resume {b.conversation.conversation_id}')
+            await until(desk.live, lambda: terminal.shown is other and not home.handling)
+            assert closed.is_set() and order == ['closed', 'attached'], 'key reader detaches before focus moves'
+            assert terminal.editor is not None and not terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
+            assert answerer.questions and ran == [], 'the browser approval stays open'
+            (card,) = answerer.questions
+            answerer.reply(card.id, None)
+            await home.forks.records[0].task
+            assert ran == [] and not answerer.questions
+            b.send_input('/exit')
+
+        assert await desk.run(body) == 'exit'
+
+
+async def test_resuming_another_session_waits_for_a_non_picker_full_screen_owner(tmp_path: Path) -> None:
+    """`Terminal.show` leaves non-picker `host.full_screen()` owners running and defers focus until they finish."""
+    desk = Desk(tmp_path, settings=Settings(model=None, question_placement='picker'))
+    home, terminal = desk.home, desk.terminal
+    entered, finish = anyio.Event(), anyio.Event()
+    result: list[str] = []
+
+    async def body() -> None:
+        b = await desk.live.new(workspace=desk.folder('b'))
+        other = desk.runtimes[b.id]
+        await settle(lambda: home.editor is not None)
+
+        async def plugin_menu() -> None:
+            async with home.screen.full():
+                entered.set()
+                await finish.wait()
+                value = 'chosen'
+            result.append(value)
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(plugin_menu)
+            await entered.wait()
+            group.start_soon(terminal.show, other)
+            await anyio.wait_all_tasks_blocked()
+            assert terminal.shown is home and result == [], 'focus waits without cancelling the dialog'
+            finish.set()
+        assert result == ['chosen'] and terminal.shown is other
+        b.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+
+
+async def test_a_picker_asked_during_resume_redraw_waits_for_the_redraw_to_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An approval arriving while `/resume` redraws the incoming session waits until the redraw finishes."""
+    desk = Desk(tmp_path, settings=Settings(model=None, question_placement='picker'))
+    home, terminal = desk.home, desk.terminal
+    redraw_entered, finish_redraw = anyio.Event(), anyio.Event()
+
+    async def body() -> None:
+        b = await desk.live.new(workspace=desk.folder('b'))
+        other = desk.runtimes[b.id]
+        await settle(lambda: home.editor is not None)
+        original_show = other.sessions.show_resumed
+
+        async def slow_redraw() -> None:
+            redraw_entered.set()
+            await finish_redraw.wait()
+            await original_show()
+
+        monkeypatch.setattr(other.sessions, 'show_resumed', slow_redraw)
+        responses: list[AskUserResponse | None] = []
+
+        async def ask() -> None:
+            responses.append(await other.ask_in_composer(question_request(), approval=True, preamble=None))
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(terminal.show, other)
+            await redraw_entered.wait()
+            assert other.editor is not None
+            group.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            assert responses == [], 'the picker must not open before show_resumed() finishes clearing the screen'
+            finish_redraw.set()
+        assert responses == [None]
+        b.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+
+
+class ProcessAsker(Plugin):
+    """A process-scoped plugin following the `PLUGINS.md` recipe: `self.host.console`, no internal helpers."""
+
+    scope = 'process'
+    answerer: ClassVar[TerminalAnswerer | None] = None
+
+    def __init__(self, host: PluginHost[None], settings: NoSettings) -> None:
+        super().__init__(host, settings)
+        ProcessAsker.answerer = TerminalAnswerer(
+            full_screen=host.full_screen, console=host.console, composer=host.ask_in_composer
+        )
+
+
+async def test_a_process_scoped_plugin_using_host_console_opens_the_picker_for_a_resumed_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A process-scoped plugin passing `self.host.console` opens the picker on the asking session after `/resume`."""
+    ProcessAsker.answerer = None
+    asker_plugin = PluginSettings(id='process_asker', factory=f'{__name__}:ProcessAsker')
+    desk = Desk(tmp_path, builtin=(RECORDER, asker_plugin), settings=Settings(model=None, question_placement='picker'))
+    home, terminal = desk.home, desk.terminal
+    opened = anyio.Event()
+
+    with create_pipe_input() as qpipe:
+
+        def open_input() -> object:
+            opened.set()
+            return qpipe
+
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', open_input)
+
+        async def body() -> None:
+            answerer = ProcessAsker.answerer
+            assert answerer is not None
+            b = await desk.live.new(workspace=desk.folder('b'))
+            other = desk.runtimes[b.id]
+            await settle(lambda: home.editor is not None)
+            responses: list[AskUserResponse] = []
+
+            async def ask() -> None:
+                with handling(other.live_session):
+                    responses.append(await answerer(question_request()))
+
+            async with anyio.create_task_group() as group:
+                group.start_soon(ask)
+                await anyio.wait_all_tasks_blocked()
+                assert not opened.is_set() and responses == []
+                home.send_input(f'/resume {b.conversation.conversation_id}')
+                await until(desk.live, lambda: terminal.shown is other and home.idle)
+                await anyio.wait_all_tasks_blocked()
+                assert opened.is_set(), 'the resumed session opened its picker instead of parking on home NOWHERE'
+                assert terminal.editor is not None and terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
+                qpipe.send_text('\r')
+            assert len(responses) == 1 and not responses[0].cancelled
+            b.send_input('/exit')
+
+        assert await desk.run(body) == 'exit'
+
+
+async def test_terminal_answerer_keeps_an_explicit_non_session_console_when_composer_is_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit custom `Console` is not replaced by the handled session's console when `composer` is set."""
+    desk = Desk(tmp_path, settings=Settings(model=None, question_placement='picker'))
+    home = desk.home
+    private = io.StringIO()
+
+    with create_pipe_input() as qpipe:
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: qpipe)
+
+        async def body() -> None:
+            await settle(lambda: home.editor is not None)
+            answerer = TerminalAnswerer(
+                full_screen=home.screen.full, console=Console(file=private), composer=home.ask_in_composer
+            )
+            qpipe.send_text('\r')
+            with handling(home.live_session):
+                response = await answerer(question_request())
+            assert not response.cancelled
+            assert 'Which approach?' in private.getvalue()
+            assert 'Which approach?' not in desk.shown()
+            home.live_session.send_input('/exit')
+
+        assert await desk.run(body) == 'exit'
+
+
+async def test_a_custom_console_picker_does_not_open_after_focus_moves_while_waiting_for_the_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Focus moving away while `_ask()` waits for the screen stops a custom-console picker from reading shared keys."""
+    desk = Desk(tmp_path, settings=Settings(model=None, question_placement='picker'))
+    home, terminal = desk.home, desk.terminal
+    private = io.StringIO()
+
+    with create_pipe_input() as qpipe:
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: qpipe)
+
+        async def body() -> None:
+            b = await desk.live.new(workspace=desk.folder('b'))
+            other = desk.runtimes[b.id]
+            await settle(lambda: home.editor is not None)
+            answerer = TerminalAnswerer(
+                full_screen=home.screen.full, console=Console(file=private), composer=home.ask_in_composer
+            )
+            responses: list[AskUserResponse] = []
+            ask_now = anyio.Event()
+
+            async def ask() -> None:
+                await ask_now.wait()
+                with handling(home.live_session):
+                    responses.append(await answerer(question_request()))
+
+            async with anyio.create_task_group() as group:
+                group.start_soon(ask)
+                async with home.screen.overlay():
+                    ask_now.set()
+                    await anyio.wait_all_tasks_blocked()
+                    await terminal.show(other)
+                await anyio.wait_all_tasks_blocked()
+                assert private.getvalue() == '' and responses == [], 'hidden session must not open a picker'
+                qpipe.send_text('\r')
+                await anyio.wait_all_tasks_blocked()
+                assert responses == [], 'Enter while another session is shown never answers the hidden session'
+                await terminal.show(home)
+                await anyio.wait_all_tasks_blocked()
+            assert len(responses) == 1 and not responses[0].cancelled
+            assert 'Which approach?' in private.getvalue()
+            home.live_session.send_input('/exit')
+
+        assert await desk.run(body) == 'exit'
+
+
+async def test_a_picker_entering_during_a_pending_release_backs_off_instead_of_blocking_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If `/resume` arrives while `full()` is still draining before `picker_scope`, the picker backs off cleanly."""
+    desk = Desk(tmp_path, builtin=(RECORDER, WEB), settings=Settings(model=None, question_placement='picker'))
+    home, terminal = desk.home, desk.terminal
+    draining, finish_drain = anyio.Event(), anyio.Event()
+
+    @asynccontextmanager
+    async def slow_take() -> AsyncGenerator[None]:
+        draining.set()
+        await finish_drain.wait()
+        yield
+
+    with create_pipe_input() as qpipe:
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: qpipe)
+
+        async def body() -> None:
+            (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
+            assert isinstance(web, WebPlugin)
+            answerer = web.service.answerer
+            b = await desk.live.new(workspace=desk.folder('b'))
+            other = desk.runtimes[b.id]
+            await settle(lambda: home.editor is not None)
+            decisions: list[bool] = []
+
+            async def approve() -> None:
+                with handling(home.live_session):
+                    decisions.append((await answerer.approve(held(COMMAND, 'call-drain'))).approved)
+
+            async with anyio.create_task_group() as group:
+                with home.screen.bound(slow_take):
+                    group.start_soon(approve)
+                    await draining.wait()
+                    group.start_soon(terminal.show, other)
+                    await anyio.wait_all_tasks_blocked()
+                    finish_drain.set()
+                    await anyio.wait_all_tasks_blocked()
+                assert terminal.shown is other, 'picker backed off instead of opening and blocking /resume'
+                assert COMMAND not in desk.shown()
+                assert answerer.questions and decisions == []
+                (card,) = answerer.questions
+                answerer.reply(card.id, None)
+            assert decisions == [False]
+            b.send_input('/exit')
+
+        assert await desk.run(body) == 'exit'
+
+
+@pytest.mark.parametrize('answered_in', ['browser', 'terminal'])
+async def test_a_hidden_sessions_approval_waits_to_be_shown_while_the_browser_can_answer(
+    tmp_path: Path, answered_in: str
+) -> None:
+    """The approval a session asks while the terminal shows another is neither declined nor read from unseen keys."""
+    ran: list[str] = []
+    desk = Desk(
+        tmp_path,
+        agent=removing_agent(tmp_path, ran),
+        builtin=(RECORDER, WEB),
+        settings=Settings(model=None, question_placement='composer'),
+    )
+    home, terminal = desk.home, desk.terminal
+
+    async def body() -> None:
+        (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
+        assert isinstance(web, WebPlugin)
+        answerer = web.service.answerer
+        b = await desk.live.new(workspace=desk.folder('b'))
+        other = desk.runtimes[b.id]
+        home.send_input('/permissions auto')
+        home.send_input(f'/resume {b.conversation.conversation_id}')
+        await until(desk.live, lambda: terminal.shown is other and home.idle)
+        home.send_input('clean up')
+        await settle(lambda: bool(answerer.questions) or home.idle)
+        assert answerer.questions, 'the browser card stays open'
+        assert terminal.editor is not None and terminal.editor.questions is other.questions
+        assert other.questions.menu is None, 'the session shown is not asked'
+        if answered_in == 'browser':
+            (card,) = answerer.questions
+            question = answerer.request(card.id).questions[0]
+            answerer.reply(card.id, [AskUserAnswer(header=question.header, selected=(question.options[0].label,))])
+        else:
+            b.send_input(f'/resume {home.session.conversation_id}')
+            await settle(lambda: terminal.shown is home and home.questions.menu is not None)
+            printed = terminal.transcript.printed(width=100)
+            assert printed.find(f'run_command {HELD}:\n{COMMAND}') > printed.find('Showing session'), 'once shown'
+            terminal.editor.feed('f2')
+            await anyio.lowlevel.checkpoint()
+            terminal.editor.feed('enter')
+        await until(desk.live, lambda: home.idle)
+        assert ran == [COMMAND]
+        (b if answered_in == 'browser' else home.live_session).send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+
+
+async def test_showing_a_session_again_drops_its_approvals_focus(tmp_path: Path) -> None:
+    """An approval focused with F2 loses focus when another session is shown, so Enter later cannot approve it unseen."""
+    ran: list[str] = []
+    desk = Desk(
+        tmp_path,
+        agent=removing_agent(tmp_path, ran),
+        builtin=(RECORDER, WEB),
+        settings=Settings(model=None, question_placement='composer'),
+    )
+    home, terminal = desk.home, desk.terminal
+
+    async def body() -> None:
+        b = await desk.live.new(workspace=desk.folder('b'))
+        home.send_input('/permissions auto')
+        home.send_input('clean up')
+        await settle(lambda: home.questions.menu is not None)
+        assert terminal.editor is not None
+        terminal.editor.feed('f2')
+        await anyio.lowlevel.checkpoint()
+        assert home.questions.focused
+        await terminal.show(desk.runtimes[b.id])
+        terminal.editor.feed('f4')
+        await anyio.lowlevel.checkpoint()
+        await terminal.show(home)
+        terminal.editor.feed('enter')
+        await anyio.wait_all_tasks_blocked()
+        assert ran == [] and home.questions.menu is not None, 'Enter through the open panel approved unseen'
+        terminal.editor.feed('f2')
+        await anyio.lowlevel.checkpoint()
+        terminal.editor.feed('ctrl-c')
+        await until(desk.live, lambda: home.idle)
+        assert ran == []
+        home.live_session.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+
+
+async def test_closing_a_hidden_session_ends_the_approval_it_waits_to_show(tmp_path: Path) -> None:
+    """Closing the session cancels its approval's wait to be shown; the command never runs."""
+    ran: list[str] = []
+    desk = Desk(
+        tmp_path,
+        agent=removing_agent(tmp_path, ran),
+        builtin=(RECORDER, WEB),
+        settings=Settings(model=None, question_placement='composer'),
+    )
+    home, terminal = desk.home, desk.terminal
+
+    async def body() -> None:
+        (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
+        assert isinstance(web, WebPlugin)
+        answerer = web.service.answerer
+        b = await desk.live.new(workspace=desk.folder('b'))
+        home.send_input('/permissions auto')
+        home.send_input(f'/resume {b.conversation.conversation_id}')
+        await until(desk.live, lambda: terminal.shown is desk.runtimes[b.id] and home.idle)
+        home.send_input('clean up')
+        await settle(lambda: bool(answerer.questions) or home.idle)
+        assert answerer.questions, 'the approval waits for its session to be shown'
+        await desk.live.close(home.live_session.id)
+        await settle(lambda: not answerer.questions)
+        assert ran == []
+        assert [session.id for session in desk.live.listing()] == [b.id]
+        b.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+    assert terminal.home_closed
+
+
+def held(command: str, call_id: str) -> PermissionRequest:
+    return PermissionRequest(
+        call=ToolCallPart('run_command', {'command': command}, tool_call_id=call_id),
+        action='command',
+        subject=command,
+        reason='Asks.',
+    )
+
+
+async def test_an_approval_shown_again_prints_its_held_command_after_the_redraw(tmp_path: Path) -> None:
+    ran: list[str] = []
+    desk = Desk(
+        tmp_path,
+        agent=removing_agent(tmp_path, ran),
+        builtin=(RECORDER, WEB),
+        settings=Settings(model=None, question_placement='composer'),
+    )
+    home, terminal = desk.home, desk.terminal
+
+    async def body() -> None:
+        b = await desk.live.new(workspace=desk.folder('b'))
+        home.send_input('/permissions auto')
+        home.send_input('clean up')
+        await settle(lambda: home.questions.menu is not None)
+        assert await home.show_live(b.conversation.conversation_id) == ''
+        await terminal.show(home)
+        printed = terminal.transcript.printed(width=100)
+        assert printed.find(HELD) > printed.find('Showing session'), 'the redraw drops it, so it is printed after'
+        assert terminal.editor is not None
+        terminal.editor.feed('f2')
+        await anyio.lowlevel.checkpoint()
+        terminal.editor.feed('enter')
+        await until(desk.live, lambda: home.idle)
+        assert ran == [COMMAND]
+        home.live_session.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+
+
+async def test_an_approval_whose_turn_comes_while_hidden_prints_its_command_once_shown(tmp_path: Path) -> None:
+    desk = Desk(tmp_path, builtin=(RECORDER, WEB), settings=Settings(model=None, question_placement='composer'))
+    home, terminal = desk.home, desk.terminal
+
+    async def body() -> None:
+        (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
+        assert isinstance(web, WebPlugin)
+        answerer = web.service.answerer
+        b = await desk.live.new(workspace=desk.folder('b'))
+        await settle(lambda: home.editor is not None)
+
+        async def approve(request: PermissionRequest) -> None:
+            with handling(home.live_session):
+                await answerer.approve(request)
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(approve, held('rm -rf first', 'first'))
+            await settle(lambda: home.questions.menu is not None)
+            group.start_soon(approve, held('rm -rf second', 'second'))
+            await settle(lambda: len(answerer.questions) == 2)
+            assert await home.show_live(b.conversation.conversation_id) == ''
+            question = answerer.request('first').questions[0]
+            answerer.reply('first', [AskUserAnswer(header=question.header, selected=(question.options[0].label,))])
+            await settle(lambda: len(answerer.questions) == 1 and home.questions.menu is not None)
+            assert 'rm -rf second' not in terminal.transcript.printed(width=100), 'its turn came while hidden'
+            await terminal.show(home)
+            await anyio.wait_all_tasks_blocked()
+            assert f'{HELD}:\nrm -rf second' in terminal.transcript.printed(width=100)
+            answerer.reply('second', None)
+        home.live_session.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+
+
+async def test_a_pax_without_a_terminal_has_no_composer_to_ask_in(tmp_path: Path) -> None:
+    runtime = Fleet(tmp_path).build(None)
+    runtime.context.settings = runtime.context.settings.model_copy(update={'question_placement': 'composer'})
+    assert runtime.terminal is None and not runtime.process.live.composer
+    answers: list[AskUserResponse | None] = []
+
+    async def ask() -> None:
+        answers.append(await runtime.ask_in_composer(question_request(), approval=False, preamble=None))
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(ask)
+        await anyio.wait_all_tasks_blocked()
+        group.cancel_scope.cancel()
+    assert answers == [None]
 
 
 async def test_queued_images_stay_with_their_prompt_as_the_terminal_moves(

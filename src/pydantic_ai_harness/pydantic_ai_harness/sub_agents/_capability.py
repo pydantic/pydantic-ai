@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -18,25 +18,33 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRu
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
-from pydantic_ai.output import OutputContext
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
+from pydantic_ai_harness._warn import (
+    HarnessDeprecationWarning,
+    positional_args_deprecated,
+    stacklevel_past_positional_shim,
+)
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
 from pydantic_ai_harness.sub_agents._control import (
-    RUN_OWNER,
     DynamicAgents,
     DynamicAgentSpec,
     RemoteSubAgent,
     TaskControl,
-    run_owned,
 )
 from pydantic_ai_harness.sub_agents._deferred import DeferredStateStore, InMemoryDeferredStateStore
 from pydantic_ai_harness.sub_agents._disk import AgentOverride, DiskDefinition, load_definitions
 from pydantic_ai_harness.sub_agents._models import ModelOption, as_option, model_label, validate_restriction
-from pydantic_ai_harness.sub_agents._tasks import DelegationTask, DelegationTasks, enqueue_while_open, isolated
+from pydantic_ai_harness.sub_agents._tasks import (
+    RUN_OWNER,
+    DelegationTask,
+    DelegationTasks,
+    enqueue_while_open,
+    isolated,
+    run_owned,
+)
 from pydantic_ai_harness.sub_agents._toolset import (
     CONTROL_TOOL_NAMES,
     CREATE_AGENT_TOOL_NAME,
@@ -111,6 +119,22 @@ def _durably_unsupported(capability: SubAgents[Any], spec: DurabilityEngineSpec)
     return [name for name, is_set in found.items() if is_set]
 
 
+@positional_args_deprecated(
+    'agents',
+    'models',
+    'agent_folders',
+    'agent_overrides',
+    'tool_resolver',
+    'forward_usage',
+    'inherit_tools',
+    'shared_capabilities',
+    'event_stream_handler',
+    'tool_name',
+    'tool_retries',
+    'contain_errors',
+    'include_self',
+    'max_depth',
+)
 @dataclass
 class SubAgents(AbstractCapability[AgentDepsT]):
     """Let an agent delegate self-contained tasks to named sub-agents.
@@ -144,6 +168,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     per-delegate run controls. See `SubAgent`. These take precedence over any
     disk-loaded agents of the same name."""
 
+    _: KW_ONLY
     models: Mapping[str, Model | KnownModelName | str | ModelOption] = field(
         default_factory=dict[str, 'Model | KnownModelName | str | ModelOption']
     )
@@ -168,7 +193,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     """Where to load Markdown and standalone Codex TOML definitions from, in addition to `agents`.
     Off by default: only `agents` are exposed unless this is set. Every folder is
     read at the start of each run through the run's workspace (`ctx.workspace`),
-    or through `workspace` when set.
+    or through `workspace` when set. A definition file below `'operator'`
+    [authority][pydantic_ai.workspaces.Workspace.authority_of] in that workspace is skipped with a warning.
 
     - a folder-name `str` (`'agents'` is the conventional layout): load
       from `.agents/<name>/`, `.claude/<name>/`, and `.codex/<name>/` under the workspace's working
@@ -218,9 +244,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     tool_name: str = 'delegate_task'
     """Name of the delegate tool exposed to the model."""
 
-    # Keyword-only on the field rather than through a `KW_ONLY` marker: a marker applies to every
-    # field after it, which would take `tool_retries` and `contain_errors` off the positional
-    # contract they already have.
     id: str | None = field(default='sub_agents', kw_only=True)
     """Fixed, since an agent exposes a single delegate tool. Durable execution requires one.
 
@@ -259,8 +282,10 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     Return the child's `Workspace`; the caller owns
     its resources, including keeping it alive for background tasks. Omission keeps the parent workspace.
     The callback validates paths and decides which delegates and backends may change directory.
-    Parent and delegate read-only restrictions still apply. Tools that bypass the workspace API need
-    their own restrictions. Remote and durable delegations cannot request another directory.
+    Parent and delegate read-only restrictions still apply, and the child's workspace gets the lowest
+    authority the parent gives anything in or above its directory: `'none'` for a directory outside the parent's
+    working directory, unless one of the parent's `path_authority` entries contains it. Tools that bypass the
+    workspace API need their own restrictions. Remote and durable delegations cannot request another directory.
     Resuming a task keeps its saved directory; the resolver is called again for that directory.
     This does not change where `agent_folders` are discovered (see `workspace`)."""
 
@@ -388,7 +413,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                 'explicit sub-agents, use `include_self=True` to delegate to a fresh run of the agent with all '
                 'of its tools and capabilities, or use `tool_resolver` to give disk-loaded agents tools.',
                 category=HarnessDeprecationWarning,
-                stacklevel=3,
+                stacklevel=stacklevel_past_positional_shim(3),
             )
         self._workspace = secondary_workspace(self.workspace, 'SubAgents')
         if self.deferred_state_store is not None:
@@ -535,9 +560,16 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             if isinstance(folders, str) and str(home) != await workspace.working_dir():
                 # Earlier releases also read the home folder, which the run's workspace does not reach.
                 await self._warn_host_folder_ignored(folders, [home])
-        definitions = await load_definitions(
+        definitions, lowered = await load_definitions(
             workspace, folders if isinstance(folders, str) else [_folder_path(folder) for folder in folders]
         )
+        if lowered:
+            warnings.warn(
+                f"`SubAgents` did not load the agent definitions {lowered!r}: they're below `'operator'` authority "
+                "in their workspace, and a definition becomes a delegate's instructions. Define the delegates in "
+                'code, or pass `SubAgents(workspace=...)` to read the folders from a workspace the operator controls.',
+                stacklevel=2,
+            )
         if not definitions:
             return
         self._build_roster(self._disk_agents(definitions))
@@ -669,33 +701,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                 'Only one `SubAgents` on an agent can set `task_control`, since they would share the '
                 'task-control tools. Give the delegates to one of them.'
             )
-
-    async def after_output_process(
-        self, ctx: RunContext[AgentDepsT], *, output_context: OutputContext, output: Any
-    ) -> Any:
-        """Keep a top-level run with its own owner going while its background tasks work.
-
-        The run waits until they settle, or one asks a question, and their reports become its next request.
-        """
-        entry = RUN_OWNER.get()
-        # Only the run that opened the owner waits: not its delegations, nor runs its tools start.
-        if (
-            self.task_control is None
-            or entry is None
-            or entry[0] != (ctx.run_id or '')
-            or ctx.partial_output
-            or isinstance(output, DeferredToolRequests)
-        ):
-            return output
-        owner = entry[1]
-        # The run's own owner, so its top-level tasks are this run's.
-        if running := sum(record.parent_id is None and record.status == 'running' for record in owner.records.values()):
-            with ctx.tracer.start_as_current_span(
-                'sub_agents wait for tasks', attributes={'sub_agents.running_tasks': running}
-            ):
-                await owner.wait_children(None)
-        owner.queue_reports(conversation_id=ctx.conversation_id or ctx.run_id or '', parent_id=None)
-        return output
 
     def _require_bound_to(self, agent: Agent[Any, Any] | None) -> None:
         """Refuse a run where delegating to `agent` would not bring this capability along.
@@ -831,7 +836,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             forward_deferred_calls=self.forward_deferred_calls,
             deferred_state_store=self._deferred_state_store,
             _record_delegation=self._delegate
-            if self.dynamic_agents is not None or self.task_control is not None
+            if self.include_self or self.dynamic_agents is not None or self.task_control is not None
             else None,
         )
 

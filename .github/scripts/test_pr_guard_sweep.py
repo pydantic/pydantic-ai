@@ -128,7 +128,11 @@ def test_the_sweep_runs_default_branch_code_one_at_a_time() -> None:
     }
     checkout = guard['steps'][0]['with']
     assert checkout['ref'] == '${{ github.event.repository.default_branch }}'
-    assert checkout['sparse-checkout'].split() == ['.github/scripts/pr_guard.sh', '.github/scripts/pr_guard_sweep.py']
+    assert checkout['sparse-checkout'].split() == [
+        '.github/scripts/pr_guard.sh',
+        '.github/scripts/pr_guard_sweep.py',
+        '.github/scripts/requirements.txt',
+    ]
 
 
 def test_a_failed_check_leaves_the_rest_checked_and_fails_the_sweep(

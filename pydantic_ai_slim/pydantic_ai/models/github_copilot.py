@@ -66,7 +66,7 @@ class GitHubCopilotModel(OpenAIChatModel):
         super().__init__(model_name, provider=provider, profile=profile, settings=settings)
 
     @override
-    def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
+    def validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
         # Copilot's Chat Completions envelope leaves out required OpenAI fields, and which ones
         # depends on the model: GPT ids omit `object` and `created`, Anthropic ids omit `object` and
         # each choice's `index`. The openai SDK builds responses without validating, so they arrive
