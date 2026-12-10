@@ -140,7 +140,11 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
             # OpenAI says not to run the actions of a response that didn't complete. A stream learns its status only
             # after sending its calls. Some compatible APIs send no status.
             parts = block_computer_calls(response.parts, self.model_request_parameters)
-            blocked = {new.tool_call_id for old, new in zip(response.parts, parts) if new is not old}
+            blocked = {
+                new.tool_call_id
+                for old, new in zip(response.parts, parts)
+                if new is not old and isinstance(new, ToolCallPart)
+            }
             response.parts = parts
             if blocked and response.state == 'incomplete':
                 # A blocked call's item may have finished, but it mustn't count as finished: its arguments aren't the

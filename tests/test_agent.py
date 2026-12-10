@@ -7071,8 +7071,8 @@ class _RecordValidateCalls(AbstractCapability[Any]):
     async def before_output_validate(
         self, ctx: RunContext[Any], *, output_context: OutputContext, output: str | dict[str, Any]
     ) -> str | dict[str, Any]:
-        self.calls.append('output')  # pragma: no cover
-        return output  # pragma: no cover
+        self.calls.append('output')
+        return output
 
 
 def test_approved_call_on_a_cut_off_response_runs_with_its_override_args():

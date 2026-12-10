@@ -215,7 +215,9 @@ def _finished_tool_call_ids(response: _messages.ModelResponse) -> set[str]:
     """The ids `mark_tool_calls_finished` recorded on the response, if any."""
     namespace = (response.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
     ids = namespace.get(_FINISHED_TOOL_CALL_IDS_KEY) if _utils.is_str_dict(namespace) else None
-    return {i for i in ids if isinstance(i, str)} if isinstance(ids, list) else set()
+    if not isinstance(ids, list):
+        return set()
+    return {i for i in cast(list[object], ids) if isinstance(i, str)}
 
 
 def is_tool_call_cut_off(response: _messages.ModelResponse, call: _messages.ToolCallPart | None = None) -> bool:
