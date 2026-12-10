@@ -18,6 +18,7 @@ from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolRes
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
+    NativeToolCallPart,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -28,6 +29,7 @@ from pydantic_ai.messages import (
 from pydantic_ai_pax.config import DEFAULT_FOOTER_FIELDS, FooterField, PermissionMode, TrustLevel
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_stream_event
 from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS, DEFAULT_SPINNER, Spinner
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import format_cost
@@ -200,24 +202,24 @@ class Status:
     def observe(self, event: AgentStreamEvent) -> None:
         """Include text, thinking, and streamed tool arguments in the estimate."""
         self._observe_text(event)
-        if isinstance(event, PartStartEvent):
-            part = event.part
-            if isinstance(part, (TextPart, ThinkingPart)):
+        match native_stream_event(event) or event:
+            case PartStartEvent(part=(TextPart() | ThinkingPart()) as part):
                 self.streamed_chars += len(part.content)
                 self.activity = 'thinking' if isinstance(part, ThinkingPart) else 'responding'
-            elif isinstance(part, ToolCallPart):
+            case PartStartEvent(part=(ToolCallPart() | NativeToolCallPart()) as part):
                 self.streamed_chars += len(part.args_as_json_str())
-                self.activity = f'tool: {part.tool_name}'
-        elif isinstance(event, PartDeltaEvent):
-            delta = event.delta
-            if isinstance(delta, (TextPartDelta, ThinkingPartDelta)):
-                self.streamed_chars += len(delta.content_delta or '')
-            elif isinstance(delta, ToolCallPartDelta) and isinstance(delta.args_delta, str):
-                self.streamed_chars += len(delta.args_delta)
-        elif isinstance(event, FunctionToolCallEvent):
-            self.activity = f'running: {event.part.tool_name}'
-        elif isinstance(event, FunctionToolResultEvent):
-            self.activity = 'working'
+                name = native_call(part).tool_name if isinstance(part, NativeToolCallPart) else part.tool_name
+                self.activity = f'tool: {name}'
+            case PartDeltaEvent(delta=TextPartDelta(content_delta=delta) | ThinkingPartDelta(content_delta=delta)):
+                self.streamed_chars += len(delta or '')
+            case PartDeltaEvent(delta=ToolCallPartDelta(args_delta=str() as delta)):
+                self.streamed_chars += len(delta)
+            case FunctionToolCallEvent(part=part):
+                self.activity = f'running: {part.tool_name}'
+            case FunctionToolResultEvent():
+                self.activity = 'working'
+            case _:
+                pass
 
     def segments(self, frame: str = '') -> tuple[str, ...]:
         """The configured visible fields, sharing the toolbar's boundaries and conditional visibility."""
