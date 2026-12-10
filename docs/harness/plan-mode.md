@@ -23,7 +23,7 @@ Explore and plan with read-only tools and bundled [`Planning`](planning.md) unti
 
 ## Quick start
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import HandleDeferredToolCalls, LocalWorkspace
 from pydantic_ai_harness import FileSystem, PlanMode, Shell
@@ -107,7 +107,7 @@ capabilities:
   - PlanMode: {}
 ```
 
-```python {test="skip"}
+```python {test="skip - loads agent.yaml from disk"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import PlanMode
 

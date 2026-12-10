@@ -804,7 +804,7 @@ class TestErrorsAndFilesystem:
         backend = await started()
         sandbox = fake_daytona.sandboxes[0]
 
-        async def resolved(command: str, cwd: str | None = None, timeout: int | None = None) -> Any:
+        async def resolved(command: str, cwd: str | None = None, timeout: int | None = None) -> SimpleNamespace:
             assert command == "realpath -m -- '/workspace/drop '"
             return SimpleNamespace(result=f'/workspace/drop {terminator}', exit_code=0)
 

@@ -1313,6 +1313,70 @@ async def test_for_run_cannot_change_the_workspace_selected_before_it(tmp_path: 
         await Agent(TestModel(), capabilities=[ReadOnlyPerRun(tmp_path)]).run('go')
 
 
+async def test_for_run_returning_a_new_capability_keeps_an_attached_sandbox_workspace() -> None:
+    """A backend that gets its `ref` when it attaches doesn't read as swapped to the post-`for_run` check.
+
+    `for_run` reads the workspace, which attaches (and gives a ref to) the one selected before it; the
+    check then asks the capabilities again, which builds a fresh backend that has no ref yet. That isn't a change.
+    """
+    provider = InMemoryProvider()
+
+    class ReadsAndRebuilds(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return ReadsAndRebuilds()
+
+    result = await Agent(TestModel(), capabilities=[provider.capability(), ReadsAndRebuilds()]).run('go')
+
+    assert result.workspace.ref == WorkspaceRef(provider=provider.name, id='env-1')
+
+
+async def test_for_run_returning_a_new_capability_keeps_a_retained_sandbox_backend() -> None:
+    """A capability that hands out the same backend each time isn't swapped when `for_run` attaches it."""
+    provider = InMemoryProvider()
+    backend = provider.backend(None)
+
+    class RetainsBackend(AbstractCapability[Any]):
+        def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+            return backend
+
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return RetainsBackend()
+
+    result = await Agent(TestModel(), capabilities=[RetainsBackend()]).run('go')
+
+    assert result.workspace.ref == WorkspaceRef(provider=provider.name, id='env-1')
+
+
+async def test_for_run_cannot_swap_a_sandbox_workspace_for_one_with_another_ref() -> None:
+    provider = InMemoryProvider()
+
+    class OtherRef(AbstractCapability[Any]):
+        def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+            return provider.backend(WorkspaceRef(provider=provider.name, id='env-2'))
+
+    class SwapsWorkspace(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return OtherRef()
+
+    with pytest.raises(UserError, match="A capability's `for_run` changed the workspace"):
+        await Agent(TestModel(), capabilities=[SwapsWorkspace(), provider.capability()]).run('go')
+
+
+async def test_for_run_cannot_swap_a_sandbox_workspace_for_another_one() -> None:
+    provider = InMemoryProvider()
+
+    class SwapsWorkspace(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return provider.capability(read_only=True)
+
+    with pytest.raises(UserError, match="A capability's `for_run` changed the workspace"):
+        await Agent(TestModel(), capabilities=[SwapsWorkspace(), provider.capability()]).run('go')
+
+
 async def test_failed_run_error_hook_exposes_workspace_ref_for_cleanup() -> None:
     backend = FakeWorkspace('failed-run')
     seen: list[WorkspaceRef | None] = []
@@ -2409,6 +2473,19 @@ async def test_a_move_to_another_case_replaces_that_file_where_case_matters() ->
     assert backend.files == {'/workspace/a.txt': b'A'}
 
 
+@pytest.mark.parametrize('wrapped', [False, True])
+async def test_a_directory_into_itself_in_another_case_is_refused(wrapped: bool) -> None:
+    """On a filesystem that ignores case, `SRC/inner` is inside `src`, so a composed move would remove the copy too."""
+    files = {'/workspace/src/a.txt': b'a'}
+    backend = _CaseFoldingWorkspace('case-folding', files.copy())
+    workspace = _OwnWritesWorkspace(Workspace(backend)) if wrapped else Workspace(backend)
+
+    for operation in (workspace.move, workspace.copy):
+        with pytest.raises(ValueError, match='onto or into itself'):
+            await operation('src', 'SRC/inner')
+        assert backend.files == files
+
+
 class _RefusesRemovingTheOldName(WrapperWorkspace):
     async def remove(self, path: str) -> None:
         if path == '/workspace/notes.txt':
@@ -2596,6 +2673,45 @@ async def test_a_copy_removes_its_partial_file_when_the_backends_move_fails() ->
         await Workspace(_MovingBackend(inner, fail=True)).copy('a.txt', 'b.txt')
 
     assert inner.files == {'/workspace/a.txt': b'a'}
+
+
+class _CopyingBackend(FilesystemOnlyWorkspaceBackend):
+    """A filesystem-only backend that can copy files but not move them."""
+
+    def __init__(self, inner: FakeWorkspace) -> None:
+        super().__init__(inner)
+        self.copies: list[tuple[str, str]] = []
+
+    async def copy(self, src: str, dst: str) -> None:
+        self.copies.append((src, dst))
+        await self.write_bytes(dst, await self.read_bytes(src))
+
+
+async def test_a_move_uses_the_backends_own_copy_when_it_cannot_move() -> None:
+    inner = FakeWorkspace('copying', {'/workspace/a.txt': b'a', '/workspace/dir/b.txt': b'b'})
+    backend = _CopyingBackend(inner)
+    workspace = Workspace(backend)
+
+    await workspace.move('a.txt', 'b.txt')
+
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/b.txt': b'a', '/workspace/dir/b.txt': b'b'}
+
+    # The same refusals as a native move run first, and nothing is copied or removed.
+    with pytest.raises(IsADirectoryError):
+        await workspace.move('b.txt', 'dir')
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/b.txt': b'a', '/workspace/dir/b.txt': b'b'}
+
+    # A case-only rename still goes through a temporary sibling, which is safe where case is ignored.
+    await workspace.move('b.txt', 'B.txt')
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/B.txt': b'a', '/workspace/dir/b.txt': b'b'}
+
+    # A wrapper that overrides a file method moves through its own file methods, not the backend's copy.
+    await _OwnWritesWorkspace(workspace).move('B.txt', 'c.txt')
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/c.txt': b'a', '/workspace/dir/b.txt': b'b'}
 
 
 async def test_a_plain_wrapper_uses_the_backends_own_move() -> None:

@@ -72,7 +72,7 @@ tools that work in whatever workspace the run has.
 `LocalWorkspace` runs the model's commands on your machine, as you. To run them somewhere isolated, swap
 it for a sandbox. Your tools, such as the `execute` tool above or `Coder` here, now run there:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs an E2B API key" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.e2b_sandbox import E2BSandbox
@@ -110,6 +110,7 @@ up](#cleaning-up) shows how to handle that.
 | [Render Sandbox](harness/render-sandbox.md) | A Render sandbox | Yes | A Render workspace with Sandboxes access |
 | [Sprites Sandbox](harness/sprites-sandbox.md) | A persistent Fly.io Sprite | Yes | A Sprites API token |
 | [boxd Sandbox](harness/boxd-sandbox.md) | A boxd cloud machine | Yes | A boxd account |
+| [Bedrock AgentCore Sandbox](harness/bedrock-agentcore-sandbox.md) | An Amazon Bedrock AgentCore Code Interpreter session | Yes | An AWS account with AgentCore access |
 | [SSH Workspace](harness/ssh-workspace.md) | Another machine, over your `ssh` client | Yes, on another host, but not sandboxed there: commands run as your SSH user | SSH access |
 | [Bubblewrapped Workspace](harness/bubblewrap-sandbox.md) | Wraps another workspace and runs its commands in Linux `bwrap` | Best effort, not a security boundary | Linux with `bwrap` on that host |
 
@@ -212,7 +213,8 @@ async def save_notes(ctx: RunContext, notes: str) -> str:
 directory. `dst` is the new path, not a directory to put `src` in:
 
 - A file at `dst` is replaced, and missing parent directories are created.
-- A directory at `dst` raises `IsADirectoryError`, so neither one deletes a directory.
+- A directory at `dst` raises `IsADirectoryError`, and a file at `dst` when `src` is a directory raises
+  `NotADirectoryError`, so neither one deletes a directory.
 - A missing `src` raises `FileNotFoundError`. Moving or copying the working directory or one of its parents, or a
   directory into itself, raises `ValueError`.
 
@@ -221,6 +223,8 @@ How atomic they are depends on the backend:
 - `LocalWorkspace` renames with `os.replace`, so a move within one filesystem is atomic. It copies next to
   `dst` and then renames the copy into place, so `dst` changes all at once. A symlink is moved or copied as
   a symlink.
+- A backend that can copy but not move moves by copying with its own copy and then removing `src`, so the move
+  isn't atomic.
 - Any other backend, including a sandbox, copies by reading and writing each file through its file operations,
   never by running a command. A move then copies and removes `src`, so it isn't atomic. File operations can't
   make a symlink, so a symlink is replaced by a copy of what it leads to, and a symlink to a directory inside a
@@ -521,7 +525,7 @@ nothing either.
 - Commands get only the variables Windows tools need to start, plus `env`.
 - A timeout or cancellation ends the processes a command started.
 
-```python {test="skip"}
+```python {test="skip - runs only on Windows"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import WindowsWorkspace
 

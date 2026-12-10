@@ -417,14 +417,20 @@ def _permitted(
     permissions: _RunPermissions[AgentDepsT],
     ctx: RunContext[AgentDepsT],
 ) -> _MountMode | None:
-    """`mode`, narrowed when any of `permissions` is in `read-only` mode or has ask/deny rules on file tools."""
+    """`mode`, narrowed when any of `permissions` asks before file writes or has ask/deny rules on file tools.
+
+    Writes ask in `read-only` mode, and outside `full` with `protected_paths`, which `pathlib` could change unasked.
+    """
     if mode is None:
         return None
     bound = (permissions,) if isinstance(permissions, Permissions) else permissions or ()
     if any(_rule_matches(permission, _READ_TOOLS) for permission in bound):
         return None
     if mode == 'read-write' and any(
-        permission.mode_for(ctx) == 'read-only' or _rule_matches(permission, _WRITING_TOOLS) for permission in bound
+        (held := permission.mode_for(ctx)) == 'read-only'
+        or (held != 'full' and bool(permission.protected_paths))
+        or _rule_matches(permission, _WRITING_TOOLS)
+        for permission in bound
     ):
         return 'read-only'
     return mode
