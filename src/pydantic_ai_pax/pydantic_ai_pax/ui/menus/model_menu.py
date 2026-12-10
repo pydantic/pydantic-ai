@@ -102,7 +102,7 @@ class ModelSettingsSource:
                     FieldRow(
                         key='model_id',
                         label='Provider model ID',
-                        description='The model ID sent to this provider, without the provider prefix. Saved settings follow the new ID.',
+                        description='The model ID sent to this provider, without the provider prefix. Saved settings follow the new ID. Unavailable during active turns, forks or tasks; labels and request settings remain editable.',
                         default=parse_model(self.model).name,
                     )
                 )

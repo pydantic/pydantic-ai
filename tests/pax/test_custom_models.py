@@ -135,6 +135,13 @@ def test_edit_label_and_provider_id_preserves_preferences_and_references(tmp_pat
         'future_field': {'value': 3},
     }
     context.store.save_model_settings(old, saved)
+    other_applied: list[str] = []
+    other = CommandContext(
+        settings=context.settings,
+        store=context.store,
+        apply_setting=lambda key, settings: other_applied.append(key),
+    )
+    context.model_contexts = lambda: [other]
     source = ModelSettingsSource(context.store, old, rename_model=context.rename_model)
     rows = {row.key: row for row in source.rows()}
     source.apply(rows['display_name'], 'Work')
@@ -159,7 +166,9 @@ def test_edit_label_and_provider_id_preserves_preferences_and_references(tmp_pat
     assert reopened.model_settings(new)['future_field'] == {'value': 3}
     source.reset(rows['display_name'])
     assert model_label(reopened, new) == new
-    assert set(applied) == {'model', 'models.chains', 'sessions.naming_model'}
+    assert other.settings.model == other.settings.session_namer_model == new
+    assert other.settings.chains == {'team': [new, 'openai:backup']}
+    assert set(applied) == set(other_applied) == {'model', 'models.chains', 'sessions.naming_model'}
 
 
 @pytest.mark.parametrize('occupied', ['entry', 'settings'])
@@ -186,15 +195,28 @@ def test_model_id_collision_never_overwrites(tmp_path: Path, occupied: str) -> N
 
 
 def test_in_flight_provider_id_change_is_refused(tmp_path: Path) -> None:
-    context, _ = make_context(tmp_path)
+    context, applied = make_context(tmp_path)
     context.set_setting(['model', 'openai:old'])
-    context.identity_busy = lambda: True
+    context.set_setting(['run.decision_model', 'system-one:old'])
+    context.set_setting(['sessions.naming_model', 'openai:old'])
+    context.store.save_model_settings('openai:old', {'max_tokens': 5, 'future_field': 7})
+    context.store.save_chain(name='team', models=['openai:old', 'openai:backup'])
     source = ModelSettingsSource(context.store, 'openai:old', rename_model=context.rename_model)
     rows = {row.key: row for row in source.rows()}
+    context.identity_busy = lambda: True
+    settings_before = context.settings
+    applied_before = applied.copy()
+    with closing(sqlite3.connect(context.store.path)) as database:
+        database_before = tuple(database.iterdump())
     assert 'all active turns, forks and tasks finish' in source.apply(rows['model_id'], 'new')
+    with closing(sqlite3.connect(context.store.path)) as database:
+        assert tuple(database.iterdump()) == database_before
+    assert context.settings == settings_before
+    assert applied == applied_before
     assert context.settings.model == source.model == 'openai:old'
-    source.apply(rows['display_name'], 'Work')
-    assert model_label(context.store, 'openai:old') == 'Work (openai:old)'
+    assert source.apply(rows['display_name'], 'Work').startswith('Saved display label')
+    assert source.apply(rows['max_tokens'], '11').startswith('Saved max_tokens')
+    assert context.store.model_settings('openai:old') == {'max_tokens': 11, 'future_field': 7, 'display_name': 'Work'}
 
 
 async def test_terminal_custom_model_opens_settings_then_selects_edited_id(
@@ -473,14 +495,25 @@ def test_plugin_pin_detection_preserves_unrelated_and_retired_fields(plugin_id: 
 
 
 def test_identity_change_rechecks_activity_before_commit(tmp_path: Path) -> None:
-    context, _ = make_context(tmp_path)
+    context, applied = make_context(tmp_path)
     context.set_setting(['model', 'openai:old'])
+    context.set_setting(['run.decision_model', 'system-one:old'])
+    context.set_setting(['sessions.naming_model', 'openai:old'])
+    context.set_setting(['models.chains', '{"configured": ["openai:old", "openai:backup"]}'])
     context.store.save_model_settings('openai:old', {'display_name': 'Work', 'future_field': 7})
     context.store.save_chain(name='team', models=['openai:old', 'openai:backup'])
+    settings_before = context.settings
+    applied_before = applied.copy()
+    with closing(sqlite3.connect(context.store.path)) as database:
+        database_before = tuple(database.iterdump())
     checks = iter([False, True])
     context.identity_busy = lambda: next(checks)
     with pytest.raises(ValueError, match='all active turns, forks and tasks finish'):
         context.rename_model('openai:old', 'openai:new')
+    with closing(sqlite3.connect(context.store.path)) as database:
+        assert tuple(database.iterdump()) == database_before
+    assert context.settings == settings_before
+    assert applied == applied_before
     assert context.settings.model == context.store.load().model == 'openai:old'
     assert context.store.model_settings('openai:old') == {'display_name': 'Work', 'future_field': 7}
     assert context.store.model_settings('openai:new') == {}
@@ -587,11 +620,18 @@ async def test_pooled_fallback_chain_blocks_a_member_identity_edit(tmp_path: Pat
     turn = asyncio.create_task(shell.run_turn(TurnStart(text='block'), headless=True))
     try:
         await model.started.wait()
+        assert shell.turning
         with pytest.raises(ValueError, match='all active turns, forks and tasks finish'):
             context.rename_model('claude-code@side:deployment', 'claude-code@side:new')
         assert context.store.model_settings('claude-code@side:deployment') == {'max_tokens': 5}
         assert 'claude-code@side:new' not in context.store.models()
         assert context.store.chains() == {'team': ['claude-code@*:deployment', 'test']}
+        source = ModelSettingsSource(context.store, 'claude-code@side:deployment', rename_model=context.rename_model)
+        rows = {row.key: row for row in source.rows()}
+        assert source.apply(rows['display_name'], 'Work').startswith('Saved display label')
+        assert source.apply(rows['max_tokens'], '11').startswith('Saved max_tokens')
+        assert context.store.model_settings('claude-code@side:deployment') == {'max_tokens': 11, 'display_name': 'Work'}
+        assert shell.turning
     finally:
         model.release.set()
         await turn

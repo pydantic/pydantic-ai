@@ -978,8 +978,10 @@ without overwriting it. An edit that would introduce an inherited endpoint or AP
 saved is refused; set explicit connection settings first. An edit that changes another saved or live
 model's inherited connection settings is also refused; give that dependent model explicit endpoint
 and API-key references first. Provider-ID edits wait until every live turn, fork and delegated task
-in this Pax finishes; request settings and labels remain editable. Project files and historical
-messages keep their original IDs. Pax names project files that still pin the old ID, so you can
+in this Pax process finishes. Only provider-ID edits are unavailable; labels and request
+settings remain editable. Pax checks activity again before the rename transaction commits.
+If work has started, the rename is refused without changing saved data or live model
+selections. Project files and historical messages keep their original IDs. Pax names project files that still pin the old ID, so you can
 update them before restarting. Explicit plugin pins in `coder.delegate_models[*].model` or
 `compaction.summarization_model` refuse an ID change before saving anything. Update those plugin
 settings first; project plugin pins require `/reload` too. Pax checks these reference fields under
