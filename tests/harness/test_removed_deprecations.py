@@ -1,4 +1,7 @@
-"""The compatibility shims deprecated during 0.x are gone in 1.0 (#12997)."""
+"""The compatibility shims deprecated during 0.x are gone in 1.0 (#12997).
+
+Not VCR tests: they check removed imports, attributes and constructor signatures, so no model request is made.
+"""
 
 from __future__ import annotations
 
