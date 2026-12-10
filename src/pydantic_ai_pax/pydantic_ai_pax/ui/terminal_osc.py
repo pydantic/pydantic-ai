@@ -3,23 +3,38 @@
 import os
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import IntEnum
 
 from rich.console import Console
 
 _CONTROL = re.compile(r'[\x00-\x1f\x7f-\x9f]')
 _DIGITS = re.compile(r'\d+')
+_LEADING_DIGIT = re.compile(r'[0-9]')
 _TERM_FEATURE = re.compile(r'[A-Z][a-z0-9]*')
 # Kitty is left to explicit `progress='on'`: older versions show notifications or ignore it, and it exports no version.
 _PROGRESS_TERMINALS = frozenset({'ghostty', 'wezterm', 'vscode', 'mintty', 'warpterminal'})
 _ITERM_NAMES = frozenset({'iterm.app', 'iterm2'})
 _ITERM_MIN_VERSION = (3, 6, 6)
+_TITLE_STACK_TERMINALS = frozenset({'ghostty', 'wezterm', 'iterm.app', 'iterm2', 'vscode', 'kitty'})
 
+# Title-stack support (XTWINOPS CSI 22;0t / CSI 23;0t):
+# - Supported: xterm (XTERM_VERSION), iTerm2, WezTerm, Kitty, Ghostty, VS Code/xterm.js, Windows Terminal, VTE 0.56+.
+# - Not supported: Apple Terminal (ignores CSI 22/23t, leaving the OSC 0 title until the shell prompt overwrites it)
+#   and tmux (manages its own pane title `#T` rather than pushing/popping the outer terminal's stack).
 SAVE_TITLE = '\x1b[22;0t'
 """Push the terminal's current window/tab title onto its title stack."""
 RESTORE_TITLE = '\x1b[23;0t'
 """Pop the terminal's previous window/tab title from its title stack."""
 _TMUX_PREFIX = '\x1bPtmux;'
+
+
+@dataclass
+class TerminalTitleState:
+    """OSC 0 title-stack ownership for one terminal, shared across the live sessions it shows."""
+
+    saved: bool = False
+    last: str | None = None
 
 
 def _scan_osc(data: str, start: int) -> tuple[bool, int] | None:
@@ -148,8 +163,8 @@ def tmux_passthrough(sequence: str) -> str:
 def osc_notification(text: str, *, env: Mapping[str, str] | None = None) -> str:
     """Format an OSC 9 terminal notification, wrapped in tmux passthrough inside tmux."""
     body = sanitize_osc_text(text, limit=200)
-    # A payload starting with `4;` would be parsed by ConEmu-compatible terminals as OSC 9;4 progress.
-    if body.startswith('4;'):
+    # ConEmu OSC 9 subcommands start with a digit (`4;...`, `7;...`, etc.); prefix any numeric-leading body.
+    if _LEADING_DIGIT.match(body):
         body = f'Pax: {body}'
     sequence = f'\x1b]9;{body}\x07'
     environ = os.environ if env is None else env
@@ -220,3 +235,26 @@ def supports_osc_progress(env: Mapping[str, str] | None = None) -> bool:
     if environ.get('WEZTERM_EXECUTABLE') or environ.get('WT_SESSION') or environ.get('ConEmuANSI') == 'ON':
         return True
     return _parse_int(environ.get('VTE_VERSION')) >= 7900 or _parse_int(environ.get('KONSOLE_VERSION')) >= 260400
+
+
+def supports_osc_title_stack(env: Mapping[str, str] | None = None) -> bool:
+    """Whether the terminal in `env` is known to honour `CSI 22;0t`/`23;0t` so OSC 0 titles restore cleanly on exit."""
+    environ = os.environ if env is None else env
+    if environ.get('TERM') in ('dumb', 'unknown') or environ.get('TMUX'):
+        return False
+    term_program = environ.get('TERM_PROGRAM', '').lower()
+    if term_program == 'apple_terminal':
+        return False
+    if term_program in _TITLE_STACK_TERMINALS or environ.get('LC_TERMINAL', '').lower() in _TITLE_STACK_TERMINALS:
+        return True
+    if environ.get('TERM') in ('xterm-ghostty', 'xterm-kitty'):
+        return True
+    if (
+        environ.get('GHOSTTY_RESOURCES_DIR')
+        or environ.get('KITTY_WINDOW_ID')
+        or environ.get('WEZTERM_EXECUTABLE')
+        or environ.get('WT_SESSION')
+        or environ.get('XTERM_VERSION')
+    ):
+        return True
+    return _parse_int(environ.get('VTE_VERSION')) >= 5600

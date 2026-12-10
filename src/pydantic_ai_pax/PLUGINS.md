@@ -596,8 +596,9 @@ writes terminal-emulator status escape sequences to `host.console.file`:
 [OSC 7501](https://control-codes.page/proposals/osc-7501/) Program Status reports,
 OSC 0 tab/window titles, and OSC 9;4 tab progress bars. It registers no tools or
 instructions and exposes `TerminalStatusSettings` (`status: bool = True`,
-`title: bool = True`, `progress: Literal['auto', 'on', 'off'] = 'auto'`, tagged
-with `terminal-status-osc` in `SUPPORTED_FEATURES`) through `/plugins configure terminal_status`.
+`title: Literal['auto', 'on', 'off'] = 'auto'`,
+`progress: Literal['auto', 'on', 'off'] = 'auto'`, tagged with
+`terminal-status-osc` in `SUPPORTED_FEATURES`) through `/plugins configure terminal_status`.
 
 It observes `session_start`, `conversation_changed`, `turn_start`, `turn_end`,
 and `session_end`, and contributes one capability that wraps each run and observes
@@ -614,8 +615,13 @@ is open.
   after the last running turn ends, and `clear` on `session_end`.
 - **OSC 0 (`title`)**: saves the shell's title (`CSI 22;0t`) before setting the
   tab title to the active plan step (while a turn runs) or the conversation title,
-  and restores it (`CSI 23;0t`) when cleared or on `session_end`. Sent unwrapped
-  inside tmux.
+  and restores it (`CSI 23;0t`) when cleared or on `session_end`. In `auto` mode
+  it is sent only to terminals known to honour the title stack (Ghostty, WezTerm,
+  iTerm2, Kitty, VS Code/xterm.js, Windows Terminal, VTE 0.56+, xterm). Under
+  `title='on'` on terminals that ignore `CSI 22;0t`/`23;0t` (such as Apple
+  Terminal), inside tmux with `set-titles on`, or if Pax is killed before
+  `on_session_end`, the last title stays on the tab until the shell prompt next
+  sets one. Sent unwrapped inside tmux.
 - **OSC 9;4 (`progress`)**: sends `4;4` (paused) while blocked, `4;1;<pct>` from
   completed non-cancelled plan steps or `4;3` (indeterminate) while working,
   `4;2;100` (error) after a failed turn, and `4;0` (clear) when idle, completed,
@@ -629,8 +635,14 @@ with the run.
 Reports need a terminal console (`terminal_writable`), not a local desktop, so
 SSH sessions and containers send them. Headless runs, redirected output
 (including under `FORCE_COLOR`), `TERM=dumb`, and legacy Windows consoles get
-none. A live session the terminal does not show writes nothing; when the terminal
-switches to it, it reports its current status, progress, and title.
+none. tmux and screen drop OSC sequences they do not know: OSC 7501 is sent
+unwrapped and does not reach the outer terminal through tmux or screen, while
+OSC 9;4 (and OSC 9 in `notifications`) wrap in tmux DCS passthrough, which
+requires `allow-passthrough on` in tmux (tmux 3.7+ also forwards raw OSC 9;4
+for the active pane). A live session the terminal does not show writes nothing;
+when the terminal switches to it, it reports its current status, progress, and
+title (restoring any previous session's title if the newly shown session is
+untitled).
 
 `/plugins disable terminal_status` persists an off override, and
 `/plugins remove terminal_status` restores the built-in default. Disabling it

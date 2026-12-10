@@ -4587,10 +4587,15 @@ session's state to the terminal through three OSC channels:
   `idle` at start, `working` while a turn or `/fork` runs, `blocked` with
   `kind=permission`, `question`, or `auth` while waiting on you, `done`/`error`
   when the last running turn finishes (or `idle` when cancelled), and `clear` on exit.
-- **OSC 0 tab title** (`title`, on by default): sets the tab title to the
+- **OSC 0 tab title** (`title`, `auto` by default): sets the tab title to the
   active plan step while a turn runs, else the conversation title, saving the
-  shell's title first and restoring it on `/new` or exit. Sent unwrapped inside
-  tmux so tmux relays it with `set-titles on`.
+  shell's title first and restoring it on `/new` or exit. In `auto` mode it is
+  sent only to terminals known to honour the `CSI 22;0t`/`23;0t` title stack
+  (Ghostty, WezTerm, iTerm2, Kitty, VS Code/xterm.js, Windows Terminal,
+  VTE 0.56+, xterm). Sent unwrapped inside tmux (`title='on'`), where tmux
+  relays it with `set-titles on`; on terminals without title-stack support or if
+  Pax is killed before exit, the last title stays until the shell prompt next
+  sets one.
 - **OSC 9;4 tab progress** (`progress`, `auto` by default): indeterminate while
   working, percentage progress from completed plan steps when `planning` is
   active, paused while blocked on user input, error on failure, and cleared on
@@ -4601,11 +4606,15 @@ session's state to the terminal through three OSC channels:
 
 All reports travel through the PTY, so they work over SSH and in containers.
 Headless runs, redirected output, `TERM=dumb`, and legacy Windows consoles get
-none. With several live sessions, only the one the terminal shows reports, and a
-session reports its current state and title when the terminal switches to it.
-Use `/plugins configure terminal_status` to toggle `status`, `title`, or
-`progress` (`auto`, `on`, or `off`, e.g. `on` for Kitty 0.47+), or
-`/plugins disable terminal_status` to turn them all off. See
+none. tmux and screen drop OSC sequences they do not know: OSC 7501 is sent
+unwrapped and does not reach the outer terminal through tmux or screen, while
+OSC 9;4 (and OSC 9 in `notifications`) use tmux DCS passthrough, which needs
+`allow-passthrough on` in tmux. With several live sessions, only the one the
+terminal shows reports, and a session reports its current state and title when
+the terminal switches to it.
+Use `/plugins configure terminal_status` to toggle `status`, `title` (`auto`,
+`on`, or `off`), or `progress` (`auto`, `on`, or `off`, e.g. `on` for
+Kitty 0.47+), or `/plugins disable terminal_status` to turn them all off. See
 [the plugin guide](../PLUGINS.md#terminal-status) for details.
 
 ### Herdr integration

@@ -644,3 +644,16 @@ def test_transcript_drops_tmux_passthrough_and_title_stack_controls() -> None:
     buffer = TranscriptBuffer()
     buffer.write('hello \x1bPtmux;\x1b\x1b]9;Task finished.\x07\x1b\\\x1b[22;0t\x1b]0;Tab\x07\x1b[23;0tworld\n')
     assert [Text.from_ansi(row).plain for row in buffer.frame(width=80, height=5).rows] == ['hello world', '']
+
+
+def test_transcript_split_tmux_passthrough_preserves_following_text() -> None:
+    buffer = TranscriptBuffer()
+    buffer.write('before \x1bPtmux;\x1b\x1b]9;Task finished.\x07')
+    buffer.write('\x1b\\after\n')
+    assert [Text.from_ansi(row).plain for row in buffer.frame(width=80, height=5).rows] == ['before after', '']
+
+    block = _block(buffer)
+    block.write('part \x1bPtmux;\x1b\x1b]9;4;3\x07')
+    block.write('\x1b\\done\n')
+    block.freeze()
+    assert [Text.from_ansi(row).plain for row in buffer.rows(1, width=80)] == ['part done']

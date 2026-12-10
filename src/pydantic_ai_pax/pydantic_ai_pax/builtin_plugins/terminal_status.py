@@ -4,7 +4,6 @@ import base64
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
-from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, ConfigDict, Field
 from rich.console import Console
@@ -37,16 +36,16 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handled_session
 from pydantic_ai_pax.plugins.sign_in import SIGNING_IN
-from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
-from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptOutput
 from pydantic_ai_pax.ui.terminal_osc import (
     RESTORE_TITLE,
     SAVE_TITLE,
     ProgressState,
+    TerminalTitleState,
     osc_progress,
     osc_title,
     sanitize_osc_text,
     supports_osc_progress,
+    supports_osc_title_stack,
     terminal_writable,
     write_terminal_osc,
 )
@@ -54,7 +53,7 @@ from pydantic_ai_pax.ui.terminal_osc import (
 OSC_SETTINGS_FEATURE = 'terminal-status-osc'
 """Tags `terminal_status` settings so older builds using `NoSettings` drop them and keep defaults."""
 
-ProgressMode = Literal['auto', 'on', 'off']
+OscMode = Literal['auto', 'on', 'off']
 _ProgramState = Literal['idle', 'working', 'blocked', 'done', 'error', 'clear']
 
 
@@ -66,11 +65,11 @@ class TerminalStatusSettings(BaseModel):
         default=True,
         description='Send OSC 7501 Program Status reports for terminals such as cmux.',
     )
-    title: bool = Field(
-        default=True,
-        description='Update the terminal tab title with OSC 0 from the conversation title or active plan step.',
+    title: OscMode = Field(
+        default='auto',
+        description='Update the terminal tab title with OSC 0: auto (title-stack terminals only), on (always), or off.',
     )
-    progress: ProgressMode = Field(
+    progress: OscMode = Field(
         default='auto',
         description='Send OSC 9;4 tab progress: auto (known terminals only), on (always), or off.',
     )
@@ -87,9 +86,9 @@ _SETTINGS_ROWS: tuple[FieldRow, ...] = (
     FieldRow(
         key='title',
         label='Tab title',
-        description='Update the terminal tab title with OSC 0 from the conversation title or active plan step.',
-        default='true',
-        choices=('true', 'false'),
+        description='Update the terminal tab title with OSC 0: auto (title-stack terminals only), on (always), or off.',
+        default='auto',
+        choices=('auto', 'on', 'off'),
     ),
     FieldRow(
         key='progress',
@@ -141,29 +140,6 @@ def _plan_progress_percent(items: Sequence[PlanItem]) -> int | None:
 
 
 @dataclass
-class _TitleState:
-    """OSC 0 title-stack ownership for one underlying terminal output stream, shared across live sessions."""
-
-    saved: bool = False
-    last: str | None = None
-
-
-_TERMINAL_TITLES: WeakKeyDictionary[object, _TitleState] = WeakKeyDictionary()
-
-
-def _title_state(console: Console) -> _TitleState:
-    """Return the shared title state for `console`'s underlying terminal stream."""
-    stream: object = console.file
-    while isinstance(stream, PromptSurface | TranscriptOutput):
-        stream = stream.output
-    state = _TERMINAL_TITLES.get(stream)
-    if state is None:
-        state = _TitleState()
-        _TERMINAL_TITLES[stream] = state
-    return state
-
-
-@dataclass
 class _Status:
     """The session's open turns, user waits, plan state, and title, and the OSC reports they add up to."""
 
@@ -185,6 +161,13 @@ class _Status:
     at_rest: str = _IDLE
     """What OSC 7501 reports once no turn is open: `idle`, or how the last turn ended."""
     last_outcome: TurnOutcome | None = None
+    title: TerminalTitleState = field(default_factory=TerminalTitleState)
+    """Fallback title state when running outside a `Terminal` (such as standalone plugin hosts)."""
+
+    def _title_state(self) -> TerminalTitleState:
+        if self.live is not None and (shared := self.live.title_state) is not None:
+            return shared
+        return self.title
 
     def session_changed(self) -> None:
         """Report when a sign-in wait opens or closes, or the terminal starts showing the session."""
@@ -210,6 +193,10 @@ class _Status:
         mode = self.settings.progress
         return mode == 'on' or (mode == 'auto' and supports_osc_progress())
 
+    def _title_enabled(self) -> bool:
+        mode = self.settings.title
+        return mode == 'on' or (mode == 'auto' and supports_osc_title_stack())
+
     def _progress_state(self) -> tuple[ProgressState, int | None]:
         if any(self.approvals.values()) or any(self.questions.values()) or self.signing_in:
             return ProgressState.PAUSED, None
@@ -228,7 +215,7 @@ class _Status:
                     return item.active_form or item.content
         return self.conversation_title
 
-    def _title_sequence(self, state: _TitleState, *, force: bool) -> tuple[str, bool, str | None]:
+    def _title_sequence(self, state: TerminalTitleState, *, force: bool) -> tuple[str, bool, str | None]:
         desired = self._desired_title()
         clean = sanitize_osc_text(desired, limit=120) if desired else ''
         if clean:
@@ -248,10 +235,10 @@ class _Status:
             parts.append(self._osc7501())
         if include_progress and self._progress_enabled():
             parts.append(osc_progress(*self._progress_state()))
-        state = _title_state(self.console)
+        state = self._title_state()
         title_seq = ''
         next_saved, next_title = state.saved, state.last
-        if self.settings.title:
+        if self._title_enabled():
             title_seq, next_saved, next_title = self._title_sequence(state, force=force_title)
             if title_seq:
                 parts.append(title_seq)
@@ -261,13 +248,13 @@ class _Status:
     def clear(self) -> None:
         if not terminal_writable(self.console):
             return
-        state = _title_state(self.console)
+        state = self._title_state()
         parts: list[str] = []
         if self.settings.status:
             parts.append(_status_report('clear'))
         if self._progress_enabled():
             parts.append(osc_progress(ProgressState.CLEAR))
-        restored = self.settings.title and state.saved
+        restored = self._title_enabled() and state.saved
         if restored:
             parts.append(RESTORE_TITLE)
         if parts and write_terminal_osc(self.console, ''.join(parts)) and restored:

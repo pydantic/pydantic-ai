@@ -44,7 +44,7 @@ def replay_osc(match: re.Match[str]) -> str:
 def _strip_terminal_controls(text: str) -> str:
     """Drop terminal-only DCS/CSI/OSC controls while keeping safe OSC 8 hyperlinks."""
     _, content, tail = scan_terminal_controls(text)
-    return _OSC.sub(replay_osc, content + tail)
+    return _OSC.sub(replay_osc, content) + tail
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -41,8 +41,12 @@ from pydantic_ai_pax.plugins.process_plugins import handling
 from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
 from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
-from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
-from pydantic_ai_pax.ui.terminal_osc import osc_notification, supports_osc_progress, write_terminal_osc
+from pydantic_ai_pax.ui.terminal_osc import (
+    osc_notification,
+    supports_osc_progress,
+    supports_osc_title_stack,
+    write_terminal_osc,
+)
 from tests.pax.dialog_script import Finish, ScriptedDialogs
 from tests.pax.test_speculative_mode import streamed
 
@@ -83,6 +87,8 @@ def _terminal_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         'ConEmuANSI',
         'VTE_VERSION',
         'KONSOLE_VERSION',
+        'KITTY_WINDOW_ID',
+        'XTERM_VERSION',
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -441,13 +447,58 @@ async def test_progress_follows_plan_steps_and_titles(monkeypatch: pytest.Monkey
     assert reports(output) == [IDLE, WORKING, DONE]
 
 
+@pytest.mark.parametrize(
+    ('env', 'supported'),
+    [
+        ({'TERM': 'xterm-ghostty'}, True),
+        ({'GHOSTTY_RESOURCES_DIR': '/usr/share/ghostty'}, True),
+        ({'TERM_PROGRAM': 'ghostty'}, True),
+        ({'TERM_PROGRAM': 'WezTerm'}, True),
+        ({'WEZTERM_EXECUTABLE': '/usr/bin/wezterm'}, True),
+        ({'TERM_PROGRAM': 'iTerm.app'}, True),
+        ({'LC_TERMINAL': 'iTerm2'}, True),
+        ({'TERM': 'xterm-kitty'}, True),
+        ({'KITTY_WINDOW_ID': '1'}, True),
+        ({'TERM_PROGRAM': 'kitty'}, True),
+        ({'TERM_PROGRAM': 'vscode'}, True),
+        ({'WT_SESSION': 'abc'}, True),
+        ({'VTE_VERSION': '5600'}, True),
+        ({'VTE_VERSION': '5500'}, False),
+        ({'XTERM_VERSION': 'XTerm(388)'}, True),
+        ({'TERM_PROGRAM': 'Apple_Terminal'}, False),
+        ({'TERM': 'xterm-ghostty', 'TMUX': '/tmp/tmux-1000/default,123,0'}, False),
+        ({'TERM': 'xterm-256color'}, False),
+        ({'TERM': 'dumb', 'GHOSTTY_RESOURCES_DIR': '/usr/share/ghostty'}, False),
+    ],
+)
+async def test_title_stack_terminal_detection(
+    env: dict[str, str], supported: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert supports_osc_title_stack() is supported
+    output = _Tty()
+    conversation = Transcript(title='Session title')
+    plugin = load_plugin(
+        TerminalStatusPlugin,
+        PluginHost(name='terminal_status', console=Console(file=output), conversation=conversation, settings={}),
+    )
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
+    assert titles(output) == (['Session title'] if supported else [])
+
+
 async def test_osc0_title_save_restore_and_sanitization(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('TMUX', '/tmp/tmux-1000/default,123,0')
     output = _Tty()
     conversation = Transcript()
     plugin = load_plugin(
         TerminalStatusPlugin,
-        PluginHost(name='terminal_status', console=Console(file=output), conversation=conversation, settings={}),
+        PluginHost(
+            name='terminal_status',
+            console=Console(file=output),
+            conversation=conversation,
+            settings={'title': 'on'},
+        ),
     )
     await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
     # Untitled session emits no OSC 0 and saves no title.
@@ -493,7 +544,7 @@ async def test_settings_toggle_status_title_and_progress(
             name='terminal_status',
             console=Console(file=output),
             conversation=conversation,
-            settings={'status': False, 'title': False, 'progress': progress},
+            settings={'status': False, 'title': 'off', 'progress': progress},
         ),
     )
     await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
@@ -551,7 +602,7 @@ async def test_progress_pauses_while_blocked_and_ignores_other_conversation_plan
     assert '1;50' not in progresses(output)
     assert 'Child running' not in titles(output)
 
-    # All-cancelled plan steps leave progress indeterminate and clear plan state on conversation switch.
+    # All-cancelled plan steps leave progress indeterminate.
     def cancelled_plan(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) > 1:
             return ModelResponse(parts=[TextPart('done')])
@@ -566,7 +617,27 @@ async def test_progress_pauses_while_blocked_and_ignores_other_conversation_plan
     )
     await main_cancelled.run('prompt', conversation_id=conversation.conversation_id)
     assert progresses(output)[-1] == '3'
+
+    # Leaving a completed + in_progress plan active, then switching conversations clears plan progress and title.
+    def active_plan(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        items = [
+            {'id': 'a', 'content': 'Done step', 'status': 'completed'},
+            {'id': 'b', 'content': 'Active step', 'active_form': 'Working on old plan', 'status': 'in_progress'},
+        ]
+        return ModelResponse(parts=[ToolCallPart('write_plan', {'items': items})])
+
+    main_active = Agent(
+        streamed(active_plan),
+        deps_type=type(None),
+        capabilities=[Planning[None](store=InMemoryPlanStore()), *plugin.capabilities],
+    )
+    await main_active.run('prompt', conversation_id=conversation.conversation_id)
+    assert progresses(output)[-1] == '1;50'
+    assert titles(output)[-1] == 'Working on old plan'
     await plugin.dispatch(ConversationChanged(conversation_id='switched-conv', title='Switched'))
+    assert progresses(output)[-1] == '3'
     assert titles(output)[-1] == 'Switched'
     await plugin.dispatch(TurnEnd(text='prompt', outcome='cancelled'))
     assert progresses(output)[-1] == '0'
@@ -594,14 +665,27 @@ async def test_shown_again_reemits_title_and_progress(tmp_path: Path, monkeypatc
     await shell.loader.close('exit')
 
 
-async def test_switching_from_titled_to_untitled_session_restores_title(tmp_path: Path) -> None:
-    """Shared terminal title state restores the shell title when switching from a titled session to an untitled one."""
+async def test_switching_from_titled_to_untitled_session_restores_title(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`Terminal.title` restores the shell title when switching from a titled session to an untitled one."""
+    monkeypatch.setenv('TERM', 'xterm-ghostty')
     output = _Tty()
-    surface = PromptSurface(output=output, size=lambda: (80, 24))
-    console_a = Console(file=surface)
-    console_b = Console(file=io.StringIO())
-    shell_a = status_shell(tmp_path / 'a', console_a)
-    shell_b = status_shell(tmp_path / 'b', console_b)
+    shell_a = status_shell(tmp_path, Console(file=output))
+    assert shell_a.terminal is not None
+    terminal = shell_a.terminal
+    shell_b = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        settings=None,
+        project=ProjectSettings(),
+        console=terminal.session_console(),
+        store=None,
+        builtin_plugins=(),
+        process=shell_a.process,
+    )
     await shell_a.loader.load_all()
     await shell_b.loader.load_all()
 
@@ -610,25 +694,19 @@ async def test_switching_from_titled_to_untitled_session_restores_title(tmp_path
     assert titles(output) == ['Alpha']
 
     # Terminal switches from titled session A to untitled session B: restore the shell's title.
-    console_b.file, console_a.file = console_a.file, io.StringIO()
-    shell_a.loader.live_session.changed()
-    shell_b.loader.live_session.changed()
+    terminal.attach(shell_b)
     assert output.getvalue().count('\x1b[23;0t') == 1
 
     # Naming session B saves once; switching back to titled session A replaces it without a duplicate save.
     await shell_b.loader.fire(ConversationChanged(conversation_id=shell_b.session.conversation_id, title='Beta'))
     assert output.getvalue().count('\x1b[22;0t') == 2
-    console_a.file, console_b.file = console_b.file, io.StringIO()
-    shell_b.loader.live_session.changed()
-    shell_a.loader.live_session.changed()
+    terminal.attach(shell_a)
     assert output.getvalue().count('\x1b[22;0t') == 2
     assert titles(output) == ['Alpha', 'Beta', 'Alpha']
 
     # Closing hidden session B does not restore session A's shown title; closing session A does.
     await shell_b.loader.close('exit')
     assert output.getvalue().count('\x1b[23;0t') == 1
-    # Unwrapping back to raw `output` shares the same terminal title state.
-    console_a.file = output
     await shell_a.loader.close('exit')
     assert output.getvalue().count('\x1b[23;0t') == 2
 
@@ -680,6 +758,7 @@ async def test_settings_menu_and_osc_helper_guards() -> None:
     assert menu is not None
     assert [row.key for row in menu.source.rows()] == ['status', 'title', 'progress']
     assert osc_notification('4;3 fake progress', env={}) == '\x1b]9;Pax: 4;3 fake progress\x07'
+    assert osc_notification('7;"calc.exe"', env={}) == '\x1b]9;Pax: 7;"calc.exe"\x07'
 
     class BrokenTty(_Tty):
         def write(self, s: str) -> int:
