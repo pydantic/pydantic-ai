@@ -427,7 +427,12 @@ def create_shell(
     session.model_chosen = 'model' in settings.model_fields_set
     session.tool_retries = settings.tool_retries
     session.instructions = settings.instructions
-    models = ModelResolver(console=console, store=store, codex_providers=process.codex_providers)
+    models = ModelResolver(
+        console=console,
+        store=store,
+        codex_providers=process.codex_providers,
+        hold_codex_provider=process.hold_codex_provider,
+    )
     session.resolve_model = models.resolve
     session.expand_model = models.expand
     session.saved_context_window = partial(saved_context_window, store)

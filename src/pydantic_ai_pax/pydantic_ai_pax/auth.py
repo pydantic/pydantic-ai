@@ -3,7 +3,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
-from typing import Self
 from urllib.parse import parse_qs, urlparse
 
 import anyio
@@ -15,6 +14,7 @@ from rich.text import Text
 from termflow.tui import MenuBuilder, MenuItem
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.models import Model
 from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.providers.openai_codex import (
     OpenAICodexCredentials,
@@ -126,7 +126,8 @@ async def _add_subscription_models(
 async def _add_codex_models(store: SettingsStore, *, codex: 'CodexAuth', profile: str | None) -> str:
     """Save every model a Codex login can use, or the built-in list when its catalog cannot be read."""
     try:
-        names = await codex_models.discover(codex.account_provider(account(CODEX, profile)))
+        provider = await codex.hold_provider(codex.account_provider(account(CODEX, profile)))
+        names = await codex_models.discover(provider)
         models = [with_profile(f'{CODEX}:{name}', profile) for name in names]
         added = f'Added {len(models)} Codex models.'
     except UserError as exc:
@@ -273,16 +274,6 @@ class CodexCredentials(OpenAICodexCredentialSource):
         )
 
 
-class _SharedCodexModel(OpenAICodexModel):
-    """Never entered or closed by a turn: its provider is the process's, shared by every session and usage check."""
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(self, *args: object) -> None:
-        return None
-
-
 class CodexAuth:
     """One session's Codex login command, over the native Codex provider cached per profile."""
 
@@ -293,16 +284,19 @@ class CodexAuth:
         read_line: ReadLine | None = None,
         login_timeout: float = 300,
         providers: dict[str, OpenAICodexProvider] | None = None,
+        hold: Callable[[OpenAICodexProvider], Awaitable[OpenAICodexProvider]] | None = None,
     ) -> None:
         """Defer all credential access until login or a Codex request; `read_line` defaults to one under `console`.
 
-        `providers` is the cache the process's sessions share, so each account refreshes its tokens once.
+        `providers` is the cache the process's sessions share, so each account refreshes its tokens once;
+        `hold` keeps one entry on each provider until the process closes.
         """
         self.console = console
         self.read_line = read_line or partial(line_input.read_line, console=console, hidden=True)
         self.login_timeout = login_timeout
         self.source = CodexCredentials()
         self._providers: dict[str, OpenAICodexProvider] = {} if providers is None else providers
+        self._hold = hold
 
     @property
     def provider(self) -> OpenAICodexProvider | None:
@@ -439,10 +433,20 @@ class CodexAuth:
         for key in [key for key in self._providers if key.partition(' ')[0] == account]:
             del self._providers[key]
 
+    async def hold_provider(self, provider: OpenAICodexProvider) -> OpenAICodexProvider:
+        """Hold one entry on `provider` for the owning process's lifetime, when a hold hook is wired."""
+        return await self._hold(provider) if self._hold is not None else provider
+
+    async def hold_model(self, model: Model) -> Model:
+        """Hold `model`'s Codex provider when it uses one, returning `model` unchanged."""
+        if isinstance(model.provider, OpenAICodexProvider):
+            await self.hold_provider(model.provider)
+        return model
+
     def model(self, name: str, *, base_url: str | None = None) -> OpenAICodexModel:
         """Reuse each profile's core provider so it owns refresh and credential persistence."""
         ref = parse_model(name)
-        return _SharedCodexModel(ref.name, provider=self.account_provider(ref.account, base_url))
+        return OpenAICodexModel(ref.name, provider=self.account_provider(ref.account, base_url))
 
     def account_provider(self, account: str, base_url: str | None = None) -> OpenAICodexProvider:
         """The core provider for `openai-codex` or `openai-codex@PROFILE`, shared by models and usage checks.

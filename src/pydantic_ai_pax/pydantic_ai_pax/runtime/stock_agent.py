@@ -17,7 +17,7 @@ from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_path
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models.resolver import ModelResolver
+from pydantic_ai_pax.models.resolver import CodexProviderHold, ModelResolver
 from pydantic_ai_pax.plugins import SessionEndReason, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.session import (
@@ -68,11 +68,13 @@ async def open_configured_stock_agent(
     reason: SessionEndReason = 'error'
     # A private settings store keeps the user's saved and drop-in plugins out; plugin output goes nowhere.
     root = Path(workspace).resolve()
-    async with temporary_directory(prefix='pax-') as config:
+    async with temporary_directory(prefix='pax-') as config, CodexProviderHold({}) as codex:
         with open(os.devnull, 'w', encoding='utf-8') as sink:
             console = Console(file=sink, force_terminal=False)
             store = SettingsStore(config / 'config.db')
-            models = ModelResolver(console=console, store=store)
+            models = ModelResolver(
+                console=console, store=store, codex_providers=codex.providers, hold_codex_provider=codex.hold
+            )
             model_defaults = ModelDefaults[None](lambda name: default_model_settings(model=name, saved={}))
             loader = SessionPlugins[None](
                 store=store,
