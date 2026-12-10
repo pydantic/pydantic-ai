@@ -28,6 +28,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount, file_sha256
 from pydantic_ai_pax.models import SignInCancelled
+from pydantic_ai_pax.plugins.process_plugins import handled_session
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
@@ -2103,8 +2104,6 @@ async def test_acp_prompt_binds_the_live_session(tmp_path: Path) -> None:
     open a permission (`client.asked == ['pwd']`). The wait-reason publication while an approval is
     open is pinned separately by `test_wait_for_approval` in test_permissions.
     """
-    from pydantic_ai_pax.plugins.process_plugins import handled_session
-
     store = SettingsStore(tmp_path / 'config.db')
     handled: list[object] = []
 
@@ -2126,4 +2125,4 @@ async def test_acp_prompt_binds_the_live_session(tmp_path: Path) -> None:
             response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('Where are you?')])
     assert response.stop_reason == 'end_turn'
     assert client.asked == ['pwd']
-    assert handled == [live]
+    assert handled == [live] and handled[0] is not None and handled[0].host.workspace == tmp_path.resolve()
