@@ -2585,7 +2585,11 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
         ]
         with pytest.warns(UserWarning, match='lowered'):
             history = sanitize_messages(client_history, max_authority='user')
-        agent = Agent(FunctionModel(respond), capabilities=[_CopyEveryPart(), InputGuardrail(guard=guard)])
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[_CopyEveryPart(), InputGuardrail[None](guard=guard)],
+        )
 
         result = await agent.run('next', message_history=history)
 

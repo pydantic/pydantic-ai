@@ -1,6 +1,6 @@
 --- expected
 +++ actual
-@@ -8,14 +7,0 @@
+@@ -8,15 +7,0 @@
 -    {
 -     "kind": "pydantic_ai.capability_instruction",
 -     "source": {
@@ -13,9 +13,10 @@
 -      "note": null,
 -      "attributes": []
 -     },
--     "content": "You are terse."
+-     "content": "You are terse.",
+-     "forwarded": false
 -    },
-@@ -44,14 +29,0 @@
+@@ -45,15 +29,0 @@
 -    {
 -     "kind": "pydantic_ai.capability_instruction",
 -     "source": {
@@ -28,5 +29,6 @@
 -      "note": null,
 -      "attributes": []
 -     },
--     "content": "You are terse."
+-     "content": "You are terse.",
+-     "forwarded": false
 -    },

@@ -291,8 +291,9 @@ class _ShiftCountingMessages(list[ModelMessage]):
     shifted: int = 0
 
     def __delitem__(self, index: SupportsIndex | slice) -> None:
-        if not isinstance(index, slice):
-            self.shifted += len(self) - index.__index__() - 1
+        positions = list(range(len(self)))
+        del positions[index]
+        self.shifted += sum(new != old for new, old in enumerate(positions))
         super().__delitem__(index)
 
 
@@ -318,6 +319,9 @@ def test_stripping_a_tail_of_dangling_calls_and_lowered_prompts_shifts_no_messag
     assert dangling == ['t'] * pairs
     assert [type(message) for message in history] == [ModelRequest] * (pairs + 1)
     assert sources == [0, *range(2, 2 * pairs + 1, 2)]
+    # The count is real: deleting from the middle, as a per-message strip would, shifts what follows.
+    del history[0]
+    assert history.shifted == pairs
 
 
 def test_sanitize_messages_strips_dangling_call_but_keeps_other_tail_parts():
