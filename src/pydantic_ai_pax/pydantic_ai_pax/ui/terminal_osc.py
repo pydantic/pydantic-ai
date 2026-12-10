@@ -39,13 +39,11 @@ class TerminalTitleState:
 
 def _scan_osc(data: str, start: int) -> tuple[bool, int] | None:
     """Classify an OSC starting at `start`: `(forward_to_terminal, next_pos)`, or `None` if unfinished."""
-    bel = data.find('\x07', start + 2)
     next_esc = data.find('\x1b', start + 2)
-    if bel == -1 and next_esc == -1:
-        return None
-    if bel != -1 and (next_esc == -1 or bel < next_esc):
+    bel = data.find('\x07', start + 2) if next_esc == -1 else data.find('\x07', start + 2, next_esc)
+    if bel != -1:
         return (not data.startswith('\x1b]8;', start)), bel + 1
-    if next_esc + 1 == len(data):
+    if next_esc == -1 or next_esc + 1 == len(data):
         return None
     if data[next_esc + 1] == '\\':
         return (not data.startswith('\x1b]8;', start)), next_esc + 2
@@ -54,9 +52,9 @@ def _scan_osc(data: str, start: int) -> tuple[bool, int] | None:
 
 def _scan_tmux_passthrough(data: str, start: int) -> tuple[bool, int] | None:
     """Classify a DCS starting at `start`: `(forward_to_terminal, next_pos)`, or `None` if unfinished."""
-    if _TMUX_PREFIX.startswith(data[start:]):
-        return None
     if not data.startswith(_TMUX_PREFIX, start):
+        if len(data) - start < len(_TMUX_PREFIX) and _TMUX_PREFIX.startswith(data[start:]):
+            return None
         return False, start + 2
     cursor = start + len(_TMUX_PREFIX)
     while True:
@@ -76,8 +74,10 @@ def _scan_title_csi(data: str, start: int) -> tuple[bool, int] | None:
     """Classify a CSI starting at `start`: forward title-stack CSI, hold prefixes, keep others as content."""
     if data.startswith((SAVE_TITLE, RESTORE_TITLE), start):
         return True, start + len(SAVE_TITLE)
-    if SAVE_TITLE.startswith(data[start:]) or RESTORE_TITLE.startswith(data[start:]):
-        return None
+    if len(data) - start < len(SAVE_TITLE):
+        tail = data[start:]
+        if SAVE_TITLE.startswith(tail) or RESTORE_TITLE.startswith(tail):
+            return None
     return False, start + 2
 
 
