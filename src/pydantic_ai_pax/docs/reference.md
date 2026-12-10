@@ -4308,7 +4308,8 @@ many sessions run at once.
   saving nothing. **Fork to continue here** continues it in a fork, as resuming a
   busy session does, so it reuses a fork made before.
 - **The terminal.** With `/web` from a terminal, the terminal shows one live session
-  at a time, and its toolbar shows `N live` while more than one is. `/resume ID` of a
+  at a time, and its toolbar shows `N live` while more than one is, plus `M waiting`
+  when other live sessions wait on you. `/resume ID` of a
   session live in the browser shows that session in the terminal, even mid-turn,
   instead of copying it; the session shown before keeps running.
 - **`/update now` and `/reload`** restart Pax, so `/update now` runs only in the session
@@ -4564,8 +4565,9 @@ the servers and runs the same form and subcommands in the page.
 ### Desktop notifications
 
 The built-in `notifications` plugin is enabled by default. Interactive sessions
-send a desktop notification when a turn finishes or fails, and when the model
-asks a question through `ask_user`. Cancelled turns do not notify. Messages use
+send a desktop notification when a turn finishes or fails, when `/permissions`
+holds a tool call for approval, and when the model asks a question through
+`ask_user`. Cancelled turns do not notify. Messages use
 the title `Pax` and generic status text, not prompts, answers, paths, or errors.
 
 macOS uses the system `osascript` notification service. Allow notifications for
