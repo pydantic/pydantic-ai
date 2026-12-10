@@ -2,7 +2,7 @@
 
 This guide describes the installed pydantic_ai_pax shell. Read relevant installed
 source before editing: versions of Pydantic AI and Termflow can differ. Do not
-invent registration APIs. read_pax_docs('writing-plugins') is the full plugin
+invent registration APIs. `read_pax_docs('writing-plugins')` is the full plugin
 contract; this guide is shipped with the package for use without a checkout.
 
 ## Choose the extension point
