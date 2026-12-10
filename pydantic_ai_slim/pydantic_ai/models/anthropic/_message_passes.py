@@ -82,7 +82,7 @@ def drop_unpaired_native_tool_calls(anthropic_messages: list[BetaMessageParam]) 
     returned_native_tool_call_ids = returned_tool_call_ids(anthropic_messages)
     leave_out_thinking_joined_by_drops(anthropic_messages, returned_native_tool_call_ids)
 
-    suffix_is_tool_result_only = True
+    drops_end = last_index_before_tool_results(anthropic_messages)
     for index in range(len(anthropic_messages) - 1, -1, -1):
         message = anthropic_messages[index]
         content = message['content']
@@ -94,7 +94,7 @@ def drop_unpaired_native_tool_calls(anthropic_messages: list[BetaMessageParam]) 
             # Every block `_map_message` emits is a request param TypedDict.
             assert is_str_dict(block)
 
-            if suffix_is_tool_result_only or not is_unpaired_native_call(block, returned_native_tool_call_ids):
+            if index >= drops_end or not is_unpaired_native_call(block, returned_native_tool_call_ids):
                 kept.append(block_param)
                 continue
             keep_cache_boundary_before(block, anthropic_messages[:index], kept)
@@ -106,10 +106,6 @@ def drop_unpaired_native_tool_calls(anthropic_messages: list[BetaMessageParam]) 
                 del anthropic_messages[index]
                 continue
             message['content'] = kept
-
-        suffix_is_tool_result_only = (
-            suffix_is_tool_result_only and message['role'] == 'user' and is_tool_result_only(kept)
-        )
 
 
 def leave_out_thinking_joined_by_drops(
