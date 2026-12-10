@@ -529,7 +529,7 @@ class LivePrompt:
         """Copy original selected draft text, keeping the selection for further editing."""
         if text := self.buffer.selected_text:
             self.output.copy(text)
-            self.notice = 'Copied the selection to the clipboard.'
+            self.notice = 'Copied the selection to the clipboard. Esc clears the selection.'
 
     def draft_mouse(self, data: str) -> bool:
         """Route left-button gestures that begin in the editable draft to draft offsets."""

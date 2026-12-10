@@ -146,6 +146,7 @@ async def test_decoder_selection_copy_escape_and_existing_interrupt(inline: bool
             tasks.start_soon(run)
             await started.wait()
             live.feed('ctrl-c')
+            assert live.notice == 'Copied the selection to the clipboard. Esc clears the selection.'
             assert make_clipboard_copy('ft') in output.getvalue()
             assert live.buffer.selected_text == 'ft' and not done.is_set()
             live.feed('escape')
