@@ -746,8 +746,8 @@ that `ci.yml` runs on tags. Those two reusable workflows read it wherever they r
 moves the build that `pax-bleeding.yml` publishes and the scheduled canary of
 `latest-versions-canary-nightly.yml`. A fork or other copy sets it when GitHub's standard runners
 are too small or unavailable for those jobs. Leave it unset in pydantic/pydantic-ai: unset, each
-job runs on its fallback label, `ubuntu-24.04` for `test-all-extras` and `ubuntu-latest` for the
-rest.
+job runs on its fallback label: `ubuntu-24.04` for `test-all-extras` and the jobs that restore its
+`all-extras` uv cache (see below), and `ubuntu-latest` for the rest.
 
 - Set it to one static label. Each job's `runs-on` reads the value as that job's only label.
 - Choose a runner that matches GitHub's Ubuntu 24.04 image. `test-all-extras` starts the
@@ -773,6 +773,12 @@ job's environment, or all but a few packages of it, restores that job's key with
 the first save fixes the key's contents. `test-all-extras` saves the `all-extras` key at each
 Python, about 3 GB each below Python 3.14, and `quality`, `docs-only`, `test-examples` and
 `test-harness-browser-use` restore it.
+
+setup-uv puts the runner's OS in the key, so a job that restores another job's key must run on that
+job's image: on another one it never finds the key and downloads the whole environment again. For
+`all-extras` that means torch's CUDA wheels, which outlast `test-examples`'s 10-minute limit.
+`test_ci_matrix.py` checks that every job using the `all-extras` key shares `test-all-extras`'s
+`runs-on`, so moving `test-all-extras` to another image moves them all.
 
 # `PRIORITY_SLA_POST` turns on the scheduled priority SLA comments
 
