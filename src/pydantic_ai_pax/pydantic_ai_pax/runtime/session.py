@@ -803,7 +803,9 @@ class Continuation:
     """The saved conversation `Session.resume` restores for the one asked for."""
 
     conversation_id: str
-    """The one asked for, or the existing fork of it that can be continued here."""
+    """The one asked for, or the existing fork of it that `busy` sends the resume to."""
+    busy: SessionConflict | None = None
+    """Why the one asked for cannot be continued here, when `conversation_id` is an existing fork of it."""
 
 
 async def continuing_fork(conversations: SqliteSessionStore, source: ConversationSummary) -> Continuation | None:
@@ -828,7 +830,7 @@ async def continuing_fork(conversations: SqliteSessionStore, source: Conversatio
     while fork is None and (forks := await conversations.listing(forked_from=source.id, archived=False, offset=offset)):
         fork = await to_thread.run_sync(first_idle, forks)
         offset += len(forks)
-    return None if fork is None else Continuation(conversation_id=fork.id)
+    return None if fork is None else Continuation(conversation_id=fork.id, busy=busy)
 
 
 def latest_workspace_ref(messages: Sequence[ModelMessage]) -> WorkspaceRef | None:

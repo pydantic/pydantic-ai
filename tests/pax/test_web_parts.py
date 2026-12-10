@@ -113,7 +113,7 @@ from pydantic_ai_pax.cli.web import run_web
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import CommandEnd, ForkEnd, ForkInfo, PluginHost, Transcript
+from pydantic_ai_pax.plugins import CommandEnd, ForkEnd, ForkInfo, PluginHost, SessionStart, Transcript
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.runtime.monty_cells import MontyCell
 from pydantic_ai_pax.runtime.permissions import call_approval_question
@@ -622,7 +622,14 @@ async def test_run_web_serves_until_cancelled(resume: bool, tmp_path: Path, monk
     """`pax --web` loads `web` for this launch unless it is enabled already, starts it, and quits on Ctrl+C."""
     opened: list[str] = []
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', opened.append)
+    restored: list[str] = []
+    start = WebPlugin.on_session_start
 
+    async def record_start(plugin: WebPlugin, event: SessionStart) -> None:
+        restored.append(plugin.host.conversation.conversation_id)
+        await start(plugin, event)
+
+    monkeypatch.setattr(WebPlugin, 'on_session_start', record_start)
     store = SettingsStore(tmp_path / 'config.db')
     saved = None
     if resume:
@@ -650,6 +657,10 @@ async def test_run_web_serves_until_cancelled(resume: bool, tmp_path: Path, monk
     assert len(opened) == 1
     assert 'Web UI running at http://127.0.0.1:' in text and 'Press Ctrl+C to quit.' in text
     assert 'Resumed Saved' not in text
+    if saved is not None:
+        assert restored == [saved.id]
+    else:
+        assert len(restored) == 1
     assert [plugin.enabled for plugin in store.plugins() if plugin.id == 'web'] == ([True] if resume else []), (
         'nothing saved'
     )

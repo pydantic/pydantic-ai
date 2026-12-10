@@ -678,11 +678,15 @@ async def test_fork_conversation_is_silent_and_handles_edge_cases(tmp_path: Path
 
     unsaved = saved_session(tmp_path)
     unsaved.replace_messages([ModelRequest(parts=[UserPromptPart('seed')])])
+    unsaved_id = unsaved.conversation_id
+    unsaved_messages = unsaved.messages
     seed_point = ForkPoint(turn=1, message_count=1, prompt='seed', response='', current=True)
     notice = await fork_conversation(
         unsaved, runners=MenuScript(lists=[pick(seed_point)], choices=[], texts=[]).runners
     )
     assert notice == ''
+    assert unsaved.conversation_id != unsaved_id
+    assert unsaved.messages == unsaved_messages
 
     compacted_session = saved_session(tmp_path)
     compacted_session.replace_messages(

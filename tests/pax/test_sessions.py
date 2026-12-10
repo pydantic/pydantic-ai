@@ -220,6 +220,9 @@ async def test_busy_session_resumes_in_its_existing_fork(tmp_path: Path) -> None
     await second.prompt('continue in the fork')
 
     third = saved_session(tmp_path)
+    continuation = await third.continuation(head.id)
+    assert continuation.conversation_id == fork.id
+    assert isinstance(continuation.busy, SessionConflict)
     with capture_run_messages() as requests:
         notice = await third.resume(head.id)
     assert requests == []

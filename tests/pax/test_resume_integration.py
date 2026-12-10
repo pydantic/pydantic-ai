@@ -313,7 +313,7 @@ async def test_startup_restore_and_new_session_are_persisted(tmp_path: Path) -> 
     assert (await store.get(conversation_id=prior.summary.id)).summary.message_count > prior.summary.message_count
     assert 'Resumed' not in output.getvalue()
     # `/new` is `/clear`, so its fresh-session hint is still shown.
-    assert '/resume restores one' in output.getvalue()
+    assert output.getvalue().count('/resume restores one') == 2
 
 
 async def test_empty_startup_browser_and_invalid_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

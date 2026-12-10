@@ -1657,7 +1657,7 @@ async def test_startup_flags_import_through_chat_and_headless(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    claude_session(tmp_path)
+    claude_path = claude_session(tmp_path)
     output = StringIO()
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         pipe.send_text('/exit\r')
@@ -1671,6 +1671,9 @@ async def test_startup_flags_import_through_chat_and_headless(
             resume_from='claude',
         )
     assert 'Resumed Fix the parser' not in output.getvalue()
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    claude = next(entry for entry in await store.listing() if entry.tags == ('claude',))
+    assert (await store.get(conversation_id=claude.id)).messages == claude_code_sessions.messages(claude_path)
     codex_session(tmp_path)
     model = TestModel(call_tools=[], custom_output_text='headless answer')
     monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(model))
@@ -1684,7 +1687,6 @@ async def test_startup_flags_import_through_chat_and_headless(
     )
     assert code == 0
     assert capsys.readouterr().out == 'headless answer\n'
-    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     codex = next(entry for entry in await store.listing() if entry.tags == ('codex',))
     saved = await store.get(conversation_id=codex.id)
     assert 'Add a --verbose flag' in str(saved.messages[0].parts)
