@@ -486,12 +486,17 @@ Gotchas:
   recorded step or activity: keep the approver quick, and on Lambda set `timeout=...`.
 - A plain two-parameter handler runs before a token handler such as `approval_ask`, whatever the list order: a
   second handler for other approvals must skip the calls `permission_requests(requests)` returns.
+- `review=async (ctx, call) -> bool` decides, in `'auto'`, the commands no rule or `ask_commands` pattern
+  matches, inline before they run: `True` runs the call, `False` holds it for the person. To ask a model, return
+  `(await reviewer.review(ctx, call)).decision == 'approve'` with an `ApprovalReviewer`. A cleared call still needs
+  any approval its own tool requires. In a durable run, the reviewer must be one of the agent's capabilities with an
+  `id` and `tools=[]`, so its deferred handler doesn't approve the commands held for the person.
 - `mode` may be a function of the run context, read on every call. `PermissionDecision(remember=True)`
   skips asking about the same tool and command or path for the rest of the conversation, via the caller-ownable
   `remembered` set; inside durable execution it is kept in the message history instead.
 - Delegates are only checked when `Permissions` reaches them: pass it in `SubAgents(shared_capabilities=[...])`.
 - Each decision is recorded on core's `execute_tool` span as `permissions.decision`, `.source` (`rule`, `protected`,
-  `mode`, `approved`, `remembered`) and `.mode`; `.reason` only with `trace_include_content`.
+  `mode`, `approved`, `remembered`, `reviewed`) and `.mode`; `.reason` only with `trace_include_content`.
 - `ask_commands` patterns and `rules` are a convenience, not a sandbox: use a sandbox workspace when the agent
   must not reach something. An allow rule trusts everything after its words (`find` allows `find . -delete`).
 - Commands with `$`, backticks, quoted operators, brace expansion, globbed command names, subshells,

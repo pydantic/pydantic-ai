@@ -873,7 +873,8 @@ async def test_run_web_opens_more_sessions_in_their_own_folders(
         async with anyio.create_task_group() as group:
             group.start_soon(
                 lambda: run_web(
-                    settings_for=lambda project: Settings(model='test'),
+                    # `TestModel` calls every tool, and no one answers what `auto`'s reviewer leaves to the user.
+                    settings_for=lambda project: Settings(model='test', permissions='full'),
                     store=SettingsStore(tmp_path / 'config.db'),
                     project=ProjectSettings(),
                     console=Console(file=output, force_terminal=False, width=500),

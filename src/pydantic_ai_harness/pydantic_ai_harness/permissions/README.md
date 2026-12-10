@@ -99,6 +99,39 @@ In a [durable](https://pydantic.dev/docs/ai/capabilities/durable_execution/overv
 
 `ask_commands` is a list of regular expressions, each searched for anywhere in the command. `DEFAULT_ASK_COMMANDS` asks about forced or recursive deletes (`rm -rf`), `git push`, `git reset --hard` and `git clean`, `sudo`, network clients (`curl`, `wget`, `ssh`, and others), package installs, `dd`, and `mkfs`. It is a convenience, not a sandbox: a command can do the same thing in a form no pattern matches, such as a script it writes first. Use a [sandbox](https://pydantic.dev/docs/ai/core-concepts/workspace/) when the agent must not reach something.
 
+## Reviewing what `'auto'` lets through
+
+`review` is an async function that decides, in `'auto'`, the commands no rule allows and no `ask_commands` pattern matches, which otherwise run. It gets the run context and the call, and returns `True` to run the call or `False` to hold it for the person like any other ask. To have a second model decide, use [`ApprovalReviewer.review`](https://pydantic.dev/docs/ai/harness/approval-reviewer/):
+
+```python
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
+from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.shell import Shell
+
+reviewer = ApprovalReviewer(
+    'anthropic:claude-haiku-5-5',
+    question='Could this command delete or overwrite data, leak secrets, or reach the network?',
+    tools=[],
+)
+
+
+async def review(ctx: RunContext[object], call: ToolCallPart) -> bool:
+    return (await reviewer.review(ctx, call)).decision == 'approve'
+
+
+agent = Agent(
+    'anthropic:claude-sonnet-5-5',
+    capabilities=[LocalWorkspace('.'), Shell(), Permissions('auto', review=review)],
+)
+```
+
+Calls approved or remembered before aren't reviewed again. A call whose arguments validation or a hook changed goes to the person unreviewed, so the review judges exactly what runs. A cleared call still needs any approval its tool requires. Pax's `auto` mode works this way.
+
+`review` runs in `before_tool_execute`, which a durable run executes in workflow code, so a model review there must be a durable operation. `ApprovalReviewer.review` is one when the reviewer is also one of the agent's capabilities, with an `id`: add it to `capabilities`, and keep `tools=[]` so its own approval handler doesn't approve the commands `Permissions` holds for the person.
+
 ## Rules
 
 `rules` allow, ask about, or deny calls by tool, arguments, and shell command, before the mode decides. A call no rule matches follows the mode:
@@ -245,7 +278,7 @@ permissions = Permissions(lambda ctx: current)
 | Attribute | Value |
 | --- | --- |
 | `permissions.decision` | `allow`, `ask`, or `deny` |
-| `permissions.source` | what decided: `rule`, `protected` (a call that changes a protected path or runs a protected command), `mode`, `approved` (a held call a person approved), or `remembered` (an approval given with `remember=True`) |
+| `permissions.source` | what decided: `rule`, `protected` (a call that changes a protected path or runs a protected command), `mode`, `approved` (a held call a person approved), `remembered` (an approval given with `remember=True`), or `reviewed` (a command `review` cleared). A command `review` didn't clear is `decision='ask'` with `source='mode'` |
 | `permissions.mode` | the permission mode in effect |
 | `permissions.reason` | the rule's reason, or why the mode asks, only when `trace_include_content` is on |
 

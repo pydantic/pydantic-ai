@@ -197,7 +197,7 @@ Set `include_conversation=True` when the question needs the conversation that le
 
 Turning it on widens the reviewer's own prompt-injection surface, because the transcript includes third-party content, and a reviewer that is talked into answering `no` approves the call. The instructions label both blocks as untrusted data, and the `<` of every opening or closing framework tag inside either block is escaped (`<tool_call>`, `<conversation>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its block or forge another. Everything else is embedded as written. Each transcript entry starts at column 0 with its role, a line break inside an entry's content is followed by a two-space indent so that content can't start a new entry, and a line the window cuts has its first characters blanked for the same reason. That reduces the risk rather than removing it.
 
-Either way, what the reviewer is shown leaves the process: a call's arguments go to the reviewing model's provider, including for calls the reviewer then leaves for the person. Where a tool's arguments can carry credentials or customer data, scope `tools` away from it, or route the reviewer to a provider you already trust with that data.
+Either way, what the reviewer is shown leaves the process: a call's arguments go to the reviewing model's provider, including for calls the reviewer then leaves for the person. Where a tool's arguments can carry credentials or customer data, scope `tools` away from it, or route the reviewer to a provider you already trust with that data. A reviewer given the run's own model keeps the run's data-handling settings, such as `openai_store=False` or OpenRouter's `openrouter_provider`.
 
 ## Risk tiers
 
@@ -278,6 +278,8 @@ The handler runs on every model in the chain, and a language model reports no `c
 Calls in one batch are reviewed one at a time, in the order the model made them, so a batch of approval requests adds one review per selected call to the run step's latency.
 
 Each review's model usage is added to the outer run's usage and respects its usage limits. A review claims its request on the shared usage before it calls the model, so the run's `request_limit` bounds the reviews too. A review the budget cannot fit is not made, and the call is left for the person.
+
+`await reviewer.review(ctx, call)` reviews one call outside the approval flow and returns its `ApprovalReview`, whatever `tools` selects, for example from a [`Permissions(review=...)`](permissions.md#reviewing-what-auto-lets-through) function.
 
 ## Durable execution
 

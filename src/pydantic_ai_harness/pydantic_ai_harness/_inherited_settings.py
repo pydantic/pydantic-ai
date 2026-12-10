@@ -45,6 +45,10 @@ class _InheritedRunSettings(ModelSettings, total=False):
 # Run settings a nested request on the run's own model inherits: data-handling, safety/compliance,
 # attribution/metadata, residency/routing, and request headers. Output-shaping, timeout, retry,
 # reasoning, tool, and server-side conversation settings stay scoped to the outer run.
+# `extra_headers` may carry an Authorization credential: a nested request inherits it live,
+# but it must never be recorded in a durable operation input that carries the inherited settings.
+_NON_RECORDED_RUN_SETTINGS = frozenset({'extra_headers'})
+
 _INHERITED_RUN_SETTINGS: frozenset[str] = (
     _InheritedRunSettings.__optional_keys__ - ModelSettings.__optional_keys__
 ) | {'extra_headers'}

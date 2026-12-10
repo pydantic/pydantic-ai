@@ -1298,6 +1298,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.status.plan_mode = lambda: self.plan_mode.active
         self.permissions = session_permissions(
             lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions,
+            conversation_id=lambda: self.session.summary.id,
+            typed_prompt=lambda: self.session.typed_prompt,
+            record_usage=lambda conversation_id, messages: self.session.record_usage(
+                'permissions_review', messages, conversation_id=conversation_id
+            ),
+            plan_mode=lambda: self.plan_mode.active,
             store=self.context.store,
         )
 
