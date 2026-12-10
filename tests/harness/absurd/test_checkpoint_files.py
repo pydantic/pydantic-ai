@@ -13,12 +13,20 @@ import pytest
 
 pytest.importorskip('absurd_sdk')
 
+from absurd_sdk import (
+    AsyncTaskContext,
+    JsonValue,
+    StepHandle,
+    _current_task_context,  # pyright: ignore[reportPrivateUsage]
+)
+
 from pydantic_ai import ImageUrl, ToolReturn
-from pydantic_ai.durable_exec import JSON_CODEC, CallToolResult
+from pydantic_ai.durable_exec import JSON_CODEC, CallToolResult, ToolsetCallToolId
 from pydantic_ai.durable_exec._toolset import unwrap_tool_call_result, wrap_tool_call_result
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai_harness.absurd._operation_backend import (
     _ENVELOPE_KEY,  # pyright: ignore[reportPrivateUsage]
+    AbsurdOperationBackend,
     _from_checkpoint,  # pyright: ignore[reportPrivateUsage]
     _to_checkpoint,  # pyright: ignore[reportPrivateUsage]
 )
@@ -111,3 +119,57 @@ async def test_result_round_trips(value: object) -> None:
 async def test_control_flow_round_trips() -> None:
     with pytest.raises(ModelRetry, match='try again'):
         _loaded(await _stored(ModelRetry('try again')))
+
+
+class _CheckpointedTask(AsyncTaskContext):
+    """A task context whose steps are served from, and saved to, a dict, as Absurd serves them as JSON."""
+
+    def __init__(self, saved: dict[str, JsonValue]) -> None:
+        self.saved = saved
+
+    async def begin_step(self, name: str) -> StepHandle:
+        done = name in self.saved
+        return StepHandle(name=name, checkpoint_name=name, done=done, state=self.saved.get(name))
+
+    async def complete_step(self, handle: StepHandle, value: object) -> object:
+        self.saved[handle.name] = json.loads(json.dumps(value))
+        return self.saved[handle.name]
+
+
+async def _executed(task: _CheckpointedTask, value: object) -> Any:
+    """The tool result `execute` hands back for a tool call returning `value`, from its checkpoint if there is one."""
+
+    async def body() -> object:
+        async def call() -> object:
+            return value
+
+        return JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(call()))
+
+    backend = AbsurdOperationBackend(agent_name='agent', default_model_id=None)
+    token = _current_task_context.set(task)
+    try:
+        payload = await backend.execute(
+            operation_id=ToolsetCallToolId('function', toolset_id='tools'),
+            name='call_tool:lookup',
+            body=body,
+            cache_key=(),
+            config=None,
+        )
+    finally:
+        _current_task_context.reset(token)
+    return unwrap_tool_call_result(JSON_CODEC.load(CallToolResult, payload))
+
+
+async def test_replayed_checkpoint_keeps_files_and_data_apart() -> None:
+    image = ImageUrl('https://example.com/cat.png')
+    task = _CheckpointedTask({})
+    first = await _executed(task, [image, FILE_SHAPED])
+    # The replay is served from the checkpoint: the value passed now is never returned.
+    replayed = await _executed(task, 'not run')
+    assert first == replayed == [image, FILE_SHAPED]
+    assert isinstance(replayed[0], ImageUrl) and isinstance(replayed[1], dict)
+
+
+async def test_replayed_raw_checkpoint_without_record() -> None:
+    task = _CheckpointedTask({'call_tool:lookup': [FILE_SHAPED]})
+    assert await _executed(task, 'not run') == [FILE_SHAPED]
