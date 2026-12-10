@@ -392,11 +392,12 @@ async def chat(request: Request) -> Response:
         agent=agent,
         conversation_store=store,
         conversation_scope=user_id,
+        user_id=user_id,
     )
 ```
 
 1. Use a database-backed store in production; see [Persistence](../persistence.md).
-2. The user your own authentication identified.
+2. The user your own authentication identified. `user_id` names the run's user, and `conversation_scope` keeps each user's conversations apart.
 
 With a store, the adapter also uses what the store knows that the messages don't:
 
