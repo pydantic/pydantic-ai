@@ -154,7 +154,8 @@ async def chat(
         usage_limits: Limits each run is held to.
         console: Where the conversation is drawn; a new `Console` by default.
         settings: The settings to start with; Pax's defaults with no model override by default.
-        store: Where settings and plugin preferences are saved; your user config by default.
+        store: Where settings, plugin preferences and trust decisions are saved, with saved conversations and logs
+            beside it; your user config by default.
         builtin_plugins: The built-in plugins to offer, such as `DEFAULT_PLUGINS`; none by default.
         project: The parsed `.pax/settings.json` (or `.clai/settings.json` fallback); layer its overrides into
             `settings` yourself.
