@@ -984,10 +984,9 @@ def store(
 
 @pytest.mark.parametrize('round_trip', [False, True])
 async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_does(round_trip: bool):
-    """A revealed `SecretBytes` or `Secret[bytes]` is written with the `ser_json_bytes` that applies to its position.
+    """A revealed `SecretBytes` or `Secret[bytes]` is written with the `val_json_bytes` that applies to its position.
 
-    That's the `config` of the nearest model, dataclass or `TypedDict`, which a nested model doesn't inherit, and
-    which the worker's `val_json_bytes` matches. The non-UTF-8 values can only cross as base64 or hex. Not a VCR
+    That's the `config` of the nearest model, dataclass or `TypedDict`, which a nested model doesn't inherit. The non-UTF-8 values can only cross as base64 or hex. Not a VCR
     test: no model request is involved.
     """
     toolset = FunctionToolset[None]([store])
@@ -1056,7 +1055,7 @@ async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_do
 
 
 async def test_dump_json_function_args_writes_a_secret_shared_by_two_encodings_as_utf8():
-    """One `SecretBytes` object at two positions of an argument with different `ser_json_bytes` is written as UTF-8.
+    """One `SecretBytes` object at two positions of an argument with different `val_json_bytes` is written as UTF-8.
 
     A hook can put the same object in both, and the object alone doesn't say which position it's dumped at.
     Not a VCR test: no model request is involved.
@@ -1075,6 +1074,45 @@ async def test_dump_json_function_args_writes_a_secret_shared_by_two_encodings_a
     )
 
     assert dumped == {'keys': [{'key': b'text'}, {'key': b'text'}]}
+
+
+class ReadsUtf8(BaseModel):
+    model_config = ConfigDict(ser_json_bytes='base64')
+    key: SecretBytes
+
+
+class ReadsBase64(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    key: SecretBytes
+
+
+@pytest.mark.parametrize(
+    'model,key,sent',
+    [
+        pytest.param(ReadsUtf8, b'text', b'text', id='written-base64-read-utf8'),
+        pytest.param(ReadsBase64, b'\xff\x00', '_wA=', id='written-utf8-read-base64'),
+    ],
+)
+async def test_dump_json_function_args_writes_secret_bytes_as_the_worker_reads_them(
+    model: type[ReadsUtf8] | type[ReadsBase64], key: bytes, sent: bytes | str
+):
+    """Where a model's `ser_json_bytes` and `val_json_bytes` differ, a secret is written with `val_json_bytes`.
+
+    The dump is only read back by the worker's validation. Where that reads UTF-8, the bytes are passed on as they
+    are. Not a VCR test: no model request is involved.
+    """
+
+    def use_key(keys: ReadsUtf8 | ReadsBase64) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([use_key])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['use_key']
+    validated = {'keys': model(key=SecretBytes(key))}
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == {'keys': {'key': sent}}
 
 
 @dataclass

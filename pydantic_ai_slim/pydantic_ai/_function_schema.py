@@ -102,7 +102,7 @@ class FunctionSchema:
     secret_moving_kwargs: bool = False
     """Whether the schema of the arguments `**kwargs` takes has a serializer function of its own over a secret."""
     argument_schemas: _ArgumentSchemas | None = None
-    """The parameters' schemas, to find the `ser_json_bytes` that applies to a secret's bytes."""
+    """The parameters' schemas, to find the `val_json_bytes` that applies to a secret's bytes."""
     warned_of_masked_secret: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether `dump_json_parameters` warned about a secret it sent masked, so it warns once per tool."""
 
@@ -167,7 +167,7 @@ class FunctionSchema:
         replaced by its value. A secret whose place in the JSON-mode dump can't be found, like one inside a `Json`
         value, stays masked, and a warning says so, once per tool. Every other argument is returned as it is.
 
-        Secret bytes are written with the `ser_json_bytes` of their position, which `revalidate` reads them back with.
+        Secret bytes are written with the `val_json_bytes` of their position, which is what `revalidate` reads them with.
         """
         if not (
             self.json_parameter_serializers
@@ -220,7 +220,7 @@ class FunctionSchema:
             bytes_modes: dict[int, _BytesMode] = {}
             # A secret serializer is only built from the arguments' schemas.
             assert schemas is not None and argument_schema is not None
-            # `function_schema` sets no `ser_json_bytes`, so the top level is UTF-8.
+            # `function_schema` sets no `val_json_bytes`, so the top level is UTF-8.
             _find_bytes_modes(value, argument_schema, 'utf8', schemas.definitions_by_ref, bytes_modes)
             dumped = _with_revealed_secrets(
                 dumped, kept, name, masked, by_position=not moves_secrets, bytes_modes=bytes_modes
@@ -570,9 +570,10 @@ def _find_bytes_modes(
     definitions: dict[str, core_schema.CoreSchema],
     modes: dict[int, _BytesMode],
 ) -> None:
-    """Add to `modes` the `ser_json_bytes` in effect for each secret in `value`, keyed by the secret's `id`.
+    """Add to `modes` the `val_json_bytes` in effect for each secret in `value`, keyed by the secret's `id`.
 
-    As in pydantic-core, a model, dataclass or `TypedDict` is written with its schema's own `config`, which holds the
+    Not `ser_json_bytes`: the dump is only read back by `revalidate`, and the two may differ.
+    As in pydantic-core, a model, dataclass or `TypedDict` is read with its schema's own `config`, which holds the
     mode a dataclass or `TypedDict` without a config inherits, and anything else with the mode around it. `value` is
     walked as validated, so aliases and serializers don't matter. A secret that isn't found, or whose places disagree,
     is written as UTF-8.
@@ -586,9 +587,9 @@ def _find_bytes_modes(
     if schema['type'] == 'model' or schema['type'] == 'dataclass':
         if not isinstance(value, schema['cls']):
             return
-        mode = schema.get('config', {}).get('ser_json_bytes', 'utf8')
+        mode = schema.get('config', {}).get('val_json_bytes', 'utf8')
     elif schema['type'] == 'typed-dict':
-        mode = schema.get('config', {}).get('ser_json_bytes', 'utf8')
+        mode = schema.get('config', {}).get('val_json_bytes', 'utf8')
     for child, child_schema in _schema_children(value, schema, definitions):
         _find_bytes_modes(child, child_schema, mode, definitions, modes)
 
