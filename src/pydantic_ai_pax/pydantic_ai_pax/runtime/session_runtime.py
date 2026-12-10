@@ -129,6 +129,7 @@ from pydantic_ai_pax.runtime.session import (
     current_session_id,
     runs_unwrapped,
     shell_line_workspace,
+    supplies_workspace,
 )
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
@@ -314,7 +315,7 @@ def _attach_trust(
     if not needs_folder_trust(
         session.configured_capabilities,
         folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder),
-        agent_folder=session.agent_folder,
+        workspaceless=session.agent_folder is not None and not supplies_workspace(session.configured_capabilities),
     ):
         session.folder_trust = process.trust_for(Path(session.workspace))
         return

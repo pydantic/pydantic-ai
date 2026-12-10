@@ -104,21 +104,22 @@ def _is_pax_pick(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bo
 
 
 def needs_folder_trust(
-    capabilities: Sequence[AgentCapability[DepsT]], launch_directory: Path, *, agent_folder: Path | None = None
+    capabilities: Sequence[AgentCapability[DepsT]], launch_directory: Path, *, workspaceless: bool = False
 ) -> bool:
     """Whether a run with these agent `capabilities` gets the "Trust this folder?" question for `launch_directory`.
 
     Authority follows whoever chose the path. Pax asks only when it picked the folder: a `LocalWorkspace` whose
     root is the launch directory (`'.'`, or a link into it) and that leaves its `authority` at `'operator'`, or no
     `LocalWorkspace` at all, as with the stock agent (today's question, also when another capability supplies the
-    workspace), unless `agent_folder` is set (`--agent`), as Pax then adds none. A `LocalWorkspace` with any other root, or one whose `authority` is lower than `'operator'`, is
-    the agent code's choice, so it keeps the authority it declares, with no question and no banner. For V1, a root
-    other than the launch directory is what makes a path "explicit", as an explicit `authority='operator'` can't be
-    told from the default. With several `LocalWorkspace`s Pax asks if any of them needs it.
+    workspace), unless the run has no workspace at all (`workspaceless`: an `--agent` agent with none, which Pax adds
+    none to). A `LocalWorkspace` with any other root, or one whose `authority` is lower than `'operator'`, is the agent
+    code's choice, so it keeps the authority it declares, with no question and no banner. For V1, a root other than
+    the launch directory is what makes a path "explicit", as an explicit `authority='operator'` can't be told from the
+    default. With several `LocalWorkspace`s Pax asks if any of them needs it.
     """
     local = _local_workspaces(capabilities)
     if not local:
-        return agent_folder is None
+        return not workspaceless
     return any(_is_pax_pick(workspace, launch_directory) for workspace in local)
 
 

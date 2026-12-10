@@ -709,7 +709,7 @@ agent = Agent(model, capabilities=[Coder(), PaxDocs()])
 asyncio.run(chat(agent, deps=None))
 ```
 
-A launcher gets the launch directory as its workspace, so Coder() needs none of
+Pax attaches the launch directory as the workspace, so Coder() needs none of
 its own. Here it restricts file tools to that directory, unlike the stock CLI's
 unrestricted Coder. A launcher gets no built-in plugins unless it passes them.
 Choose one source of coding tools, never both: either keep Coder() in
@@ -726,15 +726,14 @@ agent spec (https://pydantic.dev/docs/ai/core-concepts/agent-spec/). ATTR names
 an Agent instance, or a zero-argument function that returns an agent or an
 (agent, deps) tuple; Pax appends the launch directory to sys.path after
 installed packages only when nothing installed shares the module's top-level
-name. An agent with a required deps_type or deps_schema and no deps is refused
-at launch. For that session only, Pax loads no plugins (no built-in
-Coder/ask_user, user, or project plugins) and /plugins reports them off. The
-agent keeps its model unless -m or PAX_MODEL/CLAI_MODEL overrides it
-(saved/project models do not). Code mode starts off until /set run.code_mode
-true. -p and --resume work as usual; --agent cannot combine with --worktree or
-the config or plugins subcommands. Use a launcher to pass plugins or
-builtin_plugins. The agent works in its own workspace only: add
-LocalWorkspace('.') to keep the launch directory.
+name (otherwise the installed package wins). An agent with a required deps_type
+or deps_schema and no deps is refused at launch. For that session only (without
+changing saved settings), Pax loads no plugins (no built-in Coder/ask_user,
+user, or project plugins) and /plugins reports them off. The agent keeps its
+model unless -m or PAX_MODEL/CLAI_MODEL overrides it (saved/project models do
+not). Code mode starts off until /set run.code_mode true. -p and --resume work
+as usual; --worktree, config and plugins reject --agent. Use a launcher to pass
+plugins or builtin_plugins. Pax adds no workspace: use LocalWorkspace('.').
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
