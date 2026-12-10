@@ -8,13 +8,13 @@ from __future__ import annotations
 import functools
 import inspect
 import weakref
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from types import FunctionType
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 import pytest
-from typing_extensions import TypedDict, TypeVar
+from typing_extensions import TypedDict
 
 from ._utils import check_min_assertion_pass_rate, get_event_loop
 from .dataset import Dataset
@@ -26,12 +26,7 @@ if TYPE_CHECKING:
 
 __all__ = ()
 
-InputsT = TypeVar('InputsT', default=Any)
-OutputT = TypeVar('OutputT', default=Any)
-MetadataT = TypeVar('MetadataT', default=Any)
-
-EvalTask: TypeAlias = Callable[[InputsT], Awaitable[OutputT]] | Callable[[InputsT], OutputT]
-ReportCheck: TypeAlias = Callable[[EvaluationReport[InputsT, OutputT, MetadataT]], None]
+_ReportCheck: TypeAlias = Callable[[EvaluationReport[Any, Any, Any]], None]
 
 _EVALUATE_KWARGS = {
     'name',
@@ -121,7 +116,7 @@ class _EvaluationTestConfig:
     include_expected_output: bool = True
     include_reasons: bool = True
     include_error_stacktrace: bool = False
-    report_check: ReportCheck[Any, Any, Any] | None = None
+    report_check: _ReportCheck | None = None
 
     def __post_init__(self) -> None:
         check_min_assertion_pass_rate(self.min_assertion_pass_rate)
@@ -311,7 +306,7 @@ def _logfire_eval_url(report: EvaluationReport[Any, Any, Any]) -> str | None:
     return None if url_from_eval is None else url_from_eval(report)
 
 
-def _call_task_factory(factory: Callable[..., Any], fixtures: dict[str, Any]) -> EvalTask[Any, Any]:
+def _call_task_factory(factory: Callable[..., Any], fixtures: dict[str, Any]) -> Callable[[Any], Any]:
     task = factory(**fixtures)
     if inspect.isawaitable(task):
         task = get_event_loop().run_until_complete(task)
@@ -379,9 +374,7 @@ def _direct_task_inputs_parameter(function: Callable[..., Any]) -> str | None:
     inputs, *others = parameters
     if inputs.kind not in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
         return None
-    if any(parameter.default is inspect.Parameter.empty and parameter.kind not in _VARIADIC for parameter in others):
+    variadic = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    if any(parameter.default is inspect.Parameter.empty and parameter.kind not in variadic for parameter in others):
         return None
     return inputs.name
-
-
-_VARIADIC = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
