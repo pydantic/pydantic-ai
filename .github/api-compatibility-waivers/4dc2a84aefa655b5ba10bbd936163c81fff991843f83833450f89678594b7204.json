@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "Pax 0.x: `DEFAULT_FOOTER_FIELDS` excludes the new opt-in `background_commands` field alongside `assistant_age`, so its runtime value is identical to v2.80.0.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16099"
+}

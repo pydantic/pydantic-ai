@@ -681,9 +681,13 @@ async def test_observer_backs_off_repeatedly_unknown_entries(tmp_path: Path) -> 
     workspace = Workspace(backend)
     store = BackgroundCommandStore()
     now = [0.0]
+    initial_pass = anyio.Event()
     observer = BackgroundCommandObserver(
         store=store,
         conversation_id=lambda: 'conv-1',
+        on_change=lambda: (
+            initial_pass.set() if observer.counts() == BackgroundCommandCounts(running=1, unknown=1) else None
+        ),
         poll_interval=2.0,
         max_unknown_backoff=10.0,
         clock=lambda: now[0],
@@ -706,41 +710,44 @@ async def test_observer_backs_off_repeatedly_unknown_entries(tmp_path: Path) -> 
         store.record('conv-1', workspace, bad_event)
         store.record('conv-1', workspace, good_event)
 
-        # t=0: both jobs are due; healthy becomes running, corrupt stays unknown with 4s backoff (next due at t=4).
-        assert await observer._refresh(due_only=True) == BackgroundCommandCounts(running=1, unknown=1)  # pyright: ignore[reportPrivateUsage]
+        # t=0: `opened()` runs `_watch` -> healthy becomes running, corrupt stays unknown with 4s backoff (due at t=4).
+        async with observer.opened():
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await initial_pass.wait()
+        assert observer.counts() == BackgroundCommandCounts(running=1, unknown=1)
         assert store.next_wait('conv-1', now=0.0, poll_interval=2.0) == 2.0
 
         # t=2: only the healthy job is due; corrupt job is skipped (no probe read for bad_status).
         now[0] = 2.0
         assert len(store.active('conv-1', now=now[0])) == 1
-        assert await observer._refresh(due_only=True) == BackgroundCommandCounts(running=1, unknown=1)  # pyright: ignore[reportPrivateUsage]
+        assert await observer.refresh(due_only=True) == BackgroundCommandCounts(running=1, unknown=1)
 
         # Once the healthy job finishes, only the backed-off unknown entry remains; wait honors remaining backoff.
         await _kill_job_dir(good_dir, sig=signal.SIGTERM)
-        assert await observer._refresh(due_only=True) == BackgroundCommandCounts(running=0, unknown=1)  # pyright: ignore[reportPrivateUsage]
+        assert await observer.refresh(due_only=True) == BackgroundCommandCounts(running=0, unknown=1)
         assert store.next_wait('conv-1', now=2.0, poll_interval=2.0) == 2.0
 
-        # Before t=4: due_only pass performs zero workspace I/O and keeps unknown=1 (no false zero).
+        # Before t=4: due-only pass performs zero workspace I/O and keeps unknown=1 (no false zero).
         reads_before = backend.read_calls
         now[0] = 3.0
-        assert await observer._refresh(due_only=True) == BackgroundCommandCounts(running=0, unknown=1)  # pyright: ignore[reportPrivateUsage]
+        assert await observer.refresh(due_only=True) == BackgroundCommandCounts(running=0, unknown=1)
         assert backend.read_calls == reads_before
 
         # t=4: streak 2 -> 8s backoff (next due at t=12); t=12: streak 3 -> capped at max_unknown_backoff (10s).
         now[0] = 4.0
-        assert await observer._refresh(due_only=True) == BackgroundCommandCounts(running=0, unknown=1)  # pyright: ignore[reportPrivateUsage]
+        assert await observer.refresh(due_only=True) == BackgroundCommandCounts(running=0, unknown=1)
         assert backend.read_calls == reads_before + 1
         assert store.next_wait('conv-1', now=4.0, poll_interval=2.0) == 8.0
 
         now[0] = 12.0
-        assert await observer._refresh(due_only=True) == BackgroundCommandCounts(running=0, unknown=1)  # pyright: ignore[reportPrivateUsage]
+        assert await observer.refresh(due_only=True) == BackgroundCommandCounts(running=0, unknown=1)
         assert store.next_wait('conv-1', now=12.0, poll_interval=2.0) == 10.0
 
         # A new event for the same job resets backoff immediately; once status.json finishes, entry drops cleanly.
         store.record('conv-1', workspace, bad_event)
         assert store.next_wait('conv-1', now=12.0, poll_interval=2.0) == 2.0
         bad_status.write_text('{"pid": 99, "exit_code": 0}', encoding='utf-8')
-        assert await observer._refresh(due_only=True) == BackgroundCommandCounts()  # pyright: ignore[reportPrivateUsage]
+        assert await observer.refresh(due_only=True) == BackgroundCommandCounts()
         assert store.next_wait('conv-1', now=12.0, poll_interval=2.0) is None
     finally:
         observer.close()

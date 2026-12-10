@@ -266,11 +266,8 @@ class BackgroundCommandObserver:
             except Exception:  # noqa: BLE001 -- backend-specific probe errors must not cancel the session loop
                 results[index] = CommandStatus(state='unknown')
 
-    async def refresh(self) -> BackgroundCommandCounts:
-        """Run one probe pass over all active jobs of the current conversation."""
-        return await self._refresh(due_only=False)
-
-    async def _refresh(self, *, due_only: bool) -> BackgroundCommandCounts:
+    async def refresh(self, *, due_only: bool = False) -> BackgroundCommandCounts:
+        """Run one probe pass over active jobs of the current conversation (`due_only` honors unknown backoff)."""
         async with self._lock():
             cid = self.conversation_id()
             now = self.clock()
@@ -325,7 +322,7 @@ class BackgroundCommandObserver:
                 await wake.wait()
                 continue
             wake = self._wake = anyio.Event()
-            await self._refresh(due_only=True)
+            await self.refresh(due_only=True)
             if (
                 self.enabled()
                 and not wake.is_set()
