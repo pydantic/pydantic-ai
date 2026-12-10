@@ -732,7 +732,7 @@ def _diff(request: PermissionRequest, current: str = '') -> str | None:
     pairs += [(edit.old_text, edit.new_text) for edit in write.replacements or ()]
     path = request.subject
     diff = ''.join(
-        line
+        line if line.endswith('\n') else f'{line}\n'
         for old, new in pairs
         for line in difflib.unified_diff(
             old.splitlines(keepends=True), new.splitlines(keepends=True), f'a/{path}', f'b/{path}', n=2

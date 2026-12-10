@@ -763,7 +763,7 @@ async def test_a_rule_file_question_diffs_against_the_current_file(tmp_path: Pat
     )
     whole, edit = person.asked
     assert proposed_diff(whole) == '--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n'
-    assert proposed_diff(edit) == '--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-old+newer'
+    assert proposed_diff(edit) == '--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-old\n+newer\n'
     output = io.StringIO()
     answerer = TerminalAnswerer(
         full_screen=bare_screen, console=Console(file=output, width=1000), runner=lambda menu: (DENY,)
@@ -776,7 +776,7 @@ async def test_a_rule_file_question_diffs_against_the_current_file(tmp_path: Pat
 async def test_a_rule_file_question_shows_the_path_when_the_file_is_large_or_unreadable(
     tmp_path: Path, config_home: Path
 ) -> None:
-    (tmp_path / 'AGENTS.md').write_text('x' * 100_000)
+    (tmp_path / 'AGENTS.md').write_text('x' * 100_001)
     (tmp_path / 'CLAUDE.md').write_bytes(b'\xff')
     large, unreadable = (await run(tmp_path, write('AGENTS.md'), write('CLAUDE.md'))).asked
     for asked, path in ((large, 'AGENTS.md'), (unreadable, 'CLAUDE.md')):
