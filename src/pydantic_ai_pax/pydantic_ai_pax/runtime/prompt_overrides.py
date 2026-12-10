@@ -27,6 +27,10 @@ def _effort_control(model: str) -> tuple[str, tuple[str, ...]] | None:
     return effort_control(model=model)
 
 
+class PromptOverrideError(ValueError):
+    """A prompt whose override words leave no text (and no images) to send."""
+
+
 @dataclass(kw_only=True)
 class PromptOverrides:
     """One-turn model and reasoning-effort overrides extracted from a prompt."""
@@ -35,6 +39,7 @@ class PromptOverrides:
     model: str | None = None
     effort_key: str | None = None
     effort: str | None = None
+    needs_prompt: bool = False
     resolved_models: dict[str, Model] = field(default_factory=dict[str, Model])
 
     @property
@@ -79,7 +84,12 @@ async def parse_prompt_overrides(
     if '$' not in text and '+' not in text:
         return PromptOverrides(text=text)
     known = known_models() if callable(known_models) else known_models
-    tokens: list[_Token] = [(match.start(), match.end(), match.group()) for match in _TOKEN.finditer(text)]
+    masked = _mask_code_spans(text)
+    tokens: list[_Token] = [
+        (match.start(), match.end(), match.group())
+        for match in _TOKEN.finditer(masked)
+        if masked[match.start() : match.end()] == match.group()
+    ]
     model: str | None = None
     effort_key: str | None = None
     effort: str | None = None
@@ -104,11 +114,13 @@ async def parse_prompt_overrides(
         removed.append(span)
     if not removed:
         return PromptOverrides(text=text)
+    stripped = _strip_spans(text, removed)
     return PromptOverrides(
-        text=_strip_spans(text, removed),
+        text=stripped,
         model=model,
         effort_key=effort_key,
         effort=effort,
+        needs_prompt=not stripped.strip(),
         resolved_models=resolved_models,
     )
 
@@ -261,6 +273,54 @@ def _strip_span(text: str, start: int, end: int) -> str:
     if at_line_start:
         return text[:start] + text[after_h:]
     return text[:before_h] + text[end:]
+
+
+_FENCE_LINE = re.compile(r'^[ \t]{0,3}(```+|~~~+)')
+
+
+def _mask_code_spans(text: str) -> str:
+    """Blank chars inside fenced blocks and inline backtick runs, keeping length and newlines."""
+    chars = list(text)
+    pos = 0
+    in_fence: str | None = None
+    while pos < len(text):
+        line_end = text.find('\n', pos)
+        line_end = len(text) if line_end == -1 else line_end
+        line = text[pos:line_end]
+        fence = _FENCE_LINE.match(line)
+        if fence is not None and (in_fence is None or line.lstrip().startswith(in_fence)):
+            in_fence = fence.group(1) if in_fence is None else None
+            _blank(chars, pos, line_end)
+        elif in_fence is not None:
+            _blank(chars, pos, line_end)
+        else:
+            _mask_inline(chars, text, pos, line_end)
+        pos = line_end + 1
+    return ''.join(chars)
+
+
+def _blank(chars: list[str], start: int, end: int) -> None:
+    for index in range(start, end):
+        if chars[index] != '\n':
+            chars[index] = ' '
+
+
+def _mask_inline(chars: list[str], text: str, start: int, end: int) -> None:
+    index = start
+    while index < end:
+        if text[index] != '`':
+            index += 1
+            continue
+        run_end = index
+        while run_end < end and text[run_end] == '`':
+            run_end += 1
+        closer = text.find('`' * (run_end - index), run_end, end)
+        if closer == -1:
+            index = run_end
+            continue
+        span_end = closer + (run_end - index)
+        _blank(chars, index, span_end)
+        index = span_end
 
 
 def _is_url_shaped(name: str, known_models: Collection[str] = ()) -> bool:

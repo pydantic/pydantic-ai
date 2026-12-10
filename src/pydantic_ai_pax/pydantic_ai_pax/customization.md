@@ -773,7 +773,7 @@ ValueError.
 saves it for that model; `/effort reset` removes it. Custom parameters stay
 unchanged: remove any that override effort with `/model settings` first. Models
 without an effort control say so. `/effort` and `/fast` run mid-turn for the next
-request. A prompt can use `$MODEL[+EFFORT]` or bare `+EFFORT` for that turn only.
+request. A prompt can use `$MODEL[+EFFORT]` or bare `+EFFORT` once; code spans are ignored; a lone word needs text.
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs

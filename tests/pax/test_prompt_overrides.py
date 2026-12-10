@@ -27,7 +27,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.model_options import effort_control
 from pydantic_ai_pax.models.model_settings import GLM_REASONING_EFFORTS
 from pydantic_ai_pax.plugins import TurnStart
-from pydantic_ai_pax.runtime.prompt_overrides import parse_prompt_overrides
+from pydantic_ai_pax.runtime.prompt_overrides import PromptOverrideError, parse_prompt_overrides
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
@@ -128,7 +128,12 @@ def _recording_shell(
 @pytest.mark.parametrize(
     ('prompt', 'expected_model', 'expected_effort', 'expected_text'),
     [
-        ('$anthropic:claude-opus-4-6', 'anthropic:claude-opus-4-6', None, ''),
+        (
+            '$anthropic:claude-opus-4-6',
+            'anthropic:claude-opus-4-6',
+            None,
+            '',
+        ),  # needs_prompt, pinned at turn level below
         ('$anthropic:claude-opus-4-6 explain this', 'anthropic:claude-opus-4-6', None, 'explain this'),
         ('explain this $anthropic:claude-opus-4-6', 'anthropic:claude-opus-4-6', None, 'explain this'),
         ('explain $anthropic:claude-opus-4-6 this', 'anthropic:claude-opus-4-6', None, 'explain this'),
@@ -854,6 +859,73 @@ async def test_invalid_saved_settings_on_override_model_closes_resolved_model(tm
         assert 'Invalid saved model settings for anthropic:claude-opus-4-6' in buf.getvalue()
         assert len(built) == before + 1
         assert built[-1].enters == 1 and built[-1].exits == 1
+    finally:
+        await shell.close('exit')
+
+
+async def test_lone_override_word_refuses_turn_and_sends_nothing(tmp_path: Path) -> None:
+    shell, buf, calls, _ = _recording_shell(tmp_path, session_model='openai:gpt-5')
+    try:
+        for text in ('$anthropic:claude-opus-4-6', '+high', '$openai:gpt-5 +high'):
+            ended = await shell.run_turn(TurnStart(text=text))
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, PromptOverrideError)
+            assert str(ended.error) == 'Add a prompt after `$MODEL`/`+EFFORT`.'
+        assert calls == []
+        assert buf.getvalue().count('Add a prompt after `$MODEL`/`+EFFORT`.') == 3
+        # History holds no empty user turn, and the next prompt still runs.
+        assert not any(
+            isinstance(part, UserPromptPart) and part.content == ''
+            for message in shell.session.messages
+            for part in getattr(message, 'parts', [])
+            if isinstance(part, UserPromptPart)
+        )
+        ended = await shell.run_turn(TurnStart(text='hello'))
+        assert ended.outcome == 'completed', ended.error
+        assert calls[-1][1] == 'hello'
+    finally:
+        await shell.close('exit')
+
+
+async def test_override_words_in_code_spans_are_ignored(tmp_path: Path) -> None:
+    shell, _, _, _ = _recording_shell(tmp_path, session_model='openai:gpt-5')
+    try:
+        prompt = 'explain this diff:\n```diff\n+high\n```'
+        parsed = await parse_prompt_overrides(
+            prompt,
+            session_model='openai:gpt-5',
+            expand_model=shell.session.expand_model,
+            resolve_model=shell.session.resolve_model,
+            settings_model=shell.context.settings_model,
+            known_models=shell.context.models(),
+        )
+        assert parsed.model is None and parsed.effort is None
+        assert parsed.text == prompt and not parsed.needs_prompt
+        await parsed.close()
+
+        inline = await parse_prompt_overrides(
+            'what does `+high` do?',
+            session_model='openai:gpt-5',
+            expand_model=shell.session.expand_model,
+            resolve_model=shell.session.resolve_model,
+            settings_model=shell.context.settings_model,
+            known_models=shell.context.models(),
+        )
+        assert inline.effort is None and inline.text == 'what does `+high` do?'
+        await inline.close()
+
+        # A real override outside the fence still applies, fence intact.
+        mixed = await parse_prompt_overrides(
+            '+high see:\n```\n+low\n```',
+            session_model='openai:gpt-5',
+            expand_model=shell.session.expand_model,
+            resolve_model=shell.session.resolve_model,
+            settings_model=shell.context.settings_model,
+            known_models=shell.context.models(),
+        )
+        assert mixed.effort == 'high'
+        assert '+low' in mixed.text
+        await mixed.close()
     finally:
         await shell.close('exit')
 

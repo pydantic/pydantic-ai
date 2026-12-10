@@ -121,7 +121,7 @@ from pydantic_ai_pax.runtime.plan_mode import (
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
-from pydantic_ai_pax.runtime.prompt_overrides import PromptOverrides, parse_prompt_overrides
+from pydantic_ai_pax.runtime.prompt_overrides import PromptOverrideError, PromptOverrides, parse_prompt_overrides
 from pydantic_ai_pax.runtime.question_status import QuestionStatus
 from pydantic_ai_pax.runtime.session import (
     FamilyDefaults,
@@ -2151,6 +2151,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             )
         )
         target_model = override.model or session_model
+        if override.needs_prompt and not images:
+            await override.close()
+            error = PromptOverrideError('Add a prompt after `$MODEL`/`+EFFORT`.')
+            self.console.print(str(error), style=theme.color(theme.ERROR), markup=False)
+            self.console.print()
+            return TurnEnd(text=override.text, outcome='failed', error=error)
         try:
             turn_settings = self.context.live_model_overrides(target_model, extra=override.extra_settings)
             turn_defaults = self.context.model_defaults(target_model)
