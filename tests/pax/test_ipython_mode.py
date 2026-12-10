@@ -162,7 +162,8 @@ class _ScriptedRunner:
             for tool in info.function_tools:
                 if tool.name == 'run_code' and tool.description is not None:
                     self.run_code_descriptions.append(tool.description)
-        elif isinstance(part, ToolReturnPart):
+        else:
+            assert isinstance(part, ToolReturnPart)
             self.results.append(part.content)
         assert self._active_prompt is not None
         self.step_instructions_by_prompt.setdefault(self._active_prompt, []).append(info.instructions or '')
@@ -599,11 +600,8 @@ class TestIPythonCodeModeBehavior:
             messages: list[ModelMessage], info: AgentInfo
         ) -> AsyncIterator[DeltaToolCalls | str]:
             [part] = downgrade_after_first(messages, info).parts
-            if isinstance(part, TextPart):
-                yield part.content
-            else:
-                assert isinstance(part, ToolCallPart)
-                yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
+            assert isinstance(part, ToolCallPart)
+            yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
 
         shell.agent = Agent(FunctionModel(downgrade_after_first, stream_function=stream_downgrade))
         shell.session.agent = shell.agent
