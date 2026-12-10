@@ -1680,8 +1680,8 @@ class TestDualStackRouterAndClientToolsetFallback:
         started = asyncio.Event()
 
         async def slow_stream(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
-            started.set()
             yield 'started'
+            started.set()
             await asyncio.Event().wait()
 
         race_adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=slow_stream)))
