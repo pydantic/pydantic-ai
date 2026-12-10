@@ -45,7 +45,9 @@ REVIEW_GATE_CONTEXTS: dict[ReviewGate, str] = {
     'github-dir': 'Gate: .github changes by a maintainer',
     'dispositions': 'Gate: review findings dispositioned',
 }
-REVIEW_CONTEXTS: dict[ReviewGate, str] = REVIEW_GATE_CONTEXTS | {lane.id: area_context(lane) for lane in AREA_LANES}
+# Declared so pyright keeps the `AreaId` literal keys instead of widening the comprehension to `dict[str, str]`.
+AREA_CONTEXTS: dict[ReviewGate, str] = {lane.id: area_context(lane) for lane in AREA_LANES}
+REVIEW_CONTEXTS: dict[ReviewGate, str] = {**REVIEW_GATE_CONTEXTS, **AREA_CONTEXTS}
 
 
 def admission_only_gates() -> list[ReviewGate]:
