@@ -446,9 +446,10 @@ def test_a_reloaded_huge_write_overwrite_bounds_and_truncates_its_diff(make_web:
 
 
 async def test_only_committed_writes_are_stamped(tmp_path: Path) -> None:
-    """A committed write stamps its diff, while cancelled and failed writes and edits stay unstamped."""
+    """A committed write stamps its diff, while a cancelled write, a write invalidated by a concurrent change, a write rejected before announcement, and edits stay unstamped."""
     (tmp_path / 'committed.py').write_text('a\n', encoding='utf-8')
     (tmp_path / 'cancelled.py').write_text('a\n', encoding='utf-8')
+    (tmp_path / 'raced.py').write_text('a\n', encoding='utf-8')
     (tmp_path / 'dir').mkdir()
     seen: list[tuple[str, bool]] = []
 
@@ -458,6 +459,9 @@ async def test_only_committed_writes_are_stamped(tmp_path: Path) -> None:
                 seen.append(('cancel', event.cancelled))
                 event.cancel()
                 seen.append(('after-cancel', event.cancelled))
+            if isinstance(event, FileChangeRequestedEvent) and event.path == 'raced.py':
+                # Rewrite the file while the write is announced, so the guard re-hash rejects it.
+                await anyio.Path(tmp_path / 'raced.py').write_text('c\n')
 
     async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
@@ -478,6 +482,11 @@ async def test_only_committed_writes_are_stamped(tmp_path: Path) -> None:
                     name='write_file', json_args=json.dumps({'path': 'dir', 'content': 'b\n'}), tool_call_id='wfail'
                 ),
                 3: DeltaToolCall(
+                    name='write_file',
+                    json_args=json.dumps({'path': 'raced.py', 'content': 'b\n'}),
+                    tool_call_id='wraced',
+                ),
+                4: DeltaToolCall(
                     name='edit_file',
                     json_args=json.dumps({'path': 'committed.py', 'old_text': 'b\n', 'new_text': 'c\n'}),
                     tool_call_id='e1',
@@ -502,6 +511,8 @@ async def test_only_committed_writes_are_stamped(tmp_path: Path) -> None:
     assert returns['wok'].metadata is not None and WRITE_DIFF in returns['wok'].metadata
     assert returns['wcancel'].metadata is None
     assert returns['wfail'].metadata is None
+    assert returns['wraced'].outcome != 'success'
+    assert returns['wraced'].metadata is None
     assert returns['e1'].metadata is None
 
 

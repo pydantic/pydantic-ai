@@ -22,8 +22,10 @@ from rich.console import Console
 from rich.text import Text
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
+    AgentStreamEvent,
     CompactionPart,
     ModelMessage,
     ModelRequest,
@@ -34,7 +36,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.file_system import FileSystem
+from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileSystem
 from pydantic_ai_harness.step_persistence import conversations as conversations_store
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax import chat
@@ -557,8 +559,18 @@ async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_
                 )
             }
 
+    class ForkSave(AbstractCapability[None]):
+        async def on_event(self, ctx: RunContext[None], *, event: AgentStreamEvent) -> None:
+            # The fork's save lands while the foreground's write is announced but uncommitted.
+            if isinstance(event, FileChangeRequestedEvent):
+                if self.child is not None and self.child.write_diffs is not None:
+                    self.child.write_diffs.stamp(self.child.messages)
+
+        child: Session[None, str] | None = None
+
+    listener = ForkSave()
     shell = create_shell(
-        Agent(FunctionModel(stream_function=turns), capabilities=[FileSystem(root_dir=tmp_path)]),
+        Agent(FunctionModel(stream_function=turns), capabilities=[FileSystem(root_dir=tmp_path), listener]),
         deps=None,
         plugins=(),
         usage_limits=None,
@@ -569,16 +581,8 @@ async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_
         project=ProjectSettings(),
         headless=True,
     )
-    child = await shell.fork_session(None, [])
-    original_save = type(shell.session)._save_turn
-
-    async def interleaved_save(self: object, *, outcome: str) -> None:
-        if self is not child and child.write_diffs is not None:
-            child.write_diffs.stamp(child.messages)
-        await original_save(self, outcome=outcome)  # type: ignore[arg-type]
-
+    listener.child = await shell.fork_session(None, [])
     shell.session.plugins = shell.run_plugins()
-    monkeypatch.setattr(type(shell.session), '_save_turn', interleaved_save)
     result = await shell.session.prompt('overwrite a.py')
     [return_part] = [
         part
