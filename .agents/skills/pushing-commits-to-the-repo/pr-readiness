@@ -55,6 +55,8 @@ REVIEW_CHECKS = 'PR Review Checks'
 # The apps a ruleset pins required checks to, by id. GitHub reports a commit status's creator by login only, and
 # an app that isn't public can't be looked up by login, so a pinned status context is matched through this table.
 STATUS_APPS: dict[int, str] = {6050624: 'pydantic-ai-review-gates', 15368: 'github-actions'}
+# The conclusions GitHub counts as passing for a required check: a job skipped by `if:` still satisfies the rule.
+PASSING = frozenset({'SUCCESS', 'NEUTRAL', 'SKIPPED'})
 # Every control character but tab, newlines included: one printed item must stay one line, so untrusted text
 # such as a file name can't add a line of its own, like a forged verdict.
 CONTROL = re.compile(r'[\x00-\x08\x0a-\x1f\x7f\x85\x9b\u2028\u2029]')
@@ -354,7 +356,7 @@ def evaluate(snap: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
         context = contexts.get(name)
         if context is None:
             block('required_checks', f'required check {name!r} has not reported on this head')
-        elif context['state'] != 'SUCCESS':
+        elif context['state'] not in PASSING:
             block('required_checks', f'required check {name!r} is {context["state"]}', context['url'])
     gate = contexts.get(DISPOSITIONS)
     if gate is None or gate['state'] != 'SUCCESS':
@@ -395,8 +397,14 @@ def evaluate(snap: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
             and match[1] in snap['verified_runs']
         ]
         latest = max(marked, key=lambda review: review['submittedAt'] or '', default=None)
-        if latest is None:
-            block('douwebot', 'no verified douwebot review of this head (exempt only for an obviously trivial S PR)')
+        if latest is None and 'size: S' in labels:
+            # Whether an S PR is obviously trivial is the agent's judgment, which the script can't make.
+            result['notes'].append(
+                'no douwebot review of this head: required unless this S PR is obviously trivial'
+                ' (state that judgment in the PR body)'
+            )
+        elif latest is None:
+            block('douwebot', 'no verified douwebot review of this head')
         elif latest['state'] != 'APPROVED':
             block('douwebot', f'douwebot left {latest["state"]} on this head', latest['url'])
 

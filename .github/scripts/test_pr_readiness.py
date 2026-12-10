@@ -123,6 +123,26 @@ def test_a_finished_pull_request_is_terminal(state: str):
     assert pr_readiness.evaluate(snap(pull={'state': state}), {})['verdict'] == state
 
 
+def test_a_missing_douwebot_review_on_an_s_pr_is_a_note():
+    """The merge bar exempts an obviously trivial S PR, a judgment the script leaves to the agent."""
+    result = pr_readiness.evaluate(snap(pull={'labels': {'nodes': [{'name': 'size: S'}]}}, reviews=[]), {})
+    assert result['verdict'] == 'READY'
+    assert any(note.startswith('no douwebot review of this head: required unless') for note in result['notes'])
+    # A douwebot review that isn't an approval still blocks an S PR.
+    changes = [
+        review(1, bot('github-actions'), 'CHANGES_REQUESTED', f'Blocking findings are recorded inline.\n\n{MARKER}')
+    ]
+    result = pr_readiness.evaluate(snap(pull={'labels': {'nodes': [{'name': 'size: S'}]}}, reviews=changes), {})
+    assert 'douwebot' in checks(result)
+
+
+@pytest.mark.parametrize('conclusion', ['NEUTRAL', 'SKIPPED'])
+def test_a_neutral_or_skipped_required_check_passes(conclusion: str):
+    """GitHub counts these as passing for a required check, so the script does too."""
+    result = pr_readiness.evaluate(snap(contexts=[check('check', conclusion), *CONTEXTS[1:]]), {})
+    assert 'required_checks' not in checks(result)
+
+
 def test_a_queued_pull_request_is_terminal():
     assert pr_readiness.evaluate(snap(pull={'isInMergeQueue': True}), {})['verdict'] == 'QUEUED'
 
@@ -150,6 +170,7 @@ def test_a_queued_pull_request_is_terminal():
         ({'pull': {'labels': {'nodes': [{'name': 'size: M'}, {'name': 'needs-durable-exec-review'}]}}}, 'labels'),
         ({'pull': {'labels': {'nodes': [{'name': 'size: M'}, {'name': 'douwebot'}]}}}, 'douwebot'),
         ({'reviews': []}, 'douwebot'),
+        ({'contexts': [check('check', 'CANCELLED'), *CONTEXTS[1:]]}, 'required_checks'),
         ({'reviews': [review(1, bot('github-actions'), 'CHANGES_REQUESTED', f'Blocking findings are recorded inline.\n\n{MARKER}')]}, 'douwebot'),
         (
             {'reviews': [review(1, bot('github-actions'), 'APPROVED', MARKER.replace(HEAD, OLD))]},
