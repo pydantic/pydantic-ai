@@ -805,6 +805,10 @@ _(This example is complete, it can be run "as is")_
     step persistence stores, saved conversations and sub-agent task records, and [Pax](harness/pax.md)'s
     web sessions load record-less tool results by the default rules above. Let a durable run started
     before v2.66.0 finish before you upgrade, or run it again, so its tool results keep their files.
+    The harness stores keep their own row format (message references and stored media), and their APIs take
+    no validation context, so the `ModelMessagesTypeAdapter` route above doesn't apply to their data: a
+    record-less tool result saved there before v2.66.0 can't be rebuilt, and continuing or forking that run
+    sees its file-shaped items as plain mappings.
 
     A URL whose media type Pydantic AI can't infer from the URL is serialized with `media_type: null`,
     which validates back into the URL part's default (no media type) and dumps `null` again, in a tool
