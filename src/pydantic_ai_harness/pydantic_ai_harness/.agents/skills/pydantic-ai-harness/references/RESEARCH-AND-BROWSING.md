@@ -436,7 +436,7 @@ policy = EgressPolicy(
 )
 public = ('93.184.215.14',)
 print(policy.refuse(EgressRequest('https://evil.test/', 'subframe', resolved_addresses=public)))
-# > domain not in allowed_domains
+#> domain not in allowed_domains
 ```
 
 Gotchas:

@@ -476,14 +476,15 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                 route_args = proxied_chromium_args(http_port, socket_port)
                 self._proxied = True
             self._launched_proxy = effective_proxy
+            chrome_args = [
+                *GUARD_ARGS,
+                *(KEPT_PROFILE_ARGS if self.user_data_dir is not None else ()),
+                *self.extra_args,
+            ]
             self._client, attached = await stack.enter_async_context(
                 connect_or_launch_chrome(
-                    extra_args=[
-                        *route_args,
-                        *GUARD_ARGS,
-                        *(KEPT_PROFILE_ARGS if self.user_data_dir is not None else ()),
-                        *self.extra_args,
-                    ],
+                    # Chrome keeps a repeated flag's last value, so under a proxy `extra_args` cannot undo the route.
+                    extra_args=[*route_args, *chrome_args] if effective_proxy is None else [*chrome_args, *route_args],
                     preferences=GUARD_PREFERENCES,
                     headless=self.headless,
                     chrome_path=self.chrome_path,
@@ -529,6 +530,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         if self._entered == 0:
             raise RuntimeError('`CDPBrowserToolset` must be entered (by an agent run) before its tool is called')
         async with self._start_lock:
+            # Checked again: another run may have started Chrome on its own route while this one waited.
+            self._check_egress_route()
             if not self._open():
                 exited = self._exit_stack is not None
                 if exited and self.session_scope == 'run':

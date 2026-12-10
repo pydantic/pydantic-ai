@@ -18,7 +18,7 @@ import shutil
 import socket
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -28,7 +28,8 @@ from inline_snapshot import snapshot
 from pydantic import JsonValue
 
 from pydantic_ai import Agent, AgentRunResult
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai._egress import set_current_egress_proxy
+from pydantic_ai.capabilities import AbstractCapability, EgressProxy
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -189,6 +190,35 @@ class TestCDPBrowser:
             '--disable-features=FedCm,Reporting,NetworkErrorLogging,WebPayments'
         ]
         assert '--disable-extensions' not in chrome.launches[0]
+
+    async def test_extra_args_cannot_undo_the_egress_proxy_flags(self, chrome: FakeChrome):
+        capability = CDPBrowser(
+            proxy='http://127.0.0.1:4750', extra_args=('--force-webrtc-ip-handling-policy=default',)
+        )
+        await Agent(calls_then_reply(), capabilities=[capability]).run('hi')
+        values = [arg for arg in chrome.launches[0] if arg.startswith('--force-webrtc-ip-handling-policy=')]
+        assert values[-1] == '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'
+
+    async def test_a_shared_browser_refuses_a_concurrent_first_use_on_another_egress_route(self, chrome: FakeChrome):
+        """Both runs pass the first route check before Chrome starts, so the one that waits is checked again."""
+        toolset = CDPBrowser(session_scope='agent', defer_loading=True).get_toolset()
+        refused: list[str] = []
+
+        async def use(proxy: EgressProxy | None) -> None:
+            with set_current_egress_proxy(proxy) if proxy is not None else nullcontext():
+                try:
+                    await toolset.browser_cdp('Page.captureScreenshot')
+                except UserError as e:
+                    refused.append(str(e))
+
+        async with toolset:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(use, EgressProxy('http://127.0.0.1:4750'))
+                tg.start_soon(use, None)
+        await toolset.aclose()
+
+        assert len(chrome.launches) == 1
+        assert len(refused) == 1 and 'already bound to a different egress proxy' in refused[0]
 
     async def test_chrome_launches_with_the_guard_preferences(self, chrome: FakeChrome):
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')

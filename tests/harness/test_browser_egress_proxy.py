@@ -15,7 +15,7 @@ import importlib.util
 import ipaddress
 import ssl
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from typing import get_args
 
@@ -23,10 +23,16 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai._egress import set_current_egress_proxy
 from pydantic_ai.capabilities import Egress, EgressProxy
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
+from tests.conftest import try_import
+
+with try_import():
+    # Module level: a first import inside a test would block the event loop.
+    from pydantic_ai_harness.playwright import PlaywrightBrowserSession as SharedPlaywrightSession
 
 PLAYWRIGHT_INSTALLED = importlib.util.find_spec('playwright') is not None
 WEBSOCKETS_INSTALLED = importlib.util.find_spec('websockets') is not None
@@ -832,6 +838,29 @@ class TestPlaywrightBrowser:
             len({flag for flags in failed_attempts for flag in flags if flag.startswith('--proxy-server=')}) == 1
         )
 
+    async def test_a_shared_session_refuses_a_concurrent_first_use_on_another_egress_route(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Both callers pass the first route check before a page exists, so the one that waits is checked again."""
+        attempts, _, _ = _install_fake_playwright(monkeypatch)
+        refused: list[str] = []
+
+        async with SharedPlaywrightSession() as session:
+
+            async def use(proxy: EgressProxy | None) -> None:
+                with set_current_egress_proxy(proxy) if proxy is not None else nullcontext():
+                    try:
+                        await session.ensure_page()
+                    except UserError as e:
+                        refused.append(str(e))
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(use, EgressProxy('http://127.0.0.1:4750'))
+                tg.start_soon(use, None)
+
+        assert len(attempts) == 1
+        assert len(refused) == 1 and 'already bound to a different egress proxy' in refused[0]
+
 
 @pytest.mark.skipif(not WEBSOCKETS_INSTALLED, reason='websockets is not installed')
 class TestCDPBrowser:
@@ -938,19 +967,6 @@ class TestCDPBrowser:
                 with pytest.raises(OSError, match='stop here'):
                     async with CDPBrowser(chrome_path=__file__, proxy=proxy_url).get_toolset():
                         pass  # pragma: no cover
-
-    async def test_shared_cdp_browser_refuses_a_run_with_another_egress_route(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """`session_scope='agent'` keeps one Chrome, whose connections stay on the route it was launched with."""
-        from pydantic_ai_harness.cdp_browser import CDPBrowser
-
-        toolset = CDPBrowser(session_scope='agent', defer_loading=True).get_toolset()
-        monkeypatch.setattr(toolset, '_exit_stack', AsyncExitStack())
-        with pytest.raises(UserError, match='already bound to a different egress proxy'):
-            async with toolset:
-                monkeypatch.setattr(toolset, '_launched_proxy', EgressProxy('http://127.0.0.1:4750'))
-                await toolset.browser_cdp('Page.captureScreenshot')
 
     async def test_deferred_cdp_browser_navigation_precheck_and_proxy_false_opt_out_under_run_egress(
         self, monkeypatch: pytest.MonkeyPatch

@@ -1280,6 +1280,8 @@ class PlaywrightBrowserSession:
             raise BrowserUnavailableError(self.launch_error)
         if self.page is None:
             async with self._launch_lock:
+                # Checked again: another caller may have launched on its own route while this one waited.
+                self.check_egress_route()
                 if self.page is None and self.launch_error is None:
                     if self._driver_cm is None:
                         # Not a `BrowserUnavailableError`: nothing the model does can
@@ -2281,9 +2283,6 @@ class PlaywrightBrowserSession:
             self._cdp_url = None
         self.launch_error = None
         self.dialog_decision = None
-        self.events.clear()
-        self.events_recorded = 0
-        self.operation_events_mark = 0
         self._admitted_documents.clear()
         return self
 
