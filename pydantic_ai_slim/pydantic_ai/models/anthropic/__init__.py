@@ -307,13 +307,13 @@ try:
     )
     from ._request_params import (
         MAX_NON_STREAMING_TOKENS,
+        MIN_TOKENS_AFTER_THINKING_BUDGET,
         CountTokensArgs,
         MessagesCreateArgs,
         PreparedMessagesCreate,
         build_extra_body,
         default_max_tokens,
         extra_body_thinking,
-        fit_thinking_budget,
         resolve_anthropic_service_tier,
         resolve_effective_thinking,
         with_max_retries_keeping_aws_profile,
@@ -527,6 +527,10 @@ _INFERENCE_GEO_UNSUPPORTED_CLIENTS = (
 # managed) and Microsoft Foundry, not on Bedrock or Vertex AI (Google managed).
 _MESSAGE_THREADS_UNSUPPORTED_CLIENTS = (AsyncAnthropicBedrock, AsyncAnthropicBedrockMantle, AsyncAnthropicVertex)
 
+# The smallest `budget_tokens`, `max_tokens > budget_tokens`, and the interleaved thinking exception to it:
+# https://platform.claude.com/docs/en/build-with-claude/extended-thinking#budget-rules-and-tuning
+_MIN_THINKING_BUDGET = 1024
+_INTERLEAVED_THINKING_BETA = 'interleaved-thinking-2025-05-14'
 _ANTHROPIC_TASK_BUDGETS_BETA = 'task-budgets-2026-03-13'
 _ANTHROPIC_TURN_SCOPED_SYSTEM_BETA = 'mid-conversation-system-clear-at-2026-08-21'
 _ANTHROPIC_FILES_API_BETA = 'files-api-2025-04-14'
@@ -2175,13 +2179,21 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         )
         betas.update(native_tool_betas)
         context_management = self._add_compaction_params(messages, betas, model_settings)
-        # Only the budget unified `thinking` picked is lowered, never one the user set.
+        # Only a budget unified `thinking` picked is lowered, and only when Anthropic would reject it and a valid one
+        # exists. The new budget leaves the answer the same room the default `max_tokens` does, down to the minimum.
         if (
             anthropic_profile.get('anthropic_fits_thinking_budget_to_max_tokens', False)
             and (explicit_max_tokens := model_settings.get('max_tokens')) is not None
             and not model_settings.get('anthropic_thinking')
+            and not isinstance(thinking, Omit)
+            and thinking['type'] == 'enabled'
+            and _MIN_THINKING_BUDGET < explicit_max_tokens <= thinking['budget_tokens']
+            and _INTERLEAVED_THINKING_BETA not in betas
         ):
-            thinking = fit_thinking_budget(thinking, explicit_max_tokens, betas)
+            thinking = thinking.copy()
+            thinking['budget_tokens'] = max(
+                _MIN_THINKING_BUDGET, explicit_max_tokens - MIN_TOKENS_AFTER_THINKING_BUDGET
+            )
             effective_thinking = resolve_effective_thinking(model_settings, thinking)
         stop_sequences = model_settings.get('stop_sequences', OMIT)
         if compaction is not None:

@@ -209,11 +209,12 @@ async def test_unified_thinking_budget_is_kept_with_interleaved_thinking(
     )
 
     assert '391' in result.output
-    assert request_capture.body('/v1/messages')['thinking'] == {
-        'type': 'enabled',
-        'budget_tokens': 16384,
-        'display': 'summarized',
-    }
+    body = request_capture.body('/v1/messages')
+    assert (body['thinking'], body['max_tokens']) == (
+        {'type': 'enabled', 'budget_tokens': 16384, 'display': 'summarized'},
+        16000,
+    )
+    assert 'interleaved-thinking-2025-05-14' in request_capture.headers[0]['anthropic-beta']
 
 
 @pytest.mark.parametrize(
