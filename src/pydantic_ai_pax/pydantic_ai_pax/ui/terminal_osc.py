@@ -19,6 +19,88 @@ SAVE_TITLE = '\x1b[22;0t'
 """Push the terminal's current window/tab title onto its title stack."""
 RESTORE_TITLE = '\x1b[23;0t'
 """Pop the terminal's previous window/tab title from its title stack."""
+_TMUX_PREFIX = '\x1bPtmux;'
+
+
+def _scan_osc(data: str, start: int) -> tuple[bool, int] | None:
+    """Classify an OSC starting at `start`: `(forward_to_terminal, next_pos)`, or `None` if unfinished."""
+    bel = data.find('\x07', start + 2)
+    next_esc = data.find('\x1b', start + 2)
+    if bel == -1 and next_esc == -1:
+        return None
+    if bel != -1 and (next_esc == -1 or bel < next_esc):
+        return (not data.startswith('\x1b]8;', start)), bel + 1
+    if next_esc + 1 == len(data):
+        return None
+    if data[next_esc + 1] == '\\':
+        return (not data.startswith('\x1b]8;', start)), next_esc + 2
+    return False, next_esc
+
+
+def _scan_tmux_passthrough(data: str, start: int) -> tuple[bool, int] | None:
+    """Classify a DCS starting at `start`: `(forward_to_terminal, next_pos)`, or `None` if unfinished."""
+    if _TMUX_PREFIX.startswith(data[start:]):
+        return None
+    if not data.startswith(_TMUX_PREFIX, start):
+        return False, start + 2
+    cursor = start + len(_TMUX_PREFIX)
+    while True:
+        next_esc = data.find('\x1b', cursor)
+        if next_esc == -1 or next_esc + 1 == len(data):
+            return None
+        nxt = data[next_esc + 1]
+        if nxt == '\x1b':
+            cursor = next_esc + 2
+            continue
+        if nxt == '\\':
+            return True, next_esc + 2
+        return False, next_esc
+
+
+def _scan_title_csi(data: str, start: int) -> tuple[bool, int] | None:
+    """Classify a CSI starting at `start`: forward title-stack CSI, hold prefixes, keep others as content."""
+    if data.startswith((SAVE_TITLE, RESTORE_TITLE), start):
+        return True, start + len(SAVE_TITLE)
+    if SAVE_TITLE.startswith(data[start:]) or RESTORE_TITLE.startswith(data[start:]):
+        return None
+    return False, start + 2
+
+
+def _scan_escape(data: str, esc: int) -> tuple[bool, int] | None:
+    """Classify one escape sequence at `esc`: `(forward_to_terminal, next_pos)`, or `None` if unfinished."""
+    if esc + 1 == len(data):
+        return None
+    nxt = data[esc + 1]
+    if nxt == ']':
+        return _scan_osc(data, esc)
+    if nxt == 'P':
+        return _scan_tmux_passthrough(data, esc)
+    if nxt == '[':
+        return _scan_title_csi(data, esc)
+    return False, esc + 2
+
+
+def scan_terminal_controls(data: str) -> tuple[list[str], str, str]:
+    """Split `data` into `(controls, content, unfinished_tail)` in one linear pass.
+
+    Forwards tmux DCS passthrough, non-hyperlink OSC, and title-stack CSI (`SAVE_TITLE`/`RESTORE_TITLE`).
+    Holds unfinished trailing controls (including split OSC 8 hyperlinks, which stay in `content` once complete).
+    """
+    controls: list[str] = []
+    content: list[str] = []
+    pos = 0
+    while (esc := data.find('\x1b', pos)) != -1:
+        if esc > pos:
+            content.append(data[pos:esc])
+        result = _scan_escape(data, esc)
+        if result is None:
+            return controls, ''.join(content), data[esc:]
+        forward, end = result
+        (controls if forward else content).append(data[esc:end])
+        pos = end
+    if pos < len(data):
+        content.append(data[pos:])
+    return controls, ''.join(content), ''
 
 
 class ProgressState(IntEnum):

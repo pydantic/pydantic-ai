@@ -17,10 +17,10 @@ from termflow.ansi.utils import ANSI_ESCAPE_RE, visible_length
 
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.recolor import recolor
+from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
 
-# Rich does not recognize palette OSC, tmux DCS passthrough, or title-stack CSI commands and renders their payload as text.
+# Rich does not recognize OSC commands and renders their payload as text.
 _OSC = re.compile(r'\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)')
-_TERMINAL_ESCAPE = re.compile(r'\x1bPtmux;(?:[^\x1b]|\x1b\x1b)*\x1b\\|\x1b\[2[23];0t')
 PREVIEW, DROP = '\ufdd2', '\ufdd3'
 """Marks in a Markdown part's stream: what follows `PREVIEW` shows until `DROP` removes it.
 
@@ -43,7 +43,8 @@ def replay_osc(match: re.Match[str]) -> str:
 
 def _strip_terminal_controls(text: str) -> str:
     """Drop terminal-only DCS/CSI/OSC controls while keeping safe OSC 8 hyperlinks."""
-    return _OSC.sub(replay_osc, _TERMINAL_ESCAPE.sub('', text))
+    _, content, tail = scan_terminal_controls(text)
+    return _OSC.sub(replay_osc, content + tail)
 
 
 @dataclass(frozen=True, kw_only=True)

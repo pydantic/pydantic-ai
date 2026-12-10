@@ -1,10 +1,12 @@
 """The live panel paints frames from the transcript, on the alternate screen, and prints the session on close."""
 
+import ast
 import asyncio
 import gc
 import io
 import weakref
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 from rich.console import Console
@@ -30,6 +32,9 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import (
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.transcript_view import SCROLLED_HINT
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
+from tests._regex_call_sites import call_sites_in
+from tests._regex_steps import linearity_failure
 from tests.pax.surface_terminal import SurfaceTerminal
 
 ROWS = ('TOP', 'DRAFT', 'BOTTOM', 'FOOTER')
@@ -680,6 +685,28 @@ def test_title_stack_csi_split_across_writes_forwards_whole(control: str) -> Non
             'before after',
             '',
         ]
+
+
+def test_terminal_control_scanning_is_linear_and_handles_malformed_escapes() -> None:
+    # Adversarial repeated ESC pairs and prefixes scan in one linear pass without backtracking.
+    repeated_esc = '\x1bPtmux;' + '\x1b\x1b' * 10_000
+    assert scan_terminal_controls(repeated_esc) == ([], '', repeated_esc)
+    repeated_prefix = '\x1bPtmux;\x1b' * 10_000
+    assert scan_terminal_controls(repeated_prefix) == ([], '', repeated_prefix)
+    # Malformed or non-terminal escapes stay in content and do not swallow valid controls that follow.
+    assert scan_terminal_controls('\x1b]11;bad\x1b]11;ok\x07') == (['\x1b]11;ok\x07'], '\x1b]11;bad', '')
+    assert scan_terminal_controls('\x1bPtmux;bad\x1b]9;ok\x07') == (['\x1b]9;ok\x07'], '\x1bPtmux;bad', '')
+    assert scan_terminal_controls('\x1bP+q\x1b7plain') == ([], '\x1bP+q\x1b7plain', '')
+    # Every regex in `terminal_osc.py`, `prompt_surface.py`, and `prompt_transcript.py` scans linearly.
+    pax_ui = Path(__file__).resolve().parents[2] / 'src/pydantic_ai_pax/pydantic_ai_pax/ui'
+    for rel in ('terminal_osc.py', 'prompt/prompt_surface.py', 'prompt/prompt_transcript.py'):
+        source = (pax_ui / rel).read_text()
+        for site in call_sites_in(rel, ast.parse(source), source):
+            if site.patterns is None:
+                continue
+            for pattern, flags in site.patterns:
+                for method in site.methods:
+                    assert linearity_failure(pattern, flags, method) is None, f'{site.location} ({method})'
 
 
 def press(column: int, row: int) -> str:
