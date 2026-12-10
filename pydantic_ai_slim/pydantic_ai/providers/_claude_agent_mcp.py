@@ -94,6 +94,10 @@ class ResponseEvents:
     continuing: bool = False
     """Whether the last API call stopped for Claude Code's own tool calls alone, so the response goes on."""
     _blocks: int = 0
+    _streaming: bool = False
+    """Whether an API call's blocks are still streaming, so a block can't be put between them."""
+    _held: list[dict[str, JsonValue]] = field(default_factory=list[dict[str, JsonValue]])
+    """Results reported while an API call's blocks were streaming, which follow its last block."""
     _calls_ours: bool = False
     _calls_external: bool = False
     _usage: dict[str, int] = field(default_factory=dict[str, int])
@@ -102,6 +106,7 @@ class ResponseEvents:
         match event.get('type'):
             case 'message_start':
                 self._blocks, self._calls_ours, self._calls_external, self.continuing = 0, False, False, False
+                self._streaming = True
                 if not self.started:
                     self.started = True
                     yield event
@@ -112,9 +117,7 @@ class ResponseEvents:
             case 'message_delta':
                 yield from self._message_delta(event)
             case 'message_stop':
-                if self.continuing:
-                    self.offset += self._blocks
-                else:
+                if not self.continuing:
                     yield event
             case _:  # pragma: no cover
                 yield event
@@ -122,7 +125,11 @@ class ResponseEvents:
     def tool_result(
         self, tool_use_id: str, content: str | list[dict[str, JsonValue]] | None, is_error: bool | None
     ) -> Iterator[dict[str, JsonValue]]:
-        """The result of one of Claude Code's own tool calls, as an MCP connector or web search result block."""
+        """The result of one of Claude Code's own tool calls, as an MCP connector or web search result block.
+
+        Claude Code can run a call, and report its result, before the API call that made it has finished streaming.
+        The result then waits for the API call's last block, so it doesn't take an index the API call's blocks use.
+        """
         block: dict[str, JsonValue]
         if tool_use_id in self.web_searches:
             error: JsonValue = {'type': 'web_search_tool_result_error', 'error_code': 'unavailable'}
@@ -138,6 +145,12 @@ class ResponseEvents:
                 'is_error': bool(is_error),
                 'content': _result_content(content),
             }
+        if self._streaming:
+            self._held.append(block)
+        else:
+            yield from self._result_block(block)
+
+    def _result_block(self, block: dict[str, JsonValue]) -> Iterator[dict[str, JsonValue]]:
         yield {'type': 'content_block_start', 'index': self.offset, 'content_block': block}
         yield {'type': 'content_block_stop', 'index': self.offset}
         self.offset += 1
@@ -189,6 +202,12 @@ class ResponseEvents:
             if isinstance(usage, dict) and isinstance(value := usage.get(name), int)
         }
         self.continuing = stop_reason == 'tool_use' and self._calls_external and not self._calls_ours
+        # The API call's blocks have all streamed: what follows them starts after the last.
+        self.offset += self._blocks
+        self._blocks, self._streaming = 0, False
+        held, self._held = self._held, []
+        for block in held:
+            yield from self._result_block(block)
         if self.continuing:
             for name, value in this_call.items():
                 self._usage[name] = self._usage.get(name, 0) + value

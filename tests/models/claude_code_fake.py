@@ -55,6 +55,9 @@ class FakeResponse:
     """The response waits for this event before it starts, keeping its session busy."""
     crash: BaseException | None = None
     """Reading from the process fails with this error instead of responding."""
+    early_results: bool = False
+    """Claude Code runs each of its own calls once the call's block has ended, and reports the result while the next
+    call's input is still streaming, as it does when it runs calls in parallel."""
 
 
 def text(content: str) -> dict[str, Any]:
@@ -323,7 +326,7 @@ class FakeSession(Transport):
                 self._report_error(response)
                 return
             if response.cut is not None:
-                self._stream(response, cut=True)
+                await self._stream(response, cut=True)
                 if response.cut == 'exit':
                     self._outbox.put_nowait(None)
                 elif response.cut == 'crash':
@@ -331,7 +334,7 @@ class FakeSession(Transport):
                 else:
                     self._send(self._result(num_turns=1, is_error=True, result='Connection error.'))
                 return
-            self._stream(response)
+            run = await self._stream(response)
             calls = [b for b in response.blocks if b['type'] == 'tool_use']
             answer = next((b for b in calls if b['name'] == 'StructuredOutput'), None)
             if answer and len(calls) == 1:
@@ -346,7 +349,7 @@ class FakeSession(Transport):
                 return
             for block in calls:
                 # Alongside other calls, Claude Code answers its own `StructuredOutput` itself and continues the turn.
-                if block is not answer:
+                if block is not answer and block['id'] not in run:
                     await self._call_tool(block)
 
     def _report_error(self, response: FakeResponse) -> None:
@@ -360,7 +363,8 @@ class FakeSession(Transport):
             result['api_error_status'] = response.api_error_status
         self._send(result)
 
-    def _stream(self, response: FakeResponse, *, cut: bool = False) -> None:
+    async def _stream(self, response: FakeResponse, *, cut: bool = False) -> set[str]:
+        """Stream the response, and return the IDs of the calls Claude Code ran while it streamed."""
         message: dict[str, Any] = {
             'id': 'msg_fake',
             'type': 'message',
@@ -372,6 +376,8 @@ class FakeSession(Transport):
             'usage': response.usage,
         }
         events: list[dict[str, Any]] = [{'type': 'message_start', 'message': message}]
+        # Claude Code's own calls whose blocks have ended, and which it hasn't run yet.
+        ended: list[dict[str, Any]] = []
         for index, block in enumerate(response.blocks):
             if block['type'] == 'text':
                 events += [
@@ -405,11 +411,18 @@ class FakeSession(Transport):
                 ]
             else:
                 start: dict[str, Any] = {**block, 'input': {}}
-                delta = {'type': 'input_json_delta', 'partial_json': json.dumps(block['input'])}
-                events += [
-                    {'type': 'content_block_start', 'index': index, 'content_block': start},
-                    {'type': 'content_block_delta', 'index': index, 'delta': delta},
-                ]
+                arguments = json.dumps(block['input'])
+                half = len(arguments) // 2 if response.early_results else len(arguments)
+                events.append({'type': 'content_block_start', 'index': index, 'content_block': start})
+                for piece in (arguments[:half], arguments[half:]):
+                    if piece:
+                        delta = {'type': 'input_json_delta', 'partial_json': piece}
+                        events.append({'type': 'content_block_delta', 'index': index, 'delta': delta})
+                    # Halfway through this call's input, Claude Code runs the calls before it.
+                    events += [{'run': call} for call in ended]
+                    ended = []
+                if response.early_results and not _ours(block):
+                    ended.append(block)
             events.append({'type': 'content_block_stop', 'index': index})
         if cut:
             events = events[:1]
@@ -419,13 +432,18 @@ class FakeSession(Transport):
                 # Claude Code's final usage repeats the input counts, as the Messages API's does.
                 {'type': 'message_delta', 'delta': stop, 'usage': response.usage}
             )
+        run: set[str] = set()
         for index, event in enumerate(events):
+            if call := event.get('run'):
+                await self._call_tool(call)
+                run.add(call['id'])
+                continue
             self._send({'type': 'stream_event', 'uuid': 'u', 'session_id': 'fake-session', 'event': event})
             if index == 0:
                 # Claude Code reports its status between a response's events.
                 self._send({'type': 'system', 'subtype': 'status', 'session_id': self.session_id})
         if cut:
-            return
+            return run
         # Claude Code reports the whole message before its `message_stop` event.
         assistant = {**message, 'content': response.blocks, 'stop_reason': response.stop_reason}
         transcript = self.script.transcripts.setdefault(self.session_id, []) if self.keeps_transcript else self.unkept
@@ -442,6 +460,7 @@ class FakeSession(Transport):
         self._send(
             {'type': 'stream_event', 'uuid': 'u', 'session_id': 'fake-session', 'event': {'type': 'message_stop'}}
         )
+        return run
 
     def _mcp_status(self) -> list[dict[str, str]]:
         """Like Claude Code: Pydantic AI's own server at once, the user's own once they've loaded."""
