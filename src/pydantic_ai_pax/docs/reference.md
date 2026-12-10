@@ -3352,6 +3352,13 @@ Pax reads `repo/src/.agents/skills` and `repo/src/.claude/skills`, then
 `repo/.agents/skills`. Outside a git repository, only the launch directory is
 searched.
 
+The model's catalog comes from the folder each run works in: a run whose
+workspace is another folder, such as an ACP session's or an `--agent` agent's own
+`LocalWorkspace`, reads that folder and its parents up to its own git root. The
+`/skill-name` commands and startup notices come from the launch directory. A
+non-local workspace, or a `Skills` you combine with `coder`'s, keeps the launch
+directory's folders.
+
 Folders that do not exist are skipped. Skills need a local workspace, so they
 are off on Windows. The model sees each skill's name and
 description and loads the instructions it needs, which tell it the skill's
