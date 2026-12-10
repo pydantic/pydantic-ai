@@ -357,15 +357,16 @@ async def test_url_valued_inline_model_stays_text(tmp_path: Path) -> None:
             )
             assert parsed.model is None and parsed.text == raw, raw
             await parsed.close()
-        # Chain whose expanded member is URL-shaped is rejected whole.
+        # Chain whose expanded member is URL-shaped is rejected whole: the prompt word itself is
+        # resolvable, so only the expansion guard (`any(_is_url_shaped(member, ...))`) can reject it.
         chained = await parse_prompt_overrides(
-            '$huggingface:https://attacker.example hi',
+            '$chain:evil hi',
             session_model='openai:gpt-5',
             expand_model=lambda _: ['huggingface:https://attacker.example'],
             resolve_model=lambda name: name,
             settings_model=lambda name: name,
         )
-        assert chained.model is None and chained.text == '$huggingface:https://attacker.example hi'
+        assert chained.model is None and chained.text == '$chain:evil hi'
         # Operator-known URL-shaped literal still resolves (saved explicitly outside the prompt).
         known_url = 'huggingface:https://attacker.example'
         saved = _TrackedFunctionModel(_noop_stream, model_name=known_url)
