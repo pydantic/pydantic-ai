@@ -97,7 +97,7 @@ class WebPlugin(Plugin[WebSettings]):
         """This launch's port, replacing the saved one, as `pax --web --port` sets it."""
         self.listen: str | None = None
         """This launch's address, replacing the saved one: loopback for a launcher's `pax --web --token-file`."""
-        # The composer it asks in follows the session asking, as the host does; the picker is the loading session's.
+        # Composer, screen, and picker console all follow the session asking.
         terminal = (
             TerminalAnswerer(full_screen=host.full_screen, console=host.console, composer=host.ask_in_composer)
             if host.console.is_terminal
@@ -133,6 +133,7 @@ class WebPlugin(Plugin[WebSettings]):
                 {'start': self._start_command, 'stop': self._stop_command, 'status': self._status_command},
                 default='start',
                 usage=USAGE,
+                during_turn=True,
                 args_during_turn=True,
             ),
         )

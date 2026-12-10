@@ -31,7 +31,10 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
 )
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
-from pydantic_ai.workspaces.windows import powershell_script
+from pydantic_ai.workspaces.windows import (
+    _job_objects,  # pyright: ignore[reportPrivateUsage]
+    powershell_script,
+)
 
 windows_only = pytest.mark.skipif(sys.platform != 'win32', reason='`WindowsWorkspaceBackend` runs only on Windows')
 
@@ -67,6 +70,13 @@ class TestWindowsCommands:
         assert result.stdout.strip() == 'WARNING: careful'
         assert ' : a <b> & _x000A_ \U0001f600\r\n' in result.stderr
         assert 'CLIXML' not in result.stderr
+
+    def test_a_refused_process_gets_no_job_object(self) -> None:
+        """Windows refuses `OpenProcess` for PID 0, as it can for a command that already exited.
+
+        A command exiting before `assign` is a timing race, so this calls `assign` directly.
+        """
+        assert _job_objects().assign(0) is None
 
     async def test_timeout_ends_the_whole_process_tree(self, tmp_path: Path) -> None:
         backend = WindowsWorkspaceBackend(tmp_path)

@@ -1431,6 +1431,7 @@ async def test_openai_responses_cache_instructions_not_relocated_after_compactio
         [
             {'id': None, 'encrypted_content': 'encrypted', 'type': 'compaction'},
             {'role': 'user', 'content': 'And order 5678?'},
+            {'role': 'system', 'content': 'Support policies.'},
         ]
     )
 
