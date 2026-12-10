@@ -15,11 +15,14 @@ from dotenv import find_dotenv, load_dotenv
 TELEMETRY_LOGGERS = ('logfire', 'opentelemetry')
 """Loggers of the telemetry SDKs, whose export retries, timeouts, and batch failures run on background threads."""
 
-_CONFIG_DIR_ENV_VARS = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE')
+CONFIG_DIR_ENV_VARS = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE')
 """Directory variables a checkout `.env` may not set for `pax acp`, whose plugin folder follows them."""
 
+LAUNCHER_ENV_VARS: dict[str, str | None] | None = None
+"""Launcher values of `CONFIG_DIR_ENV_VARS`, taken before `.env` loads; restored for `pax acp` in `cli.run`."""
 
-def _restore_config_dir_env(inherited: dict[str, str | None]) -> None:
+
+def restore_config_dir_env(inherited: dict[str, str | None]) -> None:
     """Drop config-directory variables `.env` filled in for `pax acp`, restoring launcher values."""
     for name, value in inherited.items():
         if value is None:
@@ -48,7 +51,8 @@ def quiet_telemetry_logs() -> Generator[None]:
 
 def main() -> None:
     """Load the project environment, then cover heavyweight imports with the splash."""
-    inherited = {name: os.environ.get(name) for name in _CONFIG_DIR_ENV_VARS}
+    global LAUNCHER_ENV_VARS
+    LAUNCHER_ENV_VARS = {name: os.environ.get(name) for name in CONFIG_DIR_ENV_VARS}
     dotenv_path = '.env'
     try:
         dotenv_path = find_dotenv(usecwd=True)
@@ -57,8 +61,6 @@ def main() -> None:
             load_dotenv(dotenv_path)
     except (OSError, UnicodeDecodeError) as exc:
         print(f'Ignoring `.env` at {dotenv_path!r}: {exc}', file=sys.stderr)
-    if len(sys.argv) == 2 and sys.argv[1] == 'acp':
-        _restore_config_dir_env(inherited)
 
     # Splash imports configuration, which must see the loaded environment.
     from pydantic_ai_pax.paths import config_dir

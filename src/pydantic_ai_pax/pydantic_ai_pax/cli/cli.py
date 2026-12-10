@@ -283,6 +283,16 @@ def _import_agent(args: argparse.Namespace) -> 'tuple[AbstractAgent[object, obje
     return imported.agent, imported.deps, imported.spec_model
 
 
+def _restore_acp_config_dir_env(args: argparse.Namespace) -> None:
+    """Restore launcher config-directory variables before `pax acp` builds its settings store."""
+    if args.command != 'acp':
+        return
+    from pydantic_ai_pax.__main__ import LAUNCHER_ENV_VARS, restore_config_dir_env
+
+    if LAUNCHER_ENV_VARS is not None:
+        restore_config_dir_env(LAUNCHER_ENV_VARS)
+
+
 def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: Splash | None) -> None:
     """Run the parsed command, or start the session it asks for."""
     try:
@@ -297,6 +307,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
     finally:
         if splash is not None:
             splash.stop()
+    _restore_acp_config_dir_env(args)
     _resolve_paths(args)
     _held = hold_environment()  # Open until exit, so `/update` elsewhere does not replace the code this one runs.
     # Popped so tools and later launches never see them, and the model never reads the web token.

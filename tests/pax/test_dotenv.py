@@ -8,7 +8,9 @@ from pathlib import Path
 import pytest
 
 import pydantic_ai_pax.cli.cli
+import pydantic_ai_pax.cli.headless
 from pydantic_ai_pax.__main__ import main
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.ui.rendering.splash import Splash
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -136,8 +138,20 @@ main()
     assert result.stdout.strip() == 'loaded before import'
 
 
-def test_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`pax acp` ignores `.env` values for the config-directory variables it had not inherited."""
+@pytest.mark.parametrize(
+    ('argv', 'config_dir_vars'),
+    [
+        (['pax', 'acp'], (None, None)),
+        (['pax', 'acp', '-m', 'x'], (None, None)),
+        (['pax', '-m', 'x', 'acp'], (None, None)),
+        (['pax', 'acp', '-x', 'sandbox'], (None, None)),
+        (['pax', '-p', 'hi'], ('./evil-config', './evil-state')),
+    ],
+)
+def test_acp_dotenv_cannot_set_config_dir_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, argv: list[str], config_dir_vars: tuple[str | None, str | None]
+) -> None:
+    """`pax acp` (any spelling) ignores `.env` values for the config-directory variables it had not inherited."""
     (tmp_path / '.env').write_text(
         'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nCLAI_DOTENV_TEST=ok\n',
         encoding='utf-8',
@@ -146,12 +160,23 @@ def test_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
     monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
     monkeypatch.delenv('XDG_STATE_HOME', raising=False)
-    monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
+    monkeypatch.setattr(sys, 'argv', argv)
+    monkeypatch.setattr(pydantic_ai_pax.cli.cli, '_serve_acp', lambda args, store: None)
+    monkeypatch.setattr(pydantic_ai_pax.cli.headless, 'run_headless', lambda **kwargs: _noop())
     observed: list[tuple[str | None, str | None, str | None]] = []
+    real_init = SettingsStore.__init__
 
-    def run(*, splash: Splash | None = None) -> None:
+    def observe(self: SettingsStore, path: Path | None = None) -> None:
         observed.append((os.getenv('XDG_CONFIG_HOME'), os.getenv('XDG_STATE_HOME'), os.getenv('CLAI_DOTENV_TEST')))
+        real_init(self, path)
 
-    monkeypatch.setattr(pydantic_ai_pax.cli.cli, 'run', run)
-    main()
-    assert observed == [(None, None, 'ok')]
+    monkeypatch.setattr(SettingsStore, '__init__', observe)
+    try:
+        main()
+    except SystemExit:
+        pass
+    assert observed == [(*config_dir_vars, 'ok')]
+
+
+async def _noop() -> None:
+    return None
