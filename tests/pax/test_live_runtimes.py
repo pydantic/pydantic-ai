@@ -22,8 +22,10 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
+from pydantic_ai_pax.auth import CodexAuth
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER
 from pydantic_ai_pax.cli import cli, web as web_module
 from pydantic_ai_pax.cli.web import run_web
@@ -961,3 +963,51 @@ def test_session_listeners_follow_user_waits_and_a_failing_one_is_logged(caplog:
     finished()
     assert seen == ['a sign-in']
     assert 'A live session listener failed' in caplog.text
+
+
+async def test_run_web_closes_process_codex_providers_on_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`run_web` closes its process's cached Codex providers when the web session fails to start.
+
+    Not a VCR test: tests process-exit cleanup of local HTTP clients without sending model requests.
+    """
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', lambda url: None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    monkeypatch.chdir(tmp_path)
+    shells: list[SessionRuntime[object, object]] = []
+    providers: list[OpenAICodexProvider] = []
+    serve = web_module._serve_web  # pyright: ignore[reportPrivateUsage]
+
+    async def recorded(shell: SessionRuntime[object, object], **kwargs: object) -> None:
+        shells.append(shell)
+        providers.append(
+            CodexAuth(Console(file=io.StringIO()), providers=shell.process.codex_providers).account_provider(
+                'openai-codex'
+            )
+        )
+
+        async def fail_load(name: str, **kwargs: object) -> None:
+            raise RuntimeError('stop before server')
+
+        monkeypatch.setattr(shell.loader, 'load', fail_load)
+        await serve(shell, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(web_module, '_serve_web', recorded)
+    created: list[SessionRuntime[object, object]] = []
+    build = web_module._web_session  # pyright: ignore[reportPrivateUsage]
+
+    def seeded(**kwargs: object) -> SessionRuntime[object, object]:
+        shell = build(**kwargs)  # pyright: ignore[reportArgumentType]
+        created.append(shell)
+        return shell
+
+    monkeypatch.setattr(web_module, '_web_session', seeded)
+    with pytest.RaisesGroup(pytest.raises(RuntimeError, match='stop before server')):
+        await run_web(
+            settings_for=lambda project: Settings(model='test'),
+            store=SettingsStore(tmp_path / 'config.db'),
+            project=ProjectSettings(),
+            console=Console(file=io.StringIO(), force_terminal=False, width=500),
+            token='secret',
+            port=0,
+        )
+    assert len(providers) == 1 and providers[0].client.is_closed()
+    assert len(shells) == 1 and shells == created, 'run_web builds the session it then serves'

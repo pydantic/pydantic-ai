@@ -198,7 +198,7 @@ async def _serve_web(
     """Run `shell`, the session Pax started with, serving the web UI until it ends; other live sessions end first."""
     reason: SessionEndReason = 'error'
     served: WebHandoff | None = None
-    async with shell.agent, create_task_group() as workers:
+    async with shell.process, shell.agent, create_task_group() as workers:
         workers.start_soon(shell.process.namer.run)
         try:
             notice = ''

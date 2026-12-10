@@ -571,12 +571,12 @@ async def test_accounts_command_opens_the_menu(tmp_path: Path, monkeypatch: pyte
         await resolver.accounts(['list'])
 
 
-def test_signing_out_drops_the_cached_codex_provider() -> None:
+async def test_signing_out_drops_the_cached_codex_provider() -> None:
     auth = CodexAuth(Console(file=io.StringIO()))
-    work = auth.model('openai-codex@work:gpt-6').provider
+    work = (await auth.model('openai-codex@work:gpt-6')).provider
     auth.forget('openai-codex@work')
     auth.forget('openai-codex@never')
-    assert auth.model('openai-codex@work:gpt-6').provider is not work
+    assert (await auth.model('openai-codex@work:gpt-6')).provider is not work
 
 
 async def test_a_chain_can_pool_accounts_before_another_provider(tmp_path: Path) -> None:

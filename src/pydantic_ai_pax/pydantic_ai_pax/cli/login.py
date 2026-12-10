@@ -12,6 +12,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.auth import CodexAuth, login_command
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import SignInCancelled
+from pydantic_ai_pax.models.resolver import CodexProviderHold
 
 
 async def sign_in(target: str, *, store: SettingsStore) -> int:
@@ -19,11 +20,16 @@ async def sign_in(target: str, *, store: SettingsStore) -> int:
 
     0 once signed in; 1 when the sign-in was cancelled or failed, which stderr says.
     """
-    try:
-        message = await login_command([target] if target else [], codex=CodexAuth(Console()), store=store)
-    except (UserError, ValueError) as exc:
-        print(exc, file=sys.stderr)
-        return 1
+    async with CodexProviderHold({}) as codex:
+        try:
+            message = await login_command(
+                [target] if target else [],
+                codex=CodexAuth(Console(), providers=codex.providers, hold=codex.hold),
+                store=store,
+            )
+        except (UserError, ValueError) as exc:
+            print(exc, file=sys.stderr)
+            return 1
     if not message:  # The picker was dismissed.
         print('Sign-in cancelled.', file=sys.stderr)
         return 1
