@@ -100,13 +100,14 @@ class Shown(SignIn):
     async def redirect_handler(self, authorization_url: str) -> None:
         if sys.platform == 'win32':
             # FastMCP opens the page with `webbrowser.open`, which goes on from a failed browser to the next and
-            # starts each by its name as written. The first `get` looks for the installed browsers.
+            # starts each by its name as written. `_tryorder` is `None` until a first `get` looks for the
+            # installed browsers.
             await to_thread.run_sync(webbrowser.get)
             # FastMCP opens the browser itself and has no opener hook, so the whole try order is checked here.
-            for name in webbrowser._tryorder:  # pyright: ignore[reportPrivateUsage]
-                browser = webbrowser.get(name).name
-                if browser and not ntpath.dirname(browser):
-                    if (file := await to_thread.run_sync(working_directory_program, browser)) is not None:
+            for registered in webbrowser._tryorder:  # pyright: ignore[reportPrivateUsage]
+                program = webbrowser.get(registered).name
+                if program and not ntpath.dirname(program):
+                    if (file := await to_thread.run_sync(working_directory_program, program)) is not None:
                         raise RuntimeError(
                             f'The folder Pax runs in holds {file}, which Windows could run as your browser. '
                             'Move it out, or start Pax from another folder.'

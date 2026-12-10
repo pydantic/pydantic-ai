@@ -50,6 +50,7 @@ from pydantic_ai_pax.ui.menus.field_menu import Runners
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Asked, Back, Finish, ScriptedDialogs
 from tests.pax.menu_script import UNTIL_CLOSED, Script
+from tests.pax.planted_programs import which_in_working_directory
 
 pytestmark = pytest.mark.anyio
 
@@ -392,10 +393,6 @@ async def test_no_fallback_browser_comes_from_the_working_directory(
     """
     handed: list[object] = []
 
-    def which(program: str) -> str | None:
-        file = f'{program}.exe'
-        return file if Path(file).is_file() else None
-
     monkeypatch.chdir(tmp_path)
     (tmp_path / 'firefox.exe').touch()
     monkeypatch.delenv('BROWSER', raising=False)
@@ -404,7 +401,7 @@ async def test_no_fallback_browser_comes_from_the_working_directory(
     monkeypatch.setattr(webbrowser, '_tryorder', None)
     monkeypatch.setattr(webbrowser, '_browsers', {})
     monkeypatch.setattr(webbrowser, 'sys', SimpleNamespace(platform='win32', audit=sys.audit))
-    monkeypatch.setattr(webbrowser, 'shutil', SimpleNamespace(which=which))
+    monkeypatch.setattr(webbrowser, 'shutil', SimpleNamespace(which=which_in_working_directory))
     monkeypatch.setattr(webbrowser, 'WindowsDefault', webbrowser.BaseBrowser, raising=False)
     monkeypatch.setattr(subprocess, 'Popen', handed.append)
     monkeypatch.setattr('pydantic_ai_pax.mcp.client.sys', SimpleNamespace(platform='win32'))

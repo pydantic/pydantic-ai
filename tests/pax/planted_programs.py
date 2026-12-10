@@ -19,3 +19,9 @@ def plant_programs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -
     monkeypatch.chdir(workspace)
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(trusted))))
     return workspace, trusted
+
+
+def which_in_working_directory(program: str) -> str | None:
+    """`shutil.which` on a Windows machine whose only programs are the `.exe` files in the working directory."""
+    file = f'{program}.exe'
+    return file if Path(file).is_file() else None

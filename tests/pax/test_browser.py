@@ -18,7 +18,7 @@ import pytest
 from pydantic_ai_pax.runtime.processes import program_executable
 from pydantic_ai_pax.ui import browser
 from pydantic_ai_pax.ui.browser import open_browser
-from tests.pax.planted_programs import plant_programs
+from tests.pax.planted_programs import plant_programs, which_in_working_directory
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='the fake openers are POSIX shell scripts')
 
@@ -102,10 +102,6 @@ def test_no_fallback_browser_comes_from_the_working_directory_on_windows(
         def open(self, url: str, new: int = 0, autoraise: bool = True) -> bool:
             return False
 
-    def which(program: str) -> str | None:
-        file = f'{program}.exe'
-        return file if Path(file).is_file() else None
-
     def popen(argv: list[str], **kwargs: object) -> NoReturn:
         handed.append(argv[0])
         raise FileNotFoundError('the test starts no process')
@@ -115,7 +111,7 @@ def test_no_fallback_browser_comes_from_the_working_directory_on_windows(
     if browsers is not None:
         monkeypatch.setenv('BROWSER', os.pathsep.join(browsers))
     monkeypatch.setattr(webbrowser, 'sys', SimpleNamespace(platform='win32', audit=sys.audit))
-    monkeypatch.setattr(webbrowser, 'shutil', SimpleNamespace(which=which))
+    monkeypatch.setattr(webbrowser, 'shutil', SimpleNamespace(which=which_in_working_directory))
     monkeypatch.setattr(webbrowser, 'WindowsDefault', FailingDefault, raising=False)
     monkeypatch.setattr(subprocess, 'Popen', popen)
     monkeypatch.setattr('pydantic_ai_pax.ui.browser.sys', SimpleNamespace(platform='win32', audit=sys.audit))
