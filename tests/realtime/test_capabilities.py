@@ -2917,3 +2917,106 @@ async def test_a_refresh_with_no_call_in_flight_applies_to_the_calls_after_it() 
     assert pinged_with == [{'weather'}, set()]
     # The run's own hooks hear the session's events with what's loaded on the current step, too.
     assert heard == ['forecast', 'loaded']
+
+
+async def test_a_per_step_capability_whose_toolset_failed_to_build_is_built_again_on_the_next_step() -> None:
+    """A toolset that raised while a step's tools were prepared is built again, not answered with the previous step's.
+
+    The factory returns the same capability on every step from the second, so nothing but the failed build is left to
+    retry, and the model can load the capability once the build succeeds.
+    """
+    builds = 0
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    async def get_forecast(city: str) -> str:
+        """Look up the weather forecast for a city."""
+        return f'Sunny in {city}.'
+
+    class FailsToBuildOnce(Capability[None]):
+        def get_toolset(self) -> Any:
+            nonlocal builds
+            builds += 1
+            if builds == 1:
+                raise RuntimeError('toolset build failed')
+            return super().get_toolset()
+
+    weather = FailsToBuildOnce(id='weather', description='Weather forecasts.', toolsets=[toolset], defer_loading=True)
+
+    def factory(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        return weather if ctx.run_step >= 2 else None
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[DynamicCapability(factory, per_run_step=True)])
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    results: dict[str, Any] = {}
+    errors: list[str] = []
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        connection.push(*_call('ping', call_id='ping'))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while 'forecast' not in results:
+                try:
+                    async for event in session:  # pragma: no branch
+                        if isinstance(event, FunctionToolResultEvent):
+                            assert isinstance(event.part, ToolReturnPart)
+                            results[event.part.tool_call_id] = event.part.content
+                            if event.part.tool_call_id == 'ping':
+                                connection.push(*_ANSWER)
+                            elif event.part.tool_call_id == 'load':
+                                connection.push(*_call('get_forecast', '{"city": "Paris"}', call_id='forecast'))
+                            else:
+                                break
+                        elif isinstance(event, RealtimeTurnCompleteEvent) and not errors:
+                            # The first step to see the capability fails to build its toolset, which ends the iteration.
+                            connection.push(*_call('load_capability', '{"id": "weather"}', call_id='failed-load'))
+                except RuntimeError as error:
+                    errors.append(str(error))
+                    connection.push(*_call('load_capability', '{"id": "weather"}', call_id='load'))
+
+    assert errors == ['toolset build failed']
+    assert builds == 2
+    assert results['forecast'] == 'Sunny in Paris.'
+
+
+async def test_a_per_step_capability_the_registry_refused_is_refused_again_on_the_next_step() -> None:
+    """A step whose capabilities the registry refuses doesn't leave them installed for the steps after it.
+
+    The factory returns the same capability on every step from the second, so only the refusal itself stands
+    between the repeated id and the next step's calls.
+    """
+    taken = _forecast_capability()
+    repeated = _forecast_capability()
+
+    def factory(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        return repeated if ctx.run_step >= 2 else None
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None), capabilities=[taken, DynamicCapability(factory, per_run_step=True)]
+    )
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    errors: list[str] = []
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        connection.push(*_call('ping', call_id='ping'))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while len(errors) < 2:
+                try:
+                    async for event in session:  # pragma: no branch
+                        if isinstance(event, FunctionToolResultEvent):
+                            connection.push(*_ANSWER)
+                        elif isinstance(event, RealtimeTurnCompleteEvent):
+                            connection.push(*_call('ping', call_id=f'ping-{len(errors)}'))
+                except UserError as error:
+                    errors.append(str(error))
+                    connection.push(*_call('ping', call_id=f'ping-{len(errors)}'))
+
+    assert len(errors) == 2
+    assert all("Capability id 'weather' is used by multiple capabilities" in error for error in errors)

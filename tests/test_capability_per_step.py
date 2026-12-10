@@ -32,7 +32,7 @@ from pydantic_ai.capabilities import (
     NativeTool,
     durable_operation,
 )
-from pydantic_ai.capabilities._dynamic import PerStepDynamicCapability, refresh_per_step_capabilities
+from pydantic_ai.capabilities._dynamic import PerStepDynamicCapability
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -1262,7 +1262,12 @@ async def test_per_step_factory_rejects_what_it_cannot_return(returned: Abstract
 
 
 async def test_per_step_factory_that_raised_is_called_again_on_the_same_step() -> None:
-    """A step isn't marked refreshed until its factory has answered, so a caller that goes on can't run on the previous step."""
+    """A step isn't marked refreshed until its factory has answered, so a caller that goes on can't run on the previous step.
+
+    Not reachable through `agent.run` or `Agent.iter`, where the factory's exception ends the run before anything
+    calls it again, or through a realtime session, whose calls each land on a later step than the one that raised.
+    Not a VCR test either: no request is made, and it pins the internal per-step marker.
+    """
     failures = [True]
     calls: list[int] = []
 
@@ -1523,27 +1528,6 @@ async def test_unload_keeps_the_reveal_of_a_tool_no_load_left() -> None:
     )
 
 
-async def test_refused_step_is_not_published_or_marked_refreshed() -> None:
-    """A step whose capabilities the registry refuses stays unrefreshed, so the next call on it is refused too."""
-
-    def factory(ctx: RunContext[object]) -> AbstractCapability[object] | None:
-        return make_refunds() if ctx.run_step == 2 else None
-
-    agent = Agent(TestModel())
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), agent=agent, run_id='run', run_step=1)
-    capability = await DynamicCapability(factory, per_run_step=True).for_run(ctx)
-    assert isinstance(capability, PerStepDynamicCapability)
-    ctx = replace(ctx, capabilities={'refunds': make_refunds(), 'dynamic': capability})
-
-    step_two = replace(ctx, run_step=2)
-    with pytest.raises(UserError):
-        await refresh_per_step_capabilities(step_two)
-    # Not skipped as already refreshed, which would let the rejected capability's tools run.
-    with pytest.raises(UserError):
-        await refresh_per_step_capabilities(step_two)
-    assert list(step_two.capabilities) == ['refunds', 'dynamic']
-
-
 @dataclass
 class _Lookup(AbstractCapability[object]):
     """A capability whose class declares a default `id`, so repeats of it are combined when a run starts."""
@@ -1561,51 +1545,19 @@ async def test_returned_capability_sharing_a_default_id_is_refused() -> None:
     def factory(ctx: RunContext[object]) -> AbstractCapability[object] | None:
         return _Lookup(defer_loading=True) if ctx.run_step == 2 else None
 
-    agent = Agent(TestModel())
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), agent=agent, run_id='run', run_step=1)
-    capability = await DynamicCapability(factory, per_run_step=True).for_run(ctx)
-    assert isinstance(capability, PerStepDynamicCapability)
-    always_on = _Lookup()
-    ctx = replace(ctx, capabilities={'lookup': always_on, 'dynamic': capability})
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if responses(messages) == 0:
+            return ModelResponse(parts=[ToolCallPart('ping', {}, tool_call_id='ping')])
+        return make_text_response('done')  # pragma: no cover
 
-    step_two = replace(ctx, run_step=2)
+    agent = Agent(FunctionModel(model_fn), capabilities=[_Lookup(), DynamicCapability(factory, per_run_step=True)])
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
     with pytest.raises(UserError, match="Capability id 'lookup' is used by multiple capabilities"):
-        await refresh_per_step_capabilities(step_two)
-    assert step_two.capabilities == {'lookup': always_on, 'dynamic': capability}
-
-
-async def test_step_toolset_that_failed_to_build_is_built_again() -> None:
-    """A replacement whose toolset fails to build doesn't leave the previous step's tools standing in for it."""
-
-    @dataclass
-    class Flaky(AbstractCapability[object]):
-        failures: list[bool] = field(default_factory=lambda: [True])
-
-        def get_toolset(self) -> AbstractToolset[object] | None:
-            if self.failures:
-                self.failures.pop()
-                raise RuntimeError('toolset build failed')
-            return None
-
-    flaky = Flaky()
-
-    def factory(ctx: RunContext[object]) -> AbstractCapability[object] | None:
-        return make_refunds() if ctx.run_step == 1 else Capability[object](id='refunds', defer_loading=True, tools=[])
-
-    agent = Agent(TestModel())
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), agent=agent, run_id='run', run_step=1)
-    capability = await DynamicCapability(factory, per_run_step=True).for_run(ctx)
-    assert isinstance(capability, PerStepDynamicCapability)
-    previous = await capability.step_toolset(ctx)
-    assert previous is not None
-
-    step_two = replace(ctx, run_step=2)
-    await capability.for_run_step(step_two)
-    capability.wrapped = CombinedCapability([flaky])
-    with pytest.raises(RuntimeError, match='toolset build failed'):
-        await capability.step_toolset(step_two)
-    # Built again, rather than answering with the previous step's toolset.
-    assert await capability.step_toolset(step_two) is not previous
+        await agent.run('Hello')
 
 
 @dataclass
