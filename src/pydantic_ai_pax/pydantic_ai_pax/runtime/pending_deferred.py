@@ -143,12 +143,9 @@ class PendingDeferredStore:
         await run_sync(self._delete, conversation_id)
 
     def _delete(self, conversation_id: str) -> None:
-        try:
-            with self._connection(create=False) as conn:
-                if conn is None or not SessionsDb.has_table(conn, 'pending_deferred'):
-                    return
-                conn.execute('DELETE FROM pending_deferred WHERE conversation_id = ?', (conversation_id,))
-        except sqlite3.OperationalError as exc:
-            if not is_lock_error(exc):
-                raise
-            logging.getLogger(__name__).info('Skipped deleting pending deferred requests: %s', exc)
+        # Deletes never swallow lock errors: a surviving row would re-ask (and possibly re-run) an
+        # already-answered call after a crash, so the caller must see the failure instead.
+        with self._connection(create=False) as conn:
+            if conn is None or not SessionsDb.has_table(conn, 'pending_deferred'):
+                return
+            conn.execute('DELETE FROM pending_deferred WHERE conversation_id = ?', (conversation_id,))

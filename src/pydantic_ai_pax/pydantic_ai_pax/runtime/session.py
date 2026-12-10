@@ -2206,8 +2206,10 @@ class Session(Generic[DepsT, OutputT]):
         """Persist the running turn head and keep any pending deferred checkpoint aligned with `run_id`."""
         if pending is None or content is not None:
             await self._clear_pending_deferred()
+        # With deferred results the new prompt rides inside core's tool-results request, so the running
+        # head does not also save it as a submitted message (a mid-turn crash keeps it via the results).
         await self._save_running_turn(
-            run_id=run_id, text=text, previous=previous, submitted=() if deferred_results else submitted
+            run_id=run_id, text=text, previous=previous, submitted=() if deferred_results is not None else submitted
         )
         if pending is not None and content is None and self.pending_deferred_store is not None:
             with move_on_after(5, shield=True):
@@ -2275,10 +2277,8 @@ class Session(Generic[DepsT, OutputT]):
         """
         reported: ModelResponse | None = None
         async for event in events:
-            latest = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
-            if self.on_usage is not None and latest is not None and latest is not reported:
-                reported = latest
-                self.on_usage(ctx.messages)
+            if self.on_usage is not None:
+                reported = self._report_usage(ctx, reported)
             if self.on_context_usage is not None:
                 _report_context_usage(ctx.messages, self.on_context_usage)
             if self._tracking_deferred and self.pending_deferred_store is not None:
@@ -2288,6 +2288,14 @@ class Session(Generic[DepsT, OutputT]):
             yield event
         self._accepting_steering = False
         self._run_context = None
+
+    def _report_usage(self, ctx: RunContext[DepsT], reported: ModelResponse | None) -> ModelResponse | None:
+        """Report a newly-seen latest response to `on_usage`, returning the newest reported response."""
+        latest = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
+        if latest is not None and latest is not reported:
+            self.on_usage(ctx.messages)  # type: ignore[operator]  # narrowed by the caller in `_observed`
+            return latest
+        return reported
 
     async def _record_deferred(self, ctx: RunContext[DepsT], event: AgentStreamEvent) -> None:
         """Checkpoint pending deferred requests at `DeferredToolRequestsEvent` and clear them once answered."""
@@ -2299,9 +2307,7 @@ class Session(Generic[DepsT, OutputT]):
             paused = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
             pending_ids = {c.tool_call_id for c in (*event.requests.approvals, *event.requests.calls)}
             if paused is not None and all(
-                isinstance(part, ToolCallPart) and part.tool_call_id in pending_ids
-                for part in paused.parts
-                if isinstance(part, ToolCallPart)
+                part.tool_call_id in pending_ids for part in paused.parts if isinstance(part, ToolCallPart)
             ):
                 await self.pending_deferred_store.save(
                     self.summary.id, run_id=ctx.run_id, requests=event.requests, messages=ctx.messages

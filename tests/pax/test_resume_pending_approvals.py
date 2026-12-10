@@ -238,7 +238,9 @@ async def test_resume_after_crash_reasks_pending_approval(tmp_path: Path, approv
         assert ran == [COMMAND]
         assert f'Tool said: ran {COMMAND}' in output.getvalue()
         # The answered checkpoint is gone once the resumed run completes, so a later restart cannot re-ask.
-        assert await resumed.session.pending_deferred_store.get(conversation_id) is None
+        store = resumed.session.pending_deferred_store
+        assert store is not None
+        assert await store.get(conversation_id) is None
     else:
         assert ran == []
         assert 'denied' in output.getvalue().lower()
@@ -273,7 +275,9 @@ async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path:
     )
     await resumed.sessions.resume(conversation_id)
     # No checkpoint for a mixed batch: the already-run sibling must not be replayed on resume.
-    assert await resumed.session.pending_deferred_store.get(conversation_id) is None
+    store = resumed.session.pending_deferred_store
+    assert store is not None
+    assert await store.get(conversation_id) is None
     assert resumed.session.pending_deferred is None
     assert resumed.session.messages[-1].state == 'interrupted'
     assert reads == ['notes.txt']
@@ -644,7 +648,9 @@ async def test_pending_deferred_store_and_notice_edges(tmp_path: Path, monkeypat
     with monkeypatch.context() as mp:
         mp.setattr(sqlite3, 'connect', raise_lock)
         await store.save('x', run_id='r', requests=DeferredToolRequests(), messages=[])
-        await store.delete('x')
+        # Deletes fail loud on locks (a surviving row could re-run an answered call); saves degrade.
+        with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+            await store.delete('x')
     with monkeypatch.context() as mp:
         mp.setattr(sqlite3, 'connect', raise_other)
         with pytest.raises(sqlite3.OperationalError, match='disk I/O'):
@@ -653,8 +659,8 @@ async def test_pending_deferred_store_and_notice_edges(tmp_path: Path, monkeypat
             await store.delete('x')
 
 
-async def test_resume_preserves_tool_return_content(tmp_path: Path) -> None:
-    """Resuming a pending approval pause delivers `ToolReturn(..., content=...)` user-channel attachments."""
+async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tmp_path: Path) -> None:
+    """A completed rich-return sibling in the paused batch: resume falls back interrupted, nothing re-runs or delivers."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     content_seen: list[object] = []
@@ -700,15 +706,17 @@ async def test_resume_preserves_tool_return_content(tmp_path: Path) -> None:
     probe, _ = _shell(workspace, tmp_path / 'ra', rich_agent)
     await probe.sessions.resume(rich_cid)
     assert probe.session.pending_deferred is None
-    assert await probe.session.pending_deferred_store.get(rich_cid) is None
+    store = probe.session.pending_deferred_store
+    assert store is not None
+    assert await store.get(rich_cid) is None
     assert probe.session.messages[-1].state == 'interrupted'
     await probe.close('exit')
     assert ran_rich == []
     assert content_seen == []
 
 
-async def test_private_deferred_call_reasks_and_completes_on_resume(tmp_path: Path) -> None:
-    """Redacting a `ui_visibility='private'` deferred call before pause still re-asks and completes on resume."""
+async def test_private_sibling_prevents_checkpoint_and_is_not_reasked(tmp_path: Path) -> None:
+    """A completed sibling in the paused batch with a `ui_visibility='private'` call prevents the checkpoint: the private call is never re-asked."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     reads: list[str] = []
@@ -760,7 +768,9 @@ async def test_private_deferred_call_reasks_and_completes_on_resume(tmp_path: Pa
     # checkpoint is saved: resume falls back interrupted, the private call is never re-asked, and
     # nothing re-executes.
     assert resumed.session.pending_deferred is None
-    assert await resumed.session.pending_deferred_store.get(conversation_id) is None
+    store = resumed.session.pending_deferred_store
+    assert store is not None
+    assert await store.get(conversation_id) is None
     assert resumed.session.messages[-1].state == 'interrupted'
     await resumed.close('exit')
     assert reads == ['read']
@@ -1012,7 +1022,9 @@ async def test_cancel_after_tool_executes_clears_checkpoint_via_deferred_results
     )
     await cancelling.sessions.resume(conversation_id)
     assert cancelling.session.pending_deferred is not None
-    assert await cancelling.session.pending_deferred_store.get(conversation_id) is not None
+    store = cancelling.session.pending_deferred_store
+    assert store is not None
+    assert await store.get(conversation_id) is not None
     async with anyio.create_task_group() as tg:
         tg.start_soon(cancelling.run)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -1024,7 +1036,7 @@ async def test_cancel_after_tool_executes_clears_checkpoint_via_deferred_results
     assert [req.subject for req in asked] == [COMMAND]
     assert ran == [COMMAND]
     # Only the `DeferredToolResultsEvent` handler clears the row here: the run never completed.
-    assert await cancelling.session.pending_deferred_store.get(conversation_id) is None
+    assert await store.get(conversation_id) is None
 
     asked_again: list[PermissionRequest] = []
 
