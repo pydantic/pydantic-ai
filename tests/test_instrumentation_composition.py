@@ -22,6 +22,7 @@ import pytest
 from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart
 from pydantic_ai._instrumentation import public_class_path
 from pydantic_ai._output import OutputToolset
+from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability, DynamicCapability, Thinking
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
@@ -338,7 +339,7 @@ async def test_a_bundle_is_recorded_once_with_its_members() -> None:
 class Rebinding(AbstractCapability[Any]):
     """A capability whose `for_agent` returns a fresh copy, as a bundle's bound members can be."""
 
-    def for_agent(self, agent: Agent[Any, Any]) -> AbstractCapability[Any]:
+    def for_agent(self, agent: AbstractAgent[Any, Any]) -> AbstractCapability[Any]:
         return replace(self)
 
 
