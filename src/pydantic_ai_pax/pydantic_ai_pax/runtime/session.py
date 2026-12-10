@@ -36,6 +36,7 @@ from pydantic_ai.capabilities import (
     WindowsWorkspace,
     WrapperCapability,
 )
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
     BinaryContent,
@@ -50,7 +51,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -331,9 +332,17 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         (`agent_workspace`), with that workspace's `id`, `env` and root, which under `--agent` is the agent's folder.
 
         Pax asks it each time it attaches the directory, so a conversation keeps its history and its folder
-        while the wrapper changes how commands run there. `!` lines are the user's own and run unwrapped.
+        while the wrapper changes how commands run there. `!` lines run in it too (`local_shell_line_workspace`).
         """
         return None
+
+    def local_shell_line_workspace(self, local: WorkspaceBackend) -> 'ShellLineWorkspace':
+        """Where a `!command` line runs while `local_wrapper` wraps the session's directory: `local`, wrapped alike.
+
+        `local` is the workspace the run's commands get there, unwrapped. Raises `UserError` unless overridden,
+        so a `!` line never runs outside the wrapper.
+        """
+        raise UserError("This folder's commands run in a wrapper that does not run `!` lines. Nothing ran.")
 
 
 LocalWrapper = Callable[[AbstractCapability[DepsT]], AbstractCapability[DepsT]]
@@ -365,6 +374,37 @@ def shell_line_workspace(
         if supplier.supplies(messages):
             return supplier.shell_line_workspace(messages)
     return None
+
+
+def wrapped_shell_line_workspace(
+    configured: Sequence[AgentCapability[DepsT]],
+    folder: Path,
+    directory: str | Path,
+    messages: Sequence[ModelMessage] = (),
+    *,
+    attaches: bool = True,
+    run_level: Sequence[AgentCapability[DepsT]] = (),
+) -> ShellLineWorkspace | None:
+    """Where a `!command` line runs while a `ConversationWorkspace.local_wrapper` wraps the folder; `None` when none does.
+
+    It's the workspace a run's commands get, wrapped the same way: the agent's own `LocalWorkspace` in `folder`,
+    the folder Pax picked, with its root and `env`, else Pax's own at `directory` when Pax attaches it (`attaches`,
+    false for `--agent`). `None` too where the wrapper wraps no workspace of the run's, as for an `--agent` that brings
+    none, so the line runs on this machine as it did before. Resolves links, so call it off the event loop.
+    """
+    wrapping = [supplier for supplier in _conversation_workspaces(configured) if supplier.local_wrapper()]
+    if not wrapping:
+        return None
+    if (own := _promotable(configured, folder, run_level)) is not None:
+        local: WorkspaceBackend = LocalWorkspaceBackend(own.working_dir, env=own.env)
+    elif attaches and not supplies_workspace(configured, include_dynamic=False, messages=messages):
+        local = LocalWorkspaceBackend(directory, env=_command_env())
+    else:
+        return None
+    place = wrapping[0].local_shell_line_workspace(local)
+    for supplier in wrapping[1:]:
+        place = supplier.local_shell_line_workspace(place.workspace)
+    return place
 
 
 def _conversation_workspaces(plugins: Sequence[AgentCapability[DepsT]]) -> list[ConversationWorkspace[DepsT]]:
