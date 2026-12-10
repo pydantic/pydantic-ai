@@ -4457,6 +4457,14 @@ by default, and accepts `allowed_domains`, `headless`, `chromium_sandbox`, and
 `block_private_addresses` settings. See
 [PLUGINS.md](../PLUGINS.md#browser-a-headless-chromium-the-model-drives).
 
+`/plugins enable macroscope` gives the agent harness `Macroscope` (`run_macroscope_review`)
+on demand and adds `/review [base or focus]`, which asks the model to run a local Macroscope
+code review on the current branch and fix the confirmed findings (the review tool is held for
+approval outside `full` or in plan mode), so it can modify workspace
+files. It needs the `macroscope` CLI installed and signed in, and a POSIX `sh` in the workspace,
+which the harness runs it through. Running a review uploads the branch diff to Macroscope.
+See [PLUGINS.md](../PLUGINS.md#macroscope-local-code-review-through-macroscope).
+
 ### Plugins for one launch
 
 ```sh
@@ -4547,7 +4555,7 @@ otherwise browser sign-in, which also signs new users up and works over SSH:
 `/logfire login`). Reopen it with `/plugins configure logfire_mcp`; see
 [Logfire](../PLUGINS.md#logfire-query-your-telemetry).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
-`web_search`, and the `cdp_browser` and `browser` plugins, load on demand: the model
+`web_search`, and the `cdp_browser`, `browser`, and `macroscope` plugins, load on demand: the model
 sees one catalog line for each enabled one and loads its tools with `load_capability`
 when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-plugins).
 
