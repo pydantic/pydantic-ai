@@ -60,6 +60,10 @@ _parallel_execution_mode_ctx_var: ContextVar[ParallelExecutionMode] = ContextVar
     'parallel_execution_mode', default='parallel'
 )
 
+_tool_body_validation_error_ctx_var: ContextVar[ValidationError | None] = ContextVar(
+    'tool_body_validation_error', default=None
+)
+
 InlineDeferredRequestsHandler = Callable[[DeferredToolRequests], Awaitable[None]]
 """Internal callback for observing a deferred call before a capability handler is asked to resolve it."""
 
@@ -620,6 +624,10 @@ class ToolManager(Generic[AgentDepsT]):
         tool = self.tools.get(name)
         return tool.tool_def if tool is not None else None
 
+    def is_tool_body_validation_error(self, error: Exception) -> bool:
+        """Whether `error` is a body `ValidationError` re-raised by `on_tool_execute_error`."""
+        return _tool_body_validation_error_ctx_var.get() is error
+
     def _check_max_retries(self, name: str, max_retries: int, error: Exception) -> int:
         """Raise UnexpectedModelBehavior if the tool has exceeded its max retries, else return the attempt.
 
@@ -881,11 +889,14 @@ class ToolManager(Generic[AgentDepsT]):
             async def lifecycle(args: dict[str, Any]) -> Any:
                 return await self._run_execution_lifecycle(cap, ctx, call, tool_def, args, do_execute)
 
+            body_error_token = _tool_body_validation_error_ctx_var.set(None)
             try:
                 tool_result = await cap.wrap_tool_execute(
                     ctx, call=call, tool_def=tool_def, args=args, handler=lifecycle
                 )
             except (ValidationError, ModelRetry) as e:
+                if _tool_body_validation_error_ctx_var.get() is e:
+                    raise
                 # Hook raised ValidationError or ModelRetry (e.g. before/after_tool_execute
                 # doing additional Pydantic validation on args/result) — convert to
                 # ToolRetryError for retry handling, unless the caller asked for raw errors.
@@ -900,6 +911,8 @@ class ToolManager(Generic[AgentDepsT]):
                 if not wrap_validation_errors:
                     raise
                 raise self._wrap_error_as_failed(call.tool_name, call, e) from e
+            finally:
+                _tool_body_validation_error_ctx_var.reset(body_error_token)
         else:
             tool_result = await do_execute(args)
 
@@ -924,7 +937,12 @@ class ToolManager(Generic[AgentDepsT]):
         except (ToolFailed, ModelRetry):
             raise  # Propagate to outer handler
         except Exception as e:
-            tool_result = await cap.on_tool_execute_error(ctx, call=call, tool_def=tool_def, args=args, error=e)
+            try:
+                tool_result = await cap.on_tool_execute_error(ctx, call=call, tool_def=tool_def, args=args, error=e)
+            except Exception as hook_error:
+                if isinstance(e, ValidationError) and hook_error is e:
+                    _tool_body_validation_error_ctx_var.set(e)
+                raise
 
         return await cap.after_tool_execute(ctx, call=call, tool_def=tool_def, args=args, result=tool_result)
 
