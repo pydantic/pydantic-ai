@@ -2062,9 +2062,9 @@ class Session(Generic[DepsT, OutputT]):
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
-        has as its root. With `usage_limits` (`run.request_limit`), the last request the limits allow answers instead
-        of raising — except when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where
-        appending the fallback would make core flatten its overrides (#16708).
+        has as its root. `ShellJobReports` and `_FallbackWrapUp` (when `usage_limits` / `run.request_limit` is set)
+        are omitted when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where
+        appending another capability would make core flatten its overrides (#16708).
         """
         run_model, capabilities = self._bind(models)
         if self.delegations is not None:
@@ -2075,8 +2075,6 @@ class Session(Generic[DepsT, OutputT]):
                     priority='asap' if text is None else 'when_idle',
                 )
             )
-        if self.shell_jobs is not None:
-            capabilities.append(ShellJobReports(self.shell_jobs, conversation_id=self.summary.id))
         workspace: Literal['new'] | None = None
         roots: set[str] | None = None
         if await self._add_local_workspace(capabilities):
@@ -2086,9 +2084,19 @@ class Session(Generic[DepsT, OutputT]):
         if roots is not None and _stale_local_workspace(previous, roots):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
-        if self.usage_limits is not None and not _would_flatten_group(capabilities):
-            capabilities.append(_FallbackWrapUp[DepsT]())
+        if not _would_flatten_group(capabilities):
+            if self.shell_jobs is not None:
+                capabilities.append(ShellJobReports(self.shell_jobs, conversation_id=self.summary.id))
+            if self.usage_limits is not None:
+                capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace
+
+    def _shell_job_scope(self, capabilities: Sequence[AgentCapability[DepsT]]) -> AbstractContextManager[None]:
+        """Bind the background shell job observer only when this run also carries `ShellJobReports`."""
+        if self.shell_jobs is None:
+            return nullcontext()
+        observer = self.shell_jobs.observer if any(isinstance(cap, ShellJobReports) for cap in capabilities) else None
+        return observe_shell_jobs(observer)
 
     async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:
         """Execute the complete native agent loop, including tool calls."""
@@ -2116,7 +2124,6 @@ class Session(Generic[DepsT, OutputT]):
                 with (
                     capture_run_messages() as messages,
                     self.delegations.bind() if self.delegations is not None else nullcontext(),
-                    observe_shell_jobs(self.shell_jobs.observer) if self.shell_jobs is not None else nullcontext(),
                 ):
                     try:
                         # The first save titles a new conversation. Inside the handlers below, so a
@@ -2124,23 +2131,24 @@ class Session(Generic[DepsT, OutputT]):
                         await self._publish()
                         models = await self._models()
                         run_model, capabilities, workspace = await self._bind_prompt(text, previous, models)
-                        result = await self.agent.run(
-                            content,
-                            deps=self.deps,
-                            model=run_model,
-                            model_settings=self._run_settings(models),
-                            # Run-level, not a capability: composing one more would split a plugin group that
-                            # supplies the workspace into its members. A rebuilt stock agent has them bound already.
-                            instructions=self._user_instructions if self.agent is self._base_agent else None,
-                            retries={'tools': self.tool_retries} if self.tool_retries is not None else None,
-                            message_history=previous,
-                            conversation_id=self.summary.id,
-                            run_id=run_id,
-                            capabilities=capabilities,
-                            workspace=workspace,
-                            usage_limits=self.usage_limits,
-                            event_stream_handler=self._stream,
-                        )
+                        with self._shell_job_scope(capabilities):
+                            result = await self.agent.run(
+                                content,
+                                deps=self.deps,
+                                model=run_model,
+                                model_settings=self._run_settings(models),
+                                # Run-level, not a capability: composing one more would split a plugin group that
+                                # supplies the workspace into its members. A rebuilt stock agent has them bound already.
+                                instructions=self._user_instructions if self.agent is self._base_agent else None,
+                                retries={'tools': self.tool_retries} if self.tool_retries is not None else None,
+                                message_history=previous,
+                                conversation_id=self.summary.id,
+                                run_id=run_id,
+                                capabilities=capabilities,
+                                workspace=workspace,
+                                usage_limits=self.usage_limits,
+                                event_stream_handler=self._stream,
+                            )
                         self._accepting_steering = False
                         self._messages = result.all_messages()
                         await self._save_completed_turn()

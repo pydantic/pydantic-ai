@@ -48,6 +48,9 @@ POLL_MIN = 0.05
 POLL_MAX = 1.0
 """Bounds of the backoff between `Job.status()` polls for a watched background shell job."""
 
+_KILL_SETTLE_RETRIES = 4
+"""Brief `poll_min` re-checks after a `kill`/`stop.ps1` shell call so an async signal can publish `status.json`."""
+
 _Priority = Literal['asap', 'when_idle']
 _DeliverCompletion = Callable[['_CompletedJob', _Priority], str | None]
 
@@ -173,23 +176,9 @@ def _kill_targets(args: list[str]) -> set[int]:
     return {int(raw) for token in raw_targets if (raw := token.removeprefix('-')).isdigit()}
 
 
-async def _observed_shell_exit(
-    pid: int,
-    watched_job: BackgroundShellJob | None,
-    result_text: str,
-) -> bool:
-    """Whether a tool call observed `pid`'s finished status."""
-    if f'"pid": {pid}, "exit_code": null' in result_text:
-        return False
-    if f'"pid": {pid}, "exit_code": ' not in result_text:
-        return False
-    if watched_job is None:
-        return True
-    try:
-        running, _ = await watched_job.status()
-    except (WorkspaceError, OSError):
-        return False
-    return not running
+def _observed_shell_exit(pid: int, result_text: str) -> bool:
+    """Whether `result_text` contains a finished `status.json` snapshot for `pid`."""
+    return f'"pid": {pid}, "exit_code": null' not in result_text and f'"pid": {pid}, "exit_code": ' in result_text
 
 
 def _enqueue_while_open(
@@ -322,9 +311,29 @@ class ShellJobWatcher:
         raw_result = result.return_value if is_tool_return(result) else result
         result_text = raw_result if isinstance(raw_result, str) else ''
         for job_id, pid, watched_job in candidates:
-            stopped = isinstance(command, str) and (pid in killed or (job_id in command and 'stop.ps1' in command))
-            if stopped or await _observed_shell_exit(pid, watched_job, result_text):
+            if isinstance(command, str) and (pid in killed or (job_id in command and 'stop.ps1' in command)):
+                retries = _KILL_SETTLE_RETRIES
+            elif _observed_shell_exit(pid, result_text):
+                retries = 0
+            else:
+                continue
+            if await self._confirm_stopped(watched_job, retries=retries):
                 self.on_job_collected(job_id, conversation_id=conversation_id)
+
+    async def _confirm_stopped(self, watched_job: BackgroundShellJob | None, *, retries: int = 0) -> bool:
+        """Confirm `watched_job` has stopped via `status()` (already finished when `None`)."""
+        if watched_job is None:
+            return True
+        for attempt in range(retries + 1):
+            if attempt:
+                await self.sleep(self.poll_min)
+            try:
+                running, _ = await watched_job.status()
+            except (WorkspaceError, OSError):
+                return False
+            if not running:
+                return True
+        return False
 
     def _shell_jobs_for(
         self,

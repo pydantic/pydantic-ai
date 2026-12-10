@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import anyio
 import pytest
@@ -20,7 +20,7 @@ from prompt_toolkit.history import InMemoryHistory
 from rich.console import Console
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Hooks
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Hooks, LocalWorkspace, ValidatedToolArgs
 from pydantic_ai.messages import ToolReturn, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
@@ -30,43 +30,25 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import WorkspaceError
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceError, WorkspaceRef
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolGuardrail, ToolResultInfo
-from pydantic_ai_harness.shell import BackgroundShellJob, Shell, ShellLaunchTool
+from pydantic_ai_harness.shell import BackgroundShellJob, Shell, ShellLaunchTool, _toolset as shell_toolset
+from pydantic_ai_harness.shell._background import current_shell_job_observer
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.capability_guard import PluginGuard
+from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.shell_jobs import ShellJobFinishedPart, ShellJobReports, ShellJobWatcher
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
+from tests.pax.function_models import streamed
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='FIFO test gate requires POSIX')
-
-
-def _streaming_model(
-    respond: Callable[[list[ModelMessage], AgentInfo], Awaitable[ModelResponse]],
-) -> FunctionModel:
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
-        response = await respond(messages, info)
-        for index, part in enumerate(response.parts):
-            if isinstance(part, ToolCallPart):
-                yield {
-                    index: DeltaToolCall(
-                        name=part.tool_name,
-                        json_args=part.args_as_json_str(),
-                        tool_call_id=part.tool_call_id,
-                    )
-                }
-            else:
-                assert isinstance(part, TextPart)
-                yield part.content
-
-    return FunctionModel(respond, stream_function=stream)
 
 
 async def _wait_until_idle(shell: SessionRuntime[None, str]) -> None:
@@ -318,7 +300,7 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
         woken_done.set()
         return ModelResponse(parts=[TextPart('Background job finished.')])
 
-    agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -400,7 +382,7 @@ async def test_idle_session_wakes_on_start_command_finish_and_collects_via_check
         return ModelResponse(parts=[TextPart('Saw failure.')])
 
     agent = Agent(
-        _streaming_model(respond),
+        streamed(respond),
         capabilities=[Shell(denied_commands=[], secret_env={'API_TOKEN': 'secret-xyz-999'})],
     )
     shell = _make_shell(tmp_path, agent)
@@ -485,7 +467,7 @@ async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp
         woken_done.set()
         return ModelResponse(parts=[TextPart('Late command done.')])
 
-    agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -565,7 +547,7 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
         turn2_done.set()
         return ModelResponse(parts=[TextPart('Stopped finished job.')])
 
-    agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[])])
+    agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[])])
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -641,7 +623,7 @@ async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_
         turn_finished.set()
         return ModelResponse(parts=[TextPart('Collected mid-turn result.')])
 
-    agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[])])
+    agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[])])
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -714,7 +696,7 @@ async def test_deferred_tool_requests_pause_skips_when_idle_drain_and_delivers_o
         return ModelResponse(parts=[TextPart('Done after approval.')])
 
     agent: Agent[None, str | DeferredToolRequests] = Agent(
-        _streaming_model(respond),
+        streamed(respond),
         output_type=[str, DeferredToolRequests],
     )
 
@@ -769,7 +751,7 @@ async def test_pending_model_response_pause_skips_when_idle_drain_and_delivers_o
             messages: list[ModelMessage],
             model_settings: ModelSettings | None,
             model_request_parameters: ModelRequestParameters,
-            run_context: RunContext[Any] | None = None,
+            run_context: RunContext[object] | None = None,
         ) -> AsyncGenerator[StreamedResponse]:
             async with super().request_stream(
                 messages, model_settings, model_request_parameters, run_context
@@ -855,7 +837,7 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
         woken_done.set()
         return ModelResponse(parts=[TextPart('Handled both jobs.')])
 
-    agent = Agent(_streaming_model(respond))
+    agent = Agent(streamed(respond))
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -943,7 +925,7 @@ async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_
         resumed_wake_done.set()
         return ModelResponse(parts=[TextPart('Collected after resume.')])
 
-    agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[])])
+    agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[])])
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -1002,7 +984,7 @@ async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_
         return ModelResponse(parts=[TextPart('ok')])
 
     line_shell = create_shell(
-        Agent(_streaming_model(line_respond), capabilities=[Shell(denied_commands=[], tools=['shell'])]),
+        Agent(streamed(line_respond), capabilities=[Shell(denied_commands=[], tools=['shell'])]),
         deps=None,
         plugins=(),
         usage_limits=None,
@@ -1050,32 +1032,32 @@ async def test_woken_check_command_runs_all_after_tool_execute_hooks(tmp_path: P
         hook_calls.append(f'guardrail:{info.name}')
         return GuardrailResult.replace(str(info.result).replace('SUPER_SECRET_', '[GUARD_REDACTED_]'))
 
-    hooks: Hooks[Any] = Hooks()
+    hooks: Hooks[None] = Hooks()
 
     @hooks.on.after_tool_execute
     async def user_hook(
-        ctx: RunContext[Any],
+        ctx: RunContext[None],
         *,
         call: ToolCallPart,
         tool_def: ToolDefinition,
-        args: dict[str, Any],
-        result: Any,
-    ) -> Any:
+        args: ValidatedToolArgs,
+        result: object,
+    ) -> object:
         if call.tool_name == 'check_command':
             hook_calls.append('user_hook:check_command')
             return f'{result}\n[user-hook-checked]'
         return result
 
-    class _CustomAfterToolCap(AbstractCapability[Any]):
+    class _CustomAfterToolCap(AbstractCapability[object]):
         async def after_tool_execute(
             self,
-            ctx: RunContext[Any],
+            ctx: RunContext[object],
             *,
             call: ToolCallPart,
             tool_def: ToolDefinition,
-            args: dict[str, Any],
-            result: Any,
-        ) -> Any:
+            args: ValidatedToolArgs,
+            result: object,
+        ) -> object:
             if call.tool_name == 'check_command':
                 hook_calls.append('custom_cap:check_command')
                 return f'{result}\n[custom-cap-checked]'
@@ -1119,7 +1101,8 @@ async def test_woken_check_command_runs_all_after_tool_execute_hooks(tmp_path: P
         return ModelResponse(parts=[TextPart('Handled second job.')])
 
     agent = Agent(
-        _streaming_model(respond),
+        streamed(respond),
+        deps_type=type(None),
         capabilities=[
             Shell(denied_commands=[]),
             PluginGuard(
@@ -1365,6 +1348,7 @@ async def test_shell_job_watcher_in_flight_edge_cases() -> None:
         conversation_id=lambda: 'conv-a',
         can_wake=lambda: True,
         wake=wake,
+        poll_min=0.01,
     )
 
     async with watcher.opened():
@@ -1507,7 +1491,7 @@ async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notic
         turn_done.set()
         return ModelResponse(parts=[TextPart('Killed the job.')])
 
-    agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -1566,7 +1550,7 @@ async def test_persistent_shell_status_observation_settles_only_once_finished(tm
         return ModelResponse(parts=[TextPart('Observed completion.')])
 
     agent = Agent(
-        _streaming_model(respond),
+        streamed(respond),
         capabilities=[FileSystem(), Shell(denied_commands=[], tools=['shell'])],
     )
     shell = _make_shell(tmp_path, agent)
@@ -1601,8 +1585,77 @@ async def test_persistent_shell_status_observation_settles_only_once_finished(tm
     assert _job_notices(shell.session.messages) == []
 
 
-async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path: Path) -> None:
+async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_path: Path) -> None:
+    """A guarded `&& kill` that never stops a running `shell` job keeps the watch and still delivers its completion."""
+    gate = tmp_path / 'gate'
+    os.mkfifo(gate)
+    command = f'cat {shlex.quote(str(gate))}; printf "still-reported\\n"'
+    turn_step = 0
+    turn1_done = anyio.Event()
+    woken_done = anyio.Event()
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal turn_step
+        turn_step += 1
+        if turn_step == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('shell', {'command': command, 'mode': 'background'}, tool_call_id='bg_1')]
+            )
+        if turn_step == 2:
+            pid = _extract_pid(messages)
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        'shell',
+                        {'command': f'false && kill -- -{pid}', 'mode': 'foreground'},
+                        tool_call_id='guarded_kill',
+                    )
+                ]
+            )
+        if turn_step == 3:
+            assert len(_watcher_tasks()) == 1
+            turn1_done.set()
+            return ModelResponse(parts=[TextPart('Guarded kill did not run.')])
+        woken_done.set()
+        return ModelResponse(parts=[TextPart('Job finished after guarded kill.')])
+
+    agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    shell = _make_shell(tmp_path, agent)
+    await shell.loader.load_all()
+
+    async def drive() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            shell.send_input('start then guarded kill')
+            await turn1_done.wait()
+            await _wait_until_idle(shell)
+            assert len(_watcher_tasks()) == 1
+
+            await _open_gate(gate)
+            await woken_done.wait()
+            await _wait_until_idle(shell)
+            shell.send_input('/exit')
+
+    reason = None
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drive)
+            reason = await shell.loop()
+    finally:
+        _release_fifo(gate)
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert turn_step == 4
+    notices = _job_notices(shell.session.messages)
+    assert len(notices) == 1
+    assert notices[0].exit_code == 0
+
+
+async def test_sigkilled_shell_job_without_published_status_drops_watch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A process group killed with `SIGKILL` without publishing a status drops its watch instead of polling forever."""
+    monkeypatch.setattr(shell_toolset, 'LIVENESS_CHECK_INTERVAL', 0.05)
     gate = tmp_path / 'gate'
     os.mkfifo(gate)
     command = f"trap '' TERM; cat {shlex.quote(str(gate))}"
@@ -1621,7 +1674,7 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
         started.set()
         return ModelResponse(parts=[TextPart('Running stubborn job.')])
 
-    agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -1668,6 +1721,7 @@ async def test_shell_job_settle_and_stop_condition_edge_cases() -> None:
         conversation_id=lambda: 'conv-a',
         can_wake=lambda: True,
         wake=wake,
+        poll_min=0.01,
     )
 
     async with watcher.opened():
@@ -1796,7 +1850,7 @@ async def test_shell_job_settle_and_stop_condition_edge_cases() -> None:
             await anyio.lowlevel.checkpoint()
         assert not watcher.waiting('conv-a')
 
-        # Chained shell commands with an unquoted separator settle the targeted PID.
+        # Guarded/failed kill and `stop.ps1` must NOT settle while the job still reports running or status raises.
         chain_id = 'e' * 32
         running_flag = True
         watcher.on_job_started(
@@ -1813,6 +1867,57 @@ async def test_shell_job_settle_and_stop_condition_edge_cases() -> None:
         await watcher.settle_from_tool_call(
             conversation_id='conv-a',
             tool_name='shell',
+            tool_call_id='guarded_stop',
+            args={'command': 'false && kill -- -7373'},
+            result=ToolReturn('', metadata={'exit_code': 1}),
+        )
+        assert any(t.get_name() == f'pax-shell-job-{chain_id[:8]}' for t in _watcher_tasks())
+
+        raise_status = True
+        await watcher.settle_from_tool_call(
+            conversation_id='conv-a',
+            tool_name='shell',
+            tool_call_id='error_stop',
+            args={'command': 'kill -- -7373'},
+            result=ToolReturn('', metadata={'exit_code': 0}),
+        )
+        raise_status = False
+        assert any(t.get_name() == f'pax-shell-job-{chain_id[:8]}' for t in _watcher_tasks())
+
+        # Once the job actually stops (including on a brief re-check after async SIGTERM), chained `kill` settles it.
+        stop_checks = 0
+
+        async def status_stops_on_retry() -> tuple[bool, int | None]:
+            nonlocal stop_checks
+            stop_checks += 1
+            return (True, None) if stop_checks == 1 else (False, 143)
+
+        retry_id = 'f' * 32
+        watcher.on_job_started(
+            _fake_job(
+                job_id=retry_id,
+                pid=7474,
+                conversation_id='conv-a',
+                tool_name='shell',
+                tool_call_id='retry_launch',
+                status=status_stops_on_retry,
+            )
+        )
+        await watcher.settle_from_tool_call(
+            conversation_id='conv-a',
+            tool_name='shell',
+            tool_call_id='retry_stop',
+            args={'command': 'kill -- -7474'},
+            result=ToolReturn('', metadata={'exit_code': 0}),
+        )
+        for _ in range(3):
+            await anyio.lowlevel.checkpoint()
+        assert not any(t.get_name() == f'pax-shell-job-{retry_id[:8]}' for t in _watcher_tasks())
+
+        running_flag = False
+        await watcher.settle_from_tool_call(
+            conversation_id='conv-a',
+            tool_name='shell',
             tool_call_id='chain_stop',
             args={'command': 'echo stopping; kill -- -7373 && echo done'},
             result=ToolReturn('stopping\ndone\n', metadata={'exit_code': 0}),
@@ -1822,7 +1927,7 @@ async def test_shell_job_settle_and_stop_condition_edge_cases() -> None:
         assert not any(t.get_name() == f'pax-shell-job-{chain_id[:8]}' for t in _watcher_tasks())
         assert not watcher.waiting('conv-a')
 
-        # Windows `stop.ps1` settles a watched job too.
+        # Windows `stop.ps1` settles a watched job only once `status()` confirms it stopped.
         win_id = 'c' * 32
         running_flag = True
         watcher.on_job_started(
@@ -1839,10 +1944,22 @@ async def test_shell_job_settle_and_stop_condition_edge_cases() -> None:
         await watcher.settle_from_tool_call(
             conversation_id='conv-a',
             tool_name='shell',
+            tool_call_id='win_stop_failed',
+            args={'command': f"& 'C:\\ws\\{win_id}\\stop.ps1'"},
+            result='',
+        )
+        assert any(t.get_name() == f'pax-shell-job-{win_id[:8]}' for t in _watcher_tasks())
+        running_flag = False
+        await watcher.settle_from_tool_call(
+            conversation_id='conv-a',
+            tool_name='shell',
             tool_call_id='win_stop',
             args={'command': f"& 'C:\\ws\\{win_id}\\stop.ps1'"},
             result='',
         )
+        for _ in range(3):
+            await anyio.lowlevel.checkpoint()
+        assert not any(t.get_name() == f'pax-shell-job-{win_id[:8]}' for t in _watcher_tasks())
 
         # Pending and in-flight `shell` jobs settle when observed or killed.
         done_id = 'd' * 32
@@ -1889,3 +2006,42 @@ async def test_shell_job_settle_and_stop_condition_edge_cases() -> None:
 
         gate.set()
         watcher.clear()
+
+
+async def test_session_preserves_sole_combined_capability_plugin_with_shell_jobs(tmp_path: Path) -> None:
+    """When `shell_jobs` is enabled, a sole non-deferred `CombinedCapability` plugin keeps its workspace override."""
+    sandbox = tmp_path / 'sandbox'
+    sandbox.mkdir()
+    host_dir = tmp_path / 'host'
+    host_dir.mkdir()
+    working_dirs: list[str] = []
+    observers_seen: list[object] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            working_dirs.append(await ctx.workspace.working_dir())
+            observers_seen.append(current_shell_job_observer())
+
+    class SandboxGroup(CombinedCapability[None]):
+        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+            return LocalWorkspaceBackend(sandbox)
+
+    agent = Agent(TestModel(custom_output_text='ok'), deps_type=type(None), capabilities=[LocalWorkspace(host_dir)])
+    session = Session(
+        agent,
+        deps=None,
+        workspace=tmp_path,
+        plugins=[SandboxGroup([Probe()])],
+    )
+    watcher = ShellJobWatcher(
+        conversation_id=lambda: session.summary.id,
+        can_wake=lambda: True,
+        wake=lambda: True,
+    )
+    async with watcher.opened():
+        session.shell_jobs = watcher
+        result = await session.prompt('check workspace')
+
+    assert result.output == 'ok'
+    assert working_dirs == [str(sandbox.resolve())]
+    assert observers_seen == [None]

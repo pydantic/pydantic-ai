@@ -33,6 +33,7 @@ from pydantic_ai_harness.shell import (
     Shell,
     ShellJobObserver,
     ShellLaunchTool,
+    _toolset as shell_toolset,
     observe_shell_jobs,
 )
 
@@ -300,8 +301,11 @@ class TestShellBackgroundObservation:
             _release_fifo(gate1)
             _release_fifo(gate2)
 
-    async def test_sigkilled_job_status_reports_not_running_without_exit_code(self, tmp_path: Path) -> None:
+    async def test_sigkilled_job_status_reports_not_running_without_exit_code(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A job killed with `SIGKILL` without publishing `status.json` reports `(False, None)` once gone."""
+        monkeypatch.setattr(shell_toolset, 'LIVENESS_CHECK_INTERVAL', 0.05)
         gate = tmp_path / 'gate'
         os.mkfifo(gate)
         cmd = f"trap '' TERM; cat {shlex.quote(str(gate))}"
@@ -334,8 +338,10 @@ class TestShellBackgroundObservation:
         finally:
             _release_fifo(gate)
 
-    async def test_windows_job_status_settles_when_supervisor_is_gone(self) -> None:
-        """A `'windows'` background job whose supervisor exits without publishing `status.json` settles via `Get-Process`."""
+    async def test_windows_job_status_settles_when_supervisor_is_gone(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A `'windows'` background job throttles `Get-Process` liveness checks and settles once the supervisor exits."""
+        now = 100.0
+        monkeypatch.setattr(shell_toolset, 'current_time', lambda: now)
         step = 0
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -362,11 +368,31 @@ class TestShellBackgroundObservation:
         job = observer.started[0]
         assert job.pid == 42
 
-        assert await job.status() == (True, None)
-        assert any('Get-Process -Id 42' in str(cmd) for cmd in backend.commands)
+        def _liveness_calls() -> int:
+            return sum(1 for cmd in backend.commands if isinstance(cmd, str) and 'Get-Process -Id 42' in cmd)
 
+        # Repeated polls before `LIVENESS_CHECK_INTERVAL` elapses read only `status.json` (no process spawns).
+        for offset in (0.0, 1.0, 10.0, shell_toolset.LIVENESS_CHECK_INTERVAL - 0.1):
+            now = 100.0 + offset
+            assert await job.status() == (True, None)
+        assert _liveness_calls() == 0
+
+        # Once the interval elapses, one liveness check runs and resets the window.
+        now = 100.0 + shell_toolset.LIVENESS_CHECK_INTERVAL
+        assert await job.status() == (True, None)
+        assert _liveness_calls() == 1
+
+        # Polls within the next window again skip `is_alive()`.
+        now += shell_toolset.LIVENESS_CHECK_INTERVAL - 0.5
+        assert await job.status() == (True, None)
+        assert await job.status() == (True, None)
+        assert _liveness_calls() == 1
+
+        # Once the supervisor is gone and the next window elapses, `status()` settles to `(False, None)`.
         backend.alive = False
-        assert await _wait_finished(job) is None
+        now += 0.5
+        assert await job.status() == (False, None)
+        assert _liveness_calls() == 2
 
     async def test_shell_tool_description_reflects_observer(self, tmp_path: Path) -> None:
         """`shell` replaces its no-notification sentence only while `observe_shell_jobs()` is bound."""

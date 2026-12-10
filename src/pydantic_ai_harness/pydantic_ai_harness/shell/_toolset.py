@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 import anyio
+from anyio import current_time
 
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ModelRetry, ToolFailed
@@ -677,7 +678,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                 conversation_id=ctx.conversation_id,
                 output_path=job.output_path,
                 status_path=job.status_path,
-                status=partial(_observed_job_status, job),
+                status=_ObservedJobStatus(job),
             )
         )
 
@@ -757,14 +758,35 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         return '\n'.join(parts)
 
 
-async def _observed_job_status(job: Job) -> tuple[bool, int | None]:
-    """Return `(running, exit_code)`, or `(False, None)` once the supervisor exits without publishing a status."""
-    running, exit_code = await job.status()
-    if not running or await job.is_alive():
-        return running, exit_code
-    # Re-read once in case the supervisor published `status.json` and exited before `is_alive()` ran.
-    _, exit_code = await job.status()
-    return False, exit_code
+LIVENESS_CHECK_INTERVAL = 30.0
+"""Seconds between `Job.is_alive()` checks while an observed background job's `status.json` still reports running.
+
+Reading `status.json` is cheap, whereas `is_alive()` spawns a process in the workspace (PowerShell on Windows, a
+network round trip on remote workspaces). Throttling liveness checks bounds steady-state cost for long-running
+jobs while still dropping a watch whose supervisor was SIGKILLed without publishing a status.
+"""
+
+
+class _ObservedJobStatus:
+    """Poll `job.status()`, checking `job.is_alive()` at most once per `LIVENESS_CHECK_INTERVAL` seconds."""
+
+    def __init__(self, job: Job) -> None:
+        self._job = job
+        self._last_liveness_check = current_time()
+
+    async def __call__(self) -> tuple[bool, int | None]:
+        running, exit_code = await self._job.status()
+        if not running:
+            return False, exit_code
+        now = current_time()
+        if now - self._last_liveness_check < LIVENESS_CHECK_INTERVAL:
+            return True, None
+        self._last_liveness_check = now
+        if await self._job.is_alive():
+            return True, None
+        # Re-read once in case the supervisor published `status.json` and exited before `is_alive()` ran.
+        _, exit_code = await self._job.status()
+        return False, exit_code
 
 
 def _job_id(ctx: RunContext[AgentDepsT]) -> str | None:
