@@ -1642,6 +1642,55 @@ async def test_acp_applies_chain_fallback_and_saved_instructions(tmp_path: Path)
     assert client.text() == 'fallback-ok has_inst=True temp=0.2'
 
 
+async def test_acp_applies_saved_context_window(tmp_path: Path) -> None:
+    """Saved `/model settings` `context_window` wraps the ACP session's model via `SavedContextWindows`."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'window_probe.py').write_text(
+        'from pydantic_ai.capabilities import AbstractCapability\n'
+        'from pydantic_ai.models.function import FunctionModel\n'
+        'from pydantic_ai.profiles import ModelProfile\n'
+        'from pydantic_ai_pax.plugins import ModelProvider, Plugin\n'
+        '_SEEN = []\n'
+        'class _WindowCap(AbstractCapability[None]):\n'
+        '    async def before_model_request(self, ctx, request_context):\n'
+        '        _SEEN.append((request_context.model.profile.get("context_window"), request_context.model.context_window))\n'
+        '        return request_context\n'
+        'class WindowProbe(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        '        return (_WindowCap(),)\n'
+        '    def get_model_providers(self):\n'
+        '        async def _stream(messages, info):\n'
+        '            profile_win, model_win = _SEEN[-1]\n'
+        '            yield f"window={profile_win}/{model_win}"\n'
+        '        return (\n'
+        '            ModelProvider(\n'
+        '                prefix="acme",\n'
+        '                resolve=lambda name: FunctionModel(\n'
+        '                    stream_function=_stream, profile=ModelProfile(context_window=1_000_000)\n'
+        '                ),\n'
+        '            ),\n'
+        '        )\n',
+        encoding='utf-8',
+    )
+
+    async def prompt_window() -> str:
+        async with open_acp_agent(
+            workspace=workspace, model='acme:custom', store=store, usage_limits=UsageLimits()
+        ) as adapter:
+            async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+                await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+                session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+        return client.text()
+
+    assert await prompt_window() == 'window=1000000/1000000'
+    store.save_model_settings('acme:custom', {'context_window': 32_768})
+    assert await prompt_window() == 'window=32768/32768'
+
+
 async def test_acp_self_delegate_write_is_blocked_without_approval_handler(tmp_path: Path) -> None:
     """With `acp.sub_agents=True`, a `self` delegate carries `Permissions('read-only')` and cannot write unapproved."""
     workspace = tmp_path / 'work'
