@@ -861,11 +861,16 @@ def restated_lowered_instructions(
     which `sanitize_messages` strips from a client's history. A block `compacted` states, a withdrawal included, is
     left as the compaction left it.
     """
+    original_lowered = LoweredInstructions.of(original).values
     loaded = {*LoadedInstructionValues.of(original).values, *LoadedInstructionValues.of(compacted).values}
-    kept = {part.id for _, part in loaded_window_parts(compacted) if is_lowered_statement(part)}
+    kept = {
+        part.id
+        for _, part in loaded_window_parts(compacted)
+        if isinstance(part, InstructionDeltaPart) and part.id in original_lowered
+    }
     return [
         InstructionDeltaPart(id=instruction_id, content=content, authority=authority)
-        for instruction_id, (content, authority) in LoweredInstructions.of(original).values.items()
+        for instruction_id, (content, authority) in original_lowered.items()
         if instruction_id not in kept and _loaded_block_capability_id(instruction_id) not in loaded
     ]
 

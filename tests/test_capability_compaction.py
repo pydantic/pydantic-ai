@@ -2012,6 +2012,39 @@ async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
     assert user_channel_statements(sent[1], 'Weather runbook.') == 0
 
 
+async def test_lowered_instructions_a_compaction_withdraws_without_authority_are_not_restated():
+    """A compaction withdrawal without the block's authority still prevents restatement of the lowered block."""
+
+    @dataclass
+    class SummarizeWithdrawingDefaultAuthority(AbstractCapability[None]):
+        async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+            messages, part = summary_window(request, 'summary')
+            withdrawal = InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('weather')), content=None)
+            return CompactionResult(
+                messages=[ModelRequest(parts=[part, withdrawal]), *messages[1:]], part=part, handler='h'
+            )
+
+    weather = Capability[None](id='weather', instructions='Weather runbook.').with_authority('user')
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        if len(sent) == 1:
+            return ModelResponse(parts=[ToolCallPart('compact_now', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond), deps_type=type(None), capabilities=[weather, SummarizeWithdrawingDefaultAuthority()]
+    )
+    compaction_tools(agent)
+    result = await agent.run('hi')
+
+    assert result.output == 'done'
+    assert len(result.compactions) == 1
+    # Request 1 is the compacted one.
+    assert user_channel_statements(sent[1], 'Weather runbook.') == 0
+
+
 @dataclass
 class KeepFromLastLoad(AbstractCapability[None]):
     """Summarizes everything before the latest `load_capability` call, keeping the load and what follows it."""
