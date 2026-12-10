@@ -313,10 +313,11 @@ saved `truncation` in builds without `reset`. `reset`'s `SessionWorkLogStore` ke
 `host.tasks` lists or `TaskProgress` reported running) in a folder beside its conversation's log, since no
 `ConversationDeleted` names a task's ID and a saved task resumes after a restart. It copies a fork's log from its
 source's when the session shows the fork, before the source can be deleted, and in a `before_run` hook for a fork
-that runs unshown. While `run.decision_model` is set, `prepare` reads it (`models/decision_model.py`) and harness
-`RelevanceCompaction`, judged by that model, leads the automatic chain; a model with no endpoint prints a notice
-and leaves the plain chain. `/compact` builds its chain
-without the judge, since `RelevanceCompaction` keeps a history that already fits its target. Because the
+that runs unshown. With another strategy, `_work_log_after_a_reset` binds the same `WorkLog` for a run whose history
+holds a `ResetNoticePart`, since the notice keeps naming its tools. While `run.decision_model` is set, `prepare`
+reads it (`models/decision_model.py`) and harness `RelevanceCompaction`, judged by that model, leads the automatic
+chain; a model with no endpoint prints a notice and leaves the plain chain. `/compact` builds its chain without the
+judge, since `RelevanceCompaction` keeps a history that already fits its target. Because the
 plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeError`; tests use
 `collect(CompactionPlugin.from_host(...))`, or await `prepare` first. Harness owns the trigger; do not add
 threshold math or an orchestrator in Pax. Register the usage gauge after the

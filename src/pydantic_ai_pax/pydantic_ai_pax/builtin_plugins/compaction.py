@@ -32,7 +32,14 @@ from pydantic import (
 )
 
 from pydantic_ai import ModelMessage, ModelRequestContext, ModelResponse, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks, on_event
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CapabilityFunc,
+    CombinedCapability,
+    Hooks,
+    on_event,
+)
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -48,6 +55,7 @@ from pydantic_ai_harness.compaction import (
     RelevanceCompaction,
     ReportContextUsage,
     ResetCompaction,
+    ResetNoticePart,
     SlidingWindowCompaction,
     SummarizingCompaction,
     compact_now,
@@ -159,6 +167,11 @@ RESET_STRATEGY_FEATURE = 'compaction-reset'
 
 WORK_LOGS = 'work-logs'
 """The `reset` strategy's work logs' folder, beside the settings database and `sessions.db`: one file per conversation."""
+
+
+def _was_reset(messages: Sequence[ModelMessage]) -> bool:
+    """Whether a `reset` cleared this history: its notice stays in it, naming the work log's tools."""
+    return any(isinstance(part, ResetNoticePart) for message in messages for part in message.parts)
 
 
 def requirements(settings: CompactionSettings) -> Mapping[str, Sequence[str]]:
@@ -476,21 +489,22 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         # Kept with the saved conversations, whatever the strategy, so deleting one deletes its log.
         self._work_logs_folder = None if database is None else database.with_name(WORK_LOGS)
         self._work_logs = None if self._work_logs_folder is None else FileWorkLogStore(self._work_logs_folder)
-        self._logs: SessionWorkLogStore | None = None
-        self.work_log: WorkLog[None] | None = None
-        """The `reset` strategy's log of the model's tool calls, in memory on a host without a settings database."""
-        if settings.strategy == 'reset':
-            self._logs = SessionWorkLogStore(
-                self._work_logs or InMemoryWorkLogStore(),
-                task_files=lambda conversation_id: (
-                    InMemoryWorkLogStore()
-                    if (folder := self._tasks_folder(conversation_id)) is None
-                    else FileWorkLogStore(folder)
-                ),
-                shown=lambda: host.conversation.conversation_id,
-                tasks=lambda: () if (tasks := host.tasks) is None else {task.id for task in tasks.listing()},
-            )
-            self.work_log = WorkLog(self._logs)
+        self._logs = SessionWorkLogStore(
+            self._work_logs or InMemoryWorkLogStore(),
+            task_files=lambda conversation_id: (
+                InMemoryWorkLogStore()
+                if (folder := self._tasks_folder(conversation_id)) is None
+                else FileWorkLogStore(folder)
+            ),
+            shown=lambda: host.conversation.conversation_id,
+            tasks=lambda: () if (tasks := host.tasks) is None else {task.id for task in tasks.listing()},
+        )
+        self.work_log: WorkLog[None] = WorkLog(self._logs)
+        """The log of the model's tool calls that `reset` points at, in memory on a host without a settings database.
+
+        Bound while the strategy is `reset`, and with another strategy for a conversation an earlier `reset` cleared,
+        whose notice still names its tools.
+        """
         self.chain = build_chain(settings, work_log=self.work_log, summarization_capabilities=self._recorder)
 
     async def prepare(self) -> None:
@@ -510,8 +524,9 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             )
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        reset = self.settings.strategy == 'reset'
         return (
-            *(() if self.work_log is None else (self.work_log,)),
+            *((self.work_log,) if reset else ()),
             self.chain,
             ReportContextUsage(context_window=self.settings.context_window),
             _ContextGauge(
@@ -520,16 +535,23 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 threshold_tokens=self.settings.threshold_tokens,
             ),
             *self._history_search(),
-            *self._fork_work_logs(),
+            self._fork_work_logs() if reset else self._work_log_after_a_reset(),
         )
 
-    def _fork_work_logs(self) -> tuple[Hooks[None], ...]:
-        """With `reset`, start a fork's work log from the log it was forked from, at the fork's first run.
+    def _work_log_after_a_reset(self) -> CapabilityFunc[None]:
+        """With another strategy, the work log for a run whose history an earlier `reset` cleared.
+
+        Its notice stays in the history, naming `search_work_log` and `read_work_log`, so the run keeps them.
+        """
+        work_log = CombinedCapability[None]([self.work_log, self._fork_work_logs()])
+        return lambda ctx: work_log if _was_reset(ctx.messages) else None
+
+    def _fork_work_logs(self) -> Hooks[None]:
+        """Start a fork's work log from the log it was forked from, at the fork's first run.
 
         Pax tells no plugin about a fork, but a fork's history keeps the conversation ID of every message it copied.
         """
-        if (logs := self._logs) is None:
-            return ()
+        logs = self._logs
         hooks = Hooks[None]()
 
         @hooks.on.before_run
@@ -537,7 +559,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             assert ctx.conversation_id is not None, 'every run resolves a conversation id at its start'
             await logs.inherit(ctx.conversation_id, ctx.messages)
 
-        return (hooks,)
+        return hooks
 
     def _history_search(self) -> tuple[ConversationSearch[None], ...]:
         """With `search_history` on, a search over the steps this conversation saved, where compaction keeps the originals.
@@ -618,7 +640,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         await self._discard_left_behind()
 
     async def on_session_start(self, event: SessionStart) -> None:
-        if self._logs is not None and (folder := self._work_logs_folder) is not None:
+        if self.settings.strategy == 'reset' and (folder := self._work_logs_folder) is not None:
             # Owner-only before a task's folder is made inside it, as `mkdir` leaves the parents it makes open.
             await anyio.to_thread.run_sync(partial(folder.mkdir, mode=0o700, parents=True, exist_ok=True))
         await self._inherit_work_log()
@@ -629,9 +651,9 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         return None if folder is None else folder / hashlib.sha256(conversation_id.encode()).hexdigest()
 
     async def _inherit_work_log(self) -> None:
-        """With `reset`, start a fork's work log as soon as the session shows it, while its source is still saved."""
-        if self._logs is not None:
-            conversation = self.host.conversation
+        """Start a fork's work log as soon as the session shows it, while its source is still saved."""
+        conversation = self.host.conversation
+        if self.settings.strategy == 'reset' or _was_reset(conversation.messages):
             await self._logs.inherit(conversation.conversation_id, conversation.messages)
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
@@ -644,12 +666,11 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             tasks.is_dir
         ):
             await anyio.to_thread.run_sync(shutil.rmtree, tasks)
-        if self._logs is not None:
-            self._logs.discard(event.conversation_id)
+        self._logs.discard(event.conversation_id)
 
     async def on_task_progress(self, event: TaskProgress) -> None:
         """Keep a task's work log with the conversation that started it, decided as the task starts."""
-        if self._logs is not None and event.task.status == 'running':
+        if event.task.status == 'running':
             self._logs.task_started(event.task.id)
 
     async def on_turn_end(self, event: TurnEnd) -> None:

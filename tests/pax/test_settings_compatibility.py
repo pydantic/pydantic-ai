@@ -1492,7 +1492,7 @@ async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
     assert await this_build.edit_settings('compaction', choose) == 'Saved Strategy.'
     [entry] = [entry for entry in this_build.entries() if entry.name == 'compaction']
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
-    assert (entry.loaded.plugin.work_log is not None) == (chosen == 'reset')
+    assert entry.loaded.plugin.settings.strategy == chosen
     assert stored_requirements(store.plugin_requirements('compaction'), {'strategy': chosen}) == (
         {'strategy': frozenset({'compaction-reset'})} if chosen == 'reset' else {}
     )

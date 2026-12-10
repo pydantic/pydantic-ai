@@ -390,7 +390,7 @@ async def test_compact_resets_without_a_model_call() -> None:
     """`/compact` runs the reset too, with the log in memory on a host without a settings database."""
     transcript = Transcript(messages=tool_rounds(3, 4000), model=TestModel())
     plugin = make_plugin(transcript, strategy='reset')
-    assert isinstance(plugin.plugin, CompactionPlugin) and plugin.plugin.work_log is not None
+    assert isinstance(plugin.plugin, CompactionPlugin)
     store = plugin.plugin.work_log.store
     assert isinstance(store, SessionWorkLogStore) and isinstance(store.files, InMemoryWorkLogStore)
     with capture_run_messages() as model_run:
@@ -450,7 +450,7 @@ async def test_work_logs_follow_their_conversations(tmp_path: Path) -> None:
     here, there = (make_plugin(None, database, strategy='reset') for _ in range(2))
     logs: list[FileWorkLogStore] = []
     for loaded in (here, there):
-        assert isinstance(loaded.plugin, CompactionPlugin) and loaded.plugin.work_log is not None
+        assert isinstance(loaded.plugin, CompactionPlugin)
         store = loaded.plugin.work_log.store
         assert isinstance(store, SessionWorkLogStore) and isinstance(store.files, FileWorkLogStore)
         logs.append(store.files)
@@ -467,13 +467,15 @@ async def test_work_logs_follow_their_conversations(tmp_path: Path) -> None:
     assert await mine.append('c', work_log_record('4')) == 1
 
 
-def reads_then_recalls(reads: list[str]) -> FunctionModel:
+def reads_then_recalls(reads: list[str], *, tools: list[list[str]] | None = None) -> FunctionModel:
     """A streaming model that calls `read` on the prompts `first`, `middle` and `after`, and `read_work_log` on `recall`.
 
-    It records what each `read_work_log` returned in `reads`.
+    It records what each `read_work_log` returned in `reads`, and the names of the tools each request offered in `tools`.
     """
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if tools is not None:
+            tools.append([tool.name for tool in info.function_tools])
         last = messages[-1].parts[-1]
         if isinstance(last, UserPromptPart) and last.content in ('first', 'middle', 'after'):
             yield {0: DeltaToolCall(name='read', json_args='{}', tool_call_id=f'read-{last.content}')}
@@ -492,7 +494,7 @@ def reset_session(agent: Agent[None, str], store: SqliteSessionStore, tmp_path: 
 
 
 def session_work_logs(loaded: LoadedPlugin[None]) -> SessionWorkLogStore:
-    assert isinstance(loaded.plugin, CompactionPlugin) and loaded.plugin.work_log is not None
+    assert isinstance(loaded.plugin, CompactionPlugin)
     store = loaded.plugin.work_log.store
     assert isinstance(store, SessionWorkLogStore)
     return store
@@ -500,6 +502,47 @@ def session_work_logs(loaded: LoadedPlugin[None]) -> SessionWorkLogStore:
 
 async def tool_calls_logged(store: SessionWorkLogStore, conversation_id: str) -> list[str | None]:
     return [entry['tool_call_id'] for entry in await store.read(conversation_id) if entry['kind'] == 'tool']
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+async def test_a_reset_conversation_keeps_its_work_log_tools_under_another_strategy(
+    tmp_path: Path, strategy: str
+) -> None:
+    """The reset notice stays in the history and names `search_work_log` and `read_work_log`, so a run of that
+    conversation keeps both after the strategy changes, and reads the result the reset cleared.
+
+    A conversation no reset cleared gets neither tool under the other strategy.
+    """
+    reads: list[str] = []
+    tools: list[list[str]] = []
+    agent = Agent(reads_then_recalls(reads, tools=tools))
+    result = 'line ' * 1500
+
+    @agent.tool_plain
+    def read() -> str:
+        return result
+
+    database = tmp_path / 'config.db'
+    session = Session(agent, deps=None)
+    session.plugins = make_plugin(session, database, strategy='reset', threshold_tokens=100_000).capabilities
+    await session.prompt('first')
+    session.plugins = make_plugin(session, database, strategy='reset', threshold_tokens=1).capabilities
+    await session.prompt('second')
+    assert any(isinstance(part, ResetNoticePart) for message in session.messages for part in message.parts)
+
+    session.plugins = make_plugin(session, database, strategy=strategy).capabilities
+    tools.clear()
+    await session.prompt('recall')
+    [recalled] = reads
+    assert result in recalled
+    assert {'search_work_log', 'read_work_log'} <= set(tools[0])
+
+    other = Session(agent, deps=None)
+    other.plugins = make_plugin(other, database, strategy=strategy).capabilities
+    tools.clear()
+    await other.prompt('hello')
+    assert tools == [['read']]
 
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
@@ -1610,7 +1653,8 @@ def test_search_history_needs_a_store_it_can_read_snapshots_from() -> None:
 
     transcript = Transcript()
     transcript.step_store = StepsOnly()  # pyright: ignore[reportAttributeAccessIssue]
-    assert len(make_plugin(transcript, search_history=True).capabilities) == 3
+    capabilities = make_plugin(transcript, search_history=True).capabilities
+    assert not any(isinstance(capability, ConversationSearch) for capability in capabilities)
 
 
 @pytest.mark.moves_cache_prefix(reason='disabling coder between turns changes the active toolset')

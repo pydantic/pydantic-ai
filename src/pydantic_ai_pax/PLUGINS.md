@@ -1672,19 +1672,20 @@ focus is free text, not shell arguments:
 `/compact don't lose the "auth" decisions` preserves the apostrophe and quotes in
 the summariser's prompt. Only `ModelAPIError`, `FallbackExceptionGroup`, and
 `UsageLimitExceeded` cause summarisation to fall back to truncation; other exceptions
-propagate. With `strategy` `reset`, the chain is harness `ResetCompaction` alone, and the plugin also binds
-harness `WorkLog`, the same instance `ResetCompaction` names in its notice, over a `SessionWorkLogStore`
-(`builtin_plugins/work_logs.py`): each conversation's log in a `FileWorkLogStore` in `work-logs/` beside the
-settings database (in memory on a host without one), and a delegated task's, an ID `host.tasks` lists or
-`on_task_progress` reported running, in a folder beside the log of the conversation shown as it started, which
-`on_conversation_deleted` deletes with that conversation's log. A fork's log starts with the entries its source logged up to the last one whose run the fork kept,
-copied when the session shows the fork (`on_session_start`, `on_conversation_changed`), or at its first run in a
-`before_run` hook for a fork that runs unshown. The source is read from the conversation ID the fork's copied
-messages carry, since no plugin moment reports a fork.
-`run.decision_model` adds no
-`RelevanceCompaction` ahead of it, and `/compact` runs it too. `on_conversation_deleted` deletes a conversation's
-log whatever the strategy. A saved `reset` is tagged `compaction-reset` (only that value, so a build without it
-keeps a saved `truncation`). With the experimental `background_compaction` on, the chain also gets harness's
+propagate. With `strategy` `reset`, the chain is harness `ResetCompaction` alone: `run.decision_model` adds no
+`RelevanceCompaction` ahead of it, and `/compact` runs it too. The plugin also binds harness `WorkLog`, the same
+instance `ResetCompaction` names in its notice, over a `SessionWorkLogStore` (`builtin_plugins/work_logs.py`):
+each conversation's log in a `FileWorkLogStore` in `work-logs/` beside the settings database (in memory on a
+host without one), and a delegated task's, an ID `host.tasks` lists or `on_task_progress` reported running, in a
+folder beside the log of the conversation shown as it started, which `on_conversation_deleted` deletes with that
+conversation's log. With another strategy, a capability function binds that `WorkLog` for each run whose history
+holds a `ResetNoticePart`, since an earlier reset's notice still names its tools. A fork's log starts with the
+entries its source logged up to the last one whose run the fork kept, copied when the session shows the fork
+(`on_session_start`, `on_conversation_changed`), or at its first run in a `before_run` hook for a fork that runs
+unshown. The source is read from the conversation ID the fork's copied messages carry, since no plugin moment
+reports a fork. `on_conversation_deleted` deletes a conversation's log whatever the strategy. A saved `reset` is
+tagged `compaction-reset` (only that value, so a build without it keeps a saved `truncation`). With the
+experimental `background_compaction` on, the chain also gets harness's
 `background_start`: it writes the summary in the background ahead of the threshold and swaps it in
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
 unloading the plugin cancels one still running. With `search_history` on and saved sessions, it also binds harness
