@@ -159,7 +159,7 @@ async def test_a_workspace_the_agent_pinned_elsewhere_is_not_asked_about(tmp_pat
     shell, probe = agent_shell(launch, store, LocalWorkspace(pinned))
     try:
         assert shell.session.trust is None
-        # What Pax derives from the launch directory, such as a `/sandbox` copy of it, keeps your decision there.
+        # What Pax derives from the launch directory, such as a `/workspace` copy of it, keeps your decision there.
         with shell.session.shell_line_scope():
             assert run_folder_authority() == 'none'
         await _decide_trust(shell, console=terminal, ask=never)
@@ -329,7 +329,7 @@ async def test_the_answer_applies_to_an_agents_own_workspace(
 async def test_a_live_move_keeps_the_answer_about_the_folder_the_agent_is_pinned_to(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`/workspace` moves the session out of a declined checkout, but the agent's workspace stays in it: the decision is the checkout's."""
+    """`/cd` moves the session out of a declined checkout, but the agent's workspace stays in it: the decision is the checkout's."""
     imported, destination = tmp_path / 'imported', tmp_path / 'destination'
     imported.mkdir()
     destination.mkdir()
