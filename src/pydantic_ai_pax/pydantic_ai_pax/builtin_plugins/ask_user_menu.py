@@ -237,7 +237,7 @@ def terminal_plan_approver(answerer: TerminalAnswerer) -> PlanApprover:
     """Ask about each `exit_plan_mode` call `PlanMode` holds in the terminal's picker or composer."""
 
     async def approve(request: PlanApprovalRequest) -> PlanApprovalDecision:
-        with wait_for_approval():
+        with wait_for_approval('a plan approval'):
             return plan_approval_decision(await answerer.ask_plan_approval(request))
 
     return approve

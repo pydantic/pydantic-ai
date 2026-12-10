@@ -247,13 +247,13 @@ class ApprovalHandler(HandleDeferredToolCalls[AgentDepsT]):
 
 
 @contextmanager
-def wait_for_approval() -> Generator[None]:
-    """Report a tool-approval user wait on the handled live session until the block exits."""
+def wait_for_approval(reason: str = 'a tool approval') -> Generator[None]:
+    """Report an approval user wait on the handled live session until the block exits."""
     session = handled_session()
     if session is None:
         yield
         return
-    finished = session.wait_for_user('a tool approval')
+    finished = session.wait_for_user(reason)
     try:
         yield
     finally:

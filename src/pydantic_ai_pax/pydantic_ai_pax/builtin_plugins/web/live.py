@@ -207,21 +207,21 @@ class BrowserAnswerer:
         )
         terminal = None if self._terminal_approval is None else partial(self._terminal_approval, request)
         response = await self._ask(
-            approval_question(request), approval=approval, needs_user_approval=True, terminal=terminal
+            approval_question(request), approval=approval, approval_wait='a tool approval', terminal=terminal
         )
         return decision(response)
 
     async def approve_plan(self, request: PlanApprovalRequest) -> PlanApprovalDecision:
         """Ask whether a proposed plan is approved, in the browser and racing the terminal when present."""
         terminal = None if self._terminal_plan_approval is None else partial(self._terminal_plan_approval, request)
-        response = await self._ask(plan_approval_question(request), needs_user_approval=True, terminal=terminal)
+        response = await self._ask(plan_approval_question(request), approval_wait='a plan approval', terminal=terminal)
         return plan_approval_decision(response)
 
     async def approve_call(self, call: ToolCallPart) -> PermissionDecision:
         """Ask whether a held call `/permissions` does not hold may run, such as a `requires_approval=True` tool's."""
         request = call_approval_question(call)
         terminal = None if self._terminal is None else partial(self._terminal, request)
-        return decision(await self._ask(request, needs_user_approval=True, terminal=terminal))
+        return decision(await self._ask(request, approval_wait='a tool approval', terminal=terminal))
 
     async def _ask(
         self,
@@ -229,14 +229,14 @@ class BrowserAnswerer:
         *,
         terminal: Callable[[], Awaitable[AskUserResponse]] | None,
         approval: ApprovalInfo | None = None,
-        needs_user_approval: bool = False,
+        approval_wait: str | None = None,
     ) -> AskUserResponse:
         child = DelegationTasks.child_id()
         questions = questions_info(
             request,
             asker=None if child is None else f'Task [{child[:8]}]',
             approval=approval,
-            needs_user_approval=needs_user_approval,
+            needs_user_approval=approval_wait is not None,
         )
         session = self._session()
         entry = _Open(
@@ -244,7 +244,7 @@ class BrowserAnswerer:
         )
         self._open[request.id] = entry
         try:
-            with wait_for_approval() if needs_user_approval else nullcontext():
+            with wait_for_approval(approval_wait) if approval_wait is not None else nullcontext():
                 self._publish(QuestionAsked(questions=questions), session)
                 if terminal is None:
                     return await entry.answered
