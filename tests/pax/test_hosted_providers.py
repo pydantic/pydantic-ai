@@ -30,6 +30,9 @@ async def test_hosted_chat_completion(name: str, stream: bool, monkeypatch: pyte
     variable = f'{name.partition(":")[0].upper()}_API_KEY'
     monkeypatch.setenv(variable, os.environ.get(variable, 'mock-api-key'))
     model = await ModelResolver(console=Console(file=io.StringIO())).resolve(name)
+    assert isinstance(model, OpenAIChatModel)
+    # Cassette matching ignores the request body, so pin the model ID that gets sent.
+    assert model.model_name == name.partition(':')[2]
     with override_allow_model_requests(True):
         async with Agent(model) as agent:
             if stream:
