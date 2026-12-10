@@ -108,6 +108,17 @@ def test_default_footer_order_and_field_styles_survive_reordering() -> None:
     assert (theme.LITHIUM, '42') in status.toolbar()
 
 
+def test_queued_shows_the_oldest_wait_after_a_minute() -> None:
+    status = Status(fields=lambda: ['queued'], clock=lambda: 10_000.0, queued=lambda: 2, queued_at=lambda: 9_941.0)
+    assert status.text() == 'queued: 2'
+    status.queued_at = lambda: 10_000.0 - 21 * 60 - 59
+    assert status.text() == 'queued: 2, oldest waiting 21m'
+    status.queued_at = lambda: 10_000.0 - 3_725
+    assert status.text() == 'queued: 2, oldest waiting 1h 2m'
+    status.queued = lambda: 0
+    assert status.text() == ''
+
+
 async def test_conditional_fields_empty_layout_and_narrow_terminal() -> None:
     status = Status(
         fields=lambda: [
@@ -173,9 +184,9 @@ def test_the_footer_renders_background_command_states_and_keeps_them_across_suba
     assert (theme.MUTED, 'bg cmds: 2') in status.toolbar()
     assert (theme.WARNING, '+1?') in status.toolbar()
 
-    # Focused subagent figures do not shadow the conversation's background command count.
+    # Focused sub-agent figures do not shadow the conversation's background command count.
     status.subagent = lambda: Status(agent='worker [12345678]', model='sonnet', activity='working')
-    assert status.text() == 'worker [12345678]: sonnet | working | bg cmds: 2+1?'
+    assert status.text() == 'sonnet | working (worker [12345678]) | bg cmds: 2+1?'
 
     # Narrow terminal hides background_commands after live and before workspace.
     status.subagent = lambda: None

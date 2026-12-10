@@ -28,7 +28,9 @@ from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_arg
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, LOST, Job, past_secrets, secret_spans
 from pydantic_ai_harness.shell._limits import (
-    file_limit_status,
+    JOB_DIR_CLEANUP_DENIED,
+    format_exit_code,
+    format_timeout,
     limited_script,
     validate_byte_limit,
     validate_file_limit,
@@ -540,7 +542,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             )
             interrupted = False
         except WorkspaceTimeoutError as exc:
-            return _labelled(exc.stdout, exc.stderr, empty=None, trailer=f'[Command timed out after {timeout}s]')
+            return _labelled(exc.stdout, exc.stderr, empty=None, trailer=format_timeout(timeout))
         finally:
             if interrupted:
                 await self._remove_staged_cwd(ctx, marker)
@@ -549,8 +551,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         await self._apply_persist_cwd_result(ctx, result, marker)
         output = _labelled(result.stdout, result.stderr, empty='(no output)')
         if exit_code != 0:
-            output = f'{output}\n[exit code: {exit_code}]'
-            output += file_limit_status(exit_code, self._max_file_bytes)
+            output = f'{output}\n{format_exit_code(exit_code, self._max_file_bytes)}'
         return output
 
     @recoverable
@@ -659,7 +660,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         status = _LOST_STATUS if lost else f'[status: {"running" if running else "finished"}]'
         parts = [_labelled(stdout, stderr, empty='(no output yet)'), status]
         if exit_code is not None:
-            parts.append(f'[exit code: {exit_code}]' + file_limit_status(exit_code, self._max_file_bytes))
+            parts.append(format_exit_code(exit_code, self._max_file_bytes))
         return '\n'.join(parts)
 
     @recoverable
@@ -692,7 +693,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         stdout, stderr = await self._read_bg_output(job)
         parts = [_labelled(stdout, stderr, empty='(no output)'), _LOST_STATUS if lost else '[stopped]']
         if exit_code is not None:
-            parts.append(f'[exit code: {exit_code}]' + file_limit_status(exit_code, self._max_file_bytes))
+            parts.append(format_exit_code(exit_code, self._max_file_bytes))
         try:
             await job.cleanup()
         # Before `PermissionError`: a read-only workspace's `WorkspaceReadOnlyError` is one too.
@@ -700,7 +701,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             raise
         except PermissionError:
             # The wrapper makes only the job directory writable again, not a jobs directory the command made read-only.
-            parts.append('[job directory not removed: permission denied]')
+            parts.append(JOB_DIR_CLEANUP_DENIED)
         return '\n'.join(parts)
 
 
