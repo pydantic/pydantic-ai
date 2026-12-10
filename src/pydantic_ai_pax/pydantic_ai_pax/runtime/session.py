@@ -10,6 +10,7 @@ import weakref
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
+from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import partial
@@ -865,8 +866,12 @@ def agent_workspace(
     set_up: AbstractCapability[DepsT] = own
     if own.authority == 'operator':
         own_paths = _absolute(own.path_authority, Path(own.working_dir))
-        paths = {**_capped(_absolute(path_authority, folder), own_paths), **own_paths}
-        set_up = replace(own, authority=authority, path_authority=paths or None)
+        paths: dict[str, Authority] = {**_capped(_absolute(path_authority, folder), own_paths), **own_paths}
+        # A copy, not `replace`, which would drop a `with_authority` ceiling.
+        set_up = promoted = shallow_copy(own)
+        promoted.authority = authority
+        promoted.path_authority = paths or None
+        promoted.__post_init__()
     for wrapper in _local_wrappers(configured):
         set_up = wrapper(set_up)
     return None if set_up is own else set_up

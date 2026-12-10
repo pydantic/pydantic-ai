@@ -144,7 +144,10 @@ async def test_an_agents_own_workspace_gets_them_beneath_its_own_entries(tmp_pat
 
 
 def test_pax_grants_stay_beneath_an_agents_directory_entries(tmp_path: Path) -> None:
-    """A file Pax grants inside a directory the agent lowered keeps the agent's level, not the longer match."""
+    """Unit-tested: a session can't place a Pax grant inside a directory the agent lowered.
+
+    A file Pax grants there keeps the agent's level, not the longer match.
+    """
     own = LocalWorkspace[None](tmp_path, path_authority={'x': 'none', 'y': 'user'})
     grants: dict[str, Authority] = {'x/AGENTS.md': 'operator', 'y/AGENTS.md': 'none', 'z/AGENTS.md': 'operator'}
     set_up = agent_workspace([own], tmp_path, path_authority=grants)
@@ -159,6 +162,7 @@ def test_pax_grants_stay_beneath_an_agents_directory_entries(tmp_path: Path) -> 
 
 
 def test_pax_grants_stay_beneath_an_agents_directory_entries_through_a_symlinked_root(tmp_path: Path) -> None:
+    """Unit-tested: a session can't place a Pax grant under the resolved spelling of a symlinked root."""
     real = tmp_path / 'real'
     (real / 'x').mkdir(parents=True)
     link = tmp_path / 'link'
@@ -168,6 +172,15 @@ def test_pax_grants_stay_beneath_an_agents_directory_entries_through_a_symlinked
     assert isinstance(set_up, LocalWorkspace)
     assert set_up.path_authority is not None
     assert set_up.path_authority[str(real / 'x/AGENTS.md')] == 'none'
+
+
+def test_an_agents_lowered_workspace_keeps_its_authority_ceiling(tmp_path: Path) -> None:
+    """Unit-tested: a session's probe can't see the ceiling `with_authority` puts on what the workspace enqueues."""
+    own = LocalWorkspace[None](tmp_path).with_authority('none')
+    set_up = agent_workspace([own], tmp_path, path_authority={'AGENTS.md': 'operator'})
+    assert set_up == LocalWorkspace[None](
+        tmp_path, path_authority={str(tmp_path / 'AGENTS.md'): 'operator'}
+    ).with_authority('none')
 
 
 async def test_two_spellings_of_one_path_keep_the_lower_level(tmp_path: Path) -> None:
