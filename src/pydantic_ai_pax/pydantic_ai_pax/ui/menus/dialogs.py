@@ -159,11 +159,11 @@ class TerminalDialogs:
 
         def read_key() -> str:
             # Termflow calls this on the menu's own thread every 50 ms, so a repaint here never races a paint.
-            key = _dialog_key(screen, 'wait', ('cancel',))
-            if not key and changed.is_set():
+            if changed.is_set():
                 changed.clear()
+                screen._footer_hint = _footer('wait', ('cancel',))  # pyright: ignore[reportPrivateUsage]
                 return _REDRAW
-            return key
+            return _dialog_key(screen, 'wait', ('cancel',))
 
         screen = (
             MenuBuilder(title)
