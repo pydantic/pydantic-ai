@@ -21,7 +21,7 @@ from rich.console import Console
 from rich.text import Text
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, capture_run_messages
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -672,7 +672,7 @@ async def test_fork_conversation_cancel_leaves_session_unchanged(tmp_path: Path,
     assert session.messages == before_messages
 
 
-async def test_fork_conversation_notices_and_edge_cases(tmp_path: Path) -> None:
+async def test_fork_conversation_is_silent_and_handles_edge_cases(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match='Session persistence is not configured'):
         await fork_conversation(Session(Agent(TestModel()), deps=None))
 
@@ -682,8 +682,7 @@ async def test_fork_conversation_notices_and_edge_cases(tmp_path: Path) -> None:
     notice = await fork_conversation(
         unsaved, runners=MenuScript(lists=[pick(seed_point)], choices=[], texts=[]).runners
     )
-    assert f'Forked into {unsaved.conversation_id} (1 message).' == notice
-    assert 'Return to the original' not in notice
+    assert notice == ''
 
     compacted_session = saved_session(tmp_path)
     compacted_session.replace_messages(
@@ -700,21 +699,16 @@ async def test_fork_conversation_notices_and_edge_cases(tmp_path: Path) -> None:
     notice = await fork_conversation(
         compacted_session, runners=MenuScript(lists=[pick(compacted_point)], choices=[], texts=[]).runners
     )
-    assert notice == (
-        f'Forked into {compacted_session.conversation_id} (2 of 4 messages). '
-        f'Return to the original with /resume {original_id}. '
-        'Files and tool side effects were not undone.'
-    )
+    assert notice == ''
+    assert compacted_session.conversation_id != original_id
 
     full_point = ForkPoint(turn=0, message_count=2, prompt='', response='old', current=True)
     parent_id = compacted_session.conversation_id
     full_notice = await fork_conversation(
         compacted_session, runners=MenuScript(lists=[pick(full_point)], choices=[], texts=[]).runners
     )
-    assert full_notice == (
-        f'Forked into {compacted_session.conversation_id} (2 messages). '
-        f'Return to the original with /resume {parent_id}.'
-    )
+    assert full_notice == ''
+    assert compacted_session.conversation_id != parent_id
 
 
 async def test_slash_fork_command_end_to_end_and_without_terminal(
@@ -753,15 +747,13 @@ async def test_slash_fork_command_end_to_end_and_without_terminal(
             partial(fork_conversation, runners=script.runners),
         )
 
-        notice = await shell.commands.execute_async('/fork')
+        with capture_run_messages() as requests:
+            notice = await shell.commands.execute_async('/fork')
+        assert requests == []
         forked_id = shell.session.conversation_id
         assert forked_id != original_id
         assert shell.session.messages == original_messages[:2]
-        assert notice == (
-            f'Forked into {forked_id} after turn 1 (2 of 4 messages). '
-            f'Return to the original with /resume {original_id}. '
-            'Files and tool side effects were not undone.'
-        )
+        assert notice == ''
         assert 'first question' in output.getvalue()
 
         await shell.session.prompt('forked follow-up')

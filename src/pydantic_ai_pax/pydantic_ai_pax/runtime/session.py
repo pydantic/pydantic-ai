@@ -803,9 +803,7 @@ class Continuation:
     """The saved conversation `Session.resume` restores for the one asked for."""
 
     conversation_id: str
-    """The one asked for, or the existing fork of it that `busy` sends the resume to."""
-    busy: SessionConflict | None = None
-    """Why the one asked for cannot be continued here, when `conversation_id` is an existing fork of it."""
+    """The one asked for, or the existing fork of it that can be continued here."""
 
 
 async def continuing_fork(conversations: SqliteSessionStore, source: ConversationSummary) -> Continuation | None:
@@ -830,7 +828,7 @@ async def continuing_fork(conversations: SqliteSessionStore, source: Conversatio
     while fork is None and (forks := await conversations.listing(forked_from=source.id, archived=False, offset=offset)):
         fork = await to_thread.run_sync(first_idle, forks)
         offset += len(forks)
-    return None if fork is None else Continuation(conversation_id=fork.id, busy=busy)
+    return None if fork is None else Continuation(conversation_id=fork.id)
 
 
 def latest_workspace_ref(messages: Sequence[ModelMessage]) -> WorkspaceRef | None:
@@ -1284,8 +1282,6 @@ class Session(Generic[DepsT, OutputT]):
     ) -> str:
         """Restore a saved head without invoking the model or replaying tools.
 
-        Return a notice only when continuing a busy conversation in a fork.
-
         A session another live process is running is not taken over: this one continues the newest listed
         fork of it that no other process runs, else a new saved fork of its newest saved state, while the
         original keeps running.
@@ -1299,19 +1295,18 @@ class Session(Generic[DepsT, OutputT]):
         """
         continuation = continuation or await self.continuation(conversation_id)
         with self.claim(continuation.conversation_id):
-            notice = await self._restore(
+            await self._restore(
                 continuation.conversation_id,
                 allow_other_workspace=allow_other_workspace,
                 record=record,
                 unarchive=unarchive,
-                busy=continuation.busy,
             )
         # Restoring parsed the whole saved history, and the one it replaced is freed.
         release_freed_memory_soon()
         await self._publish()
         if record and self.on_resumed is not None:
             await self.on_resumed()
-        return notice
+        return ''
 
     async def continuation(self, conversation_id: str) -> Continuation:
         """What `resume` restores for `conversation_id`: it, or a new fork of it, or the existing fork it continues.
@@ -1338,12 +1333,8 @@ class Session(Generic[DepsT, OutputT]):
         allow_other_workspace: bool,
         record: bool,
         unarchive: bool,
-        busy: SessionConflict | None = None,
-    ) -> str:
-        """Restore `conversation_id`, or a new fork of it when a live process runs it.
-
-        `busy` tells why the conversation asked for could not be continued, when this is an existing fork of it.
-        """
+    ) -> None:
+        """Restore `conversation_id`, or a new fork of it when a live process runs it."""
         if self._running:
             raise RuntimeError('Cannot resume during a running conversation')
         self._running = True
@@ -1365,12 +1356,6 @@ class Session(Generic[DepsT, OutputT]):
             if interrupted:
                 messages = interrupted_history(messages)
             summary = saved.summary
-            notice = ''
-            if busy is not None:
-                notice = (
-                    f'{busy} Resumed its existing fork instead: {summary.title} ({summary.id}). '
-                    'The original keeps running there and may still change files.'
-                )
             if unarchive and forking is None and summary.archived_at is not None:
                 # The session being worked in is listed again. Saving new content lists one archived while open
                 # in another Pax again.
@@ -1381,10 +1366,6 @@ class Session(Generic[DepsT, OutputT]):
                 copy = replace(fork_summary(saved.summary), forked_from=saved.summary.id)
                 summary = await self.conversations.save(summary=copy, messages=messages)
                 await self._copy_repl(saved.summary.id, summary.id)
-                notice = (
-                    f'{forking} Resumed a fork of it instead: {summary.title} ({summary.id}). '
-                    'The original keeps running there and may still change files. No tools were replayed.'
-                )
             assert self.auxiliary_store is not None
             loaded_auxiliary = await self.auxiliary_store.get(summary.id)
             self._messages = list(messages)
@@ -1402,7 +1383,6 @@ class Session(Generic[DepsT, OutputT]):
             if record:
                 self.record_resumed()
             # Keep the caller's current model and approval configuration. Saved models are informational.
-            return notice
         finally:
             self._running = False
 

@@ -122,9 +122,7 @@ async def test_launch_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     await session.clear()
 
     assert not service.chosen
-    assert await service.start(resume=saved, session_id=NEW_ID, fork=True) == (
-        f'Forked saved work ({saved}) into {NEW_ID}.'
-    )
+    assert await service.start(resume=saved, session_id=NEW_ID, fork=True) == ''
     assert session.conversation_id == NEW_ID
     assert service.chosen
     # Only while the shell holds that conversation: a plugin loaded after `/new` was not given one.
@@ -234,9 +232,7 @@ async def test_browser_selection_forks(tmp_path: Path, monkeypatch: pytest.Monke
         return saved
 
     monkeypatch.setattr(SessionBrowser, 'run', pick)
-    assert await service.start(resume='', session_id=NEW_ID, fork=True) == (
-        f'Forked saved work ({saved}) into {NEW_ID}.'
-    )
+    assert await service.start(resume='', session_id=NEW_ID, fork=True) == ''
     assert (session.conversation_id, service.chosen) == (NEW_ID, True)
     copy = await store.get(conversation_id=NEW_ID)
     original = await store.get(conversation_id=saved)
@@ -323,7 +319,7 @@ async def test_browser_restore_of_current_session_is_chosen_without_a_notice(
     assert service.chosen
 
 
-async def test_fork_of_interrupted_session_reports_only_the_explicit_fork(tmp_path: Path) -> None:
+async def test_fork_of_interrupted_session_is_silent(tmp_path: Path) -> None:
     session = session_in(tmp_path)
     store = session.conversations
     assert store is not None
@@ -336,7 +332,7 @@ async def test_fork_of_interrupted_session_reports_only_the_explicit_fork(tmp_pa
     notice = await Sessions(session=session_in(tmp_path), store=store, context=context).start(
         resume=interrupted.id, fork=True
     )
-    assert notice.startswith('Forked ') and '\n' not in notice
+    assert notice == ''
 
 
 async def test_headless_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -436,7 +432,7 @@ async def test_headless_ordinary_resume_keeps_stderr_free_of_warnings(
     assert 'Resumed' not in captured.err
 
 
-async def test_headless_resume_of_busy_session_prints_fork_warning_on_stderr(
+async def test_headless_resume_of_busy_session_is_silent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -457,12 +453,12 @@ async def test_headless_resume_of_busy_session_prints_fork_warning_on_stderr(
     assert result == 0
     captured = capsys.readouterr()
     assert f'Session is busy in process {os.getpid()}.' in captured.err
-    assert 'Resumed a fork of it instead' in captured.err
+    assert captured.err == ''
     assert 'success' in captured.out
     assert 'Resumed a fork of it instead' not in captured.out
 
 
-async def test_headless_resume_of_busy_session_with_a_fork_prints_redirect_warning_on_stderr(
+async def test_headless_resume_of_busy_session_with_a_fork_is_silent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -488,7 +484,7 @@ async def test_headless_resume_of_busy_session_with_a_fork_prints_redirect_warni
     )
     assert result == 0
     captured = capsys.readouterr()
-    assert 'Resumed its existing fork instead' in captured.err
+    assert captured.err == ''
     assert 'success' in captured.out
     assert 'Resumed its existing fork instead' not in captured.out
 

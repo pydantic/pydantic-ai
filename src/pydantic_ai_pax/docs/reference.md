@@ -3774,8 +3774,8 @@ if it is still locked out.
 
 An interrupted session is marked `!`. If a process died mid-run, resume loads its
 newest available step checkpoint. Restoring shows the saved conversation without
-a routine confirmation message or a new agent turn. Directory changes and
-busy-session forks still produce notices. Inspect external effects before
+a confirmation message or a new agent turn, including when continuing in a fork.
+Directory changes still produce notices. Inspect external effects before
 continuing: a completed tool in a partially completed parallel batch may still
 have no saved result. An older settled checkpoint does not undo later file writes
 or commands.
@@ -3795,7 +3795,9 @@ conversation so you can branch into a new independent saved session from any cho
 Pick the current turn to copy the full history, or an earlier turn to copy history up to
 the end of that turn. Pax saves the copy under a new session ID titled with `(fork)`,
 switches into it (replaying the kept history when branching from an earlier turn), and
-leaves the original session untouched and resumable with `/resume`. As with rewind, turns
+leaves the original session untouched and resumable with `/resume`. A successful
+fork prints no confirmation and sends no prompt to the agent. `/fork PROMPT`
+starts a background agent task instead; its task ID and status are still shown. As with rewind, turns
 that predate compacted or rewritten context are disabled, and files or tool side effects
 are not undone.
 
@@ -4994,8 +4996,8 @@ A string output prints as it is; any other output, such as an agent's
 with an `output` key for any output, string or not.
 Errors go to stderr with a nonzero exit status; Ctrl+C exits with status 130.
 The turn is saved and can be resumed. With a prompt, `--resume` requires an explicit
-session ID; the browser cannot open. When Pax resumes a busy session in a fork,
-the warning goes to stderr; stdout still holds only the answer. `--continue`, `--session-id`, and `--fork-session` work as
+session ID; the browser cannot open. Successful resumes and forks print no notice.
+`--continue`, `--session-id`, and `--fork-session` work as
 interactively. Prompt text is literal, not a slash command.
 
 `-m` is the short form of `--model`. It overrides the saved, project, and

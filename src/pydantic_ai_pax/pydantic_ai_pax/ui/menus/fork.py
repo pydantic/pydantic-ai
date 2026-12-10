@@ -109,17 +109,5 @@ async def fork_conversation(session: Session[DepsT, OutputT], *, runners: Runner
     if result.cancelled or result.item is None or not isinstance(result.item.value, ForkPoint):
         return 'No changes.'
     point = result.item.value
-    original = session.summary
-    forked = await session.fork(message_count=point.message_count, title_suffix=' (fork)')
-    if point.current:
-        detail = f'({_count_label(point.message_count)})'
-    elif point.turn > 0:
-        detail = f'after turn {point.turn} ({point.message_count} of {len(messages)} messages)'
-    else:
-        detail = f'({point.message_count} of {len(messages)} messages)'
-    parts = [f'Forked into {forked.id} {detail}.']
-    if original.revision:
-        parts.append(f'Return to the original with /resume {original.id}.')
-    if not point.current:
-        parts.append('Files and tool side effects were not undone.')
-    return ' '.join(parts)
+    await session.fork(message_count=point.message_count, title_suffix=' (fork)')
+    return ''

@@ -222,8 +222,12 @@ async def test_resumed_and_typed_prompts_carry_the_palette_tint(
 
 
 @pytest.mark.parametrize('outcome', ['completed', 'failed', 'cancelled', 'running'])
+@pytest.mark.parametrize('fork_session', [False, True])
 async def test_startup_resume_shows_history_below_the_startup_output(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: Literal['completed', 'failed', 'cancelled', 'running']
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: Literal['completed', 'failed', 'cancelled', 'running'],
+    fork_session: bool,
 ) -> None:
     prior = saved_prior(tmp_path, monkeypatch)
     await prior.prompt('earlier turn')
@@ -243,10 +247,11 @@ async def test_startup_resume_shows_history_below_the_startup_output(
             store=SettingsStore(tmp_path / 'settings.db'),
             settings=Settings(model=None, session_namer=False),
             resume=prior.summary.id,
+            fork_session=fork_session,
         )
     text = output.getvalue()
     assert text.index('/new starts a session') < text.index('> earlier turn') < text.index('saved answer')
-    assert 'Resumed' not in text
+    assert 'Resumed' not in text and 'Forked' not in text
     assert 'Interrupted session' not in text and 'No tools were replayed' not in text
     assert requests == []
     assert (await prior.conversations.get(conversation_id=prior.conversation_id)).messages == prior.messages

@@ -280,10 +280,7 @@ class Sessions(Generic[DepsT, OutputT]):
         else:
             notice = ''
         if fork and restored:
-            # Keep any busy-conversation warning alongside the explicit fork notice.
-            source = self.session.summary
-            forked = await self.session.fork(session_id, notify=not defer_notify)
-            notice = f'{notice}\nForked {source.title} ({source.id}) into {forked.id}.'.lstrip('\n')
+            await self.session.fork(session_id, notify=not defer_notify)
         elif session_id is not None:
             await self.session.clear(session_id, notify=not defer_notify)
         if defer_notify and session_id is not None:
