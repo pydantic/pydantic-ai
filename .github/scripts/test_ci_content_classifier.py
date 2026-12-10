@@ -739,9 +739,12 @@ def test_python_test_jobs_use_content_only_output():
         job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs[name])
         assert "needs.classify.outputs.content_only != 'true'" in job['if']
 
-    for name in ('quality', 'complexity'):
-        job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs[name])
-        assert job['if'] == "needs.classify.outputs.content_only != 'true'"
+    quality = CONDITIONAL_JOB_ADAPTER.validate_python(jobs['quality'])
+    assert quality['if'] == "needs.classify.outputs.content_only != 'true'"
+    complexity = CONDITIONAL_JOB_ADAPTER.validate_python(jobs['complexity'])
+    assert complexity['if'] == (
+        "needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'"
+    )
 
 
 def test_docs_only_job_runs_docs_and_skill_example_tests():
@@ -918,6 +921,7 @@ def test_pax_web_workflow_is_gated_on_the_classifier_output():
 
     assert job['if'] == (
         "needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_web_changed == 'true'"
+        " && needs.classify.outputs.reuse != 'true'"
     )
 
 
