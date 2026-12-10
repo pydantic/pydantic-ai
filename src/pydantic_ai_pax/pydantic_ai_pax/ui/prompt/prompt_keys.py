@@ -21,7 +21,6 @@ _LOCK_MODIFIERS = 64 | 128  # Caps Lock, Num Lock.
 _SUPER = 8  # Cmd on macOS; terminals report it only through CSI-u or modifyOtherKeys.
 _SUPPORTED_MODIFIERS = 1 | 2 | 4 | _SUPER  # Shift, Alt, Ctrl, Super.
 _KEY_ALIASES = {
-    's-tab': 'backtab',
     'shift-tab': 'backtab',
     'shift-backspace': 'backspace',
     'ctrl-backspace': 'backspace',
@@ -64,6 +63,9 @@ def _key_name(key: Keys | str) -> str:
     name = key.value if isinstance(key, Keys) else key
     if name.startswith('c-'):
         name = 'ctrl-' + name[2:]
+    if name.startswith('s-'):
+        name = 'shift-' + name[2:]
+    name = name.replace('ctrl-s-', 'ctrl-shift-')
     return _KEY_ALIASES.get(name, name)
 
 

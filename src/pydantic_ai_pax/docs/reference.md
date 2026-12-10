@@ -7,7 +7,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 - [Quick reference](#quick-reference): [commands](#commands), [command-line options](#command-line-options), [settings](#settings), [environment variables](#environment-variables-at-a-glance), [files](#files)
 - [Getting started](#getting-started): [Start chatting](#start-chatting), [File access and safety](#file-access-and-safety), [Startup](#startup), [Updating](#updating), [Environment variables](#environment-variables), [Settings and commands](#settings-and-commands), [Project settings](#project-settings)
 - [Models and accounts](#models-and-accounts): [Models and their settings](#models-and-their-settings), [Codex authentication](#codex-authentication), [GitHub Copilot subscriptions](#github-copilot-subscriptions), [vllm connection](#vllm-connection), [openrouter connection](#openrouter-connection), [Saved API keys](#saved-api-keys), [Usage and cost](#usage-and-cost)
-- [The prompt](#the-prompt): [Prompt area](#prompt-area), [Pasting images](#pasting-images), [Input history](#input-history), [Word deletion](#word-deletion), [Undo and redo](#undo-and-redo), [Option keys on macOS](#option-keys-on-macos), [Interrupting a turn](#interrupting-a-turn), [Rewinding a conversation](#rewinding-a-conversation), [Shell commands with !](#shell-commands-with-)
+- [The prompt](#the-prompt): [Prompt area](#prompt-area), [Pasting images](#pasting-images), [Input history](#input-history), [Word deletion](#word-deletion), [Selecting draft text](#selecting-draft-text), [Undo and redo](#undo-and-redo), [Option keys on macOS](#option-keys-on-macos), [Interrupting a turn](#interrupting-a-turn), [Rewinding a conversation](#rewinding-a-conversation), [Shell commands with !](#shell-commands-with-)
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
 - [The agent](#the-agent): [Your instructions: /system_prompt](#your-instructions-system_prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
 - [Sessions](#sessions): [Saved sessions and /resume](#saved-sessions-and-resume), [Forking a conversation: /fork](#forking-a-conversation-fork), [Git worktrees](#git-worktrees), [Reviewing diffs: /diffs](#reviewing-diffs-diffs), [Several sessions in the web UI](#several-sessions-in-the-web-ui-alpha)
@@ -1857,6 +1857,29 @@ including trailing whitespace. Spaces, tabs, and newlines separate words. Text
 after the cursor is preserved. Your terminal must send Option as Alt/Meta for
 this shortcut; legacy and modified-key encodings are supported.
 
+### Selecting draft text
+
+Hold Shift with Left, Right, Up, Down, Home, or End to select draft text.
+Ctrl+Shift+Left/Right selects by word; Ctrl+Shift+Home/End selects to the start or
+end of the draft. Ctrl+Shift+A selects the whole draft when the terminal reports modified keys.
+Cmd+A does too when reported. Use `/input test` to check a shortcut; see
+[Option keys on macOS](#option-keys-on-macos) for terminal setup. Ctrl+A keeps its move-to-line-start behavior.
+
+On the alternate screen, click inside the draft to move the cursor. Drag to select
+text, double-click a word, or triple-click a line. Releasing the mouse copies the selection. While
+Pax is still inline, the terminal owns mouse selection; keyboard draft selection
+works in either mode.
+
+The selection replaces the block cursor while text is selected.
+Ctrl+C copies selected draft text and leaves it selected. Copying a folded paste
+copies its original contents. Typing or pasting replaces the selection;
+Backspace or Delete removes it. Undo restores the text and selection. Left or
+Right without Shift collapses a selection to that edge.
+
+Esc clears the draft selection first. With no draft selection, Esc and Ctrl+C
+keep their usual interrupt and editing behavior. A focused question or queue
+control keeps its own keys.
+
 ### Undo and redo
 
 Ctrl+Z undoes the last change to your draft on macOS, Linux, and Windows. It
@@ -1929,7 +1952,7 @@ example with `export WT_SESSION=1` in the shell you start Pax from.
 
 ### Interrupting a turn
 
-Press Esc or Ctrl+C to cancel the active agent turn without discarding your draft.
+With no draft selection, press Esc or Ctrl+C to cancel the active agent turn without discarding your draft.
 Queued messages, slash commands, and `!` shell commands stay queued and run next, in
 the order you queued them. While you edit a queued message, the first Esc stops
 editing instead of interrupting. Ctrl+C interrupts and ends the edit as Esc does:

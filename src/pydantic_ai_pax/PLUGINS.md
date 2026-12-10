@@ -1717,6 +1717,10 @@ the question headers. The picker uses `host.full_screen()` only to flush streami
 the editor's input reader. It keeps the live panel on screen. The draft
 is restored on exit, and the question and your picks are printed to the transcript afterwards.
 
+The composer supports [draft selection](docs/reference.md#selecting-draft-text).
+While draft text is selected, Ctrl+C copies it and Esc clears the selection.
+Focused question and queue controls keep their own keys.
+
 With `input.questions=composer`, each question instead waits above the composer without
 taking focus or changing the draft, cursor, undo history, or attachments. The configured question key
 (F2 by default) focuses its

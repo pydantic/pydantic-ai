@@ -259,6 +259,24 @@ class PromptSurface(io.StringIO):
             self._dirty = True
         self._paint_soon()
 
+    def clear_selection(self) -> None:
+        """Clear transcript highlighting and invalidate its painted frame."""
+        with self._lock:
+            self.selection.clear()
+            self._dirty = True
+
+    def copy(self, text: str) -> None:
+        """Serialize clipboard output with transcript writes and painting."""
+        with self._lock:
+            copy_text(text, output=self.output)
+
+    def pinned_cell(self, cell: tuple[int, int]) -> tuple[int, int] | None:
+        """Translate an alternate-screen cell to the pinned frame, leaving inline mouse ownership native."""
+        if not self._screen:
+            return None
+        row, column = cell
+        return row - self._geometry()[1] + len(self._rows), column
+
     def transcript_key(self, key: str, data: str = '') -> str | None:
         """Page, wheel, select, or click a URL for one of `TRANSCRIPT_KEYS`; return the text a selection copied.
 
@@ -286,7 +304,7 @@ class PromptSurface(io.StringIO):
                     joins=self._selection_joins(),
                 )
                 if text.strip():
-                    copy_text(text, output=self.output)
+                    self.copy(text)
                     return text
             elif clicked and self._frame is not None and (url := self._url_at(report.cell)):
                 self.open_url(url)
@@ -361,8 +379,7 @@ class PromptSurface(io.StringIO):
         with self._lock:
             width, height = self._geometry()
             if select_pinned != self._select_pinned:
-                self.selection.clear()
-                self._dirty = True
+                self.clear_selection()
             self._select_pinned = select_pinned
             pinned = tuple(truncate(row, width) for row in rows[-(height - 2) :]) if height > 2 else ()
             unchanged = (
