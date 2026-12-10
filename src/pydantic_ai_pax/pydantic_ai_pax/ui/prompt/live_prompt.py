@@ -56,7 +56,6 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import (
 )
 from pydantic_ai_pax.ui.prompt.prompt_surface import TRANSCRIPT_KEYS, PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
-from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS, DEFAULT_SPINNER, Spinner
@@ -507,7 +506,7 @@ class LivePrompt:
     def copy_draft_selection(self) -> None:
         """Copy original selected draft text, keeping the selection for further editing."""
         if text := self.buffer.selected_text:
-            copy_text(text, output=self.output.output)
+            self.output.copy(text)
             self.notice = 'Copied the selection to the clipboard.'
 
     def draft_mouse(self, data: str) -> bool:
@@ -538,7 +537,7 @@ class LivePrompt:
         unit = 'line' if self._draft_mouse.clicks == 3 else 'word' if self._draft_mouse.clicks == 2 else 'character'
         span = self.buffer.cell_span(row, column - self._draft_left, unit=unit)
         if report.button == LEFT:
-            self.output.selection.clear()
+            self.output.clear_selection()
             self._draft_origin = span
             self.buffer.select(*(span if self._draft_mouse.clicks > 1 else (span[0], span[0])))
         else:

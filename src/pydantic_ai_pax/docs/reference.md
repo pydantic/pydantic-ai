@@ -1864,8 +1864,8 @@ end of the draft. Ctrl+Shift+A selects the whole draft when the terminal reports
 Cmd+A does too when reported. Use `/input test` to check a shortcut; see
 [Option keys on macOS](#option-keys-on-macos) for terminal setup. Ctrl+A keeps its move-to-line-start behavior.
 
-On the alternate screen, drag inside the draft to select text, double-click a
-word, or triple-click a line. Releasing the mouse copies the selection. While
+On the alternate screen, click inside the draft to move the cursor. Drag to select
+text, double-click a word, or triple-click a line. Releasing the mouse copies the selection. While
 Pax is still inline, the terminal owns mouse selection; keyboard draft selection
 works in either mode.
 
