@@ -9,8 +9,8 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncGenerator, Sequence
-from dataclasses import dataclass, field
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import anyio
@@ -89,7 +89,8 @@ class _ShouldRetryCase:
     predicate_calls: int | None
     """How often `should_retry` is called, or `None` where it may be asked about one error more than once."""
     waited_retry_after: bool
-    extra_config: StepConfig = field(default_factory=lambda: StepConfig())
+    timeout_seconds: float | None = None
+    """The step config's `timeout_seconds`, if it sets one."""
 
 
 @pytest.mark.parametrize(
@@ -155,7 +156,7 @@ class _ShouldRetryCase:
                 attempts=2,
                 predicate_calls=1,
                 waited_retry_after=True,
-                extra_config=StepConfig(timeout_seconds=30),
+                timeout_seconds=30,
             ),
             id='allowed-retry-after-in-step-task',
         ),
@@ -185,21 +186,16 @@ async def test_dbos_durability_step_config_should_retry(dbos: DBOS, case: _Shoul
     async def should_retry_async(error: BaseException) -> bool:
         return should_retry(error)
 
+    predicate: Callable[[BaseException], bool | Awaitable[bool]] = should_retry_async if case.is_async else should_retry
+    config = StepConfig(retries_allowed=True, max_attempts=3, interval_seconds=0.01, should_retry=predicate)
+    if case.timeout_seconds is not None:
+        config['timeout_seconds'] = case.timeout_seconds
+
     model, attempts = _failing_model(*case.errors)
     agent = Agent(
         model,
         name=f'durability_should_retry_{uuid.uuid4().hex[:8]}',
-        capabilities=[
-            DBOSDurability(
-                model_step_config=StepConfig(
-                    retries_allowed=True,
-                    max_attempts=3,
-                    interval_seconds=0.01,
-                    should_retry=should_retry_async if case.is_async else should_retry,
-                    **case.extra_config,
-                )
-            )
-        ],
+        capabilities=[DBOSDurability(model_step_config=config)],
     )
 
     @DBOS.workflow()
