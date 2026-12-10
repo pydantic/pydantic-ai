@@ -1981,7 +1981,9 @@ The user wants you to delete X.\
         release_on_end = Hooks[object]()
 
         @release_on_end.on.after_node_run
-        async def release_when_model_ends(ctx: RunContext[object], *, node: Any, result: Any) -> Any:
+        async def release_when_model_ends(
+            ctx: RunContext[object], *, node: AgentNode[object], result: NodeResult[object]
+        ) -> NodeResult[object]:
             # Runs before `BackgroundTools.after_node_run` and the in-flight registry decide whether to wait, so the
             # task is still live then.
             if isinstance(result, End):
@@ -2031,7 +2033,9 @@ The user wants you to delete X.\
         release_on_hold = Hooks[object]()
 
         @release_on_hold.on.after_node_run
-        async def release_when_output_refused_again(ctx: RunContext[object], *, node: Any, result: Any) -> Any:
+        async def release_when_output_refused_again(
+            ctx: RunContext[object], *, node: AgentNode[object], result: NodeResult[object]
+        ) -> NodeResult[object]:
             # The step that refuses the output a second time. Runs before the in-flight registry decides whether to
             # hold the next request, so the task is still live then and the hold waits for it.
             if isinstance(node, CallToolsNode) and model_calls == 3:
