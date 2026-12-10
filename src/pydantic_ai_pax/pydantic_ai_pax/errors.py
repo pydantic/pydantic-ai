@@ -27,8 +27,9 @@ def _chain(error: BaseException) -> Iterator[BaseException]:
 def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseException]) -> str:
     """Format a connection error with its model, phase and innermost OS/transport cause.
 
-    Only OS and transport exceptions show their message text, so SDK/provider wrapper text (which may embed
-    credential material) stays hidden; mirrors core's `_TRANSPORT_PHASES` package matching.
+    Only OS errors and exceptions from the transport packages (`httpx`, `httpx2`, `httpcore`, `httpcore2`,
+    `websockets`) show their message text, so SDK/provider wrapper text (which may embed credential
+    material) stays hidden. This is a plain package filter, not core's `_TRANSPORT_PHASES` pairs.
     """
     message = str(error)
     normalized = ' '.join(message.split())
@@ -74,7 +75,6 @@ def error_message(error: BaseException) -> str:
                 'Could not refresh your Codex login. Sign in again with /login openai-codex, or press Enter on '
                 'the account in /accounts, then retry your message.'
             )
-    message = str(error)
     if isinstance(error, ModelConnectionError) and not isinstance(error, ModelHTTPError):
         return _connection_message(error=error, chain=chain)
-    return message
+    return str(error)
