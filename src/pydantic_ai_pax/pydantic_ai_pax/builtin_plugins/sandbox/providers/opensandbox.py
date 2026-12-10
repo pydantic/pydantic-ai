@@ -1,4 +1,4 @@
-"""`/sandbox opensandbox`: OpenSandbox's credential proxy sets GitHub's `Authorization` header outside the sandbox.
+"""`/workspace opensandbox`: OpenSandbox's credential proxy sets GitHub's `Authorization` header outside the sandbox.
 
 The token goes into the sandbox's Credential Vault, which lives only in the memory of the sandbox's egress
 sidecar, a container of its own next to the sandbox. The proxy there sets `Authorization` on HTTPS requests to
@@ -6,7 +6,7 @@ sidecar, a container of its own next to the sandbox. The proxy there sets `Autho
 token would be. The vault's API never returns the token, but anyone with the server's API key can reach it and
 bind the token to another host, so they can use it; so can anyone who can read the sidecar's memory on the
 server's machine. It goes when the sandbox is deleted, or when the sidecar restarts: then `git` and `gh` there
-are signed out, and a new `/sandbox opensandbox` signs in again. Proven live with a dummy token: git's Basic with
+are signed out, and a new `/workspace opensandbox` signs in again. Proven live with a dummy token: git's Basic with
 the stand-in got 200 from httpbin's basic-auth check bound the same way, a wrong password 401.
 
 OpenSandbox deprecates its credential proxy in a sandbox that can reach any host, so a sandbox with a GitHub

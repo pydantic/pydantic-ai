@@ -12,9 +12,9 @@ from pydantic_ai_pax.config.input_bindings import (
     QUESTION_PLACEMENTS,
     QUESTION_SUBMITS,
 )
-from pydantic_ai_pax.plugins.menus import SettingsMenu
+from pydantic_ai_pax.plugins.menus import ChoicePreview, FieldRow, SettingsMenu
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
-from pydantic_ai_pax.ui.menus.field_menu import ChoicePreview, FieldMenu, FieldRow, first_error, shown
+from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, first_error, shown
 from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING, footer_settings_menu
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.tool_calls_preview import tool_calls_preview

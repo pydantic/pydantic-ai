@@ -330,18 +330,25 @@ class IPythonKernel:
         so this returns within about 10 seconds.
         """
         with anyio.CancelScope(shield=True):
-            with anyio.move_on_after(_SHUTDOWN_WAIT_SECONDS):
-                async with self._lock:
-                    await self._stop()
+            if not await self._acquire_lock_within(_SHUTDOWN_WAIT_SECONDS):
+                await self._interrupt()
+                if not await self._acquire_lock_within(_SHUTDOWN_WAIT_SECONDS):
+                    # The run still holding the lock, in a cell or a tool call it made, finds the process gone the
+                    # next time it polls the kernel, and finishes stopping it.
+                    await self._kill()
                     return
-            await self._interrupt()
-            with anyio.move_on_after(_SHUTDOWN_WAIT_SECONDS):
-                async with self._lock:
-                    await self._stop()
-                    return
-            # The run still holding the lock, in a cell or a tool call it made, finds the process gone the
-            # next time it polls the kernel, and finishes stopping it.
-            await self._kill()
+            # Outside the wait's deadline: once stopping has started, cutting it short would leave the process
+            # running with nothing left to stop it.
+            try:
+                await self._stop()
+            finally:
+                self._lock.release()
+
+    async def _acquire_lock_within(self, seconds: float) -> bool:
+        with anyio.move_on_after(seconds):
+            await self._lock.acquire()
+            return True
+        return False
 
     async def _interrupt(self) -> None:
         # Unset only while the run holding the lock is starting or stopping the kernel.
