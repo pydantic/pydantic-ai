@@ -618,10 +618,16 @@ async def test_empty_processed_seed_uses_agent_system_prompt() -> None:
     """A seed emptied by a history processor opens the session with the agent's system prompt."""
     agent: Agent[None, str] = Agent(system_prompt='Agent system prompt.', deps_type=type(None))
     model = _RecordingModel()
+    runs: list[int] = []
+
+    def drop_the_seed(messages: list[ModelMessage]) -> list[ModelMessage]:
+        # Only the seed is dropped: the processors also run over what the session records, as it closes.
+        runs.append(len(messages))
+        return [] if len(runs) == 1 else messages
 
     async with agent.realtime(
         model,
-        capabilities=[ProcessHistory(lambda messages: [])],
+        capabilities=[ProcessHistory(drop_the_seed)],
         message_history=_SECRET_HISTORY,
     ).session() as session:
         async for _event in session:
