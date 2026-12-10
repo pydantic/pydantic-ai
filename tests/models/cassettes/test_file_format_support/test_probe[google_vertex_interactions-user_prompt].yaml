@@ -3,7 +3,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -85,7 +85,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -167,7 +167,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -247,7 +247,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -327,7 +327,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -409,7 +409,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -491,7 +491,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -573,7 +573,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -655,7 +655,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -735,7 +735,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -815,7 +815,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -895,7 +895,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -975,7 +975,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -1055,7 +1055,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -1135,7 +1135,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -1215,7 +1215,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -1295,7 +1295,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -1377,7 +1377,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -1459,7 +1459,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -1539,7 +1539,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -1621,7 +1621,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -1703,7 +1703,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -1785,7 +1785,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -1867,7 +1867,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -1947,7 +1947,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -2027,7 +2027,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -2081,7 +2081,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -2135,7 +2135,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -2214,7 +2214,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -2269,7 +2269,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -2322,7 +2322,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -2375,7 +2375,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -2428,7 +2428,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -2481,7 +2481,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -2534,7 +2534,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai-dev/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
