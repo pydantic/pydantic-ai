@@ -10,6 +10,7 @@ The claim has no time limit, so the sandbox lives until `/sandbox delete`.
 """
 
 import shutil
+import sys
 from dataclasses import dataclass
 from importlib.util import find_spec
 from typing import TYPE_CHECKING
@@ -24,6 +25,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
 from pydantic_ai_pax.cli.install import install_hint
+from pydantic_ai_pax.runtime.processes import working_directory_program
 
 if TYPE_CHECKING:
     from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandboxBackend
@@ -53,6 +55,11 @@ class KubernetesProvider:
         del desktop
         if find_spec('k8s_agent_sandbox') is None or find_spec('grpc') is None:
             return f'Kubernetes support is not installed. Install Pax with it: {install_hint("kubernetes")}.'
+        if sys.platform == 'win32' and (kubectl := working_directory_program('kubectl')) is not None:
+            return (
+                f'The folder Pax runs in holds {kubectl}, which Windows would run instead of the kubectl on PATH. '
+                'Move it out, or start Pax from another folder.'
+            )
         if shutil.which('kubectl') is None:
             return 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
         if _saved_key(WARM_POOL_NAME, _LEGACY_WARM_POOL_NAME) is None:

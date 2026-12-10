@@ -141,6 +141,7 @@ with try_import() as imports_successful:
         _sort_sets,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.mcp import MCPToolset
+    from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
     from tests.mcp_server import mcp as test_mcp_server
 
 pytestmark = [
@@ -728,6 +729,13 @@ def _build_toolsets(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability)
 
 
+def _build_mcp_app(hatchet: Hatchet) -> Scenario:
+    """An MCP Apps tool, whose `tool_input` is built in its task."""
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(mcp_app_model(), name='mcp_app', toolsets=[mcp_app_toolset()], capabilities=[durability])
+    return _scenario(hatchet, agent, durability)
+
+
 def _build_workspace(hatchet: Hatchet, workspace_dir: Path) -> Scenario:
     """A tool that writes and reads a file in the agent's workspace, whose every call is a task."""
     durability = HatchetDurability[Any](hatchet)
@@ -1080,6 +1088,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
     CONTINUATION_MODELS.append(continuation_model)
     return {
         'toolsets': _build_toolsets(hatchet),
+        'mcp_app': _build_mcp_app(hatchet),
         'workspace': _build_workspace(hatchet, workspace_dir),
         'capability_operation': _build_capability_operation(hatchet),
         'reroute': _build_reroute(hatchet, 'reroute', 'rerouted'),
@@ -1565,6 +1574,11 @@ async def _run(app: App, name: str) -> dict[str, Any]:
 async def test_mcp_and_dynamic_toolset_tools_run_in_tasks(app: App):
     """Tools of an MCP server and of a `DynamicToolset` are listed and called from tasks, and their results return."""
     assert await _run(app, 'toolsets') == {'output': 'celsius_to_fahrenheit=212, double=42'}
+
+
+async def test_mcp_app_tool_input_crosses_into_its_task(app: App):
+    """The task has no message history, and `tool_input` still holds the model's arguments, not the hook's."""
+    assert await _run(app, 'mcp_app') == {'output': "{'city': 'a'}"}
 
 
 async def test_json_tool_argument_crosses_into_its_task(app: App):
