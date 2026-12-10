@@ -65,11 +65,14 @@ def sparse_checkouts() -> list[tuple[str, str, set[str]]]:
     return found
 
 
-# Sorted, because a set's order differs between xdist workers, which must collect the same ids.
+SPARSE_CHECKOUTS = sparse_checkouts()
+
+
+# The ids leave out the paths: a set's order differs between xdist workers, which must collect the same ids.
 @pytest.mark.parametrize(
     ('workflow', 'step', 'paths'),
-    sparse_checkouts(),
-    ids=lambda v: str(sorted(v) if isinstance(v, set) else v)[:60],
+    SPARSE_CHECKOUTS,
+    ids=[f'{workflow}-{step}' for workflow, step, _ in SPARSE_CHECKOUTS],
 )
 def test_sparse_checkout_includes_local_imports(workflow: str, step: str, paths: set[str]):
     """Each listed script's required local imports are listed too."""
