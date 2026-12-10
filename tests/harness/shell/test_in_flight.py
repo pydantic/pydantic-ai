@@ -120,6 +120,20 @@ async def test_check_command_settles_an_exited_command(tmp_path: Path) -> None:
     await toolset.stop_command(ctx, command_id)
 
 
+async def test_check_command_settles_only_the_exited_command(tmp_path: Path) -> None:
+    registry = InFlightRegistry([])
+    ctx = _ctx(tmp_path, registry)
+    toolset = _toolset()
+    running = _command_id(await toolset.start_command(ctx, 'sleep 300'))
+    exited = _command_id(await toolset.start_command(ctx, 'true'))
+    try:
+        await _exited(toolset, ctx, exited)
+        assert _live(registry) == [(running, 'detach')]
+    finally:
+        await toolset.stop_command(ctx, running)
+        await toolset.stop_command(ctx, exited)
+
+
 async def test_check_command_leaves_a_running_command_live(tmp_path: Path) -> None:
     registry = InFlightRegistry([])
     ctx = _ctx(tmp_path, registry)
@@ -149,7 +163,9 @@ async def test_a_later_run_stops_a_command_an_earlier_run_listed(tmp_path: Path)
     ctx = _ctx(tmp_path, second)
     assert (await toolset.check_command(ctx, command_id)).endswith('[status: running]')
     assert 'stopped' in await toolset.stop_command(ctx, command_id)
+    # The later run settles nothing on its own list, and leaves the earlier run's listing alone.
     assert _live(second) == []
+    assert _live(first) == [(command_id, 'detach')]
 
 
 @pytest.mark.parametrize(
