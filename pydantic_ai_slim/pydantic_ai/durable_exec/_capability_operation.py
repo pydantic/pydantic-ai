@@ -481,8 +481,8 @@ def operation_capability(capability: AbstractCapability[Any]) -> AbstractCapabil
     # is called, so a wrapper's override of a hook runs in container code either way, and the wrapped hook dispatches
     # only if the override delegates to it, like `super()` does. A wrapper that declares durable operations of its
     # own keeps its place as the bound capability, as before: binding both under the one `id` could collide, so the
-    # wrapped capability's operations then run inline, inside the wrapper's own units. Dispatching them too is left to
-    # a follow-up of https://github.com/pydantic/pydantic-ai/issues/17030.
+    # wrapped capability's operations then run inline, inside the wrapper's own units. Dispatching them too is
+    # https://github.com/pydantic/pydantic-ai/issues/17048.
     while (
         isinstance(capability, WrapperCapability)
         and capability.id is not None
