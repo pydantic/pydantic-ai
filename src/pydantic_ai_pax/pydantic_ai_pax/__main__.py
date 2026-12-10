@@ -36,9 +36,9 @@ def quiet_telemetry_logs() -> Generator[None]:
 
 def main() -> None:
     """Load the project environment, then cover heavyweight imports with the splash."""
-    from pydantic_ai_pax.cli.config_env import take_launcher_env_vars
+    from pydantic_ai_pax.cli.config_env import launcher_env_vars
 
-    take_launcher_env_vars()
+    launcher_env = launcher_env_vars()
     dotenv_path = '.env'
     try:
         dotenv_path = find_dotenv(usecwd=True)
@@ -77,7 +77,7 @@ def main() -> None:
                 # (Logfire's `InspectArgumentsFailedWarning` subclasses `Warning`). `-W` or `PYTHONWARNINGS`
                 # restores them.
                 warnings.simplefilter('ignore', Warning)
-            run(splash=splash)
+            run(splash=splash, launcher_env=launcher_env)
     finally:
         splash.stop()
 

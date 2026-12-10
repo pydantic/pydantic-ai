@@ -45,7 +45,7 @@ def test_startup_loads_nearest_dotenv(
         observed.append(os.getenv('CLAI_DOTENV_TEST'))
         assert os.environ['CLAI_NO_SPLASH'] == '1'
 
-    def run(*, splash: Splash | None = None) -> None:
+    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
         observed.append(os.getenv('CLAI_DOTENV_TEST'))
         assert 'CLAI_DOTENV_PARENT_ONLY' not in os.environ
 
@@ -98,7 +98,7 @@ def test_startup_without_dotenv_values(
     monkeypatch.setattr(sys, 'argv', ['pax', 'config'])
     observed: list[str | None] = []
 
-    def run(*, splash: Splash | None = None) -> None:
+    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
         observed.append(os.getenv('CLAI_DOTENV_TEST'))
 
     monkeypatch.setattr(pydantic_ai_pax.cli.cli, 'run', run)
@@ -115,9 +115,8 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
     """`python -m pydantic_ai_pax acp` (module launch) ignores `.env` config-dir variables too.
 
     `runpy.run_module(..., run_name='__main__')` reproduces the `-m` launch: `__main__` is a separate
-    module from `pydantic_ai_pax.__main__`, so the launcher snapshot must live in the shared
-    `cli.config_env` module -- a snapshot kept in `__main__` would be re-initialized empty here and
-    the `.env` values would reach `SettingsStore`.
+    module from `pydantic_ai_pax.__main__`, so the launcher snapshot travels from `main()` to
+    `cli.run()`/`_launch()` as an argument instead of shared module state.
     """
     (tmp_path / '.env').write_text(
         'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nHOME=./evil-home\nCLAI_DOTENV_TEST=ok\n',
