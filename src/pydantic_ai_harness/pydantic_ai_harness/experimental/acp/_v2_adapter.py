@@ -307,6 +307,47 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         model_resolver: Callable[[str], Model | str] | None = None,
         usage_limits: UsageLimits | None = None,
     ) -> None:
+        """Build the ACP v2 adapter.
+
+        Args:
+            agent: The Pydantic AI agent to expose. Its model, tools, and instructions are used as-is.
+            deps: Dependencies passed to every agent run when `session_config` is not given.
+            name: Name advertised to the client. Defaults to the agent's name, then `'pydantic-ai-agent'`.
+            version: Version advertised to the client.
+            session_config: Optional factory called once per session with the client's
+                [`ACPv2Session`][pydantic_ai_harness.experimental.acp.ACPv2Session] setup (its `cwd`,
+                MCP servers, and v2 capabilities; ACP v2 has no client fs/terminal RPCs). Returns an
+                [`ACPSessionConfig`][pydantic_ai_harness.experimental.acp.ACPSessionConfig]. May be
+                sync or async.
+            permission_policy: Optional function deciding the scope under which an "always
+                allow"/"always reject" decision is remembered. Defaults to the exact call (tool
+                name plus arguments).
+            prompt_capabilities: Prompt content the agent advertises support for. Accepts either
+                ACP v1 `acp.schema.PromptCapabilities` or v2 `acp.experimental.v2.schema.PromptCapabilities`.
+                Defaults to text-only.
+            mcp_capabilities: MCP transports the agent advertises support for. Accepts either ACP v1
+                `acp.schema.McpCapabilities` or v2 `acp.experimental.v2.schema.McpCapabilities`, and
+                requires a `session_config` that connects the MCP servers. When `mcp_capabilities` is
+                `None` or a v1 model and `session_config` is set, `session.mcp.stdio` is advertised
+                automatically for v1 parity; pass an explicit v2 `McpCapabilities` to control every
+                transport marker directly.
+            tool_presenter: Maps a tool call to its rich presentation (`kind`, file `locations`, and
+                diffs, rendered as git patches in ACP v2). Defaults to
+                [`default_coding_presenter`][pydantic_ai_harness.experimental.acp.default_coding_presenter].
+            session_store: Optional [`SessionStore`][pydantic_ai_harness.experimental.acp.SessionStore]
+                enabling durable `session/resume` and transcript replay (`v2_updates`). Without a
+                store, resident sessions on the current connection can still resume (including
+                replaying an in-flight turn's updates), while unknown ids fail with resource-not-found.
+            models: Optional models the client may switch between with the `model` session config
+                option (`config_id='model'`). The first is each session's default. Pass `'all'` to
+                offer every model `KnownModelName` lists. Defaults to `None`.
+            model_resolver: Optional hook mapping an advertised model id to the `Model` (or model
+                string) used for that run. Defaults to identity.
+            usage_limits: Optional per-run ceilings (`request_limit`, `tool_calls_limit`, token
+                limits) applied to each approval-to-approval run segment. An exceeded limit ends the
+                turn with `max_tokens`/`max_turn_requests` on the terminal `idle` `state_update`.
+                By default, no request limit is applied.
+        """
         self._agent = agent
         self._deps = deps
         self._name = name or agent.name or 'pydantic-ai-agent'
@@ -445,7 +486,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             resident.config_generation += 1
             resident.always_allow.clear()
             resident.always_reject.clear()
-            return resident, list(resident.transcript)
+            return resident, [*resident.transcript, *resident.active_turn_updates]
         if self._session_store is not None:
             return await self._load_stored_resumed_state(self._session_store, session_id, cwd, mcp_servers)
         if resident is None:
@@ -635,6 +676,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             known_non_approval_names=known_non_approval_names,
         )
         turn.updates.extend(v2_schema.UserMessageChunk(message_id=user_message_id, content=block) for block in prompt)
+        state.active_turn_updates = turn.updates
 
         captured: list[ModelMessage] = []
         try:
@@ -670,6 +712,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 deferred_results = await self._resolve_approvals(turn, state, output)
                 run_input = None
         except (asyncio.CancelledError, TurnCancelled):
+            state.active_turn_updates = []
             state.current_state = v2_schema.IdleSessionStateUpdate()
             with anyio.CancelScope(shield=True):
                 await self._fail_outstanding_tool_calls(turn, cancelled=True)
@@ -684,6 +727,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 await self._fail_outstanding_tool_calls(turn, record=True)
             history, stop_reason = apply_usage_limit(exc, usage, captured, history, turn.started)
         except Exception as exc:
+            state.active_turn_updates = []
             state.current_state = v2_schema.IdleSessionStateUpdate()
             with anyio.CancelScope(shield=True):
                 await self._fail_outstanding_tool_calls(turn)
@@ -697,6 +741,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
 
         state.history = history
         state.updated_at = datetime.now(UTC)
+        state.active_turn_updates = []
         if self._session_store is not None:
             state.transcript.extend(turn.updates)
             try:

@@ -1503,7 +1503,10 @@ class TestV2ModelsAndPersistence:
                 cwd='/ws2',
                 replay_from=v2_schema.ReplayFromStartVariant(),
             )
-            assert client.updates == [
+            assert isinstance(client.updates[0], v2_schema.UserMessageChunk)
+            assert isinstance(client.updates[1], v2_schema.AgentMessageChunk)
+            assert client.updates[1].content == v2_schema.TextContentBlock(text='working ')
+            assert client.updates[2:] == [
                 v2_schema.SessionReplayComplete(),
                 v2_schema.RunningSessionStateUpdate(),
             ]
@@ -1609,12 +1612,31 @@ class TestV2ModelsAndPersistence:
         await asyncio.wait_for(perm_waiting.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
         delayed_client.updates.clear()
-        await delayed_adapter.resume_session(session_id=delayed_sid, cwd='/ws-b')
-        assert delayed_client.updates == [v2_schema.RequiresActionSessionStateUpdate()]
+        await delayed_adapter.resume_session(
+            session_id=delayed_sid,
+            cwd='/ws-b',
+            replay_from=v2_schema.ReplayFromStartVariant(),
+        )
+        # Even without a session_store, reattaching with replay_from=start while a tool call is
+        # pending approval replays the user prompt and the tool call's initial pending update
+        # before replay_complete, requires_action, and any later patch to that tool call.
+        assert isinstance(delayed_client.updates[0], v2_schema.UserMessageChunk)
+        replayed_tool = delayed_client.updates[1]
+        assert isinstance(replayed_tool, v2_schema.SessionToolCallUpdate)
+        assert replayed_tool.name == 'write_cfg'
+        assert replayed_tool.status == 'pending'
+        assert delayed_client.updates[2:] == [
+            v2_schema.SessionReplayComplete(),
+            v2_schema.RequiresActionSessionStateUpdate(),
+        ]
 
         perm_release.set()
         await delayed_client.wait_for_idle(count=1)
         assert perm_calls == 1
+        # The live completion patches arrive after the replayed initial pending tool call.
+        post_replay_tools = [u for u in delayed_client.updates[4:] if isinstance(u, v2_schema.SessionToolCallUpdate)]
+        assert [u.status for u in post_replay_tools] == ['in_progress', 'completed']
+        assert all(u.tool_call_id == replayed_tool.tool_call_id for u in post_replay_tools)
 
         # Next turn in /ws-b must still ask for permission instead of reusing /ws-a's delayed allow_always.
         await delayed_adapter.prompt(session_id=delayed_sid, prompt=[_v2_text('turn 2')])

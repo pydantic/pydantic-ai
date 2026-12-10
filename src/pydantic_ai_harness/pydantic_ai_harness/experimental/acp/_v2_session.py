@@ -91,6 +91,9 @@ class V2SessionState(Generic[AgentDepsT]):
     cwd: str
     history: list[ModelMessage] = field(default_factory=list[ModelMessage])
     transcript: list[v2_schema.SessionUpdate] = field(default_factory=list[v2_schema.SessionUpdate])
+    # Live updates emitted by the currently running turn so `session/resume(replay_from=start)`
+    # replays in-flight tool calls and chunks before any subsequent live patch.
+    active_turn_updates: list[v2_schema.SessionUpdate] = field(default_factory=list[v2_schema.SessionUpdate])
     # V1 transcript preserved across cross-protocol resume/save so v2 turns never wipe v1 replay history.
     v1_transcript: list[SessionUpdate] = field(default_factory=list[SessionUpdate])
     model: str | None = None

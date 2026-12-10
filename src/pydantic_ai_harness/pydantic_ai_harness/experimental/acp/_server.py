@@ -218,17 +218,39 @@ def create_acp_router(
     """Build a dual-stack ACP v1/v2 [`ACPRouter`][pydantic_ai_harness.experimental.acp.ACPRouter] for `agent`.
 
     Negotiates ACP v2 when the client requests `protocolVersion >= 2`, and falls back to ACP v1
-    for `protocolVersion == 1`. Passing `session_config` configures both protocols (v2 sessions
-    bridge `cwd`, `session_id`, and MCP servers into `ACPSession` with `client_capabilities=None`).
-    Pass `v2_session_config` alongside `session_config` to override v2 sessions with the native
-    `ACPv2Session`; passing `v2_session_config` without `session_config` raises `ValueError` so
-    v1 clients are never left silently unconfigured (use `PydanticAIACPv2Agent` directly for a
-    v2-only server).
+    for `protocolVersion == 1`. Calling `await router.run()` automatically tears down created v2
+    background turn tasks on exit.
 
-    Pass `v1_agent_cls` / `v2_agent_cls` to instantiate `PydanticAIACPAgent` / `PydanticAIACPv2Agent`
-    subclasses (for example, to customize `initialize` auth methods) while keeping shared router
-    teardown. Calling `await router.run()` automatically tears down created v2 background turn
-    tasks on exit.
+    Args:
+        agent: The Pydantic AI agent to expose over ACP.
+        deps: Dependencies passed to every agent run when `session_config` is not given.
+        name: Name advertised to the client. Defaults to the agent's name, then `'pydantic-ai-agent'`.
+        version: Version advertised to the client.
+        session_config: Per-session factory deriving deps, capabilities, toolsets, and an optional
+            workspace from the client's [`ACPSession`][pydantic_ai_harness.experimental.acp.ACPSession].
+            Applies to both v1 and v2 connections (v2 sessions bridge `cwd`, `session_id`, and MCP
+            servers into `ACPSession` with `client_capabilities=None` and no client fs/terminal RPCs).
+        v2_session_config: Optional native [`ACPv2Session`][pydantic_ai_harness.experimental.acp.ACPv2Session]
+            override for ACP v2 connections (which have no client fs/terminal RPCs). Requires
+            `session_config` so v1 clients are never left silently unconfigured; pass
+            [`PydanticAIACPv2Agent`][pydantic_ai_harness.experimental.acp.PydanticAIACPv2Agent]
+            directly for a v2-only server.
+        permission_policy: Scopes how "always allow"/"always reject" decisions are remembered.
+        prompt_capabilities: Prompt content types the agent advertises support for.
+        mcp_capabilities: MCP transports the agent advertises support for. Requires a
+            `session_config` that connects them. On ACP v2, `session.mcp.stdio` is advertised
+            automatically whenever `session_config` is set (matching v1's implicit stdio support).
+        tool_presenter: Maps tool calls to rich ACP presentation (kind, file locations, diffs).
+        session_store: Enables `session/load` (v1) and durable `session/resume` replay (v2) by
+            persisting each committed turn.
+        models: Models the client may switch between with the `model` session config option.
+        model_resolver: Maps an advertised model id to the `Model` (or model string) used for the run.
+        usage_limits: Per-run request/token ceilings applied to every agent run. By default, no
+            request limit is applied.
+        v1_agent_cls: Optional `PydanticAIACPAgent` subclass to instantiate for v1 connections
+            (for example, to customize `initialize` auth methods).
+        v2_agent_cls: Optional `PydanticAIACPv2Agent` subclass to instantiate for v2 connections
+            (for example, to customize `initialize` auth methods) while keeping shared router teardown.
     """
     if v2_session_config is not None and session_config is None:
         raise ValueError(
@@ -305,11 +327,36 @@ async def run_acp_stdio(
     This is the entry point an ACP client (such as Zed or a terminal UI) launches as a subprocess.
     It blocks for the lifetime of the connection and negotiates ACP v2 for v2 clients or ACP v1 for
     v1 clients via [`create_acp_router`][pydantic_ai_harness.experimental.acp.create_acp_router].
-    `session_config` applies to both protocols; pass `v2_session_config` alongside `session_config`
-    to override v2 connections with a native `ACPv2Session` factory (passing `v2_session_config`
-    without `session_config` raises `ValueError`). Arguments are forwarded to
+    Arguments are forwarded to
     [`PydanticAIACPAgent`][pydantic_ai_harness.experimental.acp.PydanticAIACPAgent] and
-    [`PydanticAIACPv2Agent`][pydantic_ai_harness.experimental.acp.PydanticAIACPv2Agent].
+    [`PydanticAIACPv2Agent`][pydantic_ai_harness.experimental.acp.PydanticAIACPv2Agent]; see them
+    for details.
+
+    Args:
+        agent: The Pydantic AI agent to expose over ACP.
+        deps: Dependencies passed to every agent run when `session_config` is not given.
+        name: Name advertised to the client. Defaults to the agent's name, then `'pydantic-ai-agent'`.
+        version: Version advertised to the client.
+        session_config: Per-session factory deriving deps, capabilities, toolsets, and an optional
+            workspace from the client's [`ACPSession`][pydantic_ai_harness.experimental.acp.ACPSession].
+            Applies to both v1 and v2 connections (v2 sessions bridge `cwd`, `session_id`, and MCP
+            servers into `ACPSession` with `client_capabilities=None` and no client fs/terminal RPCs).
+        v2_session_config: Optional native [`ACPv2Session`][pydantic_ai_harness.experimental.acp.ACPv2Session]
+            override for ACP v2 connections (which have no client fs/terminal RPCs). Requires
+            `session_config` so v1 clients are never left silently unconfigured (raises `ValueError`
+            otherwise).
+        permission_policy: Scopes how "always allow"/"always reject" decisions are remembered.
+        prompt_capabilities: Prompt content types the agent advertises support for.
+        mcp_capabilities: MCP transports the agent advertises support for. Requires a
+            `session_config` that connects them. On ACP v2, `session.mcp.stdio` is advertised
+            automatically whenever `session_config` is set.
+        tool_presenter: Maps tool calls to rich ACP presentation (kind, file locations, diffs).
+        session_store: Enables `session/load` (v1) and durable `session/resume` replay (v2) by
+            persisting each committed turn.
+        models: Models the client may switch between with the `model` session config option.
+        model_resolver: Maps an advertised model id to the `Model` (or model string) used for the run.
+        usage_limits: Per-run request/token ceilings applied to every agent run. By default, no
+            request limit is applied.
     """
     router = create_acp_router(
         agent,
