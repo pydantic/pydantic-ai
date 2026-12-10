@@ -1529,6 +1529,7 @@ class PluginHost(Generic[DepsT]):
                 f'{type(settings).__name__} cannot be saved as plugin settings: they must dump to a JSON'
                 ' object that validates back into the model.'
             ) from exc
+        self._requires(saved)  # A bad tag fails the save, even one that does not read `requirements`.
         previous = self._settings
         # Set first: the save stores `requirements`, which are the current settings' own.
         self._settings = saved

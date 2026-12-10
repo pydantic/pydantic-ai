@@ -430,11 +430,13 @@ def test_host_tags_the_settings_being_saved() -> None:
         mode: str = 'plain'
 
     def requires(settings: Model) -> dict[str, list[str]]:
-        return {'plain': {}, 'fancy': {'mode': ['fancy-mode']}, 'broken': {'colour': ['fancy-mode']}}[settings.mode]
+        return {'fancy': {'mode': ['fancy-mode']}, 'broken': {'colour': ['fancy-mode']}}.get(settings.mode, {})
 
     saved: list[tuple[JsonValue, Requirements]] = []
 
     def save(settings: dict[str, JsonValue]) -> None:
+        if settings['mode'] == 'refused':
+            raise OSError('read-only database')
         saved.append((settings['mode'], host.requirements))
 
     host = PluginHost[None](name='p', console=Console(file=io.StringIO()), settings={}, save_settings=save)
@@ -445,13 +447,21 @@ def test_host_tags_the_settings_being_saved() -> None:
     tagged: Requirements = {'mode': frozenset({'fancy-mode'})}
     assert saved == [('fancy', tagged), ('plain', {}), ('fancy', tagged)]
 
+    with pytest.raises(OSError, match='read-only database'):
+        host.save_settings(Model(mode='refused'))
     with pytest.raises(ValueError, match='has no setting colour'):
         host.save_settings(Model(mode='broken'))
     assert (len(saved), host.settings(Model).mode, host.requirements) == (3, 'fancy', tagged)
+
+    # Without a loader, nothing reads the tags as it saves.
+    unsaved = PluginHost[None](name='p', console=Console(file=io.StringIO()), settings={})
+    unsaved.settings(Model, requires=requires)
     with pytest.raises(ValueError, match='has no setting colour'):
-        PluginHost[None](name='p', console=Console(file=io.StringIO()), settings={'mode': 'broken'}).settings(
-            Model, requires=requires
-        )
+        unsaved.save_settings(Model(mode='broken'))
+    assert unsaved.requirements == {}
+    broken = PluginHost[None](name='p', console=Console(file=io.StringIO()), settings={'mode': 'broken'})
+    with pytest.raises(ValueError, match='has no setting colour'):
+        broken.settings(Model, requires=requires)
 
 
 GATE = """
