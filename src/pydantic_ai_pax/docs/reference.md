@@ -1266,8 +1266,8 @@ in an interactive session, then retry your message. This replaces the generic
 connection error that can hide an expired login. Headless runs show the same
 advice on stderr and exit with code 1. Pax does not retry the turn automatically.
 
-Other connection failures — with an OpenAI key, a vllm server, a gateway, or any
-other provider — name the model, the transport phase when known, and the
+Other connection failures (with an OpenAI key, a vllm server, a gateway, or any
+other provider) name the model, the transport phase when known, and the
 underlying transport cause in the terminal and stderr message, without changing
 `TurnEnd.error`. The Codex refresh advice above takes precedence over this format.
 
@@ -3012,8 +3012,8 @@ each turn's steps are recorded before the next compaction.
 
 In Pax's default setup, the built-in `coder` plugin's `session_recall` (on by default) already
 searches both the current conversation's saved steps and earlier sessions in the same repository.
-When `coder` or its `session_recall` is off — for example, when you want current-conversation-only
-search without cross-session recall — setting `search_history` to `true` (in
+When `coder` or its `session_recall` is off (for example, when you want current-conversation-only
+search without cross-session recall), setting `search_history` to `true` (in
 `/plugins configure compaction`) gives the model harness
 [`ConversationSearch`](../../../docs/harness/conversation-search.md)'s `search_conversation_history`
 tool and its instruction line over this conversation's records only. While `coder`'s `session_recall`,

@@ -1,6 +1,5 @@
 """Actionable terminal messages without changing exceptions delivered to plugins."""
 
-from collections.abc import Iterator
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -13,15 +12,6 @@ _DETAIL = 200
 def _shorten(text: str) -> str:
     single = ' '.join(text.split())
     return single[: _DETAIL - 3] + '...' if len(single) > _DETAIL else single
-
-
-def _chain(error: BaseException) -> Iterator[BaseException]:
-    current: BaseException | None = error
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        yield current
-        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
 
 
 def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseException]) -> str:
@@ -43,7 +33,7 @@ def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseExcept
         and (text := ' '.join(str(current).split()))
         and text not in normalized
     ]
-    detail = ', '.join(part for part in (f'model {error.model_name}', error.phase) if part)
+    detail = f'model {error.model_name}' + (f', {error.phase}' if error.phase else '')
     if causes:
         detail += f': {_shorten(causes[-1])}'
     return f'{message} ({detail})'
@@ -65,7 +55,13 @@ def error_message(error: BaseException) -> str:
         for number, failure in enumerate(group.exceptions, start=1):
             lines.append(f'  {number}. {type(failure).__name__}: {_shorten(error_message(failure))}')
         return '\n'.join(lines)
-    chain = list(_chain(error))
+    chain: list[BaseException] = []
+    current: BaseException | None = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
     for current in chain:
         if isinstance(current, ModelRateLimitError) and (veto := retry_after_message(error=current)) is not None:
             return veto
