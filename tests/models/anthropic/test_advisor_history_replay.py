@@ -5,6 +5,8 @@ https://github.com/pydantic/pydantic-ai/issues/16368
 
 from __future__ import annotations as _annotations
 
+from dataclasses import dataclass
+
 import pytest
 from inline_snapshot import snapshot
 
@@ -25,7 +27,7 @@ from pydantic_ai.native_tools import AbstractNativeTool, AdvisorTool
 from pydantic_ai.settings import ModelSettings
 
 from ...conftest import RequestCapture, try_import
-from ..conftest import AnthropicModelFactory, json_objects
+from ..conftest import AnthropicModelFactory, message_shape
 from ..test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as imports_successful:
@@ -58,7 +60,8 @@ def _return() -> NativeToolReturnPart:
     )
 
 
-async def _sent_block_types(allow_advisor: bool, parts: list[ModelResponsePart]) -> list[str]:
+async def _sent_blocks(allow_advisor: bool, parts: list[ModelResponsePart]) -> list[str]:
+    """The assistant blocks sent for `parts`, each thinking block with its content and signature."""
     client = MockAnthropic.create_mock(
         completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=1, output_tokens=1))
     )
@@ -72,79 +75,73 @@ async def _sent_block_types(allow_advisor: bool, parts: list[ModelResponsePart])
     await model.request(history, None, ModelRequestParameters(native_tools=native_tools))
     (sent,) = get_mock_chat_completion_kwargs(client)
     return [
-        block['type'] for message in sent['messages'] if message['role'] == 'assistant' for block in message['content']
+        ':'.join(block[key] for key in ('type', 'thinking', 'signature', 'data') if key in block)
+        for message in sent['messages']
+        if message['role'] == 'assistant'
+        for block in message['content']
     ]
 
 
-@pytest.mark.parametrize(
-    'parts,expected',
-    [
-        pytest.param(
-            [_thinking('a'), _call(), _return(), _thinking('b'), TextPart('x')],
-            ['thinking', 'text'],
-            id='adjacent',
-        ),
-        pytest.param(
-            [_thinking('a'), _call(), _return(), _call(), _return(), _thinking('b'), _thinking('c'), TextPart('x')],
-            ['thinking', 'text'],
-            id='contiguous-run',
-        ),
-        pytest.param(
-            [_redacted(), _call(), _return(), _thinking('b'), TextPart('x')],
-            ['redacted_thinking', 'text'],
-            id='after-redacted',
-        ),
-        pytest.param(
-            [_thinking('a'), _call(), _return(), _redacted(), TextPart('x')],
-            ['thinking', 'text'],
-            id='redacted-after',
-        ),
-        pytest.param(
-            [_thinking('a'), TextPart('x'), _call(), _return(), _thinking('b'), TextPart('y')],
-            ['thinking', 'text', 'thinking', 'text'],
-            id='text-before-call',
-        ),
-        pytest.param(
-            [_thinking('a'), _call(), _return(), TextPart('x'), _thinking('b'), TextPart('y')],
-            ['thinking', 'text', 'thinking', 'text'],
-            id='text-after-result',
-        ),
-        pytest.param(
-            [_thinking('a'), _call(), _return(), TextPart('x')],
-            ['thinking', 'text'],
-            id='thinking-only-before-call',
-        ),
-        pytest.param(
-            [_return(), _thinking('b'), TextPart('x')],
-            ['thinking', 'text'],
-            id='result-of-earlier-call',
-        ),
-    ],
-)
-async def test_replay_without_advisor_tool(
-    allow_model_requests: None, parts: list[ModelResponsePart], expected: list[str]
-):
+@dataclass(frozen=True)
+class Case:
+    id: str
+    parts: list[ModelResponsePart]
+    expected: list[str]
+
+
+A = 'thinking:a:sig-a'
+B = 'thinking:b:sig-b'
+
+CASES = [
+    Case('adjacent', [_thinking('a'), _call(), _return(), _thinking('b'), TextPart('x')], [A, 'text']),
+    Case(
+        'contiguous-run',
+        [_thinking('a'), _call(), _return(), _call(), _return(), _thinking('b'), _thinking('c'), TextPart('x')],
+        [A, 'text'],
+    ),
+    Case(
+        'after-redacted',
+        [_redacted(), _call(), _return(), _thinking('b'), TextPart('x')],
+        ['redacted_thinking:data', 'text'],
+    ),
+    Case('redacted-after', [_thinking('a'), _call(), _return(), _redacted(), TextPart('x')], [A, 'text']),
+    Case(
+        'text-before-call',
+        [_thinking('a'), TextPart('x'), _call(), _return(), _thinking('b'), TextPart('y')],
+        [A, 'text', B, 'text'],
+    ),
+    Case(
+        'text-after-result',
+        [_thinking('a'), _call(), _return(), TextPart('x'), _thinking('b'), TextPart('y')],
+        [A, 'text', B, 'text'],
+    ),
+    Case(
+        'later-thinking-after-an-omitted-one',
+        [_thinking('a'), _call(), _return(), _thinking('c'), TextPart('x'), _thinking('b'), TextPart('y')],
+        [A, 'text', B, 'text'],
+    ),
+    Case('thinking-only-before-call', [_thinking('a'), _call(), _return(), TextPart('x')], [A, 'text']),
+    Case('result-of-earlier-call', [_return(), _thinking('b'), TextPart('x')], [B, 'text']),
+]
+
+
+@pytest.mark.parametrize('case', CASES, ids=lambda case: case.id)
+async def test_replay_without_advisor_tool(allow_model_requests: None, case: Case):
     """Not a VCR test: these histories are built by hand, as a live model doesn't reliably produce each shape."""
-    assert await _sent_block_types(False, parts) == expected
+    assert await _sent_blocks(False, case.parts) == case.expected
 
 
 async def test_replay_with_advisor_tool_keeps_all_blocks(allow_model_requests: None):
     """Not a VCR test: the history carries made-up signatures, which the API would reject with the tool active."""
     parts: list[ModelResponsePart] = [_thinking('a'), _call(), _return(), _thinking('b'), TextPart('x')]
-    assert await _sent_block_types(True, parts) == snapshot(
-        ['thinking', 'server_tool_use', 'advisor_tool_result', 'thinking', 'text']
+    assert await _sent_blocks(True, parts) == snapshot(
+        ['thinking:a:sig-a', 'server_tool_use', 'advisor_tool_result', 'thinking:b:sig-b', 'text']
     )
 
 
-def _assistant_block_types(request_capture: RequestCapture) -> list[object]:
+def _assistant_blocks(request_capture: RequestCapture) -> list[list[str]]:
     """The block types of each assistant turn in the last request sent."""
-    messages = request_capture.body(index=-1)['messages']
-    assert isinstance(messages, list)
-    return [
-        [block['type'] for block in json_objects(message['content'])]
-        for message in json_objects(messages)
-        if message['role'] == 'assistant'
-    ]
+    return [types for role, types in message_shape(request_capture.body(index=-1)) if role == 'assistant']
 
 
 @pytest.mark.vcr()
@@ -174,7 +171,9 @@ async def test_advisor_history_reused_without_advisor_tool(
     without_advisor = Agent(model, tools=[get_exponent])
     # Up to the tool result, so the advisor turn is the tail of a tool loop.
     await without_advisor.run(message_history=history[:3], model_settings=settings)
-    assert _assistant_block_types(request_capture) == snapshot([['thinking', 'tool_use']])
+    assert _assistant_blocks(request_capture) == snapshot([['thinking', 'tool_use']])
+    assert request_capture.body(index=-1)['thinking'] == snapshot({'type': 'adaptive', 'display': 'summarized'})
 
     await without_advisor.run('Now say it in five words.', message_history=history, model_settings=settings)
-    assert _assistant_block_types(request_capture) == snapshot([['thinking', 'tool_use'], ['thinking', 'text']])
+    assert _assistant_blocks(request_capture) == snapshot([['thinking', 'tool_use'], ['thinking', 'text']])
+    assert request_capture.body(index=-1)['thinking'] == snapshot({'type': 'adaptive', 'display': 'summarized'})
