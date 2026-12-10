@@ -594,6 +594,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     tool its own name. `emit` resolves the tool's owning capability by this name.
     """
 
+    _answered_by: str | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    Who approved the current tool call, from `DeferredToolResults.answered_by`, set when a resumed call is
+    approved. The `Instrumentation` capability records it on the call's `execute_tool` span.
+    """
+
     _tool_name_path: ToolNamePath = field(default=(), repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -1572,8 +1579,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
             UserError: If this `RunContext` isn't backed by a running agent in this process (e.g. the synthetic
                 context from `Agent.system_prompt_parts`, or a realtime session), it runs inside a durable
                 execution unit, where work it starts would be lost on replay, or the run is durable on an engine
-                that identifies each recorded unit by the order it starts in: DBOS, AWS Lambda, Absurd and pgtask,
-                until https://github.com/pydantic/pydantic-ai/issues/14500 lands.
+                that identifies each recorded unit by the order it starts in: DBOS, Hatchet, AWS Lambda, Absurd
+                and pgtask, until https://github.com/pydantic/pydantic-ai/issues/14500 lands.
         """
         queue = self.pending_messages
         if isinstance(queue, EnqueueGuard):

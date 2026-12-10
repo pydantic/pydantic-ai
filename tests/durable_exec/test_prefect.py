@@ -2838,6 +2838,28 @@ def test_cache_policy_keys_for_instruction_ids_are_pinned():
     )
 
 
+def test_cache_policy_keys_for_workspace_calls_without_a_destination_are_pinned():
+    """An unset `WorkspaceCall.destination` stays out of the key, so a flow retried across the upgrade that added it
+    hits for every workspace call other than `move` and `copy`.
+
+    The digests were computed before the field existed.
+    """
+    from pydantic_ai.durable_exec._workspace import WorkspaceCall
+
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(value: WorkspaceCall) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    assert key_for(WorkspaceCall(method='read_bytes', path='a.txt')) == snapshot('77de69984577c5c5c67721a018bb986f')
+    assert key_for(WorkspaceCall(method='write_bytes', path='a.txt', data=b'x')) == snapshot(
+        'adafb8e0986c982b7c2b6b9d43c640f8'
+    )
+    move = WorkspaceCall(method='move', path='a.txt', destination='b.txt')
+    assert key_for(move) != key_for(replace(move, destination='c.txt'))
+
+
 def test_cache_policy_key_for_an_operator_instruction_change_is_pinned():
     """An instruction change's default `authority` stays out of the key, so a flow retried across the upgrade that added it hits.
 
@@ -3688,6 +3710,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         # input the task's own resolution wouldn't reach, so they must not fork the key.
         '_run_held_toolsets',
         '_dispatched_tool_name',  # only read by `emit` to resolve attribution via the live `tool_manager`
+        '_answered_by',  # read only by the `Instrumentation` span opened by the run's hooks; no input to a task
     }
     projected_via_derived_key = {
         'workspace',  # projected as `workspace_id`, known without connecting a deferred workspace
