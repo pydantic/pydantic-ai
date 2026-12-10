@@ -52,56 +52,62 @@ class _Owned(Generic[DepsT]):
     """A toolset entered, stepped, and exited in a task of its own, so one owning a task group closes from any step."""
 
     step: AbstractToolset[DepsT]
-    _requests: asyncio.Queue[_StepRequest[DepsT] | None]
-    _task: asyncio.Task[None]
-    _is_active: Callable[[asyncio.Future[AbstractToolset[DepsT]]], bool]
+    _requests: asyncio.Queue[_StepRequest[DepsT] | None] = field(
+        default_factory=asyncio.Queue[_StepRequest[DepsT] | None], init=False, repr=False
+    )
+    _task: asyncio.Task[None] = field(init=False, repr=False)
+    _active: asyncio.Future[AbstractToolset[DepsT]] | None = field(default=None, init=False, repr=False)
+    _cancelling_step: bool = field(default=False, init=False, repr=False)
 
     @classmethod
     async def enter(cls, toolset: AbstractToolset[DepsT], ctx: RunContext[DepsT]) -> '_Owned[DepsT]':
-        requests: asyncio.Queue[_StepRequest[DepsT] | None] = asyncio.Queue()
-        ready: asyncio.Future[AbstractToolset[DepsT]] = asyncio.get_running_loop().create_future()
-        active: asyncio.Future[AbstractToolset[DepsT]] | None = None
-
-        async def hold() -> None:
-            nonlocal active
-            entered = await toolset.for_run(ctx)
-            async with entered:
-                step = entered
-                ready.set_result(entered)
-                while (pending := await requests.get()) is not None:
-                    step_ctx, reply = pending
-                    if reply.cancelled():
-                        continue
-                    active = reply
-                    try:
-                        step = await step.for_run_step(step_ctx)
-                    except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 -- forward any step error to the caller.
-                        reply.set_exception(exc)
-                    else:
-                        reply.set_result(step)
-                    finally:
-                        active = None
-                        task.uncancel()
-
-        task = asyncio.create_task(hold(), name='pax-plugin-toolset')
+        owned = cls(toolset)
+        ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        owned._task = asyncio.create_task(owned._hold(toolset, ctx, ready), name='pax-plugin-toolset')
         error: asyncio.CancelledError | None = None
         try:
-            await asyncio.wait([ready, task], return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait([ready, owned._task], return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError as exc:
             error = exc
         if error is not None:
             # Cancelled: close what started, or stop the start, before giving up.
             try:
-                requests.put_nowait(None)
+                owned._requests.put_nowait(None)
                 if not ready.done():
-                    task.cancel()
-                await cls._settled(task)
+                    owned._task.cancel()
+                await cls._settled(owned._task)
                 raise error
             finally:
                 del error
         if not ready.done():
-            task.result()  # Raises what failed the start.
-        return cls(ready.result(), requests, task, lambda reply: active is reply)
+            owned._task.result()  # Raises what failed the start.
+        return owned
+
+    async def _hold(self, toolset: AbstractToolset[DepsT], ctx: RunContext[DepsT], ready: asyncio.Future[None]) -> None:
+        entered = await toolset.for_run(ctx)
+        async with entered:
+            self.step = entered
+            ready.set_result(None)
+            while (pending := await self._requests.get()) is not None:
+                step_ctx, reply = pending
+                if reply.cancelled():
+                    continue
+                self._active = reply
+                try:
+                    self.step = await self.step.for_run_step(step_ctx)
+                except Exception as exc:  # noqa: BLE001 -- forward any step error to the caller.
+                    reply.set_exception(exc)
+                except asyncio.CancelledError as exc:
+                    if not self._cancelling_step or self._task.cancelling() > 1:
+                        raise
+                    reply.set_exception(exc)
+                else:
+                    reply.set_result(self.step)
+                finally:
+                    self._active = None
+                    if self._cancelling_step:
+                        self._cancelling_step = False
+                        self._task.uncancel()
 
     async def for_run_step(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT]:
         reply: asyncio.Future[AbstractToolset[DepsT]] = asyncio.get_running_loop().create_future()
@@ -113,9 +119,10 @@ class _Owned(Generic[DepsT]):
             error = exc
         if error is not None:
             try:
-                if not reply.done() and not self._is_active(reply):
+                if not reply.done() and self._active is not reply:
                     reply.cancel()
                 elif not reply.done():
+                    self._cancelling_step = True
                     self._task.cancel()
                     await self._wait_shielded(reply, self._task)
                 with suppress(asyncio.InvalidStateError, asyncio.CancelledError):
@@ -125,8 +132,7 @@ class _Owned(Generic[DepsT]):
                 del error
         if not reply.done():
             self._task.result()
-        self.step = reply.result()
-        return self.step
+        return reply.result()
 
     async def close(self) -> None:
         if self._task.done():

@@ -1013,7 +1013,7 @@ class Greeter""",
 
 
 async def test_a_served_step_error_propagates_and_still_closes_the_toolset() -> None:
-    """Unit test: exceptions in `for_run_step` propagate without stranding the owner task or leaking the toolset."""
+    """Unit test: no recorded request makes a served toolset's `for_run_step` raise, so this drives `_Owned` directly rather than through VCR."""
 
     class _Fatal(BaseException):
         pass
@@ -1061,7 +1061,7 @@ async def test_a_served_step_error_propagates_and_still_closes_the_toolset() -> 
 
 @pytest.mark.parametrize('timing', ['queued', 'active', 'finished'])
 async def test_a_cancelled_step_unwinds_and_leaves_the_owner_closable(timing: str) -> None:
-    """Unit test: cancellation of `for_run_step` at every handoff point can't be timed through a request sequence."""
+    """Unit test: cancellation of `for_run_step` at each handoff point can't be timed through a recorded request sequence, so this drives `_Owned` directly rather than through VCR."""
     events: list[str] = []
     in_step = asyncio.Event()
     release = asyncio.Event()
@@ -1124,6 +1124,39 @@ async def test_a_cancelled_step_unwinds_and_leaves_the_owner_closable(timing: st
             assert events == ['step-start']
         await owned.close()
     assert events[-1] == 'closed'
+
+
+async def test_an_externally_cancelled_owner_ends_during_a_step() -> None:
+    """Unit test: external cancellation of the owner task during `for_run_step` can't be triggered by a recorded request sequence, so this drives `_Owned` directly rather than through VCR."""
+    events: list[str] = []
+    in_step = asyncio.Event()
+
+    class Stepping(FunctionToolset[None]):
+        async def for_run_step(self, ctx: RunContext[None]) -> AbstractToolset[None]:
+            events.append('step-start')
+            in_step.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                events.append('step-cancelled')
+                raise
+            return self  # pragma: no cover
+
+        async def __aexit__(self, *args: Any) -> None:
+            events.append('closed')
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    with no_leaked_tasks():
+        owned = await _Owned[None].enter(Stepping(), ctx)
+        stepper = asyncio.create_task(owned.for_run_step(ctx))
+        await in_step.wait()
+        # Simulate external shutdown cancelling the owner task directly (not via `for_run_step`).
+        owned._task.cancel()  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(asyncio.CancelledError):
+            await stepper
+        assert owned._task.done()  # pyright: ignore[reportPrivateUsage]
+        assert events == ['step-start', 'step-cancelled', 'closed']
+        await owned.close()
 
 
 async def test_a_toolset_started_by_a_load_is_exited_when_the_run_ends_before_its_next_step(
