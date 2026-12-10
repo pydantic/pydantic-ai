@@ -1556,7 +1556,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             model_from_spec(validated_spec.model, custom_provider_types) if validated_spec.model is not None else None
         )
 
-        agent = Agent(
+        agent = cls(
             model=effective_model,
             output_type=effective_output_type,
             instructions=merged_instructions or None,

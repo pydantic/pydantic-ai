@@ -4042,6 +4042,17 @@ def test_agent_from_file_with_overrides(tmp_path: str):
     assert agent._max_tool_retries == 2  # pyright: ignore[reportPrivateUsage]
 
 
+def test_agent_subclass_from_spec_and_from_file_return_subclass(tmp_path: Path):
+    class MyAgent(Agent[None, str]):
+        pass
+
+    spec_path = tmp_path / 'agent.yaml'
+    spec_path.write_text('model: test\n', encoding='utf-8')
+
+    assert type(MyAgent.from_spec({'model': 'test'})) is MyAgent
+    assert type(MyAgent.from_file(spec_path)) is MyAgent
+
+
 def test_to_file_yaml(tmp_path: str):
     spec = AgentSpec(model='test', name='my-agent', instructions='Be helpful')
     spec_path = Path(tmp_path) / 'agent.yaml'
