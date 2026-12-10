@@ -384,8 +384,8 @@ def runs_unwrapped(
     configured: Sequence[AgentCapability[DepsT]],
     messages: Sequence[ModelMessage],
     *,
-    folder: Path | None,
-    attaches: bool,
+    folder: Path | None = None,
+    attaches: bool = True,
     run_level: Sequence[AgentCapability[DepsT]] = (),
     linked: str | None = None,
 ) -> bool:
