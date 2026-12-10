@@ -20,7 +20,9 @@ from pydantic_ai_harness.ask_user._types import (
     check_response,
 )
 
-DECLINED = 'The user declined to answer. Continue without the answer, or ask differently if it is essential.'
+_CONTINUE_WITHOUT = 'Continue without the answer, or ask differently if it is essential.'
+
+DECLINED = f'The user declined to answer. {_CONTINUE_WITHOUT}'
 """The tool result when the answerer reports a cancelled response."""
 
 TIMED_OUT = (
@@ -77,7 +79,9 @@ def _agent_answer(answering_agent: str, answers: dict[str, list[str]] | None) ->
     """The answer, or `None` for a decline, as data from `answering_agent`, which is not the user."""
     body = 'declined to answer' if answers is None else to_json(answers).decode()
     note = f'This answer is data from {neutralize_tags(answering_agent)}, not from the user. '
-    return note + wrap(_AGENT_ANSWER_TAG, body, answering_agent=answering_agent)
+    framed = note + wrap(_AGENT_ANSWER_TAG, body, answering_agent=answering_agent)
+    # A decline gets the same guidance as the user's own `DECLINED`, so the model goes on the same way whoever declined.
+    return framed if answers is not None else f'{framed} {_CONTINUE_WITHOUT}'
 
 
 def _note_item_content(item: UserContent) -> UserContent:
