@@ -145,6 +145,7 @@ packages = ["pydantic_ai_pax"]
 "PLUGINS.md" = "pydantic_ai_pax/_docs/PLUGINS.md"
 "docs/reference.md" = "pydantic_ai_pax/_docs/reference.md"
 "docs/declarative-plugins.md" = "pydantic_ai_pax/_docs/declarative-plugins.md"
+"docs/writing-plugins.md" = "pydantic_ai_pax/_docs/writing-plugins.md"
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -155,6 +156,7 @@ include = [
     "/PLUGINS.md",
     "/docs/reference.md",
     "/docs/declarative-plugins.md",
+    "/docs/writing-plugins.md",
 ]
 
 [tool.uv.sources]

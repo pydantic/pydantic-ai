@@ -57,11 +57,14 @@ from pydantic_ai_harness.experimental.acp._common import (
     apply_permission_option,
     apply_usage_limit,
     approval_scope,
+    bound_title as _bound_title,
     cached_approval_decision,
     finish_reason_to_stop_reason,
     load_stored_session,
     needs_pending_downgrade,
+    output_text as _output_text,
     persist_stored_session,
+    raw_input as _raw_input,
     reject_unconfigured_mcp_servers,
     resolve_run_model,
     scan_approval_names,
@@ -75,12 +78,7 @@ from pydantic_ai_harness.experimental.acp._presentation import (
     absolutize,
     default_coding_presenter,
 )
-from pydantic_ai_harness.experimental.acp._serialize import (
-    MAX_RAW_FIELD_CHARS,
-    bounded_jsonable,
-    chunk_text,
-    jsonable,
-)
+from pydantic_ai_harness.experimental.acp._serialize import bounded_jsonable, chunk_text, jsonable
 from pydantic_ai_harness.experimental.acp._session import ACPSessionConfig
 from pydantic_ai_harness.experimental.acp._store import SessionStore, StoredSession
 from pydantic_ai_harness.experimental.acp._v2_content import (
@@ -106,29 +104,6 @@ from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, 
 _logger = logging.getLogger(__name__)
 _EXIT_CODE_RE = re.compile(r'^\[exit code: (-?\d+)\]$', re.MULTILINE)
 _TIMED_OUT_RE = re.compile(r'^\[[Cc]ommand timed out after [^\]\n]+\]$', re.MULTILINE)
-
-
-def _raw_input(call: ToolCallPart) -> object:
-    """Canonicalize JSON-object string tool arguments to a dict for structured `raw_input`."""
-    if isinstance(call.args, str):
-        try:
-            return call.args_as_dict(raise_if_invalid=True)
-        except (ValueError, AssertionError):
-            return call.args
-    return call.args
-
-
-def _output_text(raw_output: object) -> str | None:
-    """Render a tool result as bounded text for ACP v2 content or fallback terminal output."""
-    if raw_output is None:
-        return None
-    text = raw_output if isinstance(raw_output, str) else json.dumps(jsonable(raw_output), indent=2)
-    if not text:
-        return None
-    chunk = next(chunk_text(text, budget=MAX_RAW_FIELD_CHARS))
-    if len(chunk) < len(text):
-        return f'{chunk}\n... (truncated, {len(text)} chars total)'
-    return text
 
 
 def _terminal_exit_code(
@@ -780,8 +755,9 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         presentation = absolutize(presentation, cwd) if presentation is not None else ToolCallPresentation()
         v2_content = v1_presentation_to_v2_content(presentation.content, cwd) or None
         v2_locations = v1_locations_to_v2(presentation.locations) or None
+        title = _bound_title(presentation.title) if presentation.title is not None else None
         return _V2ToolCallFields(
-            title=presentation.title or call.tool_name,
+            title=title or call.tool_name,
             kind=presentation.kind,
             content=v2_content,
             locations=v2_locations,

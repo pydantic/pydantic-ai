@@ -110,7 +110,7 @@ async def test_a_session_works_in_the_folder_the_client_opens(
             )
 
     assert response.stop_reason == 'end_turn'
-    assert client.asked == ['shell']
+    assert client.asked == ['pwd']
     assert client.text().splitlines()[0] == f'ran in {opened.resolve()}'
     assert (f'Rules from {opened_name}.' in instructions[0]) is trusted
     assert 'Rules from launch.' not in instructions[0]
@@ -605,16 +605,16 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
             )
 
     starts = {
-        update.tool_call_id: (update.kind, [loc.path for loc in update.locations or ()])
+        update.tool_call_id: (update.title, update.kind, [loc.path for loc in update.locations or ()])
         for update in client.updates
         if isinstance(update, schema.ToolCallStart)
     }
     assert starts == {
-        'c-shell': ('execute', []),
-        'c-grep': ('search', [str(opened / 'src')]),
-        'c-list-path': ('search', [str(opened / 'src')]),
-        'c-list-root': ('search', []),
-        'c-read': ('read', [str(opened / 'src' / 'app.py')]),
+        'c-shell': ('pwd', 'execute', []),
+        'c-grep': ("Search 'hello' in src", 'search', [str(opened / 'src')]),
+        'c-list-path': ('Find *.py in src', 'search', [str(opened / 'src')]),
+        'c-list-root': ('List files', 'search', []),
+        'c-read': ('Read src/app.py', 'read', [str(opened / 'src' / 'app.py')]),
     }
 
 

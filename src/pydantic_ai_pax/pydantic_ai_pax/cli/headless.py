@@ -5,6 +5,7 @@ import sys
 from collections.abc import AsyncGenerator, Collection, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import TypeVar, cast
 
 from anyio import CancelScope
 from pydantic_core import to_json
@@ -12,9 +13,10 @@ from rich.console import Console
 
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_pax.app import DEFAULT_PLUGINS, STOCK_PLUGINS, create_stock_agent as create_agent
+from pydantic_ai_pax.app import create_stock_agent as create_agent
 from pydantic_ai_pax.cli.cli import OutputFormat
 from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.errors import error_message
@@ -25,6 +27,8 @@ from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import undecided_notice
+
+DepsT = TypeVar('DepsT')
 
 
 @asynccontextmanager
@@ -60,7 +64,8 @@ async def run_headless(
     project: ProjectSettings,
     resume: str | None = None,
     resume_from: ImportSource | None = None,
-    agent: AbstractAgent[None, object] | None = None,
+    agent: AbstractAgent[DepsT, object] | None = None,
+    deps: DepsT = None,
     session_id: str | None = None,
     fork_session: bool = False,
     only_plugins: Collection[str] | None = None,
@@ -72,8 +77,8 @@ async def run_headless(
 
     `resume_from` imports the `resume` session from Claude Code or Codex first.
 
-    A supplied `agent` runs without plugins unless `only_plugins` is passed (pass `only_plugins=()` with
-    `launch_plugins` to load only the launched ones, as `pax --agent ... -x NAME` does).
+    A supplied `agent` runs with `deps` and without plugins unless `only_plugins` is passed (pass
+    `only_plugins=()` with `launch_plugins` to load only the launched ones, as `pax --agent ... -x NAME` does).
     `resume`, `session_id`, `fork_session`, `only_plugins`, and `launch_plugins` work as for `chat`, except that
     `resume` needs an ID.
     Restore warnings (interruption, automatic fork) print on stderr; stdout stays answer-only.
@@ -88,14 +93,15 @@ async def run_headless(
     _report_pending(project)
     own_agent = agent is not None
     load_plugins = not own_agent or only_plugins is not None
-    agent = create_agent() if agent is None else agent
+    # The stock agent takes no deps, and `deps` is `None` without an `agent`.
+    agent = cast('AbstractAgent[DepsT, object]', create_agent()) if agent is None else agent
     if settings.model is None and agent.model is None:
         raise ValueError('Choose a model with -m PROVIDER:NAME')
     reason: SessionEndReason = 'error'
     with open(os.devnull, 'w', encoding='utf-8') as sink:
         shell = create_shell(
             agent,
-            deps=None,
+            deps=deps,
             plugins=(),
             usage_limits=UsageLimits(request_limit=settings.request_limit),
             console=Console(file=sink, force_terminal=False),
@@ -160,7 +166,7 @@ def _answer(output: object, output_format: OutputFormat) -> str:
     return output if isinstance(output, str) else to_json(output, fallback=str).decode()
 
 
-async def _load_plugins(loader: SessionPlugins[None]) -> None:
+async def _load_plugins(loader: SessionPlugins[DepsT]) -> None:
     """Load every enabled or launched plugin but `ask_user`, skipping one the agent or an earlier plugin includes."""
     # Skip before activation, even when a saved declaration overrides the built-in.
     for entry in loader.entries():

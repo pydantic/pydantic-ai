@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Callable, Hashable, Mapping, Sequence
@@ -18,14 +19,71 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.experimental.acp._permission import PermissionPolicy, ToolCallPermission
+from pydantic_ai_harness.experimental.acp._serialize import MAX_RAW_FIELD_CHARS, chunk_text, jsonable
 from pydantic_ai_harness.experimental.acp._session import ACPSessionConfig
 from pydantic_ai_harness.experimental.acp._store import SessionStore, StoredSession
 
 # Version advertised to the client when the caller does not supply one.
 DEFAULT_VERSION = '0.1.0'
 MODEL_CONFIG_ID = 'model'
+# Maximum JSON-escaped byte length for a tool-call title (keeps notifications well below the
+# client's stdio read buffer even for multi-line heredocs or large search patterns).
+_MAX_TITLE_BYTES = 200
+_TITLE_ELLIPSIS = '...'
 
 _logger = logging.getLogger(__name__)
+
+
+def bound_title(text: str) -> str | None:
+    """Collapse a tool-call title to one line and cap its JSON-escaped byte length."""
+    lines = text.strip().splitlines()
+    if not lines:
+        return None
+    first = lines[0]
+    chunk = next(chunk_text(first, budget=_MAX_TITLE_BYTES - len(_TITLE_ELLIPSIS)))
+    if len(chunk) < len(first) or len(lines) > 1:
+        return f'{chunk}{_TITLE_ELLIPSIS}'
+    return first
+
+
+def raw_input(call: ToolCallPart) -> object:
+    """Canonicalize JSON-string tool arguments to a dict so clients receive structured `raw_input`."""
+    if isinstance(call.args, str):
+        try:
+            return call.args_as_dict(raise_if_invalid=True)
+        except (ValueError, AssertionError):
+            return call.args
+    return call.args
+
+
+def _bounded_json(value: object, *, budget: int) -> tuple[str, bool]:
+    """Pretty-print `value` as JSON, stopping once the output exceeds `budget`."""
+    parts: list[str] = []
+    size = 0
+    for chunk in json.JSONEncoder(indent=2).iterencode(value):
+        parts.append(chunk)
+        size += len(chunk)
+        if size > budget:
+            return ''.join(parts), True
+    return ''.join(parts), False
+
+
+def output_text(raw_output: object) -> str | None:
+    """Render a tool result as bounded text for ACP `content` or fallback `terminal_output`."""
+    if raw_output is None:
+        return None
+    if isinstance(raw_output, str):
+        if not raw_output:
+            return None
+        chunk = next(chunk_text(raw_output, budget=MAX_RAW_FIELD_CHARS))
+        if len(chunk) < len(raw_output):
+            return f'{chunk}\n... (truncated, {len(raw_output)} chars total)'
+        return raw_output
+    text, truncated = _bounded_json(jsonable(raw_output), budget=MAX_RAW_FIELD_CHARS)
+    chunk = next(chunk_text(text, budget=MAX_RAW_FIELD_CHARS))
+    if truncated or len(chunk) < len(text):
+        return f'{chunk}\n... (truncated)'
+    return text
 
 
 class TurnCancelled(Exception):
