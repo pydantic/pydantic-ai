@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 
@@ -217,3 +217,30 @@ async def test_an_agent_from_pax_agent_gets_only_its_own_workspace(
     kept = elsewhere.workspace_ref if resumed else None
     expected = WorkspaceRef(provider='local', id=str(tmp_path.resolve())) if own else kept
     assert result.response.workspace_ref == expected
+
+
+async def test_an_agent_from_pax_agent_continues_in_its_own_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An `--agent` agent whose root is outside the launch directory continues there, with no `workspace='new'`."""
+    root, launch = tmp_path / 'data', tmp_path / 'launch'
+    root.mkdir()
+    launch.mkdir()
+    monkeypatch.chdir(launch)
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[LocalWorkspace(root)])
+    ran_there = ModelResponse(
+        parts=[TextPart('ok')], workspace_ref=WorkspaceRef(provider='local', id=str(root.resolve()))
+    )
+    session = Session(agent, deps=None, message_history=[ModelRequest.user_text_prompt('hi'), ran_there])
+    session.agent_folder = launch.resolve()
+    workspaces: list[object] = []
+    run = agent.run
+
+    async def recording_run(*args: Any, **kwargs: Any) -> Any:
+        workspaces.append(kwargs['workspace'])
+        return await run(*args, **kwargs)
+
+    monkeypatch.setattr(agent, 'run', recording_run)
+    result = await session.prompt('again')
+    assert workspaces == [None]
+    assert result.response.workspace_ref == ran_there.workspace_ref

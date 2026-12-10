@@ -77,6 +77,11 @@ def _local_workspaces(capabilities: Sequence[AgentCapability[DepsT]]) -> list[Lo
     return list(found.values())
 
 
+def local_workspace_roots(capabilities: Sequence[AgentCapability[DepsT]]) -> set[str]:
+    """The `working_dir` of each `LocalWorkspace` a run with `capabilities` keeps."""
+    return {str(workspace.working_dir) for workspace in _local_workspaces(capabilities)}
+
+
 def _is_pax_pick(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bool:
     """Whether `workspace`, at the default `'operator'` authority, is the launch directory, or reached through a link into it.
 

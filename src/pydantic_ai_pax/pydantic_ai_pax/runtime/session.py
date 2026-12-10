@@ -86,7 +86,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, local_workspace_roots
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -839,15 +839,15 @@ def latest_workspace_ref(messages: Sequence[ModelMessage]) -> WorkspaceRef | Non
     return response.workspace_ref if response is not None else None
 
 
-def _stale_local_workspace(messages: Sequence[ModelMessage], workspace: str) -> bool:
-    """Whether the history's latest response names a local directory other than `workspace`.
+def _stale_local_workspace(messages: Sequence[ModelMessage], roots: set[str]) -> bool:
+    """Whether the history's latest response names a local directory other than each of `roots`.
 
     `LocalWorkspace` declines such a reference, so continuing from it would leave the run without a
     workspace. A sandbox plugin's reference is not stale here: it continues in that sandbox.
     """
     ref = latest_workspace_ref(messages)
     local = local_workspace_provider()
-    return ref is not None and ref.provider == local and ref != WorkspaceRef(provider=local, id=workspace)
+    return ref is not None and ref.provider == local and ref.id not in roots
 
 
 def _report_context_usage(messages: Sequence[ModelMessage], report: Callable[[int], None]) -> None:
@@ -1776,8 +1776,8 @@ class Session(Generic[DepsT, OutputT]):
     ) -> tuple[str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
-        The `workspace` is `'new'` when `previous` last worked in another local directory than Pax's workspace, or,
-        for an `--agent` agent, than `agent_folder`, where its `LocalWorkspace('.')` is pinned. With `usage_limits`
+        The `workspace` is `'new'` when `previous` last worked in a local directory that no `LocalWorkspace` of the run
+        has as its root, Pax's or one the agent brings. With `usage_limits`
         (`run.request_limit`), the last request the limits allow answers instead of raising — except when the
         sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending the fallback
         would make core flatten its overrides (#16708).
@@ -1792,12 +1792,11 @@ class Session(Generic[DepsT, OutputT]):
                 )
             )
         workspace: Literal['new'] | None = None
-        folder: str | None = None
         if await self._add_local_workspace(capabilities):
-            folder = self.workspace
-        elif self.agent_folder is not None and _supplies_workspace(self.configured_capabilities, include_dynamic=False):
-            folder = str(self.agent_folder)
-        if folder is not None and _stale_local_workspace(previous, folder):
+            roots = {self.workspace}
+        else:
+            roots = local_workspace_roots(self.configured_capabilities)
+        if roots and _stale_local_workspace(previous, roots):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
         if self.usage_limits is not None and not _would_flatten_group(capabilities):
