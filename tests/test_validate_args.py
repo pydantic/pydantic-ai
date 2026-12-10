@@ -403,7 +403,7 @@ def test_from_schema_validate_args_retry_does_not_echo_arguments_a_hook_added():
         return {**args, 'api_key': 'sk-injected-secret'}
 
     def set_count(**kwargs: Any) -> str:
-        return 'ok'
+        return 'ok'  # pragma: no cover
 
     tool = Tool.from_schema(
         set_count,
@@ -426,7 +426,7 @@ def test_validate_args_unique_items_does_not_compare_objects_pairwise(monkeypatc
     comparisons = 0
     equal = _utils.equal
 
-    def counting_equal(one: Any, two: Any) -> bool:
+    def counting_equal(one: Any, two: Any) -> bool:  # pragma: no cover
         nonlocal comparisons
         comparisons += 1
         return equal(one, two)
@@ -438,6 +438,21 @@ def test_validate_args_unique_items_does_not_compare_objects_pairwise(monkeypatc
     validator.validate_python({'items': [{'n': i} for i in range(300)]})
 
     assert comparisons == 0
+
+
+@pytest.mark.parametrize(
+    'unique_items, value',
+    [
+        pytest.param(False, [1, 1], id='not-required'),
+        pytest.param(True, 'aa', id='not-an-array'),
+    ],
+)
+def test_validate_args_unique_items_only_checks_arrays_it_applies_to(unique_items: bool, value: Any):
+    """`uniqueItems: false` allows duplicates, and a value that isn't an array has no items to compare."""
+    schema = {'type': 'object', 'properties': {'items': {'uniqueItems': unique_items}}}
+    validator = json_schema_args_validator(TOOL_SCHEMA_VALIDATOR, schema, tool_name='t', what='`validate_args=True`')
+
+    assert validator.validate_python({'items': value}) == {'items': value}
 
 
 @pytest.mark.parametrize(
