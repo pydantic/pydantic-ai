@@ -28,6 +28,7 @@ from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionNamer, generate_name
 from pydantic_ai_pax.runtime.sessions import Sessions
@@ -401,12 +402,14 @@ async def test_simultaneous_service_failures_remain_grouped(tmp_path: Path, monk
         finally:
             raise ValueError('worker cleanup failed')
 
-    async def broken_command(self: Sessions[None, str], args: list[str], *, unarchive: bool = True) -> str:
+    async def broken_browser(
+        self: Sessions[None, str], source: ImportSource | None, *, unarchive: bool = True
+    ) -> str | None:
         await entered.wait()
         raise ValueError('browser failed')
 
     monkeypatch.setattr(SessionNamer, 'run', broken_worker)
-    monkeypatch.setattr(Sessions, 'command', broken_command)
+    monkeypatch.setattr(Sessions, 'browse', broken_browser)
     with pytest.raises(BaseExceptionGroup) as caught:
         await chat(
             Agent(TestModel()),
