@@ -175,11 +175,12 @@ class InstrumentationSettings:
                 Semantic Conventions. It may be updated if OTel introduces an official convention.
             span_metadata_keys: Keys of the agent run's metadata to record on the run span and each of its model
                 request and tool execution spans, as `pydantic_ai.run.metadata.<key>` attributes set when the
-                span starts. Other spans of the run, such as `model request attempt` spans, don't get them. This lets you filter or group model and tool
-                calls by, for example, a tenant ID without joining on the run span. Only top-level keys of
-                dictionary metadata are read, and keys the run's metadata doesn't have are left out. Strings,
-                numbers and booleans are recorded as-is, other values as JSON. Defaults to no keys. You choose
-                which keys are safe to record on these spans: they are recorded regardless of `include_content`.
+                span starts. Other spans of the run, such as `model request attempt` spans, don't get them. This
+                lets you filter or group model and tool calls by, for example, a tenant ID without joining on the
+                run span. Only top-level metadata keys are read, and a key the run's metadata doesn't have, or has
+                as `None`, is left out. Strings, numbers and booleans are recorded as-is, other values as JSON.
+                Defaults to no keys. You choose which keys are safe to record on these spans: they are recorded
+                regardless of `include_content`.
                 A single string raises a `TypeError`, as it would otherwise be read as one key per character.
                 Only spans of an agent run have run metadata, so this has no effect on an
                 `InstrumentedModel` used outside one.
