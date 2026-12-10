@@ -71,7 +71,7 @@ def _snapshot_database(source: Path, dest: Path, *, keep_owner: bool = False) ->
     with closing(sqlite3.connect(dest)) as conn:
         for conversation_id, raw in conn.execute('SELECT id, metadata FROM conversations').fetchall():
             meta = json.loads(raw)
-            if meta.get('owner_pid') is not None:
+            if meta.get('owner_pid') is not None:  # pragma: no cover
                 meta['owner_pid'] = None
                 conn.execute('UPDATE conversations SET metadata = ? WHERE id = ?', (json.dumps(meta), conversation_id))
         conn.commit()
@@ -100,7 +100,7 @@ def _shell(
         process=process,
         signals=False,
     )
-    if shell.session.step_store is not None:
+    if shell.session.step_store is not None:  # pragma: no cover
         shell.plugins = (*shell.plugins, StepPersistence(store=shell.session.step_store, capture_frontier=True))
     return shell, output
 
@@ -133,8 +133,10 @@ def _mixed_batch_agent(reads: list[str], ran: list[str], seen_returns: list[Mapp
             if isinstance(part, ToolReturnPart)
         }
         if 'run_command' in returns:
-            seen_returns.append(returns)
-            return ModelResponse(parts=[TextPart(f'read={returns.get("read_file")} cmd={returns["run_command"]}')])
+            seen_returns.append(returns)  # pragma: no cover
+            return ModelResponse(
+                parts=[TextPart(f'read={returns.get("read_file")} cmd={returns["run_command"]}')]
+            )  # pragma: no cover
         return ModelResponse(
             parts=[
                 ToolCallPart('read_file', {'path': 'notes.txt'}, tool_call_id='read-1'),
@@ -147,8 +149,8 @@ def _mixed_batch_agent(reads: list[str], ran: list[str], seen_returns: list[Mapp
         return f'contents of {path}'
 
     def run_command(command: str) -> str:
-        ran.append(command)
-        return f'ran {command}'
+        ran.append(command)  # pragma: no cover
+        return f'ran {command}'  # pragma: no cover
 
     shell_tool = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
     return Agent(streamed(respond), deps_type=type(None), tools=[Tool(read_file), shell_tool])
@@ -269,8 +271,8 @@ async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path:
     asked_after: list[PermissionRequest] = []
 
     async def approve(held: PermissionRequest) -> PermissionDecision:
-        asked_after.append(held)
-        return PermissionDecision(approved=True)
+        asked_after.append(held)  # pragma: no cover
+        return PermissionDecision(approved=True)  # pragma: no cover
 
     resumed, _output = _shell(
         workspace,
@@ -757,13 +759,13 @@ async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tm
     def respond_with_content(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         returns = {p.tool_name: p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)}
         if 'run_command' in returns:
-            content_seen.extend(
-                p.content
-                for m in messages
-                for p in m.parts
-                if isinstance(p, UserPromptPart) and p.content != 'clean up'
-            )
-            return ModelResponse(parts=[TextPart('done')])
+            content_seen.extend(  # pragma: no cover
+                p.content  # pragma: no cover
+                for m in messages  # pragma: no cover
+                for p in m.parts  # pragma: no cover
+                if isinstance(p, UserPromptPart) and p.content != 'clean up'  # pragma: no cover
+            )  # pragma: no cover
+            return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
         return ModelResponse(
             parts=[
                 ToolCallPart('rich_read', {}, tool_call_id='rich-1'),
@@ -777,8 +779,8 @@ async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tm
     ran_rich: list[str] = []
 
     def run_cmd(command: str) -> str:
-        ran_rich.append(command)
-        return 'ran'
+        ran_rich.append(command)  # pragma: no cover
+        return 'ran'  # pragma: no cover
 
     rich_agent = Agent(
         streamed(respond_with_content),
@@ -817,8 +819,8 @@ async def test_private_sibling_prevents_checkpoint_and_is_not_reasked(tmp_path: 
             part.tool_name: part.content for m in messages for part in m.parts if isinstance(part, ToolReturnPart)
         }
         if 'run_command' in returns:
-            seen_returns.update(returns)
-            return ModelResponse(parts=[TextPart(f'done: {returns}')])
+            seen_returns.update(returns)  # pragma: no cover
+            return ModelResponse(parts=[TextPart(f'done: {returns}')])  # pragma: no cover
         return ModelResponse(
             parts=[
                 ToolCallPart('read_config', {}, tool_call_id='call-read'),
@@ -831,8 +833,8 @@ async def test_private_sibling_prevents_checkpoint_and_is_not_reasked(tmp_path: 
         return 'cfg-ok'
 
     def run_command(command: str) -> str:
-        ran.append(command)
-        return f'ran {command}'
+        ran.append(command)  # pragma: no cover
+        return f'ran {command}'  # pragma: no cover
 
     def make_agent() -> Agent[None, str]:
         shell_tool = Tool(
@@ -849,7 +851,7 @@ async def test_private_sibling_prevents_checkpoint_and_is_not_reasked(tmp_path: 
     assert ran == []
 
     async def approve(held: PermissionRequest) -> PermissionDecision:
-        return PermissionDecision(approved=True)
+        return PermissionDecision(approved=True)  # pragma: no cover
 
     resumed, _ = _shell(workspace, tmp_path / 'priv_after', make_agent(), plugins=(approval_handler(approve),))
     await resumed.sessions.resume(conversation_id)
@@ -1062,8 +1064,8 @@ async def test_cancelled_resume_before_deferred_event_keeps_pending_checkpoint(t
     asked: list[PermissionRequest] = []
 
     async def approve(held: PermissionRequest) -> PermissionDecision:
-        asked.append(held)
-        return PermissionDecision(approved=True)
+        asked.append(held)  # pragma: no cover
+        return PermissionDecision(approved=True)  # pragma: no cover
 
     restarted, output = _shell(
         workspace, tmp_path / 'early_after', _removing_agent(ran), plugins=(approval_handler(approve),)
@@ -1095,7 +1097,7 @@ async def test_locked_gate_delete_blocks_executing_approved_call(
     )
 
     async def approve(held: PermissionRequest) -> PermissionDecision:
-        return PermissionDecision(approved=True)
+        return PermissionDecision(approved=True)  # pragma: no cover
 
     resumed, _ = _shell(workspace, tmp_path / 'lock_after', _removing_agent(ran), plugins=(approval_handler(approve),))
     await resumed.sessions.resume(conversation_id)
@@ -1135,7 +1137,7 @@ async def test_cancel_after_tool_executes_keeps_gate_deleted_checkpoint_gone(tmp
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
         if returned:
-            return ModelResponse(parts=[TextPart(f'Tool said: {returned[0].content}')])
+            return ModelResponse(parts=[TextPart(f'Tool said: {returned[0].content}')])  # pragma: no cover
         return ModelResponse(parts=[ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='cmd-1')])
 
     async def run_command(command: str) -> str:
@@ -1185,8 +1187,8 @@ async def test_cancel_after_tool_executes_keeps_gate_deleted_checkpoint_gone(tmp
     asked_again: list[PermissionRequest] = []
 
     async def approve_again(held: PermissionRequest) -> PermissionDecision:
-        asked_again.append(held)
-        return PermissionDecision(approved=True)
+        asked_again.append(held)  # pragma: no cover
+        return PermissionDecision(approved=True)  # pragma: no cover
 
     restarted, _ = _shell(
         workspace, tmp_path / 'cancel_after', blocking_agent, plugins=(approval_handler(approve_again),)
