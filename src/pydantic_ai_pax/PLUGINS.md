@@ -1674,9 +1674,9 @@ the summariser's prompt. Only `ModelAPIError`, `FallbackExceptionGroup`, and
 `UsageLimitExceeded` cause summarisation to fall back to truncation; other exceptions
 propagate. With `strategy` `reset`, the chain is harness `ResetCompaction` alone, and the plugin also binds
 harness `WorkLog`, the same instance `ResetCompaction` names in its notice, over a `SessionWorkLogStore`
-(`builtin_plugins/work_logs.py`): the shown conversation's log in a `FileWorkLogStore` in `work-logs/` beside the
-settings database (in memory on a host without one), and any other conversation's, such as a delegated task's, in
-memory. Its `before_run` hook starts a fork's log with the entries its source logged in the runs the fork kept,
+(`builtin_plugins/work_logs.py`): each conversation's log in a `FileWorkLogStore` in `work-logs/` beside the
+settings database (in memory on a host without one), and a delegated task's, an ID `host.tasks` lists, in memory
+until Pax exits. Its `before_run` hook starts a fork's log with the entries its source logged in the runs the fork kept,
 read from the conversation ID the fork's copied messages carry, since no plugin moment reports a fork.
 `run.decision_model` adds no
 `RelevanceCompaction` ahead of it, and `/compact` runs it too. `on_conversation_deleted` deletes a conversation's

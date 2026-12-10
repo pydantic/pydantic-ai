@@ -1,6 +1,6 @@
 """Where the `compaction` plugin's `reset` strategy keeps the work log of each conversation a live session runs."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Container, Sequence
 from dataclasses import dataclass, field
 
 from pydantic import TypeAdapter
@@ -14,25 +14,29 @@ _RECORD = TypeAdapter(WorkLogRecord)
 
 @dataclass
 class SessionWorkLogStore:
-    """The work logs of a live session: the shown conversation's in `files`, every other conversation's in memory.
+    """The work logs of a live session: each conversation's in `files`, and a delegated task's in memory.
 
-    A delegated task runs under its own conversation ID, which no `ConversationDeleted` names, so a file of its own
-    would outlive the conversation that started it; its log lasts until Pax exits. A fork's log starts as a copy of
-    the log it was forked from.
+    A task runs under its own conversation ID, which no `ConversationDeleted` names, so a file of its own would
+    outlive the conversation that started it; its log lasts until Pax exits. A fork's log starts as a copy of the
+    log it was forked from.
     """
 
     files: WorkLogStore
-    """The shown conversation's logs: a `FileWorkLogStore` beside the settings database, or in memory without one."""
+    """Conversations' logs: a `FileWorkLogStore` beside the settings database, or in memory without one."""
 
-    shown: Callable[[], str]
-    """The ID of the conversation the session shows."""
+    tasks: Callable[[], Container[str]]
+    """The IDs of the delegated tasks the session lists, those of the conversation it shows."""
 
-    _others: InMemoryWorkLogStore = field(default_factory=InMemoryWorkLogStore, init=False, repr=False)
+    _task_logs: InMemoryWorkLogStore = field(default_factory=InMemoryWorkLogStore, init=False, repr=False)
+    _is_task: dict[str, bool] = field(default_factory=dict[str, bool], init=False, repr=False)
+    """Whether each log seen is a task's, decided once: a task stays one after the session shows another conversation."""
     _checked: set[str] = field(default_factory=set[str], init=False, repr=False)
     """Conversations whose log `inherit` has already started, or found needs no start."""
 
     def _store(self, log_id: str) -> WorkLogStore:
-        return self.files if log_id == self.shown() else self._others
+        if (is_task := self._is_task.get(log_id)) is None:
+            is_task = self._is_task[log_id] = log_id in self.tasks()
+        return self._task_logs if is_task else self.files
 
     async def append(self, log_id: str, record: WorkLogRecord) -> int:
         return await self._store(log_id).append(log_id, record)
@@ -58,11 +62,12 @@ class SessionWorkLogStore:
         if source is None or await self.read(conversation_id, stop=2):
             return
         runs = {message.run_id for message in messages}
-        for entry in await self.files.read(source) or await self._others.read(source):
+        for entry in await self.files.read(source) or await self._task_logs.read(source):
             if entry['run_id'] in runs:
                 await self.append(conversation_id, _RECORD.validate_python(entry))
 
     def discard(self, log_id: str) -> None:
         """Forget what this session keeps of `log_id`'s log, such as when its conversation was deleted."""
-        self._others.discard(log_id)
+        self._task_logs.discard(log_id)
+        self._is_task.pop(log_id, None)
         self._checked.discard(log_id)

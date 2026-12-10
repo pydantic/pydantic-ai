@@ -542,8 +542,12 @@ async def test_a_fork_reads_the_work_log_of_the_conversation_it_was_forked_from(
     assert await tool_calls_logged(logs, fork.conversation_id) == ['read-first']
 
 
-async def test_a_delegated_task_keeps_its_work_log_in_memory(tmp_path: Path) -> None:
-    """A task runs under its own conversation ID, which no `ConversationDeleted` names, so its log gets no file."""
+async def test_only_a_delegated_task_keeps_its_work_log_in_memory(tmp_path: Path) -> None:
+    """A task runs under its own conversation ID, which no `ConversationDeleted` names, so its log gets no file.
+
+    Any other conversation's log is a file, one run in the background while another is shown too, as a `/fork`
+    prompt's copy is: the plugin loaded again, as on Pax's next start, reads it.
+    """
     agent = Agent(reads_then_recalls([]), deps_type=type(None))
 
     @agent.tool_plain
@@ -551,16 +555,34 @@ async def test_a_delegated_task_keeps_its_work_log_in_memory(tmp_path: Path) -> 
         return 'contents'
 
     session = Session(agent, deps=None)
-    loaded = make_plugin(session, tmp_path / 'config.db', strategy='reset')
-    logs = session_work_logs(loaded)
+    database = tmp_path / 'config.db'
+    tasks = OneTask(replace(listed_task(), id='task'))
+
+    def load() -> LoadedPlugin[None]:
+        host = PluginHost[None](
+            name='compaction',
+            console=Console(file=io.StringIO()),
+            settings={'strategy': 'reset'},
+            conversation=session,
+            settings_database=database,
+            tasks=lambda: tasks,
+        )
+        return collect(CompactionPlugin.from_host(host))
+
+    loaded = load()
     session.plugins = loaded.capabilities
     await session.prompt('first')
-    await agent.run('first', conversation_id='task', capabilities=loaded.capabilities)
+    for conversation_id in ('task', 'background'):
+        await agent.run('first', conversation_id=conversation_id, capabilities=loaded.capabilities)
 
-    shown = logs.locate(session.conversation_id)
-    assert shown is not None and [*(tmp_path / 'work-logs').iterdir()] == [Path(shown)]
-    assert await tool_calls_logged(logs, 'task') == ['read-first']
+    logs = session_work_logs(loaded)
     assert logs.locate('task') is None
+    assert await tool_calls_logged(logs, 'task') == ['read-first']
+    files = {logs.locate(session.conversation_id), logs.locate('background')}
+    assert None not in files and {str(path) for path in (tmp_path / 'work-logs').iterdir()} == files
+    again = session_work_logs(load())
+    assert await tool_calls_logged(again, 'background') == ['read-first']
+    assert await tool_calls_logged(again, 'task') == [], "a task's log lasts as long as the Pax that ran it"
 
 
 async def test_summariser_failure_falls_back_to_truncation() -> None:
@@ -1340,26 +1362,29 @@ class OneTask:
         raise NotImplementedError  # pragma: no cover
 
 
+def listed_task() -> TaskInfo:
+    """A running background task, `task-1`, as `/tasks` lists it."""
+    return TaskInfo(
+        id='task-1',
+        parent_id=None,
+        agent='general-purpose',
+        model=None,
+        prompt='next',
+        status='running',
+        outcome=None,
+        started_at=datetime.now(UTC),
+        finished_at=None,
+        background=True,
+        resumable=True,
+        activity='thinking',
+        usage=RunUsage(),
+    )
+
+
 async def test_a_finished_task_drops_its_background_summary() -> None:
     """A delegated task runs as a conversation of its own; once it finishes, the next turn's end drops its summary."""
     model = Summaries()
-    tasks = OneTask(
-        TaskInfo(
-            id='task-1',
-            parent_id=None,
-            agent='general-purpose',
-            model=None,
-            prompt='next',
-            status='running',
-            outcome=None,
-            started_at=datetime.now(UTC),
-            finished_at=None,
-            background=True,
-            resumable=True,
-            activity='thinking',
-            usage=RunUsage(),
-        )
-    )
+    tasks = OneTask(listed_task())
     host = PluginHost[None](
         name='compaction',
         console=Console(file=io.StringIO()),

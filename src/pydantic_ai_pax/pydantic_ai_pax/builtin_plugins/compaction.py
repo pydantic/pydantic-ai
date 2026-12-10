@@ -475,7 +475,9 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         """The `reset` strategy's log of the model's tool calls, in memory on a host without a settings database."""
         if settings.strategy == 'reset':
             files = self._work_logs or InMemoryWorkLogStore()
-            self._logs = SessionWorkLogStore(files, shown=lambda: host.conversation.conversation_id)
+            self._logs = SessionWorkLogStore(
+                files, tasks=lambda: () if (tasks := host.tasks) is None else {task.id for task in tasks.listing()}
+            )
             self.work_log = WorkLog(self._logs)
         self.chain = build_chain(settings, work_log=self.work_log, summarization_capabilities=self._recorder)
 
