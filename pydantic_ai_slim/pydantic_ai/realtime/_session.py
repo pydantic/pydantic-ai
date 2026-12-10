@@ -1074,7 +1074,7 @@ class RealtimeSession:
             annotate_response=self._annotate_response,
             tool_kinds=self._tool_kinds,
             tool_ui_visibilities=self._tool_ui_visibilities,
-            message_swapped=self._message_swapped,
+            message_swapped=self._message_swapped if self._process_history is not None else None,
         )
 
     def _run_event_buffer(self) -> RealtimeEventBuffer:
