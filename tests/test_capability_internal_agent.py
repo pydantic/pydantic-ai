@@ -122,6 +122,8 @@ async def test_internal_run_does_not_show_the_first_run_banner(
     for name in ('PYTEST_VERSION', 'CI', 'PYDANTIC_AI_NO_BANNER'):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('AI_AGENT', 'test')
+    # Showing the banner also starts the daily version check, which would write to the real cache dir and fetch.
+    monkeypatch.setenv('PYDANTIC_AI_NO_VERSION_CHECK', '1')
 
     def no_uvx(_command: str) -> None:
         return None
