@@ -438,6 +438,11 @@ Key facts for building realtime agents:
   (Gemini native-audio, `gemini-3.8-live` and `gemini-4-live`, on only with the shared `async_tool_calls=True`
   setting, which the other models ignore), or `'never'` (other Gemini Live models, Eleven Realtime, ElevenLabs Agents). Don't use the
   deprecated `google_async_tool_calls` setting or `supports_async_tool_calls` profile flag.
+  For a slow tool, set `annotations=ToolAnnotations(long_running=True)` rather than steering it in the
+  instructions: OpenAI, Azure, xAI and Eleven Realtime get an instruction line asking for one short sentence
+  before calling it, `'optional'` Gemini models declare just that tool `NON_BLOCKING` (unless
+  `async_tool_calls=False` is set explicitly), and synced ElevenLabs Agents tools get `pre_tool_speech='force'`
+  unless the dashboard set another value.
   `gemini-4-live` reasons in the background only at a `LOW`+ thinking level, which its profile doesn't cover:
   the shared `thinking` setting only reaches `MINIMAL`.
   `gemini-3.8-live-extended-thinking` has no blocking mode and reasons in the background —
@@ -494,6 +499,7 @@ Load only the most relevant reference first. Read additional references only if 
 | Use advanced tool features such as approval, retries, failed tool results, `ToolReturn`, validators, timeouts, tool search, tools added mid-run, or ending the run with a tool-produced final output (`ctx.submit_output()`) | [Tools Advanced](./references/TOOLS-ADVANCED.md) |
 | Work with multimodal or structured input (including files the model can't read natively, via `FileUnderstanding`), message history, `run_id` / `conversation_id`, or context trimming | [Input and History](./references/INPUT-AND-HISTORY.md) |
 | Test or debug agent behavior, or recover a failed run's messages | [Testing and Debugging](./references/TESTING-AND-DEBUGGING.md) |
+| Audit an existing Pydantic AI application for built-ins it should adopt, or plan an upgrade of Pydantic AI | The `advising-pydantic-ai-repos` skill, which ships next to this one |
 | Set up observability with Logfire, or reach every model with one Gateway key | [Set Up Observability and Model Access](#set-up-observability-and-model-access), then [Testing and Debugging](./references/TESTING-AND-DEBUGGING.md#debug-and-validate-agent-behavior) |
 | Coordinate multiple agents or build graph workflows | [Orchestration and Integrations](./references/ORCHESTRATION-AND-INTEGRATIONS.md#coordinate-multiple-agents) |
 | Call the model directly, expose A2A, use durable execution, embeddings, image generation, evals, or third-party integrations | [Orchestration and Integrations](./references/ORCHESTRATION-AND-INTEGRATIONS.md) |
