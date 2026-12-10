@@ -1265,9 +1265,11 @@ If Codex cannot refresh your login, Pax tells you to run `/login openai-codex`
 in an interactive session, then retry your message. This replaces the generic
 connection error that can hide an expired login. Headless runs show the same
 advice on stderr and exit with code 1. Pax does not retry the turn automatically.
-Other connection failures name the model, the transport phase when known, and
-the underlying transport cause in the terminal and stderr message without
-changing `TurnEnd.error`.
+
+Other connection failures — with an OpenAI key, a vllm server, a gateway, or any
+other provider — name the model, the transport phase when known, and the
+underlying transport cause in the terminal and stderr message, without changing
+`TurnEnd.error`. The Codex refresh advice above takes precedence over this format.
 
 When no usable keyring backend exists (keyring raises `NoKeyringError`, `InitError`,
 `RuntimeError`, or `PasswordSetError`, `kwallet.DBusKeyring` cannot open a wallet, Secret
