@@ -1387,7 +1387,8 @@ data, not the user's words.
 
 `ClearToolResults`, `DeduplicateFileReads` and `ClampOversizedMessages` keep every message and its
 load records, so loads survive them. Provider-native compaction (`OpenAICompaction`,
-`AnthropicCompaction`) runs no harness strategy, so it still unloads them.
+`AnthropicCompaction`) runs no harness strategy: Pydantic AI
+itself records the loads again.
 
 ## Tool search discoveries across compaction
 
@@ -1400,7 +1401,7 @@ record of what the model was shown, not a search it never made, so a provider's 
 is kept the same way as a local one. The tools stay in the request and the model can call them
 without searching again. A tool revealed by a capability load is left to that load, so
 `preserve_loaded_capabilities=False` unloads it with its capability. Provider-native compaction
-still drops discoveries, so the model searches again.
+runs no harness strategy: Pydantic AI itself records the discoveries again.
 
 ## Keeping user messages (`keep_user_messages`)
 

@@ -443,7 +443,7 @@ snake-case ids (`summarizing`, `sliding_window`); custom strategies declare `str
   `CapabilityLoadDeltaPart` plus a `ToolAvailabilityDeltaPart` revealing its tools, so its tools and
   instructions come back. Summaries leave load records out. `preserve_loaded_capabilities=False` unloads them instead and
   leaves a note naming them.
-  Provider-native compaction still unloads them.
+  Pydantic AI itself records them again after provider-native compaction.
 - The same strategies keep tool search discoveries (a `search_tools` exchange, a native search result or a
   `ToolReturn.tools` reveal) by recording them again after the summary as a `ToolAvailabilityDeltaPart`.
 - `receipts=True` on `SlidingWindowCompaction` / `SummarizingCompaction` / `RelevanceCompaction` appends
