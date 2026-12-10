@@ -1235,17 +1235,10 @@ _FILE_DIGESTS_KEY = 'content_file_digests'
 
 
 class _Unrecorded:
-    """The file record of a tool result serialized before records existed."""
+    """The file record of a tool result serialized before records existed; see `_check_file_provenance`."""
 
 
 _UNRECORDED = _Unrecorded()
-
-
-class _RebuildAll:
-    """The file record of a tool result saved before records existed, loaded with `rebuild_unrecorded_tool_files`."""
-
-
-_REBUILD_ALL = _RebuildAll()
 
 
 @dataclass
@@ -1262,9 +1255,7 @@ _dumped_file_digests: ContextVar[list[str] | None] = ContextVar('_dumped_file_di
 _content_file_record: ContextVar[_ContentFileRecord | None] = ContextVar('_content_file_record', default=None)
 """The record of the tool result being serialized, which its content's serializer fills."""
 
-_loaded_file_digests: ContextVar[frozenset[str] | _Unrecorded | _RebuildAll | None] = ContextVar(
-    '_loaded_file_digests', default=None
-)
+_loaded_file_digests: ContextVar[frozenset[str] | _Unrecorded | None] = ContextVar('_loaded_file_digests', default=None)
 """The file record of the tool result being validated, or `None` outside one."""
 
 _records_binary_files: ContextVar[bool] = ContextVar('_records_binary_files', default=False)
@@ -1406,7 +1397,7 @@ class _RecordsContentFiles:
                 raise PydanticCustomError('invalid_file_record', '`content_file_digests` must be a list of strings')
             own = frozenset(cast(list[str], entries))
         enclosing = _loaded_file_digests.get()
-        record: frozenset[str] | _Unrecorded | _RebuildAll
+        record: frozenset[str] | _Unrecorded
         if isinstance(enclosing, frozenset):
             # A result nested in another one's content was serialized into that content, so the enclosing
             # record already holds its files. Its own record, which the enclosing data could have written,
@@ -1416,10 +1407,15 @@ class _RecordsContentFiles:
             record = _UNRECORDED
         elif own is not None:
             record = own
-        elif isinstance(enclosing, _RebuildAll) or _rebuilds_unrecorded_tool_files(info.context):
-            # History saved before records existed: its file-shaped data is rebuilt only when the caller asks.
-            record = _REBUILD_ALL
         else:
+            # History saved before records existed, whatever context it is loaded with.
+            if _asks_to_rebuild_unrecorded_tool_files(info.context):
+                warnings.warn(
+                    "The `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}` validation context no longer "
+                    'changes how a tool result saved without a file record loads, and can be removed.',
+                    PydanticAIDeprecationWarning,
+                    stacklevel=2,
+                )
             record = _UNRECORDED
         token = _loaded_file_digests.set(record)
         try:
@@ -1428,16 +1424,12 @@ class _RecordsContentFiles:
             _loaded_file_digests.reset(token)
 
 
-_JOURNAL_CONTEXT: Mapping[str, Any] = {'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}
-"""The validation context durable execution decodes its own journal with.
+def _asks_to_rebuild_unrecorded_tool_files(context: Any) -> bool:
+    """Whether a validation context carries the deprecated `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}`.
 
-A journal entry written before tool results recorded their files carries no record, and the worker that
-wrote it is the application's own, so it loads as it did then rather than losing files mid-run.
-"""
-
-
-def _rebuilds_unrecorded_tool_files(context: Any) -> bool:
-    """Whether a validation context carries `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}`."""
+    It once rebuilt every file-shaped mapping in a tool result saved without a file record. Such a result
+    now loads the same way with or without it.
+    """
     if not isinstance(context, Mapping):
         return False
     options = cast(Mapping[str, Any], context).get('pydantic_ai')
@@ -1455,10 +1447,11 @@ def _check_file_provenance(value: Any) -> Any:
     History saved before records existed can't tell its files from mappings shaped like them. In it, such a
     mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: a URL that
     isn't a provider file URL (see `_utils.is_provider_file_url`), with `force_download` reset. An `UploadedFile`
-    or a provider file URL, such as a non-HTTP one, stays a mapping.
+    or a provider file URL, such as a non-HTTP one, stays a mapping. This holds wherever the history comes
+    from, a durable execution journal or a store's own snapshot included: file-shaped data stays data.
     """
     record = _loaded_file_digests.get()
-    if record is None or isinstance(record, _RebuildAll) or not isinstance(value, Mapping):
+    if record is None or not isinstance(value, Mapping):
         return value
     mapping = cast(Mapping[str, Any], value)
     if isinstance(record, _Unrecorded):

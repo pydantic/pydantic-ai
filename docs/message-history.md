@@ -789,19 +789,15 @@ _(This example is complete, it can be run "as is")_
     History saved by an earlier version has no such record. In it, a mapping shaped like a URL-based
     item is reconstructed only as an HTTP(S) URL with `force_download` reset, and only when it carries
     `media_type`. A mapping shaped like an uploaded file or a non-HTTP URL stays a mapping, and so do
-    the uploaded files and non-HTTP URLs your tools returned before the upgrade. If that history's
-    tool results came only from your own code, not from data a third party wrote, such as a record an
-    MCP server or an external API returned, load it with
-    `ModelMessagesTypeAdapter.validate_json(data, context={'pydantic_ai': {'rebuild_unrecorded_tool_files': True}})`
-    (or `validate_python`) and its files load as they did before. This rebuilds every file-shaped
-    mapping in those tool results as a file, whatever produced it. Save the history again afterwards,
-    and it carries the record and no longer needs the context. Load other history without it; saving that
-    history again keeps only what it loaded as.
+    the uploaded files and non-HTTP URLs your tools returned before the upgrade, and a URL your tool
+    returned with `force_download` comes back without it. Saving that history again keeps what it
+    loaded as.
 
-    [Durable execution](durable_execution/overview.md) decodes its own journal this way, so a run in
-    flight across an upgrade keeps the files its earlier steps recorded. The harness's step persistence
-    stores and saved conversations load their own snapshots this way too, so a run you continue or fork
-    keeps them as well.
+    This holds for every way history is loaded, including a [durable execution](durable_execution/overview.md)
+    journal written before the upgrade and the harness's step persistence stores and saved conversations.
+    The `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}` validation context that earlier
+    versions offered to load such history with all its files is deprecated: it no longer changes
+    anything, and passing it emits a deprecation warning.
 
     A URL whose media type Pydantic AI can't infer from the URL is serialized with `media_type: null`,
     which validates back into the URL part's default (no media type) and dumps `null` again, in a tool

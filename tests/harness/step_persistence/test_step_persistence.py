@@ -26,6 +26,7 @@ from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArg
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult
 from pydantic_ai.messages import (
     DocumentUrl,
+    ImageUrl,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -702,7 +703,44 @@ class TestFileStepStore:
         assert snap.agent_name == 'a'
         assert len(snap.messages) == 2
 
-    async def test_snapshot_saved_before_file_records_keeps_its_tool_files(self, tmp_path: Path) -> None:
+    async def test_snapshot_saved_before_file_records_loads_like_any_other_history(self, tmp_path: Path) -> None:
+        """A snapshot saved without file records keeps its file-shaped data as data.
+
+        Only a public HTTP(S) URL is rebuilt, with `force_download` reset; a provider file URL or an
+        uploaded file comes back as the mapping it was saved as, at the top level, in a list or nested.
+        """
+        local = ImageUrl('https://example.com/chart.png', force_download='allow-local', media_type='image/png')
+        others = [UploadedFile('file-1', 'openai'), DocumentUrl('s3://bucket/report.pdf'), DocumentUrl('gs://b/r.pdf')]
+        contents: list[Any] = [local, [local, *others], {'outer': {'files': [local, *others]}}]
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart(content='read it')]),
+            ModelResponse(parts=[ToolCallPart(tool_name='read', tool_call_id=f'c{i}') for i in range(3)]),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(tool_name='read', content=content, tool_call_id=f'c{i}')
+                    for i, content in enumerate(contents)
+                ]
+            ),
+        ]
+        store = FileStepStore(tmp_path / 'runs')
+        await store.save_snapshot(ContinuableSnapshot(run_id='run', step_index=0, messages=messages, state='complete'))
+        [path] = (tmp_path / 'runs' / 'run' / 'snapshots').glob('*.json')
+        saved = json.loads(path.read_text())
+        path.write_text(json.dumps(_without_file_records(saved)))
+        saved_others = saved['messages'][-1]['parts'][1]['content'][1:]
+
+        snapshot = await store.latest_snapshot(run_id='run')
+
+        assert snapshot is not None
+        top, listed, nested = (cast(ToolReturnPart, part).content for part in snapshot.messages[-1].parts)
+        rebuilt = ImageUrl('https://example.com/chart.png', media_type='image/png', identifier=local.identifier)
+        assert top == rebuilt
+        assert top.force_download is False
+        assert listed == [rebuilt, *saved_others]
+        assert nested == {'outer': {'files': [rebuilt, *saved_others]}}
+        assert [type(item) for item in listed[1:]] == [dict, dict, dict]
+
+    async def test_snapshot_with_file_records_keeps_its_tool_files(self, tmp_path: Path) -> None:
         files = [UploadedFile('file-1', 'openai'), DocumentUrl('s3://bucket/report.pdf')]
         messages: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart(content='read it')]),
@@ -711,8 +749,6 @@ class TestFileStepStore:
         ]
         store = FileStepStore(tmp_path / 'runs')
         await store.save_snapshot(ContinuableSnapshot(run_id='run', step_index=0, messages=messages, state='complete'))
-        for path in (tmp_path / 'runs' / 'run' / 'snapshots').glob('*.json'):
-            path.write_text(json.dumps(_without_file_records(json.loads(path.read_text()))))
 
         snapshot = await store.latest_snapshot(run_id='run')
 
