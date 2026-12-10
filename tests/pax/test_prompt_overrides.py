@@ -1251,7 +1251,7 @@ async def test_override_turn_refused_for_sandbox_group_workspace(tmp_path: Path)
     session.resolve_model = lambda name: TestModel(custom_output_text='answer')
     with pytest.raises(UserError, match="aren't available with this agent"):
         await session.prompt('go', model='openai:gpt-5')
-    assert session._messages == []  # pyright: ignore[reportPrivateUsage]
+    assert session.messages == []
 
 
 async def test_inline_model_without_credentials_fails_turn_instead_of_staying_text(
