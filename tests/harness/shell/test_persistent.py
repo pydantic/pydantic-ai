@@ -395,13 +395,13 @@ class TestShellTool:
                 self.status_reads = 0
 
             async def read_bytes(self, path: str) -> bytes:
+                assert Path(path).name == 'status.json'
                 data = await super().read_bytes(path)
-                if Path(path).name == 'status.json':
-                    self.status_reads += 1
-                    if self.status_reads == 1:
-                        pid = int(json.loads(data)['pid'])
-                        await run_sync(release.write_text, 'go\n')
-                        await wait_for_exit(pid)
+                self.status_reads += 1
+                if self.status_reads == 1:
+                    pid = int(json.loads(data)['pid'])
+                    await run_sync(release.write_text, 'go\n')
+                    await wait_for_exit(pid)
                 return data
 
         workspace = ReleaseAfterFirstStatusRead(tmp_path)
@@ -416,6 +416,8 @@ class TestShellTool:
         assert recorder.finished.exit_code is None
         assert isinstance(part.content, str) and '"exit_code": null' in part.content
         assert part.metadata == {'exit_code': None}
+        # Confirm the command really exited with 4 right after read 1, so a second read would have disagreed.
+        assert json.loads(await workspace.read_bytes(recorder.finished.status_path))['exit_code'] == 4
 
     @pytest.mark.parametrize('timeout', [0, 271])
     async def test_timeout_validation(self, tmp_path: Path, timeout: int) -> None:
