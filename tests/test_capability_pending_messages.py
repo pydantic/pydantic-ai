@@ -781,13 +781,12 @@ async def test_enqueue_when_idle_message_prevents_end():
     )
 
 
-async def test_enqueue_when_idle_redirects_after_output_tool_end():
-    """A `when_idle` message redirects the run even when it would end via an output tool.
+async def test_enqueue_when_idle_refuses_an_output_tool_call_and_reaches_the_next_request():
+    """A pending `when_idle` message keeps an output tool call from ending the run.
 
-    The run terminates when the model calls an output tool (`ToolOutput` mode), which produces
-    an `End` from `CallToolsNode`. The drain's `after_node_run` still sees that `End` and
-    redirects into a fresh request, so the agent gets another turn after the structured output —
-    and the final `result.output` comes from that later turn.
+    The output was made without the message, so it's refused with a free `'unavailable_tool'` retry, and the
+    message reaches the model with the next request: the run would otherwise have ended there. The final
+    `result.output` comes from that later turn.
     """
 
     class Answer(BaseModel):
@@ -827,8 +826,8 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
 
     assert result.output == Answer(value=2)
     assert call_count == 3
-    # The `when_idle` follow-up lands as its own request after the first (superseded) output-tool
-    # call, redirecting the run so the second output-tool call produces the real output.
+    # The first output-tool call is refused while the `when_idle` follow-up is pending, so the follow-up
+    # lands as its own request and the second output-tool call produces the real output.
     assert result.all_messages() == snapshot(
         [
             ModelRequest(
@@ -862,9 +861,7 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result',
-                        args='{"value": 1}',
-                        tool_call_id=IsStr(),
+                        tool_name='final_result', args='{"value": 1}', tool_call_id=IsStr(), tool_kind='output'
                     )
                 ],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
@@ -878,9 +875,12 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
                 parts=[
                     ToolReturnPart(
                         tool_name='final_result',
-                        content='Final result processed.',
+                        content='Output not used as the final result - new messages arrived for you. Call `final_result` again with your final result once you have read what follows.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='unavailable_tool'),
                     )
                 ],
                 timestamp=IsDatetime(),
@@ -896,9 +896,7 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result',
-                        args='{"value": 2}',
-                        tool_call_id=IsStr(),
+                        tool_name='final_result', args='{"value": 2}', tool_call_id=IsStr(), tool_kind='output'
                     )
                 ],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
@@ -914,6 +912,7 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -3524,3 +3523,25 @@ async def test_before_prompt_data_precedes_the_question_and_an_instruction_chang
             '<system verified><pyai:context id="agent:tone">',
         ]
     )
+
+
+def test_pending_message_queue_watch_append() -> None:
+    """`PendingMessageQueue.watch_append` fires on `append`, stops after exit, and ignores `append_in_call_order`.
+
+    Not a VCR test: `watch_append` is an in-process notification hook with no model-visible effect, and the
+    ordering path it deliberately ignores (`append_in_call_order`) is invisible to a recording.
+    """
+    queue = PendingMessageQueue()
+    events: list[int] = []
+
+    def _msg(text: str) -> PendingMessage:
+        return PendingMessage(messages=[ModelRequest(parts=[UserPromptPart(content=text)])])
+
+    with queue.watch_append(lambda: events.append(len(queue))):
+        queue.append(_msg('one'))
+        queue.append_in_call_order(_msg('ordered'), (0, 0))
+        queue.append(_msg('two'))
+
+    queue.append(_msg('after-exit'))
+    assert events == [1, 3]
+    assert len(queue) == 4

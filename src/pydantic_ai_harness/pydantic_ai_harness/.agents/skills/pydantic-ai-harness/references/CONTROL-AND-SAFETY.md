@@ -28,8 +28,9 @@ judge model, and have the agent revise its answer before the run ends. All are
 | Let a second model approve low-risk calls that need approval, and ask a person about the rest | `ApprovalReviewer(model, question=..., tools=...)` |
 | Ask a person before file writes and commands, by permission mode (full, auto, read-only) | `Permissions(mode)` with core `HandleDeferredToolCalls(approval_ask(approver))` |
 | Allow, ask about, or deny tool calls and shell commands by rule | `Permissions(rules=[PermissionRule(...)])` |
+| Always ask a person before changes to the agent's own settings | `Permissions(protected_paths=[...], protected_commands=[...])` |
 | Cap USD or tokens per day/month/run, per tenant, across workers | `SpendLimits(budgets=[Budget(...)])` |
-| Cap tokens/cost for one run only | core `UsageLimits` (no harness capability needed) |
+| Cap tokens/cost for one run, or for a conversation whose runs carry its usage with `conversation=` | core `UsageLimits` (no harness capability needed) |
 | Tell the model how much of its usage limits and spend budgets is left, every request | `ReportRemainingBudget(spend_limits=...)` |
 | Let the model ask the user multiple-choice questions and wait | `AskUser(answerer=...)` |
 | Counter instruction fade in long runs, cache-safe | `SystemReminders` |
@@ -39,7 +40,7 @@ judge model, and have the agent revise its answer before the run ends. All are
 | Have the agent review and revise its answer before the run ends | `RefineOutput` |
 | Send an exception a tool raises to the model instead of ending the run | `ReportToolErrors(format_error=...)` |
 | Send a coding agent back to run its checks before it finishes after an edit | `RequireVerification` |
-| End the run with a final answer instead of `UsageLimitExceeded` at a usage limit | `WrapUpAtLimits` |
+| End the run with a final answer instead of `UsageLimitExceeded` at a usage limit or timeout | `WrapUpAtLimits` |
 
 ## RepairToolArguments
 
@@ -83,9 +84,9 @@ validation/retry. `Coder` already includes it.
 
 ## Guardrails
 
-`InputGuardrail`, `OutputGuardrail`, `StreamGuardrail`, `ToolGuardrail`, `GuardrailResult`, `InputBlocked`,
-`OutputBlocked`, `GuardrailError` are top-level (`from pydantic_ai_harness import ...`);
-`ToolBlocked`, `ToolCallInfo`, `ToolResultInfo`, `StreamGuardrailPart`, `detectors` live in `pydantic_ai_harness.guardrails`.
+`pydantic_ai_harness` exports everything in `pydantic_ai_harness.guardrails` except `detectors`: the four
+capabilities, `GuardrailResult`, the guard aliases, the types they take, and the exceptions. Import `detectors` from
+`pydantic_ai_harness.guardrails`.
 
 A guard is a sync or async callable taking the value, optionally preceded by `RunContext` (taken
 when a second positional parameter is required, for `*args` with another parameter, or when the
@@ -142,8 +143,7 @@ it, so serialize or build a `replace` mapping from `dict(call.args)`.
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 
-from pydantic_ai_harness import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo
+from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail
 
 
 def no_prod(call: ToolCallInfo) -> GuardrailResult:
@@ -185,8 +185,10 @@ Key parameters:
 - `StreamGuardrail(guard)`: holds each streamed `TextPart`, `ThinkingPart` or `ToolCallPart` until it
   is complete and passes the whole part to the guard before its events reach `run_stream_events()`,
   a run's `event_stream_handler` argument or a UI adapter; `ProcessEventStream` and `on_event`
-  see raw events. Adds the part's generation time to its first chunk; a tool call is held until
-  the model response ends.
+  see raw events. A `ModelResponseRejectedEvent` passes with its response's text, thinking and
+  tool-call parts left out, and its response's `provider_details` and retry feedback's `content`
+  empty. Adds the part's generation time to its first chunk; a tool call is held until the model
+  response ends.
   `run_stream()`'s `stream_text()`/`stream_output()` are not screened (a `block` still raises), and
   the run's history and output are not changed; pair with `OutputGuardrail`/`ToolGuardrail` for
   those. Makes `run()` stream every request; raises `UserError` under durable execution and in a
@@ -297,6 +299,13 @@ emits a zero-duration `prompt_injection flagged` span (`prompt_injection.action`
 Under Temporal, DBOS, and Prefect, semantic warmup and classification with `semantic_detection=True`
 or a supplied `defense` are durable operations. Give every defender on a durable-capable agent a
 distinct explicit `id`, or the agent build raises `UserError`. Ordinary runs do not require one.
+When the defense blocks (with `semantic_detection=True`, or a supplied `defense` whose classifier
+dependencies are installed), a load failure while classifying raises `UserError`. Any other classifier
+failure fails the run unless the defense already blocks that result: an unusable `multihead` config
+raises `UserError`, anything else `RuntimeError` (the run-start load of `semantic_detection=True` raises
+the loader's own error). A result the classifier finds nothing to score in, such as one with no text, is
+not a failure. A `tier3_only` defense falls back to the local classifier in a process with no Tier 3
+provider registered. Pass `enable_tier2=False` only if every worker that classifies has one.
 
 ## ArtifactScanner
 
@@ -429,6 +438,16 @@ matching its `tools` selector, `args` globs, and shell `command` words. `'deny'`
 whatever the order. A compound command runs by rule only if an allow rule matches every simple command in it, while
 an ask or deny rule matching any one decides it. An allow skips `'read-only'`'s blanket ask but not `ask_commands`.
 A denied call returns a `ToolReturnPart` with `outcome='denied'`, even when it was approved.
+`parse_permission_rules({'allow': ['Bash(git status:*)'], 'deny': ['Bash(rm -rf)']})` builds rules from
+Claude Code-style strings: `Bash(cmd:*)` is a `command` rule, `tool(glob)` globs `path`, `tool(arg=glob)` a named
+argument. `Bash(cmd)` without `:*` raises in `'allow'`, and Claude Code tool names such as `Edit` raise.
+
+`protected_paths` (globs) and `protected_commands` (command words) mark what only a person may approve a change to,
+such as the agent's own settings: outside `'full'`, a file write to a matching path, a command naming one in a word
+(unless it only runs reading programs such as `cat`), or a matching command always asks, whatever the rules allow,
+and the request is `person_only`: `ApprovalReviewer` never reviews it and `remember=True` doesn't cover later calls.
+A deny rule still refuses it. It is checked best effort, by the command's
+text.
 
 ```python {test="skip"}
 from pydantic_ai import Agent
@@ -461,17 +480,18 @@ agent = Agent(
 Gotchas:
 
 - Without a handler a held call ends the run as `DeferredToolRequests` output, like `requires_approval=True`.
-- `approval_ask` takes a resume token, which durable runs on engines other than AWS Lambda (`AWSLambdaDurability`)
-  refuse; there, pass the two-parameter handler `lambda ctx, requests: ask_permissions(requests, approve)`. On
-  Lambda, `approval_ask` answers in place in a recorded step: keep the approver quick and set `timeout=...`.
+- `approval_ask` takes a resume token, which durable runs on engines other than Temporal (`TemporalDurability`),
+  AWS Lambda (`AWSLambdaDurability`) and Absurd (`AbsurdDurability`) refuse; there, pass the two-parameter handler
+  `lambda ctx, requests: ask_permissions(requests, approve)`. On those three, `approval_ask` answers in place in a
+  recorded step or activity: keep the approver quick, and on Lambda set `timeout=...`.
 - A plain two-parameter handler runs before a token handler such as `approval_ask`, whatever the list order: a
   second handler for other approvals must skip the calls `permission_requests(requests)` returns.
 - `mode` may be a function of the run context, read on every call. `PermissionDecision(remember=True)`
   skips asking about the same tool and command or path for the rest of the conversation, via the caller-ownable
   `remembered` set; inside durable execution it is kept in the message history instead.
 - Delegates are only checked when `Permissions` reaches them: pass it in `SubAgents(shared_capabilities=[...])`.
-- Each decision is recorded on core's `execute_tool` span as `permissions.decision`, `.source` (`rule`, `mode`,
-  `approved`, `remembered`) and `.mode`; `.reason` only with `trace_include_content`.
+- Each decision is recorded on core's `execute_tool` span as `permissions.decision`, `.source` (`rule`, `protected`,
+  `mode`, `approved`, `remembered`) and `.mode`; `.reason` only with `trace_include_content`.
 - `ask_commands` patterns and `rules` are a convenience, not a sandbox: use a sandbox workspace when the agent
   must not reach something. An allow rule trusts everything after its words (`find` allows `find . -delete`).
 - Commands with `$`, backticks, quoted operators, brace expansion, globbed command names, subshells,
@@ -629,12 +649,12 @@ print(agent.run_sync('Set up storage').output)
 - Each question is a deferred call marked `kind='question'` (`requests.kind(id) == 'question'`); `AskUser`
   answers its own in `handle_deferred_tool_calls`, after the step's other tool calls finish, one question
   at a time, through core `wait_for_external_event` like a token-taking `HandleDeferredToolCalls` handler: in process by default, journaled
-  and suspended on AWS Lambda durable functions and on Temporal (`TemporalDurability`: the answerer runs in
-  a local activity whose result the history records, the workflow waits on a condition, and the token is
+  and suspended on AWS Lambda durable functions, on Absurd (an Absurd event, resolved with
+  `await pydantic_ai_harness.absurd.resolve_external_event(client, token, payload)`) and on Temporal (`TemporalDurability`: the answerer runs in
+  the capability's own activity on the worker's agent, with the worker-side context a tool gets, whose result the history records (keep the `id` stable), the workflow waits on a condition, and the token is
   resolved with `await pydantic_ai_harness.temporal.resolve_external_event(client, token, payload)`,
-  which signals the workflow; the tool runs in an activity, which can't emit events yet (#7971), so
-  `AskUserRequestedEvent` isn't emitted there; import the agent's module under
-  `workflow.unsafe.imports_passed_through()`, or the answerer is the sandbox's copy); on DBOS/Prefect the engine refuses it with `UserError`
+  which signals the workflow; the tool runs in an activity, whose result can't carry an event dispatched
+  immediately, so `AskUserRequestedEvent` isn't emitted there), and on DBOS (`DBOSDurability`: the answerer runs in a step that records its response, the workflow waits in `DBOS.recv_async`, and the token is resolved with `await pydantic_ai.durable_exec.dbos.resolve_external_event(token, payload)`); on Prefect the engine refuses it with `UserError`
   (an unrecorded wait could diverge from the journal on replay). Works under `run_stream()` too: the
   tool body defers, so streaming doesn't stop on the call.
 - Three required positional parameters receive `(ctx, request, token)` (`TokenAnswerer[DepsT]`): return the
@@ -962,7 +982,8 @@ print([part.content for part in parts if isinstance(part, ToolReturnPart)])
 - Under Temporal, a failed tool activity reaches the workflow as `ActivityError` after its retry policy gives
   up; `ReportToolErrors` leaves it alone, so the run fails as without it.
 - `ModelRetry`, `ToolFailed`, `ApprovalRequired`, `CallDeferred`, `SkipToolExecution`, `RunCancelled` pass
-  through; `UsageLimitExceeded` and `UserError` still end the run, and so does a tool that exhausts its
+  through; `UsageLimitExceeded`, `UserError` and `WorkspaceUnavailableError` (a lost workspace) still end
+  the run, and so does a tool that exhausts its
   `retries` (`Coder` reports those instead). Output tools and argument validation aren't affected.
 - A `ToolGuardrail` `result_guard` screens the reported text. `on_tool_execute_error` hooks aren't called
   for a reported exception, in any order; narrow `exceptions` to leave a type to such a hook. Under `CodeMode`, a
@@ -1115,8 +1136,9 @@ agent = Agent('test', capabilities=[FileSystem(), Shell(), RequireVerification()
 
 ## WrapUpAtLimits
 
-When the run's `UsageLimits` leave room for one more model request but not another, makes that request
-the last: `tool_choice='none'` with the tool definitions kept (cached tools and instructions match), plus a
+When the run's `UsageLimits` leave room for one more model request but not another, or the time left
+before the run's `timeout=` deadline fits its longest step but not also its slowest response, makes that request
+the last: no function tools callable, with the tool definitions kept (cached tools and instructions match), plus a
 request-scoped `WrapUpPart` (an `InstructionCapabilityPart` from `pydantic_ai_harness.wrap_up_at_limits`)
 with `prompt` (default `DEFAULT_WRAP_UP_PROMPT`). The answer is the
 run's output instead of `UsageLimitExceeded`.
@@ -1149,18 +1171,21 @@ print(agent.run_sync('Research', usage_limits=UsageLimits(request_limit=2)).outp
 ```
 
 - Triggers on `request_limit` (the last allowed request), `tool_calls_limit` (fewer calls left than the
-  largest batch so far), and input/output/total token limits (projected from the run's responses).
-  `cost_limit` and `per_request_input_tokens_limit` are not projected. A larger batch that goes over
+  largest batch so far), input/output/total token and `cost_limit` limits (projected from the run's
+  responses), and the run's `timeout=` (`'timeout'`). `per_request_input_tokens_limit` is not projected.
+  `timeout_margin` (default `0.0`) keeps extra seconds in reserve; `None` turns the time trigger off. A larger batch that goes over
   `tool_calls_limit` still raises. With no `usage_limits`, the default `request_limit=50` applies.
 - `wrapped_up_by(result.new_messages())` returns the `LimitName` that cut the run short, or `None`; it reads
   the `WrapUpPart` on the final request, found by type.
-- With tool output, `tool_choice='none'` sends only the output tools; Anthropic caches messages per
-  `tool_choice`.
+- With tool output, it sets `tool_choice=ToolOrOutput(function_tools=[])`, which sends only the output
+  tools, so a structured result can still be given; otherwise `tool_choice='none'` (text, native and
+  prompted output answer in text). Anthropic caches messages per `tool_choice`.
+- Two on one agent combine into one: the later custom `prompt` and the larger `timeout_margin` win; one passed to a run replaces the agent's. Pass a distinct `id` to keep them apart.
 - List it after capabilities that spend from the run's usage before a request, so it sees what they spent.
 - For a sub-agent, give it its own `SubAgent.usage_limits`; sharing the parent's budget spends the parent's
   last request.
 - Compaction still runs on the final request; a summarizing strategy has no request left there, so wrap
-  it in `FallbackCompaction(fallback_on=(..., UsageLimitExceeded))`. Stateless and durable-safe. Span: `run wrapped up`
+  it in `FallbackCompaction(fallback_on=(..., UsageLimitExceeded))`. Keeps per-run timing state (via `for_run`); under Temporal the time trigger replays the same, see the docs for DBOS and Prefect. Span: `run wrapped up`
   (`wrap_up_at_limits.limit`).
 
 ## See also

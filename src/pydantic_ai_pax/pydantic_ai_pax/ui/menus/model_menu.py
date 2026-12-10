@@ -10,9 +10,11 @@ from anyio import to_thread
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from rich.console import Console
 from termflow.tui import MenuBuilder, MenuItem
+from termflow.tui.keys import Key
 from termflow.tui.menu import Menu, MenuResult
 
 from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.api_keys import load_keys
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import github_copilot, openrouter, vllm
@@ -35,7 +37,7 @@ from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldRow, Runners, fir
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
-_HINT = 'type to filter - Enter add and use model - Ctrl+S settings - Esc close'
+_HINT = 'type to filter - Enter add and use model - Tab settings - Esc close'
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 _CONNECTS = ('github-copilot', 'openrouter', 'vllm')
 """Providers `/model add` connects to first: a sign-in, or an address to discover models at."""
@@ -43,7 +45,7 @@ _CONNECTS = ('github-copilot', 'openrouter', 'vllm')
 
 @dataclass(frozen=True)
 class _EditSettings:
-    """What the `Ctrl+S` key hands back to the loop instead of a model name."""
+    """What the `Tab` key hands back to the loop instead of a model name."""
 
     model: str
 
@@ -214,7 +216,7 @@ def _choices(annotation: object) -> tuple[str, ...]:
 
 
 class ModelMenu:
-    """The model list with a details pane; Enter picks, `Ctrl+S` opens that model's settings."""
+    """The model list with a details pane; Enter picks, `Tab` opens that model's settings."""
 
     def __init__(
         self, context: CommandContext, *, provider: str | None = None, discovered: Iterable[CatalogModel] = ()
@@ -239,6 +241,11 @@ class ModelMenu:
     def store(self) -> SettingsStore:
         """Where models, their settings, and accounts are saved."""
         return self._context.store
+
+    @property
+    def settings(self) -> Settings:
+        """The session's settings, such as the accounts `accounts.list` sets."""
+        return self._context.settings
 
     def items(self) -> list[MenuItem]:
         """One row per model, marking the current one."""
@@ -276,6 +283,7 @@ class ModelMenu:
             .searchable()
             .initial_index(min(initial, max(len(self.models) - 1, 0)))
             .preview(self.details)
+            .on_key(Key.TAB, self.settings_marker)
             .on_key('ctrl-s', self.settings_marker)
             .footer_hint(_HINT)
             .key_source(menu_key)
@@ -283,7 +291,7 @@ class ModelMenu:
         )
 
     def settings_marker(self, menu: object, item: MenuItem) -> MenuResult:
-        """Ctrl+S: hand the model back to the loop tagged for its settings editor."""
+        """Tab: hand the model back to the loop tagged for its settings editor."""
         return MenuResult(item=MenuItem(item.label, value=_EditSettings(str(item.value))))
 
     def choose(self, name: str) -> str:
@@ -333,7 +341,7 @@ def _tokens(count: int | None) -> str:
 def run_model_flow(menu: ModelMenu, runners: Runners = TERMINAL, *, connect_provider: bool = False) -> list[str]:
     """Show the providers, then one's models; Enter picks and closes.
 
-    `Ctrl+S` on a model raises `_OpenSettings` (and a provider that connects first `_ConnectProvider`),
+    `Tab` on a model raises `_OpenSettings` (and a provider that connects first `_ConnectProvider`),
     so the caller closes this worker before that menu opens, as `open_add_model_menu` does.
     """
     messages: list[str] = []
@@ -360,7 +368,7 @@ def _run_provider(menu: ModelMenu, runners: Runners, messages: list[str], *, foc
         if isinstance(value, str):
             from pydantic_ai_pax.ui.menus.accounts_menu import choose_account
 
-            name = choose_account(menu.store, value, runners)
+            name = choose_account(menu.store, value, runners, menu.settings.accounts)
             if name is None:
                 continue
             messages.append(menu.choose(name))
@@ -426,7 +434,7 @@ async def _connect(
 
 
 async def _browse(menu: ModelMenu, runners: Runners, messages: list[str], *, focus: str | None = None) -> bool:
-    """One provider's models until one is picked (`True`) or the list closes; `Ctrl+S` edits a model between."""
+    """One provider's models until one is picked (`True`) or the list closes; `Tab` edits a model between."""
     while True:
         try:
             return await run_worker(partial(_run_provider, menu, runners, messages, focus=focus))
@@ -489,7 +497,7 @@ async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
         )
         if name is None:
             continue
-        accounts = await to_thread.run_sync(account_options, context.store, name)
+        accounts = await to_thread.run_sync(account_options, context.store, name, context.settings.accounts)
         if accounts:
             name = await dialogs.choose(title=f'Which {provider} account?', options=accounts)
             if name is None:
@@ -505,7 +513,7 @@ async def model_settings_command(context: CommandContext, args: list[str], *, ru
         messages = await _pick_model_settings(context, runners)
         return '\n'.join(messages) or 'No changes.'
     name = args[0]
-    if name not in context.store.models():
+    if name not in configurable_models(context):
         raise ValueError(f'Model not added: {name}. Use /model add {name} first.')
     messages = await run_settings_menu(
         model_settings_menu(context.store, name, settings_as=context.settings_model(name)), runners
@@ -514,7 +522,7 @@ async def model_settings_command(context: CommandContext, args: list[str], *, ru
 
 
 def model_settings_menu(store: SettingsStore, model: str, *, settings_as: str | None = None) -> SettingsMenu:
-    """One model's settings, as `/model settings NAME`, the `/model add` list's `Ctrl+S`, and the web UI show them.
+    """One model's settings, as `/model settings NAME`, the `/model add` list's `Tab`, and the web UI show them.
 
     Edits save under `model`, offering and validating the controls of `settings_as` (default `model`).
     """
@@ -525,9 +533,16 @@ def model_settings_menu(store: SettingsStore, model: str, *, settings_as: str | 
     )
 
 
+def configurable_models(context: CommandContext) -> list[str]:
+    """The saved models, and the decision model, which is never a chat model and so is configured without being added."""
+    names = context.models()
+    decision = context.settings.decision_model
+    return names if decision is None or decision in names else [*names, decision]
+
+
 def build_model_settings_picker(*, context: CommandContext, current: str | None) -> Menu:
     """Choose a model to configure without changing the active run model."""
-    names = context.store.models()
+    names = configurable_models(context)
 
     return (
         MenuBuilder('Model Settings - Select a Model')
@@ -571,7 +586,7 @@ async def _pick_model_settings(context: CommandContext, runners: Runners) -> lis
         if result.cancelled or result.item is None or not isinstance(result.item.value, str):
             return messages
         current = result.item.value
-        if current not in context.store.models():
+        if current not in configurable_models(context):
             return messages
         messages += await run_settings_menu(
             model_settings_menu(context.store, current, settings_as=context.settings_model(current)), runners
