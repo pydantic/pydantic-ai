@@ -127,13 +127,20 @@ class Sessions(Generic[DepsT, OutputT]):
         One another live session of this Pax holds raises `ValueError`: a conversation is live in one session.
         In the terminal, that session is shown instead, and this one stays live as it is.
         """
+        notice, _ = await self._resume(
+            conversation_id, allow_other_workspace=allow_other_workspace, unarchive=unarchive
+        )
+        return notice
+
+    async def _resume(self, conversation_id: str, *, allow_other_workspace: bool, unarchive: bool) -> tuple[str, bool]:
+        """Return the notice and whether history was restored here rather than focused in another live session."""
         if (shown := await self.show_live(conversation_id)) is not None:
-            return shown
+            return shown, False
         # One another process runs continues in its existing fork, if any, which is then the one to show or hold.
         continuation = await self.session.continuation(conversation_id)
         target = continuation.conversation_id
         if target != conversation_id and (shown := await self.show_live(target)) is not None:
-            return shown
+            return shown, False
         # Held from before moving directory, so no other session resumes it meanwhile.
         with self.session.claim(target):
             moved = await self._move_to(target, allow_other_workspace=allow_other_workspace)
@@ -143,7 +150,7 @@ class Sessions(Generic[DepsT, OutputT]):
                 unarchive=unarchive,
                 continuation=continuation,
             )
-        return moved
+        return moved, True
 
     async def _move_to(self, conversation_id: str, *, allow_other_workspace: bool) -> str:
         """Move into the directory `conversation_id` was saved in, when `resume` says to, and return its notice."""
@@ -494,7 +501,8 @@ class Sessions(Generic[DepsT, OutputT]):
         if self.session.running:
             # The browser opens mid-turn, but a running conversation cannot be swapped out.
             return f'A turn is running. Enter /resume {selected} to restore that session once it ends.'
-        return await self.resume(selected, allow_other_workspace=True, unarchive=unarchive)
+        notice, restored = await self._resume(selected, allow_other_workspace=True, unarchive=unarchive)
+        return notice if restored else None
 
     async def _with_own_copies(
         self, saved: list[ConversationSummary], *, query: str, limit: int, source: ImportSource | None
