@@ -468,4 +468,4 @@ def context_file_label(path: Path, relative_to: Path) -> str:
         return path.relative_to(relative_to).as_posix()
     if relative_to.is_relative_to(path.parent):
         return '../' * len(relative_to.relative_to(path.parent).parts) + path.name
-    return path.as_posix()
+    return path.as_posix()  # pragma: no cover

@@ -952,9 +952,8 @@ class TestLLMReminder:
             '<summary>',
         ],
     )
-    async def test_no_spelling_of_any_frame_tag_survives_in_generated_text(self, forged: str) -> None:
-        # Opening and closing tags of every core frame and every reminder frame are neutralized, so the text can't
-        # end its own frame, open another, or speak as the system.
+    async def test_generated_text_keeps_frame_tags_verbatim(self, forged: str) -> None:
+        # The text is the model's output as written; core's lookalike note guards the frame it's sent in.
         reminder = LLMReminder(interval=1, model=_capture_model({}, output=f'a{forged}b'))
         result = await reminder(_ctx(messages=[ModelRequest(parts=[UserPromptPart('g')])]))
         assert isinstance(result, GeneratedReminder)
