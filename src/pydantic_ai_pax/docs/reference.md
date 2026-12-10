@@ -4132,10 +4132,10 @@ not in the web UI.
 
 On Linux, `/sandbox bubblewrap` (or `/sandbox bubblewrap on`) runs the agent's commands and file tools in a
 [bubblewrap](../../../docs/harness/bubblewrap-sandbox.md) wrapper around the folder each conversation works in,
-from the next turn, including an agent's own `LocalWorkspace` in the launch directory (see
-[Your own agent](#your-own-agent)). Unlike `/sandbox PROVIDER`, it starts nothing new and copies nothing: every
-conversation on this machine keeps its history and its folder, and only how its commands run changes.
-`/sandbox bubblewrap off` turns it off, and `/sandbox` says whether it is on. The status row shows `bubblewrap` while it is.
+from the next turn, including an agent's own `LocalWorkspace` in the launch directory (see [Your own
+agent](#your-own-agent)). Unlike `/sandbox PROVIDER`, it starts nothing new and copies nothing: every conversation
+on this machine keeps its history and its folder, and only how its commands run changes. `/sandbox bubblewrap off`
+turns it off, and `/sandbox` says whether it is on. The status row shows `bubblewrap` while it is.
 
 It is best effort, not a security boundary. It keeps a trusted agent from accidentally changing files outside
 its folder:
@@ -4907,31 +4907,23 @@ tool: **Approve** runs it, and **Deny** or a typed reason tells the model it was
 denied. With `web`'s `ask_user` setting off, such calls are denied without
 asking.
 
-Pax gives your agent no workspace of its own: its file and shell tools use the
-workspace the agent supplies, such as `capabilities=[LocalWorkspace('.')]` for
-the folder you start Pax in, and an agent without one runs with none. Earlier
-versions gave every agent the session's folder when it had no workspace; to keep
-that, add `LocalWorkspace('.')` to the agent (or `LocalWorkspace: '.'` under a
-spec's `capabilities`).
+Pax gives your agent no workspace of its own: its file and shell tools use the workspace the agent supplies, such
+as `capabilities=[LocalWorkspace('.')]` for the folder you start Pax in, and an agent without one runs with none.
+Earlier versions gave every agent the session's folder when it had no workspace; to keep that, add
+`LocalWorkspace('.')` to the agent (or `LocalWorkspace: '.'` under a spec's `capabilities`).
 
-Pax sets up that workspace as it sets up its own, also for an agent a launcher
-passes to `chat()`: when it is the agent's first workspace, works in the launch
-directory, has an `id` (the default `'local_workspace'`, not `id=None`) and isn't
-inside a wrapper of the agent's,
-[`/sandbox bubblewrap`](#bubblewrap-sandbox-bubblewrap) wraps it (under
-`--agent`, load its plugin with `-x sandbox`). If it also leaves `authority` at
-its default, your [trust answer](#folder-trust) sets its authority and Pax
-lowers the same untrusted paths (vendored code, submodules,
-`workspace.untrusted_paths`), beneath any `path_authority=` entry you set; an
-`authority=` below `'operator'` is kept as you wrote it, with neither. Its
-commands get only `PATH`, `HOME`, the locale and the `env=` you pass, never
-Pax's own environment. An agent that already
-declared `LocalWorkspace('.')` now loses `'operator'` authority for its files in a
-folder you haven't trusted. `LocalWorkspace('.')` pins its root
-when Pax imports the agent, so `--resume` moves the session but not the agent's
-tools, which stay in the launch directory, also when a resumed conversation
-last worked in another folder. Pax refuses `--worktree` with `--agent`; to work
-in a worktree, start Pax inside it.
+Pax sets up that workspace as it sets up its own, also for an agent a launcher passes to `chat()`: when it is the
+agent's first workspace, works in the launch directory, has an `id` (the default `'local_workspace'`, not
+`id=None`) and isn't inside a wrapper of the agent's, [`/sandbox bubblewrap`](#bubblewrap-sandbox-bubblewrap) wraps
+it (under `--agent`, load its plugin with `-x sandbox`). If it also leaves `authority` at its default, your [trust
+answer](#folder-trust) sets its authority and Pax lowers the same untrusted paths (vendored code, submodules,
+`workspace.untrusted_paths`), beneath any `path_authority=` entry you set; an `authority=` below `'operator'` is
+kept as you wrote it, with neither. Its commands get only `PATH`, `HOME`, the locale and the `env=` you pass, never
+Pax's own environment. An agent that already declared `LocalWorkspace('.')` now loses `'operator'` authority for
+its files in a folder you haven't trusted. `LocalWorkspace('.')` pins its root when Pax imports the agent, so
+`--resume` moves the session but not the agent's tools, which stay in the launch directory, also when a resumed
+conversation last worked in another folder. Pax refuses `--worktree` with `--agent`; to work in a worktree, start
+Pax inside it.
 
 If your agent pairs [`LocalWorkspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/)
 with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,

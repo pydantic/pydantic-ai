@@ -858,8 +858,9 @@ def agent_workspace(
 
     Left at the default authority, it gets `authority`, and `path_authority` beneath its own entries; its `env` stays
     as the agent set it. It's in what each `ConversationWorkspace.local_wrapper` wraps it in, with its own `id`,
-    `env` and root. `None` when there's nothing to change, or when a `ConversationWorkspace` supplies the workspace
-    of a run continuing `messages`. Resolves links, so call it off the event loop.
+    `env` and root. At the default authority it's always a copy, even an unchanged one, so `linked_root` learns its
+    root. `None` when Pax leaves it as is, or when a `ConversationWorkspace` supplies the workspace of a run
+    continuing `messages`. Resolves links, so call it off the event loop.
     """
     if _conversation_supplies(configured, messages) or (own := _promotable(configured, folder, run_level)) is None:
         return None
