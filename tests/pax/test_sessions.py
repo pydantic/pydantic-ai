@@ -5,10 +5,10 @@ import os
 import sqlite3
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
+from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -35,10 +35,13 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness import Coder
 from pydantic_ai_harness.step_persistence import (
@@ -1226,7 +1229,7 @@ async def test_a_session_without_saved_conversations_runs_plainly() -> None:
     session = Session(Agent(TestModel()), deps=None)
     assert session.repl_states is None
     await session._copy_repl('source', 'target')  # pyright: ignore[reportPrivateUsage]
-    ctx = cast(RunContext[None], SimpleNamespace(model=SimpleNamespace(context_window=1234)))
+    ctx = RunContext(deps=None, model=TestModel(profile=ModelProfile(context_window=1234)), usage=RunUsage())
     assert await session._context_window(ctx) == 1234  # pyright: ignore[reportPrivateUsage]
 
     async def echo(text: str) -> None:
@@ -1243,7 +1246,11 @@ async def test_the_selection_fallback_leaves_models_off_the_selection_alone() ->
     assert session_module._unwrapped(WrapperModel(model)) is model  # pyright: ignore[reportPrivateUsage]
     response = ModelResponse(parts=[])
     after = await fallback.after_model_request(
-        cast(RunContext[None], None), request_context=cast(ModelRequestContext, None), response=response
+        RunContext(deps=None, model=TestModel(), usage=RunUsage()),
+        request_context=ModelRequestContext(
+            model=model, messages=[], model_settings=None, model_request_parameters=ModelRequestParameters()
+        ),
+        response=response,
     )
     assert after is response
 
@@ -1294,6 +1301,9 @@ async def test_sessions_of_a_session_without_a_repl_fork_and_delete(
 
 
 def test_the_browser_lists_only_the_newest_beyond_its_limit() -> None:
-    saved = [ConversationSummary(id='newer', workspace='/w'), ConversationSummary(id='older', workspace='/w')]
+    saved = [
+        ConversationSummary(id='older', workspace='/w', updated_at=datetime(2026, 1, 1, tzinfo=UTC)),
+        ConversationSummary(id='newer', workspace='/w', updated_at=datetime(2026, 1, 2, tzinfo=UTC)),
+    ]
     browser_entries = Sessions._browser_entries  # pyright: ignore[reportPrivateUsage]
-    assert len(browser_entries(saved, [], limit=1, archived=True)) == 1
+    assert [entry.id for entry in browser_entries(saved, [], limit=1, archived=True)] == ['newer']

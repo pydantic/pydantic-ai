@@ -1059,7 +1059,7 @@ def test_loading_plugins_offers_nothing_outside_a_session() -> None:
 async def test_served_toolsets_have_no_id_and_loaded_tools_bring_no_instructions() -> None:
     assert _Served[None](serving=list).id is None
     tools = _ToolsOnly[None](FunctionToolset(), loaded=lambda: True)
-    assert await tools.get_instructions(cast(RunContext[None], None)) is None
+    assert await tools.get_instructions(RunContext(deps=None, model=TestModel(), usage=RunUsage())) is None
 
 
 def test_appended_instructions_mark_parts_and_functions_to_append() -> None:
@@ -1079,7 +1079,8 @@ def test_appended_instructions_mark_parts_and_functions_to_append() -> None:
 
 def test_forgetting_a_failed_start_keeps_the_plugin_another_load_shared(tmp_path: Path) -> None:
     process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
-    shared, failed = cast(LoadedPlugin[None], object()), cast(LoadedPlugin[None], object())
+    host = PluginHost[None](name='plugin_loading', console=Console(file=io.StringIO()), settings={})
+    shared, failed = load_plugin(PluginLoadingPlugin, host), load_plugin(PluginLoadingPlugin, host)
     process.register_shared('shared', loaded=shared)
     process.forget_shared('shared', loaded=failed)
     assert process.shared_plugins() == [('shared', shared)]

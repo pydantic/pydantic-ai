@@ -3579,5 +3579,6 @@ async def test_a_sandbox_never_lowered_keeps_operator_trust_beside_one_that_was(
     assert await store.lower(WorkspaceRef(provider='fake', id='other'), 'operator') == 'operator'
 
 
-def test_a_shell_line_runs_locally_while_the_history_names_no_sandbox() -> None:
-    assert _ConversationSandbox(plugin=cast(SandboxPlugin, None)).shell_line_workspace([]) is None
+def test_a_shell_line_runs_locally_while_the_history_names_no_sandbox(tmp_path: Path) -> None:
+    plugin = plugin_of(load(tmp_path))
+    assert _ConversationSandbox(plugin=plugin).shell_line_workspace([]) is None

@@ -4,7 +4,6 @@ import io
 import stat
 from collections.abc import AsyncIterable, AsyncIterator
 from pathlib import Path
-from typing import cast
 
 import anyio
 import pytest
@@ -29,6 +28,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.planning import PlanCreatedEvent, PlanItem, Planning, SqlitePlanStore, TaskStatus
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
@@ -651,5 +651,5 @@ async def test_the_disabled_builtin_adds_no_tools(tmp_path: Path) -> None:
 async def test_a_plan_change_without_a_tool_call_draws_nothing() -> None:
     panels = PlanPanels[None]()
     event = PlanCreatedEvent(item=PlanItem(content='Plan'), tool_call_id=None)
-    await panels._changed(cast(RunContext[None], None), event)  # pyright: ignore[reportPrivateUsage]
+    await panels._changed(RunContext(deps=None, model=TestModel(), usage=RunUsage()), event)  # pyright: ignore[reportPrivateUsage]
     assert panels._panels == {}  # pyright: ignore[reportPrivateUsage]

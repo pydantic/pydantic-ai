@@ -6,34 +6,42 @@ import signal
 import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
-from types import SimpleNamespace
-from typing import ClassVar, cast
+from typing import ClassVar
 
 import anyio
 import pytest
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.history import InMemoryHistory
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 from rich.color import ColorSystem
 from rich.console import Console
 from rich.style import Style
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.ask_user import AskUserAnsweredEvent, AskUserResponse
 from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
     DelegationStartedEvent,
     DelegationTask,
     DelegationTaskEvent,
 )
+from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, SessionEnd, SessionEndReason, TaskProgress
 from pydantic_ai_pax.runtime import memory as runtime_memory
 from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.question_status import QuestionStatus
 from pydantic_ai_pax.runtime.session import resolve_model_name
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
+from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.rendering import theme
@@ -422,7 +430,9 @@ async def test_close_still_closes_plugins_when_saving_an_unsaved_turn_raises(
     assert runtime.tasks not in process.tasks.views
 
 
-async def test_reload_takes_no_arguments_and_plan_approvals_are_built_once(tmp_path: Path) -> None:
+async def test_reload_takes_no_arguments_and_plan_approvals_are_built_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, _ = runtime_over(process, tmp_path / 'project')
     with pytest.raises(ValueError, match='Usage: /reload'):
@@ -430,7 +440,17 @@ async def test_reload_takes_no_arguments_and_plan_approvals_are_built_once(tmp_p
     handler = runtime._plan_approval_handler()  # pyright: ignore[reportPrivateUsage]
     assert runtime._plan_approval_handler() is handler  # pyright: ignore[reportPrivateUsage]
     woken: list[bool] = []
-    runtime.editor = cast(LivePrompt, SimpleNamespace(wake=lambda: woken.append(True)))
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        editor = LivePrompt(
+            console=Console(file=io.StringIO()),
+            commands=Commands(),
+            history=InMemoryHistory(),
+            images=ImageInput(),
+            interrupts=Interrupts(),
+            toolbar=lambda: [('', 'ready')],
+        )
+    monkeypatch.setattr(editor, 'wake', lambda: woken.append(True))
+    runtime.editor = editor
     assert runtime.wake() and woken == [True]
     runtime.editor = None
     # A session saved nowhere forks without a `run_code` REPL to copy.
@@ -439,3 +459,12 @@ async def test_reload_takes_no_arguments_and_plan_approvals_are_built_once(tmp_p
     runtime.session.conversations = process.conversations
     runtime.send_input('/exit')
     assert await runtime.run() == 'exit'
+
+
+async def test_an_answer_to_a_question_not_waited_on_ends_no_wait(tmp_path: Path) -> None:
+    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    status = QuestionStatus[None](session=runtime.live_session)
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run')
+    answered = AskUserAnsweredEvent(request_id='unknown', response=AskUserResponse(cancelled=True))
+    await status._answered(ctx, answered)  # pyright: ignore[reportPrivateUsage]
+    assert status.waits == {}

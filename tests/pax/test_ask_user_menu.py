@@ -6,7 +6,6 @@ import json
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from threading import Event
-from typing import cast
 
 import anyio
 import pytest
@@ -18,7 +17,7 @@ from rich.text import Text
 from termflow.ansi import make_clipboard_copy
 from termflow.live.buffer import REVERSE
 
-from pydantic_ai import Agent, FunctionToolCallEvent, RunContext
+from pydantic_ai import Agent, FunctionToolCallEvent
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.messages import ModelMessage, ModelResponse, PartStartEvent, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -39,9 +38,8 @@ from pydantic_ai_pax.builtin_plugins.ask_user_menu import (
     TerminalAnswerer,
     render_answer,
 )
-from pydantic_ai_pax.plugins import LiveSession, PluginHost, load_plugin
+from pydantic_ai_pax.plugins import PluginHost, load_plugin
 from pydantic_ai_pax.plugins.loader import plugin_summary
-from pydantic_ai_pax.runtime.question_status import QuestionStatus
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallStartedEvent
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key
 from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
@@ -918,10 +916,3 @@ async def test_answer_questions_uses_the_answerers_console_by_default() -> None:
     )
     assert response.answers == (AskUserAnswer(header='Approach', selected=('Patch',)),)
     assert 'How should we do it?' in output.getvalue()
-
-
-async def test_an_answer_to_a_question_not_waited_on_ends_no_wait() -> None:
-    status = QuestionStatus[None](session=cast(LiveSession, None))
-    ctx = cast(RunContext[None], type('Context', (), {'run_id': 'run'})())
-    await status._answered(ctx, AskUserAnsweredEvent(request_id='unknown', response=AskUserResponse(cancelled=True)))  # pyright: ignore[reportPrivateUsage]
-    assert status.waits == {}

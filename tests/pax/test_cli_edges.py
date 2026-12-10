@@ -11,7 +11,6 @@ import threading
 from collections.abc import Coroutine
 from contextlib import closing
 from pathlib import Path
-from typing import cast
 
 import pytest
 
@@ -248,7 +247,7 @@ def test_a_launch_from_main_imports_with_the_collector_off_and_stops_its_splash(
     class Stopped(Exception):
         pass
 
-    class FakeSplash:
+    class StoppedSplash(Splash):
         stopped = False
 
         def stop(self) -> None:
@@ -259,10 +258,10 @@ def test_a_launch_from_main_imports_with_the_collector_off_and_stops_its_splash(
         raise Stopped
 
     monkeypatch.setattr(cli, '_resolve_paths', resolve_paths)
-    splash = FakeSplash()
+    splash = StoppedSplash(enabled=False)
     try:
         with pytest.raises(Stopped):
-            cli._launch(argparse.Namespace(), argparse.ArgumentParser(), cast(Splash, splash))  # pyright: ignore[reportPrivateUsage]
+            cli._launch(argparse.Namespace(), argparse.ArgumentParser(), splash)  # pyright: ignore[reportPrivateUsage]
     finally:
         gc.unfreeze()
     assert splash.stopped
