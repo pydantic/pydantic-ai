@@ -955,6 +955,59 @@ class TestV2ApprovalsAndCancellation:
         assert dyn_statuses == ['in_progress', 'pending', 'in_progress', 'completed']
         assert 'ran' in approve_client.texts()
 
+    async def test_concurrent_turns_on_one_session_are_serialized(self) -> None:
+        first_entered = asyncio.Event()
+        release_first = asyncio.Event()
+        active = 0
+        max_active = 0
+        calls = 0
+
+        async def call_work(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if any(isinstance(p, ToolReturnPart) for p in messages[-1].parts):
+                yield 'done'
+                return
+            yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'w-{len(messages)}')}
+
+        agent = Agent(FunctionModel(stream_function=call_work))
+
+        @agent.tool_plain
+        async def work() -> str:
+            nonlocal active, max_active, calls
+            active += 1
+            max_active = max(max_active, active)
+            calls += 1
+            try:
+                if calls == 1:
+                    first_entered.set()
+                    await asyncio.wait_for(release_first.wait(), timeout=READINESS_WAIT_TIMEOUT)
+                return f'call-{calls}'
+            finally:
+                active -= 1
+
+        adapter = PydanticAIACPv2Agent(agent)
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+
+        r1 = await adapter.prompt(session_id=sid, prompt=[_v2_text('first')])
+        await asyncio.wait_for(first_entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        r2 = await adapter.prompt(session_id=sid, prompt=[_v2_text('second')])
+        assert r1.message_id != r2.message_id
+        # Give the queued turn a chance to overlap if `state.lock` were missing.
+        await asyncio.sleep(0)
+        assert max_active == 1
+        assert calls == 1
+
+        release_first.set()
+        await client.wait_for_idle(count=2)
+        assert calls == 2
+        assert max_active == 1
+        states = [
+            u.state
+            for u in client.updates
+            if isinstance(u, (v2_schema.RunningSessionStateUpdate, v2_schema.IdleSessionStateUpdate))
+        ]
+        assert states == ['running', 'idle', 'running', 'idle']
+
     async def test_cancel_session_and_close_session_and_aclose(self) -> None:
         started = asyncio.Event()
         release = asyncio.Event()
