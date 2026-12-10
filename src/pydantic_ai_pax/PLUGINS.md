@@ -2168,6 +2168,10 @@ closes, idle or from the sidebar, opens again from its saved state on the next t
 you switch with `/new` or `/resume` is followed into its new conversation. A tool
 card that names a workspace has an **Open** button that shows that session in the main pane.
 
+`session_start` and `session_send` track the session's work on the run's `ctx.in_flight` as detached
+work (kind `pax_session_turn`), settled once that session is no longer busy. The run lists it but
+neither waits for nor cancels it; a later run that prompts the same workspace takes it over.
+
 | Tool | Does |
 |---|---|
 | `workspace_list()` | every workspace, and the kinds the model may make |
@@ -2176,7 +2180,7 @@ card that names a workspace has an **Open** button that shows that session in th
 | `session_start(workspace, prompt)` | open its session, starting one in the checkout if it has none, and send `prompt` |
 | `session_send(workspace, text)` | another prompt, queued behind a running turn |
 | `session_read(workspace, last=5)` | in short: whether a turn runs, how the last one ended, what is asked, and the last items, each cut to 600 characters |
-| `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer), the session asks something, or an approval first waits for you |
+| `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer), the session asks something, or an approval first waits for you; also names the other workspaces this run prompted that are still busy |
 | `session_interrupt(workspace)` | stop the running turn |
 | `session_answer(workspace, request, answers=None)` | answer a question request, not an approval (below); no `answers` declines |
 | `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, archived |
