@@ -1,4 +1,4 @@
-"""`/sandbox sprites`: the GitHub token is written into the Sprite, where anything run there can read it.
+"""`/workspace sprites`: the GitHub token is written into the Sprite, where anything run there can read it.
 
 Sprites have no proxy that could sign requests, so `give_github_login` writes the token into the Sprite's home,
 through Sprites' filesystem API, and it goes when the Sprite does. A Sprite keeps its files with no time limit,

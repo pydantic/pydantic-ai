@@ -15,6 +15,33 @@ servers from a configuration file, running a custom agent, and reusing message h
     [`Agent.to_cli()`](#custom-agents), which opens Pax when it is installed, and [`Agent.to_web()`](web.md) are not
     deprecated.
 
+## Moving to Pax {#moving-to-pax}
+
+`clai` and `clai web` will be removed in Pydantic AI v3. Each flag and command, and its Pax equivalent:
+
+| `clai` | Pax |
+|--------|-----|
+| `prompt` | `pax "..."` or `pax -p "..."`; `pax -p -` reads stdin |
+| `-m`, `--model` | `pax -m provider:model`, or `/model` in a session |
+| `-a`, `--agent` | `pax --agent module:variable`, or an [agent spec](agent-spec.md) file |
+| `-t`, `--code-theme` | `/theme` picks a Pax palette (no Pygments themes) |
+| `--no-stream` | Not supported: Pax streams every turn; for scripting, `pax -p` prints only the answer |
+| `--mcp-config` | Not supported: add servers with `/mcp`, or put them in a repository's `.mcp.json` or `.pax/mcp_servers.json` and run `/mcp trust accept`; with `--agent`, add `-x mcp` |
+| `-l`, `--list-models` | Not supported: `/model add` lists each provider's models |
+| `--version` | `pax --version` |
+| `/exit` | `/exit` |
+| `/markdown` | Not supported |
+| `/multiline` | <kbd>Shift</kbd>+<kbd>Enter</kbd> or <kbd>Ctrl</kbd>+<kbd>J</kbd> (not on Windows) inserts a newline |
+| `/cp` | Not supported yet: select the text to copy it |
+| `/usage` | `/usage`, a row per turn and a total |
+| `/usage --json` | Not supported |
+| `clai web -a`, `--agent` | `pax --agent module:variable --web` |
+| `clai web --port` | `pax --web --port PORT` |
+| `clai web -m` | `pax -m provider:model --web` (one model) |
+| `clai web --host` | `/plugins add web pydantic_ai_pax.builtin_plugins.web '{"host": "ADDRESS"}'`: one interface's address, as `0.0.0.0` and `::` are refused. Anyone who reaches it with the token can run commands as you |
+| `clai web -t`, `-i`, repeated `-m`, `--html-source`, `--allowed-host` | Not supported |
+| `Agent.to_cli()` `prog_name`, `message_history`, `model`, `model_settings`, an active `override()` | Not supported: they keep running `clai`, and will be removed with it in v3; use `await pydantic_ai_pax.chat(agent, deps=...)` (`asyncio.run(...)` from sync code) with the model set in Pax |
+
 ## Installation
 
 You can run the `clai` using [`uvx`](https://docs.astral.sh/uv/guides/tools/):

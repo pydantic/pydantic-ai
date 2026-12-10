@@ -24,7 +24,7 @@ a new worktree of that row's repository: a branch name, generated if empty, and 
 empty; it goes in `.worktrees/` as `--worktree` puts it. You can also type any directory's
 absolute path, which it completes as you type, listing each repository with its worktrees shown.
 The header shows where the session works.
-`/workspace DIRECTORY` or `/resume ID` typed in a session moves that session instead, never while a
+`/cd DIRECTORY` or `/resume ID` typed in a session moves that session instead, never while a
 turn, a background `/fork`, or a delegated task runs in it. `pax --web --resume ID` starts in that
 session's directory. A session left idle for an hour, with nothing running or queued and no browser
 watching it (a page watches the last five sessions it showed), closes, except the one Pax started

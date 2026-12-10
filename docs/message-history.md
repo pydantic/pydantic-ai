@@ -1222,6 +1222,8 @@ A `priority` controls when the enqueued content is delivered:
 - `'asap'` (default): delivered at the earliest opportunity — added to the next [`ModelRequest`][pydantic_ai.messages.ModelRequest], or, if the agent would otherwise terminate before another request, used to redirect the run into one more request. Use when the new context should reach the model as soon as possible; this is what other frameworks often call **steering** an in-flight agent.
 - `'when_idle'`: delivered only when the agent would otherwise terminate, after any `'asap'` messages. Use when the agent shouldn't be interrupted but should pick up the new work — a follow-up task — once it's done with what it's doing.
 
+An [output tool](output.md#tool-output) call made while content is queued doesn't end the run: it's refused, and the content goes into the next request, whatever its priority, since the run would otherwise have ended there. See [Output while work or messages are pending](output.md#output-while-work-is-pending).
+
 A pause is never redirected, so queued content can't skip an approval or abandon a provider's job.
 
 When a run pauses for [deferred tools](deferred-tools.md), content still queued is added to the message history after the paused step, so a resumed run sees it. It's reported with an [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] like delivered content, to `@on_event` listeners and the run's event stream, though the step's stream has closed. If you stream nodes yourself with [`iter()`][pydantic_ai.agent.AbstractAgent.iter], read it from the history instead.
