@@ -174,7 +174,9 @@ Each background call is tracked as work of kind `background_tool` in the run's [
 so the run emits an [`InFlightWorkEvent`][pydantic_ai.in_flight.InFlightWorkEvent] when it starts and settles, and a UI can show that the agent is
 still working.
 
-A run waits for its background tools to finish, also when it pauses for deferred tools. A pending call
+A run waits for its background tools to finish, also when it pauses for deferred tools. An output tool call
+made while one runs doesn't end the run: it's [refused](../output.md#output-while-work-is-pending) with a free retry, and the run
+keeps waiting, so a background tool that waits for the run itself to end deadlocks it. A pending call
 counts toward `tool_calls_limit`. At a deferred-tool pause, the results are added to the message history
 after the paused step, in the order the calls were made, so a resumed run sees them, even after a restart.
 A failed tool still ends the run.

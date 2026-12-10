@@ -19,6 +19,7 @@ from pydantic import TypeAdapter, ValidationError
 from pydantic_ai import (
     Agent,
     AgentRunResultEvent,
+    CallToolsNode,
     CancellationToken,
     RequestUsage,
     RunCancelled,
@@ -47,6 +48,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.in_flight import (
+    InFlightOnEnd,
     InFlightRegistry,
     InFlightWork,
     InFlightWorkEvent,
@@ -1964,13 +1966,50 @@ The user wants you to delete X.\
             ('slow-call', 'slow value'),
         ]
 
+    async def test_run_ending_with_text_waits_for_a_live_task_as_drain_work(self) -> None:
+        """A background call is `'drain'` work: a model that ends with text while it runs gets a turn on its result."""
+        release = asyncio.Event()
+        on_end: list[InFlightOnEnd] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _follow_up_seen(messages, 'background value'):
+                return ModelResponse(parts=[TextPart(content='done')])
+            if _ack_seen(messages):
+                return ModelResponse(parts=[TextPart(content='waiting')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='bg', args='{}')])
+
+        release_on_end = Hooks[object]()
+
+        @release_on_end.on.after_node_run
+        async def release_when_model_ends(ctx: RunContext[object], *, node: Any, result: Any) -> Any:
+            # Runs before `BackgroundTools.after_node_run` and the in-flight registry decide whether to wait, so the
+            # task is still live then.
+            if isinstance(result, End):
+                on_end.extend(work.on_end for work in ctx.in_flight.live(kind='background_tool'))
+                release.set()
+            return result
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(), release_on_end])
+
+        @agent.tool_plain(metadata={'background': True})
+        async def bg() -> str:
+            await release.wait()
+            return 'background value'
+
+        result = await asyncio.wait_for(agent.run('go'), READINESS_WAIT_TIMEOUT)
+
+        assert (result.output, on_end) == ('done', ['drain'])
+
     @pytest.mark.parametrize('load_capability', [False, True])
     async def test_capability_load_in_final_step_does_not_skip_waiting_for_live_task(
         self, load_capability: bool
     ) -> None:
-        """A capability load queued in the step that ends the run doesn't count as a message that continues it.
+        """A capability load queued beside a refused output call doesn't count as a message for the model.
 
-        So the run still waits for the live background task and delivers its result, the same as without the load.
+        An output call made while the background task runs is refused for that work alone, not for new messages, and
+        the second refusal in a row holds the next request until the task finishes, the same as without the load.
+        `BackgroundTools` queues the result at the next node boundary, so the held request goes out before it and the
+        third output call is refused for it.
         """
         release = asyncio.Event()
         model_calls = 0
@@ -1989,14 +2028,13 @@ The user wants you to delete X.\
                 )
             return ModelResponse(parts=[ToolCallPart(tool_name='bg', args='{}')])
 
-        release_on_end = Hooks[object]()
+        release_on_hold = Hooks[object]()
 
-        @release_on_end.on.after_node_run
-        async def release_when_run_ends(ctx: RunContext[object], *, node: Any, result: Any) -> Any:
-            # Runs before `BackgroundTools.after_node_run` (after-hooks run in reverse order), so the
-            # task is still live when `BackgroundTools` decides whether to wait for it.
-            run_ended = isinstance(result, End)
-            if run_ended:
+        @release_on_hold.on.after_node_run
+        async def release_when_output_refused_again(ctx: RunContext[object], *, node: Any, result: Any) -> Any:
+            # The step that refuses the output a second time. Runs before the in-flight registry decides whether to
+            # hold the next request, so the task is still live then and the hold waits for it.
+            if isinstance(node, CallToolsNode) and model_calls == 3:
                 release.set()
             return result
 
@@ -2006,7 +2044,7 @@ The user wants you to delete X.\
             end_strategy='exhaustive',
             capabilities=[
                 BackgroundTools(),
-                release_on_end,
+                release_on_hold,
                 Capability(id='refunds', description='Refund tools.', defer_loading=True),
             ],
         )
@@ -2024,7 +2062,21 @@ The user wants you to delete X.\
 
         result = await asyncio.wait_for(agent.run('go'), timeout=5)
 
-        assert (result.output, model_calls) == (2, 3)
+        assert (result.output, model_calls) == (2, 5)
+        refusals = [
+            part.content
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'final_result' and part.outcome != 'success'
+        ]
+        assert refusals == snapshot(
+            [
+                'Output not used as the final result - work this run started is still running. Call `final_result` again with your final result once its result has arrived; meanwhile you can work on something else.',
+                'Output not used as the final result - work this run started is still running. Call `final_result` again with your final result once its result has arrived; meanwhile you can work on something else.',
+                'Output not used as the final result - new messages arrived for you. Call `final_result` again with your final result once you have read what follows.',
+            ]
+        )
 
     async def test_failed_background_tool_cancels_its_sibling(self) -> None:
         slow_started = asyncio.Event()
