@@ -2131,6 +2131,9 @@ async def test_settled_tasks_leave_only_their_records(tmp_path: Path) -> None:
                 for background in (False, True):
                     await delegate(conversation_id, background=background)
             await owner.wait_children(None)
+            # A child can count as finished while its worker is still saving it.
+            await asyncio.gather(*filter(None, (worker() for worker in workers)))
+            # Resuming from `gather` still references the workers until the next yield.
             await asyncio.sleep(0)
             assert_retains_only_records(owner)
 
