@@ -91,6 +91,8 @@ from pydantic_ai.messages import (
     CompactionStartEvent,
     CustomEvent,
     DataCapabilityPart,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     DocumentUrl,
@@ -231,12 +233,12 @@ def test_public_engine_builder_exports() -> None:
 
 
 def test_engine_spec_orchestrator_code_defaults() -> None:
-    """An engine that declares nothing runs container code once, on an ordinary loop.
+    """An engine that declares nothing is assumed to replay container code, on an ordinary loop.
 
     Not a VCR test: these are static declared defaults that involve no provider request for a cassette to cover.
     """
     spec = DurabilityEngineSpec(engine_name='Defaults', durable_unit_noun='unit', durable_container_noun='container')
-    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (False, True)
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
 
 
 def test_unwrap_model_removes_nested_wrappers() -> None:
@@ -1223,6 +1225,11 @@ def test_every_stream_event_and_message_part_round_trips_through_the_json_codec(
         OutputToolResultEvent(part=ToolReturnPart('final_result', 'done', tool_call_id='output')),
         DeferredToolRequestsEvent(requests=DeferredToolRequests(calls=[ToolCallPart('tool', tool_call_id='call')])),
         DeferredToolResultsEvent(results=DeferredToolResults(calls={'call': 'result'})),
+        DeferredToolCallsWaitStartEvent(
+            requests=DeferredToolRequests(calls=[ToolCallPart('tool', tool_call_id='call')]),
+            name='deferred_tool_calls',
+        ),
+        DeferredToolCallsWaitEndEvent(name='deferred_tool_calls', tool_call_ids=['call'], error='timed out'),
         ModelResponseRejectedEvent(
             response=ModelResponse(parts=[TextPart('rejected')]),
             reason=RetryFeedbackPart(content='try again', retry=RetryInfo(cause='model_retry')),

@@ -1,7 +1,7 @@
 """Compaction capabilities: keep an agent's conversation history within the context window.
 
-Each capability lives in its own module; shared utilities (token estimation, the
-`CompactionStrategy` protocol, tool-pair-safe cutoffs, in-place clearing) live in `_shared`.
+Each capability lives in its own module; shared utilities (token estimation, tool-pair-safe
+cutoffs, in-place clearing) live in `_shared`, and what the `compact_history` handlers share in `_handler`.
 """
 
 from pydantic_ai_harness._warn import warn_class_renamed
@@ -15,11 +15,13 @@ from pydantic_ai_harness.compaction._context_window import (
 from pydantic_ai_harness.compaction._deduplicate_file_reads import DeduplicateFileReads
 from pydantic_ai_harness.compaction._events import REPORT_CONTEXT_USAGE_EVENTS, ContextUsageMeasuredEvent
 from pydantic_ai_harness.compaction._fallback_compaction import FallbackCompaction
+from pydantic_ai_harness.compaction._in_context_compaction import InContextCompaction
 from pydantic_ai_harness.compaction._manual import compact_now
 from pydantic_ai_harness.compaction._pinning import PinSource, is_pinned, pin, reinject_pinned
 from pydantic_ai_harness.compaction._prune_tool_results import PruneToolResults
 from pydantic_ai_harness.compaction._receipts import CompactionReceiptPart, TranscriptHandleProvider
 from pydantic_ai_harness.compaction._relevance_compaction import RelevanceCompaction
+from pydantic_ai_harness.compaction._removed import REMOVED_NAMES, removed_name_error
 from pydantic_ai_harness.compaction._report_context_usage import ContextUsage, ReportContextUsage
 from pydantic_ai_harness.compaction._reset_compaction import (
     CurrentStatePart,
@@ -29,8 +31,6 @@ from pydantic_ai_harness.compaction._reset_compaction import (
     default_reset_notice,
 )
 from pydantic_ai_harness.compaction._shared import (
-    CompactionStrategy,
-    SupportsFocus,
     estimate_context_tokens,
     estimate_message_tokens,
     estimate_token_count,
@@ -46,7 +46,6 @@ __all__ = [
     'ClearToolResults',
     'CompactOnRequest',
     'CompactionReceiptPart',
-    'CompactionStrategy',
     'ContextUsage',
     'ContextUsageMeasuredEvent',
     'CurrentStatePart',
@@ -58,12 +57,12 @@ __all__ = [
     'ResetNoticePart',
     'DeduplicateFileReads',
     'FallbackCompaction',
+    'InContextCompaction',
     'LimitWarningPart',
     'PinSource',
     'PruneToolResults',
     'SlidingWindowCompaction',
     'SummarizingCompaction',
-    'SupportsFocus',
     'TieredCompaction',
     'TranscriptHandleProvider',
     'WarnNearLimits',
@@ -92,4 +91,6 @@ def __getattr__(name: str) -> object:
     if renamed is not None:
         warn_class_renamed(name, renamed.__name__, 'pydantic_ai_harness.compaction')
         return renamed
+    if name in REMOVED_NAMES:
+        raise removed_name_error(name, __name__)
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

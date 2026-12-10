@@ -21,7 +21,7 @@ from inline_snapshot import snapshot
 from pydantic_core import ErrorDetails
 
 from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.capabilities import Capability
+from pydantic_ai.capabilities import Capability, CompactionThreshold
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BinaryContent,
@@ -517,7 +517,8 @@ class TestConversationSearch:
             capabilities=[
                 StepPersistence(store=store),
                 ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
-                SlidingWindowCompaction(max_messages=2),
+                CompactionThreshold(tokens=1),
+                SlidingWindowCompaction(keep_messages=2),
             ],
         )
         result = await agent.run('remember the ZEBRA passphrase')
@@ -537,8 +538,8 @@ class TestConversationSearch:
             capabilities=[
                 StepPersistence(store=store),
                 ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
+                CompactionThreshold(tokens=1),
                 SummarizingCompaction(
-                    max_messages=2,
                     keep_messages=1,
                     model=TestModel(custom_output_text='SUMMARY TEXT'),
                 ),
@@ -622,8 +623,8 @@ class TestConversationSearch:
             TestModel(custom_output_text='reply'),
             capabilities=[
                 StepPersistence(store=store),
+                CompactionThreshold(tokens=1),
                 SummarizingCompaction(
-                    max_messages=2,
                     keep_messages=1,
                     model=TestModel(custom_output_text='SUMMARY TEXT'),
                 ),
@@ -1250,6 +1251,22 @@ class TestConfigValidation:
         await _seed_run(store, 'r1', [_user(f'needle entry {i} filler') for i in range(5)])
         with pytest.raises(ValueError, match='max_matches must be non-negative'):
             await _search(SnapshotHistorySource(store), 'needle', max_matches=-1)
+
+    def test_unknown_scope_is_rejected(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        message = re.escape("`scope` must be 'all' or 'conversation', got 'conversaton'.")
+        with pytest.raises(ValueError, match=message):
+            ConversationSearch(source, scope='conversaton')  # pyright: ignore[reportArgumentType]
+        with pytest.raises(ValueError, match=message):
+            ConversationSearchToolset[None](
+                source,
+                tool_id='t',
+                max_matches=10,
+                context_lines=5,
+                bm25_k1=1.5,
+                bm25_b=0.75,
+                scope='conversaton',  # pyright: ignore[reportArgumentType]
+            )
 
 
 def _tool_returns(messages: list[ModelMessage]) -> list[str]:
