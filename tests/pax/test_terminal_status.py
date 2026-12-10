@@ -1,4 +1,8 @@
-"""OSC 7501 terminal status reports are well formed, follow the session's state, and hold no conversation content."""
+"""Terminal status reports (OSC 7501), tab titles (OSC 0), and tab progress (OSC 9;4).
+
+Covers protocol formatting, state transitions, title save/restore and sanitization, terminal-capability
+detection matrices, tmux passthrough, multi-session switching, and keeping conversation content out of reports.
+"""
 
 import base64
 import io
