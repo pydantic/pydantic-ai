@@ -92,7 +92,10 @@ def record_durable_unit(*, executed: bool) -> None:
 
 
 def in_replay_scope() -> bool:
-    """Whether the code runs inside a durable agent run, in a [`replay_scope()`][pydantic_ai.durable_exec.replay_scope]."""
+    """Whether the code runs inside a [`replay_scope()`][pydantic_ai.durable_exec.replay_scope], which engines like Temporal install around a durable agent run.
+
+    Not a general "is this a durable run" check: a DBOS or Prefect run, for one, has no replay scope.
+    """
     return _scope.get() is not None
 
 
