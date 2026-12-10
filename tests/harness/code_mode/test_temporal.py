@@ -314,6 +314,10 @@ storing_code_mode_agent = _code_mode_agent('storing', CodeMode(monty_sandbox=sto
 not_storing_code_mode_agent = _code_mode_agent(
     'not_storing', CodeMode(id='code', monty_sandbox=partial(stored_session_pool, stores=False))
 )
+limited_storing_code_mode_agent = _code_mode_agent(
+    'limited_storing',
+    CodeMode(id='code', monty_sandbox=stored_session_pool, resource_limits={'max_duration_seconds': 5}),
+)
 
 # Runs that keep the workflow-side path although the server stores sessions.
 workflow_side_code_mode_agents = {
@@ -855,6 +859,7 @@ AGENTS = {
     for agent in [
         storing_code_mode_agent,
         not_storing_code_mode_agent,
+        limited_storing_code_mode_agent,
         *workflow_side_code_mode_agents.values(),
         *call_site_agents.values(),
         refusing_code_mode_agent,
@@ -1797,6 +1802,15 @@ async def test_ignored_time_limit_warns_under_temporal_agent(client: Client, wor
                 task_queue=TASK_QUEUE,
                 execution_timeout=timedelta(seconds=30),
             )
+
+
+async def test_time_limit_kept_by_turns_that_run_as_activities_does_not_warn(client: Client, workflow_id: str) -> None:
+    """Turns run in activities, where `max_duration_seconds` applies, so the limit is kept and the run stays silent.
+
+    The suite turns warnings into errors, so a warning that the limit is ignored would fail this test.
+    """
+    assert await _run(client, workflow_id, limited_storing_code_mode_agent) == 'done: 70'
+    assert 'monty_turn' in _activity_types(await _history(client, workflow_id))
 
 
 async def test_remote_turns_refuse_results_too_large_for_one_turn(
