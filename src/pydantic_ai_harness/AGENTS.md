@@ -175,8 +175,9 @@ definitions the Harness durable engines (`absurd`, `aws_lambda`, `azure_durable_
 harness-only PRs run `tests/durable_exec/test_durable_exec_contract_manifest.py`, which fails when
 an engine change leaves it stale: see
 [Core changes that engines depend on](../../pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md#core-changes-that-engines-depend-on).
-A new Harness durable engine needs no `.github/CODEOWNERS` entry: review of the durable runtime and
-its engines goes through per-area review (see "Code owners" in `.github/workflows/AGENTS.md`).
+A new Harness durable engine needs no `.github/CODEOWNERS` entry. Add its directory to the
+`durable-exec` path floor in `.github/scripts/review_areas.py` instead, so a change there always
+gets the `area-review:durable-exec` label (see "Code owners" in `.github/workflows/AGENTS.md`).
 
 ### Workspace and Python versions
 
