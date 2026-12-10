@@ -78,6 +78,12 @@ _FILE_SHAPED: dict[str, JsonValue] = {
     'url': 'https://example.com/chart.png',
     'media_type': 'image/png',
 }
+
+
+def _tool_return_contents(messages: list[ModelMessage]) -> list[object]:
+    return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+
+
 """Tool output that is data shaped like a serialized `ImageUrl`, not a file item."""
 
 
@@ -874,14 +880,11 @@ class TestToolResults:
             capabilities=[AbsurdDurability()],
         )
 
-        def returned(messages: list[ModelMessage]) -> list[object]:
-            return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
-
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
-        [content] = returned(first.all_messages())
-        assert content == [ImageUrl('https://example.com/cat.png'), _FILE_SHAPED]
+        [content] = _tool_return_contents(first.all_messages())
         # A file item never equals a dict, so comparing with the expected list also checks each item's type.
+        assert content == [ImageUrl('https://example.com/cat.png'), _FILE_SHAPED]
         # The record of the file items goes with the result, so it is stored under the reserved key.
         stored = await checkpoints(absurd, ctx.task_id)
         assert stored['files__function_toolset__tools.call_tool:lookup'] == snapshot(
@@ -906,9 +909,8 @@ class TestToolResults:
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('go')
 
-        [replayed] = returned(second.all_messages())
+        [replayed] = _tool_return_contents(second.all_messages())
         assert replayed == content
-        # A file item never equals a dict, so comparing with the expected list also checks each item's type.
         assert calls['calls'] == 1
 
     async def test_file_item_in_dict_with_tool_return_kind_round_trips_through_replay(
@@ -929,17 +931,14 @@ class TestToolResults:
             capabilities=[AbsurdDurability()],
         )
 
-        def returned(messages: list[ModelMessage]) -> list[object]:
-            return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
-
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('go')
 
         expected = {'kind': 'tool-return', 'rows': [ImageUrl('https://example.com/cat.png')]}
-        assert returned(second.all_messages()) == returned(first.all_messages()) == [expected]
-        # A file item never equals a dict, so the equality above also shows the rows are still `ImageUrl`s.
+        replayed = _tool_return_contents(second.all_messages())
+        assert replayed == _tool_return_contents(first.all_messages()) == [expected]
         assert calls['calls'] == 1
 
     async def test_raw_checkpoint_without_file_record_loads_file_shaped_data_as_data(self, absurd: AsyncAbsurd) -> None:
@@ -969,12 +968,8 @@ class TestToolResults:
         async with reenter_running_task(absurd, ctx.task_id):
             result = await agent.run('go')
 
-        def returned(messages: list[ModelMessage]) -> list[object]:
-            return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
-
-        [content] = returned(result.all_messages())
+        [content] = _tool_return_contents(result.all_messages())
         assert content == [_FILE_SHAPED]
-        # A file item never equals a dict, so comparing with the expected list also checks each item's type.
         assert calls['calls'] == 0
 
 
