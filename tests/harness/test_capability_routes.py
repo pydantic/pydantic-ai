@@ -186,10 +186,10 @@ async def _through(
         agent = Agent(script.model, deps_type=type(None), capabilities=[*capabilities, observer])
         protocol: Literal['vercel', 'agui'] = 'vercel' if route == 'vercel_ai' else 'agui'
         first = (await run_through_ui(protocol, agent, 'go')).all_messages()
-        # The client sends the whole conversation back, and the server keeps the history it stored.
-        second = await run_through_ui(protocol, agent, 'next', message_history=first)
-        kept = second.all_messages()
-        # Continuing a history merges adjacent requests, as on any route, so the second prompt can come sooner.
+        # The client sends the whole conversation back, and the server keeps the history it stored, up to the second
+        # prompt's request: one with a compaction ahead of the prompt's is stored as one request with it, and
+        # continuing a history merges adjacent requests, as on any route, so the second prompt can come sooner.
+        kept = (await run_through_ui(protocol, agent, 'next', message_history=first)).all_messages()
         prompt = max(i for i, message in enumerate(kept) if _has_prompt(message))
         return RouteRun(kept[: min(len(first), prompt)], tools_ran(calls, observer))
     if route == 'sub_agent':

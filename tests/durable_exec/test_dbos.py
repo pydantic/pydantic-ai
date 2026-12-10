@@ -9370,6 +9370,8 @@ async def test_dbos_compaction_threshold_decides_the_same_on_recovery(
 ) -> None:
     """`CompactionThreshold` decides in the workflow with the context window the model step recorded.
 
+    It's scoped to the native compaction, so the capability ahead of it is never asked, on recovery too.
+
     The first request has no recorded window, so it measures with the one the model reports and warns once. Its step
     records the window on its response, and the tool call it made reported 880 tokens of a 1000-token window, past the
     default 85%, so the run compacts before its next request. Recovering from the compaction step after the model's
@@ -9401,10 +9403,18 @@ async def test_dbos_compaction_threshold_decides_the_same_on_recovery(
             context_window=1000, supports_compaction_on_demand=True, compaction_instructions='replaces_prompt'
         ),
     )
+
+    class Unasked(AbstractCapability[Any]):
+        async def compact_history(
+            self, ctx: RunContext[Any], request: CompactionRequest
+        ) -> CompactionResult | None:  # pragma: no cover
+            raise AssertionError('the threshold is scoped to the native compaction')
+
+    native = NativeCompaction()
     agent = Agent(
         model,
         name='durability_compaction_threshold',
-        capabilities=[CompactionThreshold(), NativeCompaction(), DBOSDurability()],
+        capabilities=[CompactionThreshold(capability=native), Unasked(), native, DBOSDurability()],
     )
 
     @agent.tool_plain
