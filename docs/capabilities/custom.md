@@ -191,10 +191,10 @@ run's [workspace capability](../workspace.md#why-the-workspace-is-a-separate-cap
 that happens, so the capability works the same on your machine and in a sandbox, and adding it to an app that
 serves many users doesn't give the model a way into the server's files or a way to run code there.
 
-The exceptions are a capability whose job is to provide the workspace, such as
-[`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace], or a `working_dir=` option that adds one, as on
-the harness's `FileSystem` and `Shell`, and the harness's [`CDPBrowser`](../harness/cdp-browser.md), which
-connects to a browser and can launch one on the local machine. New capabilities in Pydantic AI Harness are
+There are three exceptions: a capability whose job is to provide the workspace, such as
+[`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace]; a `working_dir=` option that adds one, as on the
+harness's `FileSystem`, `Shell` and `Coder`; and the harness's [`CDPBrowser`](../harness/cdp-browser.md),
+which connects to a browser and can launch one on the local machine. New capabilities in Pydantic AI Harness are
 reviewed against this rule.
 [Using the workspace in tools](../workspace.md#using-the-workspace-in-tools) lists what `ctx.workspace` can do.
 
