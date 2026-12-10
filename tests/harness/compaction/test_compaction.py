@@ -5838,11 +5838,13 @@ class TestStructuralFeaturesThroughAgent:
         seen: list[list[ModelMessage]] = []
         agent = Agent(
             _recording_model(seen),
-            capabilities=[SlidingWindowCompaction(keep_messages=1, receipts=True)],
+            capabilities=[CompactPastMessages(3), SlidingWindowCompaction(keep_messages=1, receipts=True)],
         )
         history: list[ModelMessage] = [_user('FIRST'), _assistant('b'), _user('c'), _assistant('d')]
         first = await agent.run('one', message_history=history)
         await agent.run('two', message_history=first.all_messages())
+
+        assert any(isinstance(part, CompactionPart) for message in seen[0] for part in message.parts)
 
         # `preserve_first_user_message` defaults on, so the real opening turn -- not the
         # receipt that now sits ahead of it -- is what gets carried forward.
@@ -5901,13 +5903,17 @@ class TestStructuralFeaturesThroughAgent:
         seen: list[list[ModelMessage]] = []
         agent = Agent(
             _recording_model(seen),
-            capabilities=[SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False)],
+            capabilities=[
+                CompactPastMessages(3),
+                SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False),
+            ],
         )
         history: list[ModelMessage] = [_pinned_msg('DURABLE STATE'), _user('a'), _assistant('b'), _user('c')]
         await agent.run('go', message_history=history)
 
         sent = seen[0]
-        assert len(sent) < len(history) + 1
+        assert any(isinstance(part, CompactionPart) for message in sent for part in message.parts)
+        assert len(sent) < len(history)
         assert [
             _part_text(part)
             for message in sent
@@ -6138,17 +6144,19 @@ class TestStructuralFeaturesThroughAgent:
         agent = Agent(
             _recording_model(seen),
             capabilities=[
+                CompactPastMessages(3),
                 SummarizingCompaction(
                     model=_recording_summarizer(prompts),
                     keep_messages=2,
                     keep_user_messages=True,
                     receipts=True,
-                )
+                ),
             ],
         )
         await agent.run('go', message_history=[_user('a'), _assistant('b'), _user('c'), _assistant('d')])
 
         sent = seen[0]
+        assert prompts, 'the summarizer ran'
         # The compacted history did contain several request-shaped pieces to begin with.
         assert len(_user_texts(sent)) > 1
         assert not any(
