@@ -51,6 +51,7 @@ from pydantic_ai import (
     ToolApproved,
     ToolCallPart,
     ToolDenied,
+    ToolReturn,
     UserPromptPart,
 )
 from pydantic_ai._instrumentation import (
@@ -84,6 +85,7 @@ from pydantic_ai.messages import (
     OperatorSource,
     OperatorText,
     ToolResultSource,
+    ToolReturnPart,
     UploadedFile,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -152,6 +154,9 @@ SECRETS = {
     'deps': 'SENTINEL-deps',
     'validation_context': 'SENTINEL-validation-context',
     'compact': 'SENTINEL-compact-focus',
+    'tool_return_metadata': 'SENTINEL-metadata-note',
+    'nested_tool_return': 'SENTINEL-nested-tool-return',
+    'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
 }
 
 
@@ -1064,6 +1069,8 @@ async def test_no_content_reaches_telemetry_from_deferred_tool_results(include_c
                 'denied': ToolDenied(SECRETS['denial_message']),
             },
             calls={'external': SECRETS['external_tool_result']},
+            # Identity, exported by design: `tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.
+            answered_by={'approved': 'approver-7', 'denied': 'approver-7'},
         ),
     )
     assert result.output == 'done'
@@ -1120,6 +1127,40 @@ async def test_no_content_reaches_telemetry_from_capability_parts(include_conten
     assert SECRETS['capability_instruction'] in str(received) and SECRETS['capability_data'] in str(received)
 
     check(exporter, include_content, {'user_prompt', 'capability_instruction', 'capability_data', 'model_text'})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_tool_returns_metadata(include_content: bool) -> None:
+    """A `ToolReturn`'s metadata, and a tool return part nested in it, as `CodeMode` keeps its nested calls' parts."""
+    settings, exporter = redacted_setup(include_content)
+
+    def call_tool(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('run_nested', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_tool), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool_plain
+    def run_nested() -> ToolReturn:
+        nested = ToolReturnPart(
+            'draw',
+            SECRETS['nested_tool_return'],
+            tool_call_id='nested',
+            metadata={'note': SECRETS['nested_tool_return_metadata']},
+        )
+        return ToolReturn(
+            return_value=SECRETS['tool_return'],
+            metadata={'tool_returns': {'nested': nested}, 'note': SECRETS['tool_return_metadata']},
+        )
+
+    await agent.run(SECRETS['user_prompt'])
+
+    check(
+        exporter,
+        include_content,
+        {'user_prompt', 'tool_return', 'tool_return_metadata', 'nested_tool_return', 'nested_tool_return_metadata'},
+    )
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -1624,6 +1665,7 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ),
     ('run', 'tool_timeout'): NotContent('Seconds.'),
     ('run', 'max_concurrency'): NotContent('A concurrency limit.'),
+    ('run', 'max_tool_concurrency'): NotContent('A tool-call concurrency limit.'),
     ('run', 'capabilities'): Swept(
         channels=('capability_instruction', 'capability_data', 'capability_description'),
         reason='In `test_no_content_reaches_telemetry_from_capability_parts` and '
@@ -1640,7 +1682,9 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ),
     ('run', 'deferred_tool_results'): Swept(
         channels=('approval_override_args', 'denial_message', 'external_tool_result'),
-        reason='In `test_no_content_reaches_telemetry_from_deferred_tool_results`.',
+        reason='In `test_no_content_reaches_telemetry_from_deferred_tool_results`. Its `answered_by` is exported by '
+        "design as the approved call's `pydantic_ai.approval.answered_by`, per "
+        '`tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.',
     ),
     ('run', 'conversation_id'): ExportedByDesign(
         "The run span's `gen_ai.conversation.id`, per `docs/message-history.md`."

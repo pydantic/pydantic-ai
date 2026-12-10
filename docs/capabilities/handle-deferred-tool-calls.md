@@ -81,7 +81,7 @@ print(result.output)
 #> I've refunded $50 for order 1234.
 ```
 
-`answered_by` is reported in the run's [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent]. Pydantic AI does not check it.
+`answered_by` is reported in the run's [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent], and recorded as given, whatever `include_content` is set to, as the `pydantic_ai.approval.answered_by` attribute of the `execute_tool` span of each approved call. A denied call doesn't execute, so it has no span. If your app treats its user IDs as sensitive, pass an opaque ID. Pydantic AI does not check it.
 
 To have a durable engine record the policy's answer, so a replay reuses it instead of deciding again, give the handler a `token` parameter: `def refund_policy(ctx, requests, token)`. It still answers in place.
 
@@ -363,7 +363,7 @@ Answer with [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults], or r
     - a [`ToolApproved`][pydantic_ai.tools.ToolApproved] with `override_args` to run the tool with instead of the model's arguments.
 - An external call's result or a question's answer is any JSON value the model is shown, or a [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] (`"kind": "tool-failed"`) or [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] (`"kind": "model-retry"`).
 - `metadata` reaches the tool as [`RunContext.tool_call_metadata`][pydantic_ai.tools.RunContext.tool_call_metadata].
-- `answered_by` says who answered each call, and is reported in the run's `DeferredToolResultsEvent`.
+- `answered_by` says who answered each call, and is reported in the run's `DeferredToolResultsEvent` and on the `execute_tool` span of an approved call.
 
 Whoever can resolve the token decides the calls. That includes their arguments, through `override_args`, the `metadata` tools read, and the `answered_by` the run reports. So a tool must not treat `metadata` or `answered_by` as proof of who approved. Pydantic AI checks only the answer's shape and that it names pending calls. In process and on AWS Lambda, treat the token as a bearer credential. On Temporal, the token is in the workflow history, so the boundary is permission to signal the workflow; see [Waiting for approvals and answers](../durable_execution/temporal.md#waiting-for-approvals-and-answers). On DBOS, the token is in the workflow's recorded steps, so the boundary is access to the application's system database, through which anyone can send the workflow a message; see [Waiting for approvals and answers](../durable_execution/dbos.md#waiting-for-approvals-and-answers). Either way, authorize the approver in the code that resolves it.
 
@@ -400,7 +400,7 @@ Several deferred tool call handlers can share an agent. Each gets the calls the 
 
 `HandleDeferredToolCalls` emits no telemetry of its own. The run's [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] and [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] mark the handler in the event stream, and a durable engine's execution history shows a wait.
 
-[`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] ends the run on a call to a tool declared with `requires_approval=True` or as external without running deferred tool call handlers ([#12686](https://github.com/pydantic/pydantic-ai/issues/12686)). For those tools, use [`run()`][pydantic_ai.agent.AbstractAgent.run], [`iter()`][pydantic_ai.agent.AbstractAgent.iter] or [`run_stream_events()`][pydantic_ai.agent.AbstractAgent.run_stream_events].
+[`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] also gives the handlers a call to a tool declared with `requires_approval=True` or as external before ending the run on it, unless the model streamed text before the call: the run then ends on the unresolved [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests], or raises a `UserError` if `DeferredToolRequests` isn't in the agent's `output_type`.
 
 See [Resolving deferred calls with a handler](../deferred-tools.md#resolving-deferred-calls-with-a-handler) for how this fits into the wider deferred-tools flow.
 

@@ -27,13 +27,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Text
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai_harness import BackgroundTools
-from tests.capability_cases import (
-    SCENARIO_SUPPORT,
-    SCENARIOS,
-    Engine,
-    Scenario,
-    Support,
-)
+from tests.capability_cases import SCENARIO_SUPPORT, SCENARIOS, Engine, Scenario, Support
 from tests.harness._temporal import ignore_source_reads_left_open
 
 from ...conftest import try_import

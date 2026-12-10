@@ -119,13 +119,13 @@ def test_untested_cells_are_pinned() -> None:
     )
     assert dict(untested) == snapshot(
         {
-            'prefect': 55,
-            'aws_lambda': 55,
-            'absurd': 55,
-            'pgtask': 55,
-            'azure_durable_task': 55,
-            'render': 55,
-            'hatchet': 55,
+            'prefect': 56,
+            'aws_lambda': 56,
+            'absurd': 56,
+            'pgtask': 56,
+            'azure_durable_task': 56,
+            'render': 56,
+            'hatchet': 56,
         }
     )
 

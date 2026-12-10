@@ -43,6 +43,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition, ToolSelector
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness import (
+    AdaptiveReasoning,
     Advisor,
     AnnounceCurrentTime,
     AnnounceWorkingDirectory,
@@ -63,8 +64,10 @@ from pydantic_ai_harness import (
     DynamicOutput,
     FallbackCompaction,
     FileSystem,
+    FirecrawlSearch,
     Goal,
     Grain,
+    InContextCompaction,
     InputGuardrail,
     KeenableSearch,
     LabelCrossModelHistory,
@@ -156,6 +159,7 @@ from ..function_model_prefix import COMPACTION_REWRITES_HISTORY
 from ._counting_clients import (
     ExaAgentRuns,
     ExaClient,
+    FirecrawlClient,
     KeenableClient,
     YouClient,
     counting_aws_cli,
@@ -434,6 +438,10 @@ def _check_summarizing(merged: SummarizingCompaction[None]) -> None:
     assert merged.keep_messages == 7
 
 
+def _check_in_context(merged: InContextCompaction[None]) -> None:
+    assert merged.max_quotes == 5
+
+
 def _check_relevance(merged: RelevanceCompaction[None]) -> None:
     assert merged.keep_tokens == 7
 
@@ -467,6 +475,10 @@ def _check_tool_output_limits(merged: ToolOutputLimits[None]) -> None:
 
 def _check_tool_bridge(merged: ToolBridge[None]) -> None:
     assert merged.max_results == 5
+
+
+def _check_adaptive_reasoning(merged: AdaptiveReasoning[None]) -> None:
+    assert (merged.deliberate, merged.routine) == ('high', 'low')
 
 
 def _check_advisor(merged: Advisor[None]) -> None:
@@ -744,6 +756,13 @@ CASES: dict[str, CapabilityCase] = {
         ),
         build=lambda _: SummarizingCompaction(TestModel(), max_messages=6, keep_messages=2),
     ),
+    'InContextCompaction': CapabilityCase(
+        Combines(
+            'two would each make a record request, the second compacting the first record',
+            lambda: (InContextCompaction[None](max_quotes=3), InContextCompaction[None](max_quotes=5)),
+            _check_in_context,
+        ),
+    ),
     'ComputerUse': CapabilityCase(
         Combines(
             'an agent has one display: the later configuration wins',
@@ -835,6 +854,13 @@ CASES: dict[str, CapabilityCase] = {
                 SubAgents[None](agents=[SubAgent(Agent(TestModel(), name='beta'))]),
             ),
             _check_sub_agents,
+        )
+    ),
+    'AdaptiveReasoning': CapabilityCase(
+        Combines(
+            'one effort policy per agent; each sets the same `thinking` setting',
+            lambda: (AdaptiveReasoning[None](deliberate='xhigh'), AdaptiveReasoning[None](routine='low')),
+            _check_adaptive_reasoning,
         )
     ),
     'Advisor': CapabilityCase(
@@ -937,6 +963,9 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('one per skill, with the skill name as its id; `Skills` rejects two with one name')
     ),
     'RequireWorkspace': CapabilityCase(Anonymous('the same run-start check; two check the same thing twice')),
+    'WorkingDirWorkspace': CapabilityCase(
+        Anonymous('one per capability given `working_dir`; the same directory is shared, another fails the run')
+    ),
     '_BoundToolOutputs': CapabilityCase(Anonymous('Coder-local truncation composes with standalone output policies')),
     '_CoderGuidance': CapabilityCase(
         Rejected(
@@ -996,6 +1025,7 @@ CASES: dict[str, CapabilityCase] = {
     'SpritesSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='sprites'),
     'DaytonaSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='daytona'),
     'BoxdSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxd'),
+    'BedrockAgentCoreSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boto3'),
     'SmolSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='smol'),
     'BoxLiteSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxlite'),
     'BubblewrappedWorkspace': CapabilityCase(
@@ -1026,6 +1056,9 @@ CASES: dict[str, CapabilityCase] = {
     '_WorkerLink': CapabilityCase(Anonymous('`SubAgentWorker` attaches one to each task run it serves')),
     '_ForwardingWorkerLink': CapabilityCase(
         Anonymous('`SubAgentWorker` attaches one to each task run that forwards its events')
+    ),
+    '_CompleteSummary': CapabilityCase(
+        Anonymous('`SummarizingCompaction` adds one to each summary run; a second rejects the same truncated summary')
     ),
     'ClearToolResults': CapabilityCase(
         Anonymous('several form an escalation ladder, like `TieredCompaction` tiers'),
@@ -1750,10 +1783,25 @@ CASES: dict[str, CapabilityCase] = {
             ),
         ),
     ),
+    'FirecrawlSearch': CapabilityCase(
+        Narrows(
+            'one Firecrawl search configuration per id, and its domain lists are an access boundary',
+            lambda cls: (cls(include_domains=['a.dev']), cls(include_domains=['b.dev'])),
+        ),
+        calls=Calls(
+            (('web_search', {'query': 'q'}), ('get_page', {'url': 'https://a.dev'})),
+            lambda _: FirecrawlSearch(client=FirecrawlClient()),
+            durable_steps=DurableSteps(
+                dbos=('capability__firecrawl_search.web_search', 'capability__firecrawl_search.get_page'),
+                temporal=('toolset__firecrawl_search__call_tool',) * 2,
+                requests=('firecrawl.search', 'firecrawl.scrape'),
+            ),
+        ),
+    ),
     'KeenableSearch': CapabilityCase(
         Narrows(
             'one Keenable search configuration per id; two that differ need their own ids and PrefixTools',
-            lambda cls: (cls(), cls(num_results=3)),
+            lambda cls: (cls(), cls(max_results=3)),
         ),
         calls=Calls(
             (('web_search', {'query': 'q'}), ('get_page', {'url': 'https://a.dev'})),
