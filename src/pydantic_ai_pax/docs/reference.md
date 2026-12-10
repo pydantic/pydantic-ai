@@ -3012,8 +3012,8 @@ Deleting a conversation deletes its log while `compaction` is on, whatever its s
 results, so the folder is owner-only. `/compact` resets too, whatever the threshold; words after it are ignored,
 since there is no summary to focus. `protected_tokens`, `summarization_model`, `background_compaction` and
 `run.decision_model` don't apply to `reset`. A Pax build without `reset` ignores a saved `reset` and summarizes.
-The search of saved steps [below](#searching-what-compaction-dropped) doesn't depend on the strategy: with `reset`
-it still finds the messages a reset cleared, beside the work log's tool calls.
+The search of saved steps [below](#searching-what-compaction-dropped) is available with `reset` too, and still finds
+the messages a reset cleared, beside the work log's tool calls.
 
 #### Searching what compaction dropped
 
