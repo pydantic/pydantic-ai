@@ -168,6 +168,7 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 
 - `kernel_name`: the Jupyter kernelspec to launch, for code that should run in a different Python environment. It must be an IPython kernel.
 - `cwd`: the kernel's working directory; unset, it inherits the agent process's.
+- `env`: environment variables for the kernel process; unset, it inherits the agent process's.
 - `startup_timeout`: seconds to wait for a new kernel to answer (default 60).
 
 ## What carries over from Code Mode
@@ -186,5 +187,5 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 ## API
 
 - `IPythonCodeMode(tools='all', max_retries=3, *, max_tool_calls=100, timeout=60.0, kernel=None)`: the capability.
-- `IPythonKernel(kernel_name='python3', *, cwd=None, startup_timeout=60.0)`: a kernel to keep across runs, from `pydantic_ai_harness.ipython_code_mode`, with `start()`, `restart()`, and `shutdown()`.
+- `IPythonKernel(kernel_name='python3', *, cwd=None, env=None, startup_timeout=60.0)`: a kernel to keep across runs, from `pydantic_ai_harness.ipython_code_mode`, with `start()`, `restart()`, and `shutdown()`.
 - `IPythonCodeModeToolset`: the toolset the capability installs, for use without the capability.

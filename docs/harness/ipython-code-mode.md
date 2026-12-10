@@ -167,6 +167,7 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 
 - `kernel_name`: the Jupyter kernelspec to launch, for code that should run in a different Python environment. It must be an IPython kernel.
 - `cwd`: the kernel's working directory; unset, it inherits the agent process's.
+- `env`: environment variables for the kernel process; unset, it inherits the agent process's.
 - `startup_timeout`: seconds to wait for a new kernel to answer (default 60).
 
 ## What carries over from Code Mode

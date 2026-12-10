@@ -25,6 +25,7 @@ from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.code_mode import FOLD_INTO_CODE_MODE
 from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode, IPythonCodeModeToolset, IPythonKernel
 from pydantic_ai_harness.permissions import PermissionMode, Permissions
+from pydantic_ai_pax.runtime.session import command_env
 from pydantic_ai_pax.runtime.speculative_mode import (
     FOLDED_CODE_TOOLS,
     HOST_GUARDED_TOOLS,
@@ -179,7 +180,7 @@ class SessionIPythonKernel:
         if self._kernel is not None and (self._conversation_id != conversation_id or self._cwd != cwd):
             await self.close()
         if self._kernel is None:
-            self._kernel = IPythonKernel(cwd=cwd)
+            self._kernel = IPythonKernel(cwd=cwd, env=command_env())
             self._conversation_id = conversation_id
             self._cwd = cwd
             self._prior_call_ids = _run_code_call_ids(ctx.messages)
@@ -255,7 +256,7 @@ class _SessionIPythonToolset(WrapperToolset[AgentDepsT]):
         shared = (
             await self.session_kernel.kernel_for(ctx, cwd=cwd) if self.session_kernel is not None else toolset.kernel
         )
-        owned = IPythonKernel(cwd=cwd) if shared is None and cwd is not None else None
+        owned = IPythonKernel(cwd=cwd, env=command_env()) if shared is None else None
         prepared = await replace(toolset, kernel=owned or shared).for_run(ctx)
         return _RunIPythonToolset(
             prepared,

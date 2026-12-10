@@ -762,33 +762,65 @@ class TestIPythonCodeModeBehavior:
 
 @requires_ipython
 @pytest.mark.subprocess(
-    reason='launches dedicated ipykernel subprocesses to verify kernel process PID, workspace cwd, and shutdown'
+    reason='launches dedicated ipykernel subprocesses to verify kernel process PID, workspace cwd, env, and shutdown'
 )
 class TestIPythonKernelLifecycle:
-    async def test_session_kernel_process_cwd_persistence_and_shutdown(self, tmp_path: Path) -> None:
+    async def test_session_kernel_process_cwd_persistence_and_shutdown(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('OPENAI_API_KEY', 'sk-test-secret')
+        monkeypatch.setenv('PAX_IPYTHON_ENV_KEEP', 'kept-value')
         script = _ScriptedRunner(
             {
-                'first': ['import os\nmarker = 99\n(os.getpid(), os.getcwd())'],
-                'first-followup': ['import os\n(marker, os.getpid())'],
+                'first': [
+                    'import os\nmarker = 99\n'
+                    '(os.getpid(), os.getcwd(), os.environ.get("OPENAI_API_KEY"), os.environ.get("PAX_IPYTHON_ENV_KEEP"))'
+                ],
+                'first-followup': [
+                    'import os\n(marker, os.getpid())',
+                    (
+                        'run_code',
+                        {
+                            'code': (
+                                'import os\n'
+                                '("marker" in globals(), os.getpid(), '
+                                'os.environ.get("OPENAI_API_KEY"), os.environ.get("PAX_IPYTHON_ENV_KEEP"))'
+                            ),
+                            'restart': True,
+                        },
+                    ),
+                ],
                 'second': ['import os\n("marker" in globals(), os.getpid())'],
             }
         )
         shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
         try:
             await shell.run_turn(TurnStart(text='first'), headless=True)
-            first_pid, first_cwd = TypeAdapter(tuple[int, str]).validate_python(script.results[0])
+            first_pid, first_cwd, first_key, first_kept = TypeAdapter(
+                tuple[int, str, str | None, str | None]
+            ).validate_python(script.results[0])
             assert first_cwd == str(tmp_path.resolve())
+            assert first_key is None
+            assert first_kept == 'kept-value'
 
             await shell.run_turn(TurnStart(text='first-followup'), headless=True)
             assert script.results[1] == [99, first_pid]
-
-            await shell.commands.execute_async('/new')
+            after_restart_marker, restarted_pid, restarted_key, restarted_kept = TypeAdapter(
+                tuple[bool, int, str | None, str | None]
+            ).validate_python(script.results[2])
+            assert after_restart_marker is False
+            assert restarted_pid != first_pid
+            assert restarted_key is None
+            assert restarted_kept == 'kept-value'
             _assert_process_gone(first_pid)
 
+            await shell.commands.execute_async('/new')
+            _assert_process_gone(restarted_pid)
+
             await shell.run_turn(TurnStart(text='second'), headless=True)
-            marker_present, second_pid = TypeAdapter(tuple[bool, int]).validate_python(script.results[2])
+            marker_present, second_pid = TypeAdapter(tuple[bool, int]).validate_python(script.results[3])
             assert marker_present is False
-            assert second_pid != first_pid
+            assert second_pid != restarted_pid
         finally:
             await shell.close('exit')
         _assert_process_gone(second_pid)
@@ -796,6 +828,8 @@ class TestIPythonKernelLifecycle:
     async def test_subagent_or_fork_per_run_kernel_uses_workspace_cwd_and_shuts_down(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setenv('OPENAI_API_KEY', 'sk-test-secret')
+        monkeypatch.setenv('PAX_IPYTHON_ENV_KEEP', 'kept-value')
         process_dir = tmp_path / 'process-cwd'
         workspace = tmp_path / 'session-workspace'
         process_dir.mkdir()
@@ -809,7 +843,7 @@ class TestIPythonKernelLifecycle:
                     'import os\n'
                     'text = open("input.txt").read()\n'
                     'open("output.txt", "w").write(text + ":ok")\n'
-                    '(text, os.getpid(), os.getcwd())'
+                    '(text, os.getpid(), os.getcwd(), os.environ.get("OPENAI_API_KEY"), os.environ.get("PAX_IPYTHON_ENV_KEEP"))'
                 ]
             }
         )
@@ -820,9 +854,13 @@ class TestIPythonKernelLifecycle:
                 caps = [*shell.session.plugins, LocalWorkspace(workspace)]
                 # Different conversation_id models a delegated sub-agent or background fork.
                 await shell.agent.run('child', conversation_id='subagent-or-fork', capabilities=caps)
-            text, child_pid, child_cwd = TypeAdapter(tuple[str, int, str]).validate_python(script.results[0])
+            text, child_pid, child_cwd, child_key, child_kept = TypeAdapter(
+                tuple[str, int, str, str | None, str | None]
+            ).validate_python(script.results[0])
             assert text == 'from-workspace'
             assert child_cwd == str(workspace.resolve())
+            assert child_key is None
+            assert child_kept == 'kept-value'
             assert (workspace / 'output.txt').read_text() == 'from-workspace:ok'
             assert not (process_dir / 'output.txt').exists()
             assert 'within this run' in script.instructions[0]

@@ -398,7 +398,7 @@ def wrapped_shell_line_workspace(
     if (own := _promotable(configured, folder, run_level)) is not None:
         local: WorkspaceBackend = LocalWorkspaceBackend(own.working_dir, env=own.env)
     elif attaches and not supplies_workspace(configured, include_dynamic=False, messages=messages):
-        local = LocalWorkspaceBackend(directory, env=_command_env())
+        local = LocalWorkspaceBackend(directory, env=command_env())
     else:
         return None
     place = wrapping[0].local_shell_line_workspace(local)
@@ -711,7 +711,7 @@ def agent_capabilities(agent: AbstractAgent[DepsT, OutputT]) -> list[AgentCapabi
         return None
 
 
-def _command_env() -> dict[str, str]:
+def command_env() -> dict[str, str]:
     """The environment clai's commands get: this process's, minus LLM API keys.
 
     clai is a local coding CLI, so the model's commands see the user's shell environment the way
@@ -879,10 +879,10 @@ def local_workspace(
     if supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
         fallback = wrapped(
-            fallback_type(directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority)
+            fallback_type(directory, env=command_env(), id=None, authority=authority, path_authority=path_authority)
         )
         return DynamicCapability[DepsT](lambda ctx: fallback)
-    return wrapped(local(directory, env=_command_env(), authority=authority, path_authority=path_authority))
+    return wrapped(local(directory, env=command_env(), authority=authority, path_authority=path_authority))
 
 
 def agent_workspace(
