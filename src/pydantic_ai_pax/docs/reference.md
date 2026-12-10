@@ -58,7 +58,9 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/diffs [all\|uncommitted\|since-review]` | Browse Git diffs with persistent review checkpoints (`Ctrl+A`) and line-anchored notes (`Ctrl+N`) that go into the prompt draft |
 | `/timers [cancel <id\|all>]` | List or cancel scheduled wake-up timers for the current conversation (cancelled automatically on `/clear`, `/new`, `/resume`, or conversation delete) |
 | `/commit [MESSAGE]` | Commit every change in the session's directory; the model drafts the message when none is given |
-| `/sandbox [local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|bubblewrap [on\|off]\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/sandbox local` asks which engine, and no argument says where this one runs. See [Sandboxes](#sandboxes-sandbox). `bubblewrap` instead wraps every conversation's commands in bubblewrap on Linux, in place; see [Bubblewrap](#bubblewrap-sandbox-bubblewrap) |
+| `/workspace [local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|bubblewrap [on\|off]\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/workspace local` asks which engine, and no argument says where this one runs. See [Sandboxes](#sandboxes-workspace). `bubblewrap` instead wraps every conversation's commands in bubblewrap on Linux, in place; see [Bubblewrap](#bubblewrap-workspace-bubblewrap) |
+| `/sandbox ...` | Deprecated alias of `/workspace` |
+| `/cd [DIR]` | Under `pax --web`, start a new session in DIR, an absolute path; bare, show where this one works |
 | `/computer-use [on\|off]` | Let the model see and control the sandbox's desktop. See [Computer use](#computer-use-computer-use) |
 | `/push [confirm]` | `git push -u origin BRANCH`; `confirm` is needed on the default branch |
 | `/pr [confirm\|TITLE]` | Show a pull request the model drafts; `confirm`, or a `TITLE` of your own, pushes the branch and opens it with `gh` |
@@ -66,7 +68,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/reload` | Reload Pax's own code without restarting |
 | `/exit` | Quit, listing queued input and unread steering, which are not saved; see [Saved sessions](#saved-sessions-and-resume) for the resume command it prints |
 | `/SKILL-NAME [ARGS]` | Send an Agent Skill as your next prompt |
-| `!COMMAND` | Run a shell command, in the sandbox in a `/sandbox` conversation; the command and output are saved for the next prompt |
+| `!COMMAND` | Run a shell command, in the sandbox in a `/workspace` conversation; the command and output are saved for the next prompt |
 | `!!COMMAND` | Give an interactive program the whole terminal, on this machine only; only its exit status is saved |
 
 Plugins add their own commands, such as `/notion login` or `/google_workspace`. `/help` lists them.
@@ -298,10 +300,10 @@ A changed file is named on every request until the agent reads it again; a delet
 one is named once. Nothing is added while no recorded file changed. The notice is
 sent with its own request only, at its end, so the history before it stays in the
 prompt cache. Files the agent read with `shell`, or with `pathlib` inside `run_code`,
-are not recorded. In a [sandbox](#sandboxes-sandbox), the files checked are the
+are not recorded. In a [sandbox](#sandboxes-workspace), the files checked are the
 sandbox's, and each check reads every recorded file there, a few round trips per
 file. In an untrusted local folder, the notice reaches the model as the folder's data,
-not as your instructions; a `/sandbox` conversation does not take the folder trust
+not as your instructions; a `/workspace` conversation does not take the folder trust
 decision yet (see [Folder trust](#folder-trust)), so notices there carry operator
 authority. Records are kept in memory while Pax runs, so restarting
 Pax or reloading `coder` starts without them. The setting is tagged
@@ -334,8 +336,8 @@ a sandbox, and it does not approve anything else in the folder. Project settings
 
 `/trust` shows the decision and what it covers; `/trust yes` and `/trust no` change it. A change
 applies from the next prompt. What the model has already read stays in the conversation, so
-`/clear` starts a new one when you want a clean break. A `/sandbox` conversation that has run a turn never
-takes a higher trust than it had, so `/trust yes` reaches only a new `/sandbox`. The status row shows `trusted`, or
+`/clear` starts a new one when you want a clean break. A `/workspace` conversation that has run a turn never
+takes a higher trust than it had, so `/trust yes` reaches only a new `/workspace`. The status row shows `trusted`, or
 `untrusted` in the warning colour, beside the `workspace` directory.
 
 Where the decision is kept:
@@ -356,15 +358,16 @@ Where the decision is kept:
 
 With your own agent (`pax -a`), Pax asks only about a folder it picked:
 
-- When the agent brings no workspace, Pax gives it none and does not ask; `!` lines and `/sandbox` copies
+- When the agent brings no workspace, Pax gives it none and does not ask; `!` lines and `/workspace` copies
   still follow your saved decision for the launch directory.
 - When the agent's `LocalWorkspace` works in the launch directory (`LocalWorkspace('.')`), or its root goes
   through a link that leads into the launch directory, and it leaves its `authority` alone, Pax asks. Your
-  answer doesn't change that workspace's authority yet; set `authority=` on it to lower what its files may say.
+  answer sets that workspace's authority, as it does for the workspace Pax attaches itself (see
+  [Your own agent](#your-own-agent)).
 - A `LocalWorkspace` with any other root named directly, such as `LocalWorkspace(ROOT)`, is a folder your
   agent's code chose. Pax does not ask and shows no `trusted` or `untrusted` marker. The workspace keeps the
   `authority` it declares, `'operator'` by default, exactly as it does outside Pax, and your saved decision for the
-  launch directory never lowers it. What Pax copies from the launch directory, such as a `/sandbox` copy or a `!`
+  launch directory never lowers it. What Pax copies from the launch directory, such as a `/workspace` copy or a `!`
   line's workspace, still follows that saved decision, untrusted when you never made one; `/trust yes` or
   `/trust no` changes it.
 - A `LocalWorkspace` on the launch directory with a lower `authority`, such as `'none'`, is also your agent's
@@ -378,7 +381,7 @@ To be asked about the folder, use `LocalWorkspace('.')`; to lower what a workspa
 `pax -p`, `pax --web`, and sessions the web UI opens never ask: they use the decision you made
 before, and a folder you never decided about stays untrusted. `pax -p` says so on stderr and
 `pax --web` in its terminal. `/trust yes` in the web UI trusts the folder of that session. A
-session that moves to another folder (`/workspace`, or `/resume` of a session saved in another
+session that moves to another folder (`/cd`, or `/resume` of a session saved in another
 folder) takes that folder's decision.
 
 Which capabilities change their output for an untrusted folder depends on their support for
@@ -389,7 +392,7 @@ works in a subfolder. Agent Skills, your own skill
 folders included, stay out of the skill catalog: the model lists them with `list_skills` and
 reads one with `load_skill`, as tool output. The read-only Review specialist keeps the authority
 for the directory it is sent to. Agent folders do not check it yet, and load as before in both
-cases. A `/sandbox` conversation works in the sandbox's own workspace, which does not take the
+cases. A `/workspace` conversation works in the sandbox's own workspace, which does not take the
 decision yet.
 
 ### Code in a trusted folder that is not yours
@@ -636,7 +639,7 @@ run right away instead of queueing:
   `/auto-compact`, and the `/google_workspace`, `/grain`, and `/pylon` settings
   menus.
 - Read-only status commands: `/help` (with or without arguments), `/usage`,
-  `/cost`, `/forks`, `/workspace`, `/sandbox`, `/trust`, `/project` (and
+  `/cost`, `/forks`, `/cd`, `/workspace`, `/trust`, `/project` (and
   `/project list`), `/workspaces` (and `/workspaces list`), and bare sign-in
   status commands (`/linear`, `/day_ai`, `/notion`, `/posthog`, `/logfire`,
   `/logfire_mcp`, `/ordinal`).
@@ -654,7 +657,7 @@ browse, rename, and delete sessions mid-turn, but a running conversation cannot
 be swapped out: picking one tells you to enter `/resume ID`, which restores it
 once the turn ends. With other arguments, commands from the bare-only groups
 queue like any other (for example, `/set KEY VALUE`, `/model NAME`,
-`/workspace DIR`, `/trust yes`, `/project approve`, `/sandbox ...`,
+`/cd DIR`, `/trust yes`, `/project approve`, `/workspace ...`,
 `/auto-compact VALUE`, and `/NAME login|logout`).
 
 `/plugins` runs right away during a turn too, with or without arguments, so
@@ -938,11 +941,17 @@ The currently configured model is kept in the list when upgrading.
 | `/model decision NAME` | Set `run.decision_model` to `NAME` |
 | `/model decision off` | Unset `run.decision_model` |
 | `/model settings` | Choose a saved model to configure |
-| `/model settings NAME` | Configure `NAME` |
+| `/model settings NAME` | Configure `NAME`, offering to add it first if needed |
 | `/model chains` | Open the picker on its fallback chains |
 
 `/add_model`, `/model_settings`, and `/chain` still work as deprecated spellings of
 `/model add`, `/model settings`, and `/model chains`.
+
+If `NAME` is neither saved nor the configured decision model, `/model settings NAME`
+asks **Create model** or **Cancel**. Creating it saves it to your model list and
+opens its settings without changing the active model. **Cancel** or Esc leaves the
+model list unchanged. A missing provider SDK or unknown fallback chain is reported
+before the prompt opens.
 
 To remove a model you no longer use, highlight it and press **Ctrl+D** or
 **Delete**, then confirm **Delete model**. This removes it from the saved list and
@@ -972,7 +981,7 @@ may be ignored or rejected by the provider; select only settings your provider s
 Pax installs the SDKs for OpenAI, Anthropic, and Google. Every other model provider
 has a Pax extra of the same name as its `pydantic-ai-slim` extra, such as `bedrock`,
 `groq`, `mistral`, or `typesafe` (TypeSafe's Jev), and `all` installs every provider
-and every `/sandbox` provider but `local`. Selecting a model whose provider SDK is
+and every `/workspace` provider but `local`. Selecting a model whose provider SDK is
 missing from the Python Pax runs on fails right away, naming the extra to install
 (with the extras a `uv tool` install already has, so the command keeps them),
 instead of on the next prompt:
@@ -1034,7 +1043,7 @@ without MESSAGE the session's model drafts one from the changes. `/push` runs
 branch; `/pr confirm` then pushes the branch and opens exactly that with `gh`,
 and `/pr TITLE` does so with your title instead. The web UI's git chip
 does the same, with a file list and the drafts to edit first. Pax's own Git
-calls (the git chip, web Changes and file pickers, `/sandbox` seeding, and
+calls (the git chip, web Changes and file pickers, `/workspace` seeding, and
 worktree exit checks) pass `-c core.fsmonitor=false`,
 `-c log.showSignature=false`, and `-c core.hooksPath=<null device>` (while
 `/commit`, `/push`, and worktree creation still run repository hooks); clean
@@ -2064,7 +2073,7 @@ is a pipe.
 
 #### In a sandbox
 
-In a [`/sandbox`](#sandboxes-sandbox) conversation, a `!` line runs in the sandbox, where the
+In a [`/workspace`](#sandboxes-workspace) conversation, a `!` line runs in the sandbox, where the
 agent's commands run, not on this machine:
 
 ```text
@@ -2334,7 +2343,7 @@ Every field is independently selectable and reorderable:
 |---|---|
 | `model` | Selected model, or the focused sub-agent's model when its figures are shown |
 | `workspace` | Working directory, abbreviated to its tail, with its `trusted` / `untrusted` state when folder trust applies; hidden when empty |
-| `permissions` | The `/permissions` mode: `full access` (in the warning colour), `auto mode`, or `read-only`; `auto mode (no sandbox)` while the agent's commands run straight on this machine, with neither a [`/sandbox`](#sandboxes-sandbox) nor [bubblewrap](#bubblewrap-sandbox-bubblewrap) around them |
+| `permissions` | The `/permissions` mode: `full access` (in the warning colour), `auto mode`, or `read-only`; `auto mode (no sandbox)` while the agent's commands run straight on this machine, with neither a [`/workspace`](#sandboxes-workspace) nor [bubblewrap](#bubblewrap-workspace-bubblewrap) around them |
 | `context` | Used and maximum context tokens, with `?` for unknown figures |
 | `output` | Streamed output estimate, then reported output tokens |
 | `cost` | Retained-history cost; hidden until priced usage exists |
@@ -2825,8 +2834,8 @@ can be asked in denies them. Commands are matched by their words, so one that bu
 a sandbox. `full` lets these run too.
 
 The commands `auto` runs without asking reach the whole machine unless something wraps them, so the status row
-says `auto mode (no sandbox)` until a [`/sandbox`](#sandboxes-sandbox) conversation or, on Linux,
-[`/sandbox bubblewrap`](#bubblewrap-sandbox-bubblewrap) does.
+says `auto mode (no sandbox)` until a [`/workspace`](#sandboxes-workspace) conversation or, on Linux,
+[`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) does.
 
 ### Plan mode
 
@@ -3768,7 +3777,7 @@ earlier checkpoint, and a tool whose completion was skipped is listed under
 unknown effects. Saving the conversation waits up to 30 seconds too. If it is
 still locked out when a turn ends, the turn still finishes, and Pax saves it with
 your next prompt, before switching conversations, or when the session closes.
-A [sandbox](#sandboxes-sandbox) run reads its saved trust there too, and stops
+A [sandbox](#sandboxes-workspace) run reads its saved trust there too, and stops
 if it is still locked out.
 
 An interrupted session is marked `!`. If a process died mid-run, resume loads its
@@ -4005,33 +4014,38 @@ Additional keys: **Tab** switches between the file list and diff pane, **Up**/**
 **Ctrl+E** opens the selected file and line in `$VISUAL` or `$EDITOR` (not on Windows) and reloads on exit,
 and **Ctrl+G** (or `r`) refreshes the diffs in place.
 
-### Sandboxes: `/sandbox`
+### Sandboxes: `/workspace`
 
+<span id="sandboxes-sandbox"></span>
 <span id="cloud-sandboxes-sandbox"></span>
 
-Run `/sandbox PROVIDER` (`local smol`, `local boxlite`, `e2b`, `boxd`, `daytona`, `opensandbox`, `modal`, `render`,
+Run `/workspace PROVIDER` (`local smol`, `local boxlite`, `e2b`, `boxd`, `daytona`, `opensandbox`, `modal`, `render`,
 `sprites`, or `kubernetes`) in a new conversation, before its first prompt. `local smol` and `local boxlite` run a
-microVM on this machine, with SmolVM or BoxLite; `/sandbox local` alone asks which, and says what each still needs.
+microVM on this machine, with SmolVM or BoxLite; `/workspace local` alone asks which, and says what each still needs.
 The others are cloud sandboxes. Pax copies this checkout (the branch, its unpushed commits, and
 uncommitted files) into a new sandbox, saying which step it is on, and every command and file edit of the
-conversation runs there, `!` lines included. `/resume` and `/fork` reopen it, and `/sandbox delete` deletes it. `/sandbox` alone says where
+conversation runs there, `!` lines included. `/resume` and `/fork` reopen it, and `/workspace delete` deletes it. `/workspace` alone says where
 the conversation runs. To work on this machine again, run `/new`.
 
-The sandbox's files take the [folder trust](#folder-trust) of the folder you ran `/sandbox` from: in an
+This command was `/sandbox`, which still works as a deprecated alias. Under `pax --web`, `/workspace DIR` used to
+move the session to another directory: that is now `/cd DIR`, and `/workspace` with a path says so instead of
+reading it as a provider.
+
+The sandbox's files take the [folder trust](#folder-trust) of the folder you ran `/workspace` from: in an
 untrusted folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
-its agent folders are not loaded, as they would not be on this machine. Run `/trust` before `/sandbox` if the
+its agent folders are not loaded, as they would not be on this machine. Run `/trust` before `/workspace` if the
 repository is yours: once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the
-rest of that conversation, including resumes and forks. `/trust no` lowers it, and a new `/sandbox` picks up the
+rest of that conversation, including resumes and forks. `/trust no` lowers it, and a new `/workspace` picks up the
 new decision. The lowest trust a sandbox conversation has run with is kept in `sessions.db`, so rewinding or
 restarting can't raise it either. If that database stays locked (a run waits up to a minute), or another
 session lowered the trust meanwhile, the run stops instead of guessing.
 
-A sandbox stays until you run `/sandbox delete`, even when you leave its conversation. If Pax stops
-while copying the checkout in, the conversation keeps its half-copied sandbox; `/sandbox delete` deletes
+A sandbox stays until you run `/workspace delete`, even when you leave its conversation. If Pax stops
+while copying the checkout in, the conversation keeps its half-copied sandbox; `/workspace delete` deletes
 it. A fork or copy of the conversation uses the same sandbox, and stops working once it is deleted.
 
 `git` and `gh` in the sandbox act as your `gh` login, so the agent can push and open pull requests.
-Each sandbox gets the token `gh` has when you run `/sandbox`, and loses it when the sandbox is deleted.
+Each sandbox gets the token `gh` has when you run `/workspace`, and loses it when the sandbox is deleted.
 The copy downloads older versions of files from GitHub when a command first reads them, so `git log -p`,
 `git blame`, `git diff` against an older commit, or checking out another branch also need that token, and
 fail once it stops working. Without a `gh` login, the sandbox has no GitHub access, and its copy has no
@@ -4056,7 +4070,7 @@ conversation reopened in another session, it asks again and you pick the same sa
 It goes to the provider with each command: inside the command for `boxd`, `daytona` and `render`, in its URL for `sprites`.
 
 Install a provider with `uv tool install 'pydantic-ai-pax[PROVIDER]'`, and add its keys in `/keys`.
-`/sandbox PROVIDER` says what is missing.
+`/workspace PROVIDER` says what is missing.
 
 **Through the provider's proxy** (`e2b`, `boxd`, `daytona`, `opensandbox`): the token never enters the
 sandbox. The provider's network proxy, outside it, adds the token to requests for `github.com`,
@@ -4072,12 +4086,12 @@ a `gh` login reaches only `github.com`, `api.github.com`, and `uploads.github.co
 packages or download release assets, archives, or Git LFS files. One made without a `gh` login keeps
 your server's network policy.
 Whether a server started in the sandbox can be reached from outside is also up to your server:
-`/sandbox` does not turn on OpenSandbox's Secure Access, which needs a Kubernetes ingress gateway and
+`/workspace` does not turn on OpenSandbox's Secure Access, which needs a Kubernetes ingress gateway and
 which Docker deployments reject, so on a server whose ingress is reachable, anything listening in the
 sandbox answers without a token.
 
 `daytona` keeps the token in a `CLAI_GITHUB_...` secret of your Daytona organization, which
-`/sandbox delete` deletes with the sandbox. A sandbox deleted outside Pax, in Daytona's dashboard or CLI
+`/workspace delete` deletes with the sandbox. A sandbox deleted outside Pax, in Daytona's dashboard or CLI
 or by Daytona's auto-delete, leaves its secret behind: delete it on Daytona's Secrets page.
 
 **In the sandbox** (`local smol`, `local boxlite`, `modal`, `render`, `sprites`, `kubernetes`): these have no proxy that can add it, so
@@ -4086,7 +4100,7 @@ included, can read it, and it goes when the sandbox does. A `kubernetes` sandbox
 your [agent-sandbox](https://agent-sandbox.sigs.k8s.io) warm pool, on the cluster `kubectl`'s current
 context names, and reaches through `kubectl port-forward`. Its pod runs commands but takes no file
 uploads, so the token travels base64-encoded inside a command to the pod.
-On Windows, `/sandbox` does not start or reopen a `kubernetes` sandbox while the folder Pax runs in holds a
+On Windows, `/workspace` does not start or reopen a `kubernetes` sandbox while the folder Pax runs in holds a
 `kubectl.exe`: move it out, or start Pax from another folder.
 
 `local smol` and `local boxlite` run a microVM on this machine, with its own kernel and filesystem; neither needs an
@@ -4106,7 +4120,7 @@ into a folder on `PATH`, with the Windows Hypervisor Platform turned on; Pax the
 which macOS and Linux do too when the extra is not installed. That way of running it has not been tested on a
 Windows host yet.
 
-How long a sandbox lasts differs. A `local smol` or `local boxlite` VM keeps its files until `/sandbox delete`; it stops when Pax
+How long a sandbox lasts differs. A `local smol` or `local boxlite` VM keeps its files until `/workspace delete`; it stops when Pax
 does, and starts again when the conversation is reopened. Where Pax drives the `smolvm` CLI, closing a session
 stops its VM, so a command another Pax session is running there fails; run it again. An `e2b` sandbox that times out is paused, and Daytona stops an idle
 one; both keep their files, so delete them when you are done. A `modal` or `render` sandbox ends after
@@ -4132,13 +4146,16 @@ needs a restart. The table says how long it lasts: one kept for this Pax session
 closes the sandbox, as an idle session does, or in a `/fork`, so the agent asks again. The agent asks only in the terminal,
 not in the web UI.
 
-### Bubblewrap: `/sandbox bubblewrap`
+### Bubblewrap: `/workspace bubblewrap`
 
-On Linux, `/sandbox bubblewrap` (or `/sandbox bubblewrap on`) runs the agent's commands and file tools in a
+<span id="bubblewrap-sandbox-bubblewrap"></span>
+
+On Linux, `/workspace bubblewrap` (or `/workspace bubblewrap on`) runs the agent's commands and file tools in a
 [bubblewrap](../../../docs/harness/bubblewrap-sandbox.md) wrapper around the folder each conversation works in,
-from the next turn. Unlike `/sandbox PROVIDER`, it starts nothing new and copies nothing: every conversation on
-this machine keeps its history and its folder, and only how its commands run changes. `/sandbox bubblewrap off`
-turns it off, and `/sandbox` says whether it is on. The status row shows `bubblewrap` while it is.
+from the next turn, including an agent's own `LocalWorkspace` in the launch directory (see [Your own
+agent](#your-own-agent)). Unlike `/workspace PROVIDER`, it starts nothing new and copies nothing: every conversation
+on this machine keeps its history and its folder, and only how its commands run changes. `/workspace bubblewrap off`
+turns it off, and `/workspace` says whether it is on. The status row shows `bubblewrap` while it is.
 
 It is best effort, not a security boundary. It keeps a trusted agent from accidentally changing files outside
 its folder:
@@ -4158,7 +4175,7 @@ shell startup files, run later outside the wrapper. The
 [harness docs](../../../docs/harness/bubblewrap-sandbox.md#what-it-doesnt-stop) list what it doesn't stop.
 
 It needs the `bwrap` command (the `bubblewrap` package) and user namespaces, which some containers turn off.
-`/sandbox bubblewrap` refuses on other systems and without `bwrap`. If `bwrap` goes missing later, or cannot
+`/workspace bubblewrap` refuses on other systems and without `bwrap`. If `bwrap` goes missing later, or cannot
 start, each command fails and says why, rather than running unwrapped; on a system other than Linux, the turn
 fails. The setting is the `sandbox` plugin's `bubblewrap`, saved for every session on this machine; a Pax
 build that predates it ignores it.
@@ -4167,15 +4184,15 @@ build that predates it ignores it.
 
 `/computer-use` gives the model a `computer` tool that sees and controls the sandbox's desktop.
 
-- **Before `/sandbox`**: run `/computer-use`, then `/sandbox PROVIDER`. The sandbox starts with a
+- **Before `/workspace`**: run `/computer-use`, then `/workspace PROVIDER`. The sandbox starts with a
   desktop.
 - **In a running sandbox**: `boxd`, `daytona`, `local smol`, `render`, `sprites` and `kubernetes`
   add a desktop to the sandbox you have. `e2b`, `modal` and `local boxlite` can only
-  give a desktop to a new sandbox, so Pax asks you to run `/sandbox delete`, `/new`, `/computer-use`,
-  then `/sandbox PROVIDER`. It never deletes the sandbox itself, since a fork or copy of the conversation
+  give a desktop to a new sandbox, so Pax asks you to run `/workspace delete`, `/new`, `/computer-use`,
+  then `/workspace PROVIDER`. It never deletes the sandbox itself, since a fork or copy of the conversation
   may use it.
 - **Turning it off**: `/computer-use off` removes the `computer` tool from the next turn. The sandbox
-  keeps running until `/sandbox delete`.
+  keeps running until `/workspace delete`.
 - **Permissions**: the model gets the `computer` tool only under `/permissions full`, since the screen can
   change anything. Under another mode it is told the desktop needs `/permissions full`, and `/computer-use` says so too.
 - `local smol` needs `smolmachines` for a desktop (`pydantic-ai-pax[local]`, on macOS Apple silicon
@@ -4910,19 +4927,23 @@ tool: **Approve** runs it, and **Deny** or a typed reason tells the model it was
 denied. With `web`'s `ask_user` setting off, such calls are denied without
 asking.
 
-Pax gives your agent no workspace of its own: its file and shell tools use the
-workspace the agent supplies, such as `capabilities=[LocalWorkspace('.')]` for
-the folder you start Pax in, and an agent without one runs with none. Earlier
-versions gave every agent the session's folder when it had no workspace; to keep
-that, add `LocalWorkspace('.')` to the agent (or `LocalWorkspace: '.'` under a
-spec's `capabilities`). Pax runs that workspace as written: your trust answer
-and `/sandbox bubblewrap` don't change it, and its commands get only `PATH`,
-`HOME` and the locale; pass `env=` for the variables your tools need and
-`authority=` to lower what its files may say. `LocalWorkspace('.')` pins its root
-when Pax imports the agent, so `--resume` moves the session but not the agent's
-tools, which stay in the launch directory, also when a resumed conversation
-last worked in another folder. Pax refuses `--worktree` with `--agent`; to work
-in a worktree, start Pax inside it.
+Pax gives your agent no workspace of its own: its file and shell tools use the workspace the agent supplies, such
+as `capabilities=[LocalWorkspace('.')]` for the folder you start Pax in, and an agent without one runs with none.
+Earlier versions gave every agent the session's folder when it had no workspace; to keep that, add
+`LocalWorkspace('.')` to the agent (or `LocalWorkspace: '.'` under a spec's `capabilities`).
+
+Pax sets up that workspace as it sets up its own, also for an agent a launcher passes to `chat()`: when it is the
+agent's first workspace, works in the launch directory, has an `id` (the default `'local_workspace'`, not
+`id=None`) and isn't inside a wrapper of the agent's, [`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) wraps
+it (under `--agent`, load its plugin with `-x sandbox`). If it also leaves `authority` at its default, your [trust
+answer](#folder-trust) sets its authority and Pax lowers the same untrusted paths (vendored code, submodules,
+`workspace.untrusted_paths`), beneath any `path_authority=` entry you set; an `authority=` below `'operator'` is
+kept as you wrote it, with neither. Its commands get only `PATH`, `HOME`, the locale and the `env=` you pass, never
+Pax's own environment. An agent that already declared `LocalWorkspace('.')` now loses `'operator'` authority for
+its files in a folder you haven't trusted. `LocalWorkspace('.')` pins its root when Pax imports the agent, so
+`--resume` moves the session but not the agent's tools, which stay in the launch directory, also when a resumed
+conversation last worked in another folder. Pax refuses `--worktree` with `--agent`; to work in a worktree, start
+Pax inside it.
 
 If your agent pairs [`LocalWorkspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/)
 with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
@@ -4930,7 +4951,7 @@ with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
 its `shell` tool to `root`: `Coder`'s file tools stay inside `root` (unless you pass
 `unrestricted_filesystem=True`), while its `shell` tool runs unrestricted commands on
 your machine as you and can reach paths outside `root`. Pax does not add a sandbox around
-supplied agents. `-x sandbox` enables `/sandbox PROVIDER` and lets you resume a sandboxed
+supplied agents. `-x sandbox` enables `/workspace PROVIDER` and lets you resume a sandboxed
 conversation; it does not isolate a fresh run. When you need confinement, give the agent a
 [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces)
 for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/)
@@ -4945,6 +4966,8 @@ Pax asks "Trust this folder?" for your own agent only about a folder it picked:
   and leaves `authority` at its default.
 - A workspace whose root your agent's code names is yours, and keeps the authority it declares.
 - An agent with no workspace gets none from Pax, so there is no folder to ask about.
+
+Your answer then sets that workspace's authority.
 
 See [Folder trust](#folder-trust).
 
