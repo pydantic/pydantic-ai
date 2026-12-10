@@ -2140,6 +2140,7 @@ def test_a_binary_preview_in_a_url_attachments_vendor_metadata_is_redacted() -> 
     }
 
 
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
 def test_the_attachment_id_mask_walks_any_mapping() -> None:
     """A tool that keeps nested return parts in a `UserDict` has their MCP hostnames masked too."""
     from collections import UserDict
