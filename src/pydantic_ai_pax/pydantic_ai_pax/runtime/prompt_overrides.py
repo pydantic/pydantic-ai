@@ -1,7 +1,7 @@
 """Inline per-prompt `$MODEL`, `$MODEL+EFFORT`, and `+EFFORT` overrides."""
 
 import re
-from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 
@@ -28,7 +28,11 @@ def _effort_control(model: str) -> tuple[str, tuple[str, ...]] | None:
 
 
 class PromptOverrideError(ValueError):
-    """A prompt whose override words leave no text (and no images) to send."""
+    """The prompt's override words leave nothing to send, or pair badly with saved settings."""
+
+
+class InlineEffortError(PromptOverrideError):
+    """The prompt's effort override conflicts with the target model's saved settings."""
 
 
 @dataclass(kw_only=True)
@@ -71,6 +75,18 @@ class PromptOverrides:
             await _close_models(models)
 
 
+def _prompt_tokens(text: str) -> list[_Token]:
+    # Tokens come from the masked text, so code spans never match; a token touching a masked
+    # span is not a standalone word (no whitespace boundary in the original) and stays text.
+    masked = _mask_code_spans(text)
+    return [
+        (match.start(), match.end(), match.group())
+        for match in _TOKEN.finditer(masked)
+        if (match.start() == 0 or text[match.start() - 1].isspace())
+        and (match.end() == len(text) or text[match.end()].isspace())
+    ]
+
+
 async def parse_prompt_overrides(
     text: str,
     *,
@@ -79,20 +95,18 @@ async def parse_prompt_overrides(
     resolve_model: ModelNameResolver,
     settings_model: Callable[[str], str],
     known_models: Collection[str] | Callable[[], Collection[str]] = (),
+    saved_settings: Callable[[str], Mapping[str, JsonValue]] | None = None,
 ) -> PromptOverrides:
-    """Extract at most one resolved `$MODEL[+EFFORT]` and one valid `+EFFORT` word from `text`."""
+    """Extract at most one resolved `$MODEL[+EFFORT]` and one valid `+EFFORT` word from `text`.
+
+    With `saved_settings`, an effort that `validate_model_options` would refuse against the
+    target model's saved settings, or that saved `custom_params` already override, raises
+    `InlineEffortError` instead of returning a mismatched override.
+    """
     if '$' not in text and '+' not in text:
         return PromptOverrides(text=text)
     known = known_models() if callable(known_models) else known_models
-    masked = _mask_code_spans(text)
-    # Tokens come from the masked text, so code spans never match; a token touching a masked
-    # span is not a standalone word (no whitespace boundary in the original) and stays text.
-    tokens: list[_Token] = [
-        (match.start(), match.end(), match.group())
-        for match in _TOKEN.finditer(masked)
-        if (match.start() == 0 or text[match.start() - 1].isspace())
-        and (match.end() == len(text) or text[match.end()].isspace())
-    ]
+    tokens = _prompt_tokens(text)
     model: str | None = None
     effort_key: str | None = None
     effort: str | None = None
@@ -117,6 +131,17 @@ async def parse_prompt_overrides(
         removed.append(span)
     if not removed:
         return PromptOverrides(text=text)
+    if saved_settings is not None:
+        try:
+            _check_effort_override(
+                settings_model(model or session_model),
+                effort_key=effort_key,
+                effort=effort,
+                saved_settings=saved_settings(model or session_model),
+            )
+        except BaseException:
+            await _close_models(resolved_models.values())
+            raise
     stripped = _strip_spans(text, removed)
     return PromptOverrides(
         text=stripped,
@@ -160,6 +185,49 @@ def _find_effort_override(tokens: Sequence[_Token], *, settings_as: str) -> tupl
         if word.startswith('+') and word[1:] in choices:
             return key, word[1:], (start, end)
     return None
+
+
+def _check_effort_override(
+    target: str,
+    *,
+    effort_key: str | None,
+    effort: str | None,
+    saved_settings: Mapping[str, JsonValue],
+) -> None:
+    """Refuse an inline effort `validate_model_options` or saved `custom_params` would contradict."""
+    if effort_key is None or effort is None:
+        return
+    from pydantic_ai_pax.models.custom_params import custom_effort_override
+    from pydantic_ai_pax.models.model_options import validate_model_options
+    from pydantic_ai_pax.models.model_settings import ModelSettingsForm
+
+    custom = saved_settings.get('custom_params')
+    if isinstance(custom, dict):
+        override = custom_effort_override(custom, settings_as=target, key=effort_key)
+        if override is not None:
+            path, value = override
+            rendered = f'{path}={_json_text(value)}'
+            raise InlineEffortError(
+                f'Custom {rendered} overrides effort for {target}. '
+                'Remove it with /model settings before using a `+EFFORT` word.'
+            )
+    form = ModelSettingsForm.model_validate(
+        {
+            **{key: value for key, value in saved_settings.items() if key in ModelSettingsForm.model_fields},
+            effort_key: effort,
+        },
+        extra='ignore',
+    )
+    try:
+        validate_model_options(model=target, form=form)
+    except ValueError as exc:
+        raise InlineEffortError(str(exc)) from exc
+
+
+def _json_text(value: JsonValue) -> str:
+    from json import dumps
+
+    return dumps(value)
 
 
 async def _match_model_word(

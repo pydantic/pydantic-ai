@@ -24,10 +24,8 @@ from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models.model_options import effort_control
-from pydantic_ai_pax.models.model_settings import GLM_REASONING_EFFORTS
 from pydantic_ai_pax.plugins import TurnStart
-from pydantic_ai_pax.runtime.prompt_overrides import PromptOverrideError, parse_prompt_overrides
+from pydantic_ai_pax.runtime.prompt_overrides import InlineEffortError, PromptOverrideError, parse_prompt_overrides
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
@@ -211,14 +209,6 @@ async def test_parse_prompt_overrides(
         await shell.close('exit')
 
 
-def test_effort_control_matches_supported_models() -> None:
-    assert effort_control(model='openai:gpt-5') == ('openai_reasoning_effort', ('minimal', 'low', 'medium', 'high'))
-    assert effort_control(model='anthropic:claude-opus-4-6') == ('anthropic_effort', ('low', 'medium', 'high', 'max'))
-    assert effort_control(model='vllm:glm-5.3') == ('glm_reasoning_effort', GLM_REASONING_EFFORTS)
-    assert effort_control(model='google-gla:gemini-3-pro-preview') is None
-    assert effort_control(model='test') is None
-
-
 async def test_parse_edge_cases_cleanup_and_core_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Core provider probed through `infer_model` when API key is present.
     monkeypatch.setenv('OPENAI_API_KEY', 'test-key')
@@ -335,7 +325,7 @@ async def test_parse_edge_cases_cleanup_and_core_probe(tmp_path: Path, monkeypat
 
 
 async def test_url_valued_inline_model_stays_text(tmp_path: Path) -> None:
-    # URL-shaped name must not resolve inline, even via core probe / HF (Veria #17124).
+    # URL-shaped name must not resolve inline, even via core probe / HF.
     shell, _, _, _ = _recording_shell(tmp_path, session_model='openai:gpt-5')
     try:
         for raw in (
@@ -456,6 +446,48 @@ async def test_bare_effort_override_applies_for_one_turn_only(tmp_path: Path) ->
         assert ended2.outcome == 'completed', ended2.error
         assert calls[-1][1] == 'normal turn'
         assert (calls[-1][2] or {}).get('openai_reasoning_effort') == 'low'
+    finally:
+        await shell.close('exit')
+
+
+async def test_inline_effort_refused_when_thinking_disabled_for_top_effort(tmp_path: Path) -> None:
+    # No VCR test applies: the refusal happens before any request, on saved-settings shape alone.
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('anthropic:claude-opus-5', {'anthropic_thinking_mode': 'disabled'})
+    shell, buf, calls, _ = _recording_shell(
+        tmp_path,
+        session_model='anthropic:claude-opus-5',
+        store=store,
+        known={'anthropic:claude-opus-5': 'anthropic:claude-opus-5'},
+    )
+    try:
+        ended = await shell.run_turn(TurnStart(text='plan this +max'))
+        assert ended.outcome == 'failed'
+        assert isinstance(ended.error, InlineEffortError)
+        assert str(ended.error) == 'This model requires thinking for xhigh or max effort.'
+        assert 'This model requires thinking for xhigh or max effort.' in buf.getvalue()
+        assert calls == []
+        assert ended.text == 'plan this +max'
+    finally:
+        await shell.close('exit')
+
+
+async def test_inline_effort_refused_when_custom_params_override_it(tmp_path: Path) -> None:
+    # No VCR test applies: the refusal happens before any request, on saved-settings shape alone.
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('openai:gpt-5', {'custom_params': {'reasoning.effort': 'low'}})
+    shell, buf, calls, _ = _recording_shell(tmp_path, session_model='openai:gpt-5', store=store)
+    try:
+        ended = await shell.run_turn(TurnStart(text='think hard +high'))
+        assert ended.outcome == 'failed'
+        assert isinstance(ended.error, InlineEffortError)
+        assert str(ended.error) == (
+            'Custom reasoning.effort="low" overrides effort for openai:gpt-5. '
+            'Remove it with /model settings before using a `+EFFORT` word.'
+        )
+        assert 'reasoning.effort="low"' in buf.getvalue()
+        assert calls == []
+        assert ended.text == 'think hard +high'
     finally:
         await shell.close('exit')
 
@@ -881,11 +913,11 @@ async def test_lone_override_word_refuses_turn_and_sends_nothing(tmp_path: Path)
             for part in getattr(message, 'parts', [])
             if isinstance(part, UserPromptPart)
         )
-        ended = await shell.run_turn(TurnStart(text='hello'))
+        ended = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 hello'))
         assert ended.outcome == 'completed', ended.error
         assert calls[-1][1] == 'hello'
         # Plugins see the submitted prompt on TurnEnd, override words included.
-        assert ended.text == 'hello'
+        assert ended.text == '$anthropic:claude-opus-4-6 hello'
     finally:
         await shell.close('exit')
 
@@ -969,7 +1001,7 @@ async def test_override_words_in_code_spans_are_ignored(tmp_path: Path) -> None:
 
 async def test_stock_single_model_override_does_not_fall_back_to_session(tmp_path: Path) -> None:
     # Single-model override to B on a two-model session selection (A, B): B failing must not fall back to A
-    # (Macroscope #17124). Session is chain:pair = [openai:gpt-5 (A), anthropic:claude-opus-4-6 (B)].
+    # Session is chain:pair = [openai:gpt-5 (A), anthropic:claude-opus-4-6 (B)].
     store = SettingsStore(tmp_path / 'config.db')
     store.save_chain(name='pair', models=['openai:gpt-5', 'anthropic:claude-opus-4-6'])
     attempts: list[str] = []
@@ -1030,7 +1062,7 @@ async def test_stock_single_model_override_does_not_fall_back_to_session(tmp_pat
 async def test_delegated_task_in_override_turn_keeps_session_selection_fallback() -> None:
     # A one-model override naming a selection model: the parent step stays on that model (no fallback onto
     # the rest of the selection), but a task it delegates inherits the model under a child id, where the
-    # override no longer marks the run, so the task keeps the selection's fallback (douwebot #17124).
+    # override no longer marks the run, so the task keeps the selection's fallback.
     attempts: list[tuple[str, str]] = []
 
     async def stream_first(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:

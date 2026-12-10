@@ -2138,18 +2138,24 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return TurnEnd(text=start.text, outcome='cancelled')
         self.session.plugins = self.run_plugins()
         session_model = self.session.model or _model_label(self.agent)
-        override = (
-            PromptOverrides(text=start.text)
-            if automated
-            else await parse_prompt_overrides(
-                start.text,
-                session_model=session_model,
-                expand_model=self.session.expand_model,
-                resolve_model=self.session.resolve_model,
-                settings_model=self.context.settings_model,
-                known_models=lambda: (*self.context.models(), *self.context.plugin_models()),
+        try:
+            override = (
+                PromptOverrides(text=start.text)
+                if automated
+                else await parse_prompt_overrides(
+                    start.text,
+                    session_model=session_model,
+                    expand_model=self.session.expand_model,
+                    resolve_model=self.session.resolve_model,
+                    settings_model=self.context.settings_model,
+                    known_models=lambda: (*self.context.models(), *self.context.plugin_models()),
+                    saved_settings=self.context.store.model_settings,
+                )
             )
-        )
+        except PromptOverrideError as exc:
+            self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
+            self.console.print()
+            return TurnEnd(text=start.text, outcome='failed', error=exc)
         target_model = override.model or session_model
         if override.needs_prompt and not images:
             await override.close()

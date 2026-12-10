@@ -769,9 +769,9 @@ followed by lowercase letters, digits, and hyphens. A prefix Pydantic AI or
 Pax already runs, aliases like openai-chat included, is rejected with
 ValueError.
 
-`/effort` shows the active effort and its values.
-`/effort high` saves it; `/effort reset` removes it. Custom parameters stay unchanged; remove any overriding effort via `/model settings` first. Models without one say so. `/effort` and `/fast` run mid-turn.
-`$PROVIDER:MODEL[+EFFORT]` or bare `+EFFORT` applies to that turn only, session model and settings unchanged; code spans are ignored, and a prompt of only such words is refused.
+`/effort` shows the active effort and supported values.
+`/effort high` saves it for that model; `/effort reset` removes it. Remove custom parameters overriding effort via `/model settings` first. `/effort` and `/fast` run mid-turn.
+`$PROVIDER:MODEL[+EFFORT]` or bare `+EFFORT` applies to that turn only; the session model and saved settings stay unchanged; code spans are ignored; a prompt of only such words and no image is refused.
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs
