@@ -34,7 +34,6 @@ from pydantic_ai_harness._combine import one_per_id
 # From `_monty_exec`, whose guarded import names the `code-mode` extra when `pydantic-monty` is missing.
 from pydantic_ai_harness._monty_exec import ExternalModule, build_remote_pool, session_os_policy
 from pydantic_ai_harness._monty_turns import MontyTurn, TurnRequest, redacted_error_type, run_monty_turn
-from pydantic_ai_harness._warn import positional_args_deprecated, renamed_duration_limit
 from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore
 from pydantic_ai_harness.code_mode._speculation import (
@@ -48,11 +47,9 @@ from pydantic_ai_harness.code_mode._toolset import (
     CodeModeOSPolicy,
     CodeModeResourceLimits,
     CodeModeToolset,
-    as_os_handler,
     check_external_modules,
     downgrade_read_write_mounts,
     in_durable_execution,
-    monty_sandbox_from_url,
 )
 from pydantic_ai_harness.tool_bridge import ToolBridge
 
@@ -85,7 +82,6 @@ class DiscoveryAnnouncementPart(InstructionCapabilityPart, namespace='code_mode'
     """The names of the tools it announces, as the search found them. Never sent to the model."""
 
 
-@positional_args_deprecated('tools', 'max_retries')
 @dataclass
 class CodeMode(AbstractCapability[AgentDepsT]):
     """Capability that exposes selected tools as callables inside a `run_code` sandbox.
@@ -180,7 +176,6 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     handler is awaited on an event loop instead. Inside a Temporal workflow, clock, environment, and
     randomness calls run on the workflow's own thread, so the handler can use `workflow.now()`. Under
     Azure Durable Task, `CodeMode` refuses to run with a handler; see the Code Mode guide.
-    The positional `(name, args, kwargs)` form is deprecated.
     """
 
     mount: CodeModeMount | None = None
@@ -273,9 +268,6 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     reads them. Under Azure Durable Task, every turn runs as an activity.
     """
 
-    monty_sandbox_url: str | None = field(default=None, repr=False)
-    """Deprecated: pass `monty_sandbox=url` instead."""
-
     repl_store: CodeModeReplStore[AgentDepsT] | None = None
     """Keep the `run_code` REPL across agent runs in this store.
 
@@ -340,11 +332,6 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         return one_per_id(capabilities)
 
     def __post_init__(self) -> None:
-        # Converted once here, so the per-run copies and the toolsets built from this do not warn again.
-        self.os_access = as_os_handler(self.os_access)
-        self.monty_sandbox = monty_sandbox_from_url(self.monty_sandbox, self.monty_sandbox_url, 'CodeMode')
-        self.monty_sandbox_url = None
-        self.resource_limits = renamed_duration_limit(self.resource_limits, 'CodeMode')
         check_external_modules(self.external_modules or {})
         if isinstance(self.speculate, str) and self.speculate != 'declared':
             raise UserError(

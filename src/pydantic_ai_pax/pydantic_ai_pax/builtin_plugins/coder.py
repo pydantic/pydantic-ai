@@ -589,7 +589,6 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         coder = Coder[DepsT](
             instructions=settings.instructions,
             unrestricted_filesystem=settings.unrestricted_filesystem,
-            workspace=settings.workspace,
             repo_context=settings.repo_context,
             sub_agents=sub_agents,
             agent_folders=None if isinstance(sub_agents, SubAgents) else settings.folders(home=Path.home()) or None,

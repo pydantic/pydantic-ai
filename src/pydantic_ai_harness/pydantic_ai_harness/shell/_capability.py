@@ -13,11 +13,6 @@ from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, WrapRunHandler
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import (
-    PASS_WORKING_DIR,
-    positional_args_deprecated,
-    warn_argument_ignored,
-)
 from pydantic_ai_harness._workspace import WorkingDirWorkspace, require_workspace, working_dir_workspace
 from pydantic_ai_harness.announce_working_directory import AnnounceWorkingDirectory
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT
@@ -57,19 +52,6 @@ treat it as a starting point. Not a default: opt in explicitly.
 """
 
 
-@positional_args_deprecated(
-    'cwd',
-    'allowed_commands',
-    'denied_commands',
-    'denied_operators',
-    'default_timeout',
-    'max_output_chars',
-    'persist_cwd',
-    'allow_interactive',
-    'env',
-    'denied_env_patterns',
-    'tools',
-)
 @dataclass
 class Shell(AbstractCapability[AgentDepsT]):
     """Shell command execution for agents.
@@ -88,12 +70,6 @@ class Shell(AbstractCapability[AgentDepsT]):
     """A directory on this machine to run commands in, through a `LocalWorkspace` (`WindowsWorkspace` on Windows) of its own.
 
     For when the agent has no other workspace: a run that also has one fails at its start.
-    """
-
-    cwd: str | Path | None = None
-    """Deprecated and ignored: commands start in the workspace's working directory.
-
-    Pass `working_dir='./repo'` instead, or set it on the workspace, e.g. `LocalWorkspace('./repo')`.
     """
 
     allowed_commands: Sequence[str] = field(default_factory=list[str])
@@ -184,8 +160,6 @@ class Shell(AbstractCapability[AgentDepsT]):
 
     def __post_init__(self) -> None:
         """Resolve the built-in denylist according to the selected policy."""
-        if self.cwd is not None:
-            warn_argument_ignored('Shell', 'cwd', PASS_WORKING_DIR)
         self._workspace, self.working_dir = working_dir_workspace('Shell', self.working_dir)
         if self.denied_commands is _DEFAULT_DENIED_COMMANDS:
             self.denied_commands = [] if self.allowed_commands else list(_DEFAULT_DENIED_COMMANDS)

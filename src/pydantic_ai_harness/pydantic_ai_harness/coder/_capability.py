@@ -14,7 +14,6 @@ from pydantic_ai.messages import InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
-from pydantic_ai_harness._warn import warn_argument_ignored
 from pydantic_ai_harness._workspace import RequireWorkspace, WorkingDirWorkspace
 from pydantic_ai_harness.coder._instructions import (
     BENCHMARK_INSTRUCTIONS,
@@ -254,7 +253,6 @@ class Coder(CombinedCapability[AgentDepsT]):
     `shell` calls, or `FileSystem` without `Shell`.
 
     Args:
-        workspace: Deprecated and ignored; pass `working_dir` or attach a workspace capability instead.
         working_dir: A directory on this machine to work in, through a `LocalWorkspace` (`WindowsWorkspace`
             on Windows) of its own. For when the agent has no other workspace: a run that also has one fails
             at its start.
@@ -316,7 +314,6 @@ class Coder(CombinedCapability[AgentDepsT]):
 
     def __init__(
         self,
-        workspace: str | Path | None = None,
         *,
         working_dir: str | Path | None = None,
         instructions: str | None = None,
@@ -335,14 +332,6 @@ class Coder(CombinedCapability[AgentDepsT]):
         if autonomy not in get_args(Autonomy):
             raise ValueError(f'`autonomy` must be one of {", ".join(map(repr, get_args(Autonomy)))}, not {autonomy!r}.')
         delegation = _delegation(sub_agents=sub_agents, agent_folders=agent_folders, task_control=task_control)
-        if workspace is not None:
-            warn_argument_ignored(
-                'Coder',
-                'workspace',
-                "the project directory is the workspace's working directory; pass "
-                f'`working_dir={str(workspace)!r}` (or attach a sandbox) instead.',
-                stacklevel=3,
-            )
         bundled_repo_context = (
             repo_context
             if isinstance(repo_context, RepoContext)

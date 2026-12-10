@@ -32,7 +32,6 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness._workspace import secondary_workspace
 from pydantic_ai_harness.artifact_scanning import ArtifactScanner
 from pydantic_ai_harness.memory._file import FileMemoryStore
@@ -108,21 +107,6 @@ WriteMetadataFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], Mapping[str, s
 """Resolves the metadata recorded with one `write_memory` write, or `None` to record none."""
 
 
-@positional_args_deprecated(
-    'store',
-    'store_resolver',
-    'agent_name',
-    'namespace',
-    'inject_memory',
-    'max_tokens',
-    'max_lines',
-    'max_memory_size',
-    'max_search_results',
-    'max_search_result_chars',
-    'max_search_files',
-    'guidance',
-    'injection_errors',
-)
 @dataclass
 class Memory(AbstractCapability[AgentDepsT]):
     """Persistent agent memory across sessions.

@@ -44,7 +44,6 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.guardrails._shared import (
     GuardOutcome,
     RecordedVerdict,
@@ -168,7 +167,6 @@ structured result arrives as the object the tool produced.
 """
 
 
-@positional_args_deprecated('guard', 'result_guard', 'tools', 'hidden')
 @dataclass
 class ToolGuardrail(AbstractCapability[AgentDepsT]):
     """Validate tool arguments before execution and tool results after it.

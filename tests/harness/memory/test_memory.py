@@ -70,7 +70,7 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness import ArtifactScanner, HarnessDeprecationWarning
+from pydantic_ai_harness import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
 from pydantic_ai_harness.compaction import SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.memory import (
@@ -3012,14 +3012,8 @@ class TestConfigurationAndSpecs:
     def test_only_the_store_is_positional(self) -> None:
         """Every field but `store` is keyword-only, so adding one can't rebind a caller's positional argument."""
         assert [f.name for f in fields(Memory) if f.init and not f.kw_only] == ['store']
-        store = InMemoryMemoryStore()
-        with pytest.warns(
-            HarnessDeprecationWarning,
-            match='Passing `store_resolver`, `agent_name`, `namespace` positionally to `Memory` is deprecated',
-        ):
-            capability = Memory[None](store, None, 'main', 'tenant')  # pyright: ignore[reportCallIssue]
-        assert capability.store is store
-        assert (capability.store_resolver, capability.agent_name, capability.namespace) == (None, 'main', 'tenant')
+        with pytest.raises(TypeError, match='positional argument'):
+            Memory[None](InMemoryMemoryStore(), None)  # pyright: ignore[reportCallIssue]
 
     async def test_spec_schema_and_custom_capability_loading(self) -> None:
         schema = AgentSpec.model_json_schema_with_capabilities([Memory])

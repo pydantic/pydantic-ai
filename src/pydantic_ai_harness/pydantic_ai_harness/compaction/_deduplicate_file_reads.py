@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._shared import (
     PartPosition,
@@ -28,7 +27,6 @@ if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
 
 
-@positional_args_deprecated('file_key', 'placeholder', 'max_messages', 'max_tokens', 'tokenizer')
 @dataclass
 class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
     """Zero-cost in-place clearing of superseded file reads.

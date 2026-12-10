@@ -15,7 +15,6 @@ from pydantic_ai.messages import (
     ToolCallPart,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._shared import compact_with_span, context_for_request, estimate_text_tokens
 
 if TYPE_CHECKING:
@@ -32,9 +31,6 @@ Args stay a JSON object (not a bare marker string) so `args_as_json_str()` emits
 arguments for the provider."""
 
 
-@positional_args_deprecated(
-    'max_part_tokens', 'max_part_chars', 'keep_head_chars', 'keep_tail_chars', 'clamp_tool_call_args', 'tokenizer'
-)
 @dataclass
 class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
     """Zero-cost head/tail truncation of any single oversized message part.

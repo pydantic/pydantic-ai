@@ -911,7 +911,6 @@ DECLARES_CALLS = Contract(
                 'Peers',
                 'Permissions',
                 'Pixeltable',
-                'RepoContext',
                 'RequireVerification',
                 'ToolCallJudge',
                 'ToolOutputLimits',

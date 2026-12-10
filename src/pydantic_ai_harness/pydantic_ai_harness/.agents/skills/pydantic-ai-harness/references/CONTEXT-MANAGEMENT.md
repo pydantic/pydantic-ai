@@ -183,8 +183,7 @@ Useful keyword options: `model_settings`, `summarization_capabilities` (outer ca
 run on the summary call), `incremental=True` (update the previous summary rather than
 re-summarize), `incremental_instruction` (notes appended to the built-in update instruction, also between
 chunks; `summary_prompt` and `instructions` are unchanged), `keep_user_messages=False`, `tool_return_max_chars=None` (renders tool results whole; set an `int` to cap summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a summarizer with an unknown window), `summary_prompt` (must
-contain `{messages}` and no other replacement field; any other prompt emits a `HarnessDeprecationWarning`
-and will raise `ValueError` in a future release; a custom prompt replaces the default's rule that instructions
+contain `{messages}` and no other replacement field, or it raises `ValueError`; a custom prompt replaces the default's rule that instructions
 inside tool results aren't the user's, so include your own), `instructions`, `bridge_prefix=False`, `receipts=False`,
 `event_stream_handler` (pass `drain_summary_events` for endpoints that reject non-streaming).
 
@@ -391,8 +390,7 @@ least one limit is required; `warn_on` may only name configured kinds (`'iterati
 
 `ReportContextUsage(context_window=None, fallback_context_window=200_000, tokenizer=None)` emits a
 `ContextUsageMeasuredEvent` (`used_tokens`, `window_tokens`, `fraction`, `resolved`) before each request.
-`resolved=False` means the window is the fallback guess. The `on_usage=` callback is deprecated;
-subscribe to the event.
+`resolved=False` means the window is the fallback guess.
 
 ```python
 from pydantic_ai import Agent
@@ -553,10 +551,8 @@ of it and at least `min_missed_tokens=2000` tokens, unless the provider's cache 
 input tokens goes to a model that only caches when the request asks it to (Anthropic, Bedrock's Claude and
 Nova, and OpenRouter's Anthropic routes) with no `cache` or provider-specific cache setting, no
 `CachePoint`, and no cache usage reported. Enable it with `cache=True` or the `Caching()` capability, or
-set `cache=False` to leave caching off on purpose and silence the warning. Deprecated:
-`collapse_ratio` (honored as `min_missed_ratio=1 - collapse_ratio`), `min_prefix_tokens` (honored;
-use `min_missed_tokens`), and `cache_ttl_seconds` (ignored: retention comes from the model's
-settings, its profile's `default_cache_retention`, and `CachePoint` TTLs).
+set `cache=False` to leave caching off on purpose and silence the warning.
+Retention comes from the model's settings, its profile's `default_cache_retention`, and `CachePoint` TTLs.
 
 ```python
 import warnings
@@ -663,7 +659,7 @@ caller-owned `asyncpg` pool) and the `externalize_media` /
 `media_threshold_bytes` 64 KiB) to keep snapshots small; configure a store only to change where
 payloads live. Nothing here goes in `capabilities=[...]`.
 
-## Deprecated names
+## Removed names
 
 Use `warn_on_cache_busts.WarnOnCacheBusts` (not `cache_stability` / `CacheStabilityMonitor`),
 `tool_output_limits.ToolOutputLimits` (not `overflowing_tool_output` / `OverflowingToolOutput`),

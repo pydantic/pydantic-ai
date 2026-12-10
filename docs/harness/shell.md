@@ -376,9 +376,8 @@ exited: `exit_code` is `None` until the command has exited, `truncated` says the
 log held more than the events showed, and `line_count` is `None` for very large
 or cleared logs. A cancelled call may emit no finished event. Events carry
 command text and output, so treat them as untrusted when rendering. They add no
-telemetry spans; core already traces the tool call. `total_lines` is the
-deprecated name of `line_count`; it still reads, with a warning, and a payload
-saved under it still loads.
+telemetry spans; core already traces the tool call. A payload saved under the earlier
+`total_lines` key still loads into `line_count`.
 
 ## Working directory
 

@@ -57,7 +57,6 @@ OPT_OUT: dict[str, dict[str, str]] = {
     'ModalSandbox': {
         'client': _RUNTIME_ONLY,
         'defer_loading': _NO_DEFERRED_WORKSPACE,
-        'workdir': 'The deprecated name of `working_dir`.',
     },
     'OpenSandbox': {'connection': _RUNTIME_ONLY, 'defer_loading': _NO_DEFERRED_WORKSPACE},
     'Permissions': {'remembered': 'The approvals remembered during runs, not configuration.'},
@@ -68,7 +67,7 @@ OPT_OUT: dict[str, dict[str, str]] = {
 _DISAGREEMENT = 'https://github.com/pydantic/pydantic-ai/issues/13979'
 KNOWN: dict[str, dict[str, str]] = {
     'CDPBrowser': {'policy': _DISAGREEMENT},
-    'CodeMode': dict.fromkeys(('os_policy', 'monty_sandbox_url'), _DISAGREEMENT),
+    'CodeMode': {'os_policy': _DISAGREEMENT},
     'E2BSandbox': {'network': _DISAGREEMENT},
     'Memory': {'write_metadata': _DISAGREEMENT},
     'OpenSandbox': {'network_policy': _DISAGREEMENT},
@@ -126,9 +125,8 @@ def test_schema_publishes_spec_parameters(name: str):
     check_capability_parameters(cls, _schema(cls), {**OPT_OUT.get(name, {}), **KNOWN.get(name, {})})
 
 
-# The schema still publishes deprecated parameters, and loading one warns.
+# The schema still publishes core's deprecated parameters, and loading one warns.
 @pytest.mark.filterwarnings('ignore::pydantic_ai.PydanticAIDeprecationWarning')
-@pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning')
 @pytest.mark.parametrize('name', CHECKED)
 def test_spec_forms_load(name: str, tmp_path: Path):
     cls = CLASSES[name]
