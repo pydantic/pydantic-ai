@@ -394,6 +394,7 @@ def test_every_role_site_has_a_reason():
         ('def f(role):\n    return system_prompt_message(role, x)', {('m.py', 'f', ROLE_LITERAL)}),
         ('def f():\n    return system_frame(x, sealed=False)', {('m.py', 'f', SYSTEM_FRAME)}),
         ('def f():\n    return frame(SYSTEM_TAG, x)', {('m.py', 'f', SYSTEM_FRAME)}),
+        ("def f():\n    return frame('system', x)", {('m.py', 'f', SYSTEM_FRAME), ('m.py', 'f', ROLE_LITERAL)}),
         ("def f():\n    return f'{SEALED_SYSTEM_OPEN}{x}'", {('m.py', 'f', SYSTEM_FRAME)}),
         # Not sites: a provider name, an `OMIT` reset, a comparison, an `isinstance` check and a data tag.
         ('def f():\n    return g(system=self.system)', set[Site]()),
