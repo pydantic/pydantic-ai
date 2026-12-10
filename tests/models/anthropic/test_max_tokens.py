@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pydantic_ai import Agent, ModelHTTPError
+from pydantic_ai.profiles import ModelProfile
 
 from ...conftest import RequestCapture, try_import
 from ..test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
@@ -18,6 +19,7 @@ with try_import() as imports_successful:
     from anthropic.types.beta import BetaTextBlock, BetaUsage
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+    from pydantic_ai.profiles.anthropic import AnthropicModelProfile
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
 if TYPE_CHECKING:
@@ -264,6 +266,23 @@ def test_thinking_budget_is_fitted_only_where_the_rejection_is_verified(
     model = AnthropicModel(model_name, provider=AnthropicProvider(anthropic_client=client))
 
     assert model.profile.get('anthropic_fits_thinking_budget_to_max_tokens') is fits
+
+
+def test_thinking_budget_fitting_provider_profile_wins() -> None:
+    """A provider that sets the flag wins over the client-class default.
+
+    This reads the profile, as the request an unfitted budget produces is recorded below.
+    """
+
+    class UnfittedProvider(AnthropicProvider):
+        @staticmethod
+        def model_profile(model_name: str) -> ModelProfile | None:
+            return AnthropicModelProfile(anthropic_fits_thinking_budget_to_max_tokens=False)
+
+    client = AsyncAnthropic(api_key='test', base_url='https://example.com')
+    model = AnthropicModel('claude-haiku-4-5', provider=UnfittedProvider(anthropic_client=client))
+
+    assert model.profile.get('anthropic_fits_thinking_budget_to_max_tokens') is False
 
 
 async def test_thinking_budget_is_sent_as_is_when_not_fitted(
