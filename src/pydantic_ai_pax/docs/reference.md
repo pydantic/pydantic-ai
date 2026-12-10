@@ -3360,6 +3360,13 @@ Pax reads `repo/src/.agents/skills` and `repo/src/.claude/skills`, then
 `repo/.agents/skills`. Outside a git repository, only the launch directory is
 searched.
 
+The model's catalog comes from the folder each run works in: a run whose
+workspace is another folder, such as an ACP session's or an `--agent` agent's own
+`LocalWorkspace`, reads that folder and its parents up to its own git root. The
+`/skill-name` commands and startup notices come from the launch directory. A
+non-local workspace, or a `Skills` you combine with `coder`'s, keeps the launch
+directory's folders.
+
 Folders that do not exist are skipped. Skills need a local workspace, so they
 are off on Windows. The model sees each skill's name and
 description and loads the instructions it needs, which tell it the skill's
@@ -5118,10 +5125,9 @@ What it serves:
   models do not override the chain). With `--stock`, `/model settings`, `/keys`, plugin model providers,
   and `chain:` fallback chains do not apply, and `pax acp --stock` stops at launch when the model is a
   chain.
-- **Each session works in the folder the client opens**: its file and shell tools, Agent Skills, and
-  the instruction files `repo_context` reads are that folder's, not the one `pax acp` started in.
-  With `--stock`, Agent Skills in parent folders up to the repository root still come from the folder
-  `pax acp` started in ([#15146](https://github.com/pydantic/pydantic-ai/issues/15146)).
+- **Each session works in the folder the client opens**: its file and shell tools, and the
+  instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. So are its
+  Agent Skills, read there and in each folder above it up to its own repository root.
 - **File writes, shell commands, and IPython code execution ask the client first**, as under
   `/permissions read-only`, and the client shows each one as a permission request. An "always allow"
   answer covers the same call for the rest of that session. Your saved `run.permissions` does not
