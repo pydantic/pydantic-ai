@@ -102,6 +102,33 @@ async def test_xai_streamed_snapshots_are_signed_only_once_the_stream_has_finish
     assert digests[0] is None and digests[-1] is not None
 
 
+@pytest.mark.parametrize('when', ['mid-stream', 'complete'])
+async def test_xai_streamed_response_is_signed_over_what_the_provider_sent(allow_model_requests: None, when: str):
+    """Editing a part of a snapshot can't change what a later snapshot of the same stream is signed over."""
+    stream = [get_grok_text_chunk('hel', finish_reason=''), get_grok_text_chunk('lo')]
+    m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=MockXai.create_mock_stream([stream])))
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hello')])]
+    settings = XaiModelSettings(xai_store_messages=True)
+
+    async with m.request_stream(messages, settings, ModelRequestParameters()) as response_stream:
+        async for _ in response_stream:
+            if when == 'mid-stream':
+                part = response_stream.get().parts[0]
+                assert isinstance(part, TextPart)
+                part.content = 'redacted'
+                break
+        async for _ in response_stream:
+            pass
+        if when == 'complete':
+            part = response_stream.get().parts[0]
+            assert isinstance(part, TextPart)
+            part.content = 'redacted'
+        response = response_stream.get()
+
+    expected = continuation_digest(history_hasher(messages, None), [TextPart('hello')], response.provider_response_id)
+    assert response.history_digest == expected
+
+
 async def test_xai_response_started_from_an_unverified_seed_id_is_not_signed(allow_model_requests: None):
     """An id of the application's own, with no stored response to verify, still continues; its response is unsigned.
 

@@ -1,12 +1,13 @@
 """xAI model implementation using [xAI SDK](https://github.com/xai-org/xai-sdk-python)."""
 
+import copy
 import hashlib
 import hmac
 import json
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import cached_property
 from typing import Any, Literal, assert_never, cast
@@ -1325,6 +1326,11 @@ class XaiStreamedResponse(StreamedResponse):
 
     def get(self) -> ModelResponse:
         response = super().get()
+        if self._history is None:
+            return response
+        # The stream keeps building on the parts it hands out, so a caller editing one snapshot's parts would change what
+        # a later snapshot is signed over: each snapshot gets its own copy.
+        response = replace(response, parts=copy.deepcopy(response.parts))
         # A snapshot taken mid-stream already carries the provider's response id, so signing it would let a client keep
         # it, and have the id restore the full response after xAI finishes.
         if response.state != 'complete' or response.finish_reason is None:
