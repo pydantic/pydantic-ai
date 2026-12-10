@@ -1751,7 +1751,7 @@ Found 2 match(es) for 'ORCHID' in 4 persisted messages:
                 assert (await _search(searched, query)).startswith(f"Found 1 match(es) for '{query}'")
 
     async def test_a_reply_that_repeats_an_inherited_one_is_not_inherited(self) -> None:
-        """A run resumed on its last prompt starts with a reply, which can be word for word one it inherited."""
+        """A run that only answers the last prompt it inherited can repeat an inherited reply word for word."""
         first_prompt, second_prompt = _user('build it'), _user('build it again')
         first = ModelResponse(parts=[TextPart('the LOTUS build passed')], provider_response_id='resp-1')
         second = replace(first, provider_response_id='resp-2')
