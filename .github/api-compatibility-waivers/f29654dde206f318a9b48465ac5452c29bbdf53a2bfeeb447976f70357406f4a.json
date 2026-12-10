@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Makes `ClearToolResults(max_tokens=...)` keyword-only, so only a capability's subject stays positional (#12986). A positional call still works, with a `HarnessDeprecationWarning`, until harness 1.0.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15611"
+}

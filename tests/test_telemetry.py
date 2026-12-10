@@ -1,4 +1,4 @@
-"""`open_span`, `record_decision` and `tool_call_span`: spans that follow the right run's tracer and content policy.
+"""`RunContext.instrumentation`: spans that follow the right run's tracer and content policy, attributed to a capability.
 
 These are unit tests, not VCR tests: what they check is span attributes and the `INVALID_SPAN` and
 `NoOpTracer` branches, which no provider response can show, so the runs use `TestModel` or no model.
@@ -14,30 +14,37 @@ from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
-from opentelemetry.trace import INVALID_SPAN, NoOpTracer, Span, Tracer, TracerProvider as ApiTracerProvider
+from opentelemetry.trace import INVALID_SPAN, Link, NoOpTracer, Span, Tracer, TracerProvider as ApiTracerProvider
 from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
+    DynamicCapability,
     Instrumentation,
+    PrefixTools,
     RawToolArgs,
     ValidatedToolArgs,
     WrapRunHandler,
     WrapToolExecuteHandler,
-    open_span,
-    record_decision,
-    tool_call_span,
 )
 from pydantic_ai.durable_exec import DurableRunContext
-from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, SkipModelRequest, SkipToolExecution
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    CallDeferred,
+    RetryModelRequest,
+    SkipModelRequest,
+    SkipToolExecution,
+    SkipToolValidation,
+    UserError,
+)
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.realtime.codec import ResponseDone, ToolCall
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RunUsage
 
 from .conftest import Instrumented, try_import
@@ -48,6 +55,9 @@ with try_import() as otel_sdk_installed:
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+CAPABILITY_ID = 'pydantic_ai.capability.id'
+CAPABILITY_NAMESPACE = 'pydantic_ai.capability.namespace'
+
 pytestmark = pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 
 
@@ -55,18 +65,26 @@ pytestmark = pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-
 class TraceBeforeRun(AbstractCapability[object]):
     """Records a span and a decision from `before_run`, which runs inside the run's span."""
 
+    telemetry_namespace = 'example'
+
     async def before_run(self, ctx: RunContext[object]) -> None:
-        with open_span(
-            ctx, 'example prepare', attributes={'example.kind': 'setup'}, content={'example.input': 'a'}
+        with ctx.instrumentation.open_span(
+            'example prepare', attributes={'example.kind': 'setup'}, content={'example.input': 'a'}
         ) as span:
             if ctx.trace_include_content:
                 span.set_attribute('example.output', 'b')
-        record_decision(ctx, 'example decided', attributes={'example.kind': 'setup'}, content={'example.detail': 'c'})
+        ctx.instrumentation.record_decision(
+            'example decided', attributes={'example.kind': 'setup'}, content={'example.detail': 'c'}
+        )
 
 
 def example_spans(exporter: InMemorySpanExporter) -> list[dict[str, AttributeValue]]:
+    """The capability's spans, without the capability id that `test_spans_carry_the_capability_id` checks."""
     return [
-        {'name': span.name, **(span.attributes or {})}
+        {
+            'name': span.name,
+            **{k: v for k, v in (span.attributes or {}).items() if k not in (CAPABILITY_ID, CAPABILITY_NAMESPACE)},
+        }
         for span in exporter.get_finished_spans()
         if span.name.startswith('example ')
     ]
@@ -141,10 +159,12 @@ async def test_a_sub_agent_on_its_parents_tracer_follows_its_own_content_setting
 
 @dataclass
 class MarkToolCall(AbstractCapability[object]):
+    telemetry_namespace = 'example'
+
     async def before_tool_execute(
         self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
     ) -> ValidatedToolArgs:
-        tool_call_span(ctx).set_attribute('example.marked', True)
+        ctx.instrumentation.annotate_tool_call({'example.marked': True})
         return args
 
     async def after_tool_execute(
@@ -156,26 +176,33 @@ class MarkToolCall(AbstractCapability[object]):
         args: ValidatedToolArgs,
         result: Any,
     ) -> Any:
-        tool_call_span(ctx).set_attribute('example.marked_after', True)
+        ctx.instrumentation.annotate_tool_call({'example.marked_after': True})
         return result
 
 
+@dataclass
+class MarkInToolBody(AbstractCapability[object]):
+    """Contributes a tool that marks its own call's span."""
+
+    telemetry_namespace = 'example'
+
+    def get_toolset(self) -> AbstractToolset[object]:
+        def noop(ctx: RunContext[object]) -> str:
+            ctx.instrumentation.annotate_tool_call({'example.marked_in_body': True})
+            return 'ok'
+
+        return FunctionToolset([noop])
+
+
 def agent_with_tool(*capabilities: AbstractCapability[object]) -> Agent[None, str]:
-    agent = Agent(TestModel(call_tools=['noop']), capabilities=[MarkToolCall(), *capabilities])
-
-    @agent.tool
-    def noop(ctx: RunContext[object]) -> str:
-        tool_call_span(ctx).set_attribute('example.marked_in_body', True)
-        return 'ok'
-
-    return agent
+    return Agent(TestModel(call_tools=['noop']), capabilities=[MarkToolCall(), MarkInToolBody(), *capabilities])
 
 
 def spans_with(exporter: InMemorySpanExporter, attribute: str) -> list[str]:
     return [span.name for span in exporter.get_finished_spans() if (span.attributes or {}).get(attribute)]
 
 
-async def test_tool_call_span_in_a_tool_hook_and_body_is_the_calls_execute_tool_span(instrumented: Instrumented):
+async def test_annotate_tool_call_in_a_tool_hook_and_body_is_the_calls_execute_tool_span(instrumented: Instrumented):
     instrumentation, exporter = instrumented(False)
     await agent_with_tool(instrumentation).run('go')
 
@@ -188,23 +215,30 @@ class MarkingToolset(WrapperToolset[object]):
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
     ) -> Any:
-        tool_call_span(ctx).set_attribute('example.marked_in_call_tool', True)
+        ctx.instrumentation.annotate_tool_call({'example.marked_in_call_tool': True})
         return await super().call_tool(name, tool_args, ctx, tool)
 
 
-async def test_tool_call_span_in_a_toolsets_call_tool_is_the_calls_execute_tool_span(instrumented: Instrumented):
+@dataclass
+class MarkingToolsetCapability(AbstractCapability[object]):
+    telemetry_namespace = 'example'
+
+    def get_toolset(self) -> AbstractToolset[object]:
+        def noop() -> str:
+            return 'ok'
+
+        return MarkingToolset(FunctionToolset([noop]))
+
+
+async def test_annotate_tool_call_in_a_toolsets_call_tool_is_the_calls_execute_tool_span(instrumented: Instrumented):
     instrumentation, exporter = instrumented(False)
 
-    def noop() -> str:
-        return 'ok'
-
-    toolset = MarkingToolset(FunctionToolset([noop]))
-    await Agent(TestModel(call_tools=['noop']), toolsets=[toolset], capabilities=[instrumentation]).run('go')
+    await Agent(TestModel(call_tools=['noop']), capabilities=[MarkingToolsetCapability(), instrumentation]).run('go')
 
     assert spans_with(exporter, 'example.marked_in_call_tool') == ['execute_tool noop']
 
 
-async def test_tool_call_span_leaves_the_applications_span_alone_in_an_uninstrumented_run():
+async def test_annotate_tool_call_leaves_the_applications_span_alone_in_an_uninstrumented_run():
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -216,19 +250,23 @@ async def test_tool_call_span_leaves_the_applications_span_alone_in_an_uninstrum
 
 @dataclass
 class MarkWhenPrepared(AbstractCapability[object]):
+    telemetry_namespace = 'example'
+
     async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
-        tool_call_span(ctx).set_attribute('example.prompt', 'secret')
+        ctx.instrumentation.annotate_tool_call({'example.prompt': 'secret'})
         return self
 
 
 @dataclass
 class MarkAroundTheRun(AbstractCapability[object]):
+    telemetry_namespace = 'example'
+
     def get_ordering(self) -> CapabilityOrdering:
         # `Instrumentation` is outermost too; listed first, this one wraps it.
         return CapabilityOrdering(position='outermost')
 
     async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        tool_call_span(ctx).set_attribute('example.prompt', 'secret')
+        ctx.instrumentation.annotate_tool_call({'example.prompt': 'secret'})
         return await handler()
 
 
@@ -248,7 +286,7 @@ async def test_a_wrap_run_outside_instrumentation_does_not_write_to_the_span_aro
 
 
 async def run_marking_sub_agent(parent: AbstractCapability[object], child: AbstractCapability[object]) -> None:
-    """Run a parent whose tool runs a sub-agent that writes an attribute to `tool_call_span` in `for_run`."""
+    """Run a parent whose tool runs a sub-agent that annotates its tool call in `for_run`."""
     sub_agent = Agent(TestModel(), capabilities=[MarkWhenPrepared(), child])
     agent = Agent(TestModel(call_tools=['delegate']), capabilities=[parent])
 
@@ -276,34 +314,176 @@ async def test_a_sub_agents_for_run_does_not_write_to_its_parents_span():
 
 def test_an_uninstrumented_run_records_nothing():
     """A run without `Instrumentation` has a `NoOpTracer`, so the helpers open no span and record no decision."""
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())._attributed_to(  # pyright: ignore[reportPrivateUsage]
+        TraceBeforeRun()
+    )
 
-    with open_span(ctx, 'example work') as span:
+    with ctx.instrumentation.open_span('example work') as span:
         pass
-    record_decision(ctx, 'example decided')
+    ctx.instrumentation.record_decision('example decided')
+    ctx.instrumentation.annotate_tool_call({'example.marked': True})
 
     assert span is INVALID_SPAN
-    assert tool_call_span(ctx) is INVALID_SPAN
 
 
 def test_a_durable_unit_that_did_not_carry_the_tracer_is_untraced():
-    """Reading an uncarried field of a `DurableRunContext` raises, so telemetry treats the unit as untraced."""
+    """Reading an uncarried field of a `DurableRunContext` raises, so instrumentation treats the unit as untraced."""
     ctx = DurableRunContext[None](deps=None)
 
-    with open_span(ctx, 'example work') as span:
+    with ctx.instrumentation.open_span('example work') as span:
         pass
-    record_decision(ctx, 'example decided')
+    ctx.instrumentation.record_decision('example decided')
+    ctx.instrumentation.annotate_tool_call({'example.marked': True})
 
     assert span is INVALID_SPAN
-    assert tool_call_span(ctx) is INVALID_SPAN
     # Defaulted rather than guarded, so a capability that reads it records no content instead of raising.
     assert ctx.trace_include_content is False
+
+
+def test_a_durable_unit_that_names_no_capability_records_spans_without_a_capability_id():
+    """A tool running in a durable unit has no capability on its context: legitimate capability code, so no `UserError`."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ctx = DurableRunContext[None](deps=None, tracer=provider.get_tracer('test'), trace_include_content=False)
+
+    with ctx.instrumentation.open_span('example work', attributes={'example.kind': 'tool'}):
+        pass
+    ctx.instrumentation.record_decision('example decided')
+
+    assert [dict(span.attributes or {}) for span in exporter.get_finished_spans()] == [{'example.kind': 'tool'}, {}]
+
+
+def test_a_durable_operation_context_carries_the_capability_id():
+    """The unit reads the capability the engine named on the context, as the `capabilities` registry doesn't cross."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ctx = DurableRunContext[None](
+        deps=None, tracer=provider.get_tracer('test'), trace_include_content=False, _capability=TraceBeforeRun(id='ops')
+    )
+
+    with ctx.instrumentation.open_span('example work'):
+        pass
+    ctx.instrumentation.record_decision('example decided')
+
+    assert [dict(span.attributes or {}) for span in exporter.get_finished_spans()] == [
+        {CAPABILITY_ID: 'ops', CAPABILITY_NAMESPACE: 'example'}
+    ] * 2
+
+
+async def test_application_code_gets_a_user_error(instrumented: Instrumented):
+    """A tool the application registered isn't a capability's, so it uses `logfire.span` or its own tracer instead."""
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['noop']), capabilities=[instrumentation])
+    raised: list[str] = []
+
+    @agent.tool
+    def noop(ctx: RunContext[object]) -> str:
+        run_instrumentation = ctx.instrumentation
+        for call in (
+            lambda: run_instrumentation.open_span('example work').__enter__(),
+            lambda: run_instrumentation.record_decision('example decided'),
+            lambda: run_instrumentation.annotate_tool_call({'example.marked': True}),
+        ):
+            with pytest.raises(UserError, match=r'`logfire.span` or its own tracer') as error:
+                call()
+            raised.append(type(error.value).__name__)
+        return 'ok'
+
+    await agent.run('go')
+
+    assert raised == ['UserError'] * 3
+    assert example_spans(exporter) == []
+    assert spans_with(exporter, 'example.marked') == []
+
+
+def test_a_context_that_is_not_a_capabilitys_gets_a_user_error():
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())
+
+    with pytest.raises(UserError, match=r'`RunContext.instrumentation` is for capabilities'):
+        ctx.instrumentation.record_decision('example decided')
+
+
+async def test_spans_and_decisions_carry_the_capability_id(instrumented: Instrumented):
+    """`pydantic_ai.capability.id` is the run's id for the capability, also for a tool a capability contributes."""
+    instrumentation, exporter = instrumented(False)
+
+    @dataclass
+    class TraceInTool(AbstractCapability[object]):
+        telemetry_namespace = 'example'
+
+        def get_toolset(self) -> AbstractToolset[object]:
+            def noop(ctx: RunContext[object]) -> str:
+                with ctx.instrumentation.open_span('example in tool'):
+                    pass
+                return 'ok'
+
+            return FunctionToolset([noop])
+
+    agent = Agent(
+        TestModel(call_tools=['noop']),
+        capabilities=[TraceBeforeRun(id='before'), TraceInTool(id='in_tool'), instrumentation],
+    )
+    await agent.run('go')
+
+    assert [
+        (span.name, (span.attributes or {}).get(CAPABILITY_ID)) for span in exporter.get_finished_spans()
+    ] == snapshot(
+        [
+            ('example prepare', 'before'),
+            ('example decided', 'before'),
+            ('chat test', None),
+            ('example in tool', 'in_tool'),
+            ('execute_tool noop', None),
+            ('chat test', None),
+            ('invoke_agent agent', None),
+        ]
+    )
+
+
+async def test_annotate_tool_call_does_not_add_the_capability_id_or_prefix_keys(instrumented: Instrumented):
+    instrumentation, exporter = instrumented(False)
+    await agent_with_tool(instrumentation).run('go')
+
+    [tool_span] = [span for span in exporter.get_finished_spans() if span.name == 'execute_tool noop']
+    assert {k: v for k, v in (tool_span.attributes or {}).items() if k.startswith('example.')} == {
+        'example.marked': True,
+        'example.marked_after': True,
+        'example.marked_in_body': True,
+    }
+    assert CAPABILITY_ID not in (tool_span.attributes or {})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_annotate_tool_call_records_content_only_when_the_run_captures_it(
+    instrumented: Instrumented, include_content: bool
+):
+    instrumentation, exporter = instrumented(include_content)
+
+    @dataclass
+    class AnnotateWithContent(AbstractCapability[object]):
+        telemetry_namespace = 'example'
+
+        async def before_tool_execute(
+            self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            ctx.instrumentation.annotate_tool_call(
+                {'example.names': 'a', 'example.kind': 'tool'}, content={'example.names': 'a, private'}
+            )
+            return args
+
+    await agent_with_tool(AnnotateWithContent(), instrumentation).run('go')
+
+    [tool_span] = [span for span in exporter.get_finished_spans() if span.name == 'execute_tool noop']
+    assert (tool_span.attributes or {})['example.names'] == ('a, private' if include_content else 'a')
+    assert (tool_span.attributes or {})['example.kind'] == 'tool'
 
 
 def traced_context(tracer: Tracer, include_content: bool) -> RunContext[None]:
     return RunContext(
         deps=None, model=TestModel(), usage=RunUsage(), tracer=tracer, trace_include_content=include_content
-    )
+    )._attributed_to(TraceBeforeRun())  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -314,7 +494,7 @@ def test_an_escaping_exception_is_recorded_by_its_type(include_content: bool):
     provider.add_span_processor(SimpleSpanProcessor(exporter))
 
     with pytest.raises(ValueError):
-        with open_span(traced_context(provider.get_tracer('test'), include_content), 'example work'):
+        with traced_context(provider.get_tracer('test'), include_content).instrumentation.open_span('example work'):
             raise ValueError('private')
 
     [span] = exporter.get_finished_spans()
@@ -334,9 +514,13 @@ def test_content_replaces_an_attribute_of_the_same_key(include_content: bool):
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     ctx = traced_context(provider.get_tracer('test'), include_content)
 
-    with open_span(ctx, 'example work', attributes={'example.names': 'a'}, content={'example.names': 'a, private'}):
+    with ctx.instrumentation.open_span(
+        'example work', attributes={'example.names': 'a'}, content={'example.names': 'a, private'}
+    ):
         pass
-    record_decision(ctx, 'example decided', attributes={'example.names': 'a'}, content={'example.names': 'a, private'})
+    ctx.instrumentation.record_decision(
+        'example decided', attributes={'example.names': 'a'}, content={'example.names': 'a, private'}
+    )
 
     expected = 'a, private' if include_content else 'a'
     assert [(span.attributes or {})['example.names'] for span in exporter.get_finished_spans()] == [expected, expected]
@@ -349,7 +533,7 @@ def test_a_cancellation_is_not_an_error():
     provider.add_span_processor(SimpleSpanProcessor(exporter))
 
     with pytest.raises(asyncio.CancelledError):
-        with open_span(traced_context(provider.get_tracer('test'), True), 'example work'):
+        with traced_context(provider.get_tracer('test'), True).instrumentation.open_span('example work'):
             raise asyncio.CancelledError
 
     [span] = exporter.get_finished_spans()
@@ -361,23 +545,50 @@ def test_a_cancellation_is_not_an_error():
     [
         ApprovalRequired(),
         CallDeferred(),
+        SkipToolValidation({'validated': True}),
         SkipToolExecution('skipped'),
         SkipModelRequest(ModelResponse(parts=[TextPart('skipped')])),
+        RetryModelRequest(),
     ],
     ids=type,
 )
-def test_a_deferral_or_skip_is_not_an_error(control_flow: Exception):
-    """A capability span around a tool that asks for approval stays unmarked, like the `execute_tool` span around it."""
+def test_a_deferral_skip_or_retry_is_not_an_error(control_flow: Exception):
+    """A capability span around a tool that asks for approval stays unmarked, like the `execute_tool` span around it.
+
+    It names the exception that cut it short, so it can be told from a span that ran to the end.
+    """
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
 
     with pytest.raises(type(control_flow)):
-        with open_span(traced_context(provider.get_tracer('test'), True), 'example checked call'):
+        with traced_context(provider.get_tracer('test'), True).instrumentation.open_span('example checked call'):
             raise control_flow
 
     [span] = exporter.get_finished_spans()
-    assert (span.status.status_code.name, span.events, dict(span.attributes or {})) == ('UNSET', (), {})
+    assert (span.status.status_code.name, span.events, dict(span.attributes or {})) == (
+        'UNSET',
+        (),
+        {'pydantic_ai.capability.namespace': 'example', 'pydantic_ai.control_flow': type(control_flow).__name__},
+    )
+
+
+def test_spans_and_decisions_link_to_the_spans_that_caused_them():
+    """Background work is parented to the run and links to the tool call that started it."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer('test')
+    ctx = traced_context(tracer, False)
+
+    with tracer.start_as_current_span('execute_tool example') as cause:
+        link = Link(cause.get_span_context())
+    with ctx.instrumentation.open_span('example background work', links=[link]):
+        pass
+    ctx.instrumentation.record_decision('example decided', links=[link])
+
+    *_, work, decision = exporter.get_finished_spans()
+    assert [span.links[0].context for span in (work, decision)] == [link.context, link.context]
 
 
 class ExampleError(Exception):
@@ -391,46 +602,50 @@ def test_an_errored_span_sets_error_type_without_content():
     provider.add_span_processor(SimpleSpanProcessor(exporter))
 
     with pytest.raises(ExampleError):
-        with open_span(traced_context(provider.get_tracer('test'), False), 'example work'):
+        with traced_context(provider.get_tracer('test'), False).instrumentation.open_span('example work'):
             raise ExampleError('private')
 
     [span] = exporter.get_finished_spans()
-    assert dict(span.attributes or {}) == {'error.type': 'tests.test_telemetry.ExampleError'}
+    assert dict(span.attributes or {}) == {
+        'pydantic_ai.capability.namespace': 'example',
+        'error.type': 'tests.test_telemetry.ExampleError',
+    }
 
 
 @dataclass
-class RecordToolCallSpanOutsideToolCalls(AbstractCapability[object]):
-    """Records what `tool_call_span` returns in hooks that run outside any tool call."""
+class AnnotateOutsideToolCalls(AbstractCapability[object]):
+    """Annotates a tool call in hooks that run outside any tool call."""
 
-    seen: dict[str, object]
+    telemetry_namespace = 'example'
 
     async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
-        self.seen['for_run'] = tool_call_span(ctx)
+        ctx.instrumentation.annotate_tool_call({'example.prompt': 'for_run'})
         return self
 
     async def before_run(self, ctx: RunContext[object]) -> None:
-        self.seen['before_run'] = tool_call_span(ctx)
+        ctx.instrumentation.annotate_tool_call({'example.prompt': 'before_run'})
 
     async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        self.seen['wrap_run'] = tool_call_span(ctx)
+        ctx.instrumentation.annotate_tool_call({'example.prompt': 'wrap_run'})
         return await handler()
 
 
-async def test_tool_call_span_is_invalid_outside_a_tool_call(instrumented: Instrumented):
+async def test_annotate_tool_call_does_nothing_outside_a_tool_call(instrumented: Instrumented):
     """`for_run`, `before_run` and `wrap_run` run outside any tool call: no span, not the run's or the application's."""
-    instrumentation, _ = instrumented(True)
-    seen: dict[str, object] = {}
-    with TracerProvider().get_tracer('app').start_as_current_span('app request'):
-        await Agent(TestModel(), capabilities=[RecordToolCallSpanOutsideToolCalls(seen), instrumentation]).run('go')
+    instrumentation, exporter = instrumented(True)
+    app_exporter = InMemorySpanExporter()
+    app_provider = TracerProvider()
+    app_provider.add_span_processor(SimpleSpanProcessor(app_exporter))
+    with app_provider.get_tracer('app').start_as_current_span('app request'):
+        await Agent(TestModel(), capabilities=[AnnotateOutsideToolCalls(), instrumentation]).run('go')
 
-    assert seen == {'for_run': INVALID_SPAN, 'before_run': INVALID_SPAN, 'wrap_run': INVALID_SPAN}
+    assert marked_spans(exporter) == marked_spans(app_exporter) == []
 
 
-async def test_tool_call_span_is_invalid_in_a_sub_agent_run_inside_a_parent_tool(instrumented: Instrumented):
+async def test_annotate_tool_call_does_nothing_in_a_sub_agent_run_inside_a_parent_tool(instrumented: Instrumented):
     """A sub-agent run inside a parent's tool call never gets the parent's `execute_tool` span."""
-    instrumentation, _ = instrumented(True)
-    seen: dict[str, object] = {}
-    child = Agent(TestModel(), capabilities=[RecordToolCallSpanOutsideToolCalls(seen), instrumentation])
+    instrumentation, exporter = instrumented(True)
+    child = Agent(TestModel(), capabilities=[AnnotateOutsideToolCalls(), instrumentation])
     parent = Agent(TestModel(call_tools=['delegate']), capabilities=[instrumentation])
 
     @parent.tool_plain
@@ -440,7 +655,7 @@ async def test_tool_call_span_is_invalid_in_a_sub_agent_run_inside_a_parent_tool
 
     await parent.run('go')
 
-    assert seen == {'for_run': INVALID_SPAN, 'before_run': INVALID_SPAN, 'wrap_run': INVALID_SPAN}
+    assert marked_spans(exporter) == []
 
 
 class LeavesTheCurrentSpanTracer(Tracer):
@@ -478,40 +693,53 @@ async def test_a_sub_agent_whose_tracer_opens_no_span_does_not_write_to_its_pare
     assert spans_with(exporter, 'example.marked_in_body') == []
 
 
-async def test_tool_call_span_is_invalid_in_a_realtime_sessions_before_run(instrumented: Instrumented):
+async def test_annotate_tool_call_does_nothing_in_a_realtime_sessions_before_run(instrumented: Instrumented):
     """A realtime session's `before_run` runs outside any tool call; a tool call in the session still gets its span."""
     instrumentation, exporter = instrumented(False)
-    seen: dict[str, object] = {}
-
-    def noop() -> str:
-        return 'ok'
 
     connection = FakeRealtimeConnection([ToolCall(tool_call_id='call-1', tool_name='noop', args='{}'), ResponseDone()])
-    realtime = Agent(capabilities=[RecordToolCallSpanOutsideToolCalls(seen), MarkToolCall(), instrumentation]).realtime(
-        FakeRealtimeModel(connection), toolsets=[FunctionToolset([noop])]
-    )
-    with TracerProvider().get_tracer('app').start_as_current_span('app request'):
+    realtime = Agent(
+        capabilities=[AnnotateOutsideToolCalls(), MarkToolCall(), MarkInToolBody(), instrumentation]
+    ).realtime(FakeRealtimeModel(connection))
+    app_exporter = InMemorySpanExporter()
+    app_provider = TracerProvider()
+    app_provider.add_span_processor(SimpleSpanProcessor(app_exporter))
+    with app_provider.get_tracer('app').start_as_current_span('app request'):
         async with realtime.session() as session:
             _ = [event async for event in session]
 
-    assert seen['before_run'] is INVALID_SPAN
+    assert marked_spans(exporter) == marked_spans(app_exporter) == []
     assert spans_with(exporter, 'example.marked') == ['execute_tool noop']
 
 
 @dataclass
-class RecordToolCallSpanAroundTheCall(AbstractCapability[object]):
-    """Records what `tool_call_span` returns where `Instrumentation` doesn't have the call's span open."""
+class AnnotateAroundTheCall(AbstractCapability[object]):
+    """Annotates where `Instrumentation` doesn't have the call's span open, and from a task that outlives the call."""
 
-    seen: dict[str, object]
+    telemetry_namespace = 'example'
+
+    late_tasks: list[asyncio.Task[None]]
+    tool_returned: asyncio.Event
 
     def get_ordering(self) -> CapabilityOrdering:
         # `Instrumentation` is outermost too; listed first, this one's `wrap_tool_execute` wraps it.
         return CapabilityOrdering(position='outermost')
 
+    def get_toolset(self) -> AbstractToolset[object]:
+        async def after_the_call(ctx: RunContext[object]) -> None:
+            await self.tool_returned.wait()
+            ctx.instrumentation.annotate_tool_call({'example.prompt': 'task that outlives the call'})
+
+        async def noop(ctx: RunContext[object]) -> str:
+            self.late_tasks.append(asyncio.create_task(after_the_call(ctx)))
+            return 'ok'
+
+        return FunctionToolset([noop])
+
     async def before_tool_validate(
         self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
     ) -> RawToolArgs:
-        self.seen['before_tool_validate'] = tool_call_span(ctx)
+        ctx.instrumentation.annotate_tool_call({'example.prompt': 'before_tool_validate'})
         return args
 
     async def wrap_tool_execute(
@@ -523,33 +751,284 @@ class RecordToolCallSpanAroundTheCall(AbstractCapability[object]):
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
     ) -> Any:
-        self.seen['wrap_tool_execute outside Instrumentation'] = tool_call_span(ctx)
+        ctx.instrumentation.annotate_tool_call({'example.prompt': 'wrap_tool_execute outside Instrumentation'})
         return await handler(args)
 
 
-async def test_tool_call_span_is_invalid_where_the_calls_span_is_not_open(instrumented: Instrumented):
+async def test_annotate_tool_call_does_nothing_where_the_calls_span_is_not_open(instrumented: Instrumented):
     """`before_tool_validate` and an outer `wrap_tool_execute` run before the span opens; a late task after it ends."""
-    instrumentation, _ = instrumented(False)
-    seen: dict[str, object] = {}
+    instrumentation, exporter = instrumented(False)
     tool_returned = asyncio.Event()
     late_tasks: list[asyncio.Task[None]] = []
-    agent = Agent(TestModel(call_tools=['noop']), capabilities=[RecordToolCallSpanAroundTheCall(seen), instrumentation])
-
-    async def after_the_call(ctx: RunContext[object]) -> None:
-        await tool_returned.wait()
-        seen['task that outlives the call'] = tool_call_span(ctx)
-
-    @agent.tool
-    async def noop(ctx: RunContext[object]) -> str:
-        late_tasks.append(asyncio.create_task(after_the_call(ctx)))
-        return 'ok'
+    agent = Agent(
+        TestModel(call_tools=['noop']), capabilities=[AnnotateAroundTheCall(late_tasks, tool_returned), instrumentation]
+    )
 
     await agent.run('go')
     tool_returned.set()
     await asyncio.gather(*late_tasks)
 
-    assert seen == {
-        'before_tool_validate': INVALID_SPAN,
-        'wrap_tool_execute outside Instrumentation': INVALID_SPAN,
-        'task that outlives the call': INVALID_SPAN,
+    assert marked_spans(exporter) == []
+
+
+def _provider() -> tuple[TracerProvider, InMemorySpanExporter]:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return provider, exporter
+
+
+def _context_of(capability: AbstractCapability[object], provider: TracerProvider, *, include_content: bool = True):
+    return RunContext(
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        tracer=provider.get_tracer('test'),
+        trace_include_content=include_content,
+    )._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
+
+
+@dataclass
+class AcmeNoDeletes(AbstractCapability[object]):
+    telemetry_namespace = 'acme.no_deletes'
+
+
+@dataclass
+class NoNamespace(AbstractCapability[object]):
+    pass
+
+
+@dataclass
+class InPackage(AbstractCapability[object]):
+    telemetry_namespace = 'guardrail'
+
+
+InPackage.__module__ = 'pydantic_ai_harness.guardrails'
+
+
+def _record(ctx: RunContext[object], method: str, attributes: dict[str, AttributeValue], content: dict[str, str]):
+    if method == 'open_span':
+        with ctx.instrumentation.open_span('example work', attributes=attributes, content=content):
+            pass
+    elif method == 'record_decision':
+        ctx.instrumentation.record_decision('example decided', attributes=attributes, content=content)
+    else:
+        ctx.instrumentation.annotate_tool_call(attributes, content=content)
+
+
+def test_the_telemetry_namespace_is_stamped_next_to_the_id():
+    provider, exporter = _provider()
+    ctx = _context_of(AcmeNoDeletes(id='deletes'), provider)
+
+    with ctx.instrumentation.open_span('example work', attributes={'acme.no_deletes.kind': 'x'}):
+        pass
+    ctx.instrumentation.record_decision('example decided', content={'acme.no_deletes.arguments': '{}'})
+
+    assert [dict(span.attributes or {}) for span in exporter.get_finished_spans()] == snapshot(
+        [
+            {
+                'acme.no_deletes.kind': 'x',
+                'pydantic_ai.capability.id': 'deletes',
+                'pydantic_ai.capability.namespace': 'acme.no_deletes',
+            },
+            {
+                'pydantic_ai.capability.id': 'deletes',
+                'pydantic_ai.capability.namespace': 'acme.no_deletes',
+                'acme.no_deletes.arguments': '{}',
+            },
+        ]
+    )
+
+
+def test_no_namespace_is_stamped_without_one_declared():
+    provider, exporter = _provider()
+    ctx = _context_of(NoNamespace(id='plain'), provider)
+
+    with ctx.instrumentation.open_span('example work', attributes={'gen_ai.tool.name': 'x'}):
+        pass
+
+    [span] = exporter.get_finished_spans()
+    assert dict(span.attributes or {}) == {'gen_ai.tool.name': 'x', CAPABILITY_ID: 'plain'}
+
+
+@pytest.mark.parametrize('method', ['open_span', 'record_decision', 'annotate_tool_call'])
+def test_own_and_standard_prefixes_are_accepted(method: str):
+    provider, _ = _provider()
+    ctx = _context_of(AcmeNoDeletes(id='deletes'), provider)
+
+    _record(
+        ctx,
+        method,
+        {'acme.no_deletes.kind': 'x', 'gen_ai.tool.name': 't', 'error.type': 'E', 'http.request.method': 'GET'},
+        {'acme.no_deletes.arguments': '{}', 'url.full': 'https://example.com', 'process.exit.code': '1'},
+    )
+
+
+@pytest.mark.parametrize('method', ['open_span', 'record_decision', 'annotate_tool_call'])
+@pytest.mark.parametrize('where', ['attributes', 'content'])
+def test_a_key_outside_the_namespace_raises(method: str, where: str):
+    provider, exporter = _provider()
+    ctx = _context_of(AcmeNoDeletes(id='deletes'), provider)
+    bad = {'example.kind': 'x', 'acme.no_deletes_extra': 'y'}
+
+    with pytest.raises(UserError) as error:
+        _record(
+            ctx,
+            method,
+            dict[str, AttributeValue](bad) if where == 'attributes' else {},
+            bad if where == 'content' else {},
+        )
+
+    assert str(error.value) == snapshot(
+        '`AcmeNoDeletes` can only record attributes named `acme.no_deletes.*`, `gen_ai.*`, `error.*`, `exception.*`, '
+        '`http.*`, `url.*`, `server.*`, `file.*`, `process.*`, not `acme.no_deletes_extra`, `example.kind`.'
+    )
+    assert exporter.get_finished_spans() == ()
+
+
+def test_without_a_namespace_only_standard_keys_are_allowed():
+    provider, _ = _provider()
+    ctx = _context_of(NoNamespace(id='plain'), provider)
+
+    ctx.instrumentation.record_decision('example decided', attributes={'gen_ai.tool.name': 't'})
+    with pytest.raises(UserError, match=r'Set `telemetry_namespace` on `NoNamespace`') as error:
+        ctx.instrumentation.record_decision('example decided', attributes={'example.kind': 'x'})
+    assert '`example.kind`' in str(error.value)
+
+
+def test_in_package_capabilities_prefix_their_namespace_with_pydantic_ai():
+    provider, exporter = _provider()
+    ctx = _context_of(InPackage(id='guard'), provider)
+
+    ctx.instrumentation.record_decision('example decided', attributes={'pydantic_ai.guardrail.action': 'blocked'})
+    with pytest.raises(UserError, match=r'`pydantic_ai.guardrail.\*`') as error:
+        ctx.instrumentation.record_decision('example decided', attributes={'guardrail.action': 'blocked'})
+    assert '`guardrail.action`' in str(error.value)
+    [span] = exporter.get_finished_spans()
+    assert (span.attributes or {})[CAPABILITY_NAMESPACE] == 'guardrail'
+
+
+@dataclass
+class AppGuard(InPackage):
+    """An application's subclass of a first-party capability: it inherits the namespace and the hooks recording under it."""
+
+
+def test_an_application_subclass_of_a_first_party_capability_keeps_its_prefix():
+    provider, exporter = _provider()
+    ctx = _context_of(AppGuard(id='guard'), provider)
+
+    ctx.instrumentation.record_decision('example decided', attributes={'pydantic_ai.guardrail.action': 'blocked'})
+    [span] = exporter.get_finished_spans()
+    assert (span.attributes or {})['pydantic_ai.guardrail.action'] == 'blocked'
+
+
+@pytest.mark.parametrize(
+    'namespace', ['', 'acme..x', '.acme', 'pydantic_ai.foo', 'gen_ai', 'http.acme', 'browser', 'db.acme', 'rpc', 'user']
+)
+def test_an_invalid_telemetry_namespace_is_rejected_at_class_definition(namespace: str):
+    with pytest.raises(UserError, match='invalid `telemetry_namespace`'):
+
+        class Bad(AbstractCapability[object]):  # pyright: ignore[reportUnusedClass]
+            telemetry_namespace = namespace
+
+
+def test_every_standard_attribute_prefix_is_a_reserved_namespace_root():
+    """A namespace can never claim keys a capability is also allowed to record as standard ones."""
+    from pydantic_ai._telemetry import _STANDARD_PREFIXES, RESERVED_NAMESPACE_ROOTS  # pyright: ignore[reportPrivateUsage]
+
+    assert {prefix.removesuffix('.') for prefix in _STANDARD_PREFIXES} <= RESERVED_NAMESPACE_ROOTS
+
+
+def test_third_party_capabilities_do_not_get_the_pydantic_ai_prefix():
+    provider, _ = _provider()
+    ctx = _context_of(AcmeNoDeletes(id='deletes'), provider)
+
+    with pytest.raises(UserError):
+        ctx.instrumentation.record_decision('example decided', attributes={'pydantic_ai.acme.no_deletes.kind': 'x'})
+
+
+def test_a_for_run_capability_without_an_id_is_checked_and_stamped_with_its_namespace():
+    """In `for_run` the capability's class is known before its run id, so its namespace applies and no id is stamped."""
+    provider, exporter = _provider()
+    ctx = _context_of(AcmeNoDeletes(), provider)
+
+    with pytest.raises(UserError, match=r'`AcmeNoDeletes` can only record'):
+        ctx.instrumentation.record_decision('example decided', attributes={'anything.goes': 'x'})
+    ctx.instrumentation.record_decision('example decided', attributes={'acme.no_deletes.kind': 'x'})
+
+    [span] = exporter.get_finished_spans()
+    assert dict(span.attributes or {}) == {
+        'acme.no_deletes.kind': 'x',
+        'pydantic_ai.capability.namespace': 'acme.no_deletes',
     }
+
+
+@dataclass
+class GuardsDeletes(AbstractCapability[object]):
+    """Records from a hook and from a tool body it contributes, under its own namespace."""
+
+    telemetry_namespace = 'acme.no_deletes'
+
+    def get_toolset(self) -> FunctionToolset[object]:
+        toolset = FunctionToolset[object]()
+
+        @toolset.tool
+        def delete_file(ctx: RunContext[object]) -> str:
+            ctx.instrumentation.record_decision('no_deletes tool body', attributes={'acme.no_deletes.where': 'tool'})
+            return 'deleted'
+
+        return toolset
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        ctx.instrumentation.record_decision('no_deletes hook', attributes={'acme.no_deletes.where': 'hook'})
+        return await handler(args)
+
+
+@pytest.mark.parametrize('wrapper', ['prefix', 'dynamic'])
+async def test_a_wrapped_capability_records_under_its_own_namespace(instrumented: Instrumented, wrapper: str):
+    """A wrapper hands the wrapped capability its own context, so the namespace is looked up through the wrapper."""
+    wrapped = (
+        PrefixTools(wrapped=GuardsDeletes(), prefix='x')
+        if wrapper == 'prefix'
+        else DynamicCapability[object](lambda _: GuardsDeletes())
+    )
+    instrumentation, exporter = instrumented(True)
+    await Agent(TestModel(), capabilities=[wrapped, instrumentation]).run('go')
+
+    decisions = {
+        span.name: dict(span.attributes or {})
+        for span in exporter.get_finished_spans()
+        if span.name.startswith('no_deletes')
+    }
+    assert sorted(decisions) == ['no_deletes hook', 'no_deletes tool body']
+    for name, attributes in decisions.items():
+        assert attributes['acme.no_deletes.where'] == ('hook' if name == 'no_deletes hook' else 'tool')
+        assert attributes['pydantic_ai.capability.namespace'] == 'acme.no_deletes'
+
+
+def test_a_durable_unit_without_a_capability_skips_the_check_and_the_stamp():
+    provider, exporter = _provider()
+    ctx = DurableRunContext[None](deps=None, tracer=provider.get_tracer('test'), trace_include_content=False)
+
+    ctx.instrumentation.record_decision('example decided', attributes={'anything.goes': 'x'})
+
+    [span] = exporter.get_finished_spans()
+    assert dict(span.attributes or {}) == {'anything.goes': 'x'}
+
+
+def test_a_durable_operation_checks_the_keys_against_its_capability():
+    provider, _ = _provider()
+    ctx = DurableRunContext[None](
+        deps=None, tracer=provider.get_tracer('test'), trace_include_content=False, _capability=AcmeNoDeletes(id='ops')
+    )
+
+    with pytest.raises(UserError, match=r'`AcmeNoDeletes` can only record'):
+        ctx.instrumentation.record_decision('example decided', attributes={'anything.goes': 'x'})

@@ -23,7 +23,7 @@ from .. import _utils, usage
 from .._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID
 from .._instrumentation import model_attributes, open_request_policy, record_uncaught_errors, safe_to_json
 from .._json_schema import InlinedValues
-from .._output import DEFAULT_OUTPUT_TOOL_DESCRIPTION, DEFAULT_OUTPUT_TOOL_NAME
+from .._output import DEFAULT_OUTPUT_TOOL_DESCRIPTION
 from .._run_context import RunContext
 from .._warnings import PydanticAIDeprecationWarning
 from ..exceptions import ModelAPIError, PartialRubricWarning, UnexpectedModelBehavior, UserError
@@ -64,6 +64,7 @@ from ..messages import (
     is_multi_modal_content,
     tool_return_ta,
 )
+from ..output import DEFAULT_OUTPUT_TOOL_NAME
 from ..profiles import ModelProfile, merge_profile
 from ..profiles.decision import DecisionModelProfile
 from ..providers import InterfaceClient
@@ -75,12 +76,12 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 
 __all__ = (
@@ -953,7 +954,7 @@ class DecisionModel(Model[InterfaceClient]):
             if isinstance(item, BinaryContent):
                 images.append(item)
             else:
-                downloaded = await download_item(item, data_format='bytes')
+                downloaded = await _download_item(item, data_format='bytes')
                 image = BinaryContent(
                     downloaded['data'], media_type=downloaded['data_type'], vendor_metadata=item.vendor_metadata
                 )

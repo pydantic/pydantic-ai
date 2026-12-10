@@ -47,10 +47,8 @@ def check_query(query: str) -> None:
         raise ModelRetry(f'Search queries must contain at most {MAX_QUERY_TERMS} unique terms.')
 
 
-def compute_idf(term: str, term_counts: list[Counter[str]]) -> float:
+def compute_idf(df: int, n: int) -> float:
     """Inverse document frequency, standard BM25 form `ln((N - df + 0.5)/(df + 0.5) + 1)`."""
-    n = len(term_counts)
-    df = sum(1 for counts in term_counts if term in counts)
     if df == 0:
         return 0.0
     return math.log((n - df + 0.5) / (df + 0.5) + 1.0)
@@ -77,26 +75,34 @@ def bm25_score(
     return score
 
 
+def bm25_scores(
+    query_terms: list[str], term_counts: list[Counter[str]], n: int, avgdl: float, params: Bm25Params
+) -> list[tuple[int, float]]:
+    """Score documents against a corpus of `n` documents averaging `avgdl` tokens.
+
+    `term_counts` must hold every document of the corpus that contains a query term, since
+    document frequency is counted over it; documents holding none may be left out. Returns
+    the indices into `term_counts` scoring above zero, best first, ties in input order.
+    """
+    idf_scores = {term: compute_idf(sum(1 for counts in term_counts if term in counts), n) for term in query_terms}
+    results: list[tuple[int, float]] = []
+    for index, counts in enumerate(term_counts):
+        score = bm25_score(query_terms, counts, counts.total(), idf_scores, avgdl, params)
+        if score > 0:
+            results.append((index, score))
+    results.sort(key=lambda item: item[1], reverse=True)
+    return results
+
+
 def bm25_rank(query: str, documents: list[str], params: Bm25Params) -> list[tuple[int, float]]:
     """Rank documents by BM25 relevance, descending; only scores greater than zero."""
     query_terms = list(dict.fromkeys(tokenize(query)))
     if not query_terms or not documents:
         return []
-
     # Tokenize each document once; df, tf, and length all read the same counts.
     term_counts = [Counter(tokenize(doc)) for doc in documents]
-    lengths = [counts.total() for counts in term_counts]
-    avgdl = sum(lengths) / len(lengths)
-    idf_scores = {term: compute_idf(term, term_counts) for term in query_terms}
-
-    results: list[tuple[int, float]] = []
-    for index, (counts, dl) in enumerate(zip(term_counts, lengths)):
-        score = bm25_score(query_terms, counts, dl, idf_scores, avgdl, params)
-        if score > 0:
-            results.append((index, score))
-
-    results.sort(key=lambda item: item[1], reverse=True)
-    return results
+    avgdl = sum(counts.total() for counts in term_counts) / len(term_counts)
+    return bm25_scores(query_terms, term_counts, len(term_counts), avgdl, params)
 
 
 def clip(text: str, limit: int, terms: frozenset[str] | None) -> str:

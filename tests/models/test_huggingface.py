@@ -238,6 +238,32 @@ Hello! 👋 How can I help you today?\
 
 
 @pytest.mark.vcr()
+@pytest.mark.parametrize(
+    ('stream', 'expected_output'),
+    [pytest.param(False, snapshot('Paris'), id='run'), pytest.param(True, snapshot('Paris'), id='stream')],
+)
+async def test_default_route_reports_the_router(
+    allow_model_requests: None, huggingface_api_key: str, stream: bool, expected_output: str
+):
+    """Without `provider_name`, the router picks the provider, and the response reports the router as its URL."""
+    agent = Agent(
+        HuggingFaceModel('meta-llama/Llama-3.1-8B-Instruct', provider=HuggingFaceProvider(api_key=huggingface_api_key))
+    )
+    prompt = 'What is the capital of France? Answer with one word.'
+    if stream:
+        async with agent.run_stream(prompt) as result:
+            output = await result.get_output()
+        response = result.response
+    else:
+        run_result = await agent.run(prompt)
+        output = run_result.output
+        response = run_result.response
+
+    assert output == expected_output
+    assert response.provider_url == 'https://router.huggingface.co'
+
+
+@pytest.mark.vcr()
 async def test_request_simple_usage(allow_model_requests: None, huggingface_api_key: str):
     model = HuggingFaceModel(
         'deepseek-ai/DeepSeek-R1',
@@ -279,6 +305,7 @@ async def test_request_structured_response(allow_model_requests: None, huggingfa
                         tool_name='final_result',
                         args='{"response":[2,3,5]}',
                         tool_call_id='call_7qxjvbuxpm6017n3jcq1uqwt',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=19, output_tokens=29, cost=Decimal('0.000260')),
@@ -299,6 +326,7 @@ async def test_request_structured_response(allow_model_requests: None, huggingfa
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_7qxjvbuxpm6017n3jcq1uqwt',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
