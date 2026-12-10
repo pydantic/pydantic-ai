@@ -143,6 +143,23 @@ async def test_an_agents_own_workspace_gets_them_beneath_its_own_entries(tmp_pat
         await shell.close('exit')
 
 
+async def test_an_agents_own_workspace_gets_its_folders_paths_after_the_session_moves(tmp_path: Path) -> None:
+    """Under `--agent`, a session moved elsewhere still lowers the untrusted paths of the agent's folder."""
+    folder, store = _folder(tmp_path, trusted=True)
+    moved = tmp_path / 'moved'
+    moved.mkdir()
+    store.set_workspace_trust(trust_scope(moved).key, trusted=True)
+    probe = AuthorityProbe()
+    shell = _agent_shell(moved, store, LocalWorkspace[None](folder), plugins=(probe,))
+    shell.session.agent_folder = folder.resolve()
+    try:
+        await shell.session.prompt('one')
+        assert probe.seen['libs/sub/AGENTS.md'] == 'none'
+        assert probe.seen['AGENTS.md'] == 'operator'
+    finally:
+        await shell.close('exit')
+
+
 def test_pax_grants_stay_beneath_an_agents_directory_entries(tmp_path: Path) -> None:
     """Unit-tested: a session can't place a Pax grant inside a directory the agent lowered.
 
