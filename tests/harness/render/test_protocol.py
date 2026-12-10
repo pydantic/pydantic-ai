@@ -529,6 +529,7 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_run_held_toolsets',  # a child task may run in another process, so it enters its own toolsets
         '_output_submitter',  # live view of the run's output pipeline; a child task can't submit the output
         '_dispatched_tool_name',  # names a tool in the live `tool_manager`, which a child task doesn't have
+        '_dispatched_capability',  # the live capability that owned that tool
         '_answered_by',  # read only by the run's `Instrumentation` span, never inside a child task
     }
     carried_only_when_set = {
