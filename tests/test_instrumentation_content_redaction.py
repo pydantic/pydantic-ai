@@ -716,8 +716,8 @@ async def test_url_derived_mcp_id_on_a_tool_return_part_kept_in_metadata_is_mask
     # Only the telemetry is masked: the history keeps what the tool returned.
     tool_return = result.all_messages()[2].parts[0]
     assert isinstance(tool_return, ToolReturnPart)
-    assert isinstance(tool_return.metadata, dict)
-    [held] = tool_return.metadata['tool_returns']
+    held_returns: list[ToolReturnPart] = tool_return.metadata['tool_returns']
+    [held] = held_returns
     assert [attachment.capability_id for attachment in held.attachments] == [capability.id, 'docs']
 
 
@@ -2066,10 +2066,13 @@ def test_a_binary_preview_in_a_url_attachments_vendor_metadata_is_redacted() -> 
         attachments=[ToolResultAttachment(content=image, tool_call_id='call', tool_name='relay', capability_id='docs')],
     )
 
-    redacted = _redact_tool_return_part(part, lambda value: _replace_binary_content(value, set(), None, True))
+    # A part with attachments is serialized to a dict.
+    redacted = cast(
+        dict[str, Any], _redact_tool_return_part(part, lambda value: _replace_binary_content(value, set(), None, True))
+    )
 
     assert 'SECRETBYTES' not in str(redacted)
-    [attachment] = redacted['attachments']  # pyright: ignore[reportIndexIssue, reportCallIssue, reportArgumentType]
+    [attachment] = redacted['attachments']
     assert attachment['content'].vendor_metadata == {
         'preview': {
             'media_type': 'image/png',

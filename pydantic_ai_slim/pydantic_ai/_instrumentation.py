@@ -763,12 +763,11 @@ class _AttachmentIdMask:
         """`value` with the IDs masked. `active` holds the containers on the path to `value`, to stop at a cycle."""
         from pydantic_ai.messages import BaseToolReturnPart, ToolReturn
 
-        if not isinstance(value, (ToolReturn, BaseToolReturnPart, Mapping, list, tuple)):
-            return value
         if active is None:
             active = set()
+        # Taken before the `isinstance` check, which leaves a container's type arguments unknown.
         identity = id(value)
-        if identity in active:
+        if identity in active or not isinstance(value, (ToolReturn, BaseToolReturnPart, Mapping, list, tuple)):
             return value
         active.add(identity)
         try:

@@ -268,14 +268,14 @@ def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework:
     return value
 
 
-def _unset_tool_fields(obj: ToolDefinition | BaseToolCallPart | BaseToolReturnPart) -> frozenset[str]:
+def _unset_tool_fields(obj: object) -> frozenset[str]:
     """The fields of a tool definition, call or return added after keys were first computed, while unset.
 
     They're left out while unset, so a flow retried across the upgrade hits; set, they stay in the key, since the
-    model task's cached response carries them.
+    model task's cached response carries them. Any other object has none.
     """
     unset: set[str] = set()
-    if obj.ui_visibility is None:
+    if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
         unset.add('ui_visibility')
     if isinstance(obj, ToolReturnPart) and not obj.attachments:
         unset.add('attachments')
@@ -296,7 +296,7 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
     elif isinstance(obj, InstructionDeltaPart) and obj.authority == 'operator':
         # A lowered authority changes how the block is rendered, so it stays in the key.
         excluded_fields |= _OPERATOR_AUTHORITY_EXCLUDED_FIELDS
-    elif isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart):
+    else:
         excluded_fields |= _unset_tool_fields(obj)
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         # Left out while unset, for the same reason: keys stay what they were before the field was added.
