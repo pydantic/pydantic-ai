@@ -244,11 +244,11 @@ async def test_task_and_install_progress_dispatch_to_their_on_hooks() -> None:
     loaded = load_plugin(Progress, host())
     assert plugin_handles(loaded, TaskProgress)
     assert plugin_handles(loaded, InstallProgress)
-    with pytest.warns(DeprecationWarning, match='plugin_handles'):
+    with pytest.warns(DeprecationWarning, match='menu internal'):
         assert loaded.handles(TaskProgress)  # pyright: ignore[reportDeprecated]
-    with pytest.warns(DeprecationWarning, match='plugin_summary'):
+    with pytest.warns(DeprecationWarning, match='menu internal'):
         assert loaded.summary() == '2 hooks'  # pyright: ignore[reportDeprecated]
-    with pytest.warns(DeprecationWarning, match='plugin_tool_names'):
+    with pytest.warns(DeprecationWarning, match='menu internal'):
         assert loaded.tool_names() == []  # pyright: ignore[reportDeprecated]
     for event in progress_events():
         await loaded.dispatch(event)

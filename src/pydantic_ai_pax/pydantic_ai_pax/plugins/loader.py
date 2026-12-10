@@ -36,7 +36,7 @@ from pydantic_ai_pax.config.plugin_requirements import (
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations, canonical_plugin_id
 from pydantic_ai_pax.models.profiles import provider_of
 from pydantic_ai_pax.plugins import (
-    HANDLERS,
+    _HANDLERS,  # pyright: ignore[reportPrivateUsage] -- same package
     ComposerAnswerer,
     Conversation,
     DepsT,
@@ -1471,7 +1471,7 @@ async def _end_failed_session(plugin: Plugin[BaseModel, DepsT]) -> BaseException
 
 def plugin_handles(loaded: LoadedPlugin[DepsT], event: type[HostEvent]) -> bool:
     """Whether `loaded`'s plugin overrides the `on_*` method for `event`, rather than inheriting the no-op."""
-    name = HANDLERS[event]
+    name = _HANDLERS[event]
     return getattr(type(loaded.plugin), name) is not getattr(Plugin, name)
 
 
@@ -1481,7 +1481,7 @@ def plugin_summary(loaded: LoadedPlugin[DepsT]) -> str:
     has_render = plugin_type.render is not Plugin.render or plugin_type.render_task is not Plugin.render_task
     counts = (
         (len(list(loaded.commands)), 'command', 'commands'),
-        (sum(plugin_handles(loaded, event) for event in HANDLERS), 'hook', 'hooks'),
+        (sum(plugin_handles(loaded, event) for event in _HANDLERS), 'hook', 'hooks'),
         (len(loaded.capabilities), 'capability', 'capabilities'),
         (int(has_render), 'renderer', 'renderers'),
         (len(loaded.status_segments), 'status segment', 'status segments'),

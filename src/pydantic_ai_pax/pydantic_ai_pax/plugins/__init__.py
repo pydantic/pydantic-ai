@@ -1701,7 +1701,7 @@ class Plugin(Generic[SettingsT, DepsT]):
         """`/update` started installing a newer Pax, uv printed a line, or the install ended."""
 
 
-HANDLERS: dict[type[HostEvent], str] = {
+_HANDLERS: dict[type[HostEvent], str] = {
     SessionStart: 'on_session_start',
     SessionEnd: 'on_session_end',
     TurnStart: 'on_turn_start',
@@ -1714,7 +1714,6 @@ HANDLERS: dict[type[HostEvent], str] = {
     ForkEnd: 'on_fork_end',
     InstallProgress: 'on_install_progress',
 }
-"""The `Plugin` method each host event calls."""
 
 
 # Re-exported lazily to avoid import cycles (e.g. `mcp` imports `plugins`) and keep UI/keyring/HTTP modules off startup.
@@ -1768,25 +1767,25 @@ class LoadedPlugin(Generic[DepsT]):
 
     async def dispatch(self, event: HostEvent) -> None:
         """Hand a host event to the plugin's matching `on_*` method."""
-        await getattr(self.plugin, HANDLERS[type(event)])(event)
+        await getattr(self.plugin, _HANDLERS[type(event)])(event)
 
-    @deprecated('Use `pydantic_ai_pax.plugins.loader.plugin_handles(loaded, event)`; removed in 1.0.')
+    @deprecated('A `/plugins` menu internal; removed in 1.0.')
     def handles(self, event: type[HostEvent]) -> bool:
-        """Deprecated: use `pydantic_ai_pax.plugins.loader.plugin_handles`."""
+        """Deprecated `/plugins` menu internal."""
         from pydantic_ai_pax.plugins.loader import plugin_handles
 
         return plugin_handles(self, event)
 
-    @deprecated('Use `pydantic_ai_pax.plugins.loader.plugin_summary(loaded)`; removed in 1.0.')
+    @deprecated('A `/plugins` menu internal; removed in 1.0.')
     def summary(self) -> str:
-        """Deprecated: use `pydantic_ai_pax.plugins.loader.plugin_summary`."""
+        """Deprecated `/plugins` menu internal."""
         from pydantic_ai_pax.plugins.loader import plugin_summary
 
         return plugin_summary(self)
 
-    @deprecated('Use `pydantic_ai_pax.plugins.loader.plugin_tool_names(loaded)`; removed in 1.0.')
+    @deprecated('A `/plugins` menu internal; removed in 1.0.')
     def tool_names(self) -> list[str] | None:
-        """Deprecated: use `pydantic_ai_pax.plugins.loader.plugin_tool_names`."""
+        """Deprecated `/plugins` menu internal."""
         from pydantic_ai_pax.plugins.loader import plugin_tool_names
 
         return plugin_tool_names(self)
