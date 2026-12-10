@@ -1939,7 +1939,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             folder=folder,
             attaches=self.session.agent_folder is None,
             run_level=run_level,
-            linked=self.session.linked_root,
+            linked=self.session.linked_root(folder),
         )
 
     async def _shell_line(self, command: str) -> str | None:

@@ -229,9 +229,13 @@ async def test_the_footer_with_a_workspace_through_a_link(folder: Path, bwrap_lo
     session = Session(agent, deps=None, plugins=loaded.capabilities, workspace=folder)
     loaded.host.conversation = session
     configured = session.configured_capabilities
-    assert runs_unwrapped(configured, [], folder=folder, attaches=True, linked=session.linked_root)
+    assert runs_unwrapped(configured, [], folder=folder, attaches=True, linked=session.linked_root(folder))
     await session.prompt('go')
-    assert not runs_unwrapped(configured, [], folder=folder, attaches=True, linked=session.linked_root)
+    assert not runs_unwrapped(configured, [], folder=folder, attaches=True, linked=session.linked_root(folder))
+    # Moved elsewhere, the agent's workspace no longer counts as wrapped.
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    assert runs_unwrapped(configured, [], folder=elsewhere, attaches=True, linked=session.linked_root(elsewhere))
 
 
 async def test_off_by_default(folder: Path, bwrap_log: Path) -> None:

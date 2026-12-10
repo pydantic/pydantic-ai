@@ -857,9 +857,8 @@ def agent_workspace(
 
     Left at the default authority, it gets `authority`, and `path_authority` beneath its own entries; its `env` stays
     as the agent set it. It's in what each `ConversationWorkspace.local_wrapper` wraps it in, with its own `id`,
-    `env` and root. `None` when there's
-    nothing to change, or when a `ConversationWorkspace` supplies the workspace of a run continuing `messages`.
-    Resolves links, so call it off the event loop.
+    `env` and root. `None` when there's nothing to change, or when a `ConversationWorkspace` supplies the workspace
+    of a run continuing `messages`. Resolves links, so call it off the event loop.
     """
     if _conversation_supplies(configured, messages) or (own := _promotable(configured, folder, run_level)) is None:
         return None
@@ -1065,12 +1064,12 @@ class Session(Generic[DepsT, OutputT]):
     ) -> None:
         self.delegations: DelegationTasks | None = None
         self.agent_folder: Path | None = None
-        self.linked_root: str | None = None
-        """The root of the agent's own workspace the last run set up, for the footer, which resolves no links."""
         """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to.
 
         Set, Pax adds no workspace of its own: the agent's runs use only the one it supplies.
         """
+        self._set_up_root: tuple[Path, str] | None = None
+        """The folder the last run set up the agent's own workspace for, and its root as written."""
         self.conversations = conversations
         self.workspace = str((workspace or Path.cwd()).resolve())
         self.summary = summary or ConversationSummary(workspace=self.workspace)
@@ -1896,12 +1895,13 @@ class Session(Generic[DepsT, OutputT]):
                 path_authority=path_authority,
             )
         )
+        self._set_up_root = None
         if own is not None:
             capabilities.append(own)
             inner = own
             while isinstance(inner, WrapperCapability):
                 inner = inner.wrapped
-            self.linked_root = os.path.normpath(cast('LocalWorkspace[DepsT]', inner).working_dir)
+            self._set_up_root = folder, os.path.normpath(cast('LocalWorkspace[DepsT]', inner).working_dir)
         if self.agent_folder is not None:
             return False
         if (
@@ -1912,6 +1912,10 @@ class Session(Generic[DepsT, OutputT]):
             return False
         capabilities.append(local)
         return True
+
+    def linked_root(self, folder: Path) -> str | None:
+        """The root of the agent's own workspace the last run set up for `folder`, which the footer can't resolve."""
+        return self._set_up_root[1] if self._set_up_root and self._set_up_root[0] == folder else None
 
     def _take_monty_notes(self) -> list[str]:
         """The notes for cells run in this conversation since the last prompt; others are dropped."""
