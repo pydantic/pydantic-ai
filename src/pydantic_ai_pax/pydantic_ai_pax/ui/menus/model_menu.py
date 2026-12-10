@@ -305,12 +305,13 @@ class ModelMenu:
         self.context = context
         self.provider = provider
         self.discovered = tuple(discovered)
+        saved: list[str] = [name for name in context.store.models() if '@' not in name.partition(':')[0]]
         self.models = [
             model
             for model in catalog(
                 include=[
                     name
-                    for name in (context.settings.model or '', *context.store.models(), *context.plugin_models())
+                    for name in (context.settings.model or '', *saved, *context.plugin_models())
                     if chain_name(name) is None
                 ],
                 discovered=self.discovered,
@@ -366,8 +367,8 @@ class ModelMenu:
         ]
         return '\n'.join(lines)
 
-    def build(self, initial: int = 0) -> Menu:
-        """The model list, opened on the current model."""
+    def build(self, initial: int = 1) -> Menu:
+        """The model list, defaulting to the first catalog row."""
         return (
             MenuBuilder('Models')
             .style(markdown_style())
@@ -399,8 +400,10 @@ class ModelMenu:
         return next((model for model in self.models if model.name == name), None)
 
     def index_of(self, name: str | None) -> int:
-        """Where a model sits in the list, or 0."""
-        return next((index for index, model in enumerate(self.models, start=1) if model.name == name), 0)
+        """Where a model sits, falling back to the first catalog row or the sole custom row."""
+        return next(
+            (index for index, model in enumerate(self.models, start=1) if model.name == name), 1 if self.models else 0
+        )
 
     def providers(self) -> list[str]:
         """Unique provider prefixes from the merged catalog."""
@@ -420,7 +423,7 @@ class ModelMenu:
                 ]
             )
             .searchable()
-            .initial_index(providers.index(current) + 1 if current in providers else 0)
+            .initial_index(providers.index(current) + 1 if current in providers else 1)
             .footer_hint('type to filter - Enter browse models - Esc close')
             .key_source(menu_key)
             .build()

@@ -239,7 +239,7 @@ async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
     assert items[0].label == 'Custom model...'
     assert all(item.label == item.value for item in items[1:] if item.value != menu.current)
     assert menu.index_of(menu.current) == items.index(current)
-    assert menu.index_of('nope') == 0
+    assert menu.index_of('nope') == 1
     details = menu.details(current)
     assert 'provider  openai-codex' in details and 'context   unknown' in details and 'settings  none' in details
     priced = next(item for item in items if str(item.value).startswith('anthropic:claude'))

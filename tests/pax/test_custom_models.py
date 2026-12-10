@@ -904,3 +904,41 @@ def test_saved_chains_stay_out_of_the_provider_catalog(tmp_path: Path, current: 
     assert 'chain' not in model_menu.ModelMenu(context).providers()
     assert 'chain:fast' in context.models()
     assert context.store.chains() == {'fast': ['openai:deployment']}
+
+
+@pytest.mark.parametrize('profile', ['default', 'work', '*'])
+def test_account_picks_do_not_add_duplicate_catalog_rows(tmp_path: Path, profile: str) -> None:
+    context, _ = make_context(tmp_path)
+    plain = model_menu.ModelMenu(context, provider='openai').models[0].name
+    pinned = plain.replace('openai:', f'openai@{profile}:', 1)
+    context.store.add_model(name=pinned)
+    context.store.add_model(name='openai@work:custom-deployment')
+    context.store.add_model(name='openai:plain-deployment')
+    menu = model_menu.ModelMenu(context, provider='openai')
+    names = {model.name for model in menu.models}
+    assert plain in names
+    assert pinned not in names
+    assert 'openai@work:custom-deployment' not in names
+    assert 'openai:plain-deployment' in names
+    assert pinned in context.models()
+    context.set_setting(['model', pinned])
+    assert pinned in {model.name for model in model_menu.ModelMenu(context, provider='openai').models}
+
+
+def test_add_model_defaults_to_a_provider_and_catalog_model(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    menu = model_menu.ModelMenu(context, provider='openai')
+    highlighted = menu.build(menu.index_of(context.settings.model)).highlighted
+    assert highlighted is not None
+    assert highlighted.value == menu.models[0].name
+    default = menu.build().highlighted
+    assert default is not None
+    assert default.value == menu.models[0].name
+    provider = menu.build_providers().highlighted
+    assert provider is not None
+    assert provider.value == menu.providers()[0]
+    empty_menu = model_menu.ModelMenu(context, provider='not-a-provider')
+    assert empty_menu.index_of(None) == 0
+    empty = empty_menu.build().highlighted
+    assert empty is not None
+    assert empty.label == 'Custom model...'
