@@ -12,7 +12,6 @@ resolved on a typical Linux host still does. An extension it doesn't list needs 
 from __future__ import annotations
 
 import os
-from mimetypes import MimeTypes
 from urllib.parse import urlparse
 
 EXTENSION_MEDIA_TYPES: dict[str, str] = {
@@ -595,39 +594,44 @@ _SUFFIX_MAP = {
     '.txz': '.tar.xz',
 }
 
-_ENCODINGS_MAP = {
-    '.gz': 'gzip',
-    '.Z': 'compress',
-    '.bz2': 'bzip2',
-    '.xz': 'xz',
-    '.br': 'br',
-}
+_ENCODINGS = frozenset({'.gz', '.Z', '.bz2', '.xz', '.br'})
 
 
-def _build_guesser() -> MimeTypes:
-    # `MimeTypes()` reads the host's MIME files and the Python version's defaults, so `__init__` is skipped and every
-    # map is set from the fixed data.
-    guesser = MimeTypes.__new__(MimeTypes)
-    guesser.types_map = ({}, {})
-    guesser.types_map_inv = ({}, {})
-    guesser.suffix_map = dict(_SUFFIX_MAP)
-    guesser.encodings_map = dict(_ENCODINGS_MAP)
-    for extension, media_type in EXTENSION_MEDIA_TYPES.items():
-        guesser.add_type(media_type, extension)
-    return guesser
+def _splitext(path: str) -> tuple[str, str]:
+    sep_index = max(path.rfind('/'), path.rfind('\\'))
+    dot_index = path.rfind('.')
+    if dot_index > sep_index and path[sep_index + 1 : dot_index].strip('.'):
+        # Ignore leading dots in the filename (e.g. `.gitignore` has no extension).
+        return path[:dot_index], path[dot_index:]
+    return path, ''
 
 
-_guesser = _build_guesser()
+def _guess_data_url_media_type(path: str) -> str | None:
+    comma = path.find(',')
+    if comma < 0:
+        return None
+    semi = path.find(';', 0, comma)
+    media_type = path[:semi] if semi >= 0 else path[:comma]
+    if '=' in media_type or '/' not in media_type:
+        return 'text/plain'
+    return media_type
 
 
 def guess_media_type(url_or_path: str | os.PathLike[str]) -> str | None:
     """The media type for the extension of a URL or file path, or `None` when the table has no entry for it."""
-    url_or_path = os.fspath(url_or_path)
+    if not isinstance(url_or_path, str):
+        url_or_path = os.fspath(url_or_path)
     scheme, _, path, _, _, _ = urlparse(url_or_path)
+    if scheme == 'data':
+        return _guess_data_url_media_type(path)
     # Python 3.12+ reads only a URL's path, but 3.11 also reads the query string and fragment as part of the
     # extension, so the path is split off here, without `;` parameters, to give the same answer on every version.
-    # A one-letter scheme is a Windows drive, and a `data:` URL carries its own media type.
-    if len(scheme) > 1 and scheme != 'data':
+    # A one-letter scheme is a Windows drive.
+    if len(scheme) > 1:
         url_or_path = path
-    media_type, _ = _guesser.guess_type(url_or_path)
-    return media_type
+    base, ext = _splitext(url_or_path)
+    while (ext_lower := ext.lower()) in _SUFFIX_MAP:
+        base, ext = _splitext(base + _SUFFIX_MAP[ext_lower])
+    if ext in _ENCODINGS:
+        _, ext = _splitext(base)
+    return EXTENSION_MEDIA_TYPES.get(ext.lower())

@@ -778,6 +778,38 @@ def test_media_type_inference_treats_compression_suffix_as_encoding():
     assert DocumentUrl('https://example.com/a.csv.gz').media_type == 'text/csv'
 
 
+def test_media_type_inference_does_not_call_os_fspath_for_urls(monkeypatch: pytest.MonkeyPatch):
+    """Unit test: dumping a `FileUrl` without `media_type` must not call `os.fspath` (Temporal Python 3.14+ sandbox)."""
+
+    def _blocked_fspath(_path: object) -> str:  # pragma: no cover
+        raise RuntimeError('Cannot access os.fspath.__call__ from inside a workflow')
+
+    monkeypatch.setattr(os, 'fspath', _blocked_fspath)
+    for url_item, expected_media_type in (
+        (ImageUrl('https://example.com/a.png'), 'image/png'),
+        (DocumentUrl('https://example.com/a.pdf'), 'application/pdf'),
+        (AudioUrl('https://example.com/a.mp3'), 'audio/mpeg'),
+        (VideoUrl('https://example.com/a.mp4'), 'video/mp4'),
+    ):
+        dumped = TypeAdapter(type(url_item)).dump_python(url_item)
+        assert dumped['media_type'] == expected_media_type
+
+
+def test_media_type_inference_edge_cases():
+    """Unit test: covers suffix maps, `data:` URLs, leading-dot filenames, Windows paths, and `PathLike` inputs."""
+    assert _media_types.guess_media_type('https://example.com/archive.tgz') == 'application/x-tar'
+    assert _media_types.guess_media_type('https://example.com/icon.svgz') == 'image/svg+xml'
+    assert _media_types.guess_media_type('data:image/png;base64,abc') == 'image/png'
+    assert _media_types.guess_media_type('data:text/csv,a,b') == 'text/csv'
+    assert _media_types.guess_media_type('data:,hello') == 'text/plain'
+    assert _media_types.guess_media_type('data:charset=utf-8,hello') == 'text/plain'
+    assert _media_types.guess_media_type('data:invalid') is None
+    assert _media_types.guess_media_type('.gitignore') is None
+    assert _media_types.guess_media_type('/.env') is None
+    assert _media_types.guess_media_type(r'C:\dir\file.png') == 'image/png'
+    assert _media_types.guess_media_type(Path('file.png')) == 'image/png'
+
+
 def test_media_type_inference_does_not_read_host_mime_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Unit test: it patches the host's MIME files, which a recorded request can't do."""
     host_file = tmp_path / 'mime.types'
