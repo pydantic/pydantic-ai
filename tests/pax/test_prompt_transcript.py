@@ -658,6 +658,7 @@ def _expandable_block(
 ) -> MarkdownBlock:
     def render(*, source: str, width: int) -> str:
         del source, width
+        calls.append(-1 - index)
         return summary
 
     def expanded(*, source: str, width: int) -> str:
@@ -784,9 +785,10 @@ def test_row_cache_drops_expandable_blocks_when_details_toggle_off() -> None:
     # The non-expandable block keeps its cache; the expandable one renders again and equally.
     assert _cached_rows(buffer) == 1
     assert [Text.from_ansi(row).plain for row in buffer.rows(1, width=40)] == ['note']
+    # The expandable block re-renders collapsed, exactly once (marker -1 - index).
     seen = len(calls)
     assert [Text.from_ansi(row).plain for row in buffer.rows(0, width=40)] == ['s']
-    assert len(calls) == seen
+    assert calls[seen:] == [-1]
 
 
 def test_row_cache_drops_a_cleared_blocks_cache() -> None:

@@ -784,8 +784,7 @@ class TranscriptBuffer:
     def printed(self, *, width: int) -> str:
         """Completed output not yet in the terminal's scrollback, unwrapped, with links; marks it printed."""
         start = max(self._first, self._printed)
-        with self.painting():
-            text = ''.join(item.printed(width=width) for item in list(self._items)[start - self._first :])
+        text = ''.join(item.printed(width=width) for item in list(self._items)[start - self._first :])
         self.mark_printed()
         return text
 
