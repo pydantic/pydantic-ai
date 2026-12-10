@@ -270,7 +270,7 @@ def host_permission_mode(read_setting: Callable[[str], object]) -> str:
 
 @dataclass
 class ToolHoldGuard(AbstractCapability[AgentDepsT]):
-    """Check availability on capability load, and hold its tools for approval outside `full` or while planning.
+    """Hold a capability's tools for approval outside `full` or while planning, optionally checking availability when it loads.
 
     A call uploading a file from outside the workspace is held in every mode.
 
@@ -282,6 +282,7 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
     reason: str
     """Why a held call needs approval, shown on the approval card."""
     check_available: Callable[[], Awaitable[str | None]] | None = None
+    """Availability check run on capability load; `None` skips the check."""
     outside_uploads: Callable[[ValidatedToolArgs], Awaitable[Sequence[str]]] | None = None
     """The files a call uploads from outside the workspace, which are held for approval in every mode."""
 
