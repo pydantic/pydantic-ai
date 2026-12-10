@@ -659,6 +659,7 @@ async def test_process_history_sees_reevaluated_dynamic_system_prompts() -> None
     assert 'secret-99' in seen[0]
     assert model.messages is not None
     assert 'secret' not in str(model.messages)
+    assert 'Fresh system prompt.' not in str(model.messages)
 
     model = _RecordingModel()
     await _drain(agent, model, capabilities=[ProcessHistory(lambda messages: [])], message_history=seeded)

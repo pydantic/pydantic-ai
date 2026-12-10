@@ -4887,9 +4887,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # history's start, and what a reconnect replays. The state loaded above, from the raw seed, is what a
             # deferred processor the seed loaded runs on.
             seeded_history = await _process_realtime_seed(run_capability, run_context, seeded_history)
-            # As in a standard run (`UserPromptNode`), the agent's system prompts open a fresh conversation, which a
-            # seed the processors emptied is too. The model sends this standing prompt as instructions, and the session
-            # records it.
+            # The agent's system prompts open a fresh conversation. This is decided on the processed seed, so one the
+            # processors emptied counts as fresh too (a standard run raises there instead). The model sends this
+            # standing prompt as instructions, and the session records it.
             system_prompt_parts: list[_messages.SystemPromptPart] = []
             if not seeded_history:
                 system_prompt_parts = await _system_prompt.resolve_system_prompts(
