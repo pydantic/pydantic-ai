@@ -360,7 +360,10 @@ def area_verdict(github: ReviewGitHub, pull: ReviewPullRequest, lane: AreaLane) 
     next_step = (
         f'A reviewer with write access comments the `--signoff-marker` line, then removes `{DURABLE_EXEC_LABEL}`.'
     )
-    return Verdict(failures=[f'{lane.id} lacks a sign-off. {next_step}'])
+    # The script's reason (which fingerprint, and the latest sign-off) tells a stale sign-off from a missing one.
+    return Verdict(
+        failures=[f'{lane.id} lacks a sign-off. {next_step}'], summary=[result.detail] if result.detail else []
+    )
 
 
 def _area_verdict(github: ReviewGitHub, pull: ReviewPullRequest, lane: AreaLane) -> tuple[Verdict, bool]:
@@ -1360,11 +1363,12 @@ class ReviewGhCli(GhCli):
             return DurableExecSignoff(0, False, '')
         signoff = classify('--signed-off')
         reason = signoff.stderr.strip()
-        # `--signed-off` exits 1 both for "no sign-off covers this fingerprint" and for "cannot fingerprint" (the head
-        # moved, a short file listing, a failed API read). The second is not a missing sign-off: fail the lane with the
-        # real reason instead of asking a reviewer to sign off again.
-        if signoff.returncode and reason.startswith('cannot fingerprint'):
-            raise GateError(f'`durable_exec_contract.py --signed-off` {reason}')
+        # `--signed-off` exits nonzero for a missing sign-off, but also when it cannot judge one: the head moved, no
+        # usable merge base, a failed API read (a traceback). Only "no sign-off covers fingerprint" means unsigned;
+        # anything else fails the lane with the real reason instead of asking a reviewer to sign off again.
+        if signoff.returncode and not reason.startswith('no sign-off covers fingerprint'):
+            detail = reason.splitlines()[-1] if reason else f'exited {signoff.returncode} with no message'
+            raise GateError(f'`durable_exec_contract.py --signed-off` {detail}')
         return DurableExecSignoff(count, signoff.returncode == 0, signoff.stdout.strip() or reason)
 
     def status(self, head: str, gate: ReviewGate, state: CommitStatus, description: str, url: str) -> None:

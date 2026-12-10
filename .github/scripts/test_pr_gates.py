@@ -3023,6 +3023,15 @@ def test_durable_exec_without_a_sign_off_fails_and_says_the_next_step():
     assert 'removes `needs-durable-exec-review`' in description
 
 
+def test_durable_exec_stale_sign_off_keeps_the_scripts_reason_in_the_summary():
+    """The reason tells a stale sign-off (another fingerprint) from a missing one, so it reaches the summary."""
+    detail = 'no sign-off covers fingerprint ' + 'f' * 64 + '; the latest sign-off is maintainer at ' + SHA40
+    github = ReviewGitHub(durable=review_gates.DurableExecSignoff(2, False, detail))
+    assert review_gates.reconcile_areas(github, ENV) == 0
+    assert github.statuses[-1] == (HEAD, 'durable-exec', 'failure')
+    assert lane_verdict(github).summary == [detail]
+
+
 @pytest.mark.parametrize(
     'error', [GateError('cannot classify'), OSError('no gh'), subprocess.TimeoutExpired('python', 300)]
 )
@@ -3125,9 +3134,21 @@ def test_gh_cli_runs_the_classifier(monkeypatch: pytest.MonkeyPatch):
     assert github.classify_durable_exec(pull) == review_gates.DurableExecSignoff(
         1, False, 'no sign-off covers fingerprint abc; the latest sign-off is none'
     )
-    # A head that moved or a failed read is not a missing sign-off: the lane fails with the real reason.
+    # A head that moved, no merge base or a failed read is not a missing sign-off: the lane fails with the real reason.
     errors['--signed-off'] = 'cannot fingerprint: the pull request head is x, not y'
     with pytest.raises(GateError, match='--signed-off` cannot fingerprint: the pull request head is x, not y'):
+        github.classify_durable_exec(pull)
+    errors['--signed-off'] = 'cannot classify: merge base None, 0 files listed'
+    with pytest.raises(GateError, match='--signed-off` cannot classify: merge base None'):
+        github.classify_durable_exec(pull)
+    errors['--signed-off'] = (
+        'Traceback (most recent call last):\n  File "x.py", line 1, in <module>\n'
+        "subprocess.CalledProcessError: Command '['gh', 'api']' returned non-zero exit status 1."
+    )
+    with pytest.raises(GateError, match=r'--signed-off` subprocess\.CalledProcessError'):
+        github.classify_durable_exec(pull)
+    errors['--signed-off'] = ''
+    with pytest.raises(GateError, match='--signed-off` exited 1 with no message'):
         github.classify_durable_exec(pull)
     del errors['--signed-off']
 
