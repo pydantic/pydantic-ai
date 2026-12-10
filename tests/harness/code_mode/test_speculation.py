@@ -1334,6 +1334,8 @@ class TestSpeculationInFlight:
         its coroutine, so the second case forces that order.
         """
 
+        forced: list[str] = []
+
         def cancel_dispatch(
             loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, T] | Generator[Any, None, T], **kwargs: Any
         ) -> asyncio.Task[T]:
@@ -1341,6 +1343,7 @@ class TestSpeculationInFlight:
             task = asyncio.Task(coro, loop=loop, **kwargs)
             if coro.__qualname__ == 'SpeculationCoordinator.adopt':
                 task.cancel()
+                forced.append(coro.__qualname__)
             return task
 
         started = asyncio.Event()
@@ -1382,6 +1385,7 @@ class TestSpeculationInFlight:
             loop.set_task_factory(factory)
 
         assert result.output == 'done'
+        assert len(forced) == int(cancelled_before_first_step)
         assert seen_at_next_request == [True]
         stats = capability.speculation_stats
         # Claimed, so never evicted, and not adopted, as the claim didn't complete.
