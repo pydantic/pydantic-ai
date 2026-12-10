@@ -1442,6 +1442,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         With `fallback=True` as well, the other capabilities may compact once it declined. A request for one
         capability merged into one for any capability can be served by any; two requests for different
         capabilities merge into one for both, with a fallback when either had one.
+        A request made directly with `capability=` isn't kept in stored run state, so it's lost if the run is stored and
+        resumed before the next model request (for example across an approval wait). A threshold scoped with
+        `capability=` asks again after a restore, so it's unaffected.
 
         Args:
             reason: Why compaction is needed, passed on to the hooks and the compaction events.

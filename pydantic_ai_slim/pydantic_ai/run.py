@@ -965,6 +965,10 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         it, keeping the more important reason and every focus, as `RunContext.request_compaction` describes. To
         compact before the run's first request, pass `compact=` to the run method instead.
 
+        A request made directly with `capability=` isn't kept in stored run state, so it's lost if the run is stored and
+        resumed before the next model request (for example across an approval wait). A threshold scoped with
+        `capability=` asks again after a restore, so it's unaffected.
+
         Args:
             reason: Why compaction is needed, passed on to the hooks and the compaction events.
             focus: What the compaction should keep, like the argument to a `/compact` command.

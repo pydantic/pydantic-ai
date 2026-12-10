@@ -248,6 +248,10 @@ class AgentRunEvents(
         See [`AgentRun.request_compaction`][pydantic_ai.run.AgentRun.request_compaction]. To compact before the
         run's first request, pass `compact=` to `run_stream_events()` instead.
 
+        A request made directly with `capability=` isn't kept in stored run state, so it's lost if the run is stored and
+        resumed before the next model request (for example across an approval wait). A threshold scoped with
+        `capability=` asks again after a restore, so it's unaffected.
+
         Raises:
             UserError: If called before the first iteration has started the run, or after it has ended, or if
                 `fallback` is set without `capability`.
