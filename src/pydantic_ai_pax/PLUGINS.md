@@ -2957,11 +2957,10 @@ confirmed issues.
 
 It starts disabled; `/plugins enable macroscope` turns it on for the next prompt. Like the
 browser built-ins, the review tool is held for approval outside `full` permission mode or
-while plan mode is on. It needs the `macroscope` CLI installed and signed in, in the
-workspace (`macroscope` once to complete setup; the harness runs it through a POSIX `sh`, so
-the workspace needs
-one); loading never installs the CLI or opens a sign-in flow,
-and a missing or unsigned-in CLI surfaces harness `UserError` when the tool runs.
+while plan mode is on. It needs the `macroscope` CLI installed and signed in, in the workspace
+(run `macroscope` once to finish setup). The harness runs it through a POSIX `sh`, so the
+workspace needs one. Loading never installs the CLI or opens a sign-in flow, and a missing or
+unsigned-in CLI surfaces harness `UserError` when the tool runs.
 Running a review uploads the current branch's diff to Macroscope's service.
 
 The plugin has no settings. To pass `Macroscope` options such as `base`, `command`,

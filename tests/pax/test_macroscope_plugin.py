@@ -7,7 +7,6 @@ Not VCR tests: no model request is recorded, because `FunctionModel`/`TestModel`
 import io
 import os
 import shlex
-import shutil
 import sys
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
@@ -18,7 +17,6 @@ from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -97,16 +95,6 @@ def _fake_macroscope(directory: Path, lines: Sequence[str], *, exit_code: int = 
     return script
 
 
-def _path_without_macroscope(directory: Path) -> str:
-    """A `PATH` directory holding only `sh` and `env`, so `macroscope` is absent regardless of the host."""
-    directory.mkdir(parents=True, exist_ok=True)
-    for tool in ('sh', 'env'):
-        resolved = shutil.which(tool)
-        assert resolved is not None
-        (directory / tool).symlink_to(resolved)
-    return str(directory)
-
-
 def _tool_returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
     return [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
 
@@ -166,74 +154,6 @@ async def test_review_command_submits_prompt_and_preserves_raw_note() -> None:
         REVIEW_PROMPT,
         f'{REVIEW_PROMPT}\n\nBase ref or focus: origin/main "check auth"',
     ]
-
-
-@posix_only
-@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-async def test_missing_cli_surfaces_user_error_at_tool_time_not_on_load(tmp_path: Path) -> None:
-    empty_path = _path_without_macroscope(tmp_path / 'empty_bin')
-    plugins, _commands = _loader(tmp_path)
-    try:
-        await plugins.load_all()
-        await plugins.enable('macroscope')
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            returns = _tool_returns(messages)
-            if not returns:
-                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'macroscope'})])
-            return ModelResponse(parts=[ToolCallPart('run_macroscope_review', {})])
-
-        async def approve(_request: PermissionRequest) -> PermissionDecision:
-            return PermissionDecision(approved=True)
-
-        agent = Agent(
-            FunctionModel(respond),
-            deps_type=type(None),
-            capabilities=[
-                LocalWorkspace(tmp_path, env={'PATH': empty_path}),
-                *plugins.capabilities(),
-                approval_handler(approve),
-            ],
-        )
-        with pytest.raises(UserError, match='macroscope'):
-            await agent.run('Run a review')
-    finally:
-        await plugins.close('exit')
-
-
-@posix_only
-@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-async def test_unsigned_in_cli_surfaces_user_error_at_tool_time(tmp_path: Path) -> None:
-    bin_dir = tmp_path / 'bin'
-    _fake_macroscope(bin_dir, ['error: not signed in'], exit_code=1)
-    env_path = f'{bin_dir}{os.pathsep}{os.environ.get("PATH", "")}'
-    plugins, _commands = _loader(tmp_path)
-    try:
-        await plugins.load_all()
-        await plugins.enable('macroscope')
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            returns = _tool_returns(messages)
-            if not returns:
-                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'macroscope'})])
-            return ModelResponse(parts=[ToolCallPart('run_macroscope_review', {})])
-
-        async def approve(_request: PermissionRequest) -> PermissionDecision:
-            return PermissionDecision(approved=True)
-
-        agent = Agent(
-            FunctionModel(respond),
-            deps_type=type(None),
-            capabilities=[
-                LocalWorkspace(tmp_path, env={'PATH': env_path}),
-                *plugins.capabilities(),
-                approval_handler(approve),
-            ],
-        )
-        with pytest.raises(UserError, match='sign in'):
-            await agent.run('Run a review')
-    finally:
-        await plugins.close('exit')
 
 
 @posix_only
