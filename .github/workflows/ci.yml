@@ -262,7 +262,8 @@ jobs:
     name: quality checks
     needs: classify
     if: needs.classify.outputs.content_only != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     # Pyright's step has its own limit, but any other step that stalls would otherwise hold the job
     # until GitHub's 6-hour limit, and a merge group until the `main` ruleset's status-check timeout.
     # From 2026-11-28 to 30 the job passed in at most 15.4 minutes on pull requests, 16.7 in merge
@@ -726,7 +727,8 @@ jobs:
     if: >-
       (needs.classify.outputs.content_only == 'true' || needs.classify.outputs.harness_only == 'true')
       && needs.classify.outputs.docs_changed == 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     env:
       CI: true
@@ -1201,7 +1203,8 @@ jobs:
       # jobs that install it, or all but a few packages of it, share this job's cache at each Python:
       # `quality`, `docs-only`, `test-examples` and `test-harness-browser-use` restore it and never
       # save it. The first save fixes a key's contents and an exact hit saves nothing, so only this
-      # job saves the key, and the cache holds this whole environment.
+      # job saves the key, and the cache holds this whole environment. The key includes the runner's
+      # OS, so those jobs run on this job's image: on another, every install downloads the CUDA wheels.
       - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
@@ -1799,7 +1802,8 @@ jobs:
       needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.harness_only != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     strategy:
       # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
@@ -1841,7 +1845,8 @@ jobs:
     name: test harness browser-use
     needs: classify
     if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     # The Temporal replay suite starts a dev server, which may first download its binary.
     timeout-minutes: 15
     env:
