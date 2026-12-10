@@ -458,39 +458,6 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             shared += 1
         return [*previous[:shared], *deepcopy(messages[shared:])], shared
 
-    async def _save_snapshot(
-        self,
-        *,
-        run_id: str,
-        step_index: int,
-        messages: list[ModelMessage],
-        conversation_id: str | None,
-        parent_run_id: str | None,
-        agent_name: str | None,
-        state: SnapshotState = 'complete',
-    ) -> None:
-        snapshot_index = self._snapshot_sequence
-        self._snapshot_sequence += 1
-        frozen, unchanged_prefix = self._freeze(messages)
-        await self._persist_snapshot(
-            run_id=run_id,
-            step_index=step_index,
-            messages=frozen,
-            conversation_id=conversation_id,
-            parent_run_id=parent_run_id,
-            agent_name=agent_name,
-            state=state,
-            snapshot_index=snapshot_index,
-            unchanged_prefix=unchanged_prefix,
-            parent_idempotency_key=self._last_snapshot_key,
-        )
-        # Rebuilt on durable replay even when the operation body is journaled. Reading
-        # the external store here would make replay take different save branches.
-        self._last_snapshot_messages = frozen
-        self._last_snapshot_key = _snapshot_key(snapshot_index, step_index, state)
-        self._last_snapshot_step = step_index
-        self._last_snapshot_state = state
-
     @durable_operation('record_tool_effect')
     async def _record_tool_effect(self, run_id: str, tool_call_id: str, tool_name: str) -> None:
         await self.store.record_tool_effect(
@@ -617,20 +584,38 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         state: SnapshotState = 'complete',
     ) -> None:
         """Save and announce a snapshot, unless it repeats the last one saved."""
-        if state == self._last_snapshot_state and _identical(messages, self._last_snapshot_messages):
+        previous = self._last_snapshot_messages
+        frozen, unchanged_prefix = self._freeze(messages)
+        if (
+            previous is not None
+            and state == self._last_snapshot_state
+            and unchanged_prefix == len(messages) == len(previous)
+        ):
             return
-        await self._save_snapshot(
-            run_id=self._effective_run_id(ctx),
+        run_id = self._effective_run_id(ctx)
+        snapshot_index = self._snapshot_sequence
+        self._snapshot_sequence += 1
+        await self._persist_snapshot(
+            run_id=run_id,
             step_index=step_index,
-            messages=messages,
+            messages=frozen,
             conversation_id=ctx.conversation_id,
             parent_run_id=self.parent_run_id,
             agent_name=self.agent_name,
             state=state,
+            snapshot_index=snapshot_index,
+            unchanged_prefix=unchanged_prefix,
+            parent_idempotency_key=self._last_snapshot_key,
         )
+        # Rebuilt on durable replay even when the operation body is journaled. Reading
+        # the external store here would make replay take different save branches.
+        self._last_snapshot_messages = frozen
+        self._last_snapshot_key = _snapshot_key(snapshot_index, step_index, state)
+        self._last_snapshot_step = step_index
+        self._last_snapshot_state = state
         await ctx.emit(
             SnapshotSavedEvent(
-                persistence_run_id=self._effective_run_id(ctx),
+                persistence_run_id=run_id,
                 conversation_id=ctx.conversation_id,
                 step_index=step_index,
                 state=state,

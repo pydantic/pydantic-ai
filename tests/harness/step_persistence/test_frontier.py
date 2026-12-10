@@ -88,9 +88,10 @@ async def test_same_length_after_run_rewrite_gets_final_checkpoint(tmp_path: Pat
         capabilities=[StepPersistence(store=memory, capture_frontier=True), hooks],
     )
     result = await agent.run('hello', run_id='rewrite')
-    snapshot = await memory.latest_snapshot(run_id='rewrite')
-    assert snapshot is not None
-    assert snapshot.messages == result.all_messages()
+    snapshots = await memory.list_snapshots(run_id='rewrite', include_interrupted=True)
+    # The skipped CallToolsNode duplicate must not advance the snapshot sequence before after_run saves.
+    assert [s.idempotency_key for s in snapshots] == ['0:1:complete', '1:0:complete', '2:0:complete']
+    assert snapshots[-1].messages == result.all_messages()
 
 
 @pytest.mark.subprocess(reason='hard-kills a process mid-run to check what it leaves persisted')
