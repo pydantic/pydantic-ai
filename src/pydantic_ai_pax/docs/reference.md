@@ -580,7 +580,7 @@ and prints a one-line notice saying how to trust the folder. A value that only t
 such as `CLAI_MODEL`, applies from the next start after you first trust the folder.
 
 A `.env` never moves Pax's own folders: values it sets for `XDG_CONFIG_HOME`,
-`XDG_STATE_HOME`, `HOME`, and `USERPROFILE` are ignored, with a notice on stderr. Set them in
+`XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, and `HOMEPATH` are ignored, with a notice on stderr. Set them in
 your environment instead.
 
 Use `.env` for provider API keys and settings such as `PAX_MODEL` or

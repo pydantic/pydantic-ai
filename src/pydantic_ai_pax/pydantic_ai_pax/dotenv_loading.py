@@ -25,8 +25,11 @@ from dotenv import load_dotenv
 if TYPE_CHECKING:
     from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 
-PATH_VARIABLES = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE')
-"""What `paths.py` reads, directly or through `Path.home()`, to locate Pax's config and state folders."""
+PATH_VARIABLES = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH')
+"""What `paths.py` reads, directly or through `Path.home()`, to locate Pax's config and state folders.
+
+`HOMEDRIVE` and `HOMEPATH` are where `Path.home()` falls back to on Windows when `USERPROFILE` is unset.
+"""
 
 PREVIEW_BYTES = 64 * 1024
 """How much of a `.env` the trust prompt reads to name its variables, as it runs before the folder is trusted.

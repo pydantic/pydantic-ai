@@ -1,6 +1,7 @@
 """A folder's `.env` loads only once the folder is trusted, and never moves Pax's own folders."""
 
 import io
+import ntpath
 import os
 import subprocess
 import sys
@@ -111,6 +112,9 @@ def test_dotenv_above_the_repository_is_not_loaded(
         ('HOME', state_dir),
         # Where `Path.home()` comes from on Windows; on other platforms only the variable itself is checked.
         ('USERPROFILE', state_dir),
+        # Windows' fallback when `USERPROFILE` is unset, which `ntpath` reads on any platform.
+        ('HOMEDRIVE', lambda: Path(ntpath.expanduser('~'))),
+        ('HOMEPATH', lambda: Path(ntpath.expanduser('~'))),
     ],
 )
 def test_dotenv_cannot_move_pax_folders(
@@ -122,7 +126,8 @@ def test_dotenv_cannot_move_pax_folders(
 ) -> None:
     monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
     monkeypatch.delenv('XDG_STATE_HOME', raising=False)
-    monkeypatch.delenv('USERPROFILE', raising=False)
+    for unset in ('USERPROFILE', 'HOMEDRIVE', 'HOMEPATH'):
+        monkeypatch.delenv(unset, raising=False)
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
     original = os.environ.get(name)
     before = folder()
