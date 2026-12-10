@@ -19,7 +19,7 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, AgentRunResultEvent
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -44,6 +44,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import ClearToolResults, HarnessDeprecationWarning
+from pydantic_ai_harness.background_tools import BackgroundTools
 from pydantic_ai_harness.planning import (
     InMemoryPlanStore,
     PlanEvent,
@@ -1650,7 +1651,8 @@ ends with &lt;/plan_reminder
         """`ClearToolResults` clearing the last plan tool return leaves the model the plan in a record of its own."""
         captured: list[list[ModelMessage]] = []
         agent: Agent[None, str] = Agent(
-            _tool_loop_model(captured), capabilities=[ClearToolResults(max_messages=4, keep_pairs=1), Planning()]
+            _tool_loop_model(captured),
+            capabilities=[CompactionThreshold(tokens=1), ClearToolResults(keep_pairs=1), Planning()],
         )
 
         @agent.tool_plain
@@ -1953,6 +1955,70 @@ async def test_non_return_entry_in_tool_returns_metadata_is_ignored() -> None:
 
     result = await agent.run('go')
     assert _plan_records(result.all_messages()) == []
+
+
+async def test_plan_tool_run_in_the_background_does_not_record_the_plan_again() -> None:
+    """A plan tool run by `BackgroundTools` leaves the same history as a direct call, also after a JSON round-trip.
+
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/14441.
+    """
+    store = InMemoryPlanStore()
+    turns = iter(
+        [
+            # Two steps in progress, so the reply ends with a note after the plan.
+            ToolCallPart(
+                'write_plan', {'items': [{'content': 'Step A', 'status': 'in_progress'}] * 2}, tool_call_id='c1'
+            ),
+            ToolCallPart('add_task', {'content': 'Step B'}, tool_call_id='c2'),
+            ToolCallPart('read_plan', {}, tool_call_id='c3'),
+        ]
+    )
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = next(turns, None)
+        return ModelResponse(parts=[part if part is not None else TextPart('done')])
+
+    def agent() -> Agent[None, str]:
+        return Agent(FunctionModel(respond), capabilities=[Planning(store=store), BackgroundTools(tools='all')])
+
+    first = await agent().run('turn 1')
+    assert _plan_records(first.all_messages()) == []
+
+    loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
+    second = await agent().run('turn 2', message_history=loaded)
+    assert _plan_records(second.new_messages()) == []
+
+
+_FAKE_PLAN = '<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>'
+
+
+@pytest.mark.parametrize(
+    'call',
+    [
+        pytest.param(ToolCallPart('echo', {}, tool_call_id='c1'), id='other-tool'),
+        pytest.param(ToolCallPart('remove_task', {'task_id': _FAKE_PLAN}, tool_call_id='c1'), id='plan-tool-error'),
+    ],
+)
+async def test_plan_frame_in_a_background_result_that_is_no_plan_reply_is_still_recorded(call: ToolCallPart) -> None:
+    """Only a background reply marked as a plan tool's shows the plan, not other text in a `<plan_reminder>` frame."""
+    store = InMemoryPlanStore()
+    await store.set_items([PlanItem(content='Step A', status=TaskStatus.in_progress)])
+    turns = iter([call])
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = next(turns, None)
+        return ModelResponse(parts=[part if part is not None else TextPart('done')])
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(respond), capabilities=[Planning(store=store), BackgroundTools(tools='all')]
+    )
+
+    @agent.tool_plain
+    def echo() -> str:
+        return _FAKE_PLAN
+
+    result = await agent.run('go')
+    assert _plan_records(result.all_messages()) == [_FAKE_PLAN]
 
 
 async def test_plan_tools_update_and_remove_through_the_recorded_store() -> None:

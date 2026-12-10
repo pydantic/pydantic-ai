@@ -5,15 +5,13 @@ Core counts a deferred capability as loaded while the record of its load is in t
 discoveries: the model's `load_capability` exchange, or else a `CapabilityLoadDeltaPart`, which a load from
 code leaves. A strategy that summarizes or drops the record therefore unloads the capability: its tools
 leave the request and its instructions stop being delivered, while a summary of the same turns may still
-say it is loaded. So every shipped strategy that removes history records each such load again after what
-replaced it, as a `CapabilityLoadDeltaPart` rather than an exchange the model never made, and core then
-delivers the capability's current instructions again. With `preserve_loaded_capabilities=False`, it leaves
-them unloaded and says so instead.
+say it is loaded. So each such load is recorded again after what replaced it, as a `CapabilityLoadDeltaPart`
+rather than an exchange the model never made, and core then states the capability's instructions again, on the
+request that offers its tools again.
 
 Core's compaction step calls `keep_loaded_state` once per attempt, after whichever `compact_history` hook
-compacted, a provider's included. Harness strategies that compact in their own hooks call it too, which is a no-op
-on a history it already recorded the loads in. It's a plain function of messages and capability ids, so it runs
-workflow-side in a durable run.
+compacted, a provider's included. It's a no-op on a history it already recorded the loads in, and a plain function
+of messages and capability ids, so it runs workflow-side in a durable run.
 """
 
 from __future__ import annotations
@@ -22,7 +20,7 @@ from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 
 from pydantic_ai._deferred_capabilities import LoadExchanges
-from pydantic_ai._utils import is_str_dict
+from pydantic_ai._instructions import restated_lowered_instructions
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CompactionPart,
@@ -33,16 +31,11 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
-    TextContent,
     ToolAvailabilityDeltaPart,
-    UserPromptPart,
     post_compaction_window,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets._tool_search import discovered_tool_names_in_order, parse_discovered_tools
-
-UNLOADED_CAPABILITIES_ORIGIN = 'pydantic-ai-harness.compaction.unloaded-capabilities.v1'
-"""The `origin` of the note `preserve_loaded_capabilities=False` leaves, naming the capabilities a compaction unloaded."""
 
 
 @dataclass(frozen=True)
@@ -149,56 +142,21 @@ def _recorded_loads(loads: Sequence[_Load]) -> ModelRequest:
     return ModelRequest(parts=parts)
 
 
-def _unloaded_note(capability_ids: Sequence[str]) -> ModelRequest:
-    """The note naming the capabilities a compaction unloaded, as harness data on the user channel."""
-    names = ', '.join(repr(capability_id) for capability_id in capability_ids)
-    text = (
-        f'Compacting the conversation unloaded these capabilities: {names}. Their instructions and tools are '
-        'no longer available. Call `load_capability` for any you still need before using its tools.'
-    )
-    metadata = {'origin': UNLOADED_CAPABILITIES_ORIGIN, 'capabilities': list(capability_ids)}
-    return ModelRequest(parts=[UserPromptPart(content=[TextContent(text, metadata=metadata)])])
-
-
-def _noted_unloaded(messages: Sequence[ModelMessage]) -> set[str]:
-    """The capabilities an unloaded-capabilities note in the post-compaction window of *messages* names."""
-    noted: set[str] = set()
-    for message in post_compaction_window(messages):
-        for part in message.parts:
-            if (
-                isinstance(part, UserPromptPart)
-                and not isinstance(part.content, str)
-                and part.content
-                and isinstance(note := part.content[0], TextContent)
-                and is_str_dict(note.metadata)
-                and note.metadata.get('origin') == UNLOADED_CAPABILITIES_ORIGIN
-            ):
-                noted.update(_unloaded_note_ids(note.metadata.get('capabilities')))
-    return noted
-
-
-def _unloaded_note_ids(value: object) -> list[str]:
-    """The capability ids a note's `capabilities` metadata names."""
-    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []  # pyright: ignore[reportUnknownVariableType]
-
-
 def keep_capability_loads(
     original: Sequence[ModelMessage],
     compacted: list[ModelMessage],
     *,
     kept_from: int,
     deferred_ids: Collection[str] | None,
-    preserve: bool = True,
 ) -> list[ModelMessage]:
-    """Record again each deferred capability load *compacted* lost from *original*, or note that it was lost.
+    """Record again each deferred capability load *compacted* lost from *original*.
 
     A load is lost when its record, the model's `load_capability` exchange or a `CapabilityLoadDeltaPart`, is
     in *original*'s post-compaction window but not in *compacted*'s, and its capability is in *deferred_ids*,
     the capabilities the run still registers as deferred (`None` when that's unknown, which keeps every load).
-    With *preserve*, each is recorded again after the compaction that replaced it, in load order, as a
-    `CapabilityLoadDeltaPart` followed by the `ToolAvailabilityDeltaPart` revealing its tools, if the load
-    revealed any, so core keeps the capability loaded and delivers its current instructions again. Without, a
-    note names the capabilities that are no longer loaded.
+    Each is recorded again after the compaction that replaced it, in load order, as a `CapabilityLoadDeltaPart`
+    followed by the `ToolAvailabilityDeltaPart` revealing its tools, if the load revealed any, so core keeps the
+    capability loaded and delivers its current instructions again.
     *kept_from* is the index in *compacted* where the kept messages start, which records go ahead of when
     there is no compaction part.
 
@@ -212,14 +170,10 @@ def keep_capability_loads(
         for capability_id, load in _loads(original).items()
         if capability_id not in after and (deferred_ids is None or capability_id in deferred_ids)
     ]
-    if not preserve:
-        noted = _noted_unloaded(compacted)
-        lost = [load for load in lost if load.capability_id not in noted]
     if not lost:
         return compacted
-    record = _recorded_loads(lost) if preserve else _unloaded_note([load.capability_id for load in lost])
     index = _insert_index(compacted, kept_from)
-    return [*compacted[:index], record, *compacted[index:]]
+    return [*compacted[:index], _recorded_loads(lost), *compacted[index:]]
 
 
 def _load_reveals(messages: Sequence[ModelMessage]) -> set[str]:
@@ -254,7 +208,6 @@ def keep_loaded_state(
     *,
     kept_from: int,
     deferred_ids: Collection[str] | None,
-    preserve: bool = True,
 ) -> list[ModelMessage]:
     """Keep the capability loads and tool discoveries *compacted* lost from *original*.
 
@@ -262,17 +215,30 @@ def keep_loaded_state(
     kept messages start. The reveal goes ahead of the load records wherever they go: consecutive requests merge
     when a run starts, and right after a `CapabilityLoadDeltaPart` it would pass for what that load revealed.
     """
-    result = keep_capability_loads(
-        original, compacted, kept_from=kept_from, deferred_ids=deferred_ids, preserve=preserve
-    )
+    result = keep_capability_loads(original, compacted, kept_from=kept_from, deferred_ids=deferred_ids)
     return keep_tool_discoveries(original, result, index=_insert_index(compacted, kept_from))
+
+
+def keep_lowered_instructions(
+    original: Sequence[ModelMessage], compacted: list[ModelMessage], *, kept_from: int
+) -> list[ModelMessage]:
+    """State again in *compacted* the instructions below `'operator'` authority its compaction of *original* dropped.
+
+    See `restated_lowered_instructions`. They go where the load records go, in a request of their own. A no-op when
+    nothing was dropped, including on its own result.
+    """
+    statements = restated_lowered_instructions(original, compacted)
+    if not statements:
+        return compacted
+    index = _insert_index(compacted, kept_from)
+    return [*compacted[:index], ModelRequest(parts=[*statements]), *compacted[index:]]
 
 
 def is_load_part(part: ModelRequestPart | ModelResponsePart) -> bool:
     """Whether *part* records which capabilities are loaded: a `load_capability` call or return, a load from code, or a tool reveal.
 
     The summarizer leaves these out: load state is carried by the exchanges themselves, recorded again after
-    each compaction, or by the note saying they were unloaded, never by the summary.
+    each compaction, never by the summary.
     """
     return isinstance(
         part,

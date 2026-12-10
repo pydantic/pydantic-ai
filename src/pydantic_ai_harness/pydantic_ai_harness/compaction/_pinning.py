@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from pydantic_ai.messages import (
+    CompactionPart,
     DataCapabilityPart,
     ModelMessage,
     ModelRequest,
@@ -24,9 +25,10 @@ from pydantic_ai.messages import (
     TextContent,
     ToolResultSource,
     UserPromptPart,
+    post_compaction_window,
 )
 from pydantic_ai_harness._provenance import harness_origin
-from pydantic_ai_harness.compaction._summary import is_summary_part
+from pydantic_ai_harness.memory._capability import MemorySnapshotPart
 
 _PIN_METADATA = 'pydantic-ai-harness.compaction.pin.v1'
 """Model-invisible metadata identifying a user pin (or a legacy tool/model pin via `origin`)."""
@@ -60,8 +62,12 @@ def pin(content: str, *, source: PinSource = 'user') -> UserPromptPart | PinnedP
 
 
 def is_pinned(part: object) -> bool:
-    """Return True if *part* is a `PinnedPart` or a user-prompt pin carrying the pin metadata marker."""
-    if isinstance(part, PinnedPart):
+    """Return True if *part* is a `PinnedPart`, carries the pin metadata marker, or is a `Memory` snapshot.
+
+    A snapshot is what the run's `Memory` reads its memory from, so the harness strategies keep it as they keep a pin.
+    Interim: a provider's native compaction still drops it, until core lets a capability's parts survive compaction.
+    """
+    if isinstance(part, PinnedPart | MemorySnapshotPart):
         return True
     return (
         isinstance(part, UserPromptPart)
@@ -75,22 +81,36 @@ def is_pinned(part: object) -> bool:
 
 
 def collect_pinned(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
-    """Return every pinned part found across *messages*, in order."""
-    out: list[ModelRequestPart] = []
-    for message in messages:
-        if isinstance(message, ModelRequest):
-            out.extend(part for part in message.parts if is_pinned(part))
-    return out
+    """Return every pinned part found across *messages*, in order.
+
+    Of the `Memory` snapshots, only the latest of each scope and capability since the latest compaction, the one
+    `Memory` reads its memory from: it supersedes the earlier ones, an empty one included, and one before a
+    compaction is no longer seen by the model.
+    """
+    parts = [
+        part for message in messages if isinstance(message, ModelRequest) for part in message.parts if is_pinned(part)
+    ]
+    window = {id(part) for message in post_compaction_window(messages) for part in message.parts}
+    latest = {
+        (part.scope_hash, part.memory_id): part
+        for part in parts
+        if isinstance(part, MemorySnapshotPart) and id(part) in window
+    }
+    return [
+        part
+        for part in parts
+        if not isinstance(part, MemorySnapshotPart) or latest.get((part.scope_hash, part.memory_id)) is part
+    ]
 
 
 def _leading_context_len(messages: Sequence[ModelMessage]) -> int:
-    """Count the leading run of requests made up only of system prompts and summaries."""
+    """Count the leading run of requests made up only of system prompts and compaction parts."""
     count = 0
     for message in messages:
         if (
             isinstance(message, ModelRequest)
             and message.parts
-            and all(isinstance(p, SystemPromptPart) or is_summary_part(p) for p in message.parts)
+            and all(isinstance(p, SystemPromptPart | CompactionPart) for p in message.parts)
         ):
             count += 1
         else:
@@ -108,8 +128,8 @@ def reinject_pinned(
     """Re-inject any pinned parts from *original* that *compacted* dropped.
 
     Pinned parts already present in *compacted* are left where they are; missing ones are
-    gathered into a single `ModelRequest` placed right after any leading system/summary
-    messages, so they sit near the top of the surviving history. A no-op when *original* has
+    gathered into a single `ModelRequest` placed right after any leading system prompt and
+    compaction-part messages, so they sit near the top of the surviving history. A no-op when *original* has
     no pins or all pins survived, so it is always safe to call. `protected_tail` bounds
     insertion to the prefix before that many unchanged trailing messages. `insert_at` places the
     recovered pins at that index instead, for a strategy whose leading messages must stay as they were.
