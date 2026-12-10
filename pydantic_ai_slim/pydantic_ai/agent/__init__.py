@@ -6608,13 +6608,20 @@ def _validate_spec(
     return validated_spec, template_context
 
 
+class _LoweredSpecRefusal(exceptions.UserError):
+    """A capability a spec loaded below `'operator'` may not name."""
+
+
 @contextmanager
 def _unwrap_user_error() -> Generator[None]:
-    """`load_from_registry` wraps every instantiation error in a `ValueError`; a refused capability is not one."""
+    """`load_from_registry` wraps every instantiation error in a `ValueError`; a refused capability is not one.
+
+    Only the refusal is unwrapped, so any other error a capability raises while being built keeps today's `ValueError`.
+    """
     try:
         yield
     except ValueError as e:
-        if isinstance(e.__cause__, exceptions.UserError):
+        if isinstance(e.__cause__, _LoweredSpecRefusal):
             raise e.__cause__ from None
         raise
 
@@ -6642,7 +6649,7 @@ def _capabilities_from_spec(
     ) -> AbstractCapability[Any]:
         if authority != 'operator' and issubclass(cap_cls, Instrumentation):
             # It could override the application's `include_content=False` and export prompt content.
-            raise exceptions.UserError(
+            raise _LoweredSpecRefusal(
                 f"A spec loaded at authority {authority!r} can't name the `Instrumentation` capability: "
                 "its authority is below 'operator', so it can't configure instrumentation. "
                 'Configure instrumentation in the application instead.'
