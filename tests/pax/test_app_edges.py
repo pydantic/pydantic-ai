@@ -42,6 +42,7 @@ from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, model_setti
 from pydantic_ai_pax.ui.prompt.live_prompt import PromptWakeup
 from pydantic_ai_pax.ui.prompt.prompt_surface import ENTER
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.block_diff import BlockDiffRenderer
 from tests.pax.menu_script import Script, pick, typed
 from tests.pax.test_tasks import task
 
@@ -395,3 +396,24 @@ def test_a_failed_reload_points_at_a_restart_only_for_the_harness(name: str | No
     output = io.StringIO()
     _report_reload_failure(ImportError('gone', name=name), console=Console(file=output, width=200))
     assert ('Harness is not refreshed by /reload.' in output.getvalue()) is hinted
+
+
+@pytest.mark.parametrize(('commands', 'filled'), [([], False), (['/set display.diff_blocks true'], True)])
+async def test_set_diff_blocks_fills_the_next_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: list[str], filled: bool
+) -> None:
+    """`/set display.diff_blocks` reaches the renderer the shell paints its next diff with."""
+    renderers: list[type] = []
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        renderers.append(type(theme.diff_renderer(width=20)))
+        yield 'done'
+
+    inputs(monkeypatch, [*commands, 'edit', '/exit'])
+    await chat(
+        Agent(FunctionModel(stream_function=respond)),
+        deps=None,
+        console=Console(file=io.StringIO()),
+        store=SettingsStore(tmp_path / 'config.db'),
+    )
+    assert [renderer is BlockDiffRenderer for renderer in renderers] == [filled]
