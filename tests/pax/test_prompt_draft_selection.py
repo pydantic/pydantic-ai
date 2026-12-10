@@ -1,6 +1,7 @@
 """Draft selection through editing state, terminal decoding, and the live surface."""
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 
 import anyio
 import pytest
@@ -9,8 +10,10 @@ from termflow.tui.completion import Completion
 
 from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
 from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.surface_terminal import SurfaceTerminal
 from tests.pax.test_live_prompt import editor
+from tests.pax.test_prompt_surface import highlighted
 
 
 @pytest.mark.parametrize(
@@ -348,3 +351,44 @@ async def test_transcript_scrolling_keeps_draft_selection(key: str, data: str) -
         await anyio.sleep(0)
         assert live.output.view.anchor != anchor
         assert live.buffer.selected_text == 'raf'
+
+
+async def test_draft_click_at_existing_cursor_removes_painted_transcript_selection() -> None:
+    terminal = SurfaceTerminal(width=80, height=24)
+    async with editor(output=terminal) as (live, _, _):
+        live.output.write('copy this line\n')
+        live.buffer.replace('draft')
+        live.paint()
+        for report in ('\x1b[<0;1;1M', '\x1b[<32;9;1M', '\x1b[<0;9;1m'):
+            live.feed('mouse', report)
+        await anyio.sleep(0)
+        assert 'copy this' in highlighted(live.output)
+        row = next(index + 1 for index, line in enumerate(terminal.lines()) if line.startswith('❯ '))
+        live.feed('mouse', f'\x1b[<0;8;{row}M')
+        live.feed('mouse', f'\x1b[<0;8;{row}m')
+        await anyio.sleep(0)
+        assert live.buffer.cursor == 5
+        assert live.buffer.text == 'draft'
+        assert 'copy this' not in highlighted(live.output)
+
+
+async def test_draft_clipboard_write_is_serialized_with_surface_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal = SurfaceTerminal(width=80, height=24)
+    async with editor(output=terminal) as (live, _, _):
+        live.buffer.replace('draft')
+        live.buffer.select(1, 4)
+        lock = live.output._lock  # pyright: ignore[reportPrivateUsage]
+        original_write = terminal.write
+        with ThreadPoolExecutor(max_workers=1) as executor:
+
+            def write(text: str) -> int:
+                if text == make_clipboard_copy('raf'):
+                    acquired = executor.submit(lock.acquire, blocking=False).result(timeout=READINESS_WAIT_TIMEOUT)
+                    if acquired:
+                        executor.submit(lock.release).result(timeout=READINESS_WAIT_TIMEOUT)
+                    assert not acquired
+                return original_write(text)
+
+            monkeypatch.setattr(terminal, 'write', write)
+            await anyio.to_thread.run_sync(live.copy_draft_selection)
+            assert make_clipboard_copy('raf') in terminal.getvalue()
