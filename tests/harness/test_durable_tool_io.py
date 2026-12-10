@@ -46,7 +46,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..append_only import skip_unless_installed
 from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL
-from ._contracts import CASES, assert_holds, contract_cases
+from ._contracts import CASES, assert_cell_holds, contract_cases
 from ._durable_cases import build_case, counting_requests, installed, journal_breaks, one_call_per_response
 
 # Module scope builds the agents and registers their DBOS workflows, which DBOS requires before launch.
@@ -111,7 +111,7 @@ def _case_agent(name: str) -> Agent[None, str] | str:
 _AGENTS: dict[str, Agent[None, str]] = {}
 """The agent that makes each case's calls, for every case `DURABLE_DBOS` applies to whose dependency is installed."""
 _BUILD_ERRORS: dict[str, str] = {}
-"""Verified durable-unsupported refusals recorded per case so `assert_holds` checks `DURABLE_DBOS.exempt`."""
+"""The refusal each case's agent raised when it was built, which the case's `refused` cell must name."""
 for _name, _case in CASES.items():
     if not (DURABLE_DBOS.applies(_name, _case) and installed(_name)):
         continue
@@ -167,7 +167,7 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
     name: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
 ) -> None:
     if name in _BUILD_ERRORS:
-        assert_holds(DURABLE_DBOS, name, [f'agent construction refused: {_BUILD_ERRORS[name]}'])
+        assert_cell_holds('dbos', DURABLE_DBOS, name, [f'agent construction refused: {_BUILD_ERRORS[name]}'])
         return
     first_run, recovered, steps = await _run_and_recover(name, dbos, count_requests)
     calls = CASES[name].calls
@@ -181,7 +181,7 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
         expected=calls.durable_steps.dbos,
         engine='dbos',
     )
-    assert_holds(DURABLE_DBOS, name, breaks)
+    assert_cell_holds('dbos', DURABLE_DBOS, name, breaks)
 
 
 # Parametrized, so the browser-use CI job's `-k BrowserUse` selects it.

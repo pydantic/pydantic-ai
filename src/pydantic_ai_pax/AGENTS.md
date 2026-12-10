@@ -14,7 +14,7 @@ The three layers, and who owns what:
 
 | Layer | Owns | Never does |
 |---|---|---|
-| Pydantic AI core | the agent loop, hooks, events, toolsets | know Pax exists |
+| Pydantic AI core | the agent loop, hooks, events, toolsets | know Pax exists (sole exception: `to_cli()` lazily imports Pax when installed, per #9356) |
 | `pydantic_ai_harness` | reusable capabilities (`Coder`, `Shell`, ...) | print to a terminal |
 | `pydantic_ai_pax` | the prompt loop, rendering, `/commands`, plugin loading | reimplement a core hook |
 

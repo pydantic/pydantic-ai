@@ -422,8 +422,9 @@ def _local_abilities(ctx: RunContext[AgentDepsT], sub_agent: SubAgent[AgentDepsT
 def _in_flight(ctx: RunContext[Any], background: bool = False) -> tuple[bool, InFlightRegistry | None]:
     """`background`, and the run's in-flight registry, if it has one.
 
-    A durable run without a registry, as on DBOS until https://github.com/pydantic/pydantic-ai/issues/14500, can't
-    wait for a background delegation, so it runs it in the foreground.
+    A durable run without a registry, as on an engine that identifies recorded units by the order they start in until
+    https://github.com/pydantic/pydantic-ai/issues/14500, can't wait for a background delegation, so it runs it in the
+    foreground.
     """
     try:
         registry = ctx.in_flight
