@@ -26,7 +26,7 @@ servers from a configuration file, running a custom agent, and reusing message h
 | `-a`, `--agent` | `pax --agent module:variable`, or an [agent spec](agent-spec.md) file |
 | `-t`, `--code-theme` | `/theme` picks a Pax palette (no Pygments themes) |
 | `--no-stream` | Not supported: Pax streams every turn; for scripting, `pax -p` prints only the answer |
-| `--mcp-config` | Not supported: add servers with `/mcp`, or put them in a repository's `.mcp.json` or `.pax/mcp_servers.json` and run `/mcp trust accept` |
+| `--mcp-config` | Not supported: add servers with `/mcp`, or put them in a repository's `.mcp.json` or `.pax/mcp_servers.json` and run `/mcp trust accept`; with `--agent`, add `-x mcp` |
 | `-l`, `--list-models` | Not supported: `/model add` lists each provider's models |
 | `--version` | `pax --version` |
 | `/exit` | `/exit` |
@@ -38,7 +38,7 @@ servers from a configuration file, running a custom agent, and reusing message h
 | `clai web -a`, `--agent` | `pax --agent module:variable --web` |
 | `clai web --port` | `pax --web --port PORT` |
 | `clai web -m` | `pax -m provider:model --web` (one model) |
-| `clai web --host` | The `web.host` setting (one address) |
+| `clai web --host` | `/plugins add web pydantic_ai_pax.builtin_plugins.web '{"host": "ADDRESS"}'` (one address) |
 | `clai web -t`, `-i`, repeated `-m`, `--html-source`, `--allowed-host` | Not supported |
 | `Agent.to_cli()` `prog_name`, `message_history`, `model`, `model_settings`, an active `override()` | Not supported: they keep running `clai`, and are removed with it in v3 |
 
