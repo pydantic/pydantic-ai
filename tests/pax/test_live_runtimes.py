@@ -1010,3 +1010,4 @@ async def test_run_web_closes_process_codex_providers_on_exit(tmp_path: Path, mo
             port=0,
         )
     assert len(providers) == 1 and providers[0].client.is_closed()
+    assert len(shells) == 1 and shells == created, 'run_web builds the session it then serves'

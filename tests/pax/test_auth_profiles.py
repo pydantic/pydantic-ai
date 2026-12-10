@@ -549,7 +549,7 @@ async def test_shell_runs_a_chain_of_codex_accounts(tmp_path: Path, monkeypatch:
     )
     resolved: list[str] = []
 
-    def model(self: CodexAuth, name: str) -> OpenAICodexModel | TestModel:
+    async def model(self: CodexAuth, name: str) -> OpenAICodexModel | TestModel:
         resolved.append(name)
         return TestModel(custom_output_text=f'{name} answered')
 
@@ -581,7 +581,7 @@ async def test_shell_chain_falls_back_with_its_settings(
     inputs(monkeypatch, ['/model chain:pool', '/fast on', 'hello', '/exit'])
     tiers: list[tuple[str, object]] = []
 
-    def model(self: CodexAuth, name: str) -> FunctionModel:
+    async def model(self: CodexAuth, name: str) -> FunctionModel:
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             tiers.append((name, (info.model_settings or {}).get('openai_service_tier')))
             if name == 'openai-codex:test':
