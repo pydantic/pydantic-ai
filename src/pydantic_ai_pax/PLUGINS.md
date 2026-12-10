@@ -3351,11 +3351,12 @@ pairs. Do not put credentials here: values are stored as plaintext in SQLite.
 
 Use `await self.host.conversation.commit_messages(messages)` for between-turn history
 changes. It commits to storage before replacing the live history, and rejects
-changes while an operation is running. `await self.host.conversation.compact_history(focus=..., reason='manual', capabilities=())`
+changes while an operation is running. `replace_messages(...)` remains an
+in-memory compatibility API; it does not save by itself.
+`await self.host.conversation.compact_history(focus=..., reason='manual', capabilities=())`
 runs core's `AbstractAgent.compact_history` with the session's agent, model, settings,
 and instructions, committing and persisting the result only when a capability compacts
-the history. `replace_messages(...)` remains an
-in-memory compatibility API; it does not save by itself. `capabilities` is typed
+the history. `capabilities` is typed
 `AgentCapability[object]` (deps are contravariant), so pass a capability that does not
 depend on deps, such as an inline `NativeCompaction()`; a capability typed for the
 session's deps, such as one stored from `get_capabilities`, must be constructed so it
