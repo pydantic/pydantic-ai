@@ -609,6 +609,28 @@ looked up.
 The policies are independent and deny wins: an allowlisted private address is
 still refused until you opt out of `block_private_addresses`.
 
+With the private-address block on, a browser the session launches, where no proxy is
+already set, connects through a local SOCKS5 proxy, so Chromium does not resolve
+names itself. The proxy resolves each name, reusing the answer the route guard
+looked up, and connects only to addresses that pass the block, so a record that
+changes between the guard's lookup and the connection (DNS rebinding) cannot reach a
+private address. The proxy applies the address block alone: Chromium shares one
+connection between requests of different kinds to a host, so the domain lists stay
+with the route guard, which sees each request. It checks every name it connects to,
+whatever `resolved_kinds` holds, and a custom `refuse` that admits a private address
+does not reach it; set `block_private_addresses=False` for that.
+
+A launched browser gets no local proxy when a proxy is already set: the
+`http_proxy`, `https_proxy` or `all_proxy` environment variable, in either case, or
+on macOS and Windows the system proxy. A proxy set any other way, such as a PAC
+script, a Linux desktop setting, `socks_proxy` alone, or a SOCKS-only macOS system
+setting under Python 3.11, isn't detected: the browser still connects through the
+local proxy, so a host it can reach only through that proxy fails. Chromium keeps
+its own proxy settings, so only the route guard applies the block and DNS rebinding
+stays open there. A browser reached over `cdp_url` is already running with its own
+network settings and gets no local proxy either, so DNS rebinding stays open there
+too.
+
 Enforcement is at three layers: a network route guard aborts a refused request
 before it leaves (covering clicks, `execute_js`, and history moves, not just
 `navigate`), and `get_text`, `snapshot`, `screenshot`, `tabs` and the navigation
@@ -684,11 +706,10 @@ looked up.
 
 A policy blocks what this page says it blocks, and nothing more. A page can
 still signal outward through the request kinds the allowlist leaves alone (an
-image or script URL carries whatever the page puts in it). A hostname is
-classified on the answer this process gets, while Chromium resolves it again
-before connecting, so a record that changes in between (DNS rebinding) still
-wins. That, and the proxy-based enforcement mode which is what closes it, are
-tracked in [#9204](https://github.com/pydantic/pydantic-ai/issues/9204).
+image or script URL carries whatever the page puts in it). In a browser reached
+over `cdp_url`, or launched where a proxy is already set, a hostname is classified
+on the answer this process gets, while Chromium resolves it again before
+connecting, so a record that changes in between (DNS rebinding) still wins there.
 
 For untrusted-input scenarios, also run the browser in a container or VM with
 an egress firewall, or front it with a proxy, and pair it with the harness's

@@ -94,7 +94,10 @@ uv tool install pydantic-ai-pax
 ```
 
 This gives you the `pax` command (and `pydantic-ai-pax`, which does the same).
-If `pax` doesn't start Pax right after installing, open a new terminal (or run `rehash`), or run it as `pydantic-ai-pax`.
+If `pax` doesn't start Pax right after installing, open a new terminal (or run `rehash`).
+Some systems (including macOS and the BSDs) ship a `pax` archiver that can come first on your `PATH`:
+if `pax` prints archiver errors or waits for input, run `pydantic-ai-pax` instead,
+or the full path to the installed binary (`uv tool dir --bin` prints its directory).
 That is a `uv tool install` of an application, not a library you add to a project. To try Pax
 without installing it, run `uvx pydantic-ai-pax`.
 
@@ -196,6 +199,7 @@ These are on from the start:
 - `ask_user`: questions from the model
 - `repo_context`: reads `AGENTS.md` or `CLAUDE.md` from the folder, its parents, and subfolders
 - `compaction`: summarises older messages, `/compact`, and `/auto-compact`
+- `label_cross_model_history`: tells the model which earlier answers another model wrote, after `/model` or an import
 - `refinement`: `/refine`, which has the model review and revise its last answer, and `/reflect`,
   which turns session and repo-history friction into proposed `AGENTS.md`, skill, hook, or plugin edits
 - `system_one`: with `/set run.decision_model system-one:NAME`, the `system_one` tool and `smart_search`, judged by that decision model
@@ -209,8 +213,9 @@ These are on from the start:
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
 Turn on more when you need them, such as `planning` (a todo list the model keeps for the
-conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`, and
-`web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)).
+conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
+`web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
+and `browser` (a headless Chromium the model drives; it needs the `playwright` extra).
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 
@@ -232,7 +237,7 @@ export EXA_API_KEY=...
 
 Plugins are Python code that runs as you, so only install ones you trust.
 
-To write your own, read the [plugin guide](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/PLUGINS.md).
+To write your own, read the [plugin authoring guide](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/writing-plugins.md).
 Or ask Pax: it has a guide to its own plugin API, so you can ask it to "make a plugin
 that adds a `/standup` command".
 
@@ -512,8 +517,9 @@ closes; it stays saved, so click it to pick it up again. See
 ## Pax in your own code
 
 - `pax "Explain this repository"` (or `pax -p ...`) runs one prompt and prints only the answer, as JSON when the output is not a string.
-- `pax --agent my_module:agent` chats with your own Pydantic AI agent, or with an
-  [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) file (`pax --agent agent.yml`); add `--web` to chat with it in your browser.
+- `pax --agent my_module:agent` chats with your own Pydantic AI agent, with the agent and deps a
+  factory function returns, or with an [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) file (`pax --agent agent.yml`);
+  add `--web` to chat with it in your browser.
 - `pax acp` serves Pax's coding agent to an editor such as Zed over the Agent Client Protocol.
 - `open_stock_agent(...)` gives your Python code Pax's coding agent, without the terminal.
 - `chat(agent, deps=...)` opens the Pax terminal on any agent.
@@ -583,6 +589,8 @@ covers everything in detail:
 - [Plugins and integrations](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#plugins-and-integrations):
   MCP, notifications, herdr, Agent of Empires, and telemetry
 - [The plugin guide](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/PLUGINS.md):
+  installing, managing, and the built-in plugins
+- [Writing plugins](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/writing-plugins.md):
   every plugin method, event, and rule
 
 The screenshots are real Pax sessions. Every shot but the hero at the top uses a scripted model
@@ -633,7 +641,9 @@ runs from the same install, updating would break it, so Pax asks you to quit it 
 
 When a newer build is out, the status row tells you, for example
 `update 0.76.0: /update`. Pax checks once at startup and again when you change channel.
-It shows nothing when you are offline.
+It shows nothing when you are offline. On `stable`, a `uv tool` install asks Pydantic AI's
+[version check](https://pydantic.dev/docs/ai/production/network-requests/#the-version-check) at most once a day, and PyPI when the check can't answer.
+With `PYDANTIC_AI_NO_VERSION_CHECK` or `DO_NOT_TRACK` set, Pax never checks on its own.
 
 There are two channels. Pick one with `/set updates.channel`:
 
@@ -656,10 +666,9 @@ in the reference for the details.
 ## Legacy CLI
 
 Pydantic AI also ships `clai`, pronounced "clay", the command line interface that came before Pax.
-**New work in the terminal belongs in Pax**, but `clai` still works and is still the right answer for
-two things: it serves the [Web Chat UI](https://pydantic.dev/docs/ai/guides/web/) with `clai web`, and it is what
-`agent.to_cli_sync()` opens from your own code. For a single question, use `pax "..."` or `pax -p ...`,
-which runs one prompt and prints only the answer.
+It is deprecated and will be removed in Pydantic AI v3. Pax replaces it: `pax --agent module:agent --web`
+serves your agent in the browser like `clai web`, `agent.to_cli_sync()` opens Pax when it is installed,
+and `pax "..."` or `pax -p ...` runs one prompt and prints only the answer.
 
 Run it without installing anything:
 

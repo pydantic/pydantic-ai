@@ -39,6 +39,7 @@ from pydantic_ai_pax.builtin_plugins.ask_user_menu import (
     render_answer,
 )
 from pydantic_ai_pax.plugins import PluginHost, load_plugin
+from pydantic_ai_pax.plugins.loader import plugin_summary
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallStartedEvent
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key
 from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
@@ -348,7 +349,7 @@ async def test_plugin_declares_capability_and_renderer() -> None:
     capability, approvals = loaded.capabilities
     assert isinstance(capability, AskUser)
     assert isinstance(approvals, HandleDeferredToolCalls)
-    assert '1 renderer' in loaded.summary()
+    assert '1 renderer' in plugin_summary(loaded)
     assert (
         loaded.plugin.render(AskUserAnsweredEvent(request_id='r', response=AskUserResponse(cancelled=True))) is not None
     )
