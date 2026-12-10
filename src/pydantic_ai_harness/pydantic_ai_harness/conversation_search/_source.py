@@ -25,9 +25,11 @@ A `SearchableHistorySource` is the alternative: it searches its own index and re
 from __future__ import annotations
 
 import hashlib
+import json
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from itertools import chain, takewhile
 from typing import Protocol, runtime_checkable
 
 from pydantic_ai.messages import (
@@ -222,19 +224,50 @@ def _kept_tail(record: list[str], snapshot: list[str]) -> tuple[int, int, int]:
     return record_end, snapshot_end, length
 
 
-def _part_hashes(messages: Sequence[ModelMessage]) -> Counter[str]:
-    """Count the parts of `messages` by hash.
+def part_hashes(message: ModelMessage) -> list[str]:
+    """Hash each part of `message`, to recognize its content in another message.
 
     A response's part is hashed with the rest of its response, such as the response ID, which tells two replies with
-    the same text apart. A request's part is hashed alone, since compaction can move it to another request.
+    the same text apart. A request's part is hashed alone, since compaction can move it to another request. The parts
+    `message_hash` leaves out have no hash here either, and a message with no others has its own `message_hash`.
     """
-    hashes: Counter[str] = Counter()
-    for message in messages:
-        if isinstance(message, ModelRequest):
-            hashes.update(message_hash(ModelRequest(parts=[part])) for part in message.parts)
-        else:
-            hashes.update(message_hash(replace(message, parts=[part])) for part in message.parts)
-    return hashes
+    if isinstance(message, ModelRequest):
+        hashes = [
+            message_hash(ModelRequest(parts=[part]))
+            for part in message.parts
+            if not isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
+        ]
+    else:
+        hashes = [message_hash(replace(message, parts=[part])) for part in message.parts]
+    return hashes or [message_hash(message)]
+
+
+def delta_keys(message: ModelMessage) -> list[str]:
+    """Keys of the instruction changes `message` carries, which `part_hashes` leaves out.
+
+    Built from the fields that define a change, not its `repr`: `SqliteIndexedHistorySource` stores these keys, so
+    they must match the ones a later pydantic-ai release computes for the same change.
+    """
+    if not isinstance(message, ModelRequest):
+        return []
+    return [
+        hashlib.sha256(json.dumps([str(part.id), part.content, part.base_hash, part.authority]).encode()).hexdigest()
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ]
+
+
+def inherited_count(message_keys: Sequence[Sequence[str]], seen: set[str]) -> int:
+    """How many of a run's leading messages hold nothing that earlier runs don't, adding the run's keys to `seen`.
+
+    A run started with `message_history` persists that history again as the head of its own record. `message_keys` are
+    the `part_hashes` and `delta_keys` of each message of the run, and `seen` those of the runs before it: compared by
+    part, since continuing a compacted history merges the requests it kept. Everything from the first message holding
+    something new is the run's own, repeats included.
+    """
+    inherited = sum(1 for _ in takewhile(seen.issuperset, message_keys))
+    seen.update(chain.from_iterable(message_keys))
+    return inherited
 
 
 def _without_held_parts(messages: Sequence[ModelMessage], held: Counter[str]) -> list[ModelMessage]:
@@ -359,7 +392,7 @@ class SnapshotHistorySource:
             new, new_hashes = messages[snapshot_end:], hashes[snapshot_end:]
             # A compaction edited or dropped these, so `new` can open with edited copies of them.
             if replaced := record[record_end:]:
-                new = _without_held_parts(new, _part_hashes(replaced))
+                new = _without_held_parts(new, Counter(chain.from_iterable(map(part_hashes, replaced))))
                 new_hashes = [message_hash(message) for message in new]
             # Keep the later copies of the tail: they carry what core added after the
             # earlier snapshot, such as an instruction change, which the hash leaves out.
@@ -367,5 +400,5 @@ class SnapshotHistorySource:
             record_hashes[record_start:record_start] = [message_hash(message) for message in added]
             record.extend(new)
             record_hashes.extend(new_hashes)
-            recorded_parts.update(_part_hashes([*added, *new]))
+            recorded_parts.update(chain.from_iterable(map(part_hashes, [*added, *new])))
         return record
