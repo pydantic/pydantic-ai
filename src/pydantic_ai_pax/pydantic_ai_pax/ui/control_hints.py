@@ -56,8 +56,8 @@ class ControlBinding:
 
 
 CONTROLS: tuple[ControlBinding, ...] = (
-    ControlBinding(action='page-up', keys=('pageup',), contexts=('transcript', 'tasks'), description='page up'),
-    ControlBinding(action='page-down', keys=('pagedown',), contexts=('transcript', 'tasks'), description='page down'),
+    ControlBinding(action='page-up', keys=('pageup',), contexts=('transcript',), description='page up'),
+    ControlBinding(action='page-down', keys=('pagedown',), contexts=('transcript',), description='page down'),
     ControlBinding(action='interrupt', keys=('escape',), contexts=('composer',), description='interrupt'),
     ControlBinding(action='stop-editing', keys=('escape',), contexts=('composer',), description='stop editing'),
     ControlBinding(action='steer-next', keys=('ctrl-n',), contexts=('composer',), description='steer next'),

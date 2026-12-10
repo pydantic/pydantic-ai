@@ -120,7 +120,9 @@ class InputBindings(BaseModel):
 
 def key_label(key: str, *, keyboard: KeyboardLabels = 'neutral') -> str:
     """Name a decoded key for the user's keyboard, including Apple compact navigation keys."""
-    labels = {
+    if len(key) == 1:
+        return key
+    labels: dict[str, str] = {
         'alt': 'Option' if keyboard == 'mac' else 'Alt',
         'super': 'Cmd' if keyboard == 'mac' else 'Win' if keyboard == 'pc' else 'Super',
         'enter': 'Return' if keyboard == 'mac' else 'Enter',

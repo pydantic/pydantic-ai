@@ -161,7 +161,7 @@ async def test_dialog_widgets_refit_their_hints_on_resize_without_consuming_inpu
     elif widget_kind == 'pager':
         await terminal.view(title='Help', text='\n'.join(f'line {index}' for index in range(100)))
         assert pager_positions == [2]
-        wide_hint, narrow_words = '↑↓ scroll - Q/Esc close', ('Q/Esc close',)
+        wide_hint, narrow_words = '↑↓ scroll - q/Esc close', ('q/Esc close',)
     else:
 
         async def running(show: Callable[[str], None]) -> None:
@@ -178,7 +178,7 @@ async def test_dialog_widgets_refit_their_hints_on_resize_without_consuming_inpu
     if widget_kind == 'pager':
         medium_frame = next(frame for dimensions, frame in frames if dimensions == (24, 24))
         assert '↑↓ scroll' in medium_frame
-        assert 'Q/Esc clos' not in medium_frame, 'the position indicator must not truncate a control'
+        assert 'q/Esc clos' not in medium_frame, 'the position indicator must not truncate a control'
     assert all(word not in narrow_frame for word in narrow_words)
 
 

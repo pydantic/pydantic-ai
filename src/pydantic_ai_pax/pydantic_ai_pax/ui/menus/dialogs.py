@@ -33,7 +33,11 @@ def _footer(context: HintContext, actions: Sequence[ControlAction]) -> str:
 
 
 def _dialog_key(widget: Menu | TextInput | Pager, context: HintContext, actions: Sequence[ControlAction]) -> str:
-    """Refit hints after polling input, before termflow repaints a resized widget."""
+    """Refit hints after polling input, before termflow repaints a resized widget.
+
+    termflow-md 1.0.0 exposes fixed footer strings, so resize fitting updates its
+    `_footer_hint` field. The real-widget resize tests pin this integration.
+    """
     key = menu_key()
     widget._footer_hint = _footer(context, actions)  # pyright: ignore[reportPrivateUsage]
     return key
