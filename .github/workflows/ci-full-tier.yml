@@ -1,0 +1,108 @@
+# description: Reruns a pull request's latest CI run, so it runs the full test matrix, when the `ci:full` or `douwebot` label is added.
+name: CI Full Tier
+
+# A pull request's CI run is on the fast tier until the PR carries `ci:full` or `douwebot` (see `on:` in
+# `ci.yml`). `classify` reads the live labels, so rerunning the latest run is enough to switch it to the
+# full tier. Only same-repository pull requests: a fork PR's run already is the full tier, and this run would
+# hold no write token for it.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  authorize:
+    name: Require a sender with write access
+    if: >-
+      (github.event.label.name == 'ci:full' || github.event.label.name == 'douwebot')
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Holds no write token, and sits outside the `rerun` job's concurrency group: an unauthorized or unrelated
+    # label event must not cancel a rerun already in flight.
+    permissions:
+      contents: read
+    steps:
+      # Cancelling and rerunning runs needs write access, so the label's sender must hold it too, as `bots.yml`
+      # requires for `douwebot`: a Triage user can add labels.
+      - name: Require a sender with write access
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SENDER: ${{ github.event.sender.login }}
+          SENDER_TYPE: ${{ github.event.sender.type }}
+        run: |
+          if [[ "$SENDER_TYPE" != 'User' ]]; then
+            echo '::error::Only a GitHub User can request the full CI tier.'
+            exit 1
+          fi
+          if ! PERMISSION=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${SENDER}/permission" --jq '.permission' 2>/dev/null); then
+            echo '::error::Could not verify the label sender permission.'
+            exit 1
+          fi
+          case "$PERMISSION" in
+            write | admin) ;;
+            *)
+              echo '::error::The label sender must have write or admin permission.'
+              exit 1
+              ;;
+          esac
+
+  rerun:
+    name: Rerun CI on the full tier
+    needs: authorize
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Only an authorized request enters the group, so only another authorized request can cancel this one.
+    concurrency:
+      group: ci-full-tier-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    # Runs no pull request code and checks nothing out: it only calls the Actions and labels APIs.
+    permissions:
+      actions: write
+      # Adds `ci:full` when `douwebot` is added: the bot removes `douwebot` once it has reviewed, and every
+      # later push should keep the full tier.
+      pull-requests: write
+    steps:
+      - name: Keep the full tier after `douwebot` is removed
+        if: github.event.label.name == 'douwebot'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        # A label added with `GITHUB_TOKEN` starts no workflow, so this does not run this job again.
+        run: gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" -f 'labels[]=ci:full' --silent
+      - name: Rerun the latest CI run of the pull request head
+        # A `douwebot` request on a pull request that already carries `ci:full` is on the full tier already, so
+        # rerunning would only repeat, or cancel and restart, a full run. The event's labels include the new one.
+        if: github.event.label.name == 'ci:full' || !contains(github.event.pull_request.labels.*.name, 'ci:full')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          # Another open pull request can share this head commit, so take only a run from this one's branch in this
+          # repository. Runs are listed newest first.
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" \
+            --jq "[.workflow_runs[] | select(.head_branch == env.HEAD_REF and .head_repository.full_name == env.GITHUB_REPOSITORY)][0] // empty | \"\\(.id) \\(.status)\"")
+          if [ -z "$run" ]; then
+            # The next push runs `ci.yml`, whose `classify` sees the label.
+            echo "No CI run for $HEAD_SHA yet; nothing to rerun."
+            exit 0
+          fi
+          read -r run_id status <<< "$run"
+
+          if [ "$status" != completed ]; then
+            gh run cancel "$run_id" --repo "$GITHUB_REPOSITORY"
+            # A run can only be rerun once it has finished cancelling.
+            for _ in $(seq 36); do
+              status=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json status --jq .status)
+              [ "$status" = completed ] && break
+              sleep 5
+            done
+            if [ "$status" != completed ]; then
+              echo "::error::CI run $run_id did not finish cancelling within 3 minutes."
+              exit 1
+            fi
+          fi
+
+          gh run rerun "$run_id" --repo "$GITHUB_REPOSITORY"

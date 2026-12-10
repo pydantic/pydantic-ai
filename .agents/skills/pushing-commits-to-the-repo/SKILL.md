@@ -537,7 +537,10 @@ if the head changes, capture the new SHA and restart the loop.
    section for the pushed commit. Compare the dated decision entries in the body with the local log;
    the local log is authoritative.
 2. **Watch CI to a terminal state.** Require the `CI` workflow to succeed for the captured SHA.
-   Its success certifies every job it contains, coverage included. Do not inspect individual jobs
+   On a same-repository PR, `CI` runs only its fast tier until the PR carries `ci:full` or `douwebot`, and a fast
+   pass skips coverage and most Python versions. Requesting douwebot also adds `ci:full`. On a PR that skips douwebot
+   under the trivial-S exception, add `ci:full` yourself before you count `CI` as passed.
+   A full-tier success certifies every job it contains, coverage included. Do not inspect individual jobs
    or their logs to reconfirm a success. Don't idle. If it fails, diagnose: fix if the failure is
    yours; if it's a known flake or pre-existing on main, say so with evidence.
    When a flake fails your CI, fix it in this PR if this PR caused it.

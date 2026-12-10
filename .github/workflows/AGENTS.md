@@ -737,6 +737,40 @@ This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4
 ]
 ```
 
+# Pull request CI runs a fast tier until the PR is labelled
+
+`ci.yml` runs one of two tiers on a `pull_request`, chosen by its `classify` job (output `tier`). Every push runs
+the `fast` tier: `classify`, `quality`, `complexity`, `mypy`, the docs and content checks, and the Python 3.13 legs
+of `test` (every install the classifier selects), `test-all-extras` and `test-durable-exec` (the `locked` pair
+only). Python 3.13 is the version that detects blocking calls and enforces the per-test budget. The tier skips
+every other leg and job: the other Python versions, `test-lowest-versions`, `test-temporal-latest`,
+`test-examples`, `test-fastmcp-3`, `test-harness-browser-use`, `test-pax-clipboard`, `test-windows-workspace`,
+`test-pax-web`, the harness integration jobs, and `coverage`, which cannot pass without every coverage leg. The
+`full` tier is the matrix `on:` in `ci.yml` describes.
+
+`classify` outputs `full` on every event but `pull_request`, for a pull request whose live labels include `ci:full`
+or `douwebot`, for a fork's pull request, and on every path where it already runs all checks, including a failed
+API read. `check` allows a skip of exactly the jobs the fast tier skips (`allowed-skips`) and no more on the full
+tier, so a full run still fails on a job it runs today that ends skipped. Merge groups, pushes and tags are always
+`full`.
+
+Adding either label starts `ci-full-tier.yml`. When the sender has write access, as cancelling and rerunning runs
+requires, it reruns this pull request's latest `CI` run for the head commit (cancelling and
+waiting for it first when in progress), so `classify` re-reads the labels. It does nothing without a run, since the
+next push already reads the label, and does nothing for a fork's pull request, which is `full` already and has no
+write token. When the label is `douwebot`, it also adds `ci:full`, because the bot removes `douwebot` once it has
+reviewed and the pushes after the review should keep the full tier. A `douwebot` request on a pull request that
+already carries `ci:full` reruns nothing, since its runs are on the full tier already. A label added with `GITHUB_TOKEN` starts no
+workflow, so that does not start `ci-full-tier.yml` again. The sender check runs in its own read-only job, and only
+the rerun job holds the per-PR concurrency group, so an unrelated or unauthorized label event never cancels a rerun
+already in flight.
+
+Known gap: a fast `check` passes without coverage or most Python versions, and stays the latest result on its commit
+until a full rerun finishes. A pull request that never gets `ci:full` or `douwebot` has its first full run in the merge
+group, so the merge bar in `.agents/skills/pushing-commits-to-the-repo/SKILL.md` asks for a full-tier pass before
+`CI` counts. The merge group runs everything, so a fast pass that a full run would have failed costs a merge-group run,
+never correctness. Adding a job to the fast tier changes `FAST_SKIPPED_JOBS` in `.github/scripts/test_ci_matrix.py`.
+
 # A copy of the repository picks the `CI` Linux runner
 
 The `CI_LINUX_RUNNER` repository variable sets the runner label of `check` and of every Linux job

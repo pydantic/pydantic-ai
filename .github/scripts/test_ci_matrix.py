@@ -1,5 +1,9 @@
 """Pull requests run a subset of the CI test matrix; the merge queue, `main` and tags run all of it.
 
+A pull request that carries neither `ci:full` nor `douwebot` runs a fast tier of that subset: only the Python
+3.13 legs, and none of the jobs in `FAST_SKIPPED_JOBS`. The `fast` matrix dimension and the jobs' `if` conditions
+select it, and `check` allows exactly those skips.
+
 Each test job's matrix carries a single-value `pull_request` dimension whose `exclude` entries drop the
 legs a pull request skips. Those legs may only repeat what another leg already checks: a leg that collects
 coverage, detects blocking calls or enforces the per-test budget has to run on the pull request too. For
@@ -35,6 +39,27 @@ LANE_VARS = (
     'RENDER_LOCAL_RUNTIME',
     'DURABLE_EXEC_MANIFEST_FRESHNESS',
 )
+FAST_JOBS = ('test', 'test-all-extras', 'test-durable-exec')
+# The jobs the fast tier skips outright, and so the ones `check`'s `allowed-skips` lists for it.
+FAST_SKIPPED_JOBS = {
+    'test-lowest-versions',
+    'test-temporal-latest',
+    'test-examples',
+    'test-fastmcp-3',
+    'test-harness-browser-use',
+    'test-pax-clipboard',
+    'test-windows-workspace',
+    'test-pax-web',
+    'harness-integration-changes',
+    'harness-localstack-integration',
+    'harness-mongodb-integration',
+    'harness-postgres-integration',
+    'harness-redis-integration',
+    'harness-azure-durable-task-integration',
+    'harness-kubernetes-integration',
+    'harness-bubblewrap-integration',
+    'coverage',
+}
 REDUCED_JOBS = ('test', 'test-all-extras', 'test-durable-exec', 'test-lowest-versions', 'test-examples')
 # The `classify` outputs of each route a change can take through the test jobs: the full one, and the narrower
 # ones for a change confined to `pydantic-ai-harness` (and `pydantic-ai-pax`) or to `pydantic-ai-pax`.
@@ -186,6 +211,12 @@ def _call(name: str, arguments: list[object]) -> object:
         (argument,) = arguments
         assert isinstance(argument, str)
         return json.loads(argument)
+    if name == 'format':
+        template, *values = arguments
+        assert isinstance(template, str)
+        return template.format(*(_text(value) for value in values))
+    if name == 'always':
+        return True
     raise AssertionError(f'unsupported function {name}()')
 
 
@@ -238,14 +269,18 @@ def _matches(leg: Leg, pattern: Mapping[str, object]) -> bool:
     return True
 
 
-def _context(event_name: str, route: str) -> dict[str, object]:
-    """The `github` and `needs` contexts a test job's expressions see for an event on a route."""
-    return {'github': {'event_name': event_name}, 'needs': {'classify': {'outputs': ROUTES[route]}}}
+def _context(event_name: str, route: str, tier: str = 'full') -> dict[str, object]:
+    """The `github` and `needs` contexts a test job's expressions see for an event on a route.
+
+    `classify` outputs the `full` tier for every event but a `pull_request` without `ci:full` or `douwebot`.
+    """
+    outputs = {**ROUTES[route], 'tier': tier if event_name == 'pull_request' else 'full'}
+    return {'github': {'event_name': event_name}, 'needs': {'classify': {'outputs': outputs}}}
 
 
-def _expand(job_name: str, event_name: str, route: str = 'full') -> list[Leg]:
+def _expand(job_name: str, event_name: str, route: str = 'full', tier: str = 'full') -> list[Leg]:
     """The legs of a job's matrix, following GitHub's product, then `exclude`, then `include` order."""
-    context = _context(event_name, route)
+    context = _context(event_name, route, tier)
     matrix = _mapping(_mapping(_job(job_name)['strategy'])['matrix'])
     excludes = [_mapping(entry) for entry in _list(matrix.pop('exclude', []))]
     includes = [_mapping(entry) for entry in _values(matrix.pop('include', []), context)]
@@ -276,7 +311,7 @@ def _identity(leg: Leg) -> str:
         {
             key: value if _maybe_mapping(value) is not None else _text(value)
             for key, value in leg.items()
-            if key != 'pull_request'
+            if key not in ('pull_request', 'fast')
         },
         sort_keys=True,
         default=str,
@@ -443,3 +478,130 @@ def test_pull_requests_keep_every_leg_a_coverage_or_report_step_runs_on(job_name
         for leg in _expand(job_name, 'merge_group', route):
             if _truthy(_Expression(condition, {**_context('merge_group', route), 'matrix': leg}).evaluate()):
                 assert _identity(leg) in reduced, f'{job_name}: {step.get("name")!r} runs on {leg}, which a PR skips'
+
+
+# --- The fast tier ----------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('route', ROUTES)
+@pytest.mark.parametrize('job_name', FAST_JOBS)
+def test_only_the_fast_tier_sets_the_fast_dimension(job_name: str, route: str):
+    """The `fast` dimension is `'false'` everywhere else, so the other tiers keep every leg they ran before."""
+    for event_name, tier in (('pull_request', 'full'), ('merge_group', 'fast'), ('push', 'fast')):
+        # Legs an `include` adds carry no `fast` value.
+        assert {leg.get('fast', 'false') for leg in _expand(job_name, event_name, route, tier)} == {'false'}
+    # `classify` outputs `full` for every event but a pull request, whatever tier is asked for.
+    full = {_identity(leg) for leg in _expand(job_name, 'merge_group', route)}
+    assert {_identity(leg) for leg in _expand(job_name, 'merge_group', route, 'fast')} == full
+    assert {_identity(leg) for leg in _expand(job_name, 'push', route, 'fast')} == full
+    assert {_identity(leg) for leg in _expand(job_name, 'pull_request', route, 'full')} < full
+
+
+@pytest.mark.parametrize('route', ROUTES)
+@pytest.mark.parametrize('job_name', FAST_JOBS)
+def test_fast_tier_runs_only_the_python_313_legs(job_name: str, route: str):
+    fast = _expand(job_name, 'pull_request', route, 'fast')
+    full = _expand(job_name, 'pull_request', route, 'full')
+
+    assert fast
+    assert {_text(leg['python-version']) for leg in fast} == {'3.13'}
+    assert {_identity(leg) for leg in fast} == {_identity(leg) for leg in full if leg['python-version'] == '3.13'}
+    assert {leg['fast'] for leg in fast} == {'true'}
+
+
+def test_fast_tier_runs_the_installs_and_shards_that_enforce_the_budgets():
+    assert {_text(_mapping(leg['install'])['name']) for leg in _expand('test', 'pull_request', 'full', 'fast')} == {
+        'pydantic-ai-slim',
+        'pydantic-evals',
+        'pydantic-ai-harness',
+        'pydantic-ai-pax',
+        'standard',
+    }
+    assert {leg['shard'] for leg in _expand('test-all-extras', 'pull_request', 'full', 'fast')} == {1, 2}
+    assert {
+        (_text(leg['resolution']), _text(leg['suite']))
+        for leg in _expand('test-durable-exec', 'pull_request', 'full', 'fast')
+    } == {('locked', 'durable-exec'), ('locked', 'harness-temporal')}
+    env = _mapping(_job('test-all-extras')['env'])
+    leg = _expand('test-all-extras', 'pull_request', 'full', 'fast')[0]
+    context = {**_context('pull_request', 'full', 'fast'), 'matrix': leg}
+    assert _render(env['PYTEST_TEST_BUDGET_SECONDS'], context) == '8'
+
+
+def test_fast_skipped_jobs_are_exactly_the_ones_gated_on_the_tier():
+    jobs = _mapping(_workflow()['jobs'])
+    gated = {
+        name
+        for name, job in jobs.items()
+        if "needs.classify.outputs.tier == 'full'" in str(_mapping(job).get('if', ''))
+    }
+    # The jobs below `harness-integration-changes` skip with it: nothing it outputs is `'true'`.
+    dependents = {name for name, job in jobs.items() if _mapping(job).get('needs') == ['harness-integration-changes']}
+    assert dependents
+    assert gated | dependents == FAST_SKIPPED_JOBS
+    assert not gated & dependents
+    assert 'harness-integration-changes' in gated
+    assert _mapping(jobs['harness-integration-changes'])['needs'] == 'classify'
+
+    # Nothing else's condition reads the tier, so the fast tier skips no other job.
+    assert {name for name, job in jobs.items() if 'outputs.tier' in str(_mapping(job).get('if', ''))} == gated
+
+
+@pytest.mark.parametrize('ref_type', ('branch', 'tag'))
+@pytest.mark.parametrize('event_name', ('pull_request', 'merge_group', 'push'))
+def test_integration_jobs_skip_when_their_classifier_is_skipped(event_name: str, ref_type: str):
+    """With `harness-integration-changes` skipped, no integration job runs, except for a tag."""
+    jobs = _mapping(_workflow()['jobs'])
+    context: dict[str, object] = {
+        'github': {
+            'event_name': event_name,
+            'ref_type': ref_type,
+            'actor': 'someone',
+            'event': {'pull_request': {'head': {'repo': {'full_name': 'pydantic/pydantic-ai'}}}},
+            'repository': 'pydantic/pydantic-ai',
+        },
+        'needs': {'harness-integration-changes': {'outputs': {}, 'result': 'skipped'}},
+    }
+    for name, job in jobs.items():
+        if _mapping(job).get('needs') == ['harness-integration-changes']:
+            assert bool(_render(_mapping(job)['if'], context)) is (
+                ref_type == 'tag' and name != 'harness-localstack-integration'
+            )
+
+
+ALLOWED_SKIPS_CONTEXTS = [
+    {'content_only': 'true', 'docs_changed': 'true', 'clai2_only': 'false', 'harness_only': 'false'},
+    {'content_only': 'true', 'docs_changed': 'false', 'clai2_only': 'false', 'harness_only': 'false'},
+    {'content_only': 'false', 'docs_changed': 'false', 'clai2_only': 'true', 'harness_only': 'false'},
+    {'content_only': 'false', 'docs_changed': 'true', 'clai2_only': 'false', 'harness_only': 'true'},
+    {'content_only': 'false', 'docs_changed': 'false', 'clai2_only': 'false', 'harness_only': 'true'},
+    {'content_only': 'false', 'docs_changed': 'false', 'clai2_only': 'false', 'harness_only': 'false'},
+    {'content_only': 'false', 'docs_changed': 'true', 'clai2_only': 'false', 'harness_only': 'false'},
+]
+
+
+def _allowed_skips(event_name: str, ref_type: str, tier: str, outputs: Mapping[str, str]) -> set[str]:
+    (step,) = [
+        step for step in map(_mapping, _list(_job('check')['steps'])) if 'allowed-skips' in _mapping(step['with'])
+    ]
+    context = {
+        'github': {'event_name': event_name, 'ref_type': ref_type},
+        'needs': {'classify': {'outputs': {**outputs, 'tier': tier if event_name == 'pull_request' else 'full'}}},
+    }
+    return set(_text(_render(_mapping(step['with'])['allowed-skips'], context)).split(','))
+
+
+@pytest.mark.parametrize('outputs', ALLOWED_SKIPS_CONTEXTS)
+@pytest.mark.parametrize(
+    ('event_name', 'ref_type'),
+    (('pull_request', 'branch'), ('merge_group', 'branch'), ('push', 'branch'), ('push', 'tag')),
+)
+def test_check_allows_the_fast_tier_skips_only_on_the_fast_tier(
+    event_name: str, ref_type: str, outputs: Mapping[str, str]
+):
+    full = _allowed_skips(event_name, ref_type, 'full', outputs)
+    fast = _allowed_skips(event_name, ref_type, 'fast', outputs)
+
+    assert FAST_SKIPPED_JOBS <= set(_list(_job('check')['needs']))
+    # `classify` outputs the full tier for every event but a pull request, so only a pull request's list grows.
+    assert fast == (full | FAST_SKIPPED_JOBS if event_name == 'pull_request' else full)
