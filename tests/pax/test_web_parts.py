@@ -445,7 +445,7 @@ def test_a_reloaded_huge_write_overwrite_bounds_and_truncates_its_diff(make_web:
     assert reloaded_item.diffs == [live_diff]
 
 
-async def test_annotations_for_each_file_operation_group_in_the_right_history_item(tmp_path: Path) -> None:
+async def test_only_committed_writes_are_stamped(tmp_path: Path) -> None:
     """A committed write stamps its diff, while cancelled and failed writes and edits stay unstamped."""
     (tmp_path / 'committed.py').write_text('a\n', encoding='utf-8')
     (tmp_path / 'cancelled.py').write_text('a\n', encoding='utf-8')

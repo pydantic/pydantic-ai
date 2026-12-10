@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import json
 import signal
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -22,9 +23,18 @@ from rich.text import Text
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.messages import (
+    CompactionPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.step_persistence import conversations as conversations_store
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax import chat
@@ -36,6 +46,7 @@ from pydantic_ai_pax.runtime.forks import USAGE, Forks, parse_fork_args
 from pydantic_ai_pax.runtime.rewind import ForkPoint, fork_points
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
@@ -526,6 +537,56 @@ class Script:
                 return step if isinstance(step, str) else await step()
 
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.terminal.PromptSession', Prompt)
+
+
+async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fork saving mid-turn must not prune the foreground's pending write: its reloaded turn still carries the diff."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'a.py').write_text('b\n', encoding='utf-8')
+    output = io.StringIO()
+
+    async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            yield 'Done.'
+        else:
+            yield {
+                0: DeltaToolCall(
+                    name='write_file', json_args=json.dumps({'path': 'a.py', 'content': 'z\n'}), tool_call_id='w1'
+                )
+            }
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=turns), capabilities=[FileSystem(root_dir=tmp_path)]),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    child = await shell.fork_session(None, [])
+    original_save = type(shell.session)._save_turn
+
+    async def interleaved_save(self: object, *, outcome: str) -> None:
+        if self is not child and child.write_diffs is not None:
+            child.write_diffs.stamp(child.messages)
+        await original_save(self, outcome=outcome)  # type: ignore[arg-type]
+
+    shell.session.plugins = shell.run_plugins()
+    monkeypatch.setattr(type(shell.session), '_save_turn', interleaved_save)
+    result = await shell.session.prompt('overwrite a.py')
+    [return_part] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'w1'
+    ]
+    assert return_part.metadata is not None and WRITE_DIFF in return_part.metadata
 
 
 async def test_cancelled_turn_takes_forks_down(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

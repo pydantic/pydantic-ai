@@ -1622,10 +1622,10 @@ class Session(Generic[DepsT, OutputT]):
         self._messages = interrupted_history(self._messages)
 
     async def _save_turn(self, *, outcome: Literal['running', 'completed', 'failed', 'cancelled']) -> None:
-        if self.conversations is None:
-            return
         if self.write_diffs is not None:
             self.write_diffs.stamp(self._messages)
+        if self.conversations is None:
+            return
         self.summary = await self.conversations.save(
             summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None), messages=self._messages
         )
