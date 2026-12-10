@@ -149,9 +149,9 @@ async def test_echo_prompt_resumes_active_part(thinking: bool, terminal: bool) -
         echoed = Text.from_ansi(output.getvalue()).plain
         assert 'before' in echoed
         assert 'unfinished' in echoed
-        assert '> [bold]steer[/bold]\\x1b[2J\\x0d\\x00' in echoed
+        assert '❯ [bold]steer[/bold]\\x1b[2J\\x0d\\x00' in echoed
         assert output.getvalue().endswith('\n\n')
-        assert echoed.index('before') < echoed.index('unfinished') < echoed.index('> ')
+        assert echoed.index('before') < echoed.index('unfinished') < echoed.index('❯ ')
 
         # A delta for another index must not enter the restarted pipeline.
         await renderer.on_stream_event(PartDeltaEvent(index=6, delta=TextPartDelta('wrong index')))
@@ -165,7 +165,7 @@ async def test_echo_prompt_resumes_active_part(thinking: bool, terminal: bool) -
         rendered = Text.from_ansi(output.getvalue()).plain
         assert 'continued' in rendered
         assert 'future delta' in rendered
-        assert rendered.index('> ') < rendered.index('continued') < rendered.index('future delta')
+        assert rendered.index('❯ ') < rendered.index('continued') < rendered.index('future delta')
         assert 'wrong index' not in rendered
         assert 'ended part' not in rendered
         assert rendered.count('Thinking ') == (2 if thinking else 0)
@@ -183,7 +183,7 @@ async def test_echo_prompt_without_active_part(show_thinking: bool) -> None:
     await renderer.echo_prompt('steer')
     echoed = output.getvalue()
     assert 'read_file' in echoed
-    assert echoed.endswith('> steer\n\n')
+    assert echoed.endswith('❯ steer\n\n')
     await renderer.on_stream_event(PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='hidden delta')))
     await renderer.on_stream_event(PartStartEvent(index=1, part=TextPart('answer')))
     await renderer.finish()
@@ -197,7 +197,7 @@ async def test_echo_prompt_idle_is_literal() -> None:
     renderer = StreamRenderer(Console(file=output), stop_loading=lambda: None)
     await renderer.echo_prompt('[bold]first[/bold]\nsecond\tline\x07')
     await renderer.finish()
-    assert output.getvalue() == '> [bold]first[/bold]\n  second  line\\x07\n\n'
+    assert output.getvalue() == '❯ [bold]first[/bold]\n  second  line\\x07\n\n'
 
 
 async def test_echo_prompt_stands_apart_from_answers() -> None:
@@ -208,7 +208,7 @@ async def test_echo_prompt_stands_apart_from_answers() -> None:
     renderer = StreamRenderer(console, stop_loading=lambda: None)
     await renderer.echo_prompt('first\nsecond')
     echoed = Text.from_ansi(output.getvalue())
-    assert echoed.plain.rstrip('\n') == '> first\n  second'
+    assert echoed.plain.rstrip('\n') == '❯ first\n  second'
     assert output.getvalue().endswith('\n\n')
     marker, first, second = (echoed.get_style_at_offset(Console(), offset) for offset in (0, 2, 10))
     assert marker.bold and marker.color is not None and marker.color.triplet is not None
@@ -238,7 +238,7 @@ async def test_echo_prompt_has_a_background_only_the_prompt_carries(
         await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('answer')))
         await renderer.finish()
     echoed = Text.from_ansi(output.getvalue())
-    assert echoed.plain.startswith('> first\n  second\n\nanswer')
+    assert echoed.plain.startswith('❯ first\n  second\n\nanswer')
     marker, first, indent, second, answer = (
         echoed.get_style_at_offset(Console(), offset) for offset in (0, 2, 8, 10, echoed.plain.index('answer'))
     )
@@ -274,8 +274,8 @@ async def test_echo_prompt_wraps_under_its_text_at_every_width() -> None:
         items = surface.transcript.ids()
         return [Text.from_ansi(row).plain for item in items for row in surface.transcript.rows(item, width=width)]
 
-    assert rows(24)[:4] == ['> read', '  src/parser/parser.rs', '  and fix the bug', '']
-    assert rows(40)[:3] == ['> read src/parser/parser.rs and fix the', '  bug', '']
+    assert rows(24)[:4] == ['❯ read', '  src/parser/parser.rs', '  and fix the bug', '']
+    assert rows(40)[:3] == ['❯ read src/parser/parser.rs and fix the', '  bug', '']
 
 
 @pytest.mark.parametrize('surface_output', [False, True])
@@ -307,12 +307,12 @@ async def test_echo_prompt_preserves_fence(
         assert rendered.count('print(1)') == 1
         assert 'text ' not in rendered
         assert '```' not in rendered
-        assert rendered.index('print(1)') < rendered.index('> steer')
+        assert rendered.index('print(1)') < rendered.index('❯ steer')
         if 'print(2)' in remainder:
             assert rendered.count('print(2)') == 1
-            assert rendered.index('> steer') < rendered.index('print(2)') < rendered.index('After')
+            assert rendered.index('❯ steer') < rendered.index('print(2)') < rendered.index('After')
         elif 'After' in remainder:
-            assert rendered.index('> steer') < rendered.index('After')
+            assert rendered.index('❯ steer') < rendered.index('After')
 
 
 @pytest.mark.parametrize('surface_output', [False, True])
@@ -339,5 +339,5 @@ async def test_echo_prompt_preserves_list_numbering(surface_output: bool, thinki
         assert rendered.count('1. first') == 1
         assert rendered.count('2. second') == 1
         assert rendered.count('3. third') == 1
-        assert rendered.index('1. first') < rendered.index('> before second') < rendered.index('2. second')
-        assert rendered.index('2. second') < rendered.index('> before third') < rendered.index('3. third')
+        assert rendered.index('1. first') < rendered.index('❯ before second') < rendered.index('2. second')
+        assert rendered.index('2. second') < rendered.index('❯ before third') < rendered.index('3. third')

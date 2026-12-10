@@ -76,7 +76,7 @@ async def test_only_the_latest_turns_are_shown() -> None:
     text = await rendered(messages, turns=2)
     assert text.startswith('2 earlier turns not shown; the model still has them.')
     assert 'prompt 1' not in text and 'answer 1' not in text
-    assert text.index('> prompt 2') < text.index('answer 2') < text.index('> prompt 3') < text.index('answer 3')
+    assert text.index('❯ prompt 2') < text.index('answer 2') < text.index('❯ prompt 3') < text.index('answer 3')
     assert (await rendered(messages, turns=3)).startswith('1 earlier turn not shown;')
     assert 'not shown' not in await rendered(messages, turns=4)
 
@@ -95,7 +95,7 @@ async def test_steers_are_not_echoed_but_their_tool_results_are_replayed() -> No
     renderer = StreamRenderer(console, stop_loading=lambda: None, show_tool_output=True, smooth=False)
     await render_history(messages, console=console, renderer=renderer)
     text = output.getvalue()
-    assert '> start' in text and 'steer now' not in text
+    assert '❯ start' in text and 'steer now' not in text
     assert text.index("● grep 'x' in '.'") < text.index('a.py:1:x') < text.index('steered answer')
 
 
@@ -124,7 +124,7 @@ async def test_prompts_answers_thinking_and_tool_calls_render_like_a_live_turn()
         ModelResponse(parts=[TextPart('found it')]),
     ]
     text = await rendered(messages)
-    assert '> look\n  [attachment]' in text
+    assert '❯ look\n  [attachment]' in text
     assert text.index('checking') < text.index('● web_search (provider)') < text.index("● grep 'needle' in 'src'")
     assert '● web_search (provider)\n  ⎿ 1 result: ai.pydantic.dev\n' in text
     assert text.index('Thinking pondering') < text.index('checking')
@@ -168,13 +168,13 @@ async def test_resume_replaces_the_live_panel_with_the_restored_conversation(
             settings=Settings(model=None, session_namer=False, full_screen=True),
         )
     text = '\n'.join(Text.from_ansi(row).plain for row in surfaces[0].transcript.frame(width=200, height=200).rows)
-    assert '> hello' not in text and 'fresh answer' not in text
+    assert '❯ hello' not in text and 'fresh answer' not in text
     assert text.count('/new starts a session') == 1
-    assert text.index('> saved turn') < text.index('saved answer') < text.index('Resumed')
+    assert text.index('❯ saved turn') < text.index('saved answer') < text.index('Resumed')
     # Like `/clear`, the exit printout forgets the replaced conversation and keeps the resumed one.
     printed = Text.from_ansi(output.getvalue().rsplit(LEAVE, 1)[1]).plain
-    assert '> hello' not in printed
-    assert printed.index('> saved turn') < printed.index('Resumed') < printed.index('Goodbye.')
+    assert '❯ hello' not in printed
+    assert printed.index('❯ saved turn') < printed.index('Resumed') < printed.index('Goodbye.')
 
 
 async def test_resumed_and_typed_prompts_carry_the_palette_tint(
@@ -209,8 +209,8 @@ async def test_resumed_and_typed_prompts_carry_the_palette_tint(
     # Framed under the palette, as the transcript repaints lines in the theme selected when it draws them.
     with theme.use(lambda: 'tokyo_night'):
         rows = [Text.from_ansi(row) for row in surfaces[0].transcript.frame(width=200, height=200).rows]
-    prompts = [row for row in rows if row.plain.startswith('> ')]
-    assert [row.plain for row in prompts] == ['> saved turn', '> /exit']
+    prompts = [row for row in rows if row.plain.startswith('❯ ')]
+    assert [row.plain for row in prompts] == ['❯ saved turn', '❯ /exit']
     for row in prompts:
         background = row.get_style_at_offset(Console(), 2).bgcolor
         assert background is not None and background.triplet is not None
@@ -234,7 +234,7 @@ async def test_startup_resume_shows_history_below_the_startup_output(
             resume=prior.summary.id,
         )
     text = output.getvalue()
-    assert text.index('/new starts a session') < text.index('> earlier turn') < text.index('saved answer')
+    assert text.index('/new starts a session') < text.index('❯ earlier turn') < text.index('saved answer')
     assert text.index('saved answer') < text.index('Resumed')
 
 
@@ -297,13 +297,13 @@ async def test_fork_replay_on_released_compact_surface_prints_every_reply(tmp_pa
         await render_history(session.messages, console=console, renderer=renderer)
 
     session.on_resumed = show_resumed
-    surface.paint(('> ',))
+    surface.paint(('❯ ',))
     surface.release()
 
     await session.fork(message_count=4, title_suffix=' (fork)')
 
     plain = Text.from_ansi(output.getvalue()).plain
-    assert plain.index('> first prompt') < plain.index('first reply')
-    assert plain.index('first reply') < plain.index('> second prompt') < plain.index('second reply')
+    assert plain.index('❯ first prompt') < plain.index('first reply')
+    assert plain.index('first reply') < plain.index('❯ second prompt') < plain.index('second reply')
     assert 'third prompt' not in plain and 'third reply' not in plain
     assert surface.transcript.printed(width=80) == ''

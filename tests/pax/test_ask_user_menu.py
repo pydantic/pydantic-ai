@@ -674,7 +674,7 @@ async def test_custom_answer_reaches_model_through_inline_picker(question_pipe: 
     )
     Console(file=output).print(rendered)
     # A typed answer reads like a typed prompt: an accent marker and bold text, not muted tool output.
-    assert '● Approach:\n> [red]Custom answer\n' in output.getvalue()
+    assert '● Approach:\n❯ [red]Custom answer\n' in output.getvalue()
     assert isinstance(rendered, Text)
     answer = rendered.plain.index('[red]')
     assert rendered.get_style_at_offset(Console(), answer).bold

@@ -337,7 +337,7 @@ async def test_prompt_frame_stays_visible_during_tools(
     assert calls == 1
     assert not store.load().thinking
     printed = Text.from_ansi(scrollback(output.getvalue())).plain
-    assert printed.index('Finished work') < printed.index('> next message\n')
+    assert printed.index('Finished work') < printed.index('❯ next message\n')
 
 
 async def test_prompt_loop_commands(tmp_path: Path) -> None:

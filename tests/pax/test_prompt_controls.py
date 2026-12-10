@@ -62,4 +62,4 @@ async def test_completion_control_bytes_are_not_executed_by_preview_or_echo(tmp_
             await done.wait()
     assert '\x1b]52;' not in output.getvalue()
     assert '\x07' not in output.getvalue()
-    assert r'> /unsafe file\x1b]52;c;YQ==\x07' in Text.from_ansi(output.getvalue()).plain
+    assert r'❯ /unsafe file\x1b]52;c;YQ==\x07' in Text.from_ansi(output.getvalue()).plain

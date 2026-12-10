@@ -331,7 +331,7 @@ async def _open_menu_mid_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             pipe.send_text('/exit\r')
             await done.wait()
     text = Text.from_ansi(scrollback(output.getvalue())).plain
-    assert text.index('> /menu') < text.index('Finished work') < text.index('menu closed') < text.index('Goodbye.')
+    assert text.index('❯ /menu') < text.index('Finished work') < text.index('menu closed') < text.index('Goodbye.')
 
 
 def test_only_opted_in_available_commands_run_live() -> None:
@@ -582,13 +582,13 @@ async def test_plugins_typed_mid_turn_apply_at_once_and_end_after_the_run(
             await done.wait()
     # The queued `/exit` echoes once the turn is over and its plugin hooks have run.
     text = Text.from_ansi(output.getvalue()).plain
-    assert text.index('> /plugins disable alpha') < text.index(reply) < text.index('> /exit')
+    assert text.index('❯ /plugins disable alpha') < text.index(reply) < text.index('❯ /exit')
     if delegating:
         assert TURN_NOTICE not in text
         assert text.index('Goodbye.') < text.index('alpha ended')
     else:
         assert f'Disabled alpha.\n{TURN_NOTICE}' in text
-        assert text.index(reply) < text.index('alpha ended') < text.index('> /exit')
+        assert text.index(reply) < text.index('alpha ended') < text.index('❯ /exit')
 
 
 @pytest.mark.parametrize('command', ['/cost', '/usage'])
@@ -657,7 +657,7 @@ async def test_usage_reports_answer_mid_turn(tmp_path: Path, monkeypatch: pytest
             await done.wait()
     # The transcript keeps rows in the order they were shown; the printed copy moves the finished turn's rows.
     text = _plain(surfaces[-1].transcript)
-    assert text.index(f'> {command}') < text.index('Retained history cost') < text.index('> /exit')
+    assert text.index(f'❯ {command}') < text.index('Retained history cost') < text.index('❯ /exit')
     # Mid-turn, the report covers the turn that finished, not the running one.
     assert 'over 1 request.' in text
 

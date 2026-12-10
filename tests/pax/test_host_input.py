@@ -110,7 +110,7 @@ async def test_send_input_drives_a_shell_without_an_editor(tmp_path: Path) -> No
     ]
     assert [(turn.text, turn.outcome) for turn in Recorder.turns] == [('hello there', 'completed')]
     text = output.getvalue()
-    assert '> /cost\n' in text and '> hello there\n' in text and 'Hello back' in text
+    assert '❯ /cost\n' in text and '❯ hello there\n' in text and 'Hello back' in text
     assert not host.interrupt(), 'nothing runs once the shell has exited'
     await shell.loader.close('exit')
 
