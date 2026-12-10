@@ -205,7 +205,8 @@ def _kept_tail(record: list[str], snapshot: list[str]) -> tuple[int, int, int]:
     """Return where the newest messages of `record` still in `snapshot` end in each, and how many there are.
 
     They are the messages a compaction left alone: it edits, drops and adds messages ahead of the newest ones. Where
-    it edited the newest ones too, those are skipped.
+    it edited the newest ones too, those are skipped. Where `snapshot` holds them more than once, the first place
+    counts, so a repeat that follows is new.
     """
     held = set(snapshot)
     record_end = len(record)
