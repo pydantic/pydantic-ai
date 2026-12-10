@@ -516,7 +516,7 @@ class _FinishAtNextRequest(AbstractCapability[None]):
             # A new run, such as another run of an agent that a suite builds once: nothing is released yet.
             self.release.start()
             if not _tracks_in_flight_work(ctx):
-                # `BackgroundTools` runs `echo` in the foreground, as under DBOS (#14500): the run awaits it before
+                # `BackgroundTools` runs `echo` in the foreground, as under DBOS (#16537): the run awaits it before
                 # its next request, so it must not wait for that request.
                 self.release.release()
         else:

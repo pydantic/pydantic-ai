@@ -1104,7 +1104,7 @@ _SEQUENTIAL_DEFAULT = f"{_FOREGROUND}; `parallel_execution_mode='sequential'` is
 _NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
 _WAIT_REFUSED = 'does not support waiting for external events yet'
 _DBOS_NO_IN_FLIGHT = (
-    '`ctx.in_flight` is unavailable under DBOS (#14500), so `BackgroundTools` runs the tool in the foreground, with a '
+    '`ctx.in_flight` is unavailable under DBOS (#16537), so `BackgroundTools` runs the tool in the foreground, with a '
     '`UserWarning`, and returns its result inline'
 )
 _HATCHET_UNTESTED = Support('untested', 'no test runs the scenario under Hatchet yet', issue=UNTESTED_ENGINES_ISSUE)
