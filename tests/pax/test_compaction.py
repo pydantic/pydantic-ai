@@ -350,6 +350,7 @@ def assert_truncated_without_a_summary(transcript: Transcript) -> None:
     assert isinstance(note, ModelRequest) and isinstance(request, ModelRequest) and isinstance(response, ModelResponse)
     [note_part] = note.parts
     assert isinstance(note_part, CompactionPart)
+    assert note_part.content is not None
     assert note_part.content.endswith('were left out.'), 'a note of what was dropped, not a summary'
     assert all(isinstance(part, UserPromptPart) for part in request.parts)
 

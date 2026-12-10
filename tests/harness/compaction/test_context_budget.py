@@ -12,6 +12,7 @@ from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from typing_extensions import TypeVar
 
 import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
@@ -692,14 +693,19 @@ class TestReportContextUsage:
 # ---------------------------------------------------------------------------
 
 
+_RecordingDepsT = TypeVar('_RecordingDepsT', default=None)
+
+
 @dataclasses.dataclass
-class _Recording(AbstractCapability[None]):
+class _Recording(AbstractCapability[_RecordingDepsT]):
     """A handler keeping the last two messages after a note, recording the context and request it was handed."""
 
-    contexts: list[RunContext[None]] = dataclasses.field(default_factory=list[RunContext[None]])
+    contexts: list[RunContext[_RecordingDepsT]] = dataclasses.field(default_factory=list[RunContext[_RecordingDepsT]])
     requests: list[CompactionRequest] = dataclasses.field(default_factory=list[CompactionRequest])
 
-    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(
+        self, ctx: RunContext[_RecordingDepsT], request: CompactionRequest
+    ) -> CompactionResult | None:
         self.contexts.append(ctx)
         self.requests.append(request)
         part = CompactionPart(content='Earlier messages were left out.')
@@ -739,7 +745,7 @@ class TestCompactNow:
         assert isinstance(strategy.requests[0].conversation_request.model, TestModel)
 
     async def test_passes_deps_and_focus_through(self):
-        strategy = _Recording()
+        strategy = _Recording[str]()
 
         await compact_now(strategy, _history(1), model=TestModel(), deps='my-deps', focus='the auth refactor')
 
