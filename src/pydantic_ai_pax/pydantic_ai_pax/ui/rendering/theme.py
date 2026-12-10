@@ -7,12 +7,11 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cache
-from typing import IO, TYPE_CHECKING, Protocol
+from typing import IO, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from rich.syntax import SyntaxTheme
-    from termflow.diff import DiffLine, DiffRenderer, DiffTheme
-    from termflow.syntax import Highlighter
+    from termflow.diff import DiffRenderer, DiffTheme
     from termflow.themes import TerminalPalette
 
 _ACTIVE: ContextVar[Callable[[], str]] = ContextVar('clai_theme', default=lambda: 'default')
@@ -183,40 +182,10 @@ def diff_renderer(*, width: int | None = None) -> DiffRenderer:
         # `default`'s purple and teal fall under 4.5:1 on the pale red line; `xcode`'s colours all stay above it.
         highlighter = Highlighter(style='xcode')
     if width is not None and _DIFF_BLOCKS.get()():
-        return _block_diff_renderer(width=width, highlighter=highlighter, theme=diff_theme())
+        from pydantic_ai_pax.ui.rendering.block_diff import BlockDiffRenderer
+
+        return BlockDiffRenderer(width=width, highlighter=highlighter, theme=diff_theme())
     return DiffRenderer(highlighter=highlighter, theme=diff_theme())
-
-
-class _BlockDiffRendererClass(Protocol):
-    def __call__(self, *, width: int, highlighter: Highlighter | None, theme: DiffTheme) -> DiffRenderer: ...
-
-
-def _block_diff_renderer(*, width: int, highlighter: Highlighter | None, theme: DiffTheme) -> DiffRenderer:
-    return _block_diff_renderer_class()(width=width, highlighter=highlighter, theme=theme)
-
-
-@cache
-def _block_diff_renderer_class() -> _BlockDiffRendererClass:
-    from termflow.ansi.codes import RESET
-    from termflow.ansi.color import bg_color
-    from termflow.ansi.utils import visible_length
-    from termflow.diff import DiffRenderer
-
-    class BlockDiffRenderer(DiffRenderer):
-        """Pads added and removed lines in their colour to the end of their last `width`-wide row."""
-
-        def __init__(self, *, width: int, highlighter: Highlighter | None, theme: DiffTheme) -> None:
-            super().__init__(highlighter=highlighter, theme=theme)
-            self.width = max(1, width)
-
-        def render_line(self, line: DiffLine, language: str = 'text') -> str | None:
-            rendered = super().render_line(line, language)
-            if not rendered or line.kind not in ('add', 'remove'):
-                return rendered
-            fill = self.theme.addition if line.kind == 'add' else self.theme.deletion
-            return f'{rendered}{bg_color(fill)}{" " * (-visible_length(rendered) % self.width)}{RESET}'
-
-    return BlockDiffRenderer
 
 
 def prompt_background() -> str | None:
