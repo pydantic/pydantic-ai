@@ -14,7 +14,7 @@ import hashlib
 import os
 import re
 import stat
-from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
+from collections.abc import AsyncGenerator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from functools import partial
@@ -59,7 +59,7 @@ class DiffEntry:
     old_line: int | None = None
     new_line: int | None = None
     trailing_cr: bool = False
-    """Whether `text` ends with a visible `␍` marker representing a trailing CR that differs across sides."""
+    """Whether this line has a trailing CR that its counterpart lacks, shown visually as a `␍` marker."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -191,12 +191,12 @@ def parse_unified_diff(diff: str, *, max_lines: int | None = None) -> tuple[tupl
             truncated = True
             break
         entries.append(DiffEntry(kind='hunk', text=header, raw=header, old_line=old_line, new_line=new_line))
-        show_cr = _hunk_has_mixed_cr(body)
-        for raw in body:
+        cr_indices = _cr_only_diff_indices(body)
+        for idx, raw in enumerate(body):
             if len(entries) >= limit:
                 truncated = True
                 break
-            entry, old_line, new_line = _parse_hunk_line(raw, old_line, new_line, show_cr=show_cr)
+            entry, old_line, new_line = _parse_hunk_line(raw, old_line, new_line, trailing_cr=idx in cr_indices)
             entries.append(entry)
         if truncated:
             break
@@ -219,54 +219,61 @@ def _split_hunks(diff: str) -> list[tuple[str, int, int, list[str]]]:
     return hunks
 
 
-def _hunk_has_mixed_cr(body: Sequence[str]) -> bool:
-    r"""True when some content lines in a hunk end in `\r` and others do not, so CR differences must be shown."""
-    has_cr = False
-    has_lf = False
-    for raw in body:
-        if raw.startswith('\\'):
+def _cr_only_diff_indices(body: Sequence[str]) -> frozenset[int]:
+    """Indices in `body` of `+`/`-` CR lines whose counterpart in the same change block has identical text without CR."""
+    marked: set[int] = set()
+    block_start = 0
+    while block_start < len(body):
+        if not body[block_start].startswith(('+', '-')):
+            block_start += 1
             continue
-        if raw.endswith('\r'):
-            has_cr = True
+        block_end = block_start
+        while block_end < len(body) and body[block_end].startswith(('+', '-')):
+            block_end += 1
+        _mark_cr_block(body, block_start, block_end, marked)
+        block_start = block_end
+    return frozenset(marked)
+
+
+def _mark_cr_block(body: Sequence[str], start: int, end: int, marked: set[int]) -> None:
+    rem_lf: set[str] = set()
+    add_lf: set[str] = set()
+    rem_cr: list[tuple[int, str]] = []
+    add_cr: list[tuple[int, str]] = []
+    for idx in range(start, end):
+        raw = body[idx]
+        has_cr = raw.endswith('\r')
+        text = raw.removesuffix('\r')[1:]
+        if raw.startswith('-'):
+            (rem_cr.append((idx, text)) if has_cr else rem_lf.add(text))
         else:
-            has_lf = True
-        if has_cr and has_lf:
-            return True
-    return False
+            (add_cr.append((idx, text)) if has_cr else add_lf.add(text))
+    marked.update(idx for idx, text in rem_cr if text in add_lf)
+    marked.update(idx for idx, text in add_cr if text in rem_lf)
 
 
-def _parse_hunk_line(raw: str, old_line: int, new_line: int, *, show_cr: bool = False) -> tuple[DiffEntry, int, int]:
+def _parse_hunk_line(
+    raw: str, old_line: int, new_line: int, *, trailing_cr: bool = False
+) -> tuple[DiffEntry, int, int]:
     """Classify one body line inside a unified diff hunk and advance line counters."""
-    has_cr = raw.endswith('\r')
     clean = raw.removesuffix('\r')
     if clean.startswith('\\'):
         return DiffEntry(kind='meta', text=clean, raw=clean), old_line, new_line
-    mark_cr = show_cr and has_cr
-    suffix = '\u240d' if mark_cr else ''
     if clean.startswith('+'):
         return (
-            DiffEntry(kind='add', text=clean[1:] + suffix, raw=clean + suffix, new_line=new_line, trailing_cr=mark_cr),
+            DiffEntry(kind='add', text=clean[1:], raw=clean, new_line=new_line, trailing_cr=trailing_cr),
             old_line,
             new_line + 1,
         )
     if clean.startswith('-'):
         return (
-            DiffEntry(
-                kind='remove', text=clean[1:] + suffix, raw=clean + suffix, old_line=old_line, trailing_cr=mark_cr
-            ),
+            DiffEntry(kind='remove', text=clean[1:], raw=clean, old_line=old_line, trailing_cr=trailing_cr),
             old_line + 1,
             new_line,
         )
     text = clean[1:] if clean.startswith(' ') else clean
     return (
-        DiffEntry(
-            kind='context',
-            text=text + suffix,
-            raw=f' {text}{suffix}',
-            old_line=old_line,
-            new_line=new_line,
-            trailing_cr=mark_cr,
-        ),
+        DiffEntry(kind='context', text=text, raw=f' {text}', old_line=old_line, new_line=new_line),
         old_line + 1,
         new_line + 1,
     )
@@ -461,23 +468,26 @@ def _existing_paths(root: Path, paths: Sequence[bytes]) -> list[bytes]:
     return present
 
 
-def _raw_blob_oids(root: Path, paths: Sequence[bytes], *, sha256: bool) -> dict[bytes, str]:
-    """Compute raw Git blob OIDs for existing regular files in `paths`, without filters or writing objects."""
-    oids: dict[bytes, str] = {}
+def _blob_oid(data: bytes, *, sha256: bool) -> str:
+    digest = hashlib.sha256() if sha256 else hashlib.sha1()
+    digest.update(f'blob {len(data)}\0'.encode())
+    digest.update(data)
+    return digest.hexdigest()
+
+
+def _read_regular_files(root: Path, paths: Sequence[bytes]) -> dict[bytes, bytes]:
+    """Read raw bytes of existing regular files in `paths`, without following symlinks."""
+    contents: dict[bytes, bytes] = {}
     for rel in paths:
         full = root / os.fsdecode(rel)
         try:
             st = full.lstat()
             if not stat.S_ISREG(st.st_mode):
                 continue
-            data = full.read_bytes()
+            contents[rel] = full.read_bytes()
         except OSError:
             continue
-        digest = hashlib.sha256() if sha256 else hashlib.sha1()
-        digest.update(f'blob {len(data)}\0'.encode())
-        digest.update(data)
-        oids[rel] = digest.hexdigest()
-    return oids
+    return contents
 
 
 async def _configured_filters(root: Path) -> tuple[tuple[str, ...], frozenset[str]]:
@@ -526,17 +536,6 @@ async def _inspect_index(root: Path, index: Path) -> tuple[dict[bytes, str], lis
         elif len(tag) == 1 and b'a' <= tag <= b'z':
             assume_only.append(path)
     return blob_oids, assume_only, skip_only, both_flagged
-
-
-async def _index_blob_oids(root: Path, index: Path) -> dict[bytes, str]:
-    """Return stage-0 blob OIDs currently recorded in `index`."""
-    entries = _nul_split(await git_diff.run_git(root, 'ls-files', '--stage', '-z', index=index, isolated=True))
-    return {
-        path: parts[1].decode()
-        for entry in entries
-        for meta, _, path in (entry.partition(b'\t'),)
-        if (parts := meta.split(b' '))[2] == b'0'
-    }
 
 
 async def _clear_index_flags(
@@ -601,71 +600,64 @@ async def _dirty_tracked_statuses(
     return {parts[idx + 1]: ('D' if parts[idx] == b'D' else 'M') for idx in range(0, len(parts) - 1, 2)}
 
 
-async def _check_attr_matches(
-    root: Path,
-    candidates: Sequence[bytes],
-    attrs: Sequence[str],
-    *,
-    has_head: bool,
-    match_value: Callable[[bytes], bool],
-) -> frozenset[bytes]:
-    """Return paths in `candidates` matching `attrs` under either working-tree or `HEAD` `.gitattributes`."""
-    payload = b''.join(c + b'\0' for c in candidates)
-    sources: tuple[tuple[str, ...], ...] = ((), ('--source=HEAD',)) if has_head else ((),)
-    matched: set[bytes] = set()
-    for source in sources:
-        parts = _nul_split(
-            await git_diff.run_git(
-                root, 'check-attr', *source, '-z', '--stdin', *attrs, '--', input=payload, isolated=True
-            )
-        )
-        for idx in range(0, len(parts) - 2, 3):
-            if match_value(parts[idx + 2]):
-                matched.add(parts[idx])
-    return frozenset(matched)
-
-
 async def _filtered_paths(
     root: Path, candidates: Sequence[bytes], clean_drivers: frozenset[str], *, has_head: bool
 ) -> frozenset[bytes]:
-    """Return paths in `candidates` whose `HEAD` or working-tree `filter` attribute names a configured clean/process driver."""
+    """Return paths in `candidates` whose `HEAD` or working-tree `filter` attribute names a configured clean/process driver.
+
+    If Git is too old to support `check-attr --source=HEAD` (< 2.40), fails closed by treating all `candidates` as filtered.
+    """
+    payload = b''.join(c + b'\0' for c in candidates)
     drivers = {name.encode() for name in clean_drivers}
-    return await _check_attr_matches(
-        root, candidates, ('filter',), has_head=has_head, match_value=lambda val: val in drivers
-    )
+    sources: tuple[tuple[str, ...], ...] = ((), ('--source=HEAD',)) if has_head else ((),)
+    matched: set[bytes] = set()
+    for source in sources:
+        try:
+            raw = await git_diff.run_git(
+                root, 'check-attr', *source, '-z', '--stdin', 'filter', '--', input=payload, isolated=True
+            )
+        except GitError:
+            if source:
+                return frozenset(candidates)
+            raise
+        parts = _nul_split(raw)
+        for idx in range(0, len(parts) - 2, 3):
+            if parts[idx + 2] in drivers:
+                matched.add(parts[idx])
+    return frozenset(matched)
 
 
 async def _converted_placeholders(
     root: Path,
     *,
     index: Path,
+    filter_args: Sequence[str],
     staged: Sequence[bytes],
     prev_oids: dict[bytes, str],
-    has_head: bool,
 ) -> dict[bytes, bytes]:
-    """Detect paths where Git's built-in conversions (`ident`, `eol`, `working-tree-encoding`) hid raw disk bytes."""
+    """Detect paths whose disk bytes differ from built-in checkout output while the staged blob stayed unchanged."""
     if not staged:
         return {}
-    staged_oids = await _index_blob_oids(root, index)
-    if not staged_oids:
+    staged_oids, *_ = await _inspect_index(root, index)
+    unchanged = [rel for rel in staged if rel in staged_oids and prev_oids.get(rel) == staged_oids[rel]]
+    if not unchanged:
         return {}
+    disk_bytes = await to_thread.run_sync(_read_regular_files, root, unchanged)
     sha256 = len(next(iter(staged_oids.values()))) == 64
-    raw_oids = await to_thread.run_sync(partial(_raw_blob_oids, root, staged, sha256=sha256))
-    mismatched = {rel: raw for rel, raw in raw_oids.items() if rel in staged_oids and raw != staged_oids[rel]}
-    if not mismatched:
-        return {}
-    hidden = {rel for rel in mismatched if staged_oids[rel] == prev_oids.get(rel)}
-    remaining = [rel for rel in mismatched if rel not in hidden]
-    if remaining:
-        attr_converted = await _check_attr_matches(
+    hidden: dict[bytes, bytes] = {}
+    for rel, actual in disk_bytes.items():
+        expected = await git_diff.run_git(
             root,
-            remaining,
-            ('ident', 'working-tree-encoding'),
-            has_head=has_head,
-            match_value=lambda val: val not in (b'unspecified', b'unset', b'false'),
+            *filter_args,
+            'cat-file',
+            '--filters',
+            f'--path={os.fsdecode(rel)}',
+            staged_oids[rel],
+            isolated=True,
         )
-        hidden |= attr_converted
-    return {rel: f'Converted file, raw oid {mismatched[rel]}\n'.encode() for rel in hidden}
+        if actual != expected:
+            hidden[rel] = f'Converted file, raw oid {_blob_oid(actual, sha256=sha256)}\n'.encode()
+    return hidden
 
 
 def _skipped_note(
@@ -689,7 +681,6 @@ async def _stage_snapshot_entries(
     vanished: Sequence[bytes],
     placeholders: dict[bytes, bytes],
     prev_oids: dict[bytes, str],
-    has_head: bool,
 ) -> tuple[str, frozenset[bytes]]:
     """Populate `index` with byte-exact `staged` files, removals, and placeholders, returning `(tree_oid, converted)`."""
     if staged:
@@ -707,7 +698,7 @@ async def _stage_snapshot_entries(
             isolated=True,
         )
     converted_placeholders = await _converted_placeholders(
-        root, index=index, staged=staged, prev_oids=prev_oids, has_head=has_head
+        root, index=index, filter_args=filter_args, staged=staged, prev_oids=prev_oids
     )
     placeholders.update(converted_placeholders)
     if vanished:
@@ -809,7 +800,6 @@ async def _snapshot_working_tree(
             vanished=vanished,
             placeholders=placeholders,
             prev_oids=prev_oids,
-            has_head=has_head,
         )
     skipped_paths = unstaged | converted
     skipped = _build_skipped_files(

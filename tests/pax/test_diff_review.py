@@ -1052,27 +1052,37 @@ async def test_mode_metadata_shown_for_mode_only_edit_and_new_symlink(repo: Path
 
 
 def test_parse_unified_diff_shows_cr_only_differences() -> None:
-    """CR-only changes surface a visible `\u240d` marker where sides differ, while uniform CRLF stays clean."""
+    """CR-only pairs set `trailing_cr=True` without polluting `entry.text` or context lines; mixed-EOL edits stay clean."""
     cr_added = '--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-hello\n+hello\r\n'
     entries, _ = parse_unified_diff(cr_added)
-    assert [(e.kind, e.text) for e in entries if e.kind != 'hunk'] == [
-        ('remove', 'hello'),
-        ('add', 'hello\u240d'),
+    assert [(e.kind, e.text, e.trailing_cr) for e in entries if e.kind != 'hunk'] == [
+        ('remove', 'hello', False),
+        ('add', 'hello', True),
     ]
+    assert '\u240d' not in '\n'.join(diff_context_lines(entries, 2))
 
     cr_removed = '--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-hello\r\n+hello\n'
     entries_rm, _ = parse_unified_diff(cr_removed)
-    assert [(e.kind, e.text) for e in entries_rm if e.kind != 'hunk'] == [
-        ('remove', 'hello\u240d'),
-        ('add', 'hello'),
+    assert [(e.kind, e.text, e.trailing_cr) for e in entries_rm if e.kind != 'hunk'] == [
+        ('remove', 'hello', True),
+        ('add', 'hello', False),
+    ]
+
+    # Mixed-EOL file with an ordinary edit marks neither context nor changed lines with different text.
+    mixed_edit = '--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n same\r\n-old\r\n+new\n'
+    entries_mixed, _ = parse_unified_diff(mixed_edit)
+    assert [(e.kind, e.text, e.trailing_cr) for e in entries_mixed if e.kind != 'hunk'] == [
+        ('context', 'same', False),
+        ('remove', 'old', False),
+        ('add', 'new', False),
     ]
 
     uniform_crlf = '--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n same\r\n-old\r\n+new\r\n'
     entries_crlf, _ = parse_unified_diff(uniform_crlf)
-    assert [(e.kind, e.text) for e in entries_crlf if e.kind != 'hunk'] == [
-        ('context', 'same'),
-        ('remove', 'old'),
-        ('add', 'new'),
+    assert [(e.kind, e.text, e.trailing_cr) for e in entries_crlf if e.kind != 'hunk'] == [
+        ('context', 'same', False),
+        ('remove', 'old', False),
+        ('add', 'new', False),
     ]
 
     # Clipping exactly before a second hunk stops cleanly and reports truncation.
@@ -1106,10 +1116,12 @@ async def test_builtin_git_conversions_flag_hidden_working_tree_edits(repo: Path
     again = await load_review_bundle(repo, conversation_id='conv-hide-1', persistent=True)
     assert [f.path for f in again.since_review.files] == ['tag.id']
 
-    # Editing an `ident` file both outside and inside `$Id$` still flags it even though staged OID changed.
+    # A visible edit to an `ident` file produces a normal diff (staged OID changed) rather than a placeholder.
     (repo / 'tag.id').write_text('$Id: third payload $\nextra = 1\n')
-    mixed = await load_review_bundle(repo, conversation_id='conv-hide-1', persistent=True)
-    assert {f.path: f for f in mixed.uncommitted.files}['tag.id'].hides_content
+    visible = await load_review_bundle(repo, conversation_id='conv-hide-1', persistent=True)
+    tag_file = {f.path: f for f in visible.uncommitted.files}['tag.id']
+    assert not tag_file.hides_content
+    assert any(line.kind == 'add' and line.text == 'extra = 1' for line in tag_file.lines)
 
     # Deleting every tracked file in a repo handles an empty temporary index cleanly.
     solo = repo.parent / 'solo'
@@ -1121,6 +1133,25 @@ async def test_builtin_git_conversions_flag_hidden_working_tree_edits(repo: Path
     (solo / 'only.txt').unlink()
     solo_bundle = await load_review_bundle(solo, conversation_id='solo-1', persistent=True)
     assert [(f.path, f.status) for f in solo_bundle.uncommitted.files] == [('only.txt', 'D')]
+
+    # Stat-dirty unchanged `eol=crlf` checkout produces no phantom hidden-conversion row; an LF-only disk edit does.
+    crlf_repo = repo.parent / 'crlf_repo'
+    crlf_repo.mkdir()
+    git(crlf_repo, 'init', '-q', '-b', 'main')
+    (crlf_repo / '.gitattributes').write_text('*.crlf text eol=crlf\n')
+    (crlf_repo / 'win.crlf').write_bytes(b'hello\r\n')
+    git(crlf_repo, 'add', '.gitattributes', 'win.crlf')
+    git(crlf_repo, 'commit', '-q', '-m', 'add crlf')
+    # Re-save unchanged CRLF bytes with a newer mtime so `diff-files` sees it as stat-dirty.
+    st = (crlf_repo / 'win.crlf').stat()
+    (crlf_repo / 'win.crlf').write_bytes(b'hello\r\n')
+    os.utime(crlf_repo / 'win.crlf', (st.st_atime + 5, st.st_mtime + 5))
+    unchanged_crlf = await load_review_bundle(crlf_repo, conversation_id='crlf-1', persistent=True)
+    assert unchanged_crlf.uncommitted.files == ()
+    # Editing to LF differs from checkout's CRLF bytes and is flagged.
+    (crlf_repo / 'win.crlf').write_bytes(b'hello\n')
+    changed_crlf = await load_review_bundle(crlf_repo, conversation_id='crlf-1', persistent=True)
+    assert [(f.path, f.hides_content) for f in changed_crlf.uncommitted.files] == [('win.crlf', True)]
 
 
 async def test_base_branch_ignores_tag_named_main(tmp_path: Path) -> None:
@@ -1297,7 +1328,9 @@ async def test_isolated_diffs_ignore_replacement_refs(repo: Path) -> None:
     assert not any('return 999' in e.text for e in changed.lines)
 
 
-async def test_head_gitattributes_keeps_filter_protection_when_worktree_lifts_it(repo: Path) -> None:
+async def test_head_gitattributes_keeps_filter_protection_when_worktree_lifts_it(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Removing a filter in working-tree `.gitattributes` does not expose `HEAD`-filtered plaintext into `.git/objects`."""
     (repo / '.gitattributes').write_text('*.enc filter=crypt\n')
     git(repo, 'config', 'filter.crypt.clean', 'tr a-z A-Z')
@@ -1316,6 +1349,34 @@ async def test_head_gitattributes_keeps_filter_protection_when_worktree_lifts_it
     assert by_path['secret.enc'].hides_content
     check = subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', raw_oid], capture_output=True, check=False)
     assert check.returncode != 0
+
+    # On Git < 2.40 where `check-attr --source=HEAD` is unsupported, fail closed and keep raw bytes out of `.git/objects`.
+    real_run_git = git_diff.run_git
+
+    async def old_git_no_source(workspace: Path, *args: str, **kwargs: Any) -> bytes:
+        if args and args[0] == 'check-attr' and '--source=HEAD' in args:
+            raise GitError("error: unknown option `source'")
+        return await real_run_git(workspace, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_diff, 'run_git', old_git_no_source)
+        old_bundle = await load_review_bundle(repo, conversation_id='lift-old-git', persistent=True)
+    old_by_path = {f.path: f for f in old_bundle.uncommitted.files}
+    assert old_by_path['secret.enc'].note == 'Filtered file, not diffed.'
+    assert old_by_path['secret.enc'].hides_content
+    check_old = subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', raw_oid], capture_output=True, check=False)
+    assert check_old.returncode != 0
+
+    # Working-tree `check-attr` failures (not `--source=HEAD`) still surface as `ReviewError`.
+    async def broken_worktree_check_attr(workspace: Path, *args: str, **kwargs: Any) -> bytes:
+        if args and args[0] == 'check-attr' and '--source=HEAD' not in args:
+            raise GitError('check-attr failed')
+        return await real_run_git(workspace, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_diff, 'run_git', broken_worktree_check_attr)
+        with pytest.raises(ReviewError, match='check-attr failed'):
+            await load_review_bundle(repo, conversation_id='lift-err', persistent=True)
 
 
 async def test_untracked_nested_repositories_shown_as_skipped_rows(repo: Path) -> None:

@@ -43,7 +43,7 @@ from pydantic_ai_pax.runtime.diff_review import (
     sort_notes,
     write_checkpoint_ref,
 )
-from pydantic_ai_pax.ui.menus.menu_worker import menu_key, require_terminal, run_worker
+from pydantic_ai_pax.ui.menus.menu_worker import require_terminal, run_worker
 from pydantic_ai_pax.ui.menus.text_editor import external_editor, launch_editor
 from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey, question_input
 from pydantic_ai_pax.ui.rendering import theme
@@ -110,22 +110,16 @@ _INVISIBLE = re.compile(
 
 def _safe(text: str) -> str:
     """Make untrusted repository text safe for terminal painting: tabs as `→`, invisible characters as `u{...}` escapes."""
-    visible = _INVISIBLE.sub(lambda match: f'\\u{{{ord(match.group(0)):x}}}', text.replace('\t', '→   '))
-    return terminal_text(visible, keep='')
+    return _safe_with_spans(text)[0]
 
 
 def _safe_with_spans(text: str, *, trailing_cr: bool = False) -> tuple[str, tuple[tuple[int, int], ...]]:
-    """Like `_safe`, also returning `(start, end)` spans of substituted escape sequences and CR markers."""
+    """Escape untrusted repository text and return `(start, end)` spans of substituted escapes and CR markers."""
     parts: list[str] = []
     spans: list[tuple[int, int]] = []
     pos = 0
-    last_idx = len(text) - 1
-    for idx, ch in enumerate(text):
-        if trailing_cr and idx == last_idx and ch == '\u240d':
-            parts.append(ch)
-            spans.append((pos, pos + 1))
-            pos += 1
-        elif ch == '\t':
+    for ch in text:
+        if ch == '\t':
             parts.append('→   ')
             pos += 4
         elif _INVISIBLE.fullmatch(ch):
@@ -141,6 +135,9 @@ def _safe_with_spans(text: str, *, trailing_cr: bool = False) -> tuple[str, tupl
         else:
             parts.append(ch)
             pos += 1
+    if trailing_cr:
+        parts.append('\u240d')
+        spans.append((pos, pos + 1))
     return ''.join(parts), tuple(spans)
 
 
@@ -257,6 +254,10 @@ def _redirects(path: Path) -> bool:
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, 'st_reparse_tag', 0))
 
 
+def _eof_key() -> QuestionKey:
+    return 'ctrl-c'
+
+
 class DiffBrowser:
     """Pure diff-review browser state plus a thin injectable terminal loop."""
 
@@ -268,7 +269,7 @@ class DiffBrowser:
         mark_reviewed: Callable[[], ReviewBundle],
         scope: DiffScope | None = None,
         output: TextIO | None = None,
-        key_source: Callable[[], QuestionKey] = menu_key,
+        key_source: Callable[[], QuestionKey] = _eof_key,
         size: Callable[[], tuple[int, int]] = terminal_size,
         editor_cmd: Callable[[], list[str] | None] = external_editor,
         run_editor: Callable[[Sequence[str]], int] = launch_editor,
@@ -1456,14 +1457,6 @@ class DiffBrowser:
             finally:
                 self.output.write(_BRACKETED_PASTE_OFF)
                 self.output.flush()
-
-    def run(self) -> tuple[ReviewNote, ...]:
-        """Own the alternate screen until closed, releasing it around `$VISUAL`/`$EDITOR`."""
-        while True:
-            action = self.run_once()
-            if isinstance(action, CloseReview):
-                return action.notes
-            self.launch_editor(action)
 
 
 async def open_diff_browser(

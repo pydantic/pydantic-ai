@@ -6,13 +6,14 @@ import asyncio
 import os
 import threading
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from io import StringIO
 from pathlib import Path
 
 import pytest
+from prompt_toolkit.input import create_pipe_input
 from rich.console import Console
 from rich.text import Text
 from termflow.ansi.utils import visible_length
@@ -915,7 +916,7 @@ def test_open_in_editor_loop_and_error_handling(tmp_path: Path) -> None:
     assert missing_ed.handle_key('ctrl-e') is None
     assert 'does not exist on disk' in missing_ed.notice
 
-    # With an editor configured and an existing file, run() launches the editor at the cursor line and reloads.
+    # With an editor configured and an existing file, run_once() yields OpenInEditor and launch_editor() runs it + reloads.
     ran: list[list[str]] = []
     browser, events = make_browser(
         tmp_path,
@@ -923,8 +924,11 @@ def test_open_in_editor_loop_and_error_handling(tmp_path: Path) -> None:
         editor_cmd=['nvim'],
         ran_editors=ran,
     )
-    notes = browser.run()
-    assert notes == ()
+    action = browser.run_once()
+    assert isinstance(action, OpenInEditor)
+    browser.launch_editor(action)
+    closed = browser.run_once()
+    assert isinstance(closed, CloseReview) and closed.notes == ()
     assert ran == [['nvim', '+11', str(target)]]
     assert events == ['refresh']
 
@@ -935,8 +939,15 @@ def test_open_in_editor_loop_and_error_handling(tmp_path: Path) -> None:
         editor_cmd=['missing-editor'],
         editor_error=OSError('No such file'),
     )
-    assert failing.run() == ()
+    fail_action = failing.run_once()
+    assert isinstance(fail_action, OpenInEditor)
+    failing.launch_editor(fail_action)
+    assert isinstance(failing.run_once(), CloseReview)
     assert 'Could not start editor' in failing.notice
+
+    # Editor that parses `file:line` refuses paths containing `:` with a clear notice.
+    failing.launch_editor(OpenInEditor(command=('hx',), path=tmp_path / 'a:2.py', line=7))
+    assert "would read the ':'" in failing.notice
 
     # Refresh / mark_reviewed errors stay inside the notice bar.
     errored, _ = make_browser(tmp_path, refresh_error='git failed', mark_error='cannot write ref')
@@ -1493,12 +1504,13 @@ def test_bracketed_paste_inserts_in_inputs_and_drops_in_browse(tmp_path: Path) -
 def test_escaped_characters_render_distinctly_from_literal_text(tmp_path: Path) -> None:
     """Substituted escapes (`\\xa0`, `\\u{200b}`) render with distinct ANSI styling from literal escape text."""
     ambiguous_diff, _ = parse_unified_diff(
-        '--- a/check.py\n+++ b/check.py\n@@ -1,3 +1,3 @@\n'
+        '--- a/check.py\n+++ b/check.py\n@@ -1,4 +1,4 @@\n'
         '-a = "\\xa0"\n+a = "\xa0"\n'
         '-b = "\\u{200b}"\n+b = "\u200b"\n'
-        '-c = "cr\u240d"\n+c = "cr"\r\n'
+        '-c = "cr"\n+c = "cr"\r\n'
+        '-d = "cr\u240d"\n+d = "cr\u240d!"\n'
     )
-    ambiguous_file = ReviewedFile(path='check.py', status='M', added=3, removed=3, lines=ambiguous_diff)
+    ambiguous_file = ReviewedFile(path='check.py', status='M', added=4, removed=4, lines=ambiguous_diff)
     bundle = ReviewBundle(
         repo_root=tmp_path,
         all=DiffSnapshot(scope='all', files=(ambiguous_file,), base='main'),
@@ -1510,14 +1522,16 @@ def test_escaped_characters_render_distinctly_from_literal_text(tmp_path: Path) 
     # Find the rendered ANSI rows for literal vs real NBSP, ZWSP, and trailing CR marker.
     nbsp_rows = [line for line in frame if '\\xa0' in Text.from_ansi(line).plain]
     zwsp_rows = [line for line in frame if '\\u{200b}' in Text.from_ansi(line).plain]
-    cr_rows = [line for line in frame if '\u240d' in Text.from_ansi(line).plain]
+    cr_marker_rows = [line for line in frame if 'c = "cr"\u240d' in Text.from_ansi(line).plain]
+    cr_literal_rows = [line for line in frame if 'd = "cr\u240d"' in Text.from_ansi(line).plain]
     assert len(nbsp_rows) == 2
     assert len(zwsp_rows) == 2
-    assert len(cr_rows) == 2
-    # Substituted escapes (added lines) carry reverse-video SGR (`\x1b[7m`); literal text (removed lines) do not.
+    assert len(cr_marker_rows) == 1
+    assert len(cr_literal_rows) == 1
+    # Substituted escapes and CR markers carry reverse-video SGR (`\x1b[7m`); literal text does not.
     assert '\x1b[7m' not in nbsp_rows[0] and '\x1b[7m' in nbsp_rows[1]
     assert '\x1b[7m' not in zwsp_rows[0] and '\x1b[7m' in zwsp_rows[1]
-    assert '\x1b[7m' not in cr_rows[0] and '\x1b[7m' in cr_rows[1]
+    assert '\x1b[7m' in cr_marker_rows[0] and '\x1b[7m' not in cr_literal_rows[0]
 
 
 async def test_cross_repo_session_delete_removes_checkpoint_ref(tmp_path: Path) -> None:
@@ -1624,3 +1638,37 @@ async def test_open_diff_browser_detaches_question_input_around_editor(
     assert notes == ()
     assert events == ['attach', 'detach', 'edit:app.py', 'attach', 'detach']
     assert len(init_threads) == 1 and init_threads[0] is not loop_thread
+
+
+async def test_open_diff_browser_decodes_bracketed_paste_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Production `open_diff_browser` enables bracketed paste and decodes raw ESC[200~…ESC[201~ via `question_input`."""
+    repo = tmp_path / 'paste_repo'
+    repo.mkdir()
+    git(repo, 'init', '-q', '-b', 'main')
+    (repo / 'app.py').write_text('x = 1\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-q', '-m', 'init')
+    (repo / 'app.py').write_text('x = 2\n')
+
+    out = StringIO()
+
+    def fake_terminal_session(_output: object = None) -> nullcontext[None]:
+        return nullcontext()
+
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser.terminal_session', fake_terminal_session)
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser.terminal_size', lambda: (100, 24))
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser.sys.stdout', out)
+    with create_pipe_input() as pipe:
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: pipe)
+        # Browse-mode paste (`qvnr`) is dropped; Ctrl+N + multiline paste + Enter + q saves one note.
+        pipe.send_text('\x1b[200~qvnr\x1b[201~\x0e\x1b[200~first\nsecond\x1b[201~\rq')
+        notes = await open_diff_browser(
+            repo, conversation_id='paste-1', persistent=lambda: False, memory_checkpoints={}
+        )
+
+    assert len(notes) == 1
+    assert notes[0].text == 'first second'
+    painted = out.getvalue()
+    assert '\x1b[?2004h' in painted and '\x1b[?2004l' in painted
