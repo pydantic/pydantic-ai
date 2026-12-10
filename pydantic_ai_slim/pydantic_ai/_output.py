@@ -3,7 +3,8 @@ from __future__ import annotations as _annotations
 import inspect
 import json
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Container, Generator, Mapping, Sequence
+from collections import Counter
+from collections.abc import Awaitable, Callable, Container, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -31,6 +32,7 @@ from . import _function_schema, _utils, messages as _messages
 from ._json_schema_validation import VALIDATING_PARTIAL_OUTPUT
 from ._run_context import AgentDepsT, RunContext
 from .exceptions import ModelRetry, ToolRetryError, UnexpectedModelBehavior, UserError
+from .messages import _PYDANTIC_AI_METADATA_KEY  # pyright: ignore[reportPrivateUsage]
 from .output import (
     DEFAULT_OUTPUT_TOOL_NAME,
     NativeOutput,
@@ -190,6 +192,67 @@ def are_tool_call_args_cut_off(call: _messages.ToolCallPart) -> bool:
     return False
 
 
+# Internal, not public API: on a streamed response recorded as `'incomplete'`, the ids of the tool calls whose own
+# block the provider ended before the stream stopped, so for those only the terminal event is missing. A response
+# without the record, such as one from a provider that has no such signal or from a client-supplied history, counts
+# every one of its tool calls as cut off.
+_FINISHED_TOOL_CALL_IDS_KEY = 'finished_tool_call_ids'
+
+
+def mark_tool_calls_finished(metadata: dict[str, Any] | None, tool_call_ids: Iterable[str]) -> dict[str, Any]:
+    """Return a copy of `metadata` recording that these tool calls finished before the response's stream stopped."""
+    namespace = (metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    return {
+        **(metadata or {}),
+        _PYDANTIC_AI_METADATA_KEY: {
+            **(namespace if _utils.is_str_dict(namespace) else {}),
+            _FINISHED_TOOL_CALL_IDS_KEY: list(tool_call_ids),
+        },
+    }
+
+
+def _finished_tool_call_ids(response: _messages.ModelResponse) -> set[str]:
+    """The ids `mark_tool_calls_finished` recorded on the response, if any."""
+    namespace = (response.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    ids = namespace.get(_FINISHED_TOOL_CALL_IDS_KEY) if _utils.is_str_dict(namespace) else None
+    if not isinstance(ids, list):
+        return set()
+    return {i for i in cast(list[object], ids) if isinstance(i, str)}
+
+
+def is_tool_call_cut_off(response: _messages.ModelResponse, call: _messages.ToolCallPart | None = None) -> bool:
+    """Whether the response was cut off mid-tool-call, which is decided from the response alone, before any validation.
+
+    When `call` is given, only whether it is a tool call that was cut off. A call can have been cut off in one of
+    two ways:
+
+    - `finish_reason == 'length'`: the token limit ended the response, which can only cut off its last tool call.
+      That call is cut off when its arguments are empty or JSON that doesn't parse (see `are_tool_call_args_cut_off`).
+      Arguments that parse are complete.
+    - `state == 'incomplete'`: the stream ended before the provider's terminal event. Every tool call counts as cut
+      off even if its arguments parse, unless its own block finished before the stream stopped (the provider sent
+      the event that ends it, so only the terminal event is missing), which the response records when it's built.
+      A response without that record, such as one from a provider with no such signal, counts every call as cut off.
+    """
+    cut_off = cut_off_tool_call_ids(response)
+    return bool(cut_off) if call is None else call.tool_call_id in cut_off
+
+
+def cut_off_tool_call_ids(response: _messages.ModelResponse) -> frozenset[str]:
+    """The IDs of the response's tool calls that were cut off (see `is_tool_call_cut_off`), found in one pass."""
+    if response.finish_reason == 'length':
+        last = response.parts[-1] if response.parts else None
+        if isinstance(last, _messages.ToolCallPart) and are_tool_call_args_cut_off(last):
+            return frozenset((last.tool_call_id,))
+        return frozenset()
+    if response.state != 'incomplete':
+        return frozenset()
+    ids = Counter(part.tool_call_id for part in response.parts if isinstance(part, _messages.ToolCallPart))
+    # The record is by id, so an id that two tool calls share can't certify either of them.
+    finished = {i for i in _finished_tool_call_ids(response) if ids[i] == 1}
+    return frozenset(i for i in ids if i not in finished)
+
+
 def truncated_output_message(max_tokens: int | None) -> str:
     """The error message for structured text output that the token limit cut off into incomplete JSON."""
     return (
@@ -199,8 +262,17 @@ def truncated_output_message(max_tokens: int | None) -> str:
     )
 
 
-def incomplete_tool_call_message(max_tokens: int | None) -> str:
-    """The `IncompleteToolCall` message for a tool call whose arguments the token limit cut off."""
+def incomplete_tool_call_message(max_tokens: int | None, *, stream_ended: bool = False) -> str:
+    """The `IncompleteToolCall` message for a tool call that the token limit, or the end of the stream, cut off.
+
+    With `stream_ended`, the response was recorded as `'incomplete'` rather than reaching a token limit: the stream
+    ended before the provider's terminal event, so the tool call can't be known to have finished.
+    """
+    if stream_ended:
+        return (
+            'The response stream ended before the provider finished the response, while it was generating a tool call, '
+            "so the tool call's arguments may be incomplete and it was not executed."
+        )
     return (
         f'Model token limit ({max_tokens or "provider default"}) exceeded while generating a tool call, '
         'resulting in incomplete arguments. Increase the `max_tokens` model setting, or simplify the prompt '

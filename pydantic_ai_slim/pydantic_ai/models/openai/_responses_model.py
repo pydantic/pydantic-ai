@@ -59,6 +59,7 @@ from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
 from ..._file_input import NamedToolFiles
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
+from ..._output import mark_tool_calls_finished
 from ..._run_context import RunContext
 from ..._special_tokens import break_special_tokens
 from ..._thinking_part import render_replayed_thinking
@@ -94,6 +95,7 @@ from ...messages import (
     ModelRequest,
     ModelResponse,
     ModelResponsePart,
+    ModelResponseState,
     ModelSettingsDeltaPart,
     MultiModalContent,
     NativeToolCallPart,
@@ -353,6 +355,37 @@ def batch_module():
     from . import _batch
 
     return _batch
+
+
+def _blocked_parts_and_finished_record(
+    response: responses.Response,
+    items: list[ModelResponsePart],
+    model_request_parameters: ModelRequestParameters,
+    state: ModelResponseState,
+) -> tuple[list[ModelResponsePart], dict[str, Any] | None]:
+    """The parts with their computer calls blocked if the response didn't complete, and the record of finished calls."""
+    # OpenAI says not to run the actions of a response that didn't complete. Some compatible APIs send no status.
+    parts = items if response.status in (None, 'completed') else block_computer_calls(items, model_request_parameters)
+    if state != 'incomplete':
+        return parts, None
+    # A blocked call doesn't count as finished: its arguments aren't the call's, and a finished call's can be
+    # repaired into ones that run.
+    finished_ids = _finished_tool_call_ids(response, [part for part, item in zip(parts, items) if part is item])
+    return parts, mark_tool_calls_finished(None, finished_ids) if finished_ids else None
+
+
+def _finished_tool_call_ids(response: responses.Response, parts: list[ModelResponsePart]) -> list[str]:
+    """The ids of the tool calls of a non-streamed response whose own item finished.
+
+    A non-streamed response holds each output item whole, so a call whose own item finished has complete
+    arguments even when the response itself is still pending.
+    """
+    finished_item_ids = {
+        item.id
+        for item in response.output
+        if isinstance(item, responses.ResponseFunctionToolCall) and item.status in (None, 'completed')
+    }
+    return [part.tool_call_id for part in parts if isinstance(part, ToolCallPart) and part.id in finished_item_ids]
 
 
 @dataclass(init=False)
@@ -1275,11 +1308,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             provider_details.pop('finish_reason', None)
             provider_details['refusal'] = refusal_text
 
+        parts, metadata = _blocked_parts_and_finished_record(response, items, model_request_parameters, state)
+
         return ModelResponse(
-            # OpenAI says not to run the actions of a response that didn't complete. Some compatible APIs send no status.
-            parts=items
-            if response.status in (None, 'completed')
-            else block_computer_calls(items, model_request_parameters),
+            parts=parts,
             usage=self._map_usage(response),
             model_name=response.model,
             provider_response_id=response.id,
@@ -1291,6 +1323,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             finish_reason=finish_reason,
             state=state,
             provider_details=provider_details or None,
+            metadata=metadata,
         )
 
     def _map_usage(self, response: responses.Response) -> usage.RequestUsage:

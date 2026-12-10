@@ -59,6 +59,12 @@ Valid JSON strings and already-parsed arguments pass through unchanged. Missing 
 field types still follow normal validation and retry behavior. If the repair parser raises `ValueError`
 or `RecursionError`, the original arguments go through normal validation.
 
+A call that the model's response is known to have been cut off on is never repaired: when the response hit the
+token limit with unfinished arguments, or its stream ended before the provider finished it, closing the JSON
+would only make an incomplete call look complete. The run raises
+[`IncompleteToolCall`][pydantic_ai.exceptions.IncompleteToolCall] before any validate hook sees the call. Only
+complete calls with malformed JSON are repaired.
+
 Repair is heuristic: malformed input can be ambiguous, and inferred strings may differ from the model's
 intent. The capability does not supply a schema to the repair library or bypass tool validation,
 approval, or execution checks. It has no configuration options.

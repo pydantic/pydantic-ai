@@ -7,7 +7,7 @@ import threading
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from types import FrameType, SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, NewType, Optional, Self, TypeVar, Union
@@ -79,6 +79,7 @@ from pydantic_ai._output import (
     OutputSpec,
     PromptedOutput,
     TextOutput,
+    mark_tool_calls_finished,
 )
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler, WrapperAgent
 from pydantic_ai.capabilities import (
@@ -109,7 +110,7 @@ from pydantic_ai.providers import Provider
 from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.result import RunUsage, StreamedRunResult
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_graph import End
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -6627,14 +6628,7 @@ def test_cut_off_function_tool_call_after_a_valid_output_tool_call_is_retried_in
             ),
             (
                 'get_weather',
-                [
-                    {
-                        'type': 'json_invalid',
-                        'loc': [],
-                        'msg': 'Invalid JSON: EOF while parsing a string at line 1 column 13',
-                        'input': '{"city": "Par',
-                    }
-                ],
+                'The arguments of this tool call were cut off before they were complete, so it was not executed. Call the tool again with its complete arguments.',
                 'retried',
             ),
         ]
@@ -6978,6 +6972,407 @@ async def test_streamed_output_tool_call_with_empty_args_is_cut_off_only_when_la
         assert str(exc_info.value) == snapshot(
             'Output validation failed during streaming, and retries are not supported in `run_stream()`'
         )
+
+
+_STREAM_ENDED_MATCH = r'The response stream ended before the provider finished the response'
+
+
+@pytest.mark.parametrize(
+    'args', ['{"city": "Paris"}', '{"city": "Par', {'city': 'Paris'}], ids=['parses', 'cut', 'dict']
+)
+def test_incomplete_response_function_tool_call_is_not_executed(args: str | dict[str, str]):
+    """A response that ended before the provider's terminal event can't confirm its last tool call finished.
+
+    So the call raises `IncompleteToolCall` even when its arguments parse, and the tool never runs. Not a VCR test: the
+    response is scripted so the arguments are known to parse; `test_openai_responses_function_tool_call_cut_off_by_max_tokens`
+    records a cut-off function tool call.
+    """
+    requests = 0
+
+    def respond(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        return ModelResponse(parts=[ToolCallPart('get_weather', args)], state='incomplete')
+
+    agent = Agent(FunctionModel(respond))
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        raise AssertionError('The tool must not run.')  # pragma: no cover
+
+    with pytest.raises(IncompleteToolCall, match=_STREAM_ENDED_MATCH):
+        agent.run_sync('Hello')
+    assert requests == 1
+
+
+@pytest.mark.parametrize(
+    'args', ['{"name": "Paris", "population": 3}', '{"name": "Paris", "popu'], ids=['parses', 'cut']
+)
+def test_incomplete_response_output_tool_call_is_not_executed(args: str):
+    """An output tool call that the stream ended on isn't validated or run either, even when its arguments parse.
+
+    No provider can be made to end a stream early or cut a call off on demand, so the response is scripted.
+    """
+    output_calls: list[str] = []
+
+    def city(name: str, population: int) -> _City:
+        output_calls.append(name)  # pragma: no cover
+        return _City(name=name, population=population)  # pragma: no cover
+
+    def respond(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)], state='incomplete')
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(city))
+
+    with pytest.raises(IncompleteToolCall, match=_STREAM_ENDED_MATCH):
+        agent.run_sync('Hello')
+    assert output_calls == []
+
+
+async def test_incomplete_output_tool_call_raises_even_while_work_is_pending():
+    """A cut-off output call raises at once, rather than being refused for pending work and asked for again.
+
+    Refusing it would only re-prompt a model that would cut the call off again, as raising at once already assumes.
+
+    No provider can be made to end a stream early or cut a call off on demand, so the response is scripted.
+    """
+    requests = 0
+    never = asyncio.Event()
+
+    @dataclass
+    class _StartsWork(AbstractCapability[Any]):
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            ctx.in_flight.start(never.wait, kind='test', name='never finishes', id='work')
+
+    def respond(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, '{"name": "Paris", "popu')], state='incomplete'
+        )
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(_City), capabilities=[_StartsWork()])
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(IncompleteToolCall, match=_STREAM_ENDED_MATCH):
+        await agent.run('Hello')
+    assert requests == 1
+
+
+@dataclass
+class _RecordValidateCalls(AbstractCapability[Any]):
+    calls: list[str] = field(default_factory=list[str])
+
+    async def before_tool_validate(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: str | dict[str, Any]
+    ) -> str | dict[str, Any]:
+        self.calls.append(call.tool_name)
+        return args
+
+    async def before_output_validate(
+        self, ctx: RunContext[Any], *, output_context: OutputContext, output: str | dict[str, Any]
+    ) -> str | dict[str, Any]:
+        self.calls.append('output')
+        return output
+
+
+def test_approved_call_on_a_cut_off_response_runs_with_its_override_args():
+    """An approved call isn't refused for being cut off: its `override_args` replace the arguments that were.
+
+    A cut-off call can't be deferred in the first place, so an approval can only reach one through a history from
+    elsewhere; what runs is what the approver supplied. No provider can be made to end a stream early on demand, so
+    the history is scripted.
+    """
+    ran: list[str] = []
+
+    def respond(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond))
+
+    @agent.tool_plain(requires_approval=True)
+    def get_weather(city: str) -> str:
+        ran.append(city)
+        return 'sunny'
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Hello')]),
+        ModelResponse(parts=[ToolCallPart('get_weather', '{"city": "Pa', tool_call_id='call')], state='incomplete'),
+    ]
+    result = agent.run_sync(
+        message_history=history,
+        deferred_tool_results=DeferredToolResults(approvals={'call': ToolApproved(override_args={'city': 'Paris'})}),
+    )
+    assert result.output == 'done'
+    assert ran == ['Paris']
+
+
+@pytest.mark.parametrize('kind', ['function', 'output'])
+@pytest.mark.parametrize('cut_by', ['length', 'stream'])
+def test_cut_off_tool_call_raises_before_any_validate_hook_runs(kind: str, cut_by: str):
+    """A call known to be cut off isn't validated at all, so no validate hook can repair it into a call that runs.
+
+    No provider can be made to end a stream early or cut a call off on demand, so the response is scripted.
+    """
+
+    def respond(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        name = 'get_weather' if kind == 'function' else info.output_tools[0].name
+        args = '{"city": "Par' if kind == 'function' else '{"name": "Paris", "popu'
+        if cut_by == 'length':
+            return ModelResponse(parts=[ToolCallPart(name, args)], finish_reason='length')
+        return ModelResponse(parts=[ToolCallPart(name, args)], state='incomplete')
+
+    recorder = _RecordValidateCalls()
+    agent = Agent(
+        FunctionModel(respond),
+        output_type=ToolOutput(_City) if kind == 'output' else str,
+        capabilities=[recorder],
+    )
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        raise AssertionError('The tool must not run.')  # pragma: no cover
+
+    with pytest.raises(IncompleteToolCall):
+        agent.run_sync('Hello')
+    assert recorder.calls == []
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+def test_incomplete_response_function_tool_call_after_a_valid_output_is_retried_without_validation(
+    end_strategy: Literal['graceful', 'exhaustive'],
+):
+    """With a valid output in the response, the cut-off function tool call is retried, still without validating it.
+
+    No provider can be made to end a stream early or cut a call off on demand, so the response is scripted.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(info.output_tools[0].name, '{"name": "Paris", "population": 3}', tool_call_id='out'),
+                    ToolCallPart('get_weather', '{"city": "Paris"}'),
+                ],
+                state='incomplete',
+                metadata=mark_tool_calls_finished(None, ['out']),
+            )
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, '{"name": "Lyon", "population": 2}')])
+
+    recorder = _RecordValidateCalls()
+    agent = Agent(
+        FunctionModel(respond), output_type=ToolOutput(_City), end_strategy=end_strategy, capabilities=[recorder]
+    )
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        raise AssertionError('The tool must not run.')  # pragma: no cover
+
+    result = agent.run_sync('Hello')
+    assert result.output == _City(name='Lyon', population=2)
+    assert 'get_weather' not in recorder.calls
+    assert [
+        (part.tool_name, part.content, part.outcome)
+        for part in result.all_messages()[2].parts
+        if isinstance(part, ToolReturnPart)
+    ][1:] == snapshot(
+        [
+            (
+                'get_weather',
+                'The arguments of this tool call were cut off before they were complete, so it was not executed. Call the tool again with its complete arguments.',
+                'retried',
+            )
+        ]
+    )
+
+
+def test_incomplete_response_shared_tool_call_id_does_not_exempt_an_unfinished_call():
+    """A tool call id that two calls share can't certify either: only one of them may have finished.
+
+    Scripted `FunctionModel`, not VCR, as no provider can be made to end a stream before its terminal event on
+    demand. The finished record is by id, so an unfinished call after a finished one with the same id must not run.
+    """
+    ran: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, '{"name": "Lyon", "population": 2}')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('get_weather', '{"city": "Lyon"}', tool_call_id='dup'),
+                ToolCallPart(info.output_tools[0].name, '{"name": "Paris", "population": 3}', tool_call_id='out'),
+                ToolCallPart('get_weather', '{"city": "Paris"}', tool_call_id='dup'),
+            ],
+            state='incomplete',
+            metadata=mark_tool_calls_finished(None, ['dup', 'out']),
+        )
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(_City), end_strategy='graceful')
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:  # pragma: no cover
+        ran.append(city)
+        return 'sunny'
+
+    agent.run_sync('Hello')
+    assert ran == []
+
+
+def test_incomplete_response_exhaustive_does_not_validate_a_cut_off_output_call():
+    """Rejecting a cut-off function call doesn't run the output type's validators on a cut-off output call.
+
+    Scripted `FunctionModel`, not VCR, as no provider can be made to end a stream before its terminal event on
+    demand.
+    """
+    validated: list[str] = []
+
+    class _Recorded(BaseModel):
+        name: str
+
+        @field_validator('name')
+        @classmethod
+        def record(cls, value: str) -> str:  # pragma: no cover
+            validated.append(value)
+            return value
+
+    def respond(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('get_weather', '{"city": "Lyon"}', tool_call_id='fn'),
+                ToolCallPart(info.output_tools[0].name, '{"name": "Paris"}', tool_call_id='out'),
+            ],
+            state='incomplete',
+        )
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(_Recorded), end_strategy='exhaustive')
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        raise AssertionError('The tool must not run.')  # pragma: no cover
+
+    with pytest.raises(IncompleteToolCall, match=_STREAM_ENDED_MATCH):
+        agent.run_sync('Hello')
+    assert validated == []
+
+
+def test_incomplete_response_with_only_text_is_unchanged():
+    """A response with no tool calls that the stream ended on still returns its text.
+
+    This is a scripted `FunctionModel` and not a VCR test because no provider can be made to end a stream before its
+    terminal event on demand. It guards that the cut-off check only concerns tool calls: a text-only `'incomplete'`
+    response is not refused.
+    """
+
+    def respond(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('partial answer')], state='incomplete')
+
+    assert Agent(FunctionModel(respond)).run_sync('Hello').output == 'partial answer'
+
+
+@pytest.mark.parametrize(
+    'finished',
+    [['first'], ['last'], [], ['first', 'last']],
+    ids=['last-unfinished', 'earlier-unfinished', 'none-finished', 'all-finished'],
+)
+def test_incomplete_response_cuts_off_each_tool_call_whose_own_block_did_not_finish(finished: list[str]):
+    """Any tool call whose own block didn't finish is refused, not only the last one, and none of them runs.
+
+    The calls are validated up front, so the run raises on the unfinished call before the others have run. Only
+    when every call's block finished, so just the terminal event is missing, do they run.
+
+    No provider can be made to end a stream early or cut a call off on demand, so the response is scripted.
+    """
+    ran: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('get_weather', '{"city": "Lyon"}', tool_call_id='first'),
+                ToolCallPart('get_weather', '{"city": "Paris"}', tool_call_id='last'),
+            ],
+            state='incomplete',
+            metadata=mark_tool_calls_finished(None, finished),
+        )
+
+    recorder = _RecordValidateCalls()
+    agent = Agent(FunctionModel(respond), capabilities=[recorder])
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        ran.append(city)
+        return 'sunny'
+
+    if len(finished) == 2:
+        assert agent.run_sync('Hello').output == 'done'
+        # The two calls run concurrently, so they can finish in either order.
+        assert sorted(ran) == ['Lyon', 'Paris']
+    else:
+        with pytest.raises(IncompleteToolCall, match=_STREAM_ENDED_MATCH):
+            agent.run_sync('Hello')
+        assert ran == []
+        # A finished call before the unfinished one is validated, as validation is up front. It doesn't run.
+        assert recorder.calls == (['get_weather'] if finished == ['first'] else [])
+
+
+class _IncompleteFunctionModel(FunctionModel):
+    """A `FunctionModel` whose streamed responses end before the provider's terminal event."""
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as response:
+            response.state = 'incomplete'
+            yield response
+
+
+async def test_run_stream_text_output_does_not_run_a_function_tool_call_the_stream_ended_on():
+    """`run_stream()` ends on the text, but still doesn't run a function tool call whose block didn't finish.
+
+    No provider can be made to end a stream early or cut a call off on demand, so the response is scripted.
+    """
+
+    async def stream(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        yield 'The weather is'
+        yield {1: DeltaToolCall(name='get_weather', json_args='{"city": "Paris"}')}
+
+    agent = Agent(_IncompleteFunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        raise AssertionError('The tool must not run.')  # pragma: no cover
+
+    async with agent.run_stream('Hello') as result:
+        assert await result.get_output() == 'The weather is'
+    # As in `run()`, the call has a result so the history stays valid, and the model is told to call it again.
+    assert [
+        (part.tool_name, part.outcome) for part in result.all_messages()[-1].parts if isinstance(part, ToolReturnPart)
+    ] == [('get_weather', 'retried')]
+
+
+async def test_streamed_incomplete_output_tool_call_raises_before_validation():
+    """In `run_stream()`, an output tool call that the stream ended on isn't validated or returned either.
+
+    No provider can be made to end a stream early or cut a call off on demand, so the response is scripted.
+    """
+
+    async def stream(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"name": "Paris", "population": 3}')}
+
+    recorder = _RecordValidateCalls()
+    agent = Agent(
+        _IncompleteFunctionModel(stream_function=stream), output_type=ToolOutput(_City), capabilities=[recorder]
+    )
+
+    with pytest.raises(IncompleteToolCall, match=_STREAM_ENDED_MATCH):
+        async with agent.run_stream('Hello') as result:
+            await result.get_output()
+    assert recorder.calls == []
 
 
 def test_truncated_output_tool_call_does_not_override_valid_output_in_same_response():

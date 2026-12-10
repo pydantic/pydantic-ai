@@ -837,7 +837,11 @@ print(result.output)
     regardless of finish reason, except for output that was cut off at `'length'`. A tool call, function or output
     tool alike, whose arguments were cut off into JSON that doesn't parse, or into no arguments that the tool's
     schema doesn't accept, raises [`IncompleteToolCall`][pydantic_ai.exceptions.IncompleteToolCall] (a subclass of
-    `OutputTokenLimitExceeded`, itself an `UnexpectedModelBehavior`) right away. A function tool call in a response
+    `OutputTokenLimitExceeded`, itself an `UnexpectedModelBehavior`) right away, before any validate hook (such as one
+    that repairs JSON) runs on it. A tool call of a response whose stream ended before the provider's terminal
+    event (its `state` is `'incomplete'`) counts as cut off even when its arguments parse, as nothing confirms it
+    finished, unless its own block finished before the stream stopped (Anthropic's `content_block_stop`, OpenAI
+    Responses' `output_item.done`, or a call a provider sends whole in one event). A function tool call in a response
     that also has an output tool call with valid arguments is not treated as cut off: under the `'graceful'` and
     `'exhaustive'` [end strategies](../output.md#parallel-output-tool-calls) it's retried, and under `'early'` it's
     skipped once that output becomes the final result. [`NativeOutput`][pydantic_ai.output.NativeOutput] or

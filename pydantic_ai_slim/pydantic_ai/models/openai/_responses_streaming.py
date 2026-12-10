@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from pydantic_core import to_json
 
 from ... import _utils, usage
+from ..._output import mark_tool_calls_finished
 from ..._utils import now_utc as _now_utc, number_to_datetime
 from ...exceptions import ModelConnectionError
 from ...messages import (
@@ -122,6 +123,8 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
     _last_started_part: int = field(default=-1, init=False)
     """The index of the part the latest `PartStartEvent` started."""
     _finalized_function_calls: set[str] = field(default_factory=set[str], init=False)
+    _function_calls_with_disagreeing_args: set[str] = field(default_factory=set[str], init=False)
+    """Function call item ids whose done snapshot disagreed with the streamed arguments, which were kept."""
     _status: ResponseStatus | None = field(default=None, init=False)
     """The response's latest status, which decides whether its computer calls may run."""
     _history: Hasher | None = None
@@ -136,7 +139,18 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
         if self._status not in (None, 'completed'):
             # OpenAI says not to run the actions of a response that didn't complete. A stream learns its status only
             # after sending its calls. Some compatible APIs send no status.
-            response.parts = block_computer_calls(response.parts, self.model_request_parameters)
+            parts = block_computer_calls(response.parts, self.model_request_parameters)
+            blocked = {
+                new.tool_call_id
+                for old, new in zip(response.parts, parts)
+                if new is not old and isinstance(new, ToolCallPart)
+            }
+            response.parts = parts
+            if blocked and response.state == 'incomplete':
+                # A blocked call's item may have finished, but it mustn't count as finished: its arguments aren't the
+                # call's, and a finished call's arguments can be repaired into ones that run.
+                finished = [i for i in self._parts_manager.finished_tool_call_ids() if i not in blocked]
+                response.metadata = mark_tool_calls_finished(response.metadata, finished)
         if self._is_websocket:
             response.provider_details = {**(response.provider_details or {}), 'transport': 'websocket'}
         return with_history_digest(response, self._history)
@@ -456,6 +470,8 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
             id=item_id,
             provider_name=self.provider_name,
             provider_details=provider_details,
+            # The call's block ends at its `output_item.done` event, which marks it finished.
+            finished=False,
         )
 
     def _finalize_function_call(self, item_id: str, final_args: str) -> Iterator[ModelResponseStreamEvent]:
@@ -482,6 +498,7 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
             # Replacing the part would emit a second `PartStartEvent` for the same call,
             # which UI event streams render as a duplicate tool call, so keep what streamed.
             self._finalized_function_calls.add(item_id)
+            self._function_calls_with_disagreeing_args.add(item_id)
             warnings.warn(
                 'The provider sent a `function_call_arguments.done`/`output_item.done` snapshot whose '
                 f'arguments differ from the streamed argument deltas for function call item {item_id!r} '
@@ -554,6 +571,8 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
                 tool_call_id=client_call_part.tool_call_id,
                 id=client_call_part.id,
                 provider_name=self.provider_name,
+                # Its arguments only come with `output_item.done`, which marks it finished.
+                finished=False,
             )
         call_part = map_tool_search_call(item, self.provider_name)
         if item.call_id is None:
@@ -665,6 +684,10 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
             self._finalized_function_calls.add(item_id)
         else:
             yield from self._finalize_function_call(item_id, item.arguments)
+        # A max-tokens cut sends `output_item.done` with status 'incomplete' before `response.incomplete`.
+        # The retained arguments of a call that disagreed with the done snapshot aren't the ones it certifies.
+        if item.status in (None, 'completed') and item_id not in self._function_calls_with_disagreeing_args:
+            self._parts_manager.mark_part_finished(item_id)
 
     def _map_code_interpreter_call_done(
         self, item: responses.ResponseCodeInterpreterToolCall
@@ -914,6 +937,7 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
                 args=client_args_json,
                 tool_call_id=client_call_part.tool_call_id,
             )
+            self._parts_manager.mark_part_finished(item.id)
         else:
             call_part = map_tool_search_call(item, self.provider_name)
             yield from self._parts_manager.handle_tool_call_delta_events(

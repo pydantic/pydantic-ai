@@ -1405,6 +1405,48 @@ def test_apply_event_preserves_stream_part_indexes():
     )
 
 
+def test_finished_tool_call_ids():
+    """A call is finished when it arrives whole or its block is marked as ended, and a later delta reopens it.
+
+    A recorded stream can't isolate these edges: a call that has no name yet, a text part marked ended, and a delta
+    that reopens a block the provider already ended, which no provider does on demand.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    assert manager.finished_tool_call_ids() == []
+
+    next(manager.handle_text_delta(vendor_part_id='text', content='hi'))
+    manager.mark_part_finished('text')
+    assert manager.finished_tool_call_ids() == []
+
+    next(
+        manager.handle_tool_call_delta_events(
+            vendor_part_id='streamed', tool_name='tool', args='{"a":', tool_call_id='s'
+        )
+    )
+    assert manager.finished_tool_call_ids() == []
+    manager.mark_part_finished('unknown')
+    assert manager.finished_tool_call_ids() == []
+    manager.mark_part_finished('streamed')
+    assert manager.finished_tool_call_ids() == ['s']
+    next(manager.handle_tool_call_delta_events(vendor_part_id='streamed', args=' 1}'))
+    assert manager.finished_tool_call_ids() == []
+
+    manager.handle_tool_call_part(vendor_part_id='whole', tool_name='tool', args='{}', tool_call_id='w')
+    manager.handle_tool_call_part(vendor_part_id='growing', tool_name='tool', args='', finished=False, tool_call_id='g')
+    manager.handle_part(vendor_part_id='part', part=ToolCallPart('tool', '{}', tool_call_id='p'))
+    manager.handle_part(vendor_part_id='text-part', part=TextPart('done'))
+    # Each call is judged on its own, wherever it sits among the parts.
+    assert manager.finished_tool_call_ids() == ['w', 'p']
+
+    manager.mark_part_finished('streamed')
+    assert manager.finished_tool_call_ids() == ['s', 'w', 'p']
+
+    only_delta = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    only_delta.handle_tool_call_delta(vendor_part_id='nameless', args='{}')
+    only_delta.mark_part_finished('nameless')
+    assert only_delta.finished_tool_call_ids() == []
+
+
 async def test_stream_end_releases_held_back_text():
     """A `StreamedResponse` flushes the parts manager, so a provider's iterator needn't."""
 

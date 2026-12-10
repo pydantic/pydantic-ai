@@ -1354,6 +1354,11 @@ def _latest_context_tokens(messages: Sequence[_messages.ModelMessage]) -> int | 
 class GraphAgentState:
     """State kept across the execution of the agent graph."""
 
+    _cut_off_tool_calls: tuple[_messages.ModelResponse, frozenset[str]] | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
+    """The last response `is_incomplete_tool_call` checked, and its cut-off tool calls' IDs."""
+
     message_history: list[_messages.ModelMessage] = dataclasses.field(default_factory=list[_messages.ModelMessage])
     usage: _usage.RunUsage = dataclasses.field(default_factory=_usage.RunUsage)
     output_retries_used: int = 0
@@ -1452,27 +1457,34 @@ class GraphAgentState:
         self.pending_messages = _enqueue.PendingMessageQueue(self.pending_messages)
 
     def is_incomplete_tool_call(self, call: _messages.ToolCallPart | None = None) -> bool:
-        """Whether the last model response was truncated mid-tool-call.
+        """Whether the last model response was cut off mid-tool-call, or when `call` is given, whether it was cut off on it.
 
-        When `call` is given, only whether it is the tool call that was truncated.
+        See `_output.is_tool_call_cut_off`.
         """
-        return bool(
-            self.message_history
-            and isinstance(model_response := self.message_history[-1], _messages.ModelResponse)
-            and model_response.finish_reason == 'length'
-            and model_response.parts
-            and isinstance(tool_call := model_response.parts[-1], _messages.ToolCallPart)
-            and (call is None or call.tool_call_id == tool_call.tool_call_id)
-            and _output.are_tool_call_args_cut_off(tool_call)
+        last = self.message_history[-1] if self.message_history else None
+        if not isinstance(last, _messages.ModelResponse):
+            return False
+        # Asked once per tool call, so the response's cut-off calls are found once, not once per call.
+        if self._cut_off_tool_calls is None or self._cut_off_tool_calls[0] is not last:
+            self._cut_off_tool_calls = (last, _output.cut_off_tool_call_ids(last))
+        cut_off = self._cut_off_tool_calls[1]
+        return bool(cut_off) if call is None else call.tool_call_id in cut_off
+
+    def incomplete_tool_call_error(self) -> exceptions.IncompleteToolCall:
+        """The `IncompleteToolCall` for a response that `is_incomplete_tool_call`."""
+        last = self.message_history[-1] if self.message_history else None
+        stream_ended = isinstance(last, _messages.ModelResponse) and last.finish_reason != 'length'
+        return exceptions.IncompleteToolCall(
+            _output.incomplete_tool_call_message(self.last_max_tokens, stream_ended=stream_ended)
         )
 
     def check_incomplete_tool_call(self, call: _messages.ToolCallPart | None = None) -> None:
-        """Raise `IncompleteToolCall` if the last model response was truncated mid-tool-call.
+        """Raise `IncompleteToolCall` if the last model response was cut off mid-tool-call.
 
-        When `call` is given, only raise if it is the tool call that was truncated.
+        When `call` is given, only raise if it is the tool call that was cut off.
         """
         if self.is_incomplete_tool_call(call):
-            raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.last_max_tokens))
+            raise self.incomplete_tool_call_error()
 
     def consume_output_retry(
         self,

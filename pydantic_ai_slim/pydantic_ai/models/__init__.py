@@ -112,7 +112,7 @@ from .._json_schema import (
     JsonSchemaTransformer,
     JsonSchemaTransformerWithOutputOverride,
 )
-from .._output import StructuredTextOutputSchema
+from .._output import StructuredTextOutputSchema, mark_tool_calls_finished
 from .._parts_manager import ModelResponsePartsManager
 from .._removed_names import removed_names_getattr
 from .._run_context import RunContext
@@ -3699,6 +3699,10 @@ class StreamedResponse(ABC):
             state = 'interrupted'
         else:
             state = 'incomplete'
+        metadata = self.metadata
+        if state == 'incomplete' and (finished_ids := self._parts_manager.finished_tool_call_ids()):
+            # Only the terminal event is missing for these calls: their own blocks ended, so their arguments are complete.
+            metadata = mark_tool_calls_finished(metadata, finished_ids)
         return ModelResponse(
             parts=self._parts_manager.get_parts(),
             model_name=self.model_name,
@@ -3714,7 +3718,7 @@ class StreamedResponse(ABC):
             provider_details=self.provider_details,
             finish_reason=self.finish_reason,
             state=state,
-            metadata=self.metadata,
+            metadata=metadata,
             failed_attempts=self.failed_attempts,
         )
 
