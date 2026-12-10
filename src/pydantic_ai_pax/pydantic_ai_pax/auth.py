@@ -30,7 +30,7 @@ from pydantic_ai_pax.config.credential_store import (
     save_codex_credentials,
 )
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import LOGIN_ALIASES, codex as codex_models, github_copilot, login_names
+from pydantic_ai_pax.models import LOGIN_ALIASES, SignInCancelled, codex as codex_models, github_copilot, login_names
 from pydantic_ai_pax.models.accounts import remember
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, parse_model, split_profile, with_profile
 from pydantic_ai_pax.plugins import PluginLogin
@@ -45,8 +45,6 @@ from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 CODEX = 'openai-codex'
 _CREDENTIALS = TypeAdapter(OpenAICodexCredentials)
 _PASTE_PROMPT = 'Paste the URL the browser lands on (or finish there): '
-_CANCELLED = 'sign-in cancelled.'
-"""How a cancelled Codex sign-in's message ends; `login_command` adds no models after one."""
 _NOT_CONNECTED = (
     f'Codex is not connected. Run /login {CODEX} to sign in with ChatGPT, /login to see every other sign-in '
     f'(such as {github_copilot.ACCOUNT}), or /model add to use another provider with an API key '
@@ -97,11 +95,15 @@ async def login_command(
         profile = None
     plugin = plugins.get(name)
     message = await _sign_in(name, profile=profile, codex=codex, plugins=plugins, store=store, dialogs=dialogs)
-    # A plugin keeps its own tokens; for the rest, a saved login is what tells success from a cancelled prompt.
-    if store is not None and (plugin is not None or has_credentials(account=account(name, profile))):
+    # A plugin keeps its own tokens; skip recording or adding models after a cancelled sign-in.
+    if (
+        store is not None
+        and not isinstance(message, SignInCancelled)
+        and (plugin is not None or has_credentials(account=account(name, profile)))
+    ):
         remember(store, login=name, profile=profile, plugin=plugin)
         message += await _add_subscription_models(
-            name, message=message, store=store, codex=codex, profile=profile, select_default=select_default
+            name, store=store, codex=codex, profile=profile, select_default=select_default
         )
     return message
 
@@ -109,16 +111,15 @@ async def login_command(
 async def _add_subscription_models(
     name: str,
     *,
-    message: str,
     store: SettingsStore,
     codex: 'CodexAuth',
     profile: str | None,
     select_default: Callable[[str], bool],
 ) -> str:
     """After a subscription sign-in that was not cancelled, save its models; the text to add to `message`."""
-    if name == github_copilot.ACCOUNT and message != github_copilot.CANCELLED:
+    if name == github_copilot.ACCOUNT:
         return ' ' + await _add_copilot_models(store, profile=profile, select_default=select_default)
-    if name == CODEX and not message.endswith(_CANCELLED):
+    if name == CODEX:
         return ' ' + await _add_codex_models(store, codex=codex, profile=profile)
     return ''
 
@@ -192,7 +193,7 @@ async def _plugin_login(login: PluginLogin, *, profile: str | None, store: Setti
         raise ValueError(f'The {login.name} sign-in does not support profiles. Run /login {login.name}.')
     else:
         message = await login.profile_handler(profile)
-    if store is not None:
+    if store is not None and not isinstance(message, SignInCancelled):
         for model in login.models:
             store.add_model(name=with_profile(model, profile))
     return message
@@ -330,7 +331,7 @@ class CodexAuth:
             except TimeoutError:
                 raise UserError(f'Codex login timed out. Run /login {name} to try again.') from None
             if credentials is None:
-                return f'{who} {_CANCELLED}'
+                return SignInCancelled(f'{who} sign-in cancelled.')
             await source.save_login(credentials)
             self.forget(name)
             return await anyio.to_thread.run_sync(self._connected, name, profile)

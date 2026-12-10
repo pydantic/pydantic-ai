@@ -6,7 +6,7 @@ addresses by default, with optional `allowed_domains`, `headless`, `chromium_san
 and Playwright's Chromium (`playwright install chromium`); enabling it without the extra fails the load with that
 command, and a missing Chromium is reported when the model loads the capability.
 
-Chromium runs where Pax runs, also for a conversation in a `/sandbox`. Like `cdp_browser`, it is deferred and holds
+Chromium runs where Pax runs, also for a conversation in a `/workspace`. Like `cdp_browser`, it is deferred and holds
 browser calls for approval outside `full` mode or while plan mode is on.
 """
 
