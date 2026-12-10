@@ -2141,6 +2141,14 @@ def test_an_unlowered_wrapper_keeps_what_its_wrapped_instructions_enqueue_at_the
     assert _instructions_enqueue_sources(wrapper) == [CapabilitySource('plugin', authority='user')]
 
 
+def test_a_wrapper_lowered_less_than_its_wrapped_capability_keeps_the_lower_authority() -> None:
+    """Lowering a wrapper never raises what's inside: a capability already below the wrapper keeps its own ceiling."""
+    wrapper = WrapperCapability[Any](_EnqueuesFrom(site='instructions', id='plugin').with_authority('none'))
+    assert _instructions_enqueue_sources(wrapper.with_authority('user')) == [
+        CapabilitySource('plugin', authority='none')
+    ]
+
+
 @pytest.mark.parametrize('ceiling', ['user', 'none'])
 def test_a_capability_below_operator_cannot_write_the_models_turn(ceiling: Literal['user', 'none']) -> None:
     """A fabricated `ModelResponse` would read as the model's own words, which only the application can put there."""
