@@ -94,6 +94,8 @@ class _Owned(Generic[DepsT]):
                     continue
                 self._active = reply
                 try:
+                    # Runs in the owner task's context from `enter()` (as `for_run` already did), not the step task's;
+                    # ship `copy_context()` with the request if step-time contextvars or OTel spans ever need to follow.
                     self.step = await self.step.for_run_step(step_ctx)
                 except Exception as exc:  # noqa: BLE001 -- forward any step error to the caller.
                     reply.set_exception(exc)
@@ -131,7 +133,11 @@ class _Owned(Generic[DepsT]):
             finally:
                 del error
         if not reply.done():
-            self._task.result()
+            try:
+                self._task.result()
+            except asyncio.CancelledError as exc:
+                raise RuntimeError('plugin toolset owner ended') from exc
+            raise RuntimeError('plugin toolset owner ended')
         return reply.result()
 
     async def close(self) -> None:

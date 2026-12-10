@@ -1127,7 +1127,7 @@ async def test_a_cancelled_step_unwinds_and_leaves_the_owner_closable(timing: st
 
 
 async def test_an_externally_cancelled_owner_ends_during_a_step() -> None:
-    """Unit test: external cancellation of the owner task during `for_run_step` can't be triggered by a recorded request sequence, so this drives `_Owned` directly rather than through VCR."""
+    """Unit test: external owner cancellation or stepping a closed owner can't be triggered by a recorded request sequence, so this drives `_Owned` directly rather than through VCR."""
     events: list[str] = []
     in_step = asyncio.Event()
 
@@ -1152,11 +1152,18 @@ async def test_an_externally_cancelled_owner_ends_during_a_step() -> None:
         await in_step.wait()
         # Simulate external shutdown cancelling the owner task directly (not via `for_run_step`).
         owned._task.cancel()  # pyright: ignore[reportPrivateUsage]
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(RuntimeError, match='plugin toolset owner ended') as exc_info:
             await stepper
+        assert isinstance(exc_info.value.__cause__, asyncio.CancelledError)
         assert owned._task.done()  # pyright: ignore[reportPrivateUsage]
         assert events == ['step-start', 'step-cancelled', 'closed']
         await owned.close()
+
+        closed = await _Owned[None].enter(FunctionToolset[None](), ctx)
+        await closed.close()
+        with pytest.raises(RuntimeError, match='plugin toolset owner ended') as closed_exc:
+            await closed.for_run_step(ctx)
+        assert closed_exc.value.__cause__ is None
 
 
 async def test_a_toolset_started_by_a_load_is_exited_when_the_run_ends_before_its_next_step(
