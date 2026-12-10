@@ -145,7 +145,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     trust_folder,
     trust_scope,
 )
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFFS
+from pydantic_ai_pax.runtime.write_diffs import WriteDiffs
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
@@ -1054,6 +1054,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _identity_pending: bool = field(default=False, init=False)
     _question_status: QuestionStatus[DepsT] = field(init=False, repr=False)
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
+    _write_diffs: WriteDiffs[DepsT] = field(default_factory=WriteDiffs, init=False, repr=False)
     _measured_model: str | None = field(default=None, init=False, repr=False)
     """The model whose completed turn measured the status row's figures; `None` once the model changes."""
     _inbox: PromptInbox = field(default_factory=PromptInbox, init=False, repr=False)
@@ -1254,6 +1255,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._question_status = QuestionStatus(self.live_session)
         # Stable capability identity keeps the stock agent bound across turns and layout edits.
         self._footer_activity = FooterActivity(status=self.status, run_id=lambda: self.session.summary.run_id)
+        self._write_diffs = WriteDiffs()
         self.tasks = Tasks(
             console=self.console,
             conversation_id=lambda: self.session.summary.id,
@@ -1324,7 +1326,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         _refresh_status_cost(self.status, self.session.messages, self.session)
 
     def run_plugins(self) -> tuple[AgentCapability[DepsT], ...]:
-        """Capabilities bound to the next run: supplied, plugin-registered (guarded), plan mode and its terminal approval fallback, permissions, UI hooks, strict mode off, then speculation.
+        """Capabilities bound to the next run: supplied, plugin-registered (guarded), plan mode and its terminal approval fallback, permissions, UI hooks, the write-diff recorder, strict mode off, then speculation.
 
         Speculation sees the others unguarded, and the agent's own capabilities too, so its sandbox
         mount stays within every `FileSystem`, `ToolGuardrail`, `ToolCallJudge`, `Hooks` and `Permissions`
@@ -1353,7 +1355,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             *permissions,
             self._question_status,
             self._footer_activity,
-            WRITE_DIFFS,
+            self._write_diffs,
             NON_STRICT_SCHEMAS,
         )
         if self.session.delegations is not None:

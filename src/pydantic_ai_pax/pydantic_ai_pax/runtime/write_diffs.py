@@ -95,7 +95,3 @@ class WriteDiffs(AbstractCapability[AgentDepsT]):
                 return replace(result, metadata={**existing, WRITE_DIFF: saved})
             return result
         return ToolReturn(return_value=result, metadata={WRITE_DIFF: saved})
-
-
-WRITE_DIFFS = WriteDiffs()
-"""The one instance Pax binds, so a session's plugin snapshot keeps its identity between runs."""
