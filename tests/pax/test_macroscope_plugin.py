@@ -1,4 +1,8 @@
-"""The `macroscope` built-in: off by default, deferred harness `Macroscope` with `/review` once enabled."""
+"""The `macroscope` built-in: off by default, deferred harness `Macroscope` with `/review` once enabled.
+
+Not VCR tests: no model request is recorded, because `FunctionModel`/`TestModel` drive each run and the
+`macroscope` CLI is a local fake shell script, so there is no provider exchange to cassette.
+"""
 
 import io
 import os
