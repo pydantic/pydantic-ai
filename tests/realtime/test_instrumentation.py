@@ -2216,9 +2216,11 @@ async def test_session_records_approval_decisions_for_approvals_only(approved: b
     """
     settings, exporter = _settings()
     agent = Agent()
+    executed: list[bool] = []
 
     @agent.tool_plain(requires_approval=True)
     def transfer_funds() -> str:
+        executed.append(True)
         return 'transferred'
 
     def decide(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults:
@@ -2233,6 +2235,7 @@ async def test_session_records_approval_decisions_for_approvals_only(approved: b
         async for _ in session:
             pass
 
+    assert executed == ([True] if approved else [])
     assert [
         (span.name, dict(event.attributes or {}))
         for span in exporter.get_finished_spans()

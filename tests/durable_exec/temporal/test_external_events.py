@@ -42,9 +42,6 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 try:
-    from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
     from temporalio import workflow
     from temporalio.api.enums.v1 import EventType
     from temporalio.api.history.v1 import MarkerRecordedEventAttributes
@@ -441,9 +438,7 @@ def _delete_both_then_report(messages: list[ModelMessage], info: AgentInfo) -> M
     return ModelResponse(parts=[TextPart('done')])
 
 
-_resumed_spans = InMemorySpanExporter()
-_resumed_tracer_provider = TracerProvider(shutdown_on_exit=False)
-_resumed_tracer_provider.add_span_processor(SimpleSpanProcessor(_resumed_spans))
+_resumed_instrumentation = InstrumentationSettings()
 _resumed_approvals_agent = Agent(
     FunctionModel(_delete_both_then_report),
     name='temporal_resumed_approvals',
@@ -451,7 +446,7 @@ _resumed_approvals_agent = Agent(
     output_type=[str, DeferredToolRequests],
     capabilities=[
         TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
-        Instrumentation(settings=InstrumentationSettings(tracer_provider=_resumed_tracer_provider)),
+        Instrumentation(settings=_resumed_instrumentation),
     ],
 )
 _resumed_approvals_agent.tool_plain(name='delete', requires_approval=True)(_delete)
@@ -955,11 +950,20 @@ async def test_the_wait_is_published_while_the_workflow_waits(
 
 
 async def test_approval_decisions_of_a_resumed_run_are_recorded_on_its_spans(
-    temporal_env: WorkflowEnvironment, records: Records
+    temporal_env: WorkflowEnvironment, records: Records, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # `opentelemetry-sdk` arrives with the `logfire` extra, which the rest of this module doesn't need.
+    pytest.importorskip('opentelemetry.sdk')
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    spans = InMemorySpanExporter()
+    tracer_provider = TracerProvider(shutdown_on_exit=False)
+    tracer_provider.add_span_processor(SimpleSpanProcessor(spans))
+    monkeypatch.setattr(_resumed_instrumentation, 'tracer', tracer_provider.get_tracer('pydantic-ai'))
     client = temporal_env.client
     task_queue = f'approvals-{uuid.uuid4()}'
-    _resumed_spans.clear()
     async with _worker(client, task_queue, ResumedApprovalsWorkflow, _resumed_approvals_agent):
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             output = await client.execute_workflow(
@@ -970,7 +974,7 @@ async def test_approval_decisions_of_a_resumed_run_are_recorded_on_its_spans(
     assert records.deleted == ['a.txt']
     assert [
         ((span.attributes or {}).get('gen_ai.operation.name'), dict(event.attributes or {}))
-        for span in _resumed_spans.get_finished_spans()
+        for span in spans.get_finished_spans()
         for event in span.events
         if event.name == 'pydantic_ai.approval.decision'
     ] == [
