@@ -108,7 +108,7 @@ async def create_key(dialogs: Dialogs) -> tuple[str, str] | None:
     if (problem := _new_name_problem(await to_thread.run_sync(api_keys.load_keys), name)) is not None:
         raise ValueError(problem)
     name = api_keys.normalize_name(name=name)
-    message = await replace_key(name, dialogs, replace=False)
+    message = await ask_key_value(name, dialogs, replace=False)
     return (name, message) if message else None
 
 
@@ -128,7 +128,7 @@ def _new_name_problem(keys: Container[str], text: str) -> str | None:
     return None
 
 
-async def replace_key(name: str, dialogs: Dialogs, *, replace: bool = True) -> str:
+async def ask_key_value(name: str, dialogs: Dialogs, *, replace: bool = True) -> str:
     """Ask for `name`'s new masked value and save it; empty when backed out of."""
     value = await dialogs.text(
         title=f'New value for {name}', label='Value', placeholder='Enter a new secret', secret=True
@@ -169,7 +169,7 @@ async def delete_key(name: str, dialogs: Dialogs) -> str:
 
 
 _CHANGES: dict[str, tuple[str, Callable[[str, Dialogs], Awaitable[str]]]] = {
-    'replace': ('Replace the value...', replace_key),
+    'replace': ('Replace the value...', ask_key_value),
     'rename': ('Rename...', rename_key),
     'delete': ('Delete...', delete_key),
 }
@@ -256,7 +256,7 @@ async def _act(value: object, dialogs: Dialogs) -> str:
             return await rename_key(value.name, dialogs)
         return await add_key(dialogs)
     if isinstance(value, str):
-        return await replace_key(value, dialogs)
+        return await ask_key_value(value, dialogs)
     return ''
 
 

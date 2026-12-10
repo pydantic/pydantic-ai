@@ -549,7 +549,7 @@ async def _select_api_key(source: ModelSettingsSource, dialogs: Dialogs) -> str:
         title='Choose API Key',
         options=[
             *(Option(value=name, label=name) for name in row.choices),
-            Option(value=ADD, label='Add API key...'),
+            Option(value=ADD, label='Add an API key'),
         ],
         current=current,
     )
