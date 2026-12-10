@@ -10,6 +10,7 @@ from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._enqueue import EnqueueGuard
+from pydantic_ai._mcp_apps import app_resource_uri
 from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomEventT, ToolNamePath
 from pydantic_ai.capabilities.abstract import select_workspace
 from pydantic_ai.exceptions import UserError
@@ -130,7 +131,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
     `tool_call_approved`, `tool_call_metadata`, `retry`, `max_retries`, `run_step`, `usage`, `usage_limits`,
     `deadline`, `partial_output`, `trace_include_content`, `instrumentation_version`, `loaded_capability_ids`,
     `discovered_tool_names`, the private dispatch-only availability supplements, and `capability_active`
-    attributes are carried. Reading any other field raises a `UserError` rather than returning its default
+    attributes are carried, plus, for a tool with an MCP Apps UI, the model's call arguments. Reading any other field raises a `UserError` rather than returning its default
     value, so a field that didn't cross the boundary can't be mistaken for real run state.
 
     `agent` and `root_capability` are re-attached from the worker's agent instance, `pending_messages`
@@ -210,6 +211,17 @@ class DurableRunContext(RunContext[AgentDepsT]):
         """Mark a framework-attached field as readable after deserialization."""
         instance_fields = object.__getattribute__(self, '__dataclass_fields__')
         instance_fields[name] = RunContext.__dataclass_fields__[name]
+
+    @property
+    def _model_call_args(self) -> dict[str, Any]:
+        """The arguments of the model's call, looked up at dispatch for a tool with an MCP Apps UI.
+
+        The unit gets no message history, so without the snapshot the base property finds the call only if a custom
+        `serialize_run_context` carries `messages`.
+        """
+        if (snapshot := self.__dict__.get('_model_call_args')) is not None:
+            return snapshot
+        return super()._model_call_args
 
     @property
     def available_tool_names(self) -> set[str]:
@@ -345,6 +357,15 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # runs in the unit reads its tool's own retry count.
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
+        # `MCPAppToolResult.tool_input` is built from the model's call, which the unit has no history to find.
+        # Carried only for a tool with an MCP Apps UI, so other payloads don't grow.
+        if (
+            (tool_manager := ctx.tool_manager) is not None
+            and (tool_name := ctx._dispatched_tool_name) is not None
+            and (tool_def := tool_manager.get_tool_def(tool_name)) is not None
+            and app_resource_uri(tool_def) is not None
+        ):
+            serialized['_model_call_args'] = ctx._model_call_args
         return serialized
 
     @classmethod
