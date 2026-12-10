@@ -140,7 +140,7 @@ async def test_remote_deadline_stops_command_when_provider_stop_is_delayed(
     supervisor = workspace_harness.supervisors[0][2]
     assert supervisor.stdout is not None
     # The abandoned stream still holds the supervisor's verdict: its deadline fired and SIGKILL ended the command.
-    # Not a PID file: a loaded runner can reach the deadline before the command writes one.
+    # Don't assert through a PID file: a loaded runner can reach the deadline before the command writes one.
     assert json.loads(await supervisor.stdout.read()) == {'kind': 'timeout', 'code': 137}
 
 
