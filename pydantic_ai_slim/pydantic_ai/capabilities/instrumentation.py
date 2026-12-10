@@ -41,7 +41,6 @@ from pydantic_ai._instrumentation import (
     track_top_level_conversation,
 )
 from pydantic_ai._output import build_retried_tool_return
-from pydantic_ai._tool_validation import classify_tool_args_validation_failure
 from pydantic_ai._utils import UNSET, Unset
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -683,10 +682,10 @@ class Instrumentation(AbstractCapability[Any]):
             # Like any retry, recorded whether or not content is captured: why and which attempt, never what.
             _record_retry(span, names, error, ctx)
             if isinstance(error, ValidationError) and span.is_recording():
-                failure = classify_tool_args_validation_failure(error)
-                span.set_attribute(names.tool_validation_failure_kind_attr, failure.kind)
-                if failure.unknown_keys and self.settings.include_content:
-                    span.set_attribute(names.tool_validation_failure_unknown_keys_attr, list(failure.unknown_keys))
+                kind, unknown_keys = _classify_validation_failure(error)
+                span.set_attribute(names.tool_validation_failure_kind_attr, kind)
+                if unknown_keys and self.settings.include_content:
+                    span.set_attribute(names.tool_validation_failure_unknown_keys_attr, list(unknown_keys))
             if self.settings.include_content and span.is_recording():
                 retry = build_retried_tool_return(
                     error, tool_name=call.tool_name, tool_call_id=call.tool_call_id, tool_kind=call.tool_kind
@@ -936,6 +935,42 @@ class Instrumentation(AbstractCapability[Any]):
             ).decode(),
             run_context=ctx,
         )
+
+
+_ValidationFailureKind = Literal[
+    'not_json', 'unknown_keys_only', 'type_mismatch_only', 'missing_required_only', 'mixed'
+]
+
+
+def _classify_validation_failure(error: ValidationError) -> tuple[_ValidationFailureKind, tuple[str, ...]]:
+    """Classify a tool call's argument `ValidationError` by its shape, for the validation span.
+
+    The kind is `not_json` when the arguments string didn't parse; `unknown_keys_only`, `type_mismatch_only` or
+    `missing_required_only` when every error is of that one category (an `unknown_keys_only` payload is otherwise
+    correct but has keys the schema doesn't define); and `mixed` otherwise. The unexpected key names come back only
+    for `unknown_keys_only`, deduplicated in first-seen order.
+    """
+    errors = error.errors(include_url=False, include_context=False)
+    if any(err['type'] == 'json_invalid' for err in errors):
+        # The whole arguments string was unparsable; no field-level errors are meaningful.
+        return 'not_json', ()
+
+    # Anything that isn't an extra or missing key (int_parsing, string_type, list_type, ...) is a type mismatch.
+    kind_by_error_type: dict[str, _ValidationFailureKind] = {
+        'extra_forbidden': 'unknown_keys_only',
+        'missing': 'missing_required_only',
+    }
+    kinds: set[_ValidationFailureKind] = {kind_by_error_type.get(err['type'], 'type_mismatch_only') for err in errors}
+    if len(kinds) != 1:
+        return 'mixed', ()
+    [kind] = kinds
+    if kind != 'unknown_keys_only':
+        return kind, ()
+
+    # Bounded to keep the telemetry small: the first few invented keys identify the pattern.
+    max_unknown_keys = 5
+    unknown_keys = tuple(dict.fromkeys(str(err['loc'][-1]) for err in errors if err['loc']))
+    return kind, unknown_keys[:max_unknown_keys]
 
 
 def _record_retry(span: Span, names: InstrumentationNames, error: BaseException, run_context: RunContext[Any]) -> None:
