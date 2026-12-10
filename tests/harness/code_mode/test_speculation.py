@@ -12,10 +12,10 @@ import asyncio
 import dataclasses
 import json
 import re
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Coroutine, Generator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 import anyio
 import pytest
@@ -59,6 +59,8 @@ from pydantic_ai_harness.code_mode import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._recording_durability import RecordingDurability
+
+T = TypeVar('T')
 
 
 @dataclass
@@ -1322,8 +1324,25 @@ class TestSpeculationInFlight:
         assert cancelled.is_set()
         assert [work.state for work in works] == ['cancelled']
 
-    async def test_a_claimed_launch_is_cancelled_when_its_snippet_raises_before_awaiting_it(self) -> None:
-        """A snippet that raises before awaiting a claimed launch cancels it then, as it would a cold call."""
+    @pytest.mark.parametrize('cancelled_before_first_step', [False, True])
+    async def test_a_claimed_launch_is_cancelled_when_its_snippet_raises_before_awaiting_it(
+        self, cancelled_before_first_step: bool
+    ) -> None:
+        """A snippet that raises before awaiting a claimed launch cancels it then, as it would a cold call.
+
+        The dispatch task may or may not have taken its first step by then, and one cancelled before it never runs
+        its coroutine, so the second case forces that order.
+        """
+
+        def cancel_dispatch(
+            loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, T] | Generator[Any, None, T], **kwargs: Any
+        ) -> asyncio.Task[T]:
+            assert isinstance(coro, Coroutine)
+            task = asyncio.Task(coro, loop=loop, **kwargs)
+            if coro.__qualname__ == 'SpeculationCoordinator.adopt':
+                task.cancel()
+            return task
+
         started = asyncio.Event()
         cancelled = asyncio.Event()
         seen_at_next_request: list[bool] = []
@@ -1353,7 +1372,14 @@ class TestSpeculationInFlight:
             FunctionModel(stream_function=stream), deps_type=type(None), tools=[Tool(search)], capabilities=[capability]
         )
 
-        result = await agent.run('go')
+        loop = asyncio.get_running_loop()
+        factory = loop.get_task_factory()
+        if cancelled_before_first_step:
+            loop.set_task_factory(cancel_dispatch)
+        try:
+            result = await agent.run('go')
+        finally:
+            loop.set_task_factory(factory)
 
         assert result.output == 'done'
         assert seen_at_next_request == [True]

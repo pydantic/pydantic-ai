@@ -13,6 +13,7 @@ from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias
 
+import anyio
 from pydantic import TypeAdapter
 from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict, TypeIs
@@ -104,7 +105,7 @@ from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
 if TYPE_CHECKING:
     from anyio.from_thread import BlockingPortal
 
-    from pydantic_ai_harness.code_mode._speculation import SpeculationCoordinator
+    from pydantic_ai_harness.code_mode._speculation import SpeculationCoordinator, SpeculativeCall
 
 # Deprecated: a positional `(name, args, kwargs)` OS callback. Pass Monty's keyword-only `OsHandler`
 # instead; this form is still accepted and will be removed in the next breaking release.
@@ -890,6 +891,21 @@ class RunCodeExecution:
     # The digests of the typed file items tool results handed the sandbox: the session's record, which each
     # feed points this at, so a file kept in a variable can be returned by a later call.
     file_digests: set[str] = field(default_factory=set[str])
+    # Speculative launches dispatches took over, which the feed stops if it ends before they do.
+    claimed_launches: list[SpeculativeCall] = field(default_factory=list['SpeculativeCall'])
+
+    async def stop_claimed_launches(self) -> None:
+        """Cancel each claimed launch still running, as the executor cancels an unawaited cold call.
+
+        The claim took it off every queue, so nothing else would before the run ends. This can't be left to the
+        dispatch: a task cancelled before its first step never runs its coroutine. The wait is bounded: a launch
+        gives up on its tool after `CANCEL_TIMEOUT_SECONDS`.
+        """
+        for launch in self.claimed_launches:
+            launch.work.cancel()
+        with anyio.CancelScope(shield=True):
+            for launch in self.claimed_launches:
+                await launch.work.wait()
 
     @property
     def output_accepted(self) -> bool:
@@ -1686,6 +1702,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             if retry is None:
                 raise
             raise retry from exc
+        finally:
+            await execution.stop_claimed_launches()
         run_state.has_executed_feed = True
         return completed
 
@@ -1936,6 +1954,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         if speculation is not None:
             claimed = speculation.claim(execution.parent_tool_call_id, sandbox_name, kwargs)
             if claimed is not None:
+                execution.claimed_launches.append(claimed)
                 return speculation.adopt(ctx, execution, claimed, call_part)
         return self._run_tool_call(ctx, execution, tool_manager, sandbox_name, call_part)
 
