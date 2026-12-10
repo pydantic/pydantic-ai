@@ -17,7 +17,8 @@ from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin
 
 DESCRIPTION = (
     'Run a local Macroscope code review (`run_macroscope_review`) on the current branch; '
-    'uploads the branch diff to Macroscope and returns findings to validate and fix.'
+    'uploads the branch diff to Macroscope and returns findings to validate and fix. '
+    'Needs the `macroscope` CLI installed and signed in in the active workspace.'
 )
 """The catalog line the model reads before it loads the tool."""
 
