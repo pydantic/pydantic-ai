@@ -348,9 +348,7 @@ async def restrict_metadata_dir(workspace: Workspace) -> bool:
     if not isinstance(workspace.backend, LocalWorkspaceBackend):
         return False
     directory = Path(await workspace.working_dir()) / METADATA_DIR
-    await anyio.to_thread.run_sync(
-        check_private_dir, directory, 'Harness metadata directory', 'store tool output there'
-    )
+    await anyio.to_thread.run_sync(check_private_dir, directory, 'Harness metadata directory', 'use it')
     return True
 
 
