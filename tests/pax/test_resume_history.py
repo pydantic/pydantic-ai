@@ -255,6 +255,9 @@ async def test_startup_resume_shows_history_below_the_startup_output(
     assert 'Interrupted session' not in text and 'No tools were replayed' not in text
     assert requests == []
     assert (await prior.conversations.get(conversation_id=prior.conversation_id)).messages == prior.messages
+    assert [summary.message_count for summary in await prior.conversations.listing()] == [len(prior.messages)] * (
+        2 if fork_session else 1
+    )
 
 
 def ping() -> str:
