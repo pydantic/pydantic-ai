@@ -56,11 +56,7 @@ class BackgroundShellJob(Protocol):
         ...
 
     async def status(self) -> tuple[bool, int | None]:
-        """Return `(running, exit_code)` from `Job.status()`."""
-        ...
-
-    async def read_result(self) -> tuple[int | None, str]:
-        """Return `(exit_code, formatted_output)`, masked and tail-truncated like `check_command`."""
+        """Return `(running, exit_code)`, or `(False, None)` if the supervisor exited without publishing a status."""
         ...
 
 
@@ -77,13 +73,9 @@ class _ShellJobHandle:
     output_path: str
     status_path: str
     _status: Callable[[], Awaitable[tuple[bool, int | None]]] = field(repr=False, compare=False)
-    _read_result: Callable[[], Awaitable[tuple[int | None, str]]] = field(repr=False, compare=False)
 
     async def status(self) -> tuple[bool, int | None]:
         return await self._status()
-
-    async def read_result(self) -> tuple[int | None, str]:
-        return await self._read_result()
 
 
 def make_background_shell_job(
@@ -97,9 +89,8 @@ def make_background_shell_job(
     output_path: str,
     status_path: str,
     status: Callable[[], Awaitable[tuple[bool, int | None]]],
-    read_result: Callable[[], Awaitable[tuple[int | None, str]]],
 ) -> BackgroundShellJob:
-    """Construct a `BackgroundShellJob` backed by `status` and `read_result` callables."""
+    """Construct a `BackgroundShellJob` backed by a `status` callable."""
     return _ShellJobHandle(
         job_id=job_id,
         command=command,
@@ -110,7 +101,6 @@ def make_background_shell_job(
         output_path=output_path,
         status_path=status_path,
         _status=status,
-        _read_result=read_result,
     )
 
 

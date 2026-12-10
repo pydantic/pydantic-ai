@@ -359,7 +359,7 @@ model reads with file tools; short values are masked everywhere).
 | --- | --- |
 | `observe_shell_jobs` | Context manager binding a `ShellJobObserver` for the current execution context. |
 | `ShellJobObserver` | Protocol with `on_job_started(job)` and `on_job_collected(job_id, *, conversation_id)`. |
-| `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `tool_name`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, `read_result()`). |
+| `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `tool_name`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`). |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming the launching tool. |
 
 ## AnnounceWorkingDirectory

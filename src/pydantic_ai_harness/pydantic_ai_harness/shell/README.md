@@ -279,7 +279,7 @@ Background commands and the `shell` tool keep their status and output in files, 
 |---|---|
 | `observe_shell_jobs` | Context manager binding a `ShellJobObserver` for the current execution context. |
 | `ShellJobObserver` | Protocol with `on_job_started(job)` and `on_job_collected(job_id, *, conversation_id)` callbacks. |
-| `BackgroundShellJob` | Protocol for an observed job (`job_id`, `command`, `pid`, `tool_name`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, and `read_result()`). |
+| `BackgroundShellJob` | Protocol for an observed job (`job_id`, `command`, `pid`, `tool_name`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, and `status()`). |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming which tool launched the job. |
 
 `on_job_collected` fires when `check_command` collects a finished job or `stop_command` stops one, so a host does not notify the model about a job it already handled. Hosts that wake a session on completion should tell the model which job finished so it reads the output through its normal tools (`check_command` or reading the log), keeping all `after_tool_execute` hooks and guardrails in the path.

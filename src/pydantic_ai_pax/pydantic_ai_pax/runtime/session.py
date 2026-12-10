@@ -2052,7 +2052,7 @@ class Session(Generic[DepsT, OutputT]):
                 with (
                     capture_run_messages() as messages,
                     self.delegations.bind() if self.delegations is not None else nullcontext(),
-                    observe_shell_jobs(self.shell_jobs) if self.shell_jobs is not None else nullcontext(),
+                    observe_shell_jobs(self.shell_jobs.observer) if self.shell_jobs is not None else nullcontext(),
                 ):
                     try:
                         # The first save titles a new conversation. Inside the handlers below, so a

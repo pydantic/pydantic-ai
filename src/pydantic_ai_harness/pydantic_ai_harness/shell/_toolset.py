@@ -133,6 +133,14 @@ _WINDOWS_JOB_HINT = (
 )
 """`_POSIX_JOB_HINT` for a `'windows'` workspace."""
 
+_NO_NOTIFICATION_HINT = 'No notification arrives when a background job finishes.'
+"""Ending sentence of the `shell` description when no host observer is bound."""
+
+_OBSERVED_NOTIFICATION_HINT = (
+    'You are notified automatically when a background job finishes; do not poll in a loop waiting for it.'
+)
+"""`_NO_NOTIFICATION_HINT` replacement when `observe_shell_jobs()` binds a host observer."""
+
 
 class ShellToolset(FunctionToolset[AgentDepsT]):
     """Gives an agent the ability to execute shell commands in the run's workspace.
@@ -273,9 +281,14 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         if ctx.workspace.platform == 'windows':
             # `run_command` and `persist_cwd` wrap a command in `sh` (`cd ... || exit`, the saved-directory script).
             tools.pop('run_command', None)
-            if (shell := tools.get('shell')) is not None and shell.tool_def.description is not None:
-                description = shell.tool_def.description.replace(_POSIX_JOB_HINT, _WINDOWS_JOB_HINT)
-                tools['shell'] = replace(shell, tool_def=replace(shell.tool_def, description=description))
+        if (shell := tools.get(PERSISTENT_TOOL_NAME)) is not None and shell.tool_def.description is not None:
+            description = shell.tool_def.description
+            if ctx.workspace.platform == 'windows':
+                description = description.replace(_POSIX_JOB_HINT, _WINDOWS_JOB_HINT)
+            if current_shell_job_observer() is not None:
+                description = description.replace(_NO_NOTIFICATION_HINT, _OBSERVED_NOTIFICATION_HINT)
+            if description != shell.tool_def.description:
+                tools[PERSISTENT_TOOL_NAME] = replace(shell, tool_def=replace(shell.tool_def, description=description))
         return tools
 
     async def call_tool(
@@ -659,30 +672,9 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                 conversation_id=ctx.conversation_id,
                 output_path=job.output_path,
                 status_path=job.status_path,
-                status=job.status,
-                read_result=partial(self._read_job_result, job),
+                status=partial(_observed_job_status, job),
             )
         )
-
-    async def _read_job_result(self, job: Job) -> tuple[int | None, str]:
-        """Read a finished background job's exit code and masked, tail-truncated output."""
-        _, exit_code = await job.status()
-        if job.combined:
-            limit = self._max_output_chars * _OUTPUT_BYTES_PER_CHAR
-            raw = await job.tail(job.output_path, limit, secrets=self._secret_bytes)
-            body = raw.decode('utf-8', errors='replace') or '(no output)'
-            identity = f'PID: {job.pid}'
-        else:
-            stdout, stderr = await self._read_bg_output(job)
-            body = _labelled(stdout, stderr, empty='(no output)')
-            identity = f'ID: {job.workspace.paths.basename(job.directory)}'
-        parts = [body, identity, '[status: finished]']
-        if exit_code is not None:
-            parts.append(format_exit_code(exit_code, self._max_file_bytes))
-        text = '\n'.join(parts)
-        if self._secret_values:
-            text = self._redact_tail(text)
-        return exit_code, truncate_tail(text, self._max_output_chars)
 
     async def _read_bg_output(self, job: Job) -> tuple[str, str]:
         """The retained tail of a background command's stdout and stderr logs."""
@@ -758,6 +750,16 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         if (observer := current_shell_job_observer()) is not None:
             observer.on_job_collected(command_id, conversation_id=ctx.conversation_id)
         return '\n'.join(parts)
+
+
+async def _observed_job_status(job: Job) -> tuple[bool, int | None]:
+    """Return `(running, exit_code)`, or `(False, None)` once the supervisor exits without publishing a status."""
+    running, exit_code = await job.status()
+    if not running or await job.is_alive():
+        return running, exit_code
+    # Re-read once in case the supervisor published `status.json` and exited before `is_alive()` ran.
+    _, exit_code = await job.status()
+    return False, exit_code
 
 
 def _job_id(ctx: RunContext[AgentDepsT]) -> str | None:

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import shlex
+import signal
 import sys
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import anyio
 import pytest
@@ -32,6 +34,7 @@ from pydantic_ai_harness.shell import (
     ShellLaunchTool,
     observe_shell_jobs,
 )
+from pydantic_ai_harness.shell._jobs import Job
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -74,12 +77,12 @@ async def _wait_finished(job: BackgroundShellJob) -> int | None:
 
 
 class TestShellBackgroundObservation:
-    """`observe_shell_jobs` reports background jobs from `shell` and `start_command` and masks results."""
+    """`observe_shell_jobs` reports background jobs from `shell` and `start_command` and adjusts tool hints."""
 
     async def test_persistent_shell_background_and_foreground(self, tmp_path: Path) -> None:
         gate = tmp_path / 'gate'
         os.mkfifo(gate)
-        bg_cmd = f'cat {shlex.quote(str(gate))}; printf "hello $API_SECRET\\n"'
+        bg_cmd = f'cat {shlex.quote(str(gate))}; printf "hello\\n"'
         step = 0
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -98,15 +101,7 @@ class TestShellBackgroundObservation:
         assert isinstance(observer, _RecordingObserver)
         agent = Agent(
             FunctionModel(respond),
-            capabilities=[
-                Shell(
-                    working_dir=tmp_path,
-                    denied_commands=[],
-                    tools=['shell'],
-                    secret_env={'API_SECRET': 's3cr3t-value'},
-                    max_output_chars=200,
-                ),
-            ],
+            capabilities=[Shell(working_dir=tmp_path, denied_commands=[], tools=['shell'])],
         )
         try:
             with observe_shell_jobs(observer):
@@ -119,20 +114,12 @@ class TestShellBackgroundObservation:
             assert job.conversation_id == 'conv-1'
             assert job.command == bg_cmd
             assert job.pid > 0
+            assert job.output_path.endswith('output.log')
+            assert job.status_path.endswith('status.json')
             assert (await job.status()) == (True, None)
-            running_exit, running_result = await job.read_result()
-            assert running_exit is None
-            assert '[exit code:' not in running_result
 
             await _open_gate(gate)
             assert await _wait_finished(job) == 0
-            exit_code, result = await job.read_result()
-            assert exit_code == 0
-            assert '[REDACTED:API_SECRET]' in result
-            assert 's3cr3t-value' not in result
-            assert f'PID: {job.pid}' in result
-            assert '[status: finished]' in result
-            assert '[exit code: 0]' in result
         finally:
             _release_fifo(gate)
 
@@ -173,19 +160,15 @@ class TestShellBackgroundObservation:
 
             await _open_gate(gate)
             assert await _wait_finished(job) == 0
-            exit_code, result = await job.read_result()
-            assert exit_code == 0
-            assert '(no output)' in result
-            assert '[exit code: 0]' in result
         finally:
             _release_fifo(gate)
 
-    async def test_start_check_stop_command_observation_and_masking(self, tmp_path: Path) -> None:
+    async def test_start_check_stop_command_observation(self, tmp_path: Path) -> None:
         gate1 = tmp_path / 'gate1'
         gate2 = tmp_path / 'gate2'
         os.mkfifo(gate1)
         os.mkfifo(gate2)
-        cmd1 = f'cat {shlex.quote(str(gate1))}; printf "out $SECRET\\n"; printf "err $SECRET\\n" >&2; exit 3'
+        cmd1 = f'cat {shlex.quote(str(gate1))}; printf "out\\n"; printf "err\\n" >&2; exit 3'
         cmd2 = f'cat {shlex.quote(str(gate2))}'
         step = 0
         started_by_call: dict[str, BackgroundShellJob] = {}
@@ -219,14 +202,7 @@ class TestShellBackgroundObservation:
 
         agent = Agent(
             FunctionModel(respond),
-            capabilities=[
-                Shell(
-                    working_dir=tmp_path,
-                    denied_commands=[],
-                    secret_env={'SECRET': 'top-secret-42'},
-                    max_output_chars=250,
-                ),
-            ],
+            capabilities=[Shell(working_dir=tmp_path, denied_commands=[])],
         )
 
         class _CapturingObserver(_RecordingObserver):
@@ -249,14 +225,6 @@ class TestShellBackgroundObservation:
 
             await _open_gate(gate1)
             assert await _wait_finished(job1) == 3
-            exit_code, result = await job1.read_result()
-            assert exit_code == 3
-            assert '[stdout]\nout [REDACTED:SECRET]' in result
-            assert '[stderr]\nerr [REDACTED:SECRET]' in result
-            assert 'top-secret-42' not in result
-            assert f'ID: {job1.job_id}' in result
-            assert '[status: finished]' in result
-            assert '[exit code: 3]' in result
 
             # A subsequent `check_command` on the finished job notifies `on_job_collected`.
             check_step = 0
@@ -278,6 +246,96 @@ class TestShellBackgroundObservation:
         finally:
             _release_fifo(gate1)
             _release_fifo(gate2)
+
+    async def test_sigkilled_job_status_reports_not_running_without_exit_code(self, tmp_path: Path) -> None:
+        """A job killed with `SIGKILL` without publishing `status.json` reports `(False, None)` once gone."""
+        gate = tmp_path / 'gate'
+        os.mkfifo(gate)
+        cmd = f"trap '' TERM; cat {shlex.quote(str(gate))}"
+        step = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart('shell', {'command': cmd, 'mode': 'background'}, tool_call_id='bg_kill')]
+                )
+            return ModelResponse(parts=[TextPart('started')])
+
+        observer = _RecordingObserver()
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[Shell(working_dir=tmp_path, denied_commands=[], tools=['shell'])],
+        )
+        try:
+            with observe_shell_jobs(observer):
+                await agent.run('start stubborn job', conversation_id='conv-sigkill')
+
+            assert len(observer.started) == 1
+            job = observer.started[0]
+            assert await job.status() == (True, None)
+
+            os.killpg(job.pid, signal.SIGKILL)
+            assert await _wait_finished(job) is None
+        finally:
+            _release_fifo(gate)
+
+    async def test_job_is_alive_windows_branch(self, tmp_path: Path) -> None:
+        """Not a VCR test: pins `Job.is_alive()` on a `'windows'` workspace."""
+
+        class _WindowsRunBackend(LocalWorkspaceBackend):
+            workspace_platform: Literal['posix', 'windows'] = 'windows'
+
+            def __init__(self, root: Path, exit_code: int) -> None:
+                super().__init__(root)
+                self._exit_code = exit_code
+                self.commands: list[WorkspaceCommand] = []
+
+            async def run(
+                self,
+                command: WorkspaceCommand,
+                *,
+                env: Mapping[str, str] | None = None,
+                timeout: float | None = None,
+                shell: bool = False,
+            ) -> CommandResult:
+                self.commands.append(command)
+                return CommandResult(stdout='', stderr='', exit_code=self._exit_code)
+
+        alive_backend = _WindowsRunBackend(tmp_path, exit_code=0)
+        alive_job = Job(
+            workspace=Workspace(alive_backend), directory='C:\\project\\j', pid=42, pgid=None, combined=True
+        )
+        assert await alive_job.is_alive() is True
+        assert any('Get-Process -Id 42' in str(cmd) for cmd in alive_backend.commands)
+
+        dead_backend = _WindowsRunBackend(tmp_path, exit_code=1)
+        dead_job = Job(workspace=Workspace(dead_backend), directory='C:\\project\\j', pid=42, pgid=None, combined=True)
+        assert await dead_job.is_alive() is False
+
+    async def test_shell_tool_description_reflects_observer(self, tmp_path: Path) -> None:
+        """`shell` replaces its no-notification sentence only while `observe_shell_jobs()` is bound."""
+        descriptions: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            shell_def = next(tool for tool in info.function_tools if tool.name == 'shell')
+            assert shell_def.description is not None
+            descriptions.append(shell_def.description)
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[Shell(working_dir=tmp_path, denied_commands=[], tools=['shell'])],
+        )
+        await agent.run('unobserved')
+        with observe_shell_jobs(_RecordingObserver()):
+            await agent.run('observed')
+
+        assert len(descriptions) == 2
+        assert 'No notification arrives when a background job finishes.' in descriptions[0]
+        assert 'No notification arrives when a background job finishes.' not in descriptions[1]
+        assert 'notified automatically when a background job finishes' in descriptions[1]
 
     async def test_failed_stop_or_check_does_not_call_on_job_collected(self, tmp_path: Path) -> None:
         """If `stop_command`'s kill or `check_command`'s read fails, `on_job_collected` is not called."""
@@ -381,9 +439,5 @@ class TestShellBackgroundObservation:
             async def status(self) -> tuple[bool, int | None]:
                 return False, 0
 
-            async def read_result(self) -> tuple[int | None, str]:
-                return 0, 'hi'
-
         job: BackgroundShellJob = _CustomJob()
         assert await job.status() == (False, 0)
-        assert await job.read_result() == (0, 'hi')

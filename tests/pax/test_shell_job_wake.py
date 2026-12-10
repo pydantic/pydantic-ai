@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shlex
+import signal
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
@@ -30,6 +31,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceError
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolGuardrail, ToolResultInfo
 from pydantic_ai_harness.shell import BackgroundShellJob, Shell, ShellLaunchTool
 from pydantic_ai_pax.config import Settings
@@ -179,6 +181,30 @@ def _extract_output_path(messages: list[ModelMessage]) -> str:
     )
 
 
+def _extract_status_path(messages: list[ModelMessage]) -> str:
+    return next(
+        line.split('Status: ', 1)[1].strip()
+        for msg in reversed(messages)
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart) and isinstance(part.content, str)
+        for line in part.content.splitlines()
+        if line.startswith('Status: ')
+    )
+
+
+def _extract_pid(messages: list[ModelMessage]) -> int:
+    return next(
+        int(line.split('PID: ', 1)[1].split(' ', 1)[0])
+        for msg in reversed(messages)
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart) and isinstance(part.content, str)
+        for line in part.content.splitlines()
+        if line.startswith('PID: ')
+    )
+
+
 def _tool_returns(messages: list[ModelMessage], tool_name: str) -> list[ToolReturnPart]:
     return [
         part
@@ -224,23 +250,24 @@ class _FakeJob:
     async def status(self) -> tuple[bool, int | None]:
         return await self.status_fn()
 
-    async def read_result(self) -> tuple[int | None, str]:  # pragma: no cover
-        return 0, 'unused'
-
 
 def _fake_job(
     *,
     job_id: str = 'a' * 32,
+    pid: int = 1234,
     conversation_id: str | None = 'conv-1',
     tool_name: ShellLaunchTool = 'shell',
     tool_call_id: str | None = 'call_1',
+    output_path: str = '/tmp/output.log',
     status: Callable[[], Awaitable[tuple[bool, int | None]]],
 ) -> BackgroundShellJob:
     return _FakeJob(
         job_id=job_id,
+        pid=pid,
         tool_name=tool_name,
         tool_call_id=tool_call_id,
         conversation_id=conversation_id,
+        output_path=output_path,
         status_fn=status,
     )
 
@@ -253,19 +280,31 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
     turn_step = 0
     first_turn_done = anyio.Event()
     woken_done = anyio.Event()
+    shell_description = ''
+    launched_output_path = ''
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal turn_step
+        nonlocal turn_step, shell_description, launched_output_path
         turn_step += 1
         if turn_step == 1:
+            shell_def = next(tool for tool in info.function_tools if tool.name == 'shell')
+            shell_description = shell_def.description or ''
             return ModelResponse(
                 parts=[ToolCallPart('shell', {'command': command, 'mode': 'background'}, tool_call_id='call_bg_1')]
             )
         if turn_step == 2:
+            launched_output_path = _extract_output_path(messages)
             first_turn_done.set()
             return ModelResponse(parts=[TextPart('Running in background.')])
         if turn_step == 3:
-            output_path = _extract_output_path(messages)
+            last_request = messages[-1]
+            assert isinstance(last_request, ModelRequest)
+            notice_text = '\n'.join(
+                part.content
+                for part in last_request.parts
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+            )
+            output_path = notice_text.split('its output log is `', 1)[1].split('`', 1)[0]
             return ModelResponse(
                 parts=[
                     ToolCallPart(
@@ -316,8 +355,12 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
     assert notices[0].tool_name == 'shell'
     assert notices[0].tool_call_id == 'call_bg_1'
     assert notices[0].exit_code == 0
+    assert notices[0].output_path == launched_output_path
+    assert launched_output_path in notices[0].content
     assert 'exit code 0' in notices[0].content
     assert 'build-ok' not in notices[0].content
+    assert 'No notification arrives when a background job finishes.' not in shell_description
+    assert 'notified automatically when a background job finishes' in shell_description
 
     shell_returns = _tool_returns(shell.session.messages, 'shell')
     assert len(shell_returns) == 2
@@ -826,9 +869,9 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
                 await finished.wait()
                 return False, 0
 
-            async def status_unknown_exit() -> tuple[bool, int | None]:
+            async def status_nonzero() -> tuple[bool, int | None]:
                 await finished.wait()
-                return False, None
+                return False, 2
 
             shell.shell_jobs.on_job_started(
                 _fake_job(
@@ -845,7 +888,7 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
                     conversation_id=cid,
                     tool_name='start_command',
                     tool_call_id='c2',
-                    status=status_unknown_exit,
+                    status=status_nonzero,
                 )
             )
             finished.set()
@@ -868,7 +911,7 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
     assert all('check_command' in part.content for part in notices)
     by_call = {part.tool_call_id: part for part in notices}
     assert 'exit code 0' in by_call['c1'].content
-    assert 'exit code' not in by_call['c2'].content
+    assert 'exit code 2' in by_call['c2'].content
 
 
 async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_path: Path) -> None:
@@ -948,14 +991,22 @@ async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_
     assert len(checks) == 1
     assert isinstance(checks[0].content, str) and 'old-conv' in checks[0].content
 
-    # Line-mode terminal (`can_wake is False`) ignores started jobs.
+    # Line-mode terminal (`can_wake is False`) ignores started jobs and keeps static `shell` description.
+    line_shell_description = ''
+
+    async def line_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal line_shell_description
+        shell_def = next(tool for tool in info.function_tools if tool.name == 'shell')
+        line_shell_description = shell_def.description or ''
+        return ModelResponse(parts=[TextPart('ok')])
+
     line_shell = create_shell(
-        Agent(TestModel()),
+        Agent(_streaming_model(line_respond), capabilities=[Shell(denied_commands=[], tools=['shell'])]),
         deps=None,
         plugins=(),
         usage_limits=None,
         console=Console(file=StringIO()),
-        settings=Settings(model=None),
+        settings=Settings(model=None, permissions='full'),
         store=SettingsStore(tmp_path / 'line.db'),
         builtin_plugins=(),
         project=ProjectSettings(),
@@ -970,6 +1021,10 @@ async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_
     line_shell.shown_in(terminal)
     assert line_shell.can_wake is False
     async with line_shell.shell_jobs.opened():
+        assert line_shell.shell_jobs.active is False
+        line_shell.session.shell_jobs = line_shell.shell_jobs
+        await line_shell.session.prompt('check description')
+        assert 'No notification arrives when a background job finishes.' in line_shell_description
 
         async def status_ok() -> tuple[bool, int | None]:  # pragma: no cover
             return False, 0
@@ -1414,3 +1469,382 @@ async def test_opened_unwraps_single_body_exception() -> None:
     with pytest.raises(RuntimeError, match='plain body error'):
         async with watcher.opened():
             raise RuntimeError('plain body error')
+
+
+async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notice(tmp_path: Path) -> None:
+    """Killing a persistent `shell` job in a later `shell` call settles it; `kill -0` probes do not."""
+    gate = tmp_path / 'gate'
+    os.mkfifo(gate)
+    command = f'cat {shlex.quote(str(gate))}; printf "never-reported\\n"'
+    turn_step = 0
+    turn_done = anyio.Event()
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal turn_step
+        turn_step += 1
+        if turn_step == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('shell', {'command': command, 'mode': 'background'}, tool_call_id='bg_1')]
+            )
+        if turn_step == 2:
+            pid = _extract_pid(messages)
+            return ModelResponse(
+                parts=[ToolCallPart('shell', {'command': f'kill -0 {pid}', 'mode': 'foreground'}, tool_call_id='probe')]
+            )
+        if turn_step == 3:
+            assert len(_watcher_tasks()) == 1
+            pid = _extract_pid(messages[:-2])
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        'shell',
+                        {'command': f'kill -- -{pid}', 'mode': 'foreground'},
+                        tool_call_id='stop_it',
+                    )
+                ]
+            )
+        turn_done.set()
+        return ModelResponse(parts=[TextPart('Killed the job.')])
+
+    agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    shell = _make_shell(tmp_path, agent)
+    await shell.loader.load_all()
+
+    async def drive() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            shell.send_input('start and kill')
+            await turn_done.wait()
+            await _wait_until_idle(shell)
+            for _ in range(5):
+                await anyio.lowlevel.checkpoint()
+            assert _watcher_tasks() == []
+            assert not shell.shell_jobs.waiting(shell.session.summary.id)
+            shell.send_input('/exit')
+
+    reason = None
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drive)
+            reason = await shell.loop()
+    finally:
+        _release_fifo(gate)
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert turn_step == 4
+    assert _job_notices(shell.session.messages) == []
+
+
+async def test_persistent_shell_status_observation_settles_only_once_finished(tmp_path: Path) -> None:
+    """Reading `status.json` while running keeps the watch; reading it once finished settles without a notice."""
+    gate = tmp_path / 'gate'
+    os.mkfifo(gate)
+    command = f'cat {shlex.quote(str(gate))}; printf "done\\n"'
+    turn_step = 0
+    polled_running = anyio.Event()
+    proceed_second_read = anyio.Event()
+    turn_done = anyio.Event()
+    status_path = ''
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal turn_step, status_path
+        turn_step += 1
+        if turn_step == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('shell', {'command': command, 'mode': 'background'}, tool_call_id='bg_obs')]
+            )
+        if turn_step == 2:
+            status_path = _extract_status_path(messages)
+            return ModelResponse(parts=[ToolCallPart('read_file', {'path': status_path}, tool_call_id='read_running')])
+        if turn_step == 3:
+            assert len(_watcher_tasks()) == 1
+            polled_running.set()
+            await proceed_second_read.wait()
+            return ModelResponse(parts=[ToolCallPart('read_file', {'path': status_path}, tool_call_id='read_finished')])
+        turn_done.set()
+        return ModelResponse(parts=[TextPart('Observed completion.')])
+
+    agent = Agent(
+        _streaming_model(respond),
+        capabilities=[FileSystem(), Shell(denied_commands=[], tools=['shell'])],
+    )
+    shell = _make_shell(tmp_path, agent)
+    await shell.loader.load_all()
+
+    async def drive() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            shell.send_input('start and poll status')
+            await polled_running.wait()
+            await _open_gate(gate)
+            await _wait_until_waiting(shell.shell_jobs, shell.session.summary.id)
+            proceed_second_read.set()
+            await turn_done.wait()
+            await _wait_until_idle(shell)
+            for _ in range(5):
+                await anyio.lowlevel.checkpoint()
+            assert _watcher_tasks() == []
+            assert not shell.shell_jobs.waiting(shell.session.summary.id)
+            shell.send_input('/exit')
+
+    reason = None
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drive)
+            reason = await shell.loop()
+    finally:
+        _release_fifo(gate)
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert turn_step == 4
+    assert _job_notices(shell.session.messages) == []
+
+
+async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path: Path) -> None:
+    """A process group killed with `SIGKILL` without publishing a status drops its watch instead of polling forever."""
+    gate = tmp_path / 'gate'
+    os.mkfifo(gate)
+    command = f"trap '' TERM; cat {shlex.quote(str(gate))}"
+    turn_step = 0
+    started = anyio.Event()
+    job_pid = 0
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal turn_step, job_pid
+        turn_step += 1
+        if turn_step == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('shell', {'command': command, 'mode': 'background'}, tool_call_id='bg_stubborn')]
+            )
+        job_pid = _extract_pid(messages)
+        started.set()
+        return ModelResponse(parts=[TextPart('Running stubborn job.')])
+
+    agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    shell = _make_shell(tmp_path, agent)
+    await shell.loader.load_all()
+
+    async def drive() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            shell.send_input('run stubborn')
+            await started.wait()
+            await _wait_until_idle(shell)
+            assert len(_watcher_tasks()) == 1
+
+            os.killpg(job_pid, signal.SIGKILL)
+            # real-wait: waiting for the watcher task to detect the dead supervisor and exit
+            while _watcher_tasks():
+                await anyio.sleep(0.01)
+            for _ in range(5):
+                await anyio.lowlevel.checkpoint()
+            assert not shell.shell_jobs.waiting(shell.session.summary.id)
+            shell.send_input('/exit')
+
+    reason = None
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drive)
+            reason = await shell.loop()
+    finally:
+        _release_fifo(gate)
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert turn_step == 2
+    assert _job_notices(shell.session.messages) == []
+
+
+async def test_shell_job_settle_and_stop_condition_edge_cases() -> None:
+    """Not a VCR test: pins `settle_from_tool_call`, `_killed_pids`, and `(False, None)` watch drop edge cases."""
+    wakes = 0
+
+    def wake() -> bool:
+        nonlocal wakes
+        wakes += 1
+        return True
+
+    watcher = ShellJobWatcher(
+        conversation_id=lambda: 'conv-a',
+        can_wake=lambda: True,
+        wake=wake,
+    )
+
+    async with watcher.opened():
+        # `(False, None)` drops the watch without queuing or waking.
+        async def status_vanished() -> tuple[bool, int | None]:
+            return False, None
+
+        watcher.on_job_started(_fake_job(job_id='0' * 32, conversation_id='conv-a', status=status_vanished))
+        for _ in range(5):
+            await anyio.lowlevel.checkpoint()
+        assert not watcher.waiting('conv-a')
+        assert wakes == 0
+
+        # Watch a running `shell` job and exercise kill-parsing and status-observation branches.
+        gate = anyio.Event()
+        running_flag = True
+        raise_status = False
+
+        async def wait_on_gate() -> tuple[bool, int | None]:
+            await gate.wait()
+            return False, 0  # pragma: no cover
+
+        async def poll_running_status() -> tuple[bool, int | None]:
+            if raise_status:
+                raise WorkspaceError('gone')
+            return (True, None) if running_flag else (False, 0)
+
+        job_id = 'a' * 32
+        watcher.on_job_started(
+            _fake_job(
+                job_id=job_id,
+                pid=4242,
+                conversation_id='conv-a',
+                tool_name='shell',
+                tool_call_id='launch_call',
+                status=poll_running_status,
+            )
+        )
+        # Other conversation and `start_command` jobs are ignored by `settle_from_tool_call`.
+        watcher.on_job_started(
+            _fake_job(
+                job_id='b' * 32,
+                pid=9999,
+                conversation_id='conv-a',
+                tool_name='start_command',
+                tool_call_id='start_call',
+                status=wait_on_gate,
+            )
+        )
+        await anyio.lowlevel.checkpoint()
+
+        # Self-call (same `tool_call_id`) never settles its own job.
+        await watcher.settle_from_tool_call(
+            conversation_id='conv-a',
+            tool_name='shell',
+            tool_call_id='launch_call',
+            args={'command': 'kill 4242'},
+            result='ok',
+        )
+        # Non-kill, malformed quotes, signal-0 probes (`-0`, `-s 0`), non-matching signal/PID, and non-str result.
+        for cmd in (
+            'echo "unterminated',
+            'echo 4242',
+            'kill -0 4242',
+            'kill -s 0 -- -4242',
+            'kill -s TERM -- -9999',
+            'kill -9 1111',
+            'kill -TERM -notapid',
+        ):
+            await watcher.settle_from_tool_call(
+                conversation_id='conv-a',
+                tool_name='shell',
+                tool_call_id='other_call',
+                args={'command': cmd, 'timeout': 5},
+                result={'non_str': True},
+            )
+        # Reading `status.json` while job is still running (or status check raises) does not settle.
+        await watcher.settle_from_tool_call(
+            conversation_id='conv-a',
+            tool_name='read_file',
+            tool_call_id='read_1',
+            args={'path': f'/ws/{job_id}/status.json'},
+            result='{"pid": 4242, "exit_code": null}',
+        )
+        await watcher.settle_from_tool_call(
+            conversation_id='conv-a',
+            tool_name='read_file',
+            tool_call_id='read_2',
+            args={'path': f'/ws/{job_id}/status.json'},
+            result='still waiting',
+        )
+        raise_status = True
+        await watcher.settle_from_tool_call(
+            conversation_id='conv-a',
+            tool_name='read_file',
+            tool_call_id='read_3',
+            args={'path': f'/ws/{job_id}/status.json'},
+            result='status text',
+        )
+        raise_status = False
+
+        # Once the watched job finishes, reading its status via watched path settles it immediately.
+        running_flag = False
+        await watcher.settle_from_tool_call(
+            conversation_id='conv-a',
+            tool_name='read_file',
+            tool_call_id='read_4',
+            args={'path': f'/ws/{job_id}/status.json'},
+            result='{"pid": 4242, "exit_code": 0}',
+        )
+        for _ in range(3):
+            await anyio.lowlevel.checkpoint()
+        assert not watcher.waiting('conv-a')
+
+        # Windows `stop.ps1` settles a watched job too.
+        win_id = 'c' * 32
+        running_flag = True
+        watcher.on_job_started(
+            _fake_job(
+                job_id=win_id,
+                pid=5151,
+                conversation_id='conv-a',
+                tool_name='shell',
+                tool_call_id='win_launch',
+                status=poll_running_status,
+            )
+        )
+        await anyio.lowlevel.checkpoint()
+        await watcher.settle_from_tool_call(
+            conversation_id='conv-a',
+            tool_name='shell',
+            tool_call_id='win_stop',
+            args={'command': f"& 'C:\\ws\\{win_id}\\stop.ps1'"},
+            result='',
+        )
+
+        # Pending and in-flight `shell` jobs settle when observed or killed.
+        done_id = 'd' * 32
+
+        async def status_done() -> tuple[bool, int | None]:
+            return False, 0
+
+        watcher.on_job_started(
+            _fake_job(
+                job_id=done_id,
+                pid=6161,
+                conversation_id='conv-a',
+                tool_name='shell',
+                tool_call_id='done_launch',
+                status=status_done,
+            )
+        )
+        while not watcher.waiting('conv-a'):
+            await anyio.lowlevel.checkpoint()
+        dequeued: list[str] = []
+        with watcher.receiving(
+            conversation_id='conv-a',
+            deliver=lambda completion, priority: 'eq-in-flight',
+            dequeue=lambda eid: dequeued.append(eid) is None,
+        ):
+            await watcher.settle_from_tool_call(
+                conversation_id='conv-a',
+                tool_name='shell',
+                tool_call_id='kill_in_flight',
+                args={'command': 'kill -9 -6161'},
+                result='',
+            )
+        assert dequeued == ['eq-in-flight']
+        assert not watcher.waiting('conv-a')
+
+        # `settle_from_tool_call` is a no-op when no `shell` jobs exist for the conversation.
+        await watcher.settle_from_tool_call(
+            conversation_id='conv-other',
+            tool_name='shell',
+            tool_call_id='noop',
+            args={'command': 'echo hi'},
+            result='hi',
+        )
+
+        gate.set()
+        watcher.clear()

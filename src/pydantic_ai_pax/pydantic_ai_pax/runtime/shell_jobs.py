@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+import re
+import shlex
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Literal
@@ -16,19 +18,27 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentNode,
     NodeResult,
+    ValidatedToolArgs,
     WrapRunHandler,
     on_event,
 )
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import EnqueuedMessagesEvent, InstructionCapabilityPart, OperatorSource, OperatorText
+from pydantic_ai.messages import (
+    EnqueuedMessagesEvent,
+    InstructionCapabilityPart,
+    OperatorSource,
+    OperatorText,
+    ToolCallPart,
+)
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai.tools import DeferredToolRequests, RunContext
+from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness.shell import BackgroundShellJob, ShellLaunchTool
 from pydantic_graph import End
 
 _LOGGER = logging.getLogger(__name__)
+_SHELL_CMD_SEP = re.compile(r'[;\n|&]+')
 
 POLL_MIN = 0.05
 POLL_MAX = 1.0
@@ -48,11 +58,14 @@ class ShellJobFinishedPart(InstructionCapabilityPart, namespace='pax', name='she
     tool_name: ShellLaunchTool
     """The `Shell` tool that launched the job (`'shell'` or `'start_command'`)."""
 
+    output_path: str
+    """Path to the job's output log inside the workspace."""
+
+    exit_code: int
+    """The job's published exit code."""
+
     tool_call_id: str | None = None
     """The call id of the tool call that launched the job, if any."""
-
-    exit_code: int | None = None
-    """The job's exit code, if published."""
 
 
 @dataclass(kw_only=True)
@@ -70,7 +83,8 @@ class _CompletedJob:
     pid: int
     tool_name: ShellLaunchTool
     tool_call_id: str | None
-    exit_code: int | None
+    output_path: str
+    exit_code: int
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -87,13 +101,15 @@ class _InFlightNotice:
 
 
 def _completion_part(completion: _CompletedJob) -> ShellJobFinishedPart:
-    status = '' if completion.exit_code is None else f' (exit code {completion.exit_code})'
     if completion.tool_name == 'start_command':
-        text = f'Background shell job {completion.job_id} finished{status}; read its output with `check_command`.'
+        text = (
+            f'Background shell job {completion.job_id} finished (exit code {completion.exit_code}); '
+            'read its output with `check_command`.'
+        )
     else:
         text = (
-            f'Background shell job {completion.job_id} (PID {completion.pid}) finished{status}; '
-            'read its output log from the earlier `shell` tool result.'
+            f'Background shell job {completion.job_id} (PID {completion.pid}) '
+            f'finished (exit code {completion.exit_code}); its output log is `{completion.output_path}`.'
         )
     return ShellJobFinishedPart(
         content=OperatorText(text),
@@ -101,8 +117,68 @@ def _completion_part(completion: _CompletedJob) -> ShellJobFinishedPart:
         job_id=completion.job_id,
         tool_name=completion.tool_name,
         tool_call_id=completion.tool_call_id,
+        output_path=completion.output_path,
         exit_code=completion.exit_code,
     )
+
+
+def _killed_pids(command: str) -> set[int]:
+    """PIDs or PGIDs targeted by a non-probe `kill` invocation in `command`."""
+    pids: set[int] = set()
+    for segment in _SHELL_CMD_SEP.split(command):
+        try:
+            tokens = shlex.split(segment)
+        except ValueError:
+            continue
+        if tokens and tokens[0].rsplit('/', 1)[-1] == 'kill':
+            pids.update(_kill_targets(tokens[1:]))
+    return pids
+
+
+def _kill_targets(args: list[str]) -> set[int]:
+    """Extract positive integer PID/PGID targets from `kill` arguments, ignoring signal-0 probes."""
+    cut = args.index('--') if '--' in args else len(args)
+    head, tail = args[:cut], args[cut + 1 :]
+    if any(tok in ('-0', '-s0', '-n0') for tok in head):
+        return set()
+    if any(flag in ('-s', '-n') and val == '0' for flag, val in zip(head, head[1:])):
+        return set()
+    it = iter(head)
+    raw_targets = list(tail)
+    seen_signal = False
+    for token in it:
+        if token in ('-s', '-n'):
+            next(it, None)
+            seen_signal = True
+        elif not seen_signal and token.startswith('-'):
+            seen_signal = True
+        else:
+            raw_targets.append(token)
+    return {int(raw) for token in raw_targets if (raw := token.removeprefix('-')).isdigit()}
+
+
+async def _observed_shell_exit(
+    job_id: str,
+    pid: int,
+    watched_job: BackgroundShellJob | None,
+    arg_texts: Sequence[str],
+    result_text: str,
+) -> bool:
+    """Whether a tool call observed `job_id`'s finished status."""
+    if f'"pid": {pid}, "exit_code": null' in result_text:
+        return False
+    saw_status = f'"pid": {pid}, "exit_code": ' in result_text or any(
+        job_id in text and 'status.json' in text for text in arg_texts
+    )
+    if not saw_status:
+        return False
+    if watched_job is None:
+        return True
+    try:
+        running, _ = await watched_job.status()
+    except (WorkspaceError, OSError):
+        return False
+    return not running
 
 
 def _enqueue_while_open(
@@ -122,11 +198,12 @@ class ShellJobWatcher:
     """Per-session watcher over background shell jobs launched by this session's conversations.
 
     Watches each job via `BackgroundShellJob.status()` inside `opened()` without reading or injecting
-    command output out-of-band. Jobs collected by `check_command` or stopped by `stop_command` are
-    marked settled via `on_job_collected()`. Uncollected completions finishing during a run are
-    enqueued as `'when_idle'` `ShellJobFinishedPart` notices right before the run ends; jobs finishing
-    while idle trigger `wake()` for one automated turn that delivers the notices as `'asap'` so the
-    model collects output through normal tools and hooks. Watches and pending notices stay keyed by
+    command output out-of-band. Jobs collected by `check_command`, stopped by `stop_command`, or stopped
+    or observed finished via `shell` / file tools are marked settled via `on_job_collected()`. A job whose
+    supervisor exits without publishing a status drops its watch. Uncollected completions finishing during
+    a run are enqueued as `'when_idle'` `ShellJobFinishedPart` notices right before the run ends; jobs
+    finishing while idle trigger `wake()` for one automated turn that delivers the notices as `'asap'` so
+    the model collects output through normal tools and hooks. Watches and pending notices stay keyed by
     conversation across `/new` and `/resume` in the same process.
     """
 
@@ -157,6 +234,16 @@ class ShellJobWatcher:
     def is_open(self) -> bool:
         """Whether the watcher task group is currently open."""
         return self._group is not None
+
+    @property
+    def active(self) -> bool:
+        """Whether this watcher is open and able to wake the session."""
+        return self._group is not None and self._can_wake()
+
+    @property
+    def observer(self) -> ShellJobWatcher | None:
+        """`self` while active, or `None` when closed or unable to wake."""
+        return self if self.active else None
 
     @asynccontextmanager
     async def opened(self) -> AsyncGenerator[ShellJobWatcher]:
@@ -205,6 +292,52 @@ class ShellJobWatcher:
             self._mark_settled(target_cid, job_id)
         self._drop_pending(job_id=job_id, conversation_id=conversation_id)
         self._drop_in_flight(job_id=job_id, conversation_id=conversation_id, mark_settled=True)
+
+    async def settle_from_tool_call(
+        self,
+        *,
+        conversation_id: str,
+        tool_name: str,
+        tool_call_id: str,
+        args: Mapping[str, object],
+        result: object,
+    ) -> None:
+        """Settle any `shell`-launched job in `conversation_id` stopped or observed finished by this tool call."""
+        candidates = self._shell_jobs_for(conversation_id, exclude_call_id=tool_call_id)
+        if not candidates:
+            return
+        command = args.get('command') if tool_name == 'shell' else None
+        killed = _killed_pids(command) if isinstance(command, str) else set[int]()
+        arg_texts = [value for value in args.values() if isinstance(value, str)]
+        result_text = result if isinstance(result, str) else ''
+        for job_id, pid, watched_job in candidates:
+            stopped = isinstance(command, str) and (pid in killed or (job_id in command and 'stop.ps1' in command))
+            if stopped or await _observed_shell_exit(job_id, pid, watched_job, arg_texts, result_text):
+                self.on_job_collected(job_id, conversation_id=conversation_id)
+
+    def _shell_jobs_for(
+        self,
+        conversation_id: str,
+        *,
+        exclude_call_id: str,
+    ) -> list[tuple[str, int, BackgroundShellJob | None]]:
+        jobs: dict[str, tuple[int, BackgroundShellJob | None]] = {}
+        for watched in self._watched.values():
+            job = watched.job
+            if (
+                watched.conversation_id == conversation_id
+                and job.tool_name == 'shell'
+                and job.tool_call_id != exclude_call_id
+            ):
+                jobs[job.job_id] = (job.pid, job)
+        completed = [
+            *self._pending.get(conversation_id, ()),
+            *(entry.completion for entry in self._in_flight.values() if entry.conversation_id == conversation_id),
+        ]
+        for completion in completed:
+            if completion.tool_name == 'shell' and completion.tool_call_id != exclude_call_id:
+                jobs.setdefault(completion.job_id, (completion.pid, None))
+        return [(job_id, pid, watched_job) for job_id, (pid, watched_job) in jobs.items()]
 
     def wake_if_waiting(self) -> None:
         """Wake the active conversation when it already has pending completion notices (e.g. after `/resume`)."""
@@ -300,6 +433,11 @@ class ShellJobWatcher:
                         )
                         return
                     if not running:
+                        if exit_code is None:
+                            _LOGGER.debug(
+                                'Stopping watch for shell job %s after process exited without status', job.job_id
+                            )
+                            return
                         break
                     await self.sleep(delay)
                     delay = min(delay * 2, self.poll_max)
@@ -310,6 +448,7 @@ class ShellJobWatcher:
                     pid=job.pid,
                     tool_name=job.tool_name,
                     tool_call_id=job.tool_call_id,
+                    output_path=job.output_path,
                     exit_code=exit_code,
                 )
                 self._record_completion(watched.conversation_id, completion)
@@ -415,6 +554,25 @@ class ShellJobReports(AbstractCapability[object]):
             dequeue=ctx.dequeue,
         ):
             return await handler()
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: object,
+    ) -> object:
+        """Settle `shell`-launched jobs that this tool call stopped or observed finished."""
+        await self.watcher.settle_from_tool_call(
+            conversation_id=self.conversation_id,
+            tool_name=call.tool_name,
+            tool_call_id=call.tool_call_id,
+            args=args,
+            result=result,
+        )
+        return result
 
     async def after_node_run(
         self,

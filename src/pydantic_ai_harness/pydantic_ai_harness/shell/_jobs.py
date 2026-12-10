@@ -187,6 +187,17 @@ the job's group holds only zombies. A group `ps` no longer lists was reaped afte
 zombies, so elsewhere this exits 1 and the refusal stands.
 """
 
+_ALIVE_SCRIPT = """kill -0 -- "$1" 2> /dev/null || exit 1
+if [ -r "/proc/$1/stat" ]; then
+  IFS= read -r stat < "/proc/$1/stat" 2> /dev/null || exit 1
+  case ${stat##*') '} in Z*) exit 1 ;; esac
+elif command -v ps > /dev/null 2>&1; then
+  state=$(ps -o stat= -p "$1" 2> /dev/null) || exit 1
+  case ${state#"${state%%[! ]*}"} in ""|Z*) exit 1 ;; esac
+fi
+"""
+"""Exit 0 while process `$1` is alive and not a zombie (containers without an orphan reaper leave killed wrappers as Z)."""
+
 _REQUIRED_TOOLS = ('mv', 'base64')
 """Executables the job files need: the wrapper publishes its status with `mv`, and logs are read back through `base64`."""
 
@@ -454,6 +465,21 @@ class Job:
         if exit_code is None:
             return True, None
         return False, exit_code
+
+    async def is_alive(self) -> bool:
+        """Whether the job's supervisor process is still alive in the workspace."""
+        if self.workspace.platform == 'windows':
+            result = await self.workspace.run(
+                f'if (Get-Process -Id {self.pid} -ErrorAction Ignore) {{ exit 0 }} else {{ exit 1 }}',
+                shell=True,
+                timeout=CONTROL_TIMEOUT,
+            )
+            return result.exit_code == 0
+        result = await self.workspace.run(
+            ['sh', '-c', _ALIVE_SCRIPT, 'sh', str(self.pid)],
+            timeout=CONTROL_TIMEOUT,
+        )
+        return result.exit_code == 0
 
     async def size(self, path: str) -> int:
         try:
