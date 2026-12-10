@@ -41,6 +41,7 @@ from pydantic_ai._instrumentation import (
     track_top_level_conversation,
 )
 from pydantic_ai._output import build_retried_tool_return
+from pydantic_ai._telemetry import bind_tool_call_span
 from pydantic_ai._utils import UNSET, Unset
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -725,7 +726,7 @@ class Instrumentation(AbstractCapability[Any]):
         *,
         span_name: str,
         attributes: dict[str, Any],
-        action: Callable[[], Awaitable[Any]],
+        action: Callable[[Span], Awaitable[Any]],
         serialize_result: Callable[[Any], str],
         run_context: RunContext[Any],
         handle_tool_control_flow: bool = False,
@@ -758,7 +759,7 @@ class Instrumentation(AbstractCapability[Any]):
             set_status_on_exception=False,
         ) as span:
             try:
-                result = await action()
+                result = await action(span)
             except (CallDeferred, ApprovalRequired) as exc:
                 self._record_deferral(span, exc, handle_tool_control_flow=handle_tool_control_flow)
                 raise
@@ -849,21 +850,22 @@ class Instrumentation(AbstractCapability[Any]):
             # Identity, not content, so it's recorded whatever `include_content` says.
             attributes['pydantic_ai.approval.answered_by'] = answered_by
 
-        async def execute() -> Any:
+        async def call_with_bound_span(span: Span) -> Any:
             if ctx.tool_call_approved:
-                # The call runs because a deferred approval was granted, so this span is where
-                # the decision is applied: record it as an event on the span. (A denied call
-                # never reaches this hook; its decision is recorded by the tool-execution
-                # path when the batch's results are applied.)
-                _record_approval_decision(
-                    get_current_span(), tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True
-                )
-            return await handler(args)
+                # The call runs because a deferred approval was granted, so the span
+                # `_run_tool_span` opened is where the decision is applied: record it as an
+                # event on that span. (A denied call never reaches this hook; its decision
+                # is recorded by the tool-execution path when the batch's results are applied.)
+                _record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
+            # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
+            # `opentelemetry-api` versions leaves an enclosing run's span current.
+            with bind_tool_call_span(span, run_id=ctx.run_id):
+                return await handler(args)
 
         return await self._run_tool_span(
             span_name=self._instrumentation_names.get_tool_span_name(call.tool_name),
             attributes=attributes,
-            action=execute,
+            action=call_with_bound_span,
             serialize_result=lambda value: tool_return_ta.dump_json(
                 tool_result_otel_value(value, self.settings)
             ).decode(),
@@ -934,7 +936,7 @@ class Instrumentation(AbstractCapability[Any]):
         return await self._run_tool_span(
             span_name=names.get_output_tool_span_name(span_target),
             attributes=attributes,
-            action=lambda: handler(output),
+            action=lambda _span: handler(output),
             serialize_result=lambda value: safe_to_json(
                 serialize_any(tool_result_otel_value(value, self.settings))
             ).decode(),
