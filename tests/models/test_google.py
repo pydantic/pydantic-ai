@@ -160,6 +160,7 @@ with try_import() as imports_successful:
         _map_citations,  # pyright: ignore[reportPrivateUsage]
         _metadata_as_usage,  # pyright: ignore[reportPrivateUsage]
     )
+    from pydantic_ai.models.google_decisions import GoogleDecisionsModel
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.providers.gateway import gateway_provider
     from pydantic_ai.providers.google import GoogleProvider
@@ -2936,18 +2937,35 @@ async def test_google_timeout(allow_model_requests: None, google_provider: Googl
         await agent.run('Hello!', model_settings={'timeout': Timeout(10)})
 
 
-async def test_google_timeout_zero_in_config():
-    """An explicit `timeout=0` is forwarded to the SDK config, which VCR does not expose."""
-    m = GoogleModel('gemini-1.5-flash', provider=GoogleProvider(api_key='test-key'))
+@pytest.mark.parametrize('model_class', [GoogleModel, GoogleDecisionsModel])
+@pytest.mark.parametrize('timeout,sent', [(0, 0.001), (0.0005, 0.001), (0.001, 0.001), (1.5, 1.5)])
+async def test_google_timeout_below_one_millisecond(
+    allow_model_requests: None,
+    model_class: type[GoogleModel] | type[GoogleDecisionsModel],
+    timeout: float,
+    sent: float,
+):
+    """The SDK takes whole milliseconds and reads `0` as no timeout, so a shorter one is sent as 1 ms.
 
-    _, config = await m._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
-        messages=[ModelRequest(parts=[UserPromptPart(content='Hello')])],
-        model_settings=GoogleModelSettings(timeout=0),
-        model_request_parameters=ModelRequestParameters(),
-    )
+    Not a VCR test: a recording doesn't hold the timeout httpx is handed.
+    """
+    timeouts: list[dict[str, float | None]] = []
 
-    config_dict = cast(dict[str, Any], config)
-    assert config_dict['http_options']['timeout'] == 0
+    class Sent(Exception):
+        pass
+
+    async def stop_at_send(request: HTTPX2Request) -> None:
+        timeouts.append(request.extensions['timeout'])
+        raise Sent
+
+    http_client = HTTPX2AsyncClient(event_hooks={'request': [stop_at_send]})
+    model = model_class('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key', http_client=http_client))
+    agent = Agent(model, instructions='Is this a greeting?', output_type=bool)
+
+    with pytest.raises(Sent):
+        await agent.run('Hello', model_settings={'timeout': timeout})
+
+    assert timeouts == [{'connect': sent, 'read': sent, 'write': sent, 'pool': sent}]
 
 
 async def test_google_extra_headers(allow_model_requests: None, google_provider: GoogleProvider):
