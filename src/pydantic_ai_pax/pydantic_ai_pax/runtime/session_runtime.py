@@ -1930,10 +1930,16 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         Read on every footer paint, so it skips `run_plugins`: what it adds besides the supplied capabilities,
         such as speculation's code mode, supplies no workspace.
         """
-        supplied = (*(agent_capabilities(self.session.agent) or ()), *self.plugins, *self.loader.run_capabilities())
+        run_level = (*self.plugins, *self.loader.run_capabilities())
+        supplied = (*(agent_capabilities(self.session.agent) or ()), *run_level)
         folder = folder_pax_picked(Path(self.session.workspace), agent_folder=self.session.agent_folder)
         return runs_unwrapped(
-            supplied, self.session.messages, folder=folder, attaches=self.session.agent_folder is None
+            supplied,
+            self.session.messages,
+            folder=folder,
+            attaches=self.session.agent_folder is None,
+            run_level=run_level,
+            linked=self.session.linked_root,
         )
 
     async def _shell_line(self, command: str) -> str | None:

@@ -159,6 +159,18 @@ async def test_an_agents_own_folder_workspace_is_wrapped(folder: Path, bwrap_log
     assert bwrap_log.exists()
 
 
+async def test_a_workspace_passed_to_the_run_is_left_alone(folder: Path, bwrap_log: Path) -> None:
+    """A `LocalWorkspace` a launcher passes as a plugin isn't the agent's own: a wrapped replacement would clash."""
+    probe = Probe()
+    loaded = load(folder, {'bubblewrap': True})
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None))
+    workspace = LocalWorkspace[None](folder)
+    session = Session(agent, deps=None, plugins=[workspace, *loaded.capabilities, probe], workspace=folder)
+    loaded.host.conversation = session
+    await session.prompt('go')
+    assert probe.layers == [[LocalWorkspaceBackend]]
+
+
 @pytest.mark.parametrize('grouped', [False, True])
 async def test_an_agent_that_sandboxes_its_own_workspace_keeps_its_sandbox(
     folder: Path, bwrap_log: Path, grouped: bool
@@ -206,6 +218,20 @@ def test_the_footer_with_an_agents_own_workspace(folder: Path, tmp_path: Path, p
     # Under `--agent`, an agent with no workspace runs no commands; a launcher's gets Pax's own, unwrapped.
     expected = 'auto mode' if pax_agent else 'auto mode (no sandbox)'
     assert footer(AbstractCapability[None](), load(folder)) == expected
+
+
+async def test_the_footer_with_a_workspace_through_a_link(folder: Path, bwrap_log: Path, tmp_path: Path) -> None:
+    """The footer resolves no links, so it learns a root linked into the folder from the run that set it up."""
+    link = tmp_path / 'link'
+    link.symlink_to(folder)
+    loaded = load(folder, {'bubblewrap': True})
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[LocalWorkspace[None](link)])
+    session = Session(agent, deps=None, plugins=loaded.capabilities, workspace=folder)
+    loaded.host.conversation = session
+    configured = session.configured_capabilities
+    assert runs_unwrapped(configured, [], folder=folder, attaches=True, linked=session.linked_root)
+    await session.prompt('go')
+    assert not runs_unwrapped(configured, [], folder=folder, attaches=True, linked=session.linked_root)
 
 
 async def test_off_by_default(folder: Path, bwrap_log: Path) -> None:
@@ -479,7 +505,7 @@ def test_a_conversation_workspace_wraps_nothing_by_default() -> None:
     """The base class supplies no workspace and wraps nothing, so the folder runs plain and `!` lines run here."""
     plain = ConversationWorkspace[None]()
     assert plain.local_wrapper() is None
-    assert runs_unwrapped([plain], [])
+    assert runs_unwrapped([plain], [], folder=None, attaches=True)
     assert shell_line_workspace([plain], []) is None
 
 

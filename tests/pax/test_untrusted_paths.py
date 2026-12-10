@@ -2,7 +2,7 @@
 
 import io
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 
 import acp
@@ -16,13 +16,14 @@ from pydantic_ai.messages import Authority, ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import AuthorityWorkspace, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.sub_agents import DelegationWorkspaceRequest
+from pydantic_ai_pax import Session
 from pydantic_ai_pax.cli.acp import open_acp_agent
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.session import agent_workspace, untrusted_paths_authority, workspace_path_authority
+from pydantic_ai_pax.runtime.session import untrusted_paths_authority, workspace_path_authority
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import review_workspace
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
@@ -103,16 +104,16 @@ async def test_a_trusted_folder_lowers_vendored_code_submodules_and_your_entries
         await shell.close('exit')
 
 
-@pytest.mark.parametrize('pax_agent', [True, False], ids=['pax-agent', 'chat-launcher'])
-async def test_an_agents_own_workspace_gets_them_beneath_its_own_entries(tmp_path: Path, pax_agent: bool) -> None:
-    """An agent's `LocalWorkspace` at the folder lowers the same paths; a `path_authority` entry it sets wins."""
-    folder, store = _folder(tmp_path, trusted=True)
-    probe = AuthorityProbe()
-    workspace = LocalWorkspace[None](folder, path_authority={'vendor/x': 'user'})
-    shell = create_shell(
-        Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str, capabilities=[workspace]),
+def _agent_shell(
+    folder: Path,
+    store: SettingsStore,
+    *capabilities: AbstractCapability[None],
+    plugins: Sequence[AbstractCapability[None]] = (),
+) -> SessionRuntime[None, str]:
+    return create_shell(
+        Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str, capabilities=list(capabilities)),
         deps=None,
-        plugins=(probe,),
+        plugins=plugins,
         usage_limits=None,
         console=Console(file=io.StringIO()),
         settings=Settings(model=None),
@@ -121,8 +122,18 @@ async def test_an_agents_own_workspace_gets_them_beneath_its_own_entries(tmp_pat
         project=ProjectSettings(),
         headless=True,
         workspace=folder,
-        agent_folder=folder.resolve() if pax_agent else None,
     )
+
+
+@pytest.mark.parametrize('pax_agent', [True, False], ids=['pax-agent', 'chat-launcher'])
+async def test_an_agents_own_workspace_gets_them_beneath_its_own_entries(tmp_path: Path, pax_agent: bool) -> None:
+    """An agent's `LocalWorkspace` at the folder lowers the same paths; a `path_authority` entry it sets wins."""
+    folder, store = _folder(tmp_path, trusted=True)
+    probe = AuthorityProbe()
+    shell = _agent_shell(
+        folder, store, LocalWorkspace[None](folder, path_authority={'vendor/x': 'user'}), plugins=(probe,)
+    )
+    shell.session.agent_folder = folder.resolve() if pax_agent else None
     try:
         await shell.session.prompt('one')
         assert probe.seen['libs/sub/AGENTS.md'] == probe.seen['node_modules/pkg/SKILL.md'] == 'none'
@@ -132,31 +143,34 @@ async def test_an_agents_own_workspace_gets_them_beneath_its_own_entries(tmp_pat
         await shell.close('exit')
 
 
-def test_two_spellings_of_one_path_keep_the_lower_level(tmp_path: Path) -> None:
-    own = LocalWorkspace[None](tmp_path, path_authority={'docs': 'none', str(tmp_path / 'docs'): 'operator'})
-    set_up = agent_workspace([own], tmp_path, [], authority='user', path_authority=None)
-    assert isinstance(set_up, LocalWorkspace)
-    assert set_up.path_authority == {str(tmp_path / 'docs'): 'none'}
+async def test_two_spellings_of_one_path_keep_the_lower_level(tmp_path: Path) -> None:
+    folder, store = _folder(tmp_path, trusted=True)
+    probe = AuthorityProbe()
+    paths: dict[str, Authority] = {'extra': 'none', str(folder / 'extra'): 'operator'}
+    shell = _agent_shell(folder, store, LocalWorkspace[None](folder, path_authority=paths), plugins=(probe,))
+    try:
+        await shell.session.prompt('one')
+        assert probe.seen['extra/AGENTS.md'] == 'none'
+    finally:
+        await shell.close('exit')
 
 
-def test_the_workspace_kept_under_a_shared_id_is_set_up(tmp_path: Path) -> None:
-    """Core keeps the last `LocalWorkspace` per `id`, in its place, so that's the one Pax sets up."""
-    (tmp_path / 'other').mkdir()
-    replaced, kept = LocalWorkspace[None](tmp_path / 'other'), LocalWorkspace[None](tmp_path)
-    set_up = agent_workspace([replaced, kept], tmp_path, [], authority='none', path_authority=None)
-    assert isinstance(set_up, LocalWorkspace)
-    assert (set_up.working_dir, set_up.authority) == (kept.working_dir, 'none')
+async def test_a_group_that_supplies_the_workspace_is_left_whole(tmp_path: Path) -> None:
+    """Pax adds no replacement beside a sole group sandbox, which core would flatten, dropping its workspace.
 
-
-def test_a_group_that_supplies_the_workspace_is_left_whole(tmp_path: Path) -> None:
-    """Replacing the agent's workspace beside a sole group sandbox would flatten the group and drop its workspace."""
+    A bare `Session`: a shell's delegation reports already sit beside the group.
+    """
 
     class Sandbox(CombinedCapability[None]):
         def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
-            return None  # pragma: no cover
+            return LocalWorkspaceBackend(str(tmp_path))
 
-    configured = [LocalWorkspace[None](tmp_path), Sandbox([AbstractCapability[None]()])]
-    assert agent_workspace(configured, tmp_path, [], authority='none', path_authority=None) is None
+    folder = tmp_path / 'repo'
+    folder.mkdir()
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[LocalWorkspace[None](folder)])
+    session = Session(agent, deps=None, plugins=[Sandbox([AbstractCapability[None]()])], workspace=folder)
+    result = await session.prompt('one')
+    assert result.response.workspace_ref == WorkspaceRef(provider='local', id=str(tmp_path))
 
 
 async def test_pax_acp_lowers_them_too(tmp_path: Path) -> None:

@@ -324,7 +324,10 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         return None
 
     def local_wrapper(self) -> 'LocalWrapper[DepsT] | None':
-        """What wraps the session's directory wherever Pax attaches it, such as a bubblewrap wrapper; `None` for nothing.
+        """What wraps the session's directory, such as a bubblewrap wrapper; `None` for nothing.
+
+        It wraps Pax's own workspace there, and the agent's own `LocalWorkspace` in the folder Pax picked
+        (`agent_workspace`), with that workspace's `id`, `env` and root, which under `--agent` is the agent's folder.
 
         Pax asks it each time it attaches the directory, so a conversation keeps its history and its folder
         while the wrapper changes how commands run there. `!` lines are the user's own and run unwrapped.
@@ -333,7 +336,8 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
 
 
 LocalWrapper = Callable[[AbstractCapability[DepsT]], AbstractCapability[DepsT]]
-"""Wraps the capability that supplies the session's directory, such as in harness `BubblewrappedWorkspace`."""
+"""Wraps the capability that supplies the session's directory or the agent's own `LocalWorkspace` in the folder Pax
+picked, such as in harness `BubblewrappedWorkspace`."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -380,8 +384,10 @@ def runs_unwrapped(
     configured: Sequence[AgentCapability[DepsT]],
     messages: Sequence[ModelMessage],
     *,
-    folder: Path | None = None,
-    attaches: bool = True,
+    folder: Path | None,
+    attaches: bool,
+    run_level: Sequence[AgentCapability[DepsT]] = (),
+    linked: str | None = None,
 ) -> bool:
     """Whether a run continuing `messages` runs its commands straight on this machine, as the footer says.
 
@@ -389,7 +395,8 @@ def runs_unwrapped(
     capability function might supply the workspace instead, since what it supplies is known only once the run
     starts. When the agent brings the workspace, true when it takes it first from a bare `LocalWorkspace` that
     `agent_workspace` leaves unwrapped for `folder`, the folder Pax picked, or from a capability function the agent
-    keeps a bare one beside. Read on every footer paint, so it compares roots as written, resolving no links.
+    keeps a bare one beside. Read on every footer paint, so it resolves no links: a root through a link counts
+    when it is `linked`, the root the last run's setup found leads into `folder`.
     """
     if not supplies_workspace(configured, include_dynamic=False, messages=messages):
         return attaches and not _local_wrappers(configured)
@@ -402,7 +409,7 @@ def runs_unwrapped(
     return any(first is workspace for workspace in bare) and not (
         _local_wrappers(configured)
         and folder is not None
-        and _promotable(configured, folder, resolve=False) is not None
+        and _promotable(configured, folder, run_level, resolve=False, linked=linked) is not None
     )
 
 
@@ -437,22 +444,30 @@ def _bare_local_workspaces(configured: Sequence[AgentCapability[DepsT]]) -> list
 
 
 def _promotable(
-    configured: Sequence[AgentCapability[DepsT]], folder: Path, *, resolve: bool = True
+    configured: Sequence[AgentCapability[DepsT]],
+    folder: Path,
+    run_level: Sequence[AgentCapability[DepsT]] = (),
+    *,
+    resolve: bool = True,
+    linked: str | None = None,
 ) -> LocalWorkspace[DepsT] | None:
     """The agent's bare `LocalWorkspace` in `folder` that a run takes its workspace from first, with an `id` to replace.
 
+    Not one in `run_level`, the capabilities passed to the run, where a wrapped replacement would clash with it.
     Only the first: a run-level workspace is asked before the agent's, so promoting another would change which one
     the run uses. None beside a group subclass that supplies the workspace itself: adding a replacement would
-    make core flatten it (#16708). With `resolve`, it follows links, so call it off the event loop.
+    make core flatten it (#16708). With `resolve`, it follows links, so call it off the event loop; without, a
+    root counts when it is `folder` or `linked` as written.
     """
     groups = [cast('AbstractCapability[DepsT]', c) for c in configured if isinstance(c, CombinedCapability)]
     if any(_group_supplies(group) and not group.defer_loading for group in groups):
         return None
     first = _first_workspace_provider(configured)
-    for workspace in _bare_local_workspaces(configured):
-        if workspace is first and workspace.id is not None:
-            if works_in(workspace, folder) if resolve else Path(os.path.normpath(workspace.working_dir)) == folder:
-                return workspace
+    own = next((workspace for workspace in _bare_local_workspaces(configured) if workspace is first), None)
+    if own is None or own.id is None or any(own is leaf for leaf in registered_capabilities(run_level)):
+        return None
+    if works_in(own, folder) if resolve else os.path.normpath(own.working_dir) in (str(folder), linked):
+        return own
     return None
 
 
@@ -834,17 +849,19 @@ def agent_workspace(
     folder: Path,
     messages: Sequence[ModelMessage] = (),
     *,
+    run_level: Sequence[AgentCapability[DepsT]] = (),
     authority: Authority = 'operator',
     path_authority: Mapping[str, Authority] | None = None,
 ) -> AbstractCapability[DepsT] | None:
     """The agent's own `LocalWorkspace` in `folder`, set up as Pax sets up its own there, to replace it under its `id`.
 
     Left at the default authority, it gets `authority`, and `path_authority` beneath its own entries; its `env` stays
-    as the agent set it. It's in what each `ConversationWorkspace.local_wrapper` wraps it in. `None` when there's
+    as the agent set it. It's in what each `ConversationWorkspace.local_wrapper` wraps it in, with its own `id`,
+    `env` and root. `None` when there's
     nothing to change, or when a `ConversationWorkspace` supplies the workspace of a run continuing `messages`.
     Resolves links, so call it off the event loop.
     """
-    if _conversation_supplies(configured, messages) or (own := _promotable(configured, folder)) is None:
+    if _conversation_supplies(configured, messages) or (own := _promotable(configured, folder, run_level)) is None:
         return None
     set_up: AbstractCapability[DepsT] = own
     if own.authority == 'operator':
@@ -1048,6 +1065,8 @@ class Session(Generic[DepsT, OutputT]):
     ) -> None:
         self.delegations: DelegationTasks | None = None
         self.agent_folder: Path | None = None
+        self.linked_root: str | None = None
+        """The root of the agent's own workspace the last run set up, for the footer, which resolves no links."""
         """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to.
 
         Set, Pax adds no workspace of its own: the agent's runs use only the one it supplies.
@@ -1868,11 +1887,21 @@ class Session(Generic[DepsT, OutputT]):
         path_authority = session_paths if folder == Path(self.workspace) else await path_authority_in(folder)
         own = await to_thread.run_sync(
             partial(
-                agent_workspace, configured, folder, self._messages, authority=authority, path_authority=path_authority
+                agent_workspace,
+                configured,
+                folder,
+                self._messages,
+                run_level=self.plugins,
+                authority=authority,
+                path_authority=path_authority,
             )
         )
         if own is not None:
             capabilities.append(own)
+            inner = own
+            while isinstance(inner, WrapperCapability):
+                inner = inner.wrapped
+            self.linked_root = os.path.normpath(cast('LocalWorkspace[DepsT]', inner).working_dir)
         if self.agent_folder is not None:
             return False
         if (
