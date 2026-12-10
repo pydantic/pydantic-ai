@@ -5,6 +5,7 @@ from typing import get_args
 
 import anyio
 import pytest
+from rich.text import Text
 from termflow.ansi.utils import visible_length
 from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.textinput import TextInput, TextInputResult
@@ -64,10 +65,10 @@ async def test_page_down_hint_moves_one_page_without_jumping_to_latest(keyboard:
         frame = live.output._frame  # pyright: ignore[reportPrivateUsage]
         assert frame is not None
         assert f'{label} page down' in '\n'.join(frame.row_text(row) for row in range(frame.height))
-        before = live.output.view.window(width=80, height=5)
+        before = [Text.from_ansi(row).plain for row in live.output.view.window(width=80, height=5)]
         down = ControlHints(context='transcript', keyboard=keyboard).hint('page-down')
         live.feed(down.keys[0])
-        after = live.output.view.window(width=80, height=5)
+        after = [Text.from_ansi(row).plain for row in live.output.view.window(width=80, height=5)]
         assert after[-1] == f'line {int(before[-1].removeprefix("line ")) + live.output.page}'
         assert live.output.view.anchor is not None
         assert live.buffer.text == 'keep the draft'
