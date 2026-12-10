@@ -3353,8 +3353,17 @@ pairs. Do not put credentials here: values are stored as plaintext in SQLite.
 Use `await self.host.conversation.commit_messages(messages)` for between-turn history
 changes. It commits to storage before replacing the live history, and rejects
 changes while an operation is running. `replace_messages(...)` remains an
-in-memory compatibility API; it does not save by itself. `Transcript` implements
-`commit_messages` without disk IO for headless plugin tests.
+in-memory compatibility API; it does not save by itself.
+`await self.host.conversation.compact_history(focus=..., reason='manual', capabilities=())`
+runs core's `AbstractAgent.compact_history` with the session's agent, model, settings,
+and instructions, committing and persisting the result only when a capability compacts
+the history. `capabilities` is typed
+`AgentCapability[object]` (deps are contravariant), so pass a capability that does not
+depend on deps, such as an inline `NativeCompaction()`; a capability typed for the
+session's deps, such as one stored from `get_capabilities`, must be constructed so it
+infers as `object` here or it will not type-check. `Transcript` implements
+`commit_messages` and `compact_history` (against an isolated `Agent` on `model`)
+without disk IO for headless plugin tests.
 
 `host.conversation.step_store` is the configured Harness `StepStore`, or `None`
 for an in-memory host. The built-in `persistence` plugin binds
