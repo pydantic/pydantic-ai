@@ -1312,6 +1312,13 @@ asks `claude auth status --json` whether it worked. Pax implements no sign-in of
 never opens, reads, or copies anything in that folder: only Claude Code does.
 `claude-agent@PROFILE:claude-opus-5-5` then runs Claude Code on that account.
 
+Claude Code models (any `claude-agent` account) also expose **Inherit MCP servers** in the
+model's settings: it brings your Claude Code MCP servers and claude.ai connectors to the
+model. Type the servers' names as `claude mcp list` shows them, comma-separated, such as
+`claude.ai Slack, claude.ai Gmail`, or `true` for all of them. Name the ones you need: each
+tool adds tokens to every request. Your Claude Code `deny` and `ask` rules don't apply to
+their tools.
+
 The account appears in `/accounts` like any other. Removing it from `/accounts` only forgets
 it in Pax: Claude Code keeps the login in its folder, which the message
 names with the `claude auth logout` command that ends it. Each account must be your own, signed

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     )
 
     from pydantic_ai.models.anthropic import AnthropicModelSettings
+    from pydantic_ai.models.claude_agent import ClaudeAgentModelSettings
     from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 
 ULTRAFAST_CODEX_MODELS = frozenset(
@@ -139,6 +140,15 @@ class ModelSettingsForm(BaseModel):
     anthropic_interleaved_thinking: bool | None = Field(
         default=None, description='Let Claude 4 think between tool calls (adds the interleaved-thinking beta).'
     )
+    claude_agent_inherit_mcp_servers: bool | list[str] | None = Field(
+        default=None,
+        description=(
+            'Bring your Claude Code MCP servers and claude.ai connectors (such as `claude.ai Slack`) to the model. '
+            'Name the servers, comma-separated, as `claude mcp list` shows them: each tool adds tokens to every '
+            'request, so `true` for all of them is rarely worth it. Your Claude Code `deny` and `ask` rules '
+            'do not apply to their tools.'
+        ),
+    )
 
     glm_thinking: Literal['enabled', 'disabled'] | None = Field(
         default=None, description='GLM deep-thinking mode. Newer GLM models also decide this themselves.'
@@ -177,6 +187,18 @@ class ModelSettingsForm(BaseModel):
             url = urlsplit(value)
             if url.scheme not in ('http', 'https') or not url.netloc:
                 raise ValueError('must be an http:// or https:// URL, such as https://gateway.example/v1')
+        return value
+
+    @field_validator('claude_agent_inherit_mcp_servers', mode='before')
+    @classmethod
+    def server_names(cls, value: bool | str | list[str] | None) -> bool | list[str] | None:
+        """Take typed text as comma-separated names, and reject a blank one, which would inherit nothing."""
+        if isinstance(value, str):
+            value = value.split(',')
+        if isinstance(value, list):
+            value = [name.strip() for name in value]
+            if not value or '' in value:
+                raise ValueError('name each MCP server, or use true for all of them')
         return value
 
     @field_validator('custom_params')
@@ -220,6 +242,7 @@ class ModelSettingsForm(BaseModel):
             settings['cache'] = self.cache
         settings.update(self._openai_settings())
         settings.update(self._anthropic_settings())
+        settings.update(self._claude_agent_settings())
         body = self._glm_body()
         if self.custom_params:
             body.update(expand_params(pairs=self.custom_params))
@@ -260,6 +283,12 @@ class ModelSettingsForm(BaseModel):
         if betas:
             anthropic['extra_headers'] = {'anthropic-beta': ','.join(betas)}
         return anthropic
+
+    def _claude_agent_settings(self) -> 'ClaudeAgentModelSettings':
+        claude_agent: ClaudeAgentModelSettings = {}
+        if self.claude_agent_inherit_mcp_servers is not None:
+            claude_agent['claude_agent_inherit_mcp_servers'] = self.claude_agent_inherit_mcp_servers
+        return claude_agent
 
     def _anthropic_thinking(self) -> 'BetaThinkingConfigParam | None':
         """The `thinking` object, carrying the `display` and `block_binding` keys.

@@ -117,6 +117,8 @@ Claude Code runs those tools itself, as it would in a Claude Code session, and e
 
 Claude Code doesn't load your settings here, so the permission rules you set in them, such as `deny` and `ask`, don't apply: the model can call every tool of a server you bring, and each call runs without asking. Bring only servers whose every tool you'd let your agent call.
 
+In Pax, set **Inherit MCP servers** in a `claude-agent` model's settings (`/model settings`) to the servers' names, comma-separated, or `true`.
+
 Every one of a server's tools goes into each request, so bringing all of a large account's connectors can add tens of thousands of tokens; name the servers you need. The servers in a project's `.mcp.json` aren't brought, since Claude Code loads them only with the project's own settings, which could also run its hooks. When the model calls one of your agent's tools and one of Claude Code's in the same response, the result of Claude Code's comes at the start of the next response.
 
 ## Web search
