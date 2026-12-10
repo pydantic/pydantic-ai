@@ -20,14 +20,17 @@ from acp.experimental.negotiation import AgentProtocolRouter
 from acp.experimental.v2 import schema as v2_schema
 from inline_snapshot import snapshot
 
+from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.experimental.acp import ACPRouter
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, open_acp_router
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import SignInCancelled
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
@@ -295,7 +298,12 @@ def test_login_signs_in_and_exits(
     'answer, error',
     [
         pytest.param('', 'Sign-in cancelled.', id='picker-dismissed'),
-        pytest.param('GitHub Copilot sign-in cancelled.', 'GitHub Copilot sign-in cancelled.', id='prompt-cancelled'),
+        pytest.param(
+            SignInCancelled('GitHub Copilot sign-in cancelled.'),
+            'GitHub Copilot sign-in cancelled.',
+            id='prompt-cancelled',
+        ),
+        pytest.param(SignInCancelled('Sign-in stopped. Run /login to try again.'), 'Sign-in stopped.', id='reworded'),
     ],
 )
 def test_a_cancelled_login_exits_1(
@@ -310,6 +318,21 @@ def test_a_cancelled_login_exits_1(
     result = run_cli('acp', '--login')
     assert (result.returncode, result.stdout) == (1, '')
     assert error in result.stderr
+
+
+def test_a_plain_login_message_ending_in_cancelled_exits_0(run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exit status comes from `SignInCancelled`, not message wording."""
+
+    async def login_command(args: list[str], **kwargs: object) -> str:
+        return 'Signed in; previous session cancelled.'
+
+    monkeypatch.setattr(pax_login, 'login_command', login_command)
+    result = run_cli('acp', '--login')
+    assert (result.returncode, result.stdout.strip(), result.stderr) == (
+        0,
+        'Signed in; previous session cancelled.',
+        '',
+    )
 
 
 def test_a_login_pax_cannot_run_exits_1(run_cli: CliRunner) -> None:
@@ -890,7 +913,9 @@ async def test_open_acp_router_serves_v2_session_config_and_closes_adapters_on_e
     assert router_aclose_completed
 
 
-async def test_pax_acp_v2_rejects_unapproved_tools_without_opening_terminals(tmp_path: Path) -> None:
+async def test_pax_acp_v2_rejects_unapproved_tools_without_opening_terminals(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """`open_acp_router` handles v2 prompt receipts, permission rejections, and streams to idle without phantom terminals."""
     store = SettingsStore(tmp_path / 'config.db')
     client = V2WireClient(
@@ -911,7 +936,9 @@ async def test_pax_acp_v2_rejects_unapproved_tools_without_opening_terminals(tmp
             assert init.info.name == 'pax'
             assert init.auth_methods and init.auth_methods[0].method_id == TERMINAL_AUTH_ID
 
-            session = await conn.new_session(cwd=str(tmp_path))
+            session = await conn.new_session(
+                cwd=str(tmp_path), mcp_servers=[v2_schema.OtherMcpServer(type='custom-mcp')]
+            )
             receipt = await conn.prompt(
                 session_id=session.session_id,
                 prompt=[v2_schema.TextContentBlock(text='hello')],
@@ -923,7 +950,22 @@ async def test_pax_acp_v2_rejects_unapproved_tools_without_opening_terminals(tmp
     assert client.permission_requests
     assert any(isinstance(u, v2_schema.RunningSessionStateUpdate) for u in client.updates)
     assert client.texts()
+    assert 'The MCP servers the client offered are not connected: custom-mcp.' in capsys.readouterr().err
     # Rejected execute calls must never open a phantom terminal or stream denial text as terminal output.
     assert not any(
         isinstance(u, (v2_schema.SessionTerminalUpdate, v2_schema.SessionTerminalOutputChunk)) for u in client.updates
     )
+
+
+async def test_a_client_without_capabilities_gets_no_terminal_auth() -> None:
+    """The SDK passes defaults rather than `None` over the wire, so both adapters are initialized directly."""
+    v1_response = await pax_acp.PaxACPAgent(Agent(TestModel())).initialize(
+        protocol_version=acp.PROTOCOL_VERSION, client_capabilities=None
+    )
+    assert not v1_response.auth_methods
+    v2_response = await pax_acp.PaxACPv2Agent(Agent(TestModel())).initialize(
+        protocol_version=2,
+        info=v2_schema.Implementation(name='delta', version='1.0.0'),
+        capabilities=None,
+    )
+    assert not v2_response.auth_methods

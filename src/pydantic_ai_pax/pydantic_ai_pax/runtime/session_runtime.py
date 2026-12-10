@@ -162,7 +162,6 @@ from pydantic_ai_pax.ui.menus.theme_picker import theme_command
 from pydantic_ai_pax.ui.menus.update_menu import update_menu
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.input_history import input_history
-from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptRewind
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
@@ -804,12 +803,22 @@ def create_shell(
         interrupts=Interrupts(signals=signals),
         screen=screen,
         sessions=sessions,
-        speculation=Speculation(context=context, console=console, repl_states=session.repl_states),
+        speculation=Speculation(
+            context=context,
+            console=console,
+            repl_states=session.repl_states,
+            session_id=lambda: session.summary.id,
+        ),
         session_settings=session_settings,
         spinners=spinners,
         updates=updates,
     )
-    footer.on_switch = shell.plan_mode.reset
+
+    async def on_conversation_switch() -> None:
+        shell.plan_mode.reset()
+        await shell.speculation.close()
+
+    footer.on_switch = on_conversation_switch
 
     async def on_delete(event: ConversationDeleted) -> None:
         await shell.plan_mode.clear_conversation(event.conversation_id)
@@ -954,6 +963,10 @@ def _preview(text: str) -> str:
     return line if len(line) <= _PREVIEW_CHARS else f'{line[: _PREVIEW_CHARS - 3]}...'
 
 
+async def _no_switch() -> None:
+    """Default no-op conversation-switch hook before `create_shell` binds session cleanup."""
+
+
 @dataclass(kw_only=True)
 class _ConversationFooter:
     """Tells plugins about a conversation change, starting the footer afresh when the ID changed."""
@@ -963,13 +976,13 @@ class _ConversationFooter:
     shown: str
     history: Callable[[], Sequence[ModelMessage]]
     refresh_cost: Callable[[], None] = lambda: None
-    on_switch: Callable[[], None] = lambda: None
+    on_switch: Callable[[], Awaitable[None]] = _no_switch
 
     async def changed(self, event: ConversationChanged) -> None:
         # The footer belongs to one conversation: any switch, by command or plugin, starts it afresh.
         if event.conversation_id != self.shown:
             self.shown = event.conversation_id
-            self.on_switch()
+            await self.on_switch()
             self.status.clear_conversation()
             self.status.restore_text_age(self.history(), keep_live=False)
             self.refresh_cost()
@@ -1183,9 +1196,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         try:
             try:
                 try:
-                    await self.session.save_unsaved_turn()
+                    try:
+                        await self.session.save_unsaved_turn()
+                    finally:
+                        await self.session.close_models()
                 finally:
-                    await self.session.close_models()
+                    await self.speculation.close()
             finally:
                 await self.loader.close(reason)
         finally:
@@ -1435,7 +1451,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Capture only after an explicit action; the editor remains the sole input reader."""
         if self.editor is None:
             raise ValueError('Key testing needs the terminal composer.')
-        self.editor.key_test = KeyTest()
+        self.editor.calibration.start()
 
     async def input_command(self, args: list[str]) -> str:
         """Open setup, or explicitly start safe key capture after the command releases the screen."""
@@ -1492,6 +1508,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             raise ValueError("Usage: /monty CODE runs your own cell in Monty, this session's run_code sandbox.")
         if not (self.speculation.enabled or self.context.settings.code_mode):
             raise ValueError('Code mode is off, so there is no Monty sandbox. Turn it on with /set run.code_mode true.')
+        if self.context.settings.code_mode_backend == 'ipython':
+            raise ValueError(
+                'Code mode is using the IPython backend, so there is no Monty sandbox. '
+                'Switch back with /set run.code_mode_backend monty.'
+            )
         if self.session.repl_states is None:
             raise ValueError('This Pax saves no sessions, so no Monty state outlives a run.')
         self.session.plugins = self.run_plugins()
@@ -1841,9 +1862,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.status.status_segments = tuple(self.loader.status_segments())
 
     def _live_segment(self) -> str:
-        """How many sessions are live in this Pax, shown in the terminal once the browser opened others."""
-        live = len(self.process.live.listing())
-        return f'{live} live' if self.terminal is not None and live > 1 else ''
+        """How many sessions are live in this Pax, and how many other ones wait on the user."""
+        sessions = self.process.live.listing()
+        if self.terminal is None or len(sessions) <= 1:
+            return ''
+        waiting = sum(session.id != self.live_session.id and session.waiting_for is not None for session in sessions)
+        return f'{len(sessions)} live · {waiting} waiting' if waiting else f'{len(sessions)} live'
 
     async def _rewind(self) -> None:
         assert self.editor is not None
@@ -2266,12 +2290,10 @@ async def _prompt_with_steering(
     session: Session[DepsT, OutputT],
     text: str | None,
     images: Sequence[BinaryContent],
-    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None,
+    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     echo: Callable[[str], Awaitable[None]],
 ) -> AgentRunResult[OutputT]:
     """Own feedback alongside the prompt, draining accepted messages at normal EOF."""
-    if steering is None:
-        return await session.prompt(text, images=images)
     send, receive = steering
 
     async def consume() -> None:
@@ -2357,9 +2379,9 @@ async def _run_prompt(
     renderers: Sequence[Renderer],
     screen: Screen,
     spinner: Callable[[], Spinner],
+    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     images: Sequence[BinaryContent] = (),
     tasks: Tasks | None = None,
-    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None = None,
 ) -> TurnEnd:
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
     renderer = _stream_renderer(

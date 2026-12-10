@@ -33,11 +33,14 @@ Pax is batteries included, and most of what it ships is the Harness's
   rough edges of real tool use
 
 Pax adds what a terminal session needs around that: the TUI and its plugins, sessions you can resume, and
-model and account switching. Two things it does not do by default are worth knowing. **Pax runs the agent's
-actions without asking you first**; [`Permissions`](permissions.md) is the capability that adds an
-approval step when you compose an agent yourself. And Pax works in the directory you started it in until
-you run [`/workspace`](#sandboxes), which starts a conversation somewhere isolated instead: a micro-VM
-on your own machine with [smol](smol-sandbox.md), or a cloud sandbox with [Modal](modal-sandbox.md).
+model and account switching. Two defaults are worth knowing. **Pax runs in `/permissions auto` by default**
+(backed by harness [`Permissions`](permissions.md)): file edits and most commands run without asking, while
+commands that delete, push, rewrite history, use `sudo`, reach the network, or install packages, and changes
+to Pax's own settings, ask first (a convenience rather than a sandbox; `/permissions read-only` asks before
+every file write and command, and `/permissions full` runs everything without asking). And Pax works in the
+directory you started it in until you run [`/workspace`](#sandboxes), which starts a conversation somewhere
+isolated instead: a micro-VM on your own machine with [smol](smol-sandbox.md), or a cloud sandbox with
+[Modal](modal-sandbox.md).
 
 
 Everything in Pax is a plugin, the coding agent included, so you can add tools,
@@ -69,8 +72,11 @@ loads that agent on its own without Pax's plugins, unless you name some with `-x
   rewind it to an earlier prompt. `pax --resume-claude` and `pax --resume-codex` continue a
   Claude Code or Codex session, tool calls and sub-agents included, on any model.
 
-Pax runs commands and edits files as you, with no sandbox and no approval step. Run it in a
-project you trust, or put it in a [sandbox](#sandboxes).
+Pax runs commands and edits files as you, outside any sandbox: by default,
+[`/permissions auto`](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions)
+asks before commands that delete, push, rewrite history, use `sudo`, reach the network, or install
+packages, and before changes to Pax's own settings, a convenience rather than a sandbox. Run it in a
+project you trust, or in a [sandbox](#sandboxes).
 
 ## Pydantic AI, the harness SDK, `Coder`, and Pax
 
@@ -215,7 +221,8 @@ These are on from the start:
 Turn on more when you need them, such as `planning` (a todo list the model keeps for the
 conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
 `web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
-and `browser` (a headless Chromium the model drives; it needs the `playwright` extra).
+`browser` (a headless Chromium the model drives; it needs the `playwright` extra),
+and `macroscope` (local Macroscope code review with `/review`).
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 
@@ -289,6 +296,10 @@ before the model has finished writing.
 Press <kbd>Ctrl</kbd>+<kbd>X</kbd> <kbd>Ctrl</kbd>+<kbd>S</kbd> to turn on speculative execution as well. Pax then starts file
 reads and searches the moment their line appears. A row above the status line counts how
 many early starts paid off, and the time they saved.
+
+Install Pax with the `ipython` extra and run `/set run.code_mode_backend ipython` to use a
+persistent local IPython kernel instead of the Monty sandbox. It runs Python on your machine with
+your own permissions, not in a sandbox, so it requires `/permissions full`.
 
 ![A run_code call reading files, with the Speculative Execution row showing hits](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/code-mode.png)
 
@@ -441,6 +452,12 @@ settings first, such as reasoning effort or thinking.
 Each model keeps its own settings. Change them later with `/model settings`, or use the
 shortcuts: `/effort high` sets reasoning effort, and `/fast` picks the speed of Codex
 models, ultrafast by default on the models that offer it.
+
+Pax also includes `orcarouter`, `refuseless`, `synthetic` (synthetic.new), and
+`deepinfra`. Use `/login PROVIDER` for an API key, then `/model PROVIDER:MODEL_ID`,
+or set the service's `PROVIDER_API_KEY` environment variable. See the
+[hosted provider reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#orcarouter-refuseless-synthetic-and-deepinfra)
+for endpoints, named accounts, and per-model overrides.
 
 ### Sign in: `/login` and `/accounts`
 
