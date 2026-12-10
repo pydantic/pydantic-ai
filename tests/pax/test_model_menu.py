@@ -214,6 +214,21 @@ def test_settings_shortcut_does_not_consume_search(
         next(keys)
 
 
+@pytest.mark.parametrize('shortcut', [Key.TAB, 'ctrl-s'])
+def test_settings_shortcut_leaves_custom_model_row_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shortcut: str
+) -> None:
+    context, _ = make_context(tmp_path)
+    menu = ModelMenu(context)
+    keys = iter(['home', shortcut, Key.ESCAPE])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
+    widget = menu.build()
+    assert widget.run().cancelled
+    assert widget.highlighted is not None and widget.highlighted.label == 'Custom model...'
+    with pytest.raises(StopIteration):
+        next(keys)
+
+
 async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
     context, applied = make_context(tmp_path)
     menu = ModelMenu(context)
