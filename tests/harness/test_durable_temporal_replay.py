@@ -38,14 +38,12 @@ from ._durable_cases import (
     counting_requests,
     installed,
     journal_breaks,
-    observe_run,
     scenario_agent,
     scenario_breaks,
 )
 
 pytest.importorskip('temporalio')
 
-from temporalio import workflow
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
@@ -58,6 +56,8 @@ from ._temporal_cases import (
     TASK_QUEUE,
     CaseWorkflow,
     ReplayedCaseWorkflow,
+    ReplayedScenarioWorkflow,
+    ScenarioWorkflow,
     build_case_agent,
     temporal_durability,
 )
@@ -67,28 +67,6 @@ pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-tempor
 
 _BUILD_ERRORS: dict[str, str] = {}
 """The refusal each case's agent raised when it was built, which the case's `refused` cell must name."""
-
-
-@workflow.defn(failure_exception_types=[Exception])
-class ScenarioWorkflow:
-    """Runs the agent of the scenario it's given, and returns what the run observed."""
-
-    @workflow.run
-    async def run(self, scenario: str) -> list[str]:
-        return await observe_run(AGENTS[scenario])
-
-
-@workflow.defn(name='ScenarioWorkflow')
-class ReplayedScenarioWorkflow:
-    """`ScenarioWorkflow` for a `Replayer`, without its `failure_exception_types`, as `ReplayedCaseWorkflow` is.
-
-    A `Replayer` (temporalio 1.31) hangs on a workflow that lists `Exception` as a failure type when the code raises
-    where the replayed history goes on, and reports the nondeterminism error on one that doesn't.
-    """
-
-    @workflow.run
-    async def run(self, scenario: str) -> list[str]:
-        return await observe_run(AGENTS[scenario])
 
 
 @dataclass
