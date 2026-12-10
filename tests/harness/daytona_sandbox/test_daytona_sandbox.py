@@ -446,8 +446,24 @@ async def test_a_retried_ensure_reuses_the_sandbox_a_crashed_attempt_created(fak
     assert len(durability.tokens) == 1
 
 
+@pytest.mark.parametrize('state', [daytona.SandboxState.STARTED, daytona.SandboxState.STARTING])
+async def test_a_retry_waits_for_a_sandbox_that_is_started_or_starting(
+    fake_daytona: FakeDaytona, state: daytona.SandboxState
+) -> None:
+    agent = _durable_agent(TokenDrawingDurability())
+    await _crash_after_create(fake_daytona, agent)
+    [sandbox] = fake_daytona.sandboxes
+    # A slow create leaves the sandbox starting after the SDK stopped waiting for it.
+    sandbox.state = state
+
+    assert await _retry(agent) == WorkspaceRef(provider='daytona', id=sandbox.id)
+    assert fake_daytona.sandboxes == [sandbox]
+    assert sandbox.start_calls == []
+    assert sandbox.state == daytona.SandboxState.STARTED
+
+
 @pytest.mark.parametrize(
-    'state', [daytona.SandboxState.STOPPED, daytona.SandboxState.ARCHIVED, daytona.SandboxState.STOPPING]
+    'state', [daytona.SandboxState.STOPPED, daytona.SandboxState.ARCHIVED, daytona.SandboxState.PAUSED]
 )
 async def test_a_retry_starts_the_sandbox_daytona_stopped_since_the_crash(
     fake_daytona: FakeDaytona, state: daytona.SandboxState
@@ -455,7 +471,7 @@ async def test_a_retry_starts_the_sandbox_daytona_stopped_since_the_crash(
     agent = _durable_agent(TokenDrawingDurability())
     await _crash_after_create(fake_daytona, agent)
     [sandbox] = fake_daytona.sandboxes
-    # A retry can come long after the crash, once Daytona stopped the idle sandbox, or while it stops it.
+    # A retry can come long after the crash, once Daytona stopped the idle sandbox.
     sandbox.state = state
 
     assert await _retry(agent) == WorkspaceRef(provider='daytona', id=sandbox.id)
@@ -463,6 +479,26 @@ async def test_a_retry_starts_the_sandbox_daytona_stopped_since_the_crash(
     # Started once, with the backend's lifecycle timeout.
     assert sandbox.start_calls == [60.0]
     assert sandbox.state == daytona.SandboxState.STARTED
+
+
+@pytest.mark.parametrize('state', [daytona.SandboxState.STOPPING, daytona.SandboxState.ARCHIVING])
+async def test_a_retry_while_the_sandbox_changes_state_is_retried_once_it_settles(
+    fake_daytona: FakeDaytona, state: daytona.SandboxState
+) -> None:
+    agent = _durable_agent(TokenDrawingDurability())
+    await _crash_after_create(fake_daytona, agent)
+    [sandbox] = fake_daytona.sandboxes
+    sandbox.state = state
+
+    # Daytona refuses a start mid-transition; the error isn't a `WorkspaceError`, so the engine retries.
+    with pytest.raises(TimeoutError, match='is still changing state'):
+        await _retry(agent)
+    assert sandbox.start_calls == []
+
+    sandbox.state = daytona.SandboxState.STOPPED
+    assert await _retry(agent) == WorkspaceRef(provider='daytona', id=sandbox.id)
+    assert fake_daytona.sandboxes == [sandbox]
+    assert sandbox.start_calls == [60.0]
 
 
 async def test_a_retry_creates_a_new_sandbox_when_the_crashed_one_is_being_deleted(fake_daytona: FakeDaytona) -> None:

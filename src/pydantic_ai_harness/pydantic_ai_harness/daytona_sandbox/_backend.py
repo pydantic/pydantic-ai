@@ -158,6 +158,19 @@ def _in_deleted_state(sandbox: AsyncSandbox) -> bool:
     return sandbox.state in (daytona.SandboxState.DESTROYING, daytona.SandboxState.DESTROYED)
 
 
+_CHANGING_STATES = frozenset(
+    {
+        daytona.SandboxState.STOPPING,
+        daytona.SandboxState.ARCHIVING,
+        daytona.SandboxState.PAUSING,
+        daytona.SandboxState.RESIZING,
+        daytona.SandboxState.SNAPSHOTTING,
+        daytona.SandboxState.FORKING,
+    }
+)
+"""States a sandbox passes through on its way somewhere other than started, in which Daytona refuses to start it."""
+
+
 def _in_idle_state(sandbox: AsyncSandbox) -> bool:
     """Whether Daytona stopped, archived or paused `sandbox` while idle; starting it brings it back."""
     return sandbox.state in (daytona.SandboxState.STOPPED, daytona.SandboxState.ARCHIVED, daytona.SandboxState.PAUSED)
@@ -649,11 +662,22 @@ class DaytonaSandboxBackend(
 
     async def _resume(self, sandbox: AsyncSandbox) -> AsyncSandbox:
         """Bring a sandbox an earlier create made to the started state."""
-        if sandbox.state != daytona.SandboxState.STARTED:
-            async with _mapped_errors('Could not start Daytona sandbox'):
-                # Started as attaching does, whatever its state: the SDK's `create` stops waiting for a slow
-                # start, and a retry can come long after, once Daytona stopped the idle sandbox or is stopping it.
+        state = sandbox.state
+        if state == daytona.SandboxState.STARTED:
+            return sandbox
+        if state in _CHANGING_STATES:
+            # Daytona refuses to start a sandbox mid-transition. Not mapped to a `WorkspaceError`, so a
+            # durable engine retries the `ensure` once the transition is over.
+            raise TimeoutError(
+                f'The Daytona sandbox {sandbox.id!r} is still changing state ({state}); retry once it has settled.'
+            )
+        async with _mapped_errors('Could not start Daytona sandbox'):
+            if _in_idle_state(sandbox):
+                # A retry can come long after the attempt that created it, once Daytona stopped it while idle.
                 await sandbox.start(timeout=_LIFECYCLE_TIMEOUT)
+            else:
+                # Still on its way to started: the SDK's `create` stops waiting for a slow start.
+                await sandbox.wait_for_sandbox_start(timeout=_LIFECYCLE_TIMEOUT)
         return sandbox
 
     async def _attach(self, client: AsyncDaytona, sandbox_id: str) -> AsyncSandbox:

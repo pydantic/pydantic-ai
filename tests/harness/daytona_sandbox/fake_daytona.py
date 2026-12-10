@@ -584,6 +584,9 @@ class FakeSandbox:
 
     async def start(self, timeout: float | None = 60) -> None:
         self.start_calls.append(timeout)
+        if self.state in (SandboxState.STARTING, SandboxState.STOPPING, SandboxState.ARCHIVING):
+            # Like the API, which refuses a start while a state change is in progress.
+            raise DaytonaBadRequestError('State change in progress', status_code=400)
         self.state = SandboxState.STARTED
 
     async def wait_for_sandbox_start(self, timeout: float | None = 60) -> None:
