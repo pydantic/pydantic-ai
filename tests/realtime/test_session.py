@@ -8947,7 +8947,7 @@ async def test_text_that_looks_like_a_frame_gets_a_note_and_the_announcement_ahe
 @pytest.mark.parametrize('setting', ['never', 'always'])
 async def test_a_session_that_is_not_announced_when_needed_still_notes_lookalikes(setting: str) -> None:
     conn = FakeRealtimeConnection([ResponseDone()])
-    agent: Agent[None, str] = Agent()
+    agent: Agent[None, str] = Agent(instructions='Be brief.')
     model = FakeRealtimeModel(conn, settings={'framing_announcement': setting})  # pyright: ignore[reportArgumentType]
 
     async with agent.realtime(model).session() as session:
@@ -8984,6 +8984,25 @@ async def test_framing_announcement_always_opens_the_instructions_and_is_not_rep
     assert model.last_instructions == f'{announcement}\n\nBe brief.'
     assert [type(item) for item in conn.sent] == [NoteContext, str]
     assert all(announcement not in str(item) for item in conn.sent)
+
+
+async def test_framing_announcement_always_without_instructions_opens_with_none_and_announces_ahead() -> None:
+    """An announcement alone would replace a prompt the provider holds, so it goes ahead of the first note instead."""
+    conn = FakeRealtimeConnection([ResponseDone()])
+    agent: Agent[None, str] = Agent()
+    model = FakeRealtimeModel(conn, settings={'framing_announcement': 'always'})
+    announcement = lookalike_note_announcement(system_role=True)
+
+    async with agent.realtime(model).session() as session:
+        await session.send(LOOKALIKE)
+        _ = [event async for event in session]
+
+    assert model.last_instructions == ''
+    assert conn.sent == [
+        NoteContext(f'<system>{announcement}</system>', system_prompt=announcement),
+        NoteContext(f'<system>{_note(system_role=True)}</system>', system_prompt=_note(system_role=True)),
+        LOOKALIKE,
+    ]
 
 
 async def test_framing_announcement_when_needed_leaves_the_instructions_alone() -> None:

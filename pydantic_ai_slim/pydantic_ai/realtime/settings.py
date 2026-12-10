@@ -119,7 +119,9 @@ class RealtimeModelSettings(TypedDict, total=False):
 
     - `'when_needed'` (the default): sent once, as a system-voice message, just before the first note or frame goes out
       (see [Notes on lookalike text](../realtime/turns.md#notes-on-lookalike-text)).
-    - `'always'`: part of the instructions the session opens with, so it is there from the start.
+    - `'always'`: part of the instructions the session opens with, so it is there from the start. A session opened
+      with no instructions keeps opening with none, so a prompt the provider holds isn't replaced, and gets it as for
+      `'when_needed'`.
     - `'never'`: not sent. The notes still go out.
     """
 

@@ -896,8 +896,10 @@ class RealtimeSession:
         self._model_request_parameters = model_request_parameters
         self._model_settings = model_settings
         # Whether the model has been told what lookalike notes mean (see `_announcement`): `'always'` puts it in the
-        # instructions the agent opens the connection with, and `'when_needed'` sends it with the first note or frame.
+        # instructions the agent opens the connection with, if it has any, and otherwise it's sent with the first note
+        # or frame.
         self._framing_announcement = (model_settings or {}).get('framing_announcement', 'when_needed')
+        self._announced_at_connect = _announced_at_connect
         self._announced = _announced_at_connect
         # The function tools the model can call: the ones the connection opened with, then each revealed since (see
         # `_reveal_tools`). Only grows, and only by a reveal: the tools of each turn otherwise change only locally.
@@ -2099,9 +2101,10 @@ class RealtimeSession:
         """The announcement of what lookalike notes mean, if the model hasn't had it and the setting allows it.
 
         `framing_announcement='always'` is in the instructions the agent opens the connection with, and `'never'` sends
-        none; `'when_needed'` (the default) sends it here once, as a system-voice message, just ahead of the first note
-        or frame, since a session can't rewrite its instructions. A reconnect that starts a fresh conversation takes it
-        back (see `_handle_reconnected`), so the next one carries it again.
+        none; `'when_needed'` (the default), and `'always'` for a session opened with no instructions, send it here
+        once, as a system-voice message, just ahead of the first note or frame, since a session can't rewrite its
+        instructions. A reconnect that starts a fresh conversation takes it back (see `_handle_reconnected`), so the
+        next one carries it again.
         """
         if self._announced or self._framing_announcement == 'never':
             return None
@@ -2835,10 +2838,10 @@ class RealtimeSession:
         if event.state_restored and self._connection.reconnect_restores_in_flight_state:
             return [event]
         # The fresh conversation holds what came before only as replayed text, which a barge-in can't truncate, and
-        # not the announcement of what lookalike notes mean, so the next note carries it again.
+        # the announcement of what lookalike notes mean only if the instructions it opens with carry it, so otherwise
+        # the next note carries it again.
         self._connection_audio_start_bytes = self._emitted_audio_bytes
-        if self._framing_announcement == 'when_needed':
-            self._announced = False
+        self._announced = self._announced_at_connect
         # The response the provider was cancelling on speech onset went with the old connection, so interrupting
         # whatever comes next is the client's job again.
         self._server_cancelled_the_response_on_speech = False

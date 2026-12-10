@@ -5119,18 +5119,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 resolved.model_settings, resolved.model_request_parameters
             )
 
-            # With `framing_announcement='always'`, the announcement of what lookalike notes mean opens the
-            # instructions, as it does a standard run's. Only the connection is opened with it: the session's own
-            # instruction changes are folded onto the instructions as resolved.
-            announce_at_connect = (session_settings or {}).get('framing_announcement') == 'always'
-            connect_parameters = (
-                models._with_announcement_instruction(  # pyright: ignore[reportPrivateUsage]
-                    resolved.model_request_parameters,
-                    system_role=resolved.model_profile.get('supports_system_messages', False),
-                )
-                if announce_at_connect
-                else resolved.model_request_parameters
-            )
+            connect_parameters, announce_at_connect = _realtime_connect_parameters(resolved, session_settings)
             connection_manager = (
                 resolved.model.connect(
                     messages=resolved.request_messages,
@@ -5685,6 +5674,27 @@ def _carrying_conversation(build: Callable[[], Conversation]) -> Generator[None]
         raise
     finally:
         end_captured_run(build)
+
+
+def _realtime_connect_parameters(
+    resolved: _RealtimeSessionResolution[Any], session_settings: RealtimeModelSettings | None
+) -> tuple[models.ModelRequestParameters, bool]:
+    """The parameters a realtime session's connection opens with, and whether they carry the framing announcement.
+
+    With `framing_announcement='always'`, the announcement of what lookalike notes mean opens the instructions, as it
+    does a standard run's. Only the connection is opened with it: the session's own instruction changes are folded onto
+    the instructions as resolved. A session with no instructions keeps opening with none, so a prompt the provider
+    holds (an ElevenLabs agent's) isn't replaced by the announcement alone; the session sends it ahead of the first note
+    instead.
+    """
+    framing_announcement = (session_settings or {}).get('framing_announcement')
+    if framing_announcement != 'always' or resolved.session_instructions is None:
+        return resolved.model_request_parameters, False
+    parameters = models._with_announcement_instruction(  # pyright: ignore[reportPrivateUsage]
+        resolved.model_request_parameters,
+        system_role=resolved.model_profile.get('supports_system_messages', False),
+    )
+    return parameters, True
 
 
 def _merge_metadata(base: dict[str, object] | None, additional: dict[str, object] | None) -> dict[str, object] | None:
