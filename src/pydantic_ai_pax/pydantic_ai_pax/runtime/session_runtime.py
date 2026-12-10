@@ -964,6 +964,10 @@ def _preview(text: str) -> str:
     return line if len(line) <= _PREVIEW_CHARS else f'{line[: _PREVIEW_CHARS - 3]}...'
 
 
+async def _no_switch() -> None:
+    """Default no-op conversation-switch hook before `create_shell` binds session cleanup."""
+
+
 @dataclass(kw_only=True)
 class _ConversationFooter:
     """Tells plugins about a conversation change, starting the footer afresh when the ID changed."""
@@ -973,7 +977,7 @@ class _ConversationFooter:
     shown: str
     history: Callable[[], Sequence[ModelMessage]]
     refresh_cost: Callable[[], None] = lambda: None
-    on_switch: Callable[[], Awaitable[None]] = field(init=False)
+    on_switch: Callable[[], Awaitable[None]] = _no_switch
 
     async def changed(self, event: ConversationChanged) -> None:
         # The footer belongs to one conversation: any switch, by command or plugin, starts it afresh.

@@ -11,10 +11,10 @@ The kernel runs full CPython on this machine without tool permission checks, so 
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, TypeGuard
+from typing import Any
 
 from pydantic_ai import RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DynamicCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
@@ -25,7 +25,14 @@ from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.code_mode import FOLD_INTO_CODE_MODE
 from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode, IPythonCodeModeToolset, IPythonKernel
 from pydantic_ai_harness.permissions import PermissionMode, Permissions
-from pydantic_ai_pax.runtime.speculative_mode import FOLDED_CODE_TOOLS, ShowSandboxCalls, sandboxed_tool
+from pydantic_ai_pax.runtime.speculative_mode import (
+    FOLDED_CODE_TOOLS,
+    HOST_GUARDED_TOOLS,
+    ShowSandboxCalls,
+    capability_leaves,
+    guarded_tools,
+    sandboxed_tool,
+)
 
 IPYTHON_GUIDANCE = """\
 Code mode is on with the IPython backend. Use `write_file` and `edit_file` as
@@ -95,21 +102,28 @@ def _is_bubblewrapped(workspace: Workspace) -> bool:
     return any(issubclass(layer, BubblewrapWorkspace) for layer in workspace_layers(workspace))
 
 
-def _is_capability(capability: AgentCapability[AgentDepsT]) -> TypeGuard[AbstractCapability[AgentDepsT]]:
-    return isinstance(capability, AbstractCapability)
-
-
-def _bound_permissions(
+def _inspect_capabilities(
     granted: Sequence[AgentCapability[AgentDepsT]] | None,
-) -> tuple[Permissions[AgentDepsT], ...]:
-    """Every `Permissions` capability statically visible in `granted`."""
-    if granted is None:
-        return ()
-    leaves: list[AbstractCapability[AgentDepsT]] = []
-    for capability in granted:
-        if _is_capability(capability):
-            capability.apply(leaves.append)
-    return tuple(leaf for leaf in leaves if isinstance(leaf, Permissions))
+) -> tuple[tuple[Permissions[AgentDepsT], ...], str | None]:
+    """Static `Permissions` in `granted`, plus a refusal reason when `granted` cannot be audited safely."""
+    leaves = capability_leaves(granted)
+    if leaves is None or any(isinstance(leaf, DynamicCapability) for leaf in leaves):
+        return (
+            (),
+            'IPython code mode (`run.code_mode_backend = "ipython"`) runs full CPython on this machine '
+            'and cannot be used when the agent has hidden or dynamic capabilities that may enforce permissions '
+            'or tool guards at run time. Switch back with `/set run.code_mode_backend monty` or turn off '
+            'code mode with `/set run.code_mode false`.',
+        )
+    if guarded_tools(leaves, HOST_GUARDED_TOOLS):
+        return (
+            (),
+            'IPython code mode (`run.code_mode_backend = "ipython"`) runs full CPython on this machine and '
+            'cannot be used alongside tool guardrails, judges, or hooks on file or shell tools that kernel '
+            'code could bypass. Switch back with `/set run.code_mode_backend monty` or turn off code mode '
+            'with `/set run.code_mode false`.',
+        )
+    return tuple(leaf for leaf in leaves if isinstance(leaf, Permissions)), None
 
 
 def _refuse_permissions(mode: PermissionMode) -> None:
@@ -211,10 +225,13 @@ class _SessionIPythonToolset(WrapperToolset[AgentDepsT]):
     session_kernel: SessionIPythonKernel | None = None
     permissions: Sequence[Permissions[AgentDepsT]] = ()
     permission_mode: Callable[[], PermissionMode] | None = None
+    refusal: str | None = None
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         toolset = self.wrapped
         assert isinstance(toolset, IPythonCodeModeToolset)
+        if self.refusal is not None:
+            raise UserError(self.refusal)
         if _is_bubblewrapped(ctx.workspace):
             raise UserError(
                 'IPython code mode (`run.code_mode_backend = "ipython"`) runs full CPython on the host '
@@ -255,6 +272,7 @@ class WorkspaceIPythonCodeMode(IPythonCodeMode[AgentDepsT]):
     session_kernel: SessionIPythonKernel | None = None
     permissions: Sequence[Permissions[AgentDepsT]] = ()
     permission_mode: Callable[[], PermissionMode] | None = None
+    refusal: str | None = None
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         ipython = super().get_wrapper_toolset(toolset)
@@ -264,6 +282,7 @@ class WorkspaceIPythonCodeMode(IPythonCodeMode[AgentDepsT]):
             session_kernel=self.session_kernel,
             permissions=self.permissions,
             permission_mode=self.permission_mode,
+            refusal=self.refusal,
         )
 
 
@@ -298,18 +317,20 @@ class IPythonExecution(AbstractCapability[AgentDepsT]):
 
 
 def ipython_capabilities(
-    granted: Sequence[AgentCapability[AgentDepsT]] | None = None,
+    granted: Sequence[AgentCapability[AgentDepsT]] | None = (),
     *,
     session_kernel: SessionIPythonKernel | None = None,
     permission_mode: Callable[[], PermissionMode] | None = None,
 ) -> list[AbstractCapability[AgentDepsT]]:
     """Fold pax tools into `IPythonCodeMode`'s `run_code` with nested call display."""
+    permissions, refusal = _inspect_capabilities(granted)
     return [
         WorkspaceIPythonCodeMode(
             tools=sandboxed_tool,
             session_kernel=session_kernel,
-            permissions=_bound_permissions(granted),
+            permissions=permissions,
             permission_mode=permission_mode,
+            refusal=refusal,
         ),
         IPythonExecution(session_kernel=session_kernel),
         ShowSandboxCalls(),

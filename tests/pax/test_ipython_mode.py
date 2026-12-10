@@ -14,7 +14,7 @@ from pydantic import TypeAdapter
 from rich.console import Console
 
 from pydantic_ai import Agent, AgentRunResultEvent, RunContext, Tool
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Hooks, LocalWorkspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -31,6 +31,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.guardrails import ToolGuardrail
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings, resolve_settings
@@ -692,28 +693,71 @@ class TestIPythonCodeModeBehavior:
         await session_kernel.close()
         await session_kernel.close()  # Idempotent when no kernel is open.
 
-        # Standalone `ipython_capabilities()` without a workspace uses per-run guidance and starts no kernel unless called.
-        def dynamic_permissions(ctx: RunContext[None]) -> Permissions[None]:
-            return Permissions[None]('full')  # pragma: no cover
+        # Standalone `ipython_capabilities()` with no hidden/dynamic capabilities runs with per-run guidance
+        # and excludes Monty-only capabilities (`EagerTiming` / `SpeculativeExecution`).
+        standalone_bundle = ipython_capabilities([Permissions[None]('full')])
+        assert len(standalone_bundle) == 3
+        assert isinstance(standalone_bundle[0], WorkspaceIPythonCodeMode)
+        assert isinstance(standalone_bundle[1], IPythonExecution)
+        assert isinstance(standalone_bundle[2], ShowSandboxCalls)
+        assert standalone_bundle[0] == WorkspaceIPythonCodeMode(
+            tools=sandboxed_tool, permissions=(Permissions[None]('full'),)
+        )
+        assert standalone_bundle[0].refusal is None
 
+        script = _ScriptedRunner({'no-code': []})
+        agent = Agent(script.model(), deps_type=type(None), capabilities=standalone_bundle)
+        await agent.run('no-code')
+        assert 'within this run' in script.instructions[0]
+        assert script.tool_names == [['run_code']]
+
+    async def test_hidden_dynamic_and_guarded_capabilities_refuse_ipython_backend(self, tmp_path: Path) -> None:
+        def dynamic_permissions(ctx: RunContext[None]) -> Permissions[None]:
+            return Permissions[None]('read-only')  # pragma: no cover
+
+        for granted in (
+            None,
+            [dynamic_permissions],
+            [DynamicCapability(dynamic_permissions)],
+        ):
+            bundle = ipython_capabilities(granted)
+            assert isinstance(bundle[0], WorkspaceIPythonCodeMode)
+            assert bundle[0].refusal is not None
+            agent = Agent(_ScriptedRunner({'go': ['1 + 1']}).model(), deps_type=type(None), capabilities=bundle)
+            with pytest.raises(UserError, match='hidden or dynamic capabilities'):
+                await agent.run('go')
+
+        for guarded in (
+            ToolGuardrail[None](tools=('shell',), hidden=('shell',)),
+            Hooks[None](),
+        ):
+            shell = _make_shell(
+                tmp_path,
+                Agent(_ScriptedRunner({'go': ['1 + 1']}).model()),
+                code_mode=True,
+                backend='ipython',
+                permissions='full',
+                plugins=(guarded,),
+            )
+            try:
+                ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+                assert ended.outcome == 'failed'
+                assert isinstance(ended.error, UserError)
+                assert 'guardrails, judges, or hooks' in str(ended.error)
+                assert 'run.code_mode_backend monty' in str(ended.error)
+            finally:
+                await shell.close('exit')
+
+        # A guardrail on an unrelated tool does not block IPython code mode.
+        unrelated = ToolGuardrail[None](tools=('other_tool',), hidden=('other_tool',))
         script = _ScriptedRunner({'no-code': []})
         agent = Agent(
             script.model(),
             deps_type=type(None),
-            capabilities=ipython_capabilities([dynamic_permissions]),
+            capabilities=ipython_capabilities([unrelated]),
         )
         await agent.run('no-code')
-        assert 'within this run' in script.instructions[0]
         assert script.tool_names == [['run_code']]
-        # Passing `granted=None` (e.g. an opaque agent) leaves static permissions empty,
-        # and the IPython bundle excludes Monty-only capabilities (`EagerTiming` / `SpeculativeExecution`).
-        opaque_bundle = ipython_capabilities(None)
-        assert len(opaque_bundle) == 3
-        assert isinstance(opaque_bundle[0], WorkspaceIPythonCodeMode)
-        assert isinstance(opaque_bundle[1], IPythonExecution)
-        assert isinstance(opaque_bundle[2], ShowSandboxCalls)
-        assert opaque_bundle[0] == WorkspaceIPythonCodeMode(tools=sandboxed_tool)
-        assert opaque_bundle[0].permissions == ()
 
 
 @requires_ipython
