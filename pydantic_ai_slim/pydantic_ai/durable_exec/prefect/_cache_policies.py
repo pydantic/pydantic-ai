@@ -268,17 +268,22 @@ def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework:
     return value
 
 
-def _unset_tool_fields(obj: object) -> frozenset[str]:
-    """The fields of a tool definition, call or return added after keys were first computed, while unset.
+def _unset_newer_fields(obj: object) -> frozenset[str]:
+    """The fields of `obj` added after keys were first computed, while unset.
 
     They're left out while unset, so a flow retried across the upgrade hits; set, they stay in the key, since the
-    model task's cached response carries them. Any other object has none.
+    model task's cached response carries them. Each field is checked on its own, as one object can have several unset
+    (a tool return's `ui_visibility` and `attachments`). Any other object has none.
     """
     unset: set[str] = set()
     if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
         unset.add('ui_visibility')
     if isinstance(obj, ToolReturnPart) and not obj.attachments:
         unset.add('attachments')
+    if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
+        unset.add('pricing_provider')
+    if isinstance(obj, ToolDefinition) and obj.annotations is None:
+        unset.add('annotations')
     return frozenset(unset)
 
 
@@ -296,15 +301,7 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
     elif isinstance(obj, InstructionDeltaPart) and obj.authority == 'operator':
         # A lowered authority changes how the block is rendered, so it stays in the key.
         excluded_fields |= _OPERATOR_AUTHORITY_EXCLUDED_FIELDS
-    else:
-        excluded_fields |= _unset_tool_fields(obj)
-    if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
-        # Left out while unset, for the same reason: keys stay what they were before the field was added.
-        excluded_fields |= {'pricing_provider'}
-    if isinstance(obj, ToolDefinition) and obj.annotations is None:
-        # Left out while unset, so keys stay what they were before the field was added.
-        excluded_fields |= {'annotations'}
-    return excluded_fields
+    return excluded_fields | _unset_newer_fields(obj)
 
 
 def _strip_cache_excluded_fields(
