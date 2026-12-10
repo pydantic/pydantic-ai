@@ -40,6 +40,7 @@ from ._enqueue import (
     set_pending_priority,
     stamp_capability_parts,
 )
+from ._telemetry import RunInstrumentation
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
 
@@ -618,6 +619,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
     """
 
     @property
+    def instrumentation(self) -> RunInstrumentation:
+        """What a capability adds to the run's trace: spans, decisions and attributes on the tool call's span.
+
+        For capabilities only, so every span carries the capability's `pydantic_ai.capability.id`; application code
+        should use `logfire.span` or its own tracer. See [`RunInstrumentation`][pydantic_ai.tools.RunInstrumentation].
+        """
+        return RunInstrumentation(self)
+
+    @property
     def model_id(self) -> str | None:
         """The identifier from which the run's active `model` was resolved.
 
@@ -855,6 +865,26 @@ class RunContext(Generic[RunContextAgentDepsT]):
         `capabilities` registry this reads does not cross that boundary.
         """
         return {id for id, cap in self.capabilities.items() if cap.defer_loading is True}
+
+    @property
+    def _model_call_args(self) -> dict[str, Any]:
+        """The arguments of the model's call being run, or `{}` when the message history doesn't identify that call."""
+        try:
+            history = self.messages
+        except UserError:  # A durable unit's context may carry no history.
+            history = []
+        # The call is in the latest response with its ID, as an ID may repeat across responses. If that response
+        # repeats it too, the call can't be told apart.
+        calls = next(
+            (
+                matches
+                for message in reversed(history)
+                if isinstance(message, _messages.ModelResponse)
+                and (matches := [part for part in message.tool_calls if part.tool_call_id == self.tool_call_id])
+            ),
+            list[_messages.ToolCallPart](),
+        )
+        return calls[0].args_as_dict() if len(calls) == 1 else {}
 
     @property
     def available_tool_names(self) -> set[str]:

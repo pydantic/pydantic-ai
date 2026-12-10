@@ -8,7 +8,7 @@ from weakref import WeakKeyDictionary
 from dbos import DBOS
 from dbos._error import DBOSPatchNondeterminismError
 
-from pydantic_ai.durable_exec._base import CHILD_WORKFLOW_USAGE_PATCH
+from pydantic_ai.durable_exec._base import CHILD_WORKFLOW_USAGE_PATCH, REFUSE_OUTPUT_WHILE_PENDING_PATCH
 from pydantic_ai.durable_exec._toolset import holds_tool_instance_defaults, listing_tools_before_tool_instance_defaults
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
@@ -119,3 +119,21 @@ def workflow_context() -> DBOSContext:
     context = get_local_dbos_context()
     assert context is not None
     return context
+
+
+_refuses_output_while_pending_patched: WeakKeyDictionary[DBOSContext, asyncio.Task[bool] | bool] = WeakKeyDictionary()
+"""Each workflow execution's `DBOS.patch_async()` result for refusing an output while work or content is pending."""
+
+
+async def refuses_output_while_pending(*, in_tool: bool) -> bool:
+    """Probe the marker for refusing an output while work or content is pending, once per workflow execution.
+
+    Probed when the refusal would first apply, after the response's tool steps have finished: no step runs alongside
+    it, as no in-flight work runs on DBOS. From inside a tool call (`in_tool`), which `RunContext.submit_output` checks
+    from while sibling tool steps may be starting, it's never probed: only an answer already recorded is used, and
+    otherwise the output isn't refused there, leaving the check after the tool steps to decide.
+    """
+    if in_tool:
+        return _refuses_output_while_pending_patched.get(workflow_context()) is True
+    await _patch_once(_refuses_output_while_pending_patched, REFUSE_OUTPUT_WHILE_PENDING_PATCH)
+    return _refuses_output_while_pending_patched.get(workflow_context()) is True
