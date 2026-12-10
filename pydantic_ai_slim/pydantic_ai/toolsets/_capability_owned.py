@@ -24,13 +24,13 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     # capability's authority, as its tools are through the `capability_id` stamped on their definitions.
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
-        return await super().for_run(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+        return await super().for_run(ctx.attributed_to(self.capability))
 
     async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
-        return await super().for_run_step(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+        return await super().for_run_step(ctx.attributed_to(self.capability))
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        tools = await self.wrapped.get_tools(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+        tools = await self.wrapped.get_tools(ctx.attributed_to(self.capability))
         capability_id = resolve_capability_id(ctx, self.capability)
         defer_loading = self.capability.defer_loading is True
         result: dict[str, ToolsetTool[AgentDepsT]] = {}
@@ -56,7 +56,7 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         # are stated in history (see `LoweredInstructions`): neither enters the prefix.
         if self.capability.defer_loading is True or self.capability._effective_authority != 'operator':  # pyright: ignore[reportPrivateUsage]
             return None
-        return await super().get_instructions(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+        return await super().get_instructions(ctx.attributed_to(self.capability))
 
     def apply(self, visitor: Callable[[AbstractToolset[AgentDepsT]], None]) -> None:
         visitor(self)

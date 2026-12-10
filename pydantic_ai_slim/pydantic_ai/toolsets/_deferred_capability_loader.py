@@ -198,7 +198,7 @@ async def resolve_capability_block_instructions(
     for ts in owned:
         # Attributed to the capability, as `CapabilityOwnedToolset.get_instructions` would: what the toolset enqueues
         # while resolving them is held to the capability's authority.
-        parts.extend(await collect_toolset_instructions(ts.wrapped, ctx._attributed_to(capability)))  # pyright: ignore[reportPrivateUsage]
+        parts.extend(await collect_toolset_instructions(ts.wrapped, ctx.attributed_to(capability)))
 
     source = CapabilityInstructionSource(block_id)
     return [replace(part, id=InstructionId(source, name=part.name)) for part in parts]

@@ -1216,10 +1216,24 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # consumer to drain the buffered event and dispatch it a second time.
         await dispatch_event_immediate(self, event)
 
-    def _attributed_to(self, capability: AbstractCapability[RunContextAgentDepsT]) -> RunContext[RunContextAgentDepsT]:
-        """This context as `capability`'s own, so what it enqueues is held to the capability's authority.
+    def attributed_to(self, capability: AbstractCapability[RunContextAgentDepsT]) -> RunContext[RunContextAgentDepsT]:
+        """A copy of this context that acts as `capability`'s own, as the context its hooks receive during a run does.
 
-        For code a capability runs outside its hooks, such as its `for_run` or a `DynamicCapability` factory.
+        Use it to call a capability's hook directly, as in a unit test, so that what the hook does is attributed to the
+        capability: [`instrumentation`][pydantic_ai.tools.RunContext.instrumentation] names it on every span instead of
+        raising a `UserError`, [`emit`][pydantic_ai.tools.RunContext.emit] accepts its capability events, and what it
+        [`enqueue`s][pydantic_ai.tools.RunContext.enqueue] is held to its
+        [`authority`][pydantic_ai.capabilities.AbstractCapability.authority]. The framework does the same for code a
+        capability runs outside its hooks, such as its `for_run` or a `DynamicCapability` factory.
+
+        Attribution can only lower what the context may do: content it enqueues gets the capability's authority, never
+        more than the application's own.
+
+        Args:
+            capability: The capability to attribute this context to. It doesn't have to be registered with the run.
+
+        Returns:
+            A new context; this one is unchanged.
         """
         if type(self) is RunContext:
             ctx = copy(self)

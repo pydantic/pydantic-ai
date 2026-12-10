@@ -103,9 +103,7 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
             description = capability.get_description()
             if description is not None and not isinstance(description, str):
                 # The description function is the capability's code, held to its authority if it enqueues.
-                description = await SystemPromptRunner[AgentDepsT](description).run(
-                    ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
-                )
+                description = await SystemPromptRunner[AgentDepsT](description).run(ctx.attributed_to(capability))
             catalog.append(
                 DeferredCapabilityEntry(id=capability_id, description=description, active=capability_id in active)
             )

@@ -314,7 +314,7 @@ async def test_a_sub_agents_for_run_does_not_write_to_its_parents_span():
 
 def test_an_uninstrumented_run_records_nothing():
     """A run without `Instrumentation` has a `NoOpTracer`, so the helpers open no span and record no decision."""
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())._attributed_to(  # pyright: ignore[reportPrivateUsage]
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer()).attributed_to(
         TraceBeforeRun()
     )
 
@@ -405,6 +405,40 @@ def test_a_context_that_is_not_a_capabilitys_gets_a_user_error():
         ctx.instrumentation.record_decision('example decided')
 
 
+async def test_a_hook_called_directly_records_on_a_context_attributed_to_its_capability():
+    """`attributed_to` is how a unit test calls a hook outside a run: the copy is the capability's, the original isn't."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=provider.get_tracer('test'))
+    capability = TraceBeforeRun(id='prep')
+
+    await capability.before_run(ctx.attributed_to(capability))
+
+    assert [(span.name, dict(span.attributes or {})) for span in exporter.get_finished_spans()] == snapshot(
+        [
+            (
+                'example prepare',
+                {
+                    'example.kind': 'setup',
+                    'pydantic_ai.capability.id': 'prep',
+                    'pydantic_ai.capability.namespace': 'example',
+                },
+            ),
+            (
+                'example decided',
+                {
+                    'example.kind': 'setup',
+                    'pydantic_ai.capability.id': 'prep',
+                    'pydantic_ai.capability.namespace': 'example',
+                },
+            ),
+        ]
+    )
+    with pytest.raises(UserError, match=r'`RunContext.instrumentation` is for capabilities'):
+        ctx.instrumentation.record_decision('example decided')
+
+
 async def test_spans_and_decisions_carry_the_capability_id(instrumented: Instrumented):
     """`pydantic_ai.capability.id` is the run's id for the capability, also for a tool a capability contributes."""
     instrumentation, exporter = instrumented(False)
@@ -483,7 +517,7 @@ async def test_annotate_tool_call_records_content_only_when_the_run_captures_it(
 def traced_context(tracer: Tracer, include_content: bool) -> RunContext[None]:
     return RunContext(
         deps=None, model=TestModel(), usage=RunUsage(), tracer=tracer, trace_include_content=include_content
-    )._attributed_to(TraceBeforeRun())  # pyright: ignore[reportPrivateUsage]
+    ).attributed_to(TraceBeforeRun())
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -785,7 +819,7 @@ def _context_of(capability: AbstractCapability[object], provider: TracerProvider
         usage=RunUsage(),
         tracer=provider.get_tracer('test'),
         trace_include_content=include_content,
-    )._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
+    ).attributed_to(capability)
 
 
 @dataclass
