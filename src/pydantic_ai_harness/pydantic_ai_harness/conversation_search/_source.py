@@ -9,14 +9,14 @@ The adapter exists because today's step-persistence substrate stores per-boundar
 full-history snapshots, and compaction strategies that persist their edits (e.g.
 `SummarizingCompaction`) carry those edits into later snapshots: the latest snapshot
 is then post-compaction, but earlier snapshots of the same run still hold the
-originals, so reconciling each snapshot's carried-forward prefix against the
+originals, so reconciling what each snapshot carries forward against the
 accumulated history and excluding compaction artifacts recovers the durable record.
-The overlap is the longest suffix/prefix match, so byte-identical messages at
-distinct positions remain in the record, except where a snapshot that dropped a prefix
-also repeats the exchange that ends the accumulated history. A substrate that keeps an append-only
-entry log (the session-tree direction of pydantic/pydantic-ai#9001) can implement
-`HistorySource` directly via replay and replace the adapter without touching the
-search layer.
+Each snapshot is lined up with the messages that end the accumulated history, so
+byte-identical messages at distinct positions remain in the record, except where a
+snapshot that dropped messages also repeats the exchange that ends the accumulated
+history. A substrate that keeps an append-only entry log (the session-tree direction
+of pydantic/pydantic-ai#9001) can implement `HistorySource` directly via replay and
+replace the adapter without touching the search layer.
 
 A `SearchableHistorySource` is the alternative: it searches its own index and returns
 `HistoryMatch`es, so the search layer loads and ranks nothing.
@@ -39,7 +39,9 @@ from pydantic_ai.messages import (
     SystemPromptPart,
 )
 from pydantic_ai_harness._provenance import harness_origin
-from pydantic_ai_harness.compaction._summary import without_summaries
+from pydantic_ai_harness.compaction._receipts import is_receipt_part
+from pydantic_ai_harness.compaction._reset_compaction import is_reset_part
+from pydantic_ai_harness.compaction._summary import is_summary_part
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, RunRecord
 
 SUMMARY_PREFIX = 'Summary of previous conversation:\n\n'
@@ -79,7 +81,7 @@ class HistorySource(Protocol):
 
         The record contains the original messages, including any that compaction
         later dropped from the live context, and excludes derived compaction
-        artifacts (e.g. summary messages). An unknown `run_id` yields `[]`.
+        artifacts (e.g. summary messages and reset notices). An unknown `run_id` yields `[]`.
         """
         ...  # pragma: no cover
 
@@ -197,32 +199,55 @@ def message_hash(message: ModelMessage) -> str:
     return hashlib.sha256(ModelMessagesTypeAdapter.dump_json([_canonical_message(message)])).hexdigest()
 
 
-def _overlap_length(history: list[str], snapshot: list[str]) -> int:
-    """Return the longest suffix of `history` matching a prefix of `snapshot`."""
-    for length in range(min(len(history), len(snapshot)), 0, -1):
-        if history[-length:] == snapshot[:length]:
-            return length
-    return 0
+def _kept_tail(record: list[str], snapshot: list[str]) -> tuple[int, int, int]:
+    """Return where the newest messages of `record` still in `snapshot` end in each, and how many there are.
+
+    They are the messages a compaction left alone: it edits, drops and adds messages ahead of the newest ones. Where
+    it edited the newest ones too, those are skipped.
+    """
+    held = set(snapshot)
+    record_end = len(record)
+    while record_end and record[record_end - 1] not in held:
+        record_end -= 1
+    snapshot_end = length = 0
+    for end in range(1, len(snapshot) + 1):
+        run = 0
+        while run < min(record_end, end) and record[record_end - 1 - run] == snapshot[end - 1 - run]:
+            run += 1
+        if run > length:
+            snapshot_end, length = end, run
+    return record_end, snapshot_end, length
 
 
-def without_summary_artifacts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """*messages* without compaction summary artifacts, which are never indexed.
+def _content_hashes(message: ModelMessage) -> set[str]:
+    """Hashes of what `message` holds: one per part for a request, since compaction regroups requests' parts."""
+    if isinstance(message, ModelRequest):
+        return {message_hash(ModelRequest(parts=[part])) for part in message.parts}
+    return {message_hash(message)}
 
-    A summary is the part `SummarizingCompaction` marks as its own; a `CompactionPart` an
-    application wrote itself stays searchable. In a history saved before `SummarizingCompaction` wrote
-    one, the summary is a system prompt opening with `SUMMARY_PREFIX`. Only the summary part is removed,
-    since continuing a history merges the summary's request with the real turns next to it; a request
-    left with nothing else is dropped.
+
+def without_compaction_artifacts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """*messages* without what compaction wrote into them, which is never indexed.
+
+    That is the summary `SummarizingCompaction` marks as its own, the notice and current state `ResetCompaction`
+    leaves, and any strategy's receipt: each compaction writes a new one in place of the last. A `CompactionPart` an
+    application wrote itself stays searchable. In a history saved before `SummarizingCompaction` wrote one, the
+    summary is a system prompt opening with `SUMMARY_PREFIX`. Only these parts are removed, since continuing a history
+    merges their requests with the real turns next to them; a request left with nothing else is dropped.
     """
     out: list[ModelMessage] = []
-    for message in without_summaries(messages):
-        if isinstance(message, ModelRequest) and any(_is_legacy_summary(part) for part in message.parts):
-            parts = [part for part in message.parts if not _is_legacy_summary(part)]
+    for message in messages:
+        if isinstance(message, ModelRequest) and any(_is_compaction_artifact(part) for part in message.parts):
+            parts = [part for part in message.parts if not _is_compaction_artifact(part)]
             if not parts:
                 continue
             message = replace(message, parts=parts)
         out.append(message)
     return out
+
+
+def _is_compaction_artifact(part: ModelRequestPart) -> bool:
+    return is_summary_part(part) or _is_legacy_summary(part) or is_reset_part(part) or is_receipt_part(part)
 
 
 def _is_legacy_summary(part: ModelRequestPart) -> bool:
@@ -243,13 +268,14 @@ class SnapshotHistorySource:
 
     Reads the same store instance a `StepPersistence` capability writes to. Each
     snapshot holds the full live history at one step boundary; compaction edits
-    persist forward, so later snapshots may have replaced early originals with a
-    summary. Iterating snapshots in write order, skipping summary artifacts, and
-    removing only the overlap between accumulated history's suffix and each
-    snapshot's prefix yields the originals plus everything compaction never touched.
+    persist forward, so later snapshots may have dropped early originals or replaced
+    them with a summary. Iterating snapshots in write order, skipping compaction
+    artifacts, and adding only what each snapshot holds beyond the accumulated history
+    yields the originals plus everything compaction never touched. A message that
+    compaction keeps, such as the conversation's first request, is in the record once.
     Repeated byte-identical messages at distinct sequence positions are preserved, unless
-    a snapshot that dropped a prefix also repeats the exchange that ends the accumulated
-    history: the longest overlap then absorbs the repeat.
+    a snapshot that dropped messages also repeats the exchange that ends the accumulated
+    history: the longest match then absorbs the repeat.
 
     The shipped stores' `list_snapshots` defaults to `complete` snapshots only
     (mirroring `latest_snapshot`), so `interrupted` captures -- which can carry
@@ -277,15 +303,19 @@ class SnapshotHistorySource:
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
         """Union one run's snapshots into its durable message record."""
-        history: list[ModelMessage] = []
-        history_hashes: list[str] = []
+        record: list[tuple[str, ModelMessage]] = []
+        recorded: set[str] = set()
         for snapshot in await self._store.list_snapshots(run_id=run_id):
-            messages = without_summary_artifacts(snapshot.messages)
-            snapshot_hashes = [message_hash(message) for message in messages]
-            overlap = _overlap_length(history_hashes, snapshot_hashes)
-            # Keep the later copies of the overlap: they carry what core added after the
+            entries = [(message_hash(message), message) for message in without_compaction_artifacts(snapshot.messages)]
+            record_end, snapshot_end, length = _kept_tail([key for key, _ in record], [key for key, _ in entries])
+            tail = entries[snapshot_end - length : snapshot_end]
+            # Ahead of the tail, a snapshot only holds what a compaction kept or wrote, so a message
+            # the record already has there is the same one, not a repeat.
+            added = [entry for entry in entries[: snapshot_end - length] if not _content_hashes(entry[1]) <= recorded]
+            new = entries[snapshot_end:]
+            # Keep the later copies of the tail: they carry what core added after the
             # earlier snapshot, such as an instruction change, which the hash leaves out.
-            history[len(history) - overlap :] = messages[:overlap]
-            history.extend(messages[overlap:])
-            history_hashes.extend(snapshot_hashes[overlap:])
-        return history
+            record[record_end - length : record_end] = [*added, *tail]
+            record.extend(new)
+            recorded.update(*(_content_hashes(message) for _, message in [*added, *new]))
+        return [message for _, message in record]

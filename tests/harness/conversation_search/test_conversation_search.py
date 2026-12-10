@@ -21,7 +21,7 @@ from inline_snapshot import snapshot
 from pydantic_core import ErrorDetails
 
 from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.capabilities import Capability
+from pydantic_ai.capabilities import AgentCapability, Capability
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BinaryContent,
@@ -54,7 +54,7 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
-from pydantic_ai_harness.compaction import SlidingWindowCompaction, SummarizingCompaction
+from pydantic_ai_harness.compaction import ResetCompaction, SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.compaction._summarizing_compaction import SUMMARY_PREFIX
 from pydantic_ai_harness.compaction._summary import summary_request
 from pydantic_ai_harness.conversation_search import (
@@ -77,7 +77,9 @@ from pydantic_ai_harness.step_persistence import (
     StepPersistence,
 )
 from pydantic_ai_harness.system_reminders import ReminderPart
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests.conftest import legacy_retry_prompt_part
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 
 def _run_context(conversation_id: str | None = None) -> RunContext[None]:
@@ -179,6 +181,13 @@ def _status_mode_text(ctx: RunContext[_Todo]) -> str:
     return f'Mode: {ctx.deps.status}.'
 
 
+async def _restated(ctx: RunContext[None]) -> str:
+    return 'the restated task'
+
+
+_work_log = WorkLog[None](InMemoryWorkLogStore())
+
+
 class TestSnapshotHistorySource:
     async def test_union_recovers_precompaction_originals(self) -> None:
         store = InMemoryStepStore()
@@ -192,6 +201,104 @@ class TestSnapshotHistorySource:
 
         history = await SnapshotHistorySource(store).run_history(run_id='r1')
         assert history == [original, reply, follow_up]
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    @pytest.mark.parametrize(
+        'compaction',
+        [
+            pytest.param([_work_log, ResetCompaction(_work_log, max_messages=8, restate=_restated)], id='reset'),
+            pytest.param([SlidingWindowCompaction(max_messages=8, keep_messages=3)], id='sliding-window'),
+            pytest.param(
+                [SlidingWindowCompaction(max_messages=8, keep_messages=3, receipts=True)], id='sliding-window-receipts'
+            ),
+            pytest.param(
+                [SummarizingCompaction(TestModel(custom_output_text='older work'), max_messages=8, keep_messages=3)],
+                id='summarizing',
+            ),
+        ],
+    )
+    async def test_messages_kept_by_a_mid_run_compaction_stay_in_the_record_once(
+        self, compaction: list[AgentCapability[None]]
+    ) -> None:
+        """Each compaction here keeps the first request ahead of the newest messages, and a reset the later prompts too.
+
+        The run compacts several times, so what each one kept, and the notice or receipt it wrote, could pile up.
+        """
+        calls = iter(range(6))
+
+        def call_lookup(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if (call := next(calls)) == 5:
+                return _reply('all found')
+            return ModelResponse(parts=[ToolCallPart('lookup', {'call': call}, tool_call_id=f'call-{call}')])
+
+        def lookup(call: int) -> str:
+            return f'HERON-{call}'
+
+        store = InMemoryStepStore()
+        agent = Agent(
+            FunctionModel(call_lookup),
+            deps_type=type(None),
+            tools=[lookup],
+            capabilities=[*compaction, StepPersistence(store=store)],
+        )
+        earlier = [_user('find the ZEBRA'), _reply('not yet'), _user('try the OTTER'), _reply('nor that')]
+        await agent.run('try the HERONS', message_history=earlier)
+
+        (run,) = await store.list_runs()
+        latest = (await store.list_snapshots(run_id=run.run_id))[-1].messages
+        # The last compaction dropped the first result, which only an earlier snapshot still holds.
+        assert not any('HERON-0' in str(message.parts) for message in latest)
+        source = SnapshotHistorySource(store)
+        history = await source.run_history(run_id=run.run_id)
+        contents = [
+            part.content
+            for message in history
+            for part in message.parts
+            if isinstance(part, UserPromptPart | ToolReturnPart | TextPart)
+        ]
+        assert contents == [
+            *('find the ZEBRA', 'not yet', 'try the OTTER', 'nor that', 'try the HERONS'),
+            *('HERON-0', 'HERON-1', 'HERON-2', 'HERON-3', 'HERON-4'),
+            'all found',
+        ]
+        # Those, the five calls, and nothing a compaction wrote.
+        assert len(history) == 16
+        for query in ('ZEBRA', 'OTTER', 'HERONS'):
+            assert (await _search(source, query, context_lines=0)).count('[score:') == 1
+
+    async def test_a_message_edited_in_place_does_not_duplicate_the_run(self) -> None:
+        """The record gains the edited copy, whether the edit is ahead of the newest message or the newest itself."""
+        store = InMemoryStepStore()
+        prompt = _user('look it up')
+        call, other_call = _reply('calling'), _reply('calling again')
+        result, other_result = _user('the KESTREL'), _user('the OSPREY')
+        cleared, other_cleared = _user('[cleared]'), _user('[also cleared]')
+        reply = _reply('done')
+        await _seed_run(
+            store,
+            'r1',
+            [prompt, call, result, other_call, other_result],
+            [prompt, call, cleared, other_call, other_result],
+            [prompt, call, cleared, other_call, other_cleared, reply],
+        )
+
+        history = await SnapshotHistorySource(store).run_history(run_id='r1')
+        assert history == [prompt, call, result, cleared, other_call, other_result, other_cleared, reply]
+
+    async def test_a_message_repeated_after_a_compaction_keeps_its_position(self) -> None:
+        store = InMemoryStepStore()
+        prompt, reply, latest, final = _user('start'), _reply('working'), _reply('nearly'), _reply('done')
+        repeated = _user('repeat this exactly')
+        await _seed_run(
+            store,
+            'r1',
+            [prompt, repeated, reply, repeated, latest],
+            # The compaction dropped the first `repeated` and `reply`; the last `repeated` is new.
+            [prompt, repeated, latest, repeated, final],
+        )
+
+        history = await SnapshotHistorySource(store).run_history(run_id='r1')
+        assert history == [prompt, repeated, reply, repeated, latest, repeated, final]
 
     async def test_a_compaction_part_summary_is_skipped(self) -> None:
         store = InMemoryStepStore()
