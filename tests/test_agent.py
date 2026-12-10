@@ -7026,6 +7026,33 @@ def test_incomplete_response_output_tool_call_is_not_executed(args: str):
     assert output_calls == []
 
 
+async def test_incomplete_output_tool_call_raises_even_while_work_is_pending():
+    """A cut-off output call raises at once, rather than being refused for pending work and asked for again.
+
+    Refusing it would only re-prompt a model that would cut the call off again, as raising at once already assumes.
+    """
+    requests = 0
+    never = asyncio.Event()
+
+    @dataclass
+    class _StartsWork(AbstractCapability[Any]):
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            ctx.in_flight.start(never.wait, kind='test', name='never finishes', id='work')
+
+    def respond(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, '{"name": "Paris", "popu')], state='incomplete'
+        )
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(_City), capabilities=[_StartsWork()])
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(IncompleteToolCall, match=_STREAM_ENDED_MATCH):
+        await agent.run('Hello')
+    assert requests == 1
+
+
 @dataclass
 class _RecordValidateCalls(AbstractCapability[Any]):
     calls: list[str] = field(default_factory=list[str])

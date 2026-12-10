@@ -791,6 +791,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         rather than raised inline so the caller can decide whether to re-raise (no other output
         produced a valid result) or absorb it as a skip.
         """
+        if self.ctx.state.is_incomplete_tool_call(call):
+            # Known to be cut off, so no output validate hook or repair sees it. Re-prompting would cut it off again.
+            return _OutputCallResult(call=call, args_valid=False, raise_exc=self.ctx.state.incomplete_tool_call_error())
         if (pending := await self._pending(call)) is not None:
             # Refused before it runs, so an output function with side effects doesn't run for an output not used.
             refusal = _output.build_retried_tool_return(
@@ -803,9 +806,6 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             )
             return _OutputCallResult(call=call, retry_part=refusal)
         max_output_retries = self.ctx.deps.max_output_retries
-        if self.ctx.state.is_incomplete_tool_call(call):
-            # Known to be cut off, so no output validate hook or repair sees it. Re-prompting would cut it off again.
-            return _OutputCallResult(call=call, args_valid=False, raise_exc=self.ctx.state.incomplete_tool_call_error())
         try:
             validated = await self.tool_manager.validate_output_tool_call(call, schema=self.schema)
         except exceptions.UnexpectedModelBehavior as e:
