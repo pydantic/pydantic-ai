@@ -174,6 +174,10 @@ async def test_registry_tracks_open_sessions(
         home = await fleet.live.new(workspace=fleet.folder('home'))
         records = await live_listing()
         assert len(records) == 1
+        with monkeypatch.context() as without_sockets:
+            directory = fleet.live.registry.directory
+            without_sockets.setattr(os, 'name', 'nt')
+            assert await live_listing(directory=directory) == []
         assert [(session.id, session.name) for session in records[0].sessions] == [(home.id, 'home')]
         record = fleet.live.registry.directory / f'{os.getpid()}.json'
         metadata = record.read_bytes()
@@ -299,7 +303,6 @@ async def test_no_unix_sockets_serves_silently(
     async with fleet.live.serving():
         assert fleet.live.registry.socket_path is None
         assert not (fleet.live.registry.directory / f'{os.getpid()}.json').exists()
-    assert await live_listing(directory=tmp_path) == []
     monkeypatch.undo()
     assert caplog.records == []
     assert capsys.readouterr() == ('', '')
