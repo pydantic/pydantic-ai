@@ -22,6 +22,7 @@ from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import Runners
 from tests.pax.menu_script import pick, typed
 from tests.pax.test_live_prompt import editor
+from tests.pax.test_prompt_surface import Screen
 from tests.pax.test_task_view import Driver, task
 
 
@@ -139,3 +140,13 @@ async def test_nested_dialogs_inherit_keyboard_in_worker_threads_and_restore_it(
     enter = 'Return' if keyboard == 'mac' else 'Enter'
     assert shown == [f'{enter} select - Esc back', f'{enter} save - Esc cancel']
     assert ControlHints(context='transcript').hint('page-down').label == 'PgDn/Fn+↓'
+
+
+def test_tiny_transcript_keeps_its_last_row_when_no_indicator_fits() -> None:
+    screen = Screen(width=2, height=6)
+    screen.surface.paint(('D',))
+    screen.write('a\nb\nc\nd\ne\nf\ng\n')
+    screen.surface.scroll(1)
+    assert screen.surface.view.anchor is not None
+    assert screen.lines() == ['c', 'd', 'e', 'f', 'g', 'D']
+    assert not screen.surface._hint_on_transcript  # pyright: ignore[reportPrivateUsage]
