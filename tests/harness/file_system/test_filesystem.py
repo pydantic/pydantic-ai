@@ -471,12 +471,10 @@ class TestPathSecurity:
         toolset = FileSystem[None](root_dir='/').get_toolset()
         assert isinstance(toolset, FileSystemToolset)
         assert 'escaped!' in await toolset.read_file('escape/secret.txt', workspace=ws)
-        assert (await toolset.search_files('escaped', workspace=FilesystemOnlyWorkspace(fs_root))).splitlines()[
-            0
-        ] == '[1 matching line in 1 file]'
-        assert 'escape/secret.txt:1:escaped!' in await toolset.search_files(
-            'escaped', workspace=FilesystemOnlyWorkspace(fs_root)
-        )
+        assert (await toolset.search_files('escaped', workspace=FilesystemOnlyWorkspace(fs_root))).splitlines()[:2] == [
+            '[1 matching line in 1 file]',
+            'escape/secret.txt:1:escaped!',
+        ]
 
     async def test_root_at_the_filesystem_root_still_matches_patterns_through_symlinks(
         self, fs_root: Path, ws: LocalWorkspaceBackend

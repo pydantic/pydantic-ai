@@ -153,8 +153,8 @@ offers for the rest:
 
 `search_files` and `grep` keep a window of `max_line_chars` characters centred on the start of the
 line's first match, with `…` on each side that was cut, so a match deep inside a minified file is
-shown; a `grep` context line keeps its start. `rg` reports where the match is. Without it, the match
-is looked for again in the line's first 16,384 characters, or eight times `max_line_chars` if that is
+shown; a `grep` context line keeps its start. `rg` reports where the match is. Without it, or on a line
+that isn't valid UTF-8, the match is looked for again in the line's first 16,384 characters, or eight times `max_line_chars` if that is
 more; a match past that, or a window around it that doesn't match on its own, keeps the line's start
 instead. `rg` itself brings back at most the first 128 KiB of a line, and a note
 says when a match lies past that. Lines at or under the cap come back unchanged, and

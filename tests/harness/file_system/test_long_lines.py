@@ -15,6 +15,9 @@ WIDE = 'é' * 5000 + 'needle' + 'z' * 5000
 WIDE_MATCH = f'…{"é" * 10}needlezzzz… [line 1 is 10,006 chars; 20 shown around the match]'
 """`WIDE` cut to 20 characters centred on the start of its match."""
 
+REPLACEMENT = '\ufffd'
+"""What an invalid UTF-8 byte reads back as."""
+
 
 def toolset(*, max_line_chars: int | None = 2000, max_search_results: int = 1000) -> FileSystemToolset[None]:
     built = FileSystem[None](
@@ -133,6 +136,29 @@ class TestSearch:
         assert context == (
             f'{ONE}context.txt-1-{"c" * 20}… [line 1 is over 131,072 chars; first 20 shown]\ncontext.txt:2:needle'
         )
+
+    async def test_a_two_byte_line_is_cut_by_ripgrep_at_131072_characters(self, tmp_path: Path) -> None:
+        """`rg` adds its preview suffix to every line over 128 KiB, but keeps 131,072 characters, not bytes."""
+        (tmp_path / 'whole.txt').write_text('é' * 100_000 + 'needle\n')
+        (tmp_path / 'wide.txt').write_text('é' * 150_000 + 'needle\n')
+        result = await toolset(max_line_chars=20).grep('needle', workspace=LocalWorkspaceBackend(tmp_path))
+        assert result.splitlines() == [
+            '[2 matching lines in 2 files]',
+            f'whole.txt:1:…{"é" * 14}needle [line 1 is 100,006 chars; 20 shown around the match]',
+            f'wide.txt:1:…{"é" * 20} [line 1 is over 131,072 chars; last 20 shown; the match is past char 131,072]',
+        ]
+
+    @pytest.mark.parametrize('search', ['ripgrep', 'walk'])
+    async def test_invalid_utf8_line_is_cut_around_the_match(
+        self, tmp_path: Path, no_rg_path: str, search: str
+    ) -> None:
+        """Each invalid byte reads back as a three-byte U+FFFD, so `rg`'s byte column can't place the match."""
+        (tmp_path / 'a.txt').write_bytes(b'\xe9' * 5000 + b'needle' + b'z' * 5000 + b'\n')
+        workspace = workspace_for(search, tmp_path, no_rg_path)
+        tools = toolset(max_line_chars=20)
+        expected = f'{ONE}a.txt:1:…{REPLACEMENT * 10}needlezzzz… [line 1 is 10,006 chars; 20 shown around the match]'
+        assert await tools.search_files('needle', workspace=workspace) == expected
+        assert await tools.grep('needle', workspace=workspace) == expected
 
     async def test_a_match_far_into_a_huge_line_keeps_the_line_start(self, tmp_path: Path) -> None:
         """Only the start of a line is searched for the match, so a multi-MiB line costs a bounded amount of work."""

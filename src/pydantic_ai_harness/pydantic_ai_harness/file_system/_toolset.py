@@ -253,8 +253,11 @@ def _cut_search_line(
 ) -> str:
     """A search line longer than `max_chars`, cut around its first match, or from its start for context.
 
-    `column` is the byte column `rg` reports for a match; a POSIX search reports none, so the match is
-    found again with `regex`. A line `rg` itself cut keeps its start, without the preview suffix `rg` adds.
+    `column` is the byte column `rg` reports for a match. It is used only on a line with no U+FFFD: the
+    workspace decodes output with `errors='replace'`, which turns each invalid byte into three bytes, so on
+    such a line the column lands before the match. Otherwise, and on a POSIX search, which reports no column,
+    the match is found again with `regex`. `rg` adds its preview suffix to every line over `_MAX_MATCH_COLUMNS`
+    bytes, but cuts only lines over that many characters, so only a line still that long has lost its end.
     """
     longer = False
     if (
@@ -264,12 +267,12 @@ def _cut_search_line(
     ):
         text = text[: suffix.start()]
         longer = len(text) >= _MAX_MATCH_COLUMNS
-    if column is not None:
+    if column is not None and '\ufffd' not in text:
         return cut_match_line(text, number, max_chars, _char_offset(text, column - 1), longer=longer)
     search = _focus_search(regex) if match and regex is not None else None
     if search is None:
         return cut_match_line(text, number, max_chars, None, longer=longer)
-    return cut_around_search(text, number, max_chars, search)
+    return cut_around_search(text, number, max_chars, search, longer=longer)
 
 
 @functools.lru_cache(maxsize=32)
@@ -1742,7 +1745,12 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                     limit=self._max_search_results,
                     accept=lambda record: (
                         self._match_line(
-                            scope, cwd, record, include_hidden=include_hidden or bool(hidden_flag), columns=True
+                            scope,
+                            cwd,
+                            record,
+                            include_hidden=include_hidden or bool(hidden_flag),
+                            columns=True,
+                            regex=pattern,
                         )
                         if (not fnmatch_only or _glob_selects(include_glob, prefix, record)) and permitted(record)
                         else None
@@ -2155,6 +2163,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         prepare, permitted = self._batch_authorizer(scope, cwd)
         include_hidden = bool(glob and _explicit_hidden(glob))
         hidden_flag = _ripgrep_hidden(glob)
+        regex = _grep_regex(pattern, ignore_case=ignore_case, literal=literal)
         arguments = _grep_arguments(
             pattern,
             target,
@@ -2175,7 +2184,12 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 limit=self._max_search_results,
                 accept=lambda record: (
                     self._match_line(
-                        scope, cwd, record, include_hidden=include_hidden or bool(hidden_flag), columns=True
+                        scope,
+                        cwd,
+                        record,
+                        include_hidden=include_hidden or bool(hidden_flag),
+                        columns=True,
+                        regex=regex,
                     )
                     if permitted(record)
                     else None
@@ -2204,7 +2218,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                     glob=glob,
                     include_hidden=include_hidden,
                     permitted=permitted,
-                    regex=_grep_regex(pattern, ignore_case=ignore_case, literal=literal),
+                    regex=regex,
                 ),
                 prepare=prepare,
             )

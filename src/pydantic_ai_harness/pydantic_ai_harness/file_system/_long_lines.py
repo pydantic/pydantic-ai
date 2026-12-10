@@ -50,19 +50,22 @@ def cut_match_line(text: str, number: int, max_chars: int, focus: int | None, *,
     return f'{window} [line {number} is {length} chars; {shown}]'
 
 
-def cut_around_search(text: str, number: int, max_chars: int, search: Callable[[str], bool]) -> str:
+def cut_around_search(
+    text: str, number: int, max_chars: int, search: Callable[[str], bool], *, longer: bool = False
+) -> str:
     """`text`, longer than `max_chars`, cut around the first match of `search`, which only says whether there is one.
 
     The match is looked for in the line's first `max(8 * max_chars, FOCUS_SEARCH_CHARS)` characters only, and the
     window around it must itself match. Otherwise the line keeps its start, as a context line does: a match past
-    that bound, or one `search` only finds at the end of a prefix, as an end anchor like `$` does.
+    that bound, or one `search` only finds at the end of a prefix, as an end anchor like `$` does. `longer` is
+    as for `cut_match_line`.
     """
     focus = _match_start(text[: max(8 * max_chars, FOCUS_SEARCH_CHARS)], search, max_chars)
     if focus is not None:
         start = _window_start(focus, len(text), max_chars)
         if not search(text[start : start + max_chars]):
             focus = None
-    return cut_match_line(text, number, max_chars, focus)
+    return cut_match_line(text, number, max_chars, focus, longer=longer)
 
 
 def _window_start(focus: int, length: int, max_chars: int) -> int:
