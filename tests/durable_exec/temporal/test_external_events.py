@@ -63,6 +63,12 @@ try:
     from pydantic_ai.durable_exec.temporal._external_events import (
         _ASK_OPERATION_PATCH,  # pyright: ignore[reportPrivateUsage]
     )
+
+    from .main_recorded_wait import (
+        MAIN_RECORDED_WAIT_HISTORY,
+        MAIN_RECORDED_WAIT_WORKFLOW_ID,
+        MainRecordedWaitWorkflow,
+    )
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
 
@@ -799,6 +805,26 @@ async def test_an_answer_from_the_operation_is_recorded_and_reused(
         data_converter=pydantic_data_converter,
     ).replay_workflow(history)
     assert records.handler_calls == 2, 'the replay does not call the handler again'
+
+
+async def test_a_wait_recorded_before_the_handler_chain_became_a_task_replays() -> None:
+    """A history of a token-handler wait beside in-flight work, recorded with the code before this change, replays.
+
+    The handler chain now runs as its own task, a loop tick later than the inline await it replaced. A run in flight
+    across the upgrade replays its recorded commands with the new code, so they have to come out in the same order.
+    The history was recorded on `main` at c1a36a7e0b with `main_recorded_wait.py`, not with this code, which a
+    history recorded in the test itself would be.
+    """
+    history = WorkflowHistory.from_json(MAIN_RECORDED_WAIT_WORKFLOW_ID, MAIN_RECORDED_WAIT_HISTORY.read_text())
+    # It waited for the answer, which came as a signal, while the background work's timer ran.
+    assert any(event.HasField('workflow_execution_signaled_event_attributes') for event in history.events)
+    assert any(event.HasField('timer_started_event_attributes') for event in history.events)
+
+    await Replayer(
+        workflows=[MainRecordedWaitWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
 
 
 @pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
