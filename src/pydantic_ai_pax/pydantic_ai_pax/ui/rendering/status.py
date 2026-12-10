@@ -204,10 +204,15 @@ class Status:
         if isinstance(part, (TextPart, ThinkingPart)):
             self.streamed_chars += len(part.content)
             self.activity = 'thinking' if isinstance(part, ThinkingPart) else 'responding'
-        elif isinstance(part, (ToolCallPart, NativeToolCallPart)):
+        elif isinstance(part, ToolCallPart):
             self.streamed_chars += len(part.args_as_json_str())
-            name = native_call(part).tool_name if isinstance(part, NativeToolCallPart) else part.tool_name
-            self.activity = f'tool: {name}'
+            self.activity = f'tool: {part.tool_name}'
+        elif isinstance(part, NativeToolCallPart):
+            if isinstance(part.args, str):
+                self.streamed_chars += len(part.args)
+            elif part.args is not None:
+                self.streamed_chars += len(part.args_as_json_str())
+            self.activity = f'tool: {native_call(part).tool_name}'
 
     def observe(self, event: AgentStreamEvent) -> None:
         """Include text, thinking, and streamed tool arguments in the estimate."""

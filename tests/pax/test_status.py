@@ -486,18 +486,29 @@ def test_native_tool_status_transitions() -> None:
     status.observe(PartEndEvent(index=2, part=mcp))
     assert status.activity == 'running: linear/list_issues (claude-agent)'
 
+    streaming_status = Status()
     streaming_mcp = NativeToolCallPart('mcp_server:linear', None, 'mcp2', provider_name='claude-agent')
-    status.observe(PartStartEvent(index=3, part=streaming_mcp))
-    assert status.activity == 'tool: linear (claude-agent)'
+    streaming_status.observe(PartStartEvent(index=0, part=streaming_mcp))
+    assert streaming_status.activity == 'tool: linear (claude-agent)'
+    assert streaming_status.streamed_chars == 0
     streaming_mcp_args = '{"action":"call_tool","tool_name":"list_issues","tool_args":{"team":"AI"}}'
-    status.observe(PartDeltaEvent(index=3, delta=ToolCallPartDelta(args_delta=streaming_mcp_args)))
-    status.observe(
+    streaming_status.observe(PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta=streaming_mcp_args)))
+    streaming_status.observe(
         PartEndEvent(
-            index=3,
+            index=0,
             part=NativeToolCallPart('mcp_server:linear', streaming_mcp_args, 'mcp2', provider_name='claude-agent'),
         )
     )
-    assert status.activity == 'running: linear/list_issues (claude-agent)'
+    assert streaming_status.activity == 'running: linear/list_issues (claude-agent)'
+    assert streaming_status.streamed_chars == len(streaming_mcp_args)
+
+    partial_status = Status()
+    partial_args = '{"query":"pyd'
+    partial_status.observe(
+        PartStartEvent(index=0, part=NativeToolCallPart('web_search', partial_args, 'ws2', provider_name='anthropic'))
+    )
+    assert partial_status.activity == 'tool: web_search (anthropic)'
+    assert partial_status.streamed_chars == len(partial_args)
 
     code = NativeToolCallPart('code_execution', {'code': 'print(1)'}, 'c1')
     status.observe(PartStartEvent(index=4, part=code))
