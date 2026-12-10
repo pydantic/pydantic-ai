@@ -1,7 +1,8 @@
 """What `sanitize_messages` does to client-submitted history.
 
-These are unit tests rather than VCR tests: the claim is what `sanitize_messages` returns for a history, and no
-model request is involved.
+These are unit tests rather than VCR tests: the claim is what `sanitize_messages` returns for a history. The few that
+run an agent pin what a `FunctionModel` was sent in-process, where the provider plays no part, so a recording would
+add nothing.
 """
 
 from __future__ import annotations
