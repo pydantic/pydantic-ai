@@ -70,7 +70,7 @@ class Terminal(Generic[DepsT, OutputT]):
         self.history = history
         self.images = ImageInput()
         """Images pasted for the next prompt of the session shown."""
-        self.title = TerminalTitleState()
+        self.title_state = TerminalTitleState()
         """OSC 0 title-stack ownership shared across the sessions this terminal shows."""
         self.editor: LivePrompt | None = None
         """The editor, while `drive` runs and the console is a terminal."""

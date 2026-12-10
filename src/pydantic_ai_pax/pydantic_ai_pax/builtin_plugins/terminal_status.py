@@ -41,7 +41,6 @@ from pydantic_ai_pax.ui.terminal_osc import (
     TerminalTitleState,
     osc_progress,
     osc_title,
-    sanitize_osc_text,
     supports_osc_progress,
     supports_osc_title_stack,
     terminal_writable,
@@ -153,9 +152,8 @@ class _Status:
     signing_in: bool = False
     shown: bool = False
     """Whether the console reached the terminal at the last session change."""
-    at_rest: str = _IDLE
-    """What OSC 7501 reports once no turn is open: `idle`, or how the last turn ended."""
     last_outcome: TurnOutcome | None = None
+    """How the last turn ended once no turn is open, or `None` when idle or after a conversation switch."""
     title: TerminalTitleState = field(default_factory=TerminalTitleState)
     """Fallback title state when running outside a `Terminal` (such as standalone plugin hosts)."""
 
@@ -185,7 +183,7 @@ class _Status:
             return _AUTH
         if self.turns:
             return _WORKING
-        return self.at_rest
+        return _AT_REST[self.last_outcome] if self.last_outcome is not None else _IDLE
 
     def _progress_enabled(self) -> bool:
         mode = self.settings.progress
@@ -214,12 +212,10 @@ class _Status:
         return self.conversation_title
 
     def _title_sequence(self, state: TerminalTitleState, *, force: bool) -> tuple[str, bool, str | None]:
-        desired = self._desired_title()
-        clean = sanitize_osc_text(desired, limit=120) if desired else ''
-        if clean:
-            if force or clean != state.last:
+        if seq := osc_title(self._desired_title() or ''):
+            if force or seq != state.last:
                 prefix = '' if state.saved else SAVE_TITLE
-                return prefix + osc_title(clean), True, clean
+                return prefix + seq, True, seq
             return '', state.saved, state.last
         if state.saved:
             return RESTORE_TITLE, False, None
@@ -332,7 +328,7 @@ class TerminalStatusPlugin(Plugin[TerminalStatusSettings]):
             self._status.plan_items = ()
             self._status.last_outcome = None
         self._status.conversation_title = event.title
-        self._status.report(include_status=False, include_progress=switched)
+        self._status.report(include_status=switched, include_progress=switched)
 
     async def on_turn_start(self, event: TurnStart) -> None:
         self._status.turns += 1
@@ -342,7 +338,6 @@ class TerminalStatusPlugin(Plugin[TerminalStatusSettings]):
         status = self._status
         status.turns = max(status.turns - 1, 0)
         if not status.turns:
-            status.at_rest = _AT_REST[event.outcome]
             status.last_outcome = event.outcome
             status.plan_items = ()
         status.report()

@@ -157,7 +157,7 @@ def sanitize_osc_text(text: str, *, limit: int) -> str:
 
 def tmux_passthrough(sequence: str) -> str:
     """Wrap `sequence` in tmux DCS passthrough so it reaches the outer terminal when `allow-passthrough` is on."""
-    return '\x1bPtmux;' + sequence.replace('\x1b', '\x1b\x1b') + '\x1b\\'
+    return _TMUX_PREFIX + sequence.replace('\x1b', '\x1b\x1b') + '\x1b\\'
 
 
 def osc_notification(text: str, *, env: Mapping[str, str] | None = None) -> str:
@@ -172,8 +172,9 @@ def osc_notification(text: str, *, env: Mapping[str, str] | None = None) -> str:
 
 
 def osc_title(text: str) -> str:
-    """Format an OSC 0 tab/window title, sent unwrapped so tmux names the pane and relays via `set-titles`."""
-    return f'\x1b]0;{sanitize_osc_text(text, limit=120)}\x07'
+    """Format an OSC 0 tab/window title, or `''` when `text` sanitizes to empty; sent unwrapped for tmux."""
+    clean = sanitize_osc_text(text, limit=120)
+    return f'\x1b]0;{clean}\x07' if clean else ''
 
 
 def osc_progress(state: ProgressState, value: int | None = None, *, env: Mapping[str, str] | None = None) -> str:
@@ -188,10 +189,6 @@ def osc_progress(state: ProgressState, value: int | None = None, *, env: Mapping
     return tmux_passthrough(sequence) + sequence if environ.get('TMUX') else sequence
 
 
-def _parse_version(text: str) -> tuple[int, ...]:
-    return tuple(int(part) for part in _DIGITS.findall(text)[:3])
-
-
 def _parse_int(text: str | None) -> int:
     return int(text) if text and text.isdigit() else 0
 
@@ -201,17 +198,11 @@ def _is_known_progress_terminal(name: str, version: str) -> bool:
     if lower in _PROGRESS_TERMINALS:
         return True
     # iTerm2 before 3.6.6 shows OSC 9;4 as a notification ("4;3"); never guess when version is absent.
-    return lower in _ITERM_NAMES and _parse_version(version) >= _ITERM_MIN_VERSION
+    return lower in _ITERM_NAMES and tuple(int(part) for part in _DIGITS.findall(version)[:3]) >= _ITERM_MIN_VERSION
 
 
 def _is_old_iterm(name: str, version: str) -> bool:
     return name.lower() in _ITERM_NAMES and not _is_known_progress_terminal(name, version)
-
-
-def _has_progress_feature(features: str) -> bool:
-    """Whether iTerm2's `TERM_FEATURES` advertises `P` (progress bar)."""
-    first = next(iter(features.split()), '')
-    return 'P' in _TERM_FEATURE.findall(first)
 
 
 def supports_osc_progress(env: Mapping[str, str] | None = None) -> bool:
@@ -226,7 +217,8 @@ def supports_osc_progress(env: Mapping[str, str] | None = None) -> bool:
     # Reject older iTerm2 before positive checks, even if a stale tmux server env names another terminal.
     if _is_old_iterm(term_program, term_version) or _is_old_iterm(lc_terminal, lc_version):
         return False
-    if _has_progress_feature(environ.get('TERM_FEATURES', '')):
+    first_feature = next(iter(environ.get('TERM_FEATURES', '').split()), '')
+    if 'P' in _TERM_FEATURE.findall(first_feature):
         return True
     if _is_known_progress_terminal(term_program, term_version) or _is_known_progress_terminal(lc_terminal, lc_version):
         return True

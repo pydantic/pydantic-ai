@@ -664,7 +664,7 @@ async def test_shown_again_reemits_title_and_progress(tmp_path: Path, monkeypatc
 async def test_switching_from_titled_to_untitled_session_restores_title(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`Terminal.title` restores the shell title when switching from a titled session to an untitled one."""
+    """`Terminal.title_state` restores the shell title when switching from a titled session to an untitled one."""
     monkeypatch.setenv('TERM', 'xterm-ghostty')
     output = _Tty()
     shell_a = status_shell(tmp_path, Console(file=output))
@@ -771,7 +771,9 @@ async def test_settings_menu_and_osc_helper_guards() -> None:
     await orphan_agent.run('hi', conversation_id=plugin.host.conversation.conversation_id)
 
 
-async def test_conversation_switch_resets_failed_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_conversation_switch_resets_failed_status_and_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv('TERM', 'xterm-ghostty')
     output = _Tty()
     console = Console(file=output)
@@ -780,18 +782,22 @@ async def test_conversation_switch_resets_failed_progress(tmp_path: Path, monkey
 
     await shell.loader.fire(TurnStart(text='prompt'))
     await shell.loader.fire(TurnEnd(text='prompt', outcome='failed'))
+    assert reports(output)[-1] == ERROR
     assert progresses(output)[-1] == '2;100'
 
-    # Retitling the same conversation keeps error progress without re-emitting it.
-    before_retitle = progresses(output)
+    # Retitling the same conversation keeps failed status and progress without re-emitting either.
+    before_reports = reports(output)
+    before_progress = progresses(output)
     await shell.loader.fire(ConversationChanged(conversation_id=shell.session.conversation_id, title='Still failed'))
-    assert progresses(output) == before_retitle
+    assert reports(output) == before_reports
+    assert progresses(output) == before_progress
 
-    # Switching conversations clears the failed outcome and emits cleared progress.
+    # Switching conversations resets the failed outcome on both OSC 7501 and OSC 9;4 channels.
     await shell.loader.fire(ConversationChanged(conversation_id='new-conversation', title='Fresh'))
+    assert reports(output)[-1] == IDLE
     assert progresses(output)[-1] == '0'
 
-    # Later wait and focus reports on the new conversation must not resurrect ERROR.
+    # Later wait and focus reports on the new conversation must not resurrect ERROR on either channel.
     class Example:
         service = 'Example'
 
@@ -800,11 +806,13 @@ async def test_conversation_switch_resets_failed_progress(tmp_path: Path, monkey
 
     with handling(shell.loader.live_session):
         assert await wait_for_sign_in(Example(), ScriptedDialogs([Finish()]))
+    assert reports(output)[-2:] == [AUTH, IDLE]
     assert progresses(output)[-2:] == ['4', '0']
 
     console.file = io.StringIO()
     shell.loader.live_session.changed()
     console.file = output
     shell.loader.live_session.changed()
+    assert reports(output)[-1] == IDLE
     assert progresses(output)[-1] == '0'
     await shell.loader.close('exit')
