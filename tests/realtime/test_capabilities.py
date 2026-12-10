@@ -1079,22 +1079,30 @@ async def test_process_history_runs_as_the_session_closes() -> None:
     assert 'secret' not in str(session.all_messages())
 
 
-async def test_history_processor_can_close_the_session() -> None:
-    """A processor that closes the session through `ctx.realtime_session` doesn't wait on the teardown waiting on it."""
+@pytest.mark.parametrize('on_close', [False, True], ids=['after-an-exchange', 'as-the-session-closes'])
+async def test_history_processor_can_close_the_session(on_close: bool) -> None:
+    """A processor that closes the session through `ctx.realtime_session` doesn't wait on the teardown waiting on it.
+
+    Whether it runs after an exchange, or in the last run, which the teardown runs itself.
+    """
     closed: list[bool] = []
 
-    async def close_once(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
-        if not closed and (session := ctx.realtime_session) is not None:
-            closed.append(True)
-            await session.close()
+    async def close(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        session = ctx.realtime_session
+        assert session is not None
+        closed.append(True)
+        await session.close()
         return messages
 
-    conn = _Exchanges(_said('Hello.'))
-    agent = Agent(capabilities=[ProcessHistory(close_once)], deps_type=type(None))
+    conn = _Exchanges([] if on_close else _said('Hello.'))
+    agent = Agent(capabilities=[ProcessHistory(close)], deps_type=type(None))
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
-            await _consume_until(aiter(session), _is_turn_complete)
-            await _until(lambda: session.closed)
+            if on_close:
+                await session.send('Goodbye.', respond=False)
+            else:
+                await _consume_until(aiter(session), _is_turn_complete)
+                await _until(lambda: session.closed)
     assert closed == [True]
     assert session.result is not None
 
@@ -1135,12 +1143,18 @@ async def test_session_records_while_history_processors_run() -> None:
 async def test_tools_and_reconnects_get_the_processed_history() -> None:
     """A tool's `ctx.messages` and the history a reconnect replays are what the processors made of the history."""
     seen: list[ModelMessage] = []
+    resolved_over: list[str] = []
     agent = Agent(capabilities=[ProcessHistory(_redact)], deps_type=type(None))
 
     @agent.tool
     async def recall(ctx: RunContext[None]) -> str:
         seen.extend(ctx.messages)
         return 'ok'
+
+    @agent.instructions(name='history')
+    async def history(ctx: RunContext[None]) -> str:
+        resolved_over.append(str(ctx.messages))
+        return 'Be brief.'
 
     conn = _Exchanges(
         _said('Your code is secret-7.'), [ToolCall(tool_call_id='t1', tool_name='recall', args='{}'), ResponseDone()]
@@ -1155,6 +1169,8 @@ async def test_tools_and_reconnects_get_the_processed_history() -> None:
 
     assert _replies(replayed) == ['[redacted]']
     assert _replies(seen) == ['[redacted]', '']
+    # The instructions resolved before the tool's result asks for the next response read the processed history too.
+    assert any('[redacted]' in messages and 'secret' not in messages for messages in resolved_over)
 
 
 def _cuts(messages: Sequence[ModelMessage]) -> list[tuple[str, list[int | None]]]:
@@ -1276,16 +1292,22 @@ async def test_cancelled_session_stops_processing_history(processing: bool) -> N
 
     conn = _Exchanges(_said('Hello.') if processing else [])
     agent = Agent(system_prompt='Be brief.', capabilities=[ProcessHistory(process)], deps_type=type(None))
+    sessions: list[RealtimeSession] = []
     with anyio.CancelScope() as scope:
         async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            sessions.append(session)
             if processing:
                 await _consume_until(aiter(session), _is_turn_complete)
                 await started.wait()
             scope.cancel()
             await asyncio.Event().wait()
 
-    assert session.closed
+    assert sessions[0].closed
     assert calls == (['started', 'stopped'] if processing else [])
+
+
+def _copy_all(messages: list[ModelMessage]) -> list[ModelMessage]:
+    return copy.deepcopy(messages)
 
 
 async def test_a_processors_copy_of_an_instruction_change_is_still_the_change() -> None:
@@ -1297,7 +1319,7 @@ async def test_a_processors_copy_of_an_instruction_change_is_still_the_change() 
     state = {'mood': 'cheerful'}
     agent = Agent(
         instructions='You are a voice assistant.',
-        capabilities=[ProcessHistory(lambda messages: copy.deepcopy(messages))],
+        capabilities=[ProcessHistory(_copy_all)],
         deps_type=type(None),
     )
 

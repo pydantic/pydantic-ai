@@ -71,10 +71,10 @@ class ProcessedHistory:
 
     def __init__(self, seed: Sequence[ModelMessage]) -> None:
         # The seed was processed before the session connected, so it's where the processors' output starts.
-        self._initial = _Processed(list(seed), list(seed))
-        self._latest = self._initial
+        self._initial: _Processed = _Processed(list(seed), list(seed))
+        self._latest: _Processed = self._initial
         """What readers get, followed by what the processors haven't seen."""
-        self._base = self._initial
+        self._base: _Processed = self._initial
         """What the latest run started from, which it runs from again when a message it rebuilt is swapped."""
         self._rerun_latest = False
         self._run_swaps: list[tuple[ModelMessage, ModelMessage | None]] | None = None
