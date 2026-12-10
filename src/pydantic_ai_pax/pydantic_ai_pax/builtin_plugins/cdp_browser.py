@@ -156,6 +156,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
             ToolHoldGuard[DepsT](
                 capability_id=CAPABILITY_ID,
                 permission_mode=self._permission_mode,
+                reason='Browser access can reach external hosts.',
                 check_available=self._check_available,
                 outside_uploads=self._outside_uploads,
             ),

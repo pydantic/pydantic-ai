@@ -20,7 +20,7 @@ from pydantic_ai_pax.runtime.permissions import ToolHoldGuard, host_permission_m
 DESCRIPTION = (
     'Run a local Macroscope code review (`run_macroscope_review`) on the current branch; '
     'uploads the branch diff to Macroscope and returns findings to validate and fix. '
-    'Needs the `macroscope` CLI installed and signed in in the active workspace.'
+    'Needs the `macroscope` CLI installed and signed in, in the active workspace.'
 )
 """The catalog line the model reads before it loads the tool."""
 

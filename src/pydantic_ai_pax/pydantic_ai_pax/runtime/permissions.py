@@ -279,7 +279,7 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
 
     capability_id: str
     permission_mode: Callable[[], str]
-    reason: str = 'Browser access can reach external hosts.'
+    reason: str
     """Why a held call needs approval, shown on the approval card."""
     check_available: Callable[[], Awaitable[str | None]] | None = None
     outside_uploads: Callable[[ValidatedToolArgs], Awaitable[Sequence[str]]] | None = None
