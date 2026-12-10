@@ -411,10 +411,9 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
 
             return OllamaProvider
         case 'github':
-            raise ValueError(
-                'GitHub Models was retired on 2026-07-30, and `GitHubProvider` was removed; '
-                'use another provider, such as `openai:` or `github-copilot:` for GitHub Copilot'
-            )
+            from .github import GitHubProvider  # pyright: ignore[reportDeprecated]
+
+            return GitHubProvider  # pyright: ignore[reportDeprecated]
         case 'github-copilot':
             from .github_copilot import GitHubCopilotProvider
 

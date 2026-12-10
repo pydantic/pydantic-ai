@@ -139,7 +139,8 @@ class GitHubCopilotProvider(_OpenAISDKProvider):
     API alone. Which ids you can reach also depends on your plan; list yours with
     `GET https://api.githubcopilot.com/models`.
 
-    This is not the retired GitHub Models provider.
+    This is not [`GitHubProvider`][pydantic_ai.providers.github.GitHubProvider], which served the
+    retired GitHub Models API.
     """
 
     @property

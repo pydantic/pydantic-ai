@@ -93,6 +93,7 @@ import httpx2
 
 from pydantic_ai.providers.gateway import gateway_provider
 from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.github import GitHubProvider
 from pydantic_ai.providers.github_copilot import GitHubCopilotProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 
@@ -113,6 +114,17 @@ async def construct_providers():
 
 
 asyncio.run(construct_providers())
+
+# The deprecated GitHub Models provider is not migrated to HTTPX2, so it stays importable but says
+# what to install instead of dying on `openai`'s dropped legacy HTTPX dependency.
+with warnings.catch_warnings():
+    warnings.simplefilter('ignore')
+    try:
+        GitHubProvider(api_key='test')
+    except ImportError as exc:
+        assert 'Please install `httpx` to use the GitHub Models provider' in str(exc), exc
+    else:
+        raise AssertionError('`GitHubProvider` built a client without legacy httpx')
 
 assert not any(name == 'httpx' or name.startswith('httpx.') for name in sys.modules), 'OpenAI providers imported httpx'
 """

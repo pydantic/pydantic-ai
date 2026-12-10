@@ -216,6 +216,14 @@ TEST_CASES = [
         BedrockConverseModel,
     ),
     pytest.param(
+        {'GITHUB_API_KEY': 'github-api-key'},
+        'github:xai/grok-3-mini',
+        'xai/grok-3-mini',
+        'github',
+        'openai',
+        OpenAIChatModel,
+    ),
+    pytest.param(
         {'GITHUB_COPILOT_API_KEY': 'github-copilot-api-key'},
         'github-copilot:claude-haiku-4.5',
         'claude-haiku-4.5',
@@ -356,15 +364,6 @@ def test_infer_model_allows_unknown_name_for_known_provider():
     model = infer_model('openai-chat:potato-5', lambda _: provider)
 
     assert model.model_name == 'potato-5'
-
-
-def test_infer_model_retired_github_models():
-    # Not a VCR test: inference fails before any provider request is built.
-    with pytest.raises(UserError) as exc_info:
-        infer_model('github:openai/gpt-5')
-    assert str(exc_info.value) == snapshot(
-        'GitHub Models was retired on 2026-07-30, and `GitHubProvider` was removed; use another provider, such as `openai:` or `github-copilot:` for GitHub Copilot'
-    )
 
 
 def test_infer_model_preserves_custom_provider_factory_error():

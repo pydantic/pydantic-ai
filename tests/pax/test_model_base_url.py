@@ -42,6 +42,7 @@ KEYS = (
     'DEEPSEEK_API_KEY',
     'ELEVENLABS_API_KEY',
     'FIREWORKS_API_KEY',
+    'GITHUB_API_KEY',
     'GITHUB_COPILOT_API_KEY',
     'GOOGLE_API_KEY',
     'GROQ_API_KEY',
@@ -101,6 +102,7 @@ PROVIDERS = (
     'fireworks',
     'gateway/anthropic',
     'gateway/openai',
+    'github',
     'github-copilot',
     'google',
     'google-cloud',
@@ -163,6 +165,7 @@ def missing_extras() -> dict[str, str]:
 
 
 @pytest.mark.usefixtures('environment')
+@pytest.mark.filterwarnings('ignore:`GitHubProvider` is deprecated:pydantic_ai._warnings.PydanticAIDeprecationWarning')
 @pytest.mark.parametrize('provider', PROVIDERS)
 def test_every_provider_is_built_with_the_base_url(provider: str, missing_extras: dict[str, str]) -> None:
     if provider in missing_extras:  # pragma: lax no cover

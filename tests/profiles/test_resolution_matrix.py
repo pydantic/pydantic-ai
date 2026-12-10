@@ -119,6 +119,7 @@ with try_import() as openai_imports:
     from pydantic_ai.providers.crusoe import CrusoeProvider
     from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.fireworks import FireworksProvider
+    from pydantic_ai.providers.github import GitHubProvider  # pyright: ignore[reportDeprecated]
     from pydantic_ai.providers.github_copilot import GitHubCopilotProvider
     from pydantic_ai.providers.heroku import HerokuProvider
     from pydantic_ai.providers.litellm import LiteLLMProvider
@@ -4487,6 +4488,76 @@ def test_moonshotai_kimi():
             'openai_chat_send_back_thinking_parts': 'field',
             'supports_forced_tool_choice': False,
             'openai_chat_supports_max_reasoning_effort': False,
+        }
+    )
+
+
+# =============================================================================
+# GitHub Models — multi-lab routing via OpenAIChatModel, 2-layer merge
+# =============================================================================
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_github_openai_bare_name():
+    """Bare model names (no `/` prefix) route to `openai_model_profile`."""
+
+    profile = GitHubProvider.model_profile('gpt-5.4')  # pyright: ignore[reportDeprecated]
+    assert _normalize(profile) == snapshot(
+        {
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'supports_image_output': True,
+            'json_schema_transformer': OpenAIJsonSchemaTransformer,
+            'supports_inline_system_prompts': True,
+            'supports_thinking': True,
+            'supported_native_tools': frozenset(
+                {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, ToolSearchTool, WebSearchTool}
+            ),
+            'openai_supports_encrypted_reasoning_content': True,
+            'openai_supports_reasoning': True,
+            'openai_responses_supports_reasoning_context': True,
+            'openai_supports_reasoning_effort_none': True,
+            'openai_supports_phase': True,
+            'delegates_unprompted': True,
+            'reinterprets_malformed_inputs': True,
+            'omits_handoff_evidence': True,
+            'ignores_stated_runtime_constraints': True,
+        }
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_github_xai_grok():
+    profile = GitHubProvider.model_profile('xai/grok-4')  # pyright: ignore[reportDeprecated]
+    assert _normalize(profile) == snapshot(
+        {
+            'supports_json_schema_output': True,
+            'supported_image_media_types': frozenset(
+                {'image/jpeg', 'image/png', 'image/vnd.microsoft.icon', 'image/webp', 'image/x-icon'}
+            ),
+            'supports_json_object_output': True,
+            'json_schema_transformer': OpenAIJsonSchemaTransformer,
+            'grok_supports_builtin_tools': True,
+            'grok_supports_stop_sequences': False,
+        }
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_github_meta_llama():
+    profile = GitHubProvider.model_profile('meta/llama-3.3-70b-instruct')  # pyright: ignore[reportDeprecated]
+    assert _normalize(profile) == snapshot({'json_schema_transformer': InlineDefsJsonSchemaTransformer})
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_github_deepseek():
+    profile = GitHubProvider.model_profile('deepseek/deepseek-r1')  # pyright: ignore[reportDeprecated]
+    assert _normalize(profile) == snapshot(
+        {
+            'json_schema_transformer': OpenAIJsonSchemaTransformer,
+            'supports_thinking': True,
+            'thinking_always_enabled': True,
+            'ignore_streamed_leading_whitespace': True,
         }
     )
 

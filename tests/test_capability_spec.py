@@ -1247,7 +1247,7 @@ def test_spec_provider_names() -> None:
     # Left out on purpose: a provider a spec can't configure and a deprecated one.
     # Those whose optional dependencies aren't installed aren't found at all.
     left_out = {cls.__name__ for cls in all_classes - resolved}
-    assert left_out == {'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider'}
+    assert left_out == {'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider'}
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
