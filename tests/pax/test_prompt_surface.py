@@ -1031,9 +1031,7 @@ def test_page_down_hint_moves_one_page_without_jumping_to_latest(keyboard: Keybo
     screen.surface.transcript_key('pageup')
     screen.surface.transcript_key('pageup')
     screen.surface.refresh()
-    frame = screen.surface._frame  # pyright: ignore[reportPrivateUsage]
-    assert frame is not None
-    assert f'{label} page down' in '\n'.join(frame.row_text(row) for row in range(frame.height))
+    assert any(f'{label} page down' in line for line in screen.lines())
     before = [Text.from_ansi(row).plain for row in screen.surface.view.window(width=80, height=5)]
     down = ControlHints(context='transcript', keyboard=keyboard).hint('page-down')
     screen.surface.transcript_key(down.keys[0])
@@ -1051,7 +1049,6 @@ def test_tiny_transcript_keeps_its_last_row_when_no_indicator_fits() -> None:
     screen.surface.scroll(1)
     assert screen.surface.view.anchor is not None
     assert screen.lines() == ['c', 'd', 'e', 'f', 'g', 'D']
-    assert not screen.surface._hint_on_transcript  # pyright: ignore[reportPrivateUsage]
 
 
 def test_a_url_cut_off_by_the_viewport_is_not_opened() -> None:

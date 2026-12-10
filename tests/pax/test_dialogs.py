@@ -180,6 +180,7 @@ async def test_dialog_widgets_refit_their_hints_on_resize_without_consuming_inpu
         assert '↑↓ scroll' in medium_frame
         assert 'q/Esc clos' not in medium_frame, 'the position indicator must not truncate a control'
     assert all(word not in narrow_frame for word in narrow_words)
+    assert ('↑↓' if widget_kind == 'pager' else 'Enter') not in narrow_frame
 
 
 async def test_choose_marks_the_current_option_and_shows_descriptions() -> None:
