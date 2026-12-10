@@ -793,10 +793,10 @@ _(This example is complete, it can be run "as is")_
     returned with `force_download` comes back without it. Saving that history again keeps what it
     loaded as.
 
-    This holds wherever such history is loaded from its serialized form, including a
-    [durable execution](durable_execution/overview.md) journal it decodes, such as Temporal's or that of
-    an engine using the JSON codec, written before the upgrade, and the harness's step persistence stores
-    and saved conversations. The `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}` validation
+    This holds wherever such history is loaded from its serialized form: a
+    [durable execution](durable_execution/overview.md) journal written before the upgrade that Pydantic AI
+    decodes (Temporal's, or one an engine writes with the JSON codec), and the harness's step persistence
+    stores and saved conversations. The `{'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}` validation
     context that earlier versions offered to load such history with all its files is deprecated: it no
     longer changes anything, and passing it to load a tool result emits a deprecation warning.
 
