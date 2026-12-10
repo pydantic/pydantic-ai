@@ -779,8 +779,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             parts = directory.relative_to(working_dir).parts
         except ValueError:
             return False
+        # Folding only adds matches: `ß` folds to `ss`, which a one-character `?` that matched it no longer matches.
         folded = [pattern.casefold() for pattern in self.nested_exclude]
-        return any(fnmatchcase(part.casefold(), pattern) for part in parts for pattern in folded)
+        return any(fnmatchcase(part, pattern) for part in parts for pattern in self.nested_exclude) or any(
+            fnmatchcase(part.casefold(), pattern) for part in parts for pattern in folded
+        )
 
     async def _enqueue_directory(
         self,

@@ -1397,6 +1397,28 @@ AAAAAAAAAAAAAAAAAAAA
         result = await self._read_files(tmp_path, [f'{name}/x.py'])
         assert _repo_notes(result.all_messages()) == []
 
+    async def test_ignoring_case_does_not_stop_a_pattern_matching_a_name_it_matched_as_written(
+        self, tmp_path: Path
+    ) -> None:
+        """`ß` folds to `ss`, which a one-character `?` no longer matches, so the name as written is checked too."""
+        _write(tmp_path / 'dep-ß' / 'AGENTS.md', 'DEPENDENCY BODY')
+        _write(tmp_path / 'dep-ß' / 'x.py', 'x')
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages) == 0:
+                yield {0: DeltaToolCall(name='read_file', json_args='{"path":"dep-ß/x.py"}', tool_call_id='x')}
+            else:
+                yield 'done'
+
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[
+                FileSystem(root_dir=tmp_path),
+                RepoContext(autoload_instructions=False, nested_inject='pointer', nested_exclude=('dep-?',)),
+            ],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+        assert _repo_notes(result.all_messages()) == []
+
     @pytest.mark.parametrize('limit', [pytest.param(5, id='over-budget'), pytest.param(None, id='pointer')])
     async def test_a_file_that_is_not_inlined_is_not_checked_for_a_frame(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int | None
