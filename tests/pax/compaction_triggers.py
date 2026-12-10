@@ -56,10 +56,11 @@ async def compacts_past_share(trigger: AgentCapability[None], share: float) -> b
 
     That's the threshold Pax builds from a `threshold` setting when no `context_window` is set.
     """
-    for window, size in ((100_000, 100_000), (None, 200_000)):
-        limit = int(size * share)
-        if not await compacts_at(trigger, input_tokens=limit + _MARGIN, window=window):
-            return False
-        if await compacts_at(trigger, input_tokens=limit - _MARGIN, window=window):
-            return False
-    return True
+    sides = [
+        (
+            await compacts_at(trigger, input_tokens=int(size * share) + _MARGIN, window=window),
+            await compacts_at(trigger, input_tokens=int(size * share) - _MARGIN, window=window),
+        )
+        for window, size in ((100_000, 100_000), (None, 200_000))
+    ]
+    return all(above and not below for above, below in sides)

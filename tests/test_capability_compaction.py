@@ -3299,3 +3299,35 @@ async def test_a_dropped_request_for_a_handler_does_not_silence_the_warning_that
         "Compaction was requested (reason 'threshold') for Ordered only",
         "Compaction was requested (reason 'threshold')",
     ]
+
+
+async def test_a_request_for_a_capability_dropped_on_every_step_warns_once():
+    """A run warns once about requests for a capability that isn't its own, however many it drops."""
+
+    @dataclass
+    class RequestEveryStep(AbstractCapability[Any]):
+        stranger: AbstractCapability[Any]
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.request_compaction(reason='threshold', handler=self.stranger)
+            return request_context
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[ToolCallPart('noop', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model), capabilities=[RequestEveryStep(Ordered('stranger', []))])
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    with pytest.warns(UserWarning) as warned:
+        result = await agent.run('hi')
+    assert result.output == 'done'
+    assert [str(warning.message).split(',')[0] for warning in warned] == [
+        "Compaction was requested (reason 'threshold') for Ordered only"
+    ]
