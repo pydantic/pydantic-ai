@@ -315,6 +315,11 @@ class TestRequireVerification:
             "Started background command: 'pytest'\nID: 1",
             {'ok': True},
             ToolReturn({'ok': True}),
+            ToolReturn(
+                'PID: 7 (supervisor)\nOutput: /tmp/o\nStatus: /tmp/s\n{"pid": 7, "exit_code": 0}',
+                metadata={'exit_code': None},
+            ),
+            ToolReturn('(no output)', metadata={'exit_code': True}),
         ],
     )
     async def test_a_check_that_has_not_finished_is_not_evidence(self, tmp_path: Path, output: object) -> None:
@@ -796,6 +801,30 @@ class TestRequireVerification:
         failed = await failing.run('Fix the bug')
         assert failed.output == 'Tests fail.'
         assert [(event.attempts, event.failed_commands) for event in failed_events] == [(0, ['bad/pytest -q'])]
+
+    async def test_tool_return_exit_code_metadata_takes_precedence_over_text(self, tmp_path: Path) -> None:
+        passed = await _agent(
+            tmp_path,
+            _write(),
+            _run('pytest -q'),
+            'Done.',
+            outputs=lambda command: ToolReturn('FAILED\n[exit code: 1]', metadata={'exit_code': 0}),
+        ).run('Fix the bug')
+        assert passed.output == 'Done.'
+        assert _attempts(passed.new_messages()) == []
+
+        events, hooks = _unverified()
+        failed = await _agent(
+            tmp_path,
+            _write(),
+            _run('pytest -q'),
+            'Done.',
+            capability=RequireVerification(max_attempts=0),
+            outputs=lambda command: ToolReturn('(no output)', metadata={'exit_code': 2}),
+            extra=[hooks],
+        ).run('Fix the bug')
+        assert failed.output == 'Done.'
+        assert [(event.attempts, event.failed_commands) for event in events] == [(0, ['pytest -q'])]
 
     async def test_records_spans(self, tmp_path: Path) -> None:
         exporter = InMemorySpanExporter()

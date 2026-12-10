@@ -332,6 +332,12 @@ telemetry spans; core already traces the tool call. `total_lines` is the
 deprecated name of `line_count`; it still reads, with a warning, and a payload
 saved under it still loads.
 
+`ShellToolset.shell` returns a `ToolReturn[str]` whose `metadata` carries
+`{'exit_code': exit_code}` from the same status read `CommandFinishedEvent`
+reports (`None` while the command is still running). Core copies it to
+`ToolReturnPart.metadata` without sending it to the model, so callers and UIs
+can read the outcome from saved history without parsing the result text.
+
 ## Working directory
 
 By default each command runs in the workspace's working directory and `cd` has

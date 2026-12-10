@@ -386,6 +386,20 @@ def test_reloaded_shell_exit_code_reads_metadata_only() -> None:
     ]
 
 
+def test_live_and_reloaded_non_shell_tool_exit_code_metadata_match() -> None:
+    """Any tool returning integer `exit_code` metadata gets the same `Item.exit_code` live and on reload."""
+    call = ToolCallPart('run_tests', {}, tool_call_id='t1')
+    result = ToolReturnPart('run_tests', '1 failed', tool_call_id='t1', metadata={'exit_code': 2})
+    translator = EventTranslator()
+    log = ItemLog()
+    for event in (FunctionToolCallEvent(part=call), FunctionToolResultEvent(part=result)):
+        for message in translator.translate(event):
+            log.apply(message)
+    [live_item] = log.items.values()
+    [reloaded_item] = history_items([ModelResponse(parts=[call]), ModelRequest(parts=[result])])
+    assert live_item.exit_code == reloaded_item.exit_code == 2
+
+
 def test_history_entries_follow_each_turn_with_its_usage_as_usage_reports_it() -> None:
     """A reloaded transcript shows each saved turn's usage line, as the turn's end showed it live."""
     messages = [

@@ -16,7 +16,7 @@ import pytest
 from pydantic import JsonValue
 
 from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.messages import ModelMessage, NativeToolCallPart, NativeToolReturnPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, NativeToolCallPart, NativeToolReturnPart, ToolReturn, UserPromptPart
 from pydantic_ai.models.function import (
     AgentInfo,
     BuiltinToolCallsReturns,
@@ -161,6 +161,7 @@ async def turns(
         calls: list[tuple[str, JsonValue]] = [
             ('lookup', {'query': 'x'}),
             ('broken', {}),
+            ('run_tests', {}),
             *[('edit_file', {'path': path, **args}) for path, args in EDITS.items()],
             ('write_file', {'path': 'new.py', 'content': 'new\n'}),
             ('shell', {'command': 'echo hi'}),
@@ -256,6 +257,11 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
     def broken() -> str:
         """A tool that asks the model to try again."""
         raise ModelRetry('try again')
+
+    @agent.tool_plain
+    def run_tests() -> ToolReturn[str]:
+        """A non-shell tool that reports an exit code in metadata."""
+        return ToolReturn('1 failed', metadata={'exit_code': 2})
 
     web_ = make_web(agent)
     url = f'/ws?token={TOKEN}&protocol={PROTOCOL}'

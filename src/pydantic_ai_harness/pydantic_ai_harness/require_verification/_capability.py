@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch
 from typing import Any
+
+from typing_extensions import TypeIs
 
 from pydantic_ai import CallToolsNode, DeferredToolRequests, PendingModelResponse, RunContext
 from pydantic_ai._capability_parts import check_operator_text
@@ -349,17 +351,12 @@ def _wrapped_up(messages: Sequence[ModelMessage]) -> bool:
     return any(isinstance(part, WrapUpPart) for message in messages[start:end] for part in message.parts)
 
 
-def _passed(result: object) -> bool | None:
-    """Whether a shell tool's result reports a command that passed; `None` while it is still running.
+def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:
+    return isinstance(value, Mapping)
 
-    The `shell` tool's result ends with its handles and, once the command finished, its JSON status;
-    `start_command` only reports that it started. Any other result is read by its last line, in the formats
-    of `run_command` and ACP's `run_command`: a failure trailer, or a pass.
-    """
-    if isinstance(result, ToolReturn):
-        result = result.return_value
-    if not isinstance(result, str):
-        return None
+
+def _passed_from_text(result: str) -> bool | None:
+    """Whether plain shell output reports a command that passed; `None` while it is still running."""
     # The last four lines, each one whole: the command's own output comes before the `shell` tool's handles.
     lines = result.rstrip().rsplit('\n', 4)[-4:]
     if len(lines) == 4 and _SUPERVISOR.match(lines[0]):
@@ -375,3 +372,19 @@ def _passed(result: object) -> bool | None:
     if len(lines) >= 3 and _SUPERVISOR.match(lines[-3]) or result.startswith('Started background command:'):
         return None
     return not lines[-1].startswith(_FAILED)
+
+
+def _passed(result: object) -> bool | None:
+    """Whether a shell tool's result reports a command that passed; `None` while it is still running.
+
+    A `ToolReturn` carrying an `exit_code` key in its `metadata` (as the `shell` tool returns) is
+    decided from that value without parsing text. Otherwise a `ToolReturn` unwraps to its
+    `return_value` and falls back to `_passed_from_text`.
+    """
+    if isinstance(result, ToolReturn):
+        metadata: object = result.metadata
+        if _is_mapping(metadata) and 'exit_code' in metadata:
+            exit_code = metadata['exit_code']
+            return exit_code == 0 if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+        result = result.return_value
+    return _passed_from_text(result) if isinstance(result, str) else None

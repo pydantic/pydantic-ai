@@ -1268,15 +1268,20 @@ def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:
     return isinstance(value, Mapping)
 
 
+def _metadata_exit_code(part: ToolReturnPart) -> int | None:
+    """The integer `exit_code` carried in `part.metadata`, or `None` when absent or not an `int`."""
+    metadata: object = part.metadata
+    exit_code = metadata.get('exit_code') if _is_mapping(metadata) else None
+    return exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+
+
 def _join_tool_result(history: _HistoryEntriesContext, part: ToolReturnPart) -> None:
     """Give `part`'s result to its call's item, when the history holds the call."""
     if tool := history.tools.get(part.tool_call_id):
         tool.text = tool_result_text(part)
         tool.state = tool_result_state(part)
         tool.diffs = _edit_diffs(history.edits.get(part.tool_call_id), part)
-        metadata: object = part.metadata
-        exit_code = metadata.get('exit_code') if _is_mapping(metadata) else None
-        tool.exit_code = exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+        tool.exit_code = _metadata_exit_code(part)
 
 
 def _add_response_entries(history: _HistoryEntriesContext, response: ModelResponse) -> None:
@@ -1394,7 +1399,10 @@ class EventTranslator:
         if isinstance(event, FunctionToolResultEvent):
             result = event.part
             state = tool_result_state(result)
-            return [ToolDone(id=result.tool_call_id, text=tool_result_text(result), state=state)]
+            messages: list[ItemMessage] = [ToolDone(id=result.tool_call_id, text=tool_result_text(result), state=state)]
+            if (exit_code := _metadata_exit_code(result)) is not None:
+                messages.append(ShellDone(id=result.tool_call_id, exit_code=exit_code))
+            return messages
         return self._harness(event)
 
     def _start(self, event: PartStartEvent) -> list[ItemMessage]:
