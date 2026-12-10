@@ -67,9 +67,9 @@ sent and what the run keeps, so `all_messages()` and durable replay see the hist
 Compaction is not redaction: a `ConversationStore` saves `result.conversation`, which can still hold
 output that clamping trimmed from the history before the run ended, so don't rely on compaction to
 delete sensitive tool output from stored transcripts. Because a `process_history` hook gets the request
-as the capabilities ahead of it left it, a request-only injector listed *before* `ClampOversizedMessages`,
-such as `Memory`, has its message written to the history too, on every request, whether or not anything
-was clamped: list injectors after it.
+as the capabilities ahead of it left it, a request-only injector listed *before* `ClampOversizedMessages`
+has its message written to the history too, on every request, whether or not anything was clamped:
+list injectors after it.
 
 ## Triggers
 
