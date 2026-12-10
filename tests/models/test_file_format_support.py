@@ -46,7 +46,6 @@ from .test_multimodal_tool_returns import (
     api_keys,  # pyright: ignore[reportUnusedImport]  # noqa: F401 (fixture)
     create_model,
     is_provider_available,
-    vertex_provider,  # pyright: ignore[reportUnusedImport]  # noqa: F401 (fixture)
 )
 
 with try_import():
@@ -249,21 +248,35 @@ def _updates_results(request: pytest.FixtureRequest) -> bool:
     )
 
 
-@pytest.fixture
-def probe_vertex_provider(vertex_provider: GoogleCloudProvider | None) -> GoogleCloudProvider | None:  # noqa: F811
-    """`vertex_provider` making the four attempts per request the recordings were made with.
+def _vertex_provider(project: str) -> GoogleCloudProvider:
+    """A Google Cloud provider that makes the four attempts per request the recordings were made with.
 
     The recordings come from `google-genai` 2, whose default is four attempts. Version 3 defaults to five, so on a
     recorded 500 a replay would read past it into the next file's recording. Version 2 doesn't replay them with
     `attempts=4` set, so it keeps its default.
     """
-    if vertex_provider is None or int(google_genai_version.split('.')[0]) < 3:
-        return vertex_provider
+    retry_options = HttpRetryOptions(attempts=4) if int(google_genai_version.split('.')[0]) >= 3 else None
     return GoogleCloudProvider(
-        project=os.getenv('GOOGLE_CLOUD_PROJECT', os.getenv('GOOGLE_PROJECT')) or 'pydantic-ai',
-        location=os.getenv('GOOGLE_LOCATION', 'global'),
-        retry_options=HttpRetryOptions(attempts=4),
+        project=project, location=os.getenv('GOOGLE_LOCATION', 'global'), retry_options=retry_options
     )
+
+
+@pytest.fixture
+def probe_vertex_provider(request: pytest.FixtureRequest, vertex_provider_auth: None) -> GoogleCloudProvider | None:
+    """The Google Cloud provider for a `google_vertex*` probe, and `None` for the others.
+
+    The recorded URIs name the `pydantic-ai` placeholder project, so CI replays them without a real one.
+    """
+    if 'google_vertex' not in request.node.name:
+        return None
+    if not is_provider_available('google_vertex'):  # pragma: no cover
+        pytest.skip('google is not installed')
+    project = os.getenv('GOOGLE_CLOUD_PROJECT', os.getenv('GOOGLE_PROJECT'))
+    if not project and os.getenv('CI'):
+        project = 'pydantic-ai'
+    if not project:  # pragma: no cover
+        pytest.skip('GOOGLE_CLOUD_PROJECT not set')
+    return _vertex_provider(project)
 
 
 @pytest.mark.moves_cache_prefix(reason='each request is its own one-off conversation, with a different file')
@@ -336,12 +349,13 @@ def test_profile_agrees_with_probe(
     provider: ProviderName,
     api_keys: dict[str, str],  # noqa: F811
     bedrock_provider: BedrockProvider,
-    vertex_provider: GoogleCloudProvider | None,  # noqa: F811
 ):
     if not is_provider_available(provider):  # pragma: no cover
         pytest.skip(f'{provider} is not installed')
-    # Only the profile is read, so xAI gets a provider of its own instead of the fixture, which replays a cassette.
+    # Only the profile is read, so xAI and Google Cloud get providers of their own instead of the fixtures, which replay
+    # a cassette and need a project.
     xai_provider = XaiProvider(api_key='test') if provider == 'xai' else None
+    vertex_provider = _vertex_provider('pydantic-ai') if provider.startswith('google_vertex') else None
     profile = create_model(
         provider, api_keys, bedrock_provider, xai_provider, vertex_provider, model_name=PROBE_MODELS[provider]
     ).profile

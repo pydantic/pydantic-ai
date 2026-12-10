@@ -348,7 +348,7 @@ def create_model(
     elif provider == 'google_vertex_interactions':
         assert vertex_provider is not None
         return GoogleInteractionsModel(model_name, provider=vertex_provider, profile=profile)
-    elif provider == 'google_vertex':  # pragma: no cover
+    elif provider == 'google_vertex':
         assert vertex_provider is not None
         return GoogleModel(model_name, provider=vertex_provider, profile=profile)
     elif provider == 'openai_chat':
