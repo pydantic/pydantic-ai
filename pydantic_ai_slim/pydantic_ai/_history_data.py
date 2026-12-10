@@ -5,11 +5,10 @@ from __future__ import annotations as _annotations
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import cache
 from typing import Literal, get_args
 
 from ._capability_parts import effective_authority
-from ._framing import DataTag, RegisteredTag, neutralize_tags, refuse_framework_tag, wrap as _wrap
+from ._framing import DataTag, RegisteredTag, neutralize_json_tags, neutralize_tags, refuse_framework_tag, wrap as _wrap
 from .exceptions import UserError
 from .messages import (
     AudioUrl,
@@ -79,16 +78,6 @@ _MARKUP_OPENER = re.compile(r'<(?=\s*\\+/|!--|!\[CDATA\[|\?)')
 """The `<` of markup a reader could take as hiding or ending what follows: a comment, a CDATA section or a processing
 instruction, and a closing tag with backslashes before its slash, as a JSON string writes one (`<\\/tag>`)."""
 _CAPPED_ROLES = ('tool_return', 'retry', 'data')
-
-
-@cache
-def _json_tag_opener(tag: str) -> re.Pattern[str]:
-    r"""The `<` of an opening or closing `tag` whose name is followed by `"` or `\`, which `wrap` doesn't see.
-
-    In a JSON string, as a structured tool result is written, that's the end of the string or the start of an escape
-    such as `\n`, either of which a reader may take as the tag's end.
-    """
-    return re.compile(rf'<(?=\s*(?:\\*/\s*)?{re.escape(tag)}["\\])', re.IGNORECASE)
 
 
 _AUTHORITY_RANK: dict[str, int] = {'none': 0, 'user': 1, 'operator': 2}
@@ -232,7 +221,8 @@ def _finished(
     part_max_chars: int | None,
 ) -> str:
     """The element for a part's `role`, `text` and `attributes`: its text escaped, and capped where `role` is."""
-    text = _json_tag_opener(tag).sub('&lt;', _MARKUP_OPENER.sub('&lt;', text))
+    # Every framing tag, not only `tag`: a JSON spelling of another frame in the reader's prompt is no less one.
+    text = neutralize_json_tags(_MARKUP_OPENER.sub('&lt;', text))
     if part_max_chars is not None and role in _CAPPED_ROLES and attributes.get('authority', 'none') == 'none':
         # Escape before cutting, so the cap bounds what the reader receives. A cut inside `&lt;` leaves no `<`.
         text = _cut(neutralize_tags(text), part_max_chars)
