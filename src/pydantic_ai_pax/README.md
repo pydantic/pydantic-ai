@@ -406,6 +406,12 @@ Each model keeps its own settings. Change them later with `/model settings`, or 
 shortcuts: `/effort high` sets reasoning effort, and `/fast` picks the speed of Codex
 models, ultrafast by default on the models that offer it.
 
+Pax also includes `orcarouter`, `refuseless`, `synthetic` (synthetic.new), and
+`deepinfra`. Use `/login PROVIDER` for an API key, then `/model PROVIDER:MODEL_ID`,
+or set the service's `PROVIDER_API_KEY` environment variable. See the
+[hosted provider reference](docs/reference.md#orcarouter-refuseless-synthetic-and-deepinfra)
+for endpoints, named accounts, and per-model overrides.
+
 ### Sign in: `/login` and `/accounts`
 
 `/login openai-codex` signs in with your ChatGPT subscription. `/login github-copilot`

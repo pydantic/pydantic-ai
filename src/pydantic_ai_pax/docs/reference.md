@@ -1384,6 +1384,30 @@ Manual entry still accepts a key from https://openrouter.ai/keys in a masked pro
 
 The connection is saved in the configured Python keyring backend after selection, or in a per-user `0600` file when no keyring backend exists, as described in [Codex authentication](#codex-authentication). Backend security depends on your keyring configuration. Tokens are not stored in SQLite or command history. The selected model persists across restarts. Select the provider again to browse its live models or reconfigure the saved connection. Discovery is explicit and has a 20-second network timeout; redirects are not followed. Agent inference uses Pydantic AI core.
 
+### OrcaRouter, Refuseless, Synthetic, and DeepInfra
+
+Pax runs these services through their OpenAI-compatible Chat Completions APIs:
+
+| Provider prefix | Environment variable | Default endpoint |
+| --- | --- | --- |
+| `orcarouter` | `ORCAROUTER_API_KEY` | `https://api.orcarouter.ai/v1` |
+| `refuseless` | `REFUSELESS_API_KEY` | `https://api.refuseless.com/v1` |
+| `synthetic` ([synthetic.new](https://synthetic.new)) | `SYNTHETIC_API_KEY` | `https://api.synthetic.new/openai/v1` |
+| `deepinfra` | `DEEPINFRA_API_KEY` | `https://api.deepinfra.com/v1/openai` |
+
+Set the service's environment variable, or run `/login PROVIDER` to enter a key
+privately or choose a `/keys` entry. A saved login takes precedence over the
+environment. Named accounts work with `/login PROVIDER@PROFILE` too.
+
+Choose a starter model in `/model add`, or type `/model PROVIDER:MODEL_ID` for
+any model the service offers. Model IDs retain slashes and colons, for example
+`/model synthetic:syn:small:text`. The picker uses the bundled catalog, not a
+live discovery request. A model's **API key** and **Base URL** rows in
+`/model settings` can override the login key and default endpoint.
+
+These prefixes are Pax integrations, not Pydantic AI core model identifiers.
+In a Python agent, use core's `OpenAICompatibleProvider` with the endpoint above.
+
 ### Saved API keys
 
 Open `/keys` to browse and manage saved API keys in a full-screen menu.

@@ -1,0 +1,46 @@
+"""Named hosted endpoints using core's OpenAI-compatible model and provider."""
+
+import os
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.models import Model, infer_model
+from pydantic_ai.providers import Provider
+
+if TYPE_CHECKING:
+    from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+ENDPOINTS = {
+    'orcarouter': 'https://api.orcarouter.ai/v1',
+    'refuseless': 'https://api.refuseless.com/v1',
+    'synthetic': 'https://api.synthetic.new/openai/v1',
+    'deepinfra': 'https://api.deepinfra.com/v1/openai',
+}
+
+MODELS = (
+    'orcarouter:openai/gpt-4o-mini',
+    'refuseless:glm-5.3-abliterated',
+    'synthetic:syn:small:text',
+    'deepinfra:Qwen/Qwen3-14B',
+)
+"""Starter catalog entries; any model ID can also be added explicitly."""
+
+
+def provider(name: str, *, api_key: str | None = None, base_url: str | None = None) -> 'OpenAICompatibleProvider':
+    """Build a named service without falling back to OpenAI's credentials or endpoint."""
+    from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+    variable = f'{name.upper()}_API_KEY'
+    key = api_key if api_key is not None else os.environ.get(variable)
+    if not key:
+        raise UserError(f'Set {variable} or connect with /login {name}.')
+    return OpenAICompatibleProvider(name, base_url=base_url or ENDPOINTS[name], api_key=key)
+
+
+def model(name: str, *, provider_factory: Callable[[str], 'Provider[object] | OpenAICompatibleProvider']) -> Model:
+    """Resolve hosted names locally and leave core's names on its own inference path."""
+    prefix, _, model_name = name.partition(':')
+    if prefix not in ENDPOINTS:
+        return infer_model(name, provider_factory=provider_factory)
+    return infer_model(f'openai-chat:{model_name}', provider_factory=lambda _: provider_factory(prefix))
