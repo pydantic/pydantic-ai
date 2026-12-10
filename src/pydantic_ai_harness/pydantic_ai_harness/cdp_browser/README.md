@@ -79,8 +79,14 @@ With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event 
 - Only the commands in `allowed_methods` can be sent; anything else is a retry naming the allowed ones. The
   defaults, `DEFAULT_ALLOWED_CDP_METHODS`, read and interact with the page through `Page`, `Runtime`, `DOM` and
   `Input` commands. They leave out `Browser.*` and `Target.*`, which reach beyond the tab, `Fetch.*` and
-  `Network.*`, which could lift the egress guard, and `DOM.setFileInputFiles` and `Input.dispatchDragEvent`,
-  which take host file paths.
+  `Network.*`, which could lift the egress guard, and `FILE_UPLOAD_CDP_METHODS`, the commands for file uploads
+  (`DOM.setFileInputFiles` sets a file input, `Page.setInterceptFileChooserDialog` intercepts the file chooser so one
+  can be set, `Input.dispatchDragEvent` drops files): a page can send an uploaded file anywhere it may reach. Add those
+  to `allowed_methods` to allow uploads, and check each call before it runs with `await uploads_outside(method, params,
+  root=root)`, which returns an `OutsideUpload` (the path as written, and the file Chrome would read) for each file from
+  outside `root`. It follows symlinks, retries relative paths (Chrome resolves them against its host process's
+  directory) and paths holding a NUL, and counts a network path as outside without resolving it, since that would
+  contact its server.
 - `Page.navigate` only opens `http://` and `https://` URLs, and a URL the egress policy refuses is a retry that
   names the reason.
 - `Page.captureScreenshot` returns the image as image content, so a vision model sees the page rather than a base64
@@ -96,6 +102,34 @@ With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event 
 - Results come back whole. Under Code Mode they stay in the script; without it, add
   [Tool Output Limits](../tool_output_limits/) to cap what reaches the model.
 
+To allow uploads only from a workspace, refuse other files in a `before_tool_execute` hook (or raise
+`ApprovalRequired` instead, to let a person decide):
+
+```python {title="cdp_browser_uploads.py"}
+from pathlib import Path
+
+from pydantic_ai import Agent, ModelRetry, RunContext, ToolDefinition
+from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai_harness import CDPBrowser
+from pydantic_ai_harness.cdp_browser import DEFAULT_ALLOWED_CDP_METHODS, FILE_UPLOAD_CDP_METHODS, uploads_outside
+
+hooks = Hooks()
+
+
+@hooks.on.before_tool_execute(tools=['browser_cdp'])
+async def workspace_uploads_only(
+    ctx: RunContext, *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+) -> ValidatedToolArgs:
+    if outside := await uploads_outside(str(args.get('method')), args.get('params'), root=Path('workspace')):
+        raise ModelRetry(f'Upload only files from the workspace, not {", ".join(u.written for u in outside)}')
+    return args
+
+
+browser = CDPBrowser(allowed_methods=(*DEFAULT_ALLOWED_CDP_METHODS, *FILE_UPLOAD_CDP_METHODS))
+agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[browser, hooks])
+```
+
 The tool allows three retries in a row, since CDP mistakes are common and the model corrects them from the message.
 
 ## Options
@@ -108,7 +142,7 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. Do not use `chrome-headless-shell`, which keeps network prediction on (see [Egress](#egress-and-ssrf)). |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
 | `user_data_dir` | `None` | A Chrome profile directory to use and keep across runs; `None` gives each run a throwaway one (see [Keeping a profile](#keeping-a-profile)). |
-| `extra_args` | `()` | More Chrome flags, added after the ones `CDPBrowser` always passes. Flags it sets itself, such as `--proxy-server`, `--user-data-dir` or `--disable-features`, flags that open pages or leave the profile, such as `--app` or `--incognito`, and anything not starting with `--` raise `UserError`. |
+| `extra_args` | `()` | More Chrome flags, added after the ones `CDPBrowser` always passes. Flags it sets itself, such as `--proxy-server`, `--user-data-dir` or `--disable-features`, flags that open pages or leave the profile, such as `--app`, `--incognito` or `--profile-directory`, and anything not starting with `--` raise `UserError`. |
 | `allowed_methods` | `DEFAULT_ALLOWED_CDP_METHODS` | The CDP commands the model may send. |
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
@@ -184,8 +218,14 @@ Chrome runs one process per profile. A run whose `user_data_dir` a running Chrom
 concurrent run of the same agent, opens a tab of its own in that Chrome and closes only that tab, and the popups it
 opened, when it ends. It finds the Chrome through the `DevToolsActivePort` file in the profile, and launches a new
 one when the file is missing or nothing answers on its port. The shared Chrome keeps the launch options
-(`headless`, `chrome_path`, `chrome_sandbox`, `extra_args`) and the egress proxies of the run that started it, and
-closes when that run ends (in `'agent'` scope, when its capability is closed), taking the other runs' tabs with it.
+(`headless`, `chrome_path`, `chrome_sandbox`, `extra_args`) and the egress proxies of the run that started it.
+
+The launching run keeps Chrome open until the runs in its process that attached to it have ended: its `agent.run()`
+(in `'agent'` scope, its capability's `aclose()` or `async with` exit) returns only then, once Chrome has exited, or
+after 30 seconds, when it closes Chrome under them. A Pax session that launched Chrome, for example, finishes closing
+once the other sessions on its profile have. A run starting while it waits launches a new Chrome once it has closed. A
+run in another process loses its tab when the launching run ends, and every run loses it if the launching run is
+cancelled.
 
 A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings, `chrome_sandbox`,
 `headless` and `extra_args`, whose launching process is still running, since the egress proxies are the launching
@@ -415,16 +455,21 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
   reset covers only the stores listed in [Keeping a profile](#keeping-a-profile), and a Chrome release can add
   more. Where egress must be strict, use the throwaway profile or enforce egress outside the browser.
 - Runs sharing a Chrome through `user_data_dir` each intercept the requests of every tab in it, the others' tabs
-  included, and each answers dialogs on the others' tabs too. Give them the same egress settings. A run that
-  attached loses its tab when the run that launched Chrome ends. The download denial is the launching
-  run's setting, which Chrome keeps only while that run's connection is open.
+  included, and each answers dialogs on the others' tabs too. Attaching requires the same egress settings, so each
+  interceptor applies the same policy. The run that launched Chrome keeps it open until the runs in its process that
+  attached to it end, but a run in another process loses its tab when the launching run ends. The download denial is
+  the launching run's setting, which Chrome keeps only while that run's connection is open.
 - Runs sharing a Chrome are not isolated from each other: they share its cookies and storage, and a run's CDP
   commands can read pages in another run's tab, for example through DOM node ids. Give runs that must not see
   each other's pages separate `user_data_dir`s, or none.
 - With `keep_open=True`, the window left for the person is outside the egress policy, and runs on its profile fail
   until it is closed (see [Showing the window and keeping it open](#showing-the-window-and-keeping-it-open)).
-- On Windows, runs never attach to another run's Chrome: `CDPBrowser` cannot tell there whether the launching process is
-  still running, so a second run on a profile in use fails instead. A `user_data_dir` there must be under the home
-  folder, since Windows has no owner and mode bits to check that it is private.
+- On Windows, runs in separate processes never share a Chrome: `CDPBrowser` cannot tell there whether the launching
+  process is still running, so a run in another process on a profile in use fails instead. A `user_data_dir` there
+  must be under the home folder, since Windows has no owner and mode bits to check that it is private.
 - Runs in one process find or launch the Chrome on a profile one at a time. Runs in separate processes that start
-  on the same idle profile at once can both launch one, and the second Chrome hands over to the first.
+  on the same idle profile at once can both launch one: the second Chrome hands over to the first, so the second run
+  fails with `RuntimeError`, and rarely the first run times out too. Retry a run that fails this way.
+- A process that dies without its cleanup (killed, or out of memory) leaves the Chrome it launched running on a
+  kept profile, without the egress guard. Later runs on that profile fail with a `RuntimeError` naming its PIDs
+  until you stop that Chrome.

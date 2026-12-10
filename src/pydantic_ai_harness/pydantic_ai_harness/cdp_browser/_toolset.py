@@ -9,7 +9,7 @@ import json
 import os
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, nullcontext, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Annotated, Literal, Self
 from urllib.parse import urlparse
@@ -31,7 +31,7 @@ from pydantic_ai_harness._browser_egress import (
     request_kind,
 )
 from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
-from pydantic_ai_harness._typeguards import is_str_keyed_dict
+from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import (
     CLOSED_ERRORS,
     SHUTDOWN_GRACE_SECONDS,
@@ -73,9 +73,76 @@ DEFAULT_ALLOWED_CDP_METHODS: tuple[str, ...] = (
 """The CDP commands the model may send by default: reading and interacting with the page.
 
 Anything else is refused, including `Browser.*` and `Target.*` (which reach beyond the tab), `Fetch.*` and
-`Network.*` (which could lift the egress guard), and `DOM.setFileInputFiles` and `Input.dispatchDragEvent` (which
-take host file paths).
+`Network.*` (which could lift the egress guard), and `FILE_UPLOAD_CDP_METHODS`.
 """
+
+FILE_UPLOAD_CDP_METHODS: tuple[str, ...] = (
+    'DOM.setFileInputFiles',
+    'Page.setInterceptFileChooserDialog',
+    'Input.dispatchDragEvent',
+)
+"""The CDP commands for file uploads: setting a file input, intercepting the chooser so one can be set, dropping files.
+
+Left out of `DEFAULT_ALLOWED_CDP_METHODS`, since a page can send an uploaded file to any host it may reach. Add them
+to `allowed_methods` to allow uploads, and check each call with `uploads_outside` before it runs, such as in a
+`before_tool_execute` hook.
+"""
+
+
+def _upload_paths(method: str, params: object) -> list[str]:
+    """The host files a `browser_cdp` call uploads: a file input's `files`, or the `data.files` of a drag event."""
+    try:  # Check what Chrome receives: `CDPClient.send` sends `json.dumps` of the params, tuples and int keys included.
+        params = json.loads(json.dumps(params))
+    except (TypeError, ValueError):  # `send` can't send it either.
+        return []
+    if method == 'DOM.setFileInputFiles':
+        holder = params
+    elif method == 'Input.dispatchDragEvent':
+        holder = params.get('data') if is_str_keyed_dict(params) else None
+    else:
+        return []
+    files = holder.get('files') if is_str_keyed_dict(holder) else None
+    return [str(file) for file in files] if is_object_list(files) else []
+
+
+@dataclass(frozen=True)
+class OutsideUpload:
+    """A file a `browser_cdp` call uploads from outside the allowed root."""
+
+    written: str
+    """The path as the model wrote it."""
+    resolved: Path | None
+    """The file Chrome would read, symlinks followed; `None` for a network path, which is never resolved."""
+
+
+async def uploads_outside(method: str, params: object, *, root: Path) -> list[OutsideUpload]:
+    """The files a `browser_cdp` call uploads from outside `root`.
+
+    Symlinks are followed. A network path (UNC, like `//server/share`) counts as outside without being resolved, since
+    resolving it would contact its server.
+
+    Raises:
+        ModelRetry: A path is relative, which Chrome resolves against its host process's directory, or holds a NUL,
+            which path resolution and Chrome read differently.
+    """
+    if not (files := _upload_paths(method, params)):
+        return []
+    if any('\x00' in file for file in files):
+        raise ModelRetry('Upload paths must not contain NUL characters')
+    # Either separator, as Windows reads `/\server`, and on every OS, so no host resolves one.
+    network: list[str] = []
+    local: list[str] = []
+    for file in files:
+        (network if file[:2].replace('/', '\\') == '\\\\' else local).append(file)
+    if relative := [file for file in local if not Path(file).is_absolute()]:
+        raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
+    workspace = await anyio.Path(root).resolve()
+    outside = [OutsideUpload(file, None) for file in network]
+    for file in local:
+        if not (resolved := Path(await anyio.Path(file).resolve())).is_relative_to(workspace):
+            outside.append(OutsideUpload(file, resolved))
+    return outside
+
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 """How long one `browser_cdp` call waits for its command and its awaited event, unless the model passes `timeout`."""
@@ -137,10 +204,14 @@ RESERVED_FLAGS = frozenset(
         '--disable-extensions',
         '--disable-extensions-except',
         '--load-extension',
+        '--disable-quic',
+        '--enable-quic',
+        '--origin-to-force-quic-on',
         # These open pages before the egress guard is attached, or move the run off the profile it was given.
         '--app',
         '--incognito',
         '--guest',
+        '--profile-directory',
         '--restore-last-session',
     }
 )
@@ -158,16 +229,19 @@ def check_keep_open(allow_keep_open: bool, user_data_dir: str | Path | None) -> 
 
 def check_extra_args(extra_args: Sequence[str]) -> tuple[str, ...]:
     """Refuse a flag in `RESERVED_FLAGS` and anything that is not a flag, and return the flags as a tuple."""
-    if positional := [index for index, arg in enumerate(extra_args) if not arg.strip().startswith('--')]:
-        # Chrome opens a bare argument as a URL at startup, before the egress guard is attached. The values are not
-        # repeated, since one can be a secret meant as a flag's `=value`.
+    names = [arg.strip().split('=', 1)[0] for arg in extra_args]
+    if positional := [index for index, name in enumerate(names) if not name.startswith('--') or name == '--']:
+        # Chrome opens a bare argument as a URL at startup, before the egress guard is attached, and a bare `--` ends
+        # its switches, so it opens the items after one too. The values are not repeated, since one can be a secret
+        # meant as a flag's `=value`.
         raise UserError(
-            f'extra_args takes only `--flag` or `--flag=value` items; item {", ".join(map(str, positional))} is not one.'
+            f'`extra_args` takes only `--flag` or `--flag=value` items; '
+            f'item {", ".join(map(str, positional))} is not one.'
         )
     # Chrome trims its arguments, and on Windows lowercases switch names, before reading them.
-    if reserved := sorted({flag.strip().split('=', 1)[0].lower() for flag in extra_args} & RESERVED_FLAGS):
+    if reserved := sorted({name.lower() for name in names} & RESERVED_FLAGS):
         raise UserError(
-            f'extra_args cannot set {", ".join(reserved)}: CDPBrowser sets these itself, from its own options and its '
+            f'`extra_args` cannot set {", ".join(reserved)}: `CDPBrowser` sets these itself, from its own options and its '
             'egress guard.'
         )
     return tuple(extra_args)
@@ -255,14 +329,13 @@ def egress_owner(policy: EgressPolicy) -> str:
         {
             'class': f'{type(policy).__module__}.{type(policy).__qualname__}',
             'instance': None if type(policy) is EgressPolicy else f'{os.getpid()}:{id(policy)}',
-            'allowed_domains': policy.allowed_domains,
-            'blocked_domains': policy.blocked_domains,
-            'block_private_addresses': policy.block_private_addresses,
-            'include_subdomains': policy.include_subdomains,
-            'allowlist_reach': sorted(policy.allowlist_reach),
-            'resolved_kinds': sorted(policy.resolved_kinds),
+            **{
+                field.name: frozenset(value) if is_object_list(value := getattr(policy, field.name)) else value
+                for field in fields(EgressPolicy)
+            },
         },
         sort_keys=True,
+        default=sorted,
     )
 
 
@@ -553,11 +626,14 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                 self._reopen_url = await self._own_url()
         finally:
             await self._close_own_tab()
-            self._client, self._tab = None, None
-            self._targets.clear()
+            self._tab = None
             try:
+                # Its events are still handled while it closes: a launching run waits there for the runs attached to
+                # its Chrome, whose requests and new targets its sessions pause too.
                 await stack.aclose()
             finally:
+                self._client = None
+                self._targets.clear()
                 self._reopen_url = None
 
     async def _own_url(self) -> str:

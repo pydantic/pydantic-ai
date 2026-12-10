@@ -1,4 +1,4 @@
-"""CDP Browser capability -- a throwaway Chrome the model drives with raw Chrome DevTools Protocol commands.
+"""CDP Browser capability -- a Chrome the model drives with raw Chrome DevTools Protocol commands.
 
 The dated external-service assumptions this package relies on (launch, auto-attach, request interception,
 teardown) are recorded in the `_client` module docstring.
@@ -104,12 +104,14 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     It must be new or empty on first use, never a person's own Chrome profile: each launch resets its site settings.
     `None` (default) gives each run a throwaway profile, removed when the run ends. Chrome runs one process per profile,
     so a run whose `user_data_dir` a running Chrome already uses, such as a concurrent run of the same agent, opens a
-    tab of its own in that Chrome instead of launching one. That Chrome keeps the launch options it was started with,
-    and closes when the run that launched it ends, or in `'agent'` scope when its capability is closed.
+    tab of its own in that Chrome instead of launching one. That Chrome keeps the launch options it was started with.
+    The run that launched it (in `'agent'` scope, its capability's close) waits for the runs in its process attached to
+    it, for up to 30 seconds, before closing it, and a run starting meanwhile launches a new Chrome after it has closed;
+    a run in another process loses its tab when the launching run ends.
     """
 
     extra_args: Sequence[str] = ()
-    """More Chrome command-line flags, such as `--window-size=1280,900`, added after the ones `CDPBrowser` always passes.
+    """More Chrome command-line flags, such as `--window-size=1280,900`, after the ones `CDPBrowser` always passes.
 
     Flags `CDPBrowser` sets itself, such as `--proxy-server`, `--user-data-dir` and `--disable-features`, raise
     `UserError`: a second one would replace its own, and with it the egress guard's set-up.
@@ -191,9 +193,11 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             raise UserError(
                 'overlay shows a person watching the browser where it acts, which needs a window: set headless=False.'
             )
-        # A tuple, so the same commands given as a list and as a tuple compare equal in `combine`.
+        # Normalized, so the same settings given in either form compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
         self.extra_args = check_extra_args(self.extra_args)
+        if self.user_data_dir is not None:
+            self.user_data_dir = Path(self.user_data_dir)
         self._policy = self.policy or EgressPolicy(
             allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses
         )

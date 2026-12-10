@@ -25,6 +25,8 @@ fake of the protocol, so these are what it cannot show. Re-check them against a 
 
 A kept profile (`user_data_dir`) relies on more, checked on Chrome for Testing 159:
 
+- On Linux and macOS, a running Chrome keeps `SingletonLock` in its profile directory, a link to `<hostname>-<pid>`.
+- On Windows, a running Chrome holds `lockfile` in its profile directory open without delete sharing.
 - `SystemInfo.getProcessInfo` lists one `type: 'browser'` entry, whose `id` is the browser process's PID.
 - A sub-profile's `Preferences`, and on macOS and Windows its `Secure Preferences`, hold the `SITE_STATE` keys:
   site permissions in `profile.content_settings.exceptions`, their defaults in
@@ -56,7 +58,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -83,6 +85,9 @@ STARTUP_TIMEOUT_SECONDS = 15.0
 
 SHUTDOWN_GRACE_SECONDS = 5.0
 """How long Chrome gets to exit after `Browser.close`, before its process group is killed."""
+
+PEER_WAIT_SECONDS = 30.0
+"""How long a launching run waits for the runs attached to its Chrome, which may be waiting on it, before closing it."""
 
 PROFILE_REMOVAL_ATTEMPTS = 20
 """How many times the profile directory removal is tried while Chrome's last child processes exit."""
@@ -126,8 +131,20 @@ guard: stored service workers and their Background Fetch jobs, pending downloads
 learned preconnects, and device-bound session refreshes. A best-effort reset of the stores known to send requests, not a
 complete list."""
 
-PROFILE_LOCKS: dict[Path, anyio.Lock] = {}
-"""One lock per kept profile, held while a run finds or launches its Chrome."""
+PROFILE_LOCKS: dict[Path, anyio.Condition] = {}
+"""One lock per kept profile, held while a run finds, launches or closes its Chrome."""
+
+
+@dataclass
+class ProfileLaunch:
+    """A Chrome this process launched on a kept profile, how many runs are attached to it, and whether it is closing."""
+
+    peers: int = 0
+    closing: bool = False
+
+
+PROFILE_LAUNCHES: dict[Path, ProfileLaunch] = {}
+"""The Chrome this process launched on each kept profile and has not closed."""
 
 CLOSED_ERRORS = (ConnectionError, ConnectionClosed)
 """What a command raises when the DevTools connection is gone."""
@@ -170,9 +187,7 @@ async def launch_chrome(
         profile = Path(await anyio.to_thread.run_sync(partial(tempfile.mkdtemp, prefix='pydantic-ai-chrome-')))
     else:
         profile = user_data_dir
-        # Before any file is changed, as they are that Chrome's live state.
-        if await anyio.to_thread.run_sync(profile_in_use, profile):
-            raise RuntimeError(PROFILE_IN_USE)
+        await anyio.to_thread.run_sync(check_unlocked, profile)
         with suppress(FileNotFoundError):
             await anyio.Path(profile / 'DevToolsActivePort').unlink()
         await anyio.to_thread.run_sync(reset_site_state, profile)
@@ -256,11 +271,15 @@ async def connect_or_launch_chrome(
         return
     # Created first, so a profile this run creates is checked too, and resolved once, so every check and read is on
     # the directory that was checked, even if a link to it is changed.
-    profile = anyio.Path(Path(user_data_dir).expanduser())
-    await profile.mkdir(mode=0o700, parents=True, exist_ok=True)
-    profile = Path(await profile.resolve())
+    profile = Path(user_data_dir).expanduser()
+    await anyio.to_thread.run_sync(make_private_dirs, profile)
+    profile = Path(await anyio.Path(profile).resolve())
     stack = AsyncExitStack()
-    async with PROFILE_LOCKS.setdefault(profile, anyio.Lock()):
+    lock = PROFILE_LOCKS.setdefault(profile, anyio.Condition())
+    async with lock:
+        # A closing launch takes no new peers, so it waits only for those it had: wait for it to close, then launch.
+        while (closing := PROFILE_LAUNCHES.get(profile)) is not None and closing.closing:
+            await lock.wait()
         try:
             client, attached = await _attach_or_launch(
                 stack,
@@ -280,14 +299,52 @@ async def connect_or_launch_chrome(
         except BaseException:
             await stack.aclose()
             raise
+        # A run attached to a Chrome this process launched is that launch's peer, and keeps the launch it counts in.
+        launch = PROFILE_LAUNCHES.get(profile) if attached else None
+        if launch is not None:
+            launch.peers += 1
+        elif not attached:
+            launch = PROFILE_LAUNCHES[profile] = ProfileLaunch()
     try:
         yield client, attached
     finally:
-        # A launching run holds the lock while its Chrome closes and a hand-off window takes the profile, so no launch
-        # on it starts in between.
+        # Shielded, so a cancelled run still closes what it holds.
         with anyio.CancelScope(shield=True):
-            async with nullcontext() if attached else PROFILE_LOCKS[profile]:
+            await lock.acquire()
+        try:
+            if attached and launch is not None:
+                launch.peers -= 1
+                lock.notify_all()
+            elif launch is not None:
+                # The launching run keeps Chrome, and the egress guard its caller holds, until its peers leave. Not
+                # shielded: a cancelled launching run closes Chrome under them rather than hang.
+                launch.closing = True
+                await _wait_for_peers(lock, launch, client)
+        finally:
+            try:
+                if not attached and PROFILE_LAUNCHES.get(profile) is launch:
+                    del PROFILE_LAUNCHES[profile]
                 await stack.aclose()
+            finally:
+                lock.notify_all()
+                lock.release()
+
+
+async def _wait_for_peers(lock: anyio.Condition, launch: ProfileLaunch, client: CDPClient) -> None:
+    """Wait, holding `lock`, until `launch` has no peers, its Chrome is gone, or `PEER_WAIT_SECONDS` have passed."""
+
+    async def notify_when_closed() -> None:
+        await client.wait_closed()
+        async with lock:
+            lock.notify_all()
+
+    # Bounded, since a peer's end may itself wait on the launching run, as with nested `'agent'` capabilities.
+    with anyio.move_on_after(PEER_WAIT_SECONDS):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(notify_when_closed)
+            while launch.peers > 0 and not client.closed:
+                await lock.wait()
+            tg.cancel_scope.cancel()
 
 
 async def _attach_or_launch(
@@ -307,10 +364,18 @@ async def _attach_or_launch(
             await attach.aclose()
         else:
             stack.push_async_exit(attach)
-            if await _recorded_owner(profile, ws_url) != owner:
+            record = await _launch_record(profile, ws_url)
+            if record is not None and not _launcher_alive(record, profile):
+                pids = ', '.join(map(str, await browser_pids(client)))
                 raise RuntimeError(
-                    f'A Chrome that CDPBrowser did not start with these settings is running on {profile}: '
-                    'close it, or use another user_data_dir.'
+                    f'Chrome (PID {pids}) on {profile} was started by a `CDPBrowser` run that has ended (on Windows, '
+                    'by any run in another process), and is not used without the egress controls that run held: '
+                    'stop it, or use another `user_data_dir`.'
+                )
+            if record is None or record.get('owner') != owner:
+                raise RuntimeError(
+                    f'A Chrome that `CDPBrowser` did not start with these settings is running on {profile}: '
+                    'close it, or use another `user_data_dir`.'
                 )
             return client, True
     client = await stack.enter_async_context(launch())
@@ -319,28 +384,48 @@ async def _attach_or_launch(
     return client, False
 
 
-def profile_in_use(profile: Path) -> bool:
-    """Whether a running Chrome on this host holds `profile`, as its `SingletonLock` link, `<host>-<pid>`, names."""
-    try:
-        host, _, pid = os.readlink(profile / 'SingletonLock').rpartition('-')
-    except OSError:
-        return False
-    return host == socket.gethostname() and pid.isdigit() and process_alive(int(pid))
-
-
 def process_alive(pid: int) -> bool:
     """Whether a process with this id is running."""
     if sys.platform == 'win32':  # pragma: no cover
-        # `os.kill` ends the process on Windows rather than probing it, so no process counts as running there, and
-        # runs on Windows never attach to another run's Chrome.
+        # `os.kill` ends the process on Windows rather than probing it, so no other process counts as running there.
         return False
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
+        # Another user's process holds a reused id: the launcher ran as us, since `check_private` passed.
         return False
-    except PermissionError:  # pragma: no cover
-        return True
     return True
+
+
+def check_unlocked(profile: Path) -> None:
+    """Refuse a profile a running Chrome holds, whose files a launch would otherwise reset under it.
+
+    Chrome's `SingletonLock` links to `<hostname>-<pid>`; one left by a Chrome that crashed is ignored, as Chrome does.
+    On Windows, a `lockfile` that can't be removed is held by a running Chrome.
+    """
+    if sys.platform == 'win32':
+        try:
+            (profile / 'lockfile').unlink(missing_ok=True)
+        except PermissionError:
+            raise RuntimeError(f'A Chrome is running on {profile}: close it, or use another `user_data_dir`.') from None
+        return
+    try:
+        host, _, pid = os.readlink(profile / 'SingletonLock').rpartition('-')
+    except OSError:
+        return
+    if host == socket.gethostname() and pid.isdigit() and process_alive(int(pid)):
+        raise RuntimeError(f'A Chrome (PID {pid}) is running on {profile}: close it, or use another `user_data_dir`.')
+
+
+def make_private_dirs(path: Path) -> None:
+    """Create `path` and its missing parents owner-only, whatever the umask, so `check_private` accepts them."""
+    missing: list[Path] = []
+    while not path.exists():
+        missing.append(path)
+        path = path.parent
+    for directory in reversed(missing):
+        with suppress(FileExistsError):
+            directory.mkdir(mode=0o700)
 
 
 def check_private(profile: Path) -> None:
@@ -354,23 +439,23 @@ def check_private(profile: Path) -> None:
     if getuid is None:
         if not profile.resolve().is_relative_to(Path.home().resolve()):
             raise RuntimeError(
-                f'{profile} is outside your home folder, which on Windows is the only place CDPBrowser can rely on '
-                'being private to you: use a user_data_dir under it.'
+                f'{profile} is outside your home folder, which on Windows is the only place `CDPBrowser` can rely on '
+                'being private to you: use a `user_data_dir` under it.'
             )
         return
     uid = getuid()
     info = profile.stat()
     if info.st_uid != uid or info.st_mode & 0o022:
         raise RuntimeError(
-            f'{profile} is owned by another user or writable by others, so CDPBrowser does not use a Chrome found '
-            'there: make it private to you, or use another user_data_dir.'
+            f'{profile} is owned by another user or writable by others, so `CDPBrowser` does not use a Chrome found '
+            'there: make it private to you, or use another `user_data_dir`.'
         )
     for parent in profile.resolve().parents:
         info = parent.stat()
         if info.st_uid not in (uid, 0) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
             raise RuntimeError(
-                f'{parent}, above {profile}, can be changed by another user, so CDPBrowser does not use a Chrome found '
-                'there: use a user_data_dir under a directory only you can change.'
+                f'{parent}, above {profile}, can be changed by another user, so `CDPBrowser` does not use a Chrome found '
+                'there: use a `user_data_dir` under a directory only you can change.'
             )
 
 
@@ -384,8 +469,8 @@ def claim_profile(profile: Path) -> None:
         return
     if any(profile.iterdir()):
         raise RuntimeError(
-            f'{profile} is not empty and CDPBrowser did not create it: CDPBrowser resets the site settings of the '
-            'profile it keeps, so give it a new or empty user_data_dir.'
+            f'{profile} is not empty and `CDPBrowser` did not create it: `CDPBrowser` resets the site settings of the '
+            'profile it keeps, so give it a new or empty `user_data_dir`.'
         )
     write_replacing(profile / OWNER_FILE, '{}')
 
@@ -396,15 +481,18 @@ async def check_own_browser(client: CDPClient, process: Process) -> None:
     A Chrome started on a profile another Chrome already holds hands over to it and exits, so the port file can be that
     other Chrome's, which this launch's settings must not be recorded for.
     """
-    info = await client.send('SystemInfo.getProcessInfo')
-    processes = info.get('processInfo')
-    browser = [
+    if await browser_pids(client) != [process.pid]:
+        raise RuntimeError('Another Chrome took over the profile while this one started: try again.')
+
+
+async def browser_pids(client: CDPClient) -> list[object]:
+    """The process ids Chrome reports for its browser process."""
+    processes = (await client.send('SystemInfo.getProcessInfo')).get('processInfo')
+    return [
         entry.get('id')
         for entry in (processes if is_object_list(processes) else [])
         if is_str_keyed_dict(entry) and entry.get('type') == 'browser'
     ]
-    if browser != [process.pid]:
-        raise RuntimeError('Another Chrome took over the profile while this one started: try again.')
 
 
 def reset_site_state(profile: Path) -> None:
@@ -441,8 +529,8 @@ def read_prefs(path: Path) -> object:
         return {}
     except ValueError:
         raise RuntimeError(
-            f'{path} is not valid JSON, so CDPBrowser cannot update its settings: remove it, or use another '
-            'user_data_dir.'
+            f'{path} is not valid JSON, so `CDPBrowser` cannot update its settings: remove it, or use another '
+            '`user_data_dir`.'
         ) from None
 
 
@@ -475,8 +563,8 @@ def refuse_link(path: Path, profile: Path) -> None:
     """Refuse a link inside `profile`, which could make the reset change files outside it."""
     if path.is_symlink():
         raise RuntimeError(
-            f'{path.relative_to(profile)} in {profile} is a link, so CDPBrowser cannot reset its site state: '
-            'replace it with a directory, or use another user_data_dir.'
+            f'{path.relative_to(profile)} in {profile} is a link, so `CDPBrowser` cannot reset its site state: '
+            'replace it with a directory, or use another `user_data_dir`.'
         )
 
 
@@ -496,21 +584,21 @@ def write_replacing(path: Path, text: str) -> None:
     os.replace(file.name, path)
 
 
-async def _recorded_owner(profile: Path, ws_url: str) -> str | None:
-    """The `owner` a launch recorded for the Chrome at `ws_url`, or `None` if that Chrome's launch recorded none."""
+async def _launch_record(profile: Path, ws_url: str) -> dict[str, object] | None:
+    """The record a launch on `profile` wrote for the Chrome at `ws_url`, or `None` if its launch wrote none."""
     try:
         record = json.loads(await anyio.Path(profile / OWNER_FILE).read_text())
     except (OSError, ValueError):
         return None
-    if not is_str_keyed_dict(record) or record.get('devtools') != ws_url:
-        return None
-    # The Chrome's egress proxies and download denial live in the launching process, so a Chrome that outlived it
-    # has neither.
+    return record if is_str_keyed_dict(record) and record.get('devtools') == ws_url else None
+
+
+def _launcher_alive(record: Mapping[str, object], profile: Path) -> bool:
+    """Whether a recorded Chrome's launching run still runs: its egress proxies and download denial live there."""
     launcher = record.get('launcher')
-    if not isinstance(launcher, int) or not process_alive(launcher):
-        return None
-    owner = record.get('owner')
-    return owner if isinstance(owner, str) else None
+    if launcher == os.getpid():
+        return profile in PROFILE_LAUNCHES
+    return isinstance(launcher, int) and process_alive(launcher)
 
 
 async def existing_devtools_url(profile: Path) -> str | None:
@@ -535,7 +623,7 @@ def devtools_url(lines: Sequence[str]) -> str | None:
 
 @asynccontextmanager
 async def connect_devtools(ws_url: str) -> AsyncGenerator[ClientConnection]:
-    """Open the DevTools websocket on a socket connected to it directly, so a proxy from the environment never sees it."""
+    """Open the DevTools websocket on a direct socket, so a proxy from the environment never sees it."""
     sock = socket.socket()
     try:
         sock.setblocking(False)
