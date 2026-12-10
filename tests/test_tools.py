@@ -2358,6 +2358,30 @@ def _approval_decision_events(exporter: 'InMemorySpanExporter') -> list[tuple[st
     ]
 
 
+def _denial_decision_events(exporter: 'InMemorySpanExporter') -> list[tuple[str, dict[str, Any]]]:
+    """The approval decision events recorded for denied calls: `(span name, event attributes)`.
+
+    A denied call gets no `execute_tool` span of its own, so the batch path records
+    its event on the run span, which is where this collects it from.
+    """
+    return [
+        (span.name, dict(event.attributes or {}))
+        for span in exporter.get_finished_spans()
+        if (span.attributes or {}).get('gen_ai.operation.name') == 'invoke_agent'
+        for event in span.events
+        if event.name == 'pydantic_ai.tool.approval_decision'
+    ]
+
+
+def _execute_tool_span_names(exporter: 'InMemorySpanExporter') -> list[str]:
+    """The names of the exported `execute_tool` spans, in the order they finished."""
+    return [
+        span.name
+        for span in exporter.get_finished_spans()
+        if (span.attributes or {}).get('gen_ai.operation.name') == 'execute_tool'
+    ]
+
+
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_approval_recorded_on_tool_span():
     """An approved deferred call records the decision as an event on the resumed run's `execute_tool` span."""
@@ -2391,8 +2415,8 @@ def test_deferred_tool_approval_recorded_on_tool_span():
 
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
-def test_deferred_tool_denial_recorded_on_tool_span():
-    """A denied deferred call records the decision as an event on an `execute_tool` span, though the tool never runs."""
+def test_deferred_tool_denial_recorded_on_run_span():
+    """A denied deferred call records the decision as an event on the run span, and gets no tool span."""
     exporter = InMemorySpanExporter()
     executed: list[bool] = []
     agent = _approval_test_agent(exporter, executed)
@@ -2407,14 +2431,15 @@ def test_deferred_tool_denial_recorded_on_tool_span():
     )
     assert result.output == 'Done!'
     assert executed == []
-    assert _approval_decision_events(exporter) == snapshot(
+    assert _denial_decision_events(exporter) == snapshot(
         [
             (
-                'execute_tool my_tool',
+                'invoke_agent agent',
                 {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
             )
         ]
     )
+    assert _execute_tool_span_names(exporter) == []
 
 
 def _approval_batch_test_agent(
@@ -2472,18 +2497,23 @@ def test_deferred_tool_denial_recorded_when_sibling_tool_raises():
             deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied(), 'call-2': ToolApproved()}),
         )
     assert executed == ['other_tool']
+    assert _denial_decision_events(exporter) == snapshot(
+        [
+            (
+                'invoke_agent agent',
+                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
+            )
+        ]
+    )
     assert _approval_decision_events(exporter) == snapshot(
         [
             (
-                'execute_tool my_tool',
-                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
-            ),
-            (
                 'execute_tool other_tool',
                 {'gen_ai.tool.call.id': 'call-2', 'gen_ai.tool.name': 'other_tool', 'approved': True},
-            ),
+            )
         ]
     )
+    assert 'execute_tool my_tool' not in _execute_tool_span_names(exporter)
 
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
@@ -2507,13 +2537,14 @@ def test_deferred_tool_denial_recorded_before_sibling_tool_runs():
     denial_event_times = [
         event.timestamp
         for span in spans
-        if span.name == 'execute_tool my_tool'
+        if (span.attributes or {}).get('gen_ai.operation.name') == 'invoke_agent'
         for event in span.events
         if event.name == 'pydantic_ai.tool.approval_decision'
     ]
     sibling_span_starts = [span.start_time for span in spans if span.name == 'execute_tool other_tool']
     assert len(denial_event_times) == 1
     assert len(sibling_span_starts) == 1
+    assert 'execute_tool my_tool' not in _execute_tool_span_names(exporter)
     sibling_span_start = sibling_span_starts[0]
     assert sibling_span_start is not None
     assert denial_event_times[0] <= sibling_span_start
@@ -2583,7 +2614,7 @@ def test_approval_decision_not_recorded_when_span_is_not_recording():
 
 
 def test_supplied_denials_skipped_without_run_context():
-    """A batch's supplied denials are recorded on the run context's tracer; without one, there is nothing to record on."""
+    """A batch's supplied denials are recorded on the run's own span; without a run context, there is none."""
     from pydantic_ai._tool_execution import _record_supplied_denials
 
     tool_manager = ToolManager(toolset=FunctionToolset())
@@ -2628,19 +2659,24 @@ def test_deferred_tool_denial_recorded_when_handler_denies_inline():
     result = agent.run_sync('Hello')
     assert result.output == 'Done!'
     assert executed == []
-    assert _approval_decision_events(exporter) == snapshot(
+    assert _denial_decision_events(exporter) == snapshot(
         [
             (
-                'execute_tool my_tool',
+                'invoke_agent agent',
                 {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
             )
         ]
     )
+    assert _execute_tool_span_names(exporter) == []
 
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 def test_deferred_tool_denial_recorded_on_single_call_path():
-    """A denial resolved for one call through `ToolManager.handle_call` is recorded."""
+    """A denial resolved for one call through `ToolManager.handle_call` is recorded.
+
+    The event goes on the span the run has open at that point — the calling tool's
+    `execute_tool` span — and the denied call gets no `execute_tool` span of its own.
+    """
     exporter = InMemorySpanExporter()
     executed: list[str] = []
     tracer_provider = TracerProvider()
@@ -2678,16 +2714,17 @@ def test_deferred_tool_denial_recorded_on_single_call_path():
     assert _approval_decision_events(exporter) == snapshot(
         [
             (
-                'execute_tool my_tool',
+                'execute_tool outer',
                 {'gen_ai.tool.call.id': 'inner-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
             )
         ]
     )
+    assert 'execute_tool my_tool' not in _execute_tool_span_names(exporter)
 
 
 @pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
-def test_deferred_tool_denial_span_name_follows_instrumentation_version():
-    """With instrumentation version 2, a denied call's span uses that version's tool span name."""
+def test_deferred_tool_denial_recorded_with_instrumentation_version_2():
+    """With instrumentation version 2, a denied call's decision is recorded on the run span, with no tool span."""
     exporter = InMemorySpanExporter()
     executed: list[bool] = []
     tracer_provider = TracerProvider()
@@ -2723,14 +2760,47 @@ def test_deferred_tool_denial_span_name_follows_instrumentation_version():
     )
     assert result.output == 'Done!'
     assert executed == []
-    assert _approval_decision_events(exporter) == snapshot(
-        [
-            (
-                'running tool',
-                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False},
-            )
-        ]
-    )
+    events = _denial_decision_events(exporter)
+    assert len(events) == 1
+    assert events[0][1] == {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'approved': False}
+    assert _execute_tool_span_names(exporter) == []
+
+
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
+def test_deferred_tool_denial_not_recorded_without_instrumentation():
+    """Without instrumentation, a denial is not recorded on an enclosing host application's span."""
+    exporter = InMemorySpanExporter()
+    executed: list[bool] = []
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('Done!')])
+
+    agent = Agent(FunctionModel(llm), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        executed.append(True)
+        return x * 42
+
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    with tracer_provider.get_tracer('host').start_as_current_span('host span'):
+        result = agent.run_sync('Hello')
+        assert isinstance(result.output, DeferredToolRequests)
+        result = agent.run_sync(
+            message_history=result.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied()}),
+        )
+    assert result.output == 'Done!'
+    assert executed == []
+    assert [
+        event.name
+        for span in exporter.get_finished_spans()
+        for event in span.events
+        if event.name == 'pydantic_ai.tool.approval_decision'
+    ] == []
 
 
 @pytest.mark.parametrize('approval', [None, 'yes'])
