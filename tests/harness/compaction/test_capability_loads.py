@@ -36,10 +36,12 @@ from pydantic_ai_harness.compaction import (
     ClampOversizedMessages,
     ClearToolResults,
     RelevanceCompaction,
+    ResetCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
     compact_now,
 )
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 INSTRUCTIONS = 'Call get_forecast with a city name.'
@@ -401,6 +403,18 @@ class TestCapabilityLoadsAcrossCompaction:
         second_turn, _ = await _run_second_turn(make(preserve_loaded_capabilities=False), loader)
 
         assert second_turn.tools[0] == ['load_story']
+        assert (
+            "Compacting the conversation unloaded these stories: 'weather'. Their instructions and tools are no "
+            'longer available. Call `load_story` for any you still need before using its tools.'
+        ) in _user_texts(second_turn.requests[0])
+
+    async def test_reset_compaction_opt_out_note_uses_the_loaders_noun_and_tool_name(self) -> None:
+        loader = CapabilityLoader[None](noun={'singular': 'story', 'plural': 'stories'}, tool_name='load_story')
+        work_log = WorkLog[None](InMemoryWorkLogStore())
+        reset = ResetCompaction[None](work_log, max_messages=6, keep_messages=1, preserve_loaded_capabilities=False)
+        second_turn, _ = await _run_second_turn(reset, loader, work_log)
+
+        assert second_turn.tools[0] == ['load_story', 'read_work_log', 'search_work_log']
         assert (
             "Compacting the conversation unloaded these stories: 'weather'. Their instructions and tools are no "
             'longer available. Call `load_story` for any you still need before using its tools.'

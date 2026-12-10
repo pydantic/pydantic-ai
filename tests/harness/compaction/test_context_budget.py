@@ -15,7 +15,7 @@ from opentelemetry.trace import NoOpTracer, Tracer, get_tracer
 import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import Capability, Hooks
+from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -113,7 +113,9 @@ def _ctx(model: Any = None, *, messages: list[ModelMessage] | None = None) -> An
         model_settings: ModelSettings | None = None
         deps: None = None
         conversation_id: str | None = None
-        capabilities: dict[str, Any] = dataclasses.field(default_factory=dict[str, Any])
+        capabilities: dict[str, AbstractCapability[None]] = dataclasses.field(
+            default_factory=dict[str, AbstractCapability[None]]
+        )
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
         # Like a context outside an agent run's event stream, so no compaction events are emitted.
         _event_stream_buffer: None = None
