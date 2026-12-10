@@ -3651,7 +3651,7 @@ def test_litellm_openai_gpt():
         ),
     ],
 )
-def test_litellm_own_prefixes_resolve_like_the_vendor(litellm_name: str, vendor_name: str, expected: dict[str, Any]):
+def test_litellm_own_prefixes_resolve_like_the_vendor(litellm_name: str, vendor_name: str, expected: dict[str, object]):
     """LiteLLM's own `gemini/` and `vertex_ai/` prefixes get the family profile the vendor's `google/` and
     `anthropic/` names get, thinking included. https://github.com/pydantic/pydantic-ai/issues/12075"""
     profile = LiteLLMProvider.model_profile(litellm_name)
