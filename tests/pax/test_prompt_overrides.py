@@ -907,5 +907,10 @@ async def test_stock_single_model_override_does_not_fall_back_to_session(tmp_pat
         later = await shell.run_turn(TurnStart(text='after'))
         assert later.outcome == 'completed', later.error
         assert attempts == ['openai:gpt-5']
+        # A single-model override to B succeeds on B alone once B recovers.
+        attempts.clear()
+        override_ok = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 recovered'))
+        assert override_ok.outcome == 'completed', override_ok.error
+        assert attempts == ['anthropic:claude-opus-4-6']
     finally:
         await shell.close('exit')
