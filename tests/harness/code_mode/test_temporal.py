@@ -1760,6 +1760,45 @@ async def test_remote_turns_stay_in_the_workflow_under_temporal_agent(client: Cl
     assert 'monty_turn' not in _activity_types(history)
 
 
+with warnings.catch_warnings():
+    warnings.simplefilter('ignore', PydanticAIDeprecationWarning)
+    legacy_limited_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+        Agent(
+            FunctionModel(_code_mode_model),
+            name='code_mode_temporal_legacy_limited_agent',
+            toolsets=[FunctionToolset(tools=[add], id='math')],
+            capabilities=[CodeMode(id='code', resource_limits={'max_duration_seconds': 5})],
+        ),
+        activity_config=BASE_ACTIVITY_CONFIG,
+    )
+
+
+@workflow.defn
+class LegacyLimitedWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        result = await legacy_limited_agent.run('Calculate 3 + 4')
+        return result.output
+
+
+async def test_ignored_time_limit_warns_under_temporal_agent(client: Client, workflow_id: str) -> None:
+    """The deprecated `TemporalAgent` attaches no durability capability, yet its workflow drops the limit and says so."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[LegacyLimitedWorkflow],
+        activities=legacy_limited_agent.temporal_activities,
+        workflow_runner=_workflow_runner(),
+    ):
+        with pytest.warns(UserWarning, match='`max_duration_seconds` is ignored under Temporal'):
+            await client.execute_workflow(
+                LegacyLimitedWorkflow.run,
+                id=workflow_id,
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=30),
+            )
+
+
 async def test_remote_turns_refuse_results_too_large_for_one_turn(
     client: Client, workflow_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

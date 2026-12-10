@@ -5,6 +5,7 @@ The behavior itself, which engines keep or drop the limit, is covered in `test_c
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import replace
 
 import pytest
@@ -64,3 +65,14 @@ async def test_time_limit_that_is_kept_or_unset_does_not_warn() -> None:
     await _run_with_limit('Prefect', replays=False, limits={'max_duration_seconds': 5})
     await _run_with_limit('DBOS', replays=True, limits={'max_memory': 64 * 1024 * 1024})
     await _run_with_limit('DBOS', replays=True, limits={'max_duration_seconds': None})  # pyright: ignore[reportArgumentType]
+
+
+async def test_warning_promoted_to_an_error_is_not_remembered() -> None:
+    """A warning that raises hasn't been issued, so the next run still announces the dropped limit."""
+    limits: CodeModeResourceLimits = {'max_duration_seconds': 5}
+    with warnings.catch_warnings():
+        warnings.filterwarnings('error', message='`max_duration_seconds` is ignored')
+        with pytest.raises(UserWarning, match='ignored under Temporal'):
+            await _run_with_limit('Temporal', replays=True, limits=limits)
+    with pytest.warns(UserWarning, match='ignored under Temporal'):
+        await _run_with_limit('Temporal', replays=True, limits=limits)
