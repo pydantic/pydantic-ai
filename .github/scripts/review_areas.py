@@ -89,7 +89,7 @@ AREAS: tuple[Area, ...] = (
             'Tools, toolsets and MCP: tool definitions and schemas, JSON schema handling, the tool manager, '
             'toolset wrappers, MCP clients and servers, native (builtin) tools and the common tools.'
         ),
-        doc='pydantic_ai_slim/pydantic_ai/toolsets/AGENTS.md, native_tools/AGENTS.md',
+        doc='agent_docs/tools-and-mcp.md, pydantic_ai_slim/pydantic_ai/toolsets/AGENTS.md, native_tools/AGENTS.md',
         floor=_floor(
             rf'{_SLIM}(tools|tool_manager|mcp|_mcp|_mcp_apps|_mcp_compat|_function_schema|_tool_execution'
             rf'|_ssrf|_tool_search|_json_schema[^/]*)\.py'
