@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Awaitable, Callable
-from dataclasses import KW_ONLY, dataclass
-from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
+from dataclasses import KW_ONLY, dataclass, field
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
 
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -49,7 +49,7 @@ class ModelRequestId:
 
 @dataclass(frozen=True)
 class ModelRequestParams:
-    """Parameters of a model request operation; `model_id` selects the registered model."""
+    """Parameters of a model request or token-counting operation; `model_id` selects the registered model."""
 
     model_id: str | None = None
     _: KW_ONLY
@@ -57,6 +57,11 @@ class ModelRequestParams:
     model_settings: ModelSettings | None
     model_request_parameters: ModelRequestParameters
     run_context: RunContext[Any]
+    attempt: int = 1
+    """The [`attempt`][pydantic_ai.models.ModelRequestContext.attempt] at the request step this request is.
+
+    A streamed request's events record it in their [`origin`][pydantic_ai.messages.ModelResponseOrigin].
+    """
 
 
 @dataclass(frozen=True)
@@ -104,6 +109,20 @@ class ModelCompactMessagesParams:
     run_context: RunContext[Any]
 
 
+@dataclass(frozen=True)
+class ModelCountTokensId:
+    """Identifies a durable token-counting operation for engine configuration.
+
+    The count that [`UsageLimits.count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request]
+    runs ahead of a request takes the request's [`ModelRequestParams`][pydantic_ai.durable_exec.ModelRequestParams].
+    See the [durable backend guide](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/).
+    """
+
+    model_id: str | None = None
+    _: KW_ONLY
+    model_name: str
+
+
 @dataclass(frozen=True, kw_only=True)
 class EventStreamHandlerId:
     """Identifies a durable event-stream handler invocation for engine configuration.
@@ -121,6 +140,35 @@ class EventStreamHandlerParams:
     event: AgentStreamEvent
     _: KW_ONLY
     run_context: RunContext[Any]
+
+
+@dataclass(frozen=True)
+class _EventStreamHandlerBurst(EventStreamHandlerParams):
+    """Several workflow-side events handled in one durable unit: `event` is the first, `rest` the ones after it.
+
+    Only an engine that batches event-handler dispatch builds one, and only for two or more events, so a backend
+    that dispatches one unit per event only ever sees `EventStreamHandlerParams`. See
+    `BaseDurabilityCapability._batch_event_stream_dispatch`.
+    """
+
+    rest: tuple[AgentStreamEvent, ...] = field(default=(), kw_only=True)
+
+
+def event_stream_handler_params(
+    events: list[AgentStreamEvent], run_context: RunContext[Any]
+) -> EventStreamHandlerParams:
+    """The params for one handler unit over `events`: the public single-event params for one, a burst for more."""
+    first, *rest = events
+    if not rest:
+        return EventStreamHandlerParams(first, run_context=run_context)
+    return _EventStreamHandlerBurst(first, run_context=run_context, rest=tuple(rest))
+
+
+def handled_events(params: EventStreamHandlerParams) -> list[AgentStreamEvent]:
+    """The events one handler unit carries, in stream order."""
+    if isinstance(params, _EventStreamHandlerBurst):
+        return [params.event, *params.rest]
+    return [params.event]
 
 
 @dataclass(frozen=True)
@@ -217,6 +265,7 @@ class DynamicToolsetCallToolParams:
 DurableOperationId: TypeAlias = (
     ModelRequestId
     | ModelCompactMessagesId
+    | ModelCountTokensId
     | ModelCancelSuspendedResponseId
     | CapabilityOperationId
     | EventStreamHandlerId
@@ -367,8 +416,17 @@ class ParameterTransports:
     [Durable units in another process](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/#durable-units-in-another-process).
     """
 
+    # When a subclass overrides `prepare_function_call`, the shared dispatch dumps function tool
+    # arguments whose schema takes a `Json` value or a secret before `function_call`'s transport
+    # dumps them, with the `by_alias` and `round_trip` that transport dumps them with. Pydantic AI's
+    # own engines set these; see `_engine_support.dump_function_call_args`. Other subclasses get the
+    # defaults: a model nested in such an argument dumps by alias, which `revalidate_function_call`
+    # always reads back, as Pydantic validates by alias.
+    _function_args_by_alias: ClassVar[bool | None] = True
+    _function_args_round_trip: ClassVar[bool] = False
+
     def model_request(self, result_type: object) -> ParameterTransport[ModelRequestParams, Any]:
-        """Transport for model requests; `result_type` is the type the request operation returns."""
+        """Transport for model requests and the token counts ahead of them; `result_type` is the type the operation returns."""
         return IdentityParameterTransport()
 
     def compact_messages(self) -> ParameterTransport[ModelCompactMessagesParams, Any]:
@@ -404,7 +462,11 @@ class ParameterTransports:
 
         The default returns `params` unchanged. Engines whose arguments crossed the boundary as
         JSON return [`revalidate_function_call`][pydantic_ai.durable_exec.revalidate_function_call]'s
-        result, so the tool gets schema-validated Python values.
+        result, so the tool gets schema-validated Python values. Override it only to do that: when a
+        subclass overrides it, the arguments `function_call`'s transport dumps carry each `Json` value
+        as a JSON string and each `SecretStr`, `SecretBytes` or `Secret[T]` as its value, which only
+        revalidation turns back into the values the tool takes. So an override returns
+        `revalidate_function_call`'s result, or calls it first.
         """
         return params
 

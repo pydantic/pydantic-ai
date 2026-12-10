@@ -1,12 +1,12 @@
 from __future__ import annotations as _annotations
 
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Collection, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import cached_property
 from types import TracebackType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import anyio
 from opentelemetry.trace import Span, get_current_span
@@ -35,7 +35,8 @@ from .._fallback import (
     stamp_continuation_pin,
 )
 from .._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
-from ..exceptions import ModelAPIError
+from .._utils import acquire_shielded
+from ..exceptions import ModelAPIError, UserError
 from ..messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     ModelResponse,
@@ -49,6 +50,7 @@ from . import (
     ModelRequestParameters,
     StreamedResponse,
     _SettingsLayer,  # pyright: ignore[reportPrivateUsage]
+    _with_framing_announcement,  # pyright: ignore[reportPrivateUsage]
     infer_model,
 )
 from ._continuation import cancel_suspended_job, mark_suspended_job_cancelled
@@ -74,12 +76,22 @@ __all__ = 'FallbackModel', 'FallbackOn', 'ExceptionHandler', 'ResponseHandler', 
 _REPLACE_PREVIOUS_RESPONSE_KEY = 'replace_previous_response'
 
 
+class _NoFallbackProfileError(UserError, NotImplementedError):
+    """Raised when reading `FallbackModel.profile`, as its candidate models may each have a different one.
+
+    It is a `NotImplementedError`, as `Model.profile` has always raised for a `FallbackModel`, so a caller that falls
+    back for a model without a profile, like the framework's own checks, keeps doing so.
+    """
+
+
 @dataclass(init=False)
 class FallbackModel(Model):
     """A model that uses one or more fallback models upon failure.
 
     Apart from `__init__`, all methods are private or match those of the base class.
     """
+
+    _answers_requests_itself: ClassVar[bool] = False
 
     models: list[Model]
 
@@ -114,16 +126,33 @@ class FallbackModel(Model):
                 If the first parameter is hinted as `ModelResponse`, it's a response handler.
                 Otherwise (including untyped handlers and lambdas), it's an exception handler.
 
+                Naming [`ContentFilterError`][pydantic_ai.exceptions.ContentFilterError] also rejects a
+                refusal: any response with `finish_reason='content_filter'`, empty or with partial text. Naming
+                [`OutputTokenLimitExceeded`][pydantic_ai.exceptions.OutputTokenLimitExceeded] also rejects any
+                response the output token limit cut off, with `finish_reason='length'`. The agent only raises these
+                errors after a response is accepted, so in `fallback_on` each stands for that response. Likewise,
+                naming [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError] also rejects an
+                empty response the provider ended with `finish_reason='error'`, which the agent would otherwise send
+                the retry prompt, or, when the output type allows `None`, accept as `None`; the default
+                `(ModelAPIError,)` doesn't.
+
+                Naming [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] moves on
+                from a model that would ignore a setting the request relies on, like `stop_sequences`: the model
+                raises the warning as the attempt's error instead of emitting it, before anything is sent.
+
                 Response handlers only apply to non-streamed requests. A streamed request accepts
                 the response as is and emits a `UserWarning`. A request is streamed whenever
                 something consumes the run's events, including `run()` with an
-                `event_stream_handler` or an event listener.
+                `event_stream_handler` or an event listener. A streamed refusal, cut-off or empty error response
+                is accepted too, without a warning, as a stream's finish reason is only known once it was streamed.
         """
         super().__init__()
         self.models = [infer_model(default_model), *[infer_model(m) for m in fallback_models]]
         self._entered_count = 0
 
-        self._predicates = FallbackPredicates.parse(fallback_on, owner='FallbackModel')
+        self._predicates = FallbackPredicates.parse(
+            fallback_on, owner='FallbackModel', default='(ModelAPIError,)', judges_settings=True
+        )
 
     async def __aenter__(self) -> FallbackModel:
         """Enter all sub-models so their providers can manage HTTP client lifecycle."""
@@ -143,7 +172,10 @@ class FallbackModel(Model):
         exc_tb: TracebackType | None,
     ) -> bool | None:
         """Exit all sub-models, closing their providers' HTTP clients."""
-        async with self._enter_lock:
+        if self._entered_count == 0:
+            # No matching `__aenter__` - keep this a no-op so the model can be entered cleanly.
+            return None
+        async with acquire_shielded(self._enter_lock):
             self._entered_count -= 1
             if self._entered_count == 0:
                 await self._exit_stack.aclose()
@@ -161,7 +193,7 @@ class FallbackModel(Model):
 
     @property
     def provider(self) -> None:
-        return None  # pragma: no cover
+        return None
 
     @property
     def model_name(self) -> str:
@@ -237,6 +269,8 @@ class FallbackModel(Model):
         response handler, the messages are rewound (stripping the suspended response and
         trailing continuation request) and the normal fallback chain is tried.
         """
+        # Each candidate prepares the messages itself, with the request's `framing_announcement`.
+        model_request_parameters = _with_framing_announcement(model_request_parameters, model_settings)
         chain = self._chain()
         # Set once a pinned continuation fails and we rewind to the chain: the first successful response
         # the chain then produces is fresh generation superseding the stale suspended turn, so it must
@@ -255,7 +289,7 @@ class FallbackModel(Model):
                 with suppress_unsupported_setting_warnings():
                     _, prepared_parameters = pinned.prepare_request(model_settings, model_request_parameters)
                 prepared_messages = pinned.prepare_messages(messages, model_request_parameters)
-                with enforce_request_deadline(deadline):
+                with enforce_request_deadline(deadline), self._predicates.judging_settings():
                     response = await pinned.request(prepared_messages, model_settings, model_request_parameters)
             except Exception as exc:
                 if not await chain.falls_back(exc):
@@ -266,9 +300,7 @@ class FallbackModel(Model):
                 abandoned_response: ModelResponse | None = suspended_response
             else:
                 if not await chain.falls_back(response):
-                    if response.state == 'suspended':
-                        _stamp_continuation(response, pinned)
-                        carry_deadline(response, deadline)
+                    _stamp_if_suspended(response, pinned, deadline)
                     self._set_span_attributes(pinned, prepared_parameters)
                     return response
                 failure = response
@@ -316,7 +348,7 @@ class FallbackModel(Model):
                 # Each inner model has its own profile, so re-run `prepare_messages` per model.
                 prepared_messages = model.prepare_messages(messages, model_request_parameters)
                 deadline = start_request_deadline(model, model_settings, stream=False)
-                with enforce_request_deadline(deadline):
+                with enforce_request_deadline(deadline), self._predicates.judging_settings():
                     response = await model.request(prepared_messages, model_settings, model_request_parameters)
             except Exception as exc:
                 if await chain.falls_back(exc):
@@ -335,9 +367,7 @@ class FallbackModel(Model):
             # abandoned suspended turn (whether it ends complete or suspended), so mark it as a replace.
             if rewound:
                 _stamp_replace_previous(response)
-            if response.state == 'suspended':
-                _stamp_continuation(response, model)
-                carry_deadline(response, deadline)
+            _stamp_if_suspended(response, model, deadline)
             self._set_span_attributes(model, prepared_parameters)
             return response
 
@@ -365,6 +395,7 @@ class FallbackModel(Model):
         Response handlers are not applied: the response has already been streamed by the time
         it could be judged, so a `UserWarning` is emitted and the response is accepted as is.
         """
+        model_request_parameters = _with_framing_announcement(model_request_parameters, model_settings)
         chain = self._chain()
         # Set once a pinned continuation fails and we rewind to the chain: see the non-streaming `request`.
         rewound = False
@@ -383,11 +414,17 @@ class FallbackModel(Model):
                     with suppress_unsupported_setting_warnings():
                         _, prepared_parameters = pinned.prepare_request(model_settings, model_request_parameters)
                     prepared_messages = pinned.prepare_messages(messages, model_request_parameters)
-                    streamed_response = await stack.enter_async_context(
-                        request_stream_until_first_event(
-                            pinned, deadline, prepared_messages, model_settings, model_request_parameters, run_context
+                    with self._predicates.judging_settings():
+                        streamed_response = await stack.enter_async_context(
+                            request_stream_until_first_event(
+                                pinned,
+                                deadline,
+                                prepared_messages,
+                                model_settings,
+                                model_request_parameters,
+                                run_context,
+                            )
                         )
-                    )
                 except Exception as exc:
                     if not await chain.falls_back(exc):
                         self._set_span_attributes(pinned, prepared_parameters)
@@ -406,9 +443,7 @@ class FallbackModel(Model):
                     # Unlike `request()`, which stamps before returning, the streaming path stamps
                     # after `yield`: the final `state` is only known once the caller has consumed the
                     # stream. Callers must therefore call `get()` after the `async with` exits.
-                    if streamed_response.state == 'suspended':
-                        _stamp_continuation(streamed_response, pinned)
-                        carry_deadline(streamed_response, deadline)
+                    _stamp_if_suspended(streamed_response, pinned, deadline)
                     return
 
         try:
@@ -423,16 +458,17 @@ class FallbackModel(Model):
                             _, prepared_parameters = model.prepare_request(model_settings, model_request_parameters)
                         prepared_messages = model.prepare_messages(messages, model_request_parameters)
                         deadline = start_request_deadline(model, model_settings, stream=True)
-                        streamed_response = await stack.enter_async_context(
-                            request_stream_until_first_event(
-                                model,
-                                deadline,
-                                prepared_messages,
-                                model_settings,
-                                model_request_parameters,
-                                run_context,
+                        with self._predicates.judging_settings():
+                            streamed_response = await stack.enter_async_context(
+                                request_stream_until_first_event(
+                                    model,
+                                    deadline,
+                                    prepared_messages,
+                                    model_settings,
+                                    model_request_parameters,
+                                    run_context,
+                                )
                             )
-                        )
                     except Exception as exc:
                         if await chain.falls_back(exc):
                             self._record_failed_attempt(chain, model, exc, start)
@@ -454,20 +490,12 @@ class FallbackModel(Model):
                     yield streamed_response
                     # Stamp after `yield` (see the pinned path above): `state` is only final once the
                     # caller has consumed the stream, so callers must call `get()` after the context exits.
-                    if streamed_response.state == 'suspended':
-                        _stamp_continuation(streamed_response, model)
-                        carry_deadline(streamed_response, deadline)
+                    _stamp_if_suspended(streamed_response, model, deadline)
                     return
 
             chain.exhausted()
         except BaseException as error:
-            if rewound:
-                # The job of the response this request continued was cancelled when it was rewound, so the
-                # continuation loop the error reaches mustn't cancel it again.
-                mark_suspended_job_cancelled(error)
-            if not handed_over:
-                # Once the stream is handed over, the attempts it carries are counted with it.
-                carry_attempts(error, chain.log.attempts)
+            _annotate_stream_error(error, chain, rewound=rewound, handed_over=handed_over)
             raise
 
     async def cancel_suspended_response(self, response: ModelResponse) -> None:
@@ -505,7 +533,12 @@ class FallbackModel(Model):
 
     @cached_property
     def profile(self) -> ModelProfile:
-        raise NotImplementedError('FallbackModel does not have its own model profile.')
+        raise _NoFallbackProfileError(
+            '`FallbackModel` has no single model profile, as its candidate models may each have a different one: '
+            'inspect the profile of each model in `fallback_model.models` instead. In an agent, use '
+            '`Agent(model, capabilities=[ModelFallback(*fallback_models)])`, which resolves instructions and '
+            'model settings with `ctx.model` set to the model serving each attempt.'
+        )
 
     def _start_request_deadline(self, model_settings: ModelSettings | None, *, stream: bool) -> RequestDeadline | None:
         # Each model it tries gets fresh deadlines of its own instead.
@@ -538,10 +571,12 @@ class FallbackModel(Model):
     ) -> tuple[ModelSettings | None, ModelRequestParameters]:
         return model_settings, model_request_parameters
 
-    def _warn_if_thinking_overridden(self, layers: Sequence[_SettingsLayer]) -> None:
+    def _warn_if_thinking_overridden(
+        self, layers: Sequence[_SettingsLayer], *, suppressed: Collection[str] = frozenset()
+    ) -> None:
         # Each candidate resolves `thinking` itself, and checks its own `settings` in its `prepare_request`.
         for model in self.models:
-            model._warn_if_thinking_overridden(layers)
+            model._warn_if_thinking_overridden(layers, suppressed=suppressed)
 
     def _unified_effort(self, model_settings: ModelSettings | None) -> ThinkingEffort | None:
         # The request is recorded before a candidate is chosen, so it names an effort only if every candidate would
@@ -550,6 +585,15 @@ class FallbackModel(Model):
         merged = merge_model_settings(self.settings, model_settings)
         efforts: set[ThinkingEffort | None] = {model._unified_effort(merged) for model in self.models}
         return efforts.pop() if len(efforts) == 1 else None
+
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        # Any candidate may serve the request, so the history is only trimmed as every one of them would trim it: one
+        # from another provider can't send the compaction part, and needs the history before it. (Approach from #14012.)
+        merged = merge_model_settings(self.settings, model_settings)
+        first, *rest = (model._durable_unit_messages(messages, merged) for model in self.models)
+        return first if all(trimmed == first for trimmed in rest) else messages
 
     def prepare_messages(
         self,
@@ -623,8 +667,9 @@ class FallbackModel(Model):
             start,
             parent=span,
             tracer=policy.tracer if policy else None,
-            # Only a `fallback_on` response handler rejects a response here, unlike in the agent's attempt loop.
-            rejected_status='Response rejected by a `fallback_on` response handler',
+            # Only `fallback_on` rejects a response here, by a response handler or `ContentFilterError`, unlike in the
+            # agent's attempt loop.
+            rejected_status='Response rejected by `fallback_on`',
         )
 
 
@@ -637,6 +682,26 @@ def _pinned_request_deadline(
     to it. A nested `FallbackModel` gets none, as it carries over the deadlines of the model it picked itself.
     """
     return resume_deadline(start_request_deadline(model, model_settings, stream=stream), suspended_response)
+
+
+def _annotate_stream_error(error: BaseException, chain: FallbackChain, *, rewound: bool, handed_over: bool) -> None:
+    """Annotate an error leaving `FallbackModel.request_stream` for the code it reaches."""
+    if rewound:
+        # The job of the response this request continued was cancelled when it was rewound, so the
+        # continuation loop the error reaches mustn't cancel it again.
+        mark_suspended_job_cancelled(error)
+    if not handed_over:
+        # Once the stream is handed over, the attempts it carries are counted with it.
+        carry_attempts(error, chain.log.attempts)
+
+
+def _stamp_if_suspended(
+    response: ModelResponse | StreamedResponse, model: Model, deadline: RequestDeadline | None
+) -> None:
+    """Pin a suspended response to the model that produced it, and carry its request deadline to the continuation."""
+    if response.state == 'suspended':
+        _stamp_continuation(response, model)
+        carry_deadline(response, deadline)
 
 
 def _stamp_continuation(response: ModelResponse | StreamedResponse, model: Model) -> None:

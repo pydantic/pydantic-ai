@@ -27,15 +27,16 @@ import asyncio
 import re
 import time
 from collections import deque
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Coroutine, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, Generic, Literal
 
-import anyio
 from pydantic import Strict, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.in_flight import InFlightWork
 from pydantic_ai.messages import (
     AgentStreamEvent,
     PartDeltaEvent,
@@ -47,7 +48,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
-from pydantic_ai_harness._code_tools import NestedCallOutcome, run_nested_call
+from pydantic_ai_harness._code_tools import NestedCallOutcome, run_nested_call, schema_arg_names
+from pydantic_ai_harness._warn import warn_callable_renamed
 from pydantic_ai_harness.code_mode._events import (
     SpeculativeCallClaimedEvent,
     SpeculativeCallEvictedEvent,
@@ -100,21 +102,36 @@ class SpeculativeCall:
     sandbox_name: str
     original_name: str
     kwargs: dict[str, object]
-    task: asyncio.Task[NestedCallOutcome]
     launch_id: str
     started_at: float
     unsafe_epoch: int
     """The coordinator's `unsafe_epoch` at launch; the launch is claimable only while it is unchanged."""
     settled_at: float | None = None
     settle_emitted: bool = False
+    work: InFlightWork[None] = field(init=False)
+    """The run's registry handle on the launch, set right after `start()`; the registry owns the task."""
+    outcome: NestedCallOutcome | None = field(default=None, init=False)
+    """How the launch settled, kept here because the handle only exposes it by awaiting.
+
+    Stays `None` while running, when cancelled and when the call raised `panic`, so a cancelled launch
+    still reads as pending.
+    """
+    panic: BaseException | None = field(default=None, init=False)
+    """A failure that isn't an `Exception`, such as a native panic, which the claiming dispatch raises as a
+    cold call would. `NestedCallOutcome.error` only holds what the sandbox sees at the call site."""
+
+    def done(self) -> bool:
+        """Whether the launch has settled, however it ended."""
+        # `settled_at` is set by the launch itself, the handle's state only follows a loop iteration later.
+        return self.settled_at is not None or self.work.state != 'running'
 
     def settled_state(self) -> Literal['pending', 'ready', 'failed']:
         """Where this launch currently stands, for settled and eviction events."""
-        if not self.task.done() or self.task.cancelled():
-            return 'pending'
-        if self.task.exception() is not None:
+        if self.panic is not None:
             return 'failed'
-        return 'failed' if self.task.result().error is not None else 'ready'
+        if self.outcome is None:
+            return 'pending'
+        return 'failed' if self.outcome.error is not None else 'ready'
 
     def elapsed_ms(self) -> float:
         """Wall-clock from launch until settled, or until now while still running."""
@@ -205,7 +222,7 @@ _StrictBool = Annotated[bool, Strict()]
 """A declaration counts only when it is literally `True`, not a truthy stand-in."""
 
 
-class _McpSafetyHints(TypedDict, total=False):
+class _MCPSafetyHints(TypedDict, total=False):
     """The MCP tool annotations that vouch for early execution, as they arrive in tool metadata."""
 
     readOnlyHint: _StrictBool
@@ -215,7 +232,7 @@ class _SafetyDeclarations(TypedDict, total=False):
     """The tool metadata keys `speculate='declared'` reads; unrelated keys are ignored."""
 
     read_only: _StrictBool
-    annotations: _McpSafetyHints
+    annotations: _MCPSafetyHints
 
 
 _SAFETY_ADAPTER = TypeAdapter(_SafetyDeclarations)
@@ -318,8 +335,8 @@ def _literal_kwargs(call: ast.Call, name: str) -> dict[str, object] | None:
     return kwargs
 
 
-def _close_paren(code: str, start: int) -> int | None:
-    """Return the index just past the paren that closes `code[start]`, or `None` if still open.
+def _close_paren(code: str, start: int, stop: int) -> int | None:
+    """Return the index just past the paren that closes `code[start]`, or `None` if still open at `stop`.
 
     A small scanner rather than a parse: the enclosing statement is usually incomplete, so only
     the call expression itself can be balanced. Tracks nesting across all bracket kinds and skips
@@ -329,7 +346,7 @@ def _close_paren(code: str, start: int) -> int | None:
     depth = 0
     quote: str | None = None
     i = start
-    while i < len(code):
+    while i < stop:
         ch = code[i]
         if quote is not None:
             if ch == '\\':
@@ -349,7 +366,7 @@ def _close_paren(code: str, start: int) -> int | None:
     return None
 
 
-def _text_literal_calls(code: str, eligible: frozenset[str]) -> tuple[list[_ExtractedCall], int]:
+def _text_literal_calls(code: str, eligible: frozenset[str], budget: int) -> tuple[list[_ExtractedCall], int]:
     """Extract complete eligible calls straight from streamed text, closed statement or not.
 
     This is what makes launches fire as soon as a call finishes streaming: `_literal_calls` only
@@ -362,41 +379,73 @@ def _text_literal_calls(code: str, eligible: frozenset[str]) -> tuple[list[_Extr
     completion; the `def`/attribute lookbehind filters the two cheap-to-catch shapes.
 
     Also returns the characters the paren scanner walked, so the caller can charge it against
-    the scan budget: nested calls make the walks overlap, and the sum is what bounds the work.
+    the scan budget. Nested calls make the walks overlap, so their sum can grow quadratically with
+    nesting depth; the walks stop once they pass `budget`, so a scan that exhausts the budget does
+    at most `budget` of that work before the caller halts it. Per name, everything else here is
+    linear in `len(code)`.
     """
     out: list[_ExtractedCall] = []
     walked = 0
     for name in eligible:
-        for match in re.finditer(rf'\b{re.escape(name)}\s*\(', code):
-            before = code[: match.start()]
-            if before.rstrip().endswith('.') or re.search(r'\bdef\s*$', before):
-                continue
-            end = _close_paren(code, match.end() - 1)
-            if end is None:
-                # Every later occurrence sits inside this still-open call, so none of them is a
-                # launchable top-level call yet; stopping here keeps one scan linear.
-                walked += len(code) - match.start()
-                break
-            walked += end - match.start()
-            try:
-                expression = parse_code(code[match.start() : end], mode='eval')
-            except (SyntaxError, ValueError, RecursionError, MemoryError):
-                # Same set `closed_statements` guards: a NUL character is a `ValueError`, not
-                # a `SyntaxError`, and adversarial nesting can exhaust the parser.
-                continue
-            if not isinstance(expression.body, ast.Call):
-                continue  # pragma: no cover - a `name(...)` span that parses is always a Call
-            kwargs = _literal_kwargs(expression.body, name)
-            if kwargs is None:
-                continue
-            out.append(
-                _ExtractedCall(
-                    sandbox_name=name,
-                    kwargs=kwargs,
-                    line_start=before.count('\n') + 1,
-                    line_end=code[:end].count('\n') + 1,
-                )
+        calls, name_walked = _text_literal_calls_to(code, name, budget - walked)
+        out.extend(calls)
+        walked += name_walked
+        if walked > budget:
+            break
+    return out, walked
+
+
+_DEF_KEYWORD = re.compile(r'\bdef')
+
+
+def _text_literal_calls_to(code: str, name: str, budget: int) -> tuple[list[_ExtractedCall], int]:
+    """`_text_literal_calls` for the calls to one function `name`.
+
+    Each match only reads the whitespace before it and its own span, never the whole prefix:
+    rescanning the prefix per match would make one scan quadratic in `len(code)`.
+    """
+    out: list[_ExtractedCall] = []
+    walked = 0
+    newlines = 0
+    newlines_counted_to = 0
+    for match in re.finditer(rf'\b{re.escape(name)}\s*\(', code):
+        start = match.start()
+        # The whitespace before a match ends at the previous match's `(` at the latest, so these
+        # backward walks never overlap.
+        lookbehind = start
+        while lookbehind and code[lookbehind - 1].isspace():
+            lookbehind -= 1
+        if code.endswith('.', 0, lookbehind) or _DEF_KEYWORD.match(code, max(lookbehind - 3, 0), lookbehind):
+            continue
+        end = _close_paren(code, match.end() - 1, min(len(code), start + budget - walked))
+        if end is None:
+            # Every later occurrence sits inside this still-open call, so none of them is a
+            # launchable top-level call yet; stopping here keeps one scan linear. A walk cut
+            # short by the budget lands here too, and its charge exceeds what was left.
+            walked += len(code) - start
+            break
+        walked += end - start
+        try:
+            expression = parse_code(code[start:end], mode='eval')
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            # Same set `closed_statements` guards: a NUL character is a `ValueError`, not
+            # a `SyntaxError`, and adversarial nesting can exhaust the parser.
+            continue
+        if not isinstance(expression.body, ast.Call):
+            continue  # pragma: no cover - a `name(...)` span that parses is always a Call
+        kwargs = _literal_kwargs(expression.body, name)
+        if kwargs is None:
+            continue
+        newlines += code.count('\n', newlines_counted_to, start)
+        newlines_counted_to = start
+        out.append(
+            _ExtractedCall(
+                sandbox_name=name,
+                kwargs=kwargs,
+                line_start=newlines + 1,
+                line_end=newlines + code.count('\n', start, end) + 1,
             )
+        )
     return out, walked
 
 
@@ -424,6 +473,8 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
     _run_step: int | None = field(default=None, init=False)
     _tool_part_indexes: set[int] = field(default_factory=set[int], init=False)
     _unsafe_epoch: int = field(default=0, init=False)
+    _abandoned: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False)
+    """Launches that outlived their cancel budget, held so they aren't garbage-collected while still running."""
 
     @contextmanager
     def unsafe_call(self) -> Generator[None]:
@@ -494,23 +545,13 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 return
         match event:
             case PartStartEvent(part=ToolCallPart() as part) if part.tool_name == RUN_CODE_TOOL_NAME:
-                watch = _PartWatch(tool_call_id=part.tool_call_id, run_step=ctx.run_step)
-                if isinstance(part.args, str):
-                    watch.args_text = part.args
-                elif isinstance(part.args, dict):
-                    watch.args_dict = dict(part.args)
-                self._parts[part.tool_call_id] = watch
-                self._index_to_part[event.index] = part.tool_call_id
-                await self._scan(watch, ctx)
+                await self._scan(self._open_watch(part, event.index, ctx.run_step), ctx)
             case PartStartEvent():
                 self._index_to_part.pop(event.index, None)
             case PartDeltaEvent(delta=ToolCallPartDelta() as delta):
                 watch = self._watch_at(event.index, delta.tool_call_id)
                 if watch is not None:
-                    if isinstance(delta.args_delta, str):
-                        watch.args_text += delta.args_delta
-                    elif isinstance(delta.args_delta, dict):
-                        watch.args_dict = {**(watch.args_dict or {}), **delta.args_delta}
+                    self._extend_args(watch, delta)
                     await self._scan(watch, ctx)
             case PartEndEvent():
                 watch = self._watch_at(event.index, None)
@@ -523,6 +564,24 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
             case _:
                 pass
         await self._emit_settles(ctx)
+
+    def _open_watch(self, part: ToolCallPart, part_index: int, run_step: int) -> _PartWatch:
+        """Start watching a streamed `run_code` part, seeded with the arguments it started with."""
+        watch = _PartWatch(tool_call_id=part.tool_call_id, run_step=run_step)
+        if isinstance(part.args, str):
+            watch.args_text = part.args
+        elif isinstance(part.args, dict):
+            watch.args_dict = dict(part.args)
+        self._parts[part.tool_call_id] = watch
+        self._index_to_part[part_index] = part.tool_call_id
+        return watch
+
+    @staticmethod
+    def _extend_args(watch: _PartWatch, delta: ToolCallPartDelta) -> None:
+        if isinstance(delta.args_delta, str):
+            watch.args_text += delta.args_delta
+        elif isinstance(delta.args_delta, dict):
+            watch.args_dict = {**(watch.args_dict or {}), **delta.args_delta}
 
     async def _retire_stale(self, ctx: RunContext[AgentDepsT]) -> None:
         """Evict launches no snippet can legitimately claim any more.
@@ -578,16 +637,18 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
         if not final and newlines == watch.scanned_newlines:
             # No line boundary since the last scan: nothing can have closed. Report the grown
             # code for live rendering and skip the parse work.
-            await part_ctx.emit(SpeculativeCodeUpdateEvent(code=code, closed_statements=watch.closed_count))
+            await part_ctx.emit(SpeculativeCodeUpdateEvent(code=code, closed_statement_count=watch.closed_count))
             return
         watch.scanned_newlines = newlines
         watch.closed_count = self._count_closed(code, final=final)
-        await part_ctx.emit(SpeculativeCodeUpdateEvent(code=code, closed_statements=watch.closed_count))
+        await part_ctx.emit(SpeculativeCodeUpdateEvent(code=code, closed_statement_count=watch.closed_count))
         # Launch from the raw text, not the closed statements: a call is ready once its closing
         # paren has streamed, even while its enclosing statement (an `if` arm, a `with` body) is
         # still being generated. Rescans recount every occurrence in the grown prefix, so
         # `demanded` is reconciled to the count rather than incremented.
-        extracted_calls, walked = _text_literal_calls(self._ordered_prefix(code), step.eligible)
+        extracted_calls, walked = _text_literal_calls(
+            self._ordered_prefix(code), step.eligible, MAX_SCAN_WORK_CHARS - watch.scan_work_chars
+        )
         if not self._charge_scan_work(watch, walked):
             return
         seen: dict[str, int] = {}
@@ -663,6 +724,7 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
     ) -> None:
         sandbox_name = extracted.sandbox_name
         original_name = step.sanitized_to_original.get(sandbox_name, sandbox_name)
+        launch_id = f'{watch.tool_call_id}__spec_{watch.launched + 1}'
         parent_manager = ctx.tool_manager
         tool_manager = ToolManager(
             toolset=step.wrapped,
@@ -670,25 +732,55 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
             ctx=ctx,
             tools=step.wrapped_tools,
         )
-        watch.launched += 1
-        self.stats.launched += 1
-        launch_id = f'{watch.tool_call_id}__spec_{watch.launched}'
-        call_part = ToolCallPart(tool_name=original_name, args=extracted.kwargs, tool_call_id=launch_id)
+        args = schema_arg_names(step.wrapped_tools[original_name].tool_def, extracted.kwargs)
+        call_part = ToolCallPart(tool_name=original_name, args=args, tool_call_id=launch_id)
         call = SpeculativeCall(
             sandbox_name=sandbox_name,
             original_name=original_name,
             kwargs=extracted.kwargs,
-            task=asyncio.ensure_future(run_nested_call(tool_manager, call_part)),
             launch_id=launch_id,
             started_at=time.perf_counter(),
             unsafe_epoch=self._unsafe_epoch,
         )
-        call.task.add_done_callback(lambda _task, call=call: setattr(call, 'settled_at', time.perf_counter()))
+
+        async def settle() -> None:
+            # An error settles on the call, as for a cold call: the registry would otherwise end the
+            # run over a launch nobody may claim. A cancellation still propagates, so the handle settles
+            # as cancelled.
+            try:
+                call.outcome = await run_nested_call(tool_manager, call_part)
+            except (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit):
+                raise
+            except BaseException as exc:
+                # Native panics are `BaseException`s; the claiming dispatch raises them as a cold call would. Process
+                # signals and cancellation are not failures of the call, so they propagate instead of waiting for a claim.
+                call.panic = exc
+            finally:
+                call.settled_at = time.perf_counter()
+
+        try:
+            # `cancel`: a launch nobody claimed is worthless once the run is over, and the registry
+            # cancels it then, including when the run itself is cancelled. Durable engines that can't
+            # track work alongside the run raise here, as does a registry whose run has ended, and the
+            # launch is skipped: speculation is an optimization, so the snippet's own dispatch runs cold.
+            call.work = ctx.in_flight.start(
+                lambda: self._run_bounded(settle),
+                kind='speculative_tool_call',
+                name=original_name,
+                id=launch_id,
+                on_end='cancel',
+            )
+        # Speculation is off under every durable engine, and a run's stream events arrive before its registry
+        # closes, so no run reaches this.
+        except UserError:  # pragma: no cover
+            return
+        watch.launched += 1
+        self.stats.launched += 1
         watch.calls.setdefault(_canonical_key(sandbox_name, extracted.kwargs), deque()).append(call)
         await ctx.emit(
             SpeculativeCallLaunchedEvent(
                 launch_id=launch_id,
-                sandbox_function=sandbox_name,
+                sandbox_function_name=sandbox_name,
                 wrapped_tool_name=original_name,
                 arguments=extracted.kwargs,
                 line_start=extracted.line_start,
@@ -697,12 +789,33 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
             )
         )
 
+    async def _run_bounded(self, settle: Callable[[], Coroutine[Any, Any, None]]) -> None:
+        """Run a launch so that cancelling it waits for it to stop only within `CANCEL_TIMEOUT_SECONDS`.
+
+        The registry waits for cancelled work without a deadline, and a tool that swallows the
+        cancellation, or a plain `def` tool whose worker thread can't be interrupted, would then hold
+        run teardown until it returns. The launch therefore runs as an inner task that is abandoned
+        once the budget is spent, and kept in `_abandoned` until it finishes.
+        """
+        launch = asyncio.create_task(settle())
+        try:
+            # Not `await launch`: that would forward our cancellation and then wait for it without a deadline.
+            await asyncio.wait({launch})
+        except asyncio.CancelledError:
+            launch.cancel()
+            stopped, _ = await asyncio.wait({launch}, timeout=CANCEL_TIMEOUT_SECONDS)
+            if not stopped:
+                self._abandoned.add(launch)
+                launch.add_done_callback(self._abandoned.discard)
+            raise
+        launch.result()
+
     async def _emit_settles(self, ctx: RunContext[AgentDepsT]) -> None:
         """Report launches that finished since the watcher last saw stream traffic."""
         for watch in self._parts.values():
             for queue in watch.calls.values():
                 for call in queue:
-                    if call.settle_emitted or not call.task.done():
+                    if call.settle_emitted or not call.done():
                         continue
                     call.settle_emitted = True
                     await replace(ctx, tool_call_id=watch.tool_call_id, tool_name=RUN_CODE_TOOL_NAME).emit(
@@ -792,12 +905,7 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 if call.unsafe_epoch != self._unsafe_epoch:
                     continue
                 # Consume exceptional launches before adoption raises, so a retry can run cold.
-                if (
-                    call.task.done()
-                    and not call.task.cancelled()
-                    and call.task.exception() is None
-                    and call.task.result().usage_limit_exceeded is not None
-                ):
+                if call.outcome is not None and call.outcome.usage_limit_exceeded is not None:
                     continue
                 queue.remove(call)
                 return call
@@ -817,8 +925,16 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
         nested id instead.
         """
         execution.nested_calls[call_part.tool_call_id] = call_part
-        ready_at_claim = claimed.task.done()
-        outcome = await claimed.task
+        ready_at_claim = claimed.done()
+        try:
+            await claimed.work.result()
+        except asyncio.CancelledError:
+            # The dispatch was cancelled, e.g. by a snippet that raised before awaiting it: stop the launch as a
+            # cold call would be stopped, and wait for it to stop. The claim took it off every queue, so nothing
+            # else would. The wait is bounded: a launch gives up on its tool after `CANCEL_TIMEOUT_SECONDS`.
+            claimed.work.cancel()
+            await claimed.work.wait()
+            raise
         self.stats.adopted += 1
         watch = self._watch_for(ctx, execution)
         watch.hits += 1
@@ -832,7 +948,10 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 elapsed_ms=claimed.elapsed_ms(),
             )
         )
-        return execution.finish(call_part, outcome)
+        if claimed.panic is not None:
+            raise claimed.panic
+        assert claimed.outcome is not None, 'a launch that finished without a panic has its outcome'
+        return execution.finish(call_part, claimed.outcome)
 
     async def report_miss(
         self,
@@ -845,7 +964,7 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
         self._watch_for(ctx, execution).misses += 1
         await ctx.emit(
             SpeculativeCallMissedEvent(
-                sandbox_function=sandbox_name,
+                sandbox_function_name=sandbox_name,
                 wrapped_tool_name=call_part.tool_name,
                 nested_tool_call_id=call_part.tool_call_id,
             )
@@ -871,19 +990,24 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
             'wasted': len(evicted),
         }
 
-    async def close(self) -> None:
-        """Run-end cleanup: cancel every launch no snippet ever claimed.
+    async def aclose(self) -> None:
+        """Run-end cleanup: forget every launch no snippet ever claimed.
 
-        Shielded: a run cancelled through an anyio scope is level-triggered, so without the
-        shield the first `_cancel_watch` await below would be re-cancelled and every later
-        watch's launches would keep running past the run's end. Each `_cancel_watch` await is
-        bounded by `CANCEL_TIMEOUT_SECONDS`, so the shield cannot hold the unwind hostage.
+        The launches themselves are cancelled by the run's in-flight registry (`on_end='cancel'`),
+        which does it inside a shielded scope, so a run cancelled through an anyio scope still
+        stops them. Each launch waits at most `CANCEL_TIMEOUT_SECONDS` for its tool to stop, so a
+        tool that ignores the cancellation can't hold the run's end. This only drops the bookkeeping
+        and counts them as evicted.
         """
         parts, self._parts = self._parts, {}
         self._index_to_part.clear()
-        with anyio.CancelScope(shield=True):
-            for watch in parts.values():
-                await self._cancel_watch(watch)
+        for watch in parts.values():
+            self.stats.evicted += sum(len(queue) for queue in watch.calls.values())
+
+    async def close(self) -> None:
+        """Deprecated: renamed to `aclose`."""
+        warn_callable_renamed('SpeculationCoordinator.close', 'SpeculationCoordinator.aclose')
+        await self.aclose()
 
     async def _evict(
         self, ctx: RunContext[AgentDepsT], watch: _PartWatch
@@ -908,12 +1032,12 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
             for call in queue:
                 # Capture where the launch stood before cancellation rewrites it.
                 evicted.append((call, call.settled_state()))
-                call.task.cancel()
+                call.work.cancel()
                 self.stats.evicted += 1
         watch.calls.clear()
-        if evicted:
-            # Wait for the cancellations to unwind before the run moves on, but not forever: a
-            # tool that swallows the cancellation would otherwise hold the `run_code` result
-            # hostage. Abandoning such a task is safe, it starts no further tool calls.
-            await asyncio.wait({call.task for call, _ in evicted}, timeout=CANCEL_TIMEOUT_SECONDS)
+        # Wait for the cancellations to unwind before the run moves on. Each launch waits for its tool
+        # only within `CANCEL_TIMEOUT_SECONDS`, so a tool that swallows the cancellation can't hold the
+        # `run_code` result hostage. Abandoning such a tool is safe, it starts no further tool calls.
+        for call, _ in evicted:
+            await call.work.wait()
         return evicted

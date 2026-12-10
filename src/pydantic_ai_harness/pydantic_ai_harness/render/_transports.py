@@ -6,6 +6,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
+from pydantic import TypeAdapter
+
+from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai.durable_exec import DurabilityEngineSpec, ParameterTransports
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, InstructionPart, ModelMessage, ModelResponse
@@ -25,7 +28,7 @@ from ._compat import (
     ModelCancelSuspendedResponseParams,
     ModelCompactMessagesParams,
     ModelRequestParams,
-    RenderJsonTransport,
+    RenderJSONTransport,
     RenderRunContextCodec,
     ToolsetCallToolParams,
     ToolsetGetToolsParams,
@@ -41,8 +44,8 @@ from ._compat import (
     model_settings_from_json,
     model_settings_to_json,
     prepare_function_call_params,
-    resolve_function_tool_for_definition,
     resolve_mcp_tool_for_definition,
+    to_json_object,
 )
 
 Instructions = str | InstructionPart | Sequence[str | InstructionPart] | None
@@ -53,7 +56,6 @@ __all__ = (
     'RenderCapabilityOperationTransport',
     'RenderCompactMessagesTransport',
     'RenderDynamicCallTransport',
-    'RenderDynamicGetToolsTransport',
     'RenderEventStreamHandlerTransport',
     'RenderFunctionCallTransport',
     'RenderGetToolsTransport',
@@ -63,6 +65,10 @@ __all__ = (
 )
 
 AgentDepsT = TypeVar('AgentDepsT')
+
+# By alias, so nested models and pydantic dataclasses revalidate through the tool's alias-reading schema.
+# This adapter sees no field types, so a `TypedDict` or stdlib dataclass outside a model still ships by Python name.
+_FUNCTION_TOOL_ARGS = TypeAdapter(dict[str, object])
 
 
 @dataclass(kw_only=True)
@@ -84,8 +90,12 @@ class _ModelRequestPayload:
     messages: list[ModelMessage]
     model_settings: JSONObject | None
     model_request_parameters: ModelRequestParameters
+    telemetry_mcp_url_ids: set[str] | None = None
+    telemetry_mcp_url_toolset_ids: set[str] | None = None
+    telemetry_mcp_url_tool_names: set[str] | None = None
     run_context: JSONObject
     model_id: str | None = None
+    attempt: int = 1
 
 
 @dataclass(kw_only=True)
@@ -100,6 +110,9 @@ class _CompactMessagesPayload:
     messages: list[ModelMessage]
     model_settings: JSONObject | None
     model_request_parameters: ModelRequestParameters
+    telemetry_mcp_url_ids: set[str] | None = None
+    telemetry_mcp_url_toolset_ids: set[str] | None = None
+    telemetry_mcp_url_tool_names: set[str] | None = None
     streaming: bool
     instructions: str | None
     run_context: JSONObject
@@ -119,7 +132,7 @@ class _EventPayload:
     run_context: JSONObject
 
 
-class RenderFunctionCallTransport(Generic[AgentDepsT], RenderJsonTransport[ToolsetCallToolParams]):
+class RenderFunctionCallTransport(Generic[AgentDepsT], RenderJSONTransport[ToolsetCallToolParams]):
     result_type = CallToolResult
 
     def __init__(self, context_codec: RenderRunContextCodec[AgentDepsT], toolset: FunctionToolset[AgentDepsT]) -> None:
@@ -132,7 +145,7 @@ class RenderFunctionCallTransport(Generic[AgentDepsT], RenderJsonTransport[Tools
             raise ValueError(f'Function tool {params.name!r} has no resolved definition.')
         payload = _CallToolPayload(
             name=params.name,
-            tool_args=dump_json_object(dict[str, object], params.tool_args),
+            tool_args=to_json_object(_FUNCTION_TOOL_ARGS.dump_python(params.tool_args, mode='json', by_alias=True)),
             run_context=self._context_codec.dump(params.ctx),
             tool_def=tool.tool_def,
             original_name=function_tool_original_name(tool),
@@ -145,12 +158,7 @@ class RenderFunctionCallTransport(Generic[AgentDepsT], RenderJsonTransport[Tools
         ctx = self._context_codec.load(decoded.run_context)
         try:
             tool = (
-                resolve_function_tool_for_definition(
-                    self._toolset,
-                    decoded.tool_def,
-                    ctx=ctx,
-                    original_name=decoded.original_name,
-                )
+                self._toolset.tool_for_tool_def(decoded.tool_def, ctx=ctx, original_name=decoded.original_name)
                 if decoded.tool_def is not None
                 else None
             )
@@ -167,7 +175,7 @@ class RenderFunctionCallTransport(Generic[AgentDepsT], RenderJsonTransport[Tools
         )
 
 
-class RenderGetToolsTransport(Generic[AgentDepsT], RenderJsonTransport[ToolsetGetToolsParams]):
+class RenderGetToolsTransport(Generic[AgentDepsT], RenderJSONTransport[ToolsetGetToolsParams]):
     def __init__(self, context_codec: RenderRunContextCodec[AgentDepsT], *, result_type: object) -> None:
         self._context_codec = context_codec
         self.result_type = result_type
@@ -181,12 +189,7 @@ class RenderGetToolsTransport(Generic[AgentDepsT], RenderJsonTransport[ToolsetGe
         return ToolsetGetToolsParams(self._context_codec.load(decoded.run_context))
 
 
-class RenderDynamicGetToolsTransport(RenderGetToolsTransport[AgentDepsT]):
-    def __init__(self, context_codec: RenderRunContextCodec[AgentDepsT]) -> None:
-        super().__init__(context_codec, result_type=DynamicToolsResult)
-
-
-class RenderMCPCallTransport(Generic[AgentDepsT], RenderJsonTransport[ToolsetCallToolParams]):
+class RenderMCPCallTransport(Generic[AgentDepsT], RenderJSONTransport[ToolsetCallToolParams]):
     result_type = CallToolResult
 
     def __init__(
@@ -224,7 +227,7 @@ class RenderMCPCallTransport(Generic[AgentDepsT], RenderJsonTransport[ToolsetCal
         )
 
 
-class RenderDynamicCallTransport(Generic[AgentDepsT], RenderJsonTransport[DynamicToolsetCallToolParams]):
+class RenderDynamicCallTransport(Generic[AgentDepsT], RenderJSONTransport[DynamicToolsetCallToolParams]):
     result_type = CallToolResult
 
     def __init__(self, context_codec: RenderRunContextCodec[AgentDepsT]) -> None:
@@ -250,7 +253,7 @@ class RenderDynamicCallTransport(Generic[AgentDepsT], RenderJsonTransport[Dynami
         )
 
 
-class RenderCapabilityOperationTransport(Generic[AgentDepsT], RenderJsonTransport[CapabilityOperationParams]):
+class RenderCapabilityOperationTransport(Generic[AgentDepsT], RenderJSONTransport[CapabilityOperationParams]):
     def __init__(
         self,
         context_codec: RenderRunContextCodec[AgentDepsT],
@@ -277,34 +280,50 @@ class RenderCapabilityOperationTransport(Generic[AgentDepsT], RenderJsonTranspor
         )
 
 
-class RenderModelRequestTransport(Generic[AgentDepsT], RenderJsonTransport[ModelRequestParams]):
+def _restore_telemetry(
+    parameters: ModelRequestParameters, payload: _ModelRequestPayload | _CompactMessagesPayload
+) -> None:
+    """Restore the MCP URL provenance the provider request payload omits; telemetry reads it worker-side."""
+    parameters._telemetry_mcp_url_ids = payload.telemetry_mcp_url_ids or set()  # pyright: ignore[reportPrivateUsage]
+    parameters._telemetry_mcp_url_toolset_ids = payload.telemetry_mcp_url_toolset_ids or set()  # pyright: ignore[reportPrivateUsage]
+    parameters._telemetry_mcp_url_tool_names = payload.telemetry_mcp_url_tool_names  # pyright: ignore[reportPrivateUsage]
+
+
+class RenderModelRequestTransport(Generic[AgentDepsT], RenderJSONTransport[ModelRequestParams]):
     def __init__(self, context_codec: RenderRunContextCodec[AgentDepsT], *, result_type: object) -> None:
         self._context_codec = context_codec
         self.result_type = result_type
 
     def dump(self, params: ModelRequestParams) -> JSONObject:
+        parameters = params.model_request_parameters
         payload = _ModelRequestPayload(
             messages=params.messages,
             model_settings=model_settings_to_json(params.model_settings),
-            model_request_parameters=params.model_request_parameters,
+            model_request_parameters=parameters,
+            telemetry_mcp_url_ids=model_request_telemetry_url_ids(parameters),
+            telemetry_mcp_url_toolset_ids=parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+            telemetry_mcp_url_tool_names=parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
             run_context=self._context_codec.dump(params.run_context),
             model_id=params.model_id,
+            attempt=params.attempt,
         )
         return dump_json_object(_ModelRequestPayload, payload)
 
     def load(self, payload: JSONObject, *, runtime: object) -> ModelRequestParams:
         del runtime
         decoded = load_json_type(_ModelRequestPayload, payload)
+        _restore_telemetry(decoded.model_request_parameters, decoded)
         return ModelRequestParams(
             decoded.model_id,
             messages=decoded.messages,
             model_settings=model_settings_from_json(decoded.model_settings),
             model_request_parameters=decoded.model_request_parameters,
             run_context=self._context_codec.load(decoded.run_context),
+            attempt=decoded.attempt,
         )
 
 
-class RenderCompactMessagesTransport(Generic[AgentDepsT], RenderJsonTransport[ModelCompactMessagesParams]):
+class RenderCompactMessagesTransport(Generic[AgentDepsT], RenderJSONTransport[ModelCompactMessagesParams]):
     result_type = ModelResponse
 
     def __init__(self, context_codec: RenderRunContextCodec[AgentDepsT]) -> None:
@@ -312,10 +331,14 @@ class RenderCompactMessagesTransport(Generic[AgentDepsT], RenderJsonTransport[Mo
 
     def dump(self, params: ModelCompactMessagesParams) -> JSONObject:
         request_context = params.request_context
+        parameters = request_context.model_request_parameters
         payload = _CompactMessagesPayload(
             messages=request_context.messages,
             model_settings=model_settings_to_json(request_context.model_settings),
-            model_request_parameters=request_context.model_request_parameters,
+            model_request_parameters=parameters,
+            telemetry_mcp_url_ids=model_request_telemetry_url_ids(parameters),
+            telemetry_mcp_url_toolset_ids=parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+            telemetry_mcp_url_tool_names=parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
             streaming=request_context.streaming,
             instructions=params.instructions,
             run_context=self._context_codec.dump(params.run_context),
@@ -326,6 +349,7 @@ class RenderCompactMessagesTransport(Generic[AgentDepsT], RenderJsonTransport[Mo
     def load(self, payload: JSONObject, *, runtime: object) -> ModelCompactMessagesParams:
         del runtime
         decoded = load_json_type(_CompactMessagesPayload, payload)
+        _restore_telemetry(decoded.model_request_parameters, decoded)
         request_context = make_model_request_context(
             messages=decoded.messages,
             model_settings=model_settings_from_json(decoded.model_settings),
@@ -341,7 +365,7 @@ class RenderCompactMessagesTransport(Generic[AgentDepsT], RenderJsonTransport[Mo
         )
 
 
-class RenderCancelTransport(Generic[AgentDepsT], RenderJsonTransport[ModelCancelSuspendedResponseParams]):
+class RenderCancelTransport(Generic[AgentDepsT], RenderJSONTransport[ModelCancelSuspendedResponseParams]):
     result_type = type(None)
 
     def __init__(self, context_codec: RenderRunContextCodec[AgentDepsT]) -> None:
@@ -362,7 +386,7 @@ class RenderCancelTransport(Generic[AgentDepsT], RenderJsonTransport[ModelCancel
         return ModelCancelSuspendedResponseParams(decoded.model_id, response=decoded.response, run_context=ctx)
 
 
-class RenderEventStreamHandlerTransport(Generic[AgentDepsT], RenderJsonTransport[EventStreamHandlerParams]):
+class RenderEventStreamHandlerTransport(Generic[AgentDepsT], RenderJSONTransport[EventStreamHandlerParams]):
     result_type = type(None)
 
     def __init__(self, context_codec: RenderRunContextCodec[AgentDepsT]) -> None:
@@ -385,7 +409,7 @@ class _WorkspacePayload:
     run_context: JSONObject
 
 
-class RenderWorkspaceCallTransport(Generic[AgentDepsT], RenderJsonTransport[WorkspaceCallParams]):
+class RenderWorkspaceCallTransport(Generic[AgentDepsT], RenderJSONTransport[WorkspaceCallParams]):
     result_type = WorkspaceCallResult
 
     def __init__(self, context_codec: RenderRunContextCodec[AgentDepsT]) -> None:
@@ -407,6 +431,9 @@ class RenderWorkspaceCallTransport(Generic[AgentDepsT], RenderJsonTransport[Work
 
 class RenderParameterTransports(ParameterTransports):
     """Carry every operation's parameters into a Render child task as a JSON object."""
+
+    # `RenderFunctionCallTransport` dumps the arguments by alias.
+    _function_args_by_alias = True
 
     def __init__(self, codec: Callable[[], RenderRunContextCodec[Any]], *, engine_spec: DurabilityEngineSpec) -> None:
         self._codec = codec
@@ -447,8 +474,8 @@ class RenderParameterTransports(ParameterTransports):
     def get_instructions(self, toolset: AbstractToolset[Any]) -> RenderGetToolsTransport[Any]:
         return RenderGetToolsTransport(self._codec(), result_type=Instructions)
 
-    def dynamic_get_tools(self, toolset: DynamicToolset[Any]) -> RenderDynamicGetToolsTransport[Any]:
-        return RenderDynamicGetToolsTransport(self._codec())
+    def dynamic_get_tools(self, toolset: DynamicToolset[Any]) -> RenderGetToolsTransport[Any]:
+        return RenderGetToolsTransport(self._codec(), result_type=DynamicToolsResult)
 
     def dynamic_call(self, toolset: DynamicToolset[Any]) -> RenderDynamicCallTransport[Any]:
         return RenderDynamicCallTransport(self._codec())

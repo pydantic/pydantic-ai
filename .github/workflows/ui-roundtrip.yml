@@ -47,10 +47,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           cache-suffix: ui-roundtrip
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -106,4 +107,7 @@ jobs:
 
           Close this issue once a nightly run passes.
           EOF
-          gh issue create --title "${title}" --body-file "${RUNNER_TEMP}/nightly.md"
+          # The alert goes to the owner of the UI adapters. `pydanty:skip` keeps pydanty from
+          # triaging it: the run page already shows what failed.
+          gh issue create --title "${title}" --body-file "${RUNNER_TEMP}/nightly.md" \
+            --assignee dsfaccini --label pydanty:skip

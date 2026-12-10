@@ -1,16 +1,25 @@
 from __future__ import annotations as _annotations
 
+import warnings
 from collections.abc import Callable, Sequence
+from importlib.metadata import version
 from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
 import httpx
 import httpx2
 import pytest
+from packaging.version import Version
 
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 
-from ..conftest import TestEnv, try_import
+from ..conftest import (
+    TestEnv,
+    caller_client_api_version,
+    google_genai_merges_user_agent_spellings,
+    google_user_agents,
+    try_import,
+)
 
 with try_import() as imports_successful:
     from google.auth import crypt
@@ -19,9 +28,10 @@ with try_import() as imports_successful:
     from google.genai.types import HttpOptions, HttpRetryOptions
     from google.oauth2 import service_account
 
+    from pydantic_ai import Agent
     from pydantic_ai.exceptions import UserError
-    from pydantic_ai.models import infer_model
-    from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.models import get_user_agent, infer_model
+    from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
     from pydantic_ai.providers.google import BaseGoogleProvider, GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
@@ -167,6 +177,303 @@ async def test_google_provider_deprecates_caller_owned_httpx_client(provider_fac
         async with provider:
             pass
         assert not http_client.is_closed
+
+
+_GEMINI_RESPONSE = {
+    'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Paris'}]}, 'finishReason': 'STOP'}],
+    'usageMetadata': {'promptTokenCount': 1, 'candidatesTokenCount': 1, 'totalTokenCount': 2},
+}
+
+
+@pytest.mark.parametrize(
+    ('read_timeout', 'server_timeout'),
+    [pytest.param(30, '1200', id='short'), pytest.param(3600, '3600', id='longer-than-long-decode')],
+)
+async def test_google_provider_server_timeout_header(
+    allow_model_requests: None, provider_factory: GoogleProviderFactory, read_timeout: int, server_timeout: str
+) -> None:
+    """The server deadline is at least Google's 20-minute long-decode figure, not the client's read timeout.
+
+    A read timeout bounds the wait between bytes, while `X-Server-Timeout` bounds the whole request, so a response
+    that streams for longer than the read timeout must not be cut off by the server. The local timeout stays pinned
+    to the read timeout, and a per-request `timeout` doesn't change the server deadline either.
+    """
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GEMINI_RESPONSE)
+
+    async with httpx2.AsyncClient(timeout=read_timeout, transport=httpx2.MockTransport(handler)) as http_client:
+        provider = provider_factory(http_client)
+        http_options = provider.client._api_client._http_options  # pyright: ignore[reportPrivateUsage]
+        assert http_options.timeout == read_timeout * 1000
+
+        agent = Agent(GoogleModel('gemini-2.5-flash', provider=provider))
+        await agent.run('What is the capital of France?')
+        await agent.run('What is the capital of France?', model_settings={'timeout': 10})
+
+    assert [request.headers['X-Server-Timeout'] for request in requests] == [server_timeout, server_timeout]
+
+
+@pytest.mark.parametrize(
+    ('env_api_version', 'path'),
+    [
+        pytest.param(None, '/v1beta/models/gemini-2.5-flash:generateContent', id='default'),
+        pytest.param('v1alpha', '/v1alpha/models/gemini-2.5-flash:generateContent', id='GOOGLE_GENAI_API_VERSION'),
+    ],
+)
+async def test_google_provider_api_version(
+    allow_model_requests: None, env: TestEnv, env_api_version: str | None, path: str
+) -> None:
+    """The Gemini API client is on `v1beta`, google-genai 2's default, unless `GOOGLE_GENAI_API_VERSION` names another.
+
+    google-genai 3 defaults to `v1`, which serves neither context caching nor the Live API, and reads the variable;
+    google-genai 2 ignores it.
+    """
+    if env_api_version is None:
+        env.remove('GOOGLE_GENAI_API_VERSION')
+    else:
+        if Version(version('google-genai')) < Version('3'):
+            pytest.skip('google-genai 2 ignores `GOOGLE_GENAI_API_VERSION`')
+        env.set('GOOGLE_GENAI_API_VERSION', env_api_version)
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GEMINI_RESPONSE)
+
+    async with httpx2.AsyncClient(timeout=60, transport=httpx2.MockTransport(handler)) as http_client:
+        provider = GoogleProvider(api_key='test-key', http_client=http_client)
+        await Agent(GoogleModel('gemini-2.5-flash', provider=provider)).run('What is the capital of France?')
+
+    assert [request.url.path for request in requests] == [path]
+
+
+@pytest.mark.parametrize(
+    ('http_options_api_version', 'env_api_version', 'api_version'),
+    [
+        pytest.param(None, None, None, id='sdk-default'),
+        pytest.param('v1alpha', None, 'v1alpha', id='http-options'),
+        pytest.param(None, 'v1alpha', 'v1alpha', id='GOOGLE_GENAI_API_VERSION'),
+    ],
+)
+async def test_caller_built_client_api_version(
+    allow_model_requests: None,
+    env: TestEnv,
+    http_options_api_version: str | None,
+    env_api_version: str | None,
+    api_version: str | None,
+) -> None:
+    """A client the caller built without a version is sent to `v1beta` too, and one with a version keeps it.
+
+    From google-genai 3.7, `Client.is_default_api_version` tells the two apart: see `caller_client_api_version`.
+    """
+    if env_api_version is None:
+        env.remove('GOOGLE_GENAI_API_VERSION')
+    else:
+        if Version(version('google-genai')) < Version('3'):
+            pytest.skip('google-genai 2 ignores `GOOGLE_GENAI_API_VERSION`')
+        env.set('GOOGLE_GENAI_API_VERSION', env_api_version)
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GEMINI_RESPONSE)
+
+    async with httpx2.AsyncClient(timeout=60, transport=httpx2.MockTransport(handler)) as http_client:
+        http_options = HttpOptions(api_version=http_options_api_version, httpx_async_client=http_client)
+        provider = GoogleProvider(client=Client(api_key='test-key', http_options=http_options))
+        await Agent(GoogleModel('gemini-2.5-flash', provider=provider)).run('What is the capital of France?')
+
+    assert [request.url.path for request in requests] == [
+        f'/{api_version or caller_client_api_version()}/models/gemini-2.5-flash:generateContent'
+    ]
+
+
+@pytest.mark.parametrize('caller_built', [False, True])
+async def test_google_cloud_provider_keeps_sdk_api_version(
+    allow_model_requests: None, env: TestEnv, caller_built: bool
+) -> None:
+    """Google Cloud stays on google-genai's own default, `v1beta1`, which 3.x did not change, with any client."""
+    env.remove('GOOGLE_GENAI_API_VERSION')
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GEMINI_RESPONSE)
+
+    async with httpx2.AsyncClient(timeout=60, transport=httpx2.MockTransport(handler)) as http_client:
+        provider = (
+            GoogleCloudProvider(
+                client=Client(
+                    vertexai=True, api_key='test-key', http_options=HttpOptions(httpx_async_client=http_client)
+                )
+            )
+            if caller_built
+            else GoogleCloudProvider(api_key='test-key', http_client=http_client)
+        )
+        await Agent(GoogleModel('gemini-2.5-flash', provider=provider)).run('What is the capital of France?')
+
+    assert [request.url.path for request in requests] == [
+        '/v1beta1/publishers/google/models/gemini-2.5-flash:generateContent'
+    ]
+
+
+async def test_google_server_timeout_header_respects_caller(allow_model_requests: None) -> None:
+    """An `X-Server-Timeout` in `extra_headers` wins, and a client without a timeout gets no server deadline."""
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GEMINI_RESPONSE)
+
+    async with httpx2.AsyncClient(timeout=60, transport=httpx2.MockTransport(handler)) as http_client:
+        provider = GoogleProvider(api_key='test-key', http_client=http_client)
+        agent = Agent(GoogleModel('gemini-2.5-flash', provider=provider))
+        await agent.run('What is the capital of France?', model_settings={'extra_headers': {'x-server-timeout': '90'}})
+
+        client = Client(api_key='test-key', http_options=HttpOptions(httpx_async_client=http_client))
+        agent = Agent(GoogleModel('gemini-2.5-flash', provider=GoogleProvider(client=client)))
+        await agent.run('What is the capital of France?')
+
+    assert [request.headers.get_list('X-Server-Timeout') for request in requests] == [['90'], []]
+
+
+async def test_google_sends_one_user_agent(allow_model_requests: None, provider_factory: GoogleProviderFactory) -> None:
+    """google-genai adds its label to a lowercase `user-agent`; any other casing goes out as a second header."""
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GEMINI_RESPONSE)
+
+    async with httpx2.AsyncClient(timeout=60, transport=httpx2.MockTransport(handler)) as http_client:
+        agent = Agent(GoogleModel('gemini-2.5-flash', provider=provider_factory(http_client)))
+        await agent.run('What is the capital of France?')
+
+    [user_agent] = requests[0].headers.get_list('user-agent')
+    assert user_agent.startswith('google-genai-sdk/')
+    assert user_agent.endswith(get_user_agent())
+
+
+@pytest.mark.parametrize(
+    'extra_headers,expected',
+    [
+        ({'User-Agent': 'support-bot'}, ['google-genai support-bot']),
+        ({'user-agent': 'support-bot'}, ['google-genai support-bot']),
+        ({'USER-AGENT': 'support-bot'}, ['google-genai support-bot']),
+        ({'User-Agent': ''}, ['google-genai']),
+        ({'User-Agent': 'a', 'user-agent': 'b'}, ['google-genai a b']),
+    ],
+)
+async def test_google_extra_headers_user_agent_replaces_ours(
+    allow_model_requests: None,
+    provider_factory: GoogleProviderFactory,
+    extra_headers: dict[str, str],
+    expected: list[str],
+) -> None:
+    """A user-agent in `extra_headers` replaces ours in any spelling, on the one line google-genai adds its label to.
+
+    google-genai would prefix its label to an empty value, leaving a trailing space that h11 rejects. Several
+    spellings join into one value.
+    """
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GEMINI_RESPONSE)
+
+    settings: GoogleModelSettings = {'extra_headers': extra_headers}
+    async with httpx2.AsyncClient(timeout=60, transport=httpx2.MockTransport(handler)) as http_client:
+        agent = Agent(GoogleModel('gemini-2.5-flash', provider=provider_factory(http_client)))
+        await agent.run('What is the capital of France?', model_settings=settings)
+
+    assert google_user_agents(requests[0]) == expected
+
+
+@pytest.mark.parametrize(
+    'extra_headers',
+    [
+        {'User-Agent': 'per-request-app'},
+        {'user-agent': 'per-request-app'},
+        {'USER-AGENT': 'per-request-app'},
+        {'user-agent': ' per-request-app'},
+    ],
+)
+@pytest.mark.parametrize(
+    'client_header,expected',
+    [
+        ('user-agent', ['google-genai per-request-app']),
+        ('User-Agent', ['per-request-app', 'google-genai per-request-app']),
+    ],
+)
+async def test_google_extra_headers_user_agent_replaces_user_built_client_user_agent(
+    allow_model_requests: None, client_header: str, extra_headers: dict[str, str], expected: list[str]
+) -> None:
+    """A user-agent in `extra_headers` replaces the one the user set on their own client, in any spelling.
+
+    Before google-genai 3.4, a client given `User-Agent` sends google-genai's lowercase `user-agent` beside it, which
+    no per-request header can remove, so the caller's value goes on both. Without google-genai's label in front, h11
+    rejects the surrounding whitespace, so it's stripped.
+    """
+    if client_header == 'User-Agent' and google_genai_merges_user_agent_spellings():
+        expected = ['google-genai per-request-app']
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GEMINI_RESPONSE)
+
+    settings: GoogleModelSettings = {'extra_headers': extra_headers}
+    async with httpx2.AsyncClient(timeout=60, transport=httpx2.MockTransport(handler)) as http_client:
+        http_options = HttpOptions(httpx_async_client=http_client, headers={client_header: 'client-app'})
+        client = Client(api_key='test-key', http_options=http_options)
+        agent = Agent(GoogleModel('gemini-2.5-flash', provider=GoogleProvider(client=client)))
+        await agent.run('What is the capital of France?', model_settings=settings)
+
+    assert google_user_agents(requests[0]) == expected
+
+
+@pytest.mark.parametrize('vertexai', [False, True], ids=['google', 'google-cloud'])
+async def test_google_keeps_user_built_client_user_agent(allow_model_requests: None, vertexai: bool) -> None:
+    """A user-agent the user sets on their own client goes out on the same line as ours."""
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GEMINI_RESPONSE)
+
+    async with httpx2.AsyncClient(timeout=60, transport=httpx2.MockTransport(handler)) as http_client:
+        http_options = HttpOptions(httpx_async_client=http_client, headers={'user-agent': 'my-app'})
+        client = Client(vertexai=vertexai, api_key='test-key', http_options=http_options)
+        agent = Agent(GoogleModel('gemini-2.5-flash', provider=GoogleProvider(client=client)))
+        await agent.run('What is the capital of France?')
+
+    [user_agent] = requests[0].headers.get_list('user-agent')
+    assert user_agent.startswith('google-genai-sdk/')
+    assert user_agent.endswith(f' my-app {get_user_agent()}')
+
+
+def test_google_provider_client_headers_have_no_server_timeout(provider_factory: GoogleProviderFactory) -> None:
+    """The server deadline is set per model request, not on the client, whose headers the Live API handshake sends."""
+    http_options = provider_factory(None).client._api_client._http_options  # pyright: ignore[reportPrivateUsage]
+    assert http_options.headers is not None
+    assert 'X-Server-Timeout' not in http_options.headers
+
+
+async def test_google_provider_warns_on_default_httpx_timeout(provider_factory: GoogleProviderFactory) -> None:
+    async with httpx2.AsyncClient() as http_client:
+        with pytest.warns(UserWarning, match="httpx's default 5-second timeout") as record:
+            provider_factory(http_client)
+    assert record[0].filename == __file__
+
+
+async def test_google_provider_does_not_warn_on_custom_timeout(provider_factory: GoogleProviderFactory) -> None:
+    async with httpx2.AsyncClient(timeout=httpx2.Timeout(5, read=600)) as http_client:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            provider_factory(http_client)
 
 
 def _google_provider_from_client(client: Client) -> BaseGoogleProvider:

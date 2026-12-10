@@ -40,6 +40,7 @@ from ..messages import (
     ToolCallPart,
     UserContent,
 )
+from ..tools import ToolDefinition
 from ..usage import RequestUsage
 from ._lifecycle import LifecycleEvent, RealtimeFrame, StaleEvent
 from .profiles import DEFAULT_AUDIO_SAMPLE_RATE, DEFAULT_REALTIME_PROFILE, merge_realtime_profile
@@ -77,9 +78,45 @@ class ToolResult:
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+@dataclass(repr=False)
+class UpdateTools:
+    """Replace the function tools the model can call, mid-session.
+
+    Sent by [`RealtimeSession`][pydantic_ai.realtime.RealtimeSession] when a tool call reveals tools the session
+    didn't open with, such as an [on-demand capability](../capabilities/on-demand.md)'s tools as it loads, ahead of
+    that call's [`ToolResult`][pydantic_ai.realtime.codec.ToolResult] and in the same send, so the model can call
+    them as soon as it hears the result. Only sent to a model whose profile sets
+    [`supports_tool_updates`][pydantic_ai.realtime.RealtimeModelProfile.supports_tool_updates].
+
+    The connection should keep the new tools for a reconnect too, as it keeps the ones it opened with.
+    """
+
+    tools: Sequence[ToolDefinition]
+    """Every function tool the model can call from now on, not only the new ones, already narrowed by the session's
+    [`tool_choice`][pydantic_ai.realtime.RealtimeModelSettings.tool_choice]."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
 @dataclass
 class TextContext:
     """A text item added to the conversation as context, without asking the model to respond (like an image)."""
+
+    text: str
+
+
+@dataclass
+class AppendVoiceInstructions:
+    """Add to the instructions of the voice model the caller hears, mid-session.
+
+    Sent by [`append_voice_instructions`][pydantic_ai.realtime.RealtimeSession.append_voice_instructions], only to a
+    model whose profile sets
+    [`supports_appending_voice_instructions`][pydantic_ai.realtime.RealtimeModelProfile.supports_appending_voice_instructions]:
+    one whose voice model takes instructions of its own, apart from the agent's, such as OpenAI GPT-Live. It is
+    not part of the conversation, so history doesn't record it.
+
+    The connection should keep the instructions for a reconnect too, as it keeps the ones it opened with.
+    """
 
     text: str
 
@@ -138,15 +175,16 @@ raw PCM before it is streamed, matching the history-seeding path), or a raw PCM 
 (`media_type='audio/pcm'`), and a [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] is a
 system prompt added mid-session, delivered on the provider's channel for the operator's own text. The session normalizes these before forwarding them to the connection.
 Turn-control verbs (`CommitAudio`, `ClearAudio`, `CreateResponse`, `CancelResponse`,
-`TruncateOutput`) are connection-level vocabulary driven through the dedicated `RealtimeSession`
-methods (`commit_audio()`, `clear_audio()`, `create_response()`, `interrupt()`), and
-[`ToolResult`][pydantic_ai.realtime.codec.ToolResult] is sent by the session itself when a tool
-completes — neither is accepted by `send()`.
+`TruncateOutput`) and [`AppendVoiceInstructions`][pydantic_ai.realtime.codec.AppendVoiceInstructions] are
+connection-level vocabulary driven through the dedicated `RealtimeSession` methods (`commit_audio()`,
+`clear_audio()`, `create_response()`, `interrupt()`, `append_voice_instructions()`), and
+[`ToolResult`][pydantic_ai.realtime.codec.ToolResult] and [`UpdateTools`][pydantic_ai.realtime.codec.UpdateTools] are
+sent by the session itself when a tool completes — none of these is accepted by `send()`.
 """
 
 RealtimeInput = TypeAliasType(
     'RealtimeInput',
-    'str | TextContext | BinaryAudio | BinaryImage | CommitAudio | ClearAudio | CreateResponse | CancelResponse | TruncateOutput | ToolResult',
+    'str | TextContext | BinaryAudio | BinaryImage | CommitAudio | ClearAudio | CreateResponse | CancelResponse | TruncateOutput | ToolResult | UpdateTools | AppendVoiceInstructions',
 )
 """Union of content types accepted by [`RealtimeConnection.send`][pydantic_ai.realtime.codec.RealtimeConnection.send].
 
@@ -156,8 +194,9 @@ already normalized: a `str` is a complete text turn that solicits a response,
 [`BinaryAudio`][pydantic_ai.messages.BinaryAudio] carries a raw mono PCM16 chunk at the model's
 [`audio_input_sample_rate`][pydantic_ai.realtime.RealtimeSession.audio_input_sample_rate]
 (`media_type='audio/pcm'`), and a [`BinaryImage`][pydantic_ai.messages.BinaryImage] an image frame.
-The connection additionally accepts the turn-control verbs and
-[`ToolResult`][pydantic_ai.realtime.codec.ToolResult], which
+The connection additionally accepts the turn-control verbs,
+[`AppendVoiceInstructions`][pydantic_ai.realtime.codec.AppendVoiceInstructions],
+[`ToolResult`][pydantic_ai.realtime.codec.ToolResult], and [`UpdateTools`][pydantic_ai.realtime.codec.UpdateTools], which
 [`RealtimeSession`][pydantic_ai.realtime.RealtimeSession] sends on the caller's behalf.
 """
 
@@ -631,6 +670,15 @@ class RealtimeConnection(ABC):
         return False
 
     @property
+    def _replays_instruction_changes(self) -> bool:
+        """Whether a reconnect's replayed history carries the instruction changes the session sent. `True` by default.
+
+        `False` for a connection that delivers them somewhere other than the conversation, and starts a new
+        connection with them itself.
+        """
+        return True
+
+    @property
     def _prunes_tool_calls(self) -> bool:
         """Whether this connection deletes tool rounds that are over (see `_prune_tool_calls`). `False` by default."""
         return False
@@ -669,6 +717,16 @@ class RealtimeConnection(ABC):
         asks for a response after each one needs.
         """
         return False
+
+    @property
+    def _tools_answered_alone(self) -> frozenset[str]:
+        """The tools whose results each get a reply of their own, where `_answers_tool_calls_per_response` is `True`.
+
+        Gemini Live declares a `long_running` tool `NON_BLOCKING` in a session whose other calls block, and the result
+        of such a call cuts in on its own. A response whose calls are all to these tools is counted one reply per
+        result; a response with any other call in it is still answered once. Defaults to none.
+        """
+        return frozenset()
 
     @property
     def _speech_spans_tool_calls(self) -> bool:
@@ -714,6 +772,7 @@ __all__ = (
     'InputTranscript',
     'ToolCall',
     'ToolResult',
+    'UpdateTools',
     'ToolCallCancelled',
     'ResponseDone',
     'ConversationCreated',
@@ -727,6 +786,7 @@ __all__ = (
     'TextContext',
     'CancelResponse',
     'TruncateOutput',
+    'AppendVoiceInstructions',
     # Model-profile helpers for provider implementations.
     'merge_realtime_profile',
     'DEFAULT_AUDIO_SAMPLE_RATE',

@@ -1,21 +1,27 @@
-"""The `ConversationSearch` capability: BM25 recall over persisted step history."""
+"""The `ConversationSearch` capability: recall over persisted conversation history."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass
+from typing import Annotated, Any, TypeVar
+
+from pydantic import GetPydanticSchema
+from pydantic_core import core_schema
 
 from pydantic_ai.agent.abstract import AgentInstructions
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._warn import warn_default_changed
-from pydantic_ai_harness.conversation_search._source import HistorySource
+from pydantic_ai_harness.conversation_search._source import HistorySource, SearchableHistorySource
 from pydantic_ai_harness.conversation_search._toolset import (
+    DEFAULT_MAX_SCANNED_MESSAGES,
     SCOPE_DEFAULT_CHANGE_IMPACT,
     ConversationSearchToolset,
     SearchScope,
+    check_scope,
 )
 
 _INSTRUCTIONS_PREFIX = (
@@ -32,12 +38,33 @@ _ALL_INSTRUCTIONS = f'{_INSTRUCTIONS_PREFIX}runs persisted in the same store.{_I
 model out of the cross-conversation recall that opting into `all` exists to enable."""
 
 
+ToolsetT = TypeVar('ToolsetT', bound=ConversationSearchToolset[Any])
+
+
+_Source = Annotated[
+    HistorySource | SearchableHistorySource,
+    # A spec cannot write a source object. Pydantic renders a union of two such types as `anyOf: []`, so
+    # `AgentSpec`'s schema would publish forms nothing satisfies; one instance check publishes none.
+    GetPydanticSchema(lambda _, __: core_schema.is_instance_schema((HistorySource, SearchableHistorySource))),
+]
+
+
+class _OperationToolset(ConversationSearchToolset[AgentDepsT]):
+    """Searches through `operation`, `ConversationSearch`'s durable `search` operation."""
+
+    operation: Callable[[RunContext[AgentDepsT], str, str | None], Awaitable[str]]
+
+    async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
+        return await self.operation(ctx, query, run_id)
+
+
 @dataclass
 class ConversationSearch(AbstractCapability[AgentDepsT]):
-    """Search persisted conversation history with a dependency-free BM25 tool.
+    """Search persisted conversation history, ranked with dependency-free BM25 or by the source itself.
 
     This capability persists nothing itself: it reads whatever history a persistence
-    capability already stores, through a `HistorySource`. Pair it with
+    capability already stores, through a `HistorySource`, or asks a
+    `SearchableHistorySource` to search its own index. Pair it with
     `StepPersistence` sharing the same store, and the model can recall what
     compaction dropped from the live context as well as anything from past runs in
     the same conversation:
@@ -67,33 +94,36 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     Search is conversation-scoped by default (see `scope`), so reaching a past run
     requires both runs to share a `conversation_id`. A run inherits the id from
     `message_history`, so threading history through follow-up runs keeps them in one
-    conversation. History a run inherits is indexed under the run that first
-    persisted it, except a request a later run adds an instruction change to, which is
-    indexed again with that change.
+    conversation. Over a `HistorySource`, history a run inherits is indexed under
+    the run that first persisted it, except a request a later run adds an
+    instruction change to, which is indexed again with that change.
 
     `StepPersistence` snapshots each step boundary before the next compaction runs, so
     the union of a run's snapshots still holds messages a compaction later replaced.
     The capabilities can be listed in any order: the tool reads the store when called.
     """
 
-    source: HistorySource
-    """Where the search corpus comes from. Use `SnapshotHistorySource` over the
-    store a `StepPersistence` capability writes to."""
+    source: _Source
+    """Where search results come from. Use `SnapshotHistorySource` over the store a
+    `StepPersistence` capability writes to, or a `SearchableHistorySource` that searches its own
+    index. `max_scanned_messages`, `bm25_k1` and `bm25_b` apply only to a `HistorySource`;
+    setting one to a non-default value with a searchable source raises a `UserError`."""
 
     scope: SearchScope | None = None
     """How much of the store one search may reach.
 
     `conversation` restricts the corpus to runs whose `conversation_id` matches the
     calling run's. A run with no `conversation_id` searches nothing and the tool says
-    so, rather than falling back to every other unlabelled run. `all` searches every
-    run the source enumerates and must only be used when the store is already isolated
-    to one principal.
+    so, rather than falling back to every other unlabelled run. `all` searches
+    everything the source holds and must only be used when the store is already isolated
+    to one principal. A `SearchableHistorySource` applies the restriction itself.
 
     `None` means the caller did not choose. It resolves to `conversation` and emits a
     `HarnessDeprecationWarning` once per instance, because this default was `all` in
     earlier releases and a store-wide caller would otherwise get a narrower corpus with no
     error. Pass either value to silence it; neither is deprecated. The warning will be
     removed in the next breaking release; the conversation-scoped default will remain.
+    Any other value raises `ValueError`.
     """
 
     tool_id: str = 'conversation-search'
@@ -103,19 +133,31 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     """Maximum number of matching excerpts the search tool returns. Must be non-negative."""
 
     context_lines: int = 5
-    """Number of surrounding messages shown around each search match, within the match's run. Must be non-negative."""
+    """Number of surrounding messages shown around each search match. Must be non-negative.
+
+    Over a `HistorySource` they stay within the match's run.
+    """
 
     bm25_k1: float = 1.5
     """BM25 term-frequency saturation, non-negative. This capability's default; Lucene's
-    `BM25Similarity` uses `1.2`."""
+    `BM25Similarity` uses `1.2`. Applies to a `HistorySource` only."""
 
     bm25_b: float = 0.75
-    """BM25 length-normalization, between `0.0` and `1.0` (Lucene/Elasticsearch default)."""
+    """BM25 length-normalization, between `0.0` and `1.0` (Lucene/Elasticsearch default).
+    Applies to a `HistorySource` only."""
 
     add_instructions: bool = True
     """Emit a short instruction telling the model the recall tool exists."""
 
     _: KW_ONLY
+    max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES
+    """How many of the newest in-scope messages one search scores. Must be positive.
+
+    Ranking runs on the event loop, so this bounds how long one search can hold it. When the
+    corpus is larger, older messages are not searched and the tool result says so. Raise it
+    to search further back at the cost of slower searches. Applies to a `HistorySource` only.
+    """
+
     id: str | None = 'conversation_search'
     """Stable capability ID, so its instructions are addressable and `defer_loading=True` needs none.
 
@@ -126,11 +168,6 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     """
 
     def __post_init__(self) -> None:
-        """Warn once, at construction, when the caller left `scope` to the changed default.
-
-        Construction is where the caller's choice (or non-choice) is expressed, so warning
-        here fires once per instance instead of once per `search_conversation_history` call.
-        """
         if self.scope is None:
             warn_default_changed(
                 owner='ConversationSearch',
@@ -139,6 +176,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
                 new='conversation',
                 impact=SCOPE_DEFAULT_CHANGE_IMPACT,
             )
+        check_scope(self.effective_scope)
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -152,7 +190,17 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """Provide the `search_conversation_history` tool over the source."""
-        return ConversationSearchToolset[AgentDepsT](
+        toolset = self._build_toolset(_OperationToolset[AgentDepsT])
+        toolset.operation = self._search
+        return toolset
+
+    @durable_operation('search')
+    async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
+        toolset = self._build_toolset(ConversationSearchToolset[AgentDepsT])
+        return await toolset.search_conversation_history(ctx, query, run_id)
+
+    def _build_toolset(self, toolset_type: type[ToolsetT]) -> ToolsetT:
+        return toolset_type(
             self.source,
             tool_id=self.tool_id,
             max_matches=self.max_matches,
@@ -160,6 +208,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
             bm25_k1=self.bm25_k1,
             bm25_b=self.bm25_b,
             scope=self.effective_scope,
+            max_scanned_messages=self.max_scanned_messages,
         )
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:

@@ -23,7 +23,7 @@ import asyncio
 import gc
 import pickle
 import threading
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Generator
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC
@@ -39,7 +39,9 @@ from pydantic_ai import (
     Agent,
     AgentRunEvents,
     AgentRunResultEvent,
+    ApprovalRequired,
     CancellationToken,
+    EndStrategy,
     RunCancelled,
     UserError,
     capture_run_messages,
@@ -53,10 +55,12 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     PartStartEvent,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -67,16 +71,20 @@ from pydantic_ai.run import AgentRun, AgentRunResult
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .conftest import IsNow, IsStr, no_leaked_tasks
 
-READINESS_WAIT_TIMEOUT = 5
+
+def _fail_first_tool() -> None:
+    raise RuntimeError('first tool failed')
 
 
-def _parallel_sibling_tools_agent(*, raise_first: bool) -> tuple[Agent[None, str], asyncio.Event]:
-    """An agent whose first-emitted tool waits until its sibling task has completed."""
+def _parallel_sibling_tools_agent(
+    first_tool_action: Callable[[], None], *, end_strategy: Literal['early', 'graceful', 'exhaustive'] = 'graceful'
+) -> Agent[None, str]:
+    """An agent whose first-emitted tool waits until its sibling task has completed, then runs `first_tool_action`."""
     fast_finished = asyncio.Event()
-    first_blocked = asyncio.Event()
 
     def call_tools(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         return ModelResponse(
@@ -92,15 +100,15 @@ def _parallel_sibling_tools_agent(*, raise_first: bool) -> tuple[Agent[None, str
             1: DeltaToolCall(name='fast_tool', json_args='{}', tool_call_id='call_fast'),
         }
 
-    agent = Agent(FunctionModel(call_tools, stream_function=stream_call_tools))
+    agent = Agent(FunctionModel(call_tools, stream_function=stream_call_tools), end_strategy=end_strategy)
 
     @agent.tool_plain
     async def first_tool() -> str:
         await fast_finished.wait()
-        if raise_first:
-            raise RuntimeError('first tool failed')
-        first_blocked.set()
-        await asyncio.Event().wait()
+        first_tool_action()
+        # Only bounds the failure mode: if the action's cancellation were swallowed, the run would complete and the
+        # test would fail.
+        await asyncio.sleep(READINESS_WAIT_TIMEOUT)
         return 'never reached'  # pragma: no cover
 
     @agent.tool_plain
@@ -112,7 +120,7 @@ def _parallel_sibling_tools_agent(*, raise_first: bool) -> tuple[Agent[None, str
         task.add_done_callback(lambda _: fast_finished.set())
         return 'fast result'
 
-    return agent, first_blocked
+    return agent
 
 
 def _assert_interrupted_fast_result(message: ModelMessage) -> None:
@@ -139,7 +147,7 @@ async def test_sibling_exception_keeps_completed_tool_result(
     mode: Literal['parallel', 'parallel_ordered_events'],
 ) -> None:
     """A completed tool's return survives in the interrupted request when an earlier-emitted sibling raises."""
-    agent, _ = _parallel_sibling_tools_agent(raise_first=True)
+    agent = _parallel_sibling_tools_agent(_fail_first_tool)
 
     with capture_run_messages() as messages, agent.parallel_tool_call_execution_mode(mode):
         with pytest.raises(RuntimeError, match='first tool failed'):
@@ -153,21 +161,196 @@ async def test_external_cancellation_keeps_completed_tool_result(
     mode: Literal['parallel', 'parallel_ordered_events'],
 ) -> None:
     """A completed tool's return survives in the interrupted request when the run is cancelled mid-segment."""
-    agent, first_blocked = _parallel_sibling_tools_agent(raise_first=False)
+
+    def cancel_run() -> None:
+        run_task.cancel()
+
+    agent = _parallel_sibling_tools_agent(cancel_run)
 
     with capture_run_messages() as messages, agent.parallel_tool_call_execution_mode(mode):
         run_task = asyncio.create_task(agent.run('go'))
-        await asyncio.wait_for(first_blocked.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        run_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await run_task
 
     _assert_interrupted_fast_result(messages[-1])
 
 
+async def test_exhaustive_keeps_completed_tool_return_on_cancellation() -> None:
+    """An exhaustive sibling's completed return is recorded when the run is cancelled."""
+
+    def cancel_run() -> None:
+        run_task.cancel()
+
+    agent = _parallel_sibling_tools_agent(cancel_run, end_strategy='exhaustive')
+
+    with capture_run_messages() as messages:
+        run_task = asyncio.create_task(agent.run('go'))
+        with pytest.raises(asyncio.CancelledError):
+            await run_task
+
+    _assert_interrupted_fast_result(messages[-1])
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+async def test_run_stream_events_break_while_a_tool_runs_keeps_completed_tool_result(end_strategy: EndStrategy) -> None:
+    """A consumer that breaks out of `run_stream_events()` while a tool is still running cancels it, keeps its
+    finished sibling's return in the interrupted request, and leaves no task behind."""
+    agent = _parallel_sibling_tools_agent(lambda: None, end_strategy=end_strategy)
+
+    with no_leaked_tasks():
+        async with agent.run_stream_events('go') as events:
+            async for event in events:
+                # `fast_tool`'s result: `first_tool` is still running, as it only returns after a long wait.
+                if isinstance(event, FunctionToolResultEvent):
+                    break
+
+    assert events.result is None
+    _assert_interrupted_fast_result(events.all_messages()[-1])
+
+
+def _approval_required() -> str:
+    raise ApprovalRequired
+
+
+@pytest.mark.parametrize(
+    'fast_tool_result,interrupted_parts',
+    [
+        pytest.param(
+            lambda: 'fast result',
+            [ToolReturnPart('fast_tool', 'fast result', tool_call_id='call_fast', timestamp=IsNow(tz=UTC))],
+            id='return',
+        ),
+        pytest.param(
+            lambda: ToolReturn(return_value='fast result', content='extra context'),
+            [
+                ToolReturnPart('fast_tool', 'fast result', tool_call_id='call_fast', timestamp=IsNow(tz=UTC)),
+                UserPromptPart('extra context', timestamp=IsNow(tz=UTC)),
+            ],
+            id='tool-return-with-content',
+        ),
+        # A deferral isn't recorded in the interrupted request, as under the other strategies.
+        pytest.param(_approval_required, [], id='deferred'),
+    ],
+)
+@pytest.mark.parametrize('mode', ['parallel', 'parallel_ordered_events'])
+async def test_exhaustive_sibling_exception_keeps_tool_result_finished_in_same_iteration(
+    mode: Literal['parallel', 'parallel_ordered_events'],
+    fast_tool_result: Callable[[], str | ToolReturn],
+    interrupted_parts: list[ModelRequestPart],
+) -> None:
+    """Under `'exhaustive'`, a return that finished in the same loop iteration as an earlier-emitted sibling that
+    raised survives in the interrupted request."""
+    sibling_may_finish = asyncio.Event()
+
+    def call_tools(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('first_tool', {}, tool_call_id='call_first'),
+                ToolCallPart('fast_tool', {}, tool_call_id='call_fast'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(call_tools), end_strategy='exhaustive')
+
+    @agent.tool_plain
+    async def first_tool() -> str:
+        sibling_may_finish.set()
+        # `fast_tool` finishes in the next iteration, ahead of this tool, so the run sees both tasks done
+        # at once and takes this one first, in emission order.
+        await asyncio.sleep(0)
+        _fail_first_tool()
+        return 'never reached'  # pragma: no cover
+
+    @agent.tool_plain
+    async def fast_tool() -> str | ToolReturn:
+        await sibling_may_finish.wait()
+        return fast_tool_result()
+
+    with capture_run_messages() as messages, agent.parallel_tool_call_execution_mode(mode):
+        with pytest.raises(RuntimeError, match='first tool failed'):
+            await agent.run('go')
+
+    interrupted = messages[-1]
+    assert isinstance(interrupted, ModelRequest)
+    assert interrupted.state == 'interrupted'
+    assert interrupted.parts == interrupted_parts
+
+
+async def test_exhaustive_sibling_cancellation_keeps_tool_result_finished_in_same_iteration() -> None:
+    """Under `'exhaustive'`, a return that finished in the same loop iteration as an earlier-emitted sibling that
+    raised `CancelledError` survives in the interrupted request."""
+    sibling_may_finish = asyncio.Event()
+
+    def call_tools(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('first_tool', {}, tool_call_id='call_first'),
+                ToolCallPart('fast_tool', {}, tool_call_id='call_fast'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(call_tools), end_strategy='exhaustive')
+
+    @agent.tool_plain
+    async def first_tool() -> str:
+        sibling_may_finish.set()
+        # `fast_tool` finishes in the next iteration, ahead of this tool, so the run sees both tasks done
+        # at once and takes this one first, in emission order.
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError('stop tools')
+
+    @agent.tool_plain
+    async def fast_tool() -> str:
+        await sibling_may_finish.wait()
+        return 'fast result'
+
+    with capture_run_messages() as messages:
+        with pytest.raises(asyncio.CancelledError):
+            await agent.run('go')
+
+    _assert_interrupted_fast_result(messages[-1])
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+@pytest.mark.parametrize('message', [None, '', 'stop tools'])
+async def test_tool_cancellation_preserves_sibling_cancellation_message(
+    message: str | None, end_strategy: EndStrategy
+) -> None:
+    tool_started = asyncio.Event()
+    cancellation_args: list[tuple[object, ...]] = []
+    error = asyncio.CancelledError() if message is None else asyncio.CancelledError(message)
+
+    def call_tools(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('cancel_tool', {}), ToolCallPart('tool', {})])
+
+    agent = Agent(FunctionModel(call_tools), end_strategy=end_strategy)
+
+    @agent.tool_plain
+    async def cancel_tool() -> None:
+        await asyncio.wait_for(tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        raise error
+
+    @agent.tool_plain
+    async def tool() -> None:
+        tool_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError as e:
+            cancellation_args.append(e.args)
+            raise
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await agent.run('go')
+
+    expected_args = () if message is None else (message,)
+    assert exc_info.value is error
+    assert exc_info.value.args == expected_args
+    assert cancellation_args == [expected_args]
+
+
 async def test_parallel_ordered_sibling_exception_does_not_emit_later_result_event() -> None:
     """Keeping the completed return doesn't add a result event: ordered settlement stops at the first exception."""
-    agent, _ = _parallel_sibling_tools_agent(raise_first=True)
+    agent = _parallel_sibling_tools_agent(_fail_first_tool)
     seen_events: list[object] = []
 
     with agent.parallel_tool_call_execution_mode('parallel_ordered_events'):
@@ -381,9 +564,17 @@ async def test_run_sync_token_cancel_from_another_thread():
         raise AssertionError  # pragma: no cover
 
     token = CancellationToken()
-    run_thread = asyncio.create_task(
-        asyncio.to_thread(Agent(FunctionModel(model_function)).run_sync, 'hello', cancellation_token=token)
-    )
+
+    def run_sync_and_close_its_loop() -> None:
+        try:
+            Agent(FunctionModel(model_function)).run_sync('hello', cancellation_token=token)
+        finally:
+            # `run_sync` sets a new event loop on this worker thread that nothing else closes. Left open, the teardown
+            # collection can finalize its self-pipe socket first, and closing the loop then raises
+            # `ValueError: Invalid file descriptor: -1`.
+            asyncio.get_event_loop().close()
+
+    run_thread = asyncio.create_task(asyncio.to_thread(run_sync_and_close_its_loop))
     await asyncio.to_thread(started.wait)
     token.cancel()
 
@@ -935,6 +1126,28 @@ async def test_threadsafe_cancel_delivery_after_finish_is_noop():
     assert controller.cancel_requested  # the request itself was recorded, just never delivered
 
 
+def test_token_cancels_reachable_runs_when_another_run_is_unreachable():
+    """A token shared by several runs still cancels every reachable run when one run's loop can't be
+    reached, and stays uncancelled so it can be fired again for the run it missed — a controller unit
+    test because only a Temporal workflow loop is unreachable, and it hosts a single run."""
+
+    class UnreachableRunCancellation(RunCancellation):
+        def cancel(self) -> None:
+            raise UserError("This run's event loop can't be reached from another thread or loop.")
+
+    reachable_runs = [RunCancellation(), RunCancellation()]
+    token = CancellationToken()
+    reachable_runs[0].attach_token(token)
+    UnreachableRunCancellation().attach_token(token)
+    reachable_runs[1].attach_token(token)
+
+    with pytest.raises(UserError, match="can't be reached"):
+        token.cancel()
+
+    assert [run.cancel_requested for run in reachable_runs] == [True, True]
+    assert not token.cancelled
+
+
 async def test_release_issued_on_finished_task_is_noop():
     """Releasing issued cancellations for a task that already finished, and releasing an already-empty
     controller, are no-ops — a controller unit test because the public API can't trigger it deterministically."""
@@ -1035,22 +1248,21 @@ async def test_event_stream_handler_cancels_run():
 async def test_external_cancellation_is_never_translated():
     """Externally cancelling the task running the agent keeps raising `CancelledError`, not
     `RunCancelled` — it's an infrastructure signal, not an application outcome."""
-    started = asyncio.Event()
-
     agent = Agent(TestModel())
 
     @agent.tool_plain
     async def slow_tool() -> str:
-        started.set()
+        # Cancel from inside the tool so the cancellation lands mid-tool with no readiness wait
+        # whose deadline a stalled CI worker can outlast. The sleep only bounds the failure mode:
+        # if the cancellation were swallowed, the run would complete and the test would fail.
+        task.cancel()
         await asyncio.sleep(READINESS_WAIT_TIMEOUT)
         return 'slow'  # pragma: no cover
 
     task = asyncio.create_task(agent.run('go'))
-    await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-    task.cancel()
 
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(asyncio.shield(task), timeout=READINESS_WAIT_TIMEOUT)
+        await task
 
 
 async def test_task_cancel_of_run_carries_run_cancelled():
@@ -1642,13 +1854,14 @@ async def test_run_stream_events_external_cancel_caught_in_task():
     """The consumer's own `except CancelledError` sees the attached state on all Python versions:
     the state is attached by the context manager's exit in the consumer's task, so no `await task`
     boundary is crossed before the catch."""
-    started = asyncio.Event()
     agent = Agent(TestModel())
     recorded: list[RunCancelled | None] = []
 
     @agent.tool_plain
     async def slow_tool() -> str:
-        started.set()
+        # Cancel the consumer from inside the tool, so the cancellation lands mid-tool without a
+        # readiness wait whose deadline a stalled CI worker can outlast.
+        task.cancel()
         await asyncio.Event().wait()
         return 'never reached'  # pragma: no cover
 
@@ -1661,14 +1874,57 @@ async def test_run_stream_events_external_cancel_caught_in_task():
             raise
 
     task = asyncio.create_task(consume())
-    await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-    task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
 
     (cancelled,) = recorded
     assert cancelled is not None
     assert [type(message) for message in cancelled.all_messages()] == [ModelRequest, ModelResponse, ModelRequest]
+
+
+@pytest.mark.parametrize(
+    'teardown_aborts',
+    [
+        pytest.param(True, id='teardown-aborts'),
+        # Control: the run's own `CancelledError` already carries the state.
+        pytest.param(False, id='teardown-propagates'),
+    ],
+)
+async def test_run_stream_events_external_cancel_during_teardown(teardown_aborts: bool):
+    """Cancelling the consumer task while a toolset's teardown blocks, after the body exited
+    normally, still attaches the run state. A teardown that lets the cancellation propagate hands
+    back the run's own `CancelledError`, which carries it already. One that turns the cancellation
+    into another error leaves `asyncio` to raise a bare `CancelledError` instead."""
+    in_teardown = asyncio.Event()
+
+    class SlowExitToolset(FunctionToolset[object]):
+        async def __aexit__(self, *args: Any) -> bool | None:
+            in_teardown.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if teardown_aborts:
+                    raise RuntimeError('toolset teardown aborted') from None
+                raise
+
+    agent = Agent(TestModel(), toolsets=[SlowExitToolset()])
+
+    async def consume() -> None:
+        async with agent.run_stream_events('go') as events:
+            await anext(events)
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(in_teardown.wait(), timeout=READINESS_WAIT_TIMEOUT)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await task
+
+    assert task.cancelled()
+    cancelled = RunCancelled.from_cancellation(exc_info.value)
+    assert cancelled is not None
+    # The drain finishes the run before the state is read: the prompt and the interrupted response.
+    assert [type(message) for message in cancelled.all_messages()] == [ModelRequest, ModelResponse]
+    assert cancelled.usage.requests == 1
 
 
 async def test_run_stream_events_external_cancel_before_iteration_attaches_nothing():
@@ -1862,27 +2118,21 @@ async def test_run_stream_events_early_break_has_no_result():
 
 async def test_run_stream_events_binding_does_not_leak_to_nested_run():
     """A plain nested run completes independently before cancellation targets the outer run."""
-    inner_completed = asyncio.Event()
-    outer_blocked = asyncio.Event()
     inner_agent = Agent(TestModel(custom_output_text='inner complete'))
     outer_agent = Agent(TestModel())
 
     @outer_agent.tool_plain
     async def nested_run() -> str:
         result = await inner_agent.run('inner')
-        inner_completed.set()
-        outer_blocked.set()
-        await asyncio.Event().wait()
+        # The sleep only bounds the failure mode: if the cancellation were swallowed, the test would fail.
+        events.cancel()
+        await asyncio.sleep(READINESS_WAIT_TIMEOUT)
         return result.output  # pragma: no cover
 
     async with outer_agent.run_stream_events('outer') as events:
         consumer = asyncio.create_task(_consume_events(events))
-        await asyncio.wait_for(outer_blocked.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        events.cancel()
         with pytest.raises(RunCancelled):
-            await asyncio.wait_for(consumer, timeout=READINESS_WAIT_TIMEOUT)
-
-    assert inner_completed.is_set()
+            await consumer
 
 
 async def test_run_stream_events_binding_across_blocking_portal():
@@ -1956,9 +2206,8 @@ async def test_nested_run_stream_events_binding_isolated_under_outer_cancellatio
         except RunCancelled:  # pragma: no cover - the inner handle must not claim the outer cancel
             inner_outcome.append('inner run cancelled')
             raise
-        # Never executed (the inner run blocks until cancelled), but coverage's exception-table
-        # attribution counts this exit arc as covered, so it must not carry a `no cover` pragma.
-        return 'never reached'
+        # The inner run blocks until cancelled.
+        return 'never reached'  # pragma: no cover
 
     async with outer_agent.run_stream_events('outer') as outer_events:
         consumer = asyncio.create_task(_consume_events(outer_events))
@@ -2532,7 +2781,6 @@ async def test_iter_break_teardown_propagates_external_cancellation():
         task.result()
 
 
-@pytest.mark.usefixtures('young_gc')
 async def test_iter_early_exit_discards_wrap_run_cleanup_failure():
     """A failure in `wrap_run` cleanup after leaving `iter()` early has no result to surface on, so it's discarded."""
 

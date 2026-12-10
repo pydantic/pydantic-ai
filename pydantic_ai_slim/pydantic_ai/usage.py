@@ -6,7 +6,7 @@ from copy import copy
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import cache
-from typing import Annotated, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from genai_prices.data_snapshot import get_snapshot
 from pydantic import AliasChoices, BeforeValidator, Field, GetCoreSchemaHandler, TypeAdapter
@@ -16,6 +16,7 @@ from typing_extensions import deprecated
 from . import _utils
 from ._gateway_cost import gateway_reported_cost
 from ._genai_prices import iter_provider_references
+from ._removed_names import removed_names_getattr
 from ._warnings import (
     CostNotFoundWarning,
     PydanticAIDeprecationWarning,
@@ -47,6 +48,36 @@ def _usage_serializer(usage_type: type[object]) -> SchemaSerializer:
 class _UsageSerializerDescriptor:
     def __get__(self, instance: object, owner: type[object]) -> SchemaSerializer:
         return _usage_serializer(owner)
+
+
+def _validate_usage(
+    value: Any, inner: core_schema.ValidatorFunctionWrapHandler, *, reserved_names: frozenset[str]
+) -> UsageBase:
+    if isinstance(value, dict):
+        value_dict = cast(dict[str, Any], value)
+        input_value = _with_legacy_defaults(value_dict)
+    else:
+        value_dict = None
+        input_value = cast(object, value)
+
+    result = inner(input_value)
+    assert isinstance(result, UsageBase)
+    if value_dict is not None:
+        for key, item in value_dict.items():
+            if key not in reserved_names:
+                setattr(result, key, item)
+    return result
+
+
+def _with_legacy_defaults(value: dict[str, Any]) -> dict[str, Any]:
+    """A copy of stored usage data, with the empty `details` and `None` token counts older versions stored defaulted."""
+    input_value = value.copy()
+    if not value.get('details'):
+        input_value['details'] = {}
+    for field_name, legacy_name in _LEGACY_TOKEN_ALIASES:
+        if field_name not in value and legacy_name in value and value[legacy_name] is None:
+            input_value[legacy_name] = 0
+    return input_value
 
 
 def _serialize_usage(
@@ -167,8 +198,8 @@ class UsageBase:
     model or provider can't be priced, so "unknown" stays distinguishable from a genuine zero cost. Models released
     after your install can be priced by calling [`update_in_background()`][pydantic_ai.prices.update_in_background].
 
-    Requests made through the [Pydantic AI Gateway](../gateway.md#request-cost) use the cost the gateway reported,
-    when it reports one.
+    Requests made through the [Pydantic AI Gateway](../gateway.md#request-cost) or
+    [OpenRouter](../models/openrouter.md#request-cost) use the cost they reported, when they report one.
     """
 
     def __init__(self, *, details: dict[str, int] | None = None, **kwargs: Any):
@@ -185,25 +216,7 @@ class UsageBase:
         extra_serializer = SchemaSerializer(core_schema.any_schema())
 
         def validate(value: Any, inner: core_schema.ValidatorFunctionWrapHandler) -> UsageBase:
-            if isinstance(value, dict):
-                value_dict = cast(dict[str, Any], value)
-                input_value = value_dict.copy()
-                if not value_dict.get('details'):
-                    input_value['details'] = {}
-                for field_name, legacy_name in _LEGACY_TOKEN_ALIASES:
-                    if field_name not in value_dict and legacy_name in value_dict and value_dict[legacy_name] is None:
-                        input_value[legacy_name] = 0
-            else:
-                value_dict = None
-                input_value = cast(object, value)
-
-            result = inner(input_value)
-            assert isinstance(result, UsageBase)
-            if value_dict is not None:
-                for key, item in value_dict.items():
-                    if key not in reserved_names:
-                        setattr(result, key, item)
-            return result
+            return _validate_usage(value, inner, reserved_names=reserved_names)
 
         def serialize(
             value: UsageBase,
@@ -259,6 +272,10 @@ class UsageBase:
             result['gen_ai.usage.input_tokens'] = self.input_tokens
         if self.output_tokens:
             result['gen_ai.usage.output_tokens'] = self.output_tokens
+        if self.output_reasoning_tokens:
+            # Part of `output_tokens`, not in addition to it. Some adapters also keep the provider's own
+            # count in `details` (e.g. `reasoning_tokens`), which stays emitted for existing queries.
+            result['gen_ai.usage.reasoning.output_tokens'] = self.output_reasoning_tokens
 
         details = self.details.copy()
         if self.cache_write_tokens:
@@ -275,18 +292,17 @@ class UsageBase:
             details['cache_audio_read_tokens'] = self.cache_audio_read_tokens
         if self.output_audio_tokens:
             details['output_audio_tokens'] = self.output_audio_tokens
-        if details:
-            prefix = 'gen_ai.usage.details.'
-            for key, value in details.items():
-                # Never emit a `details` entry whose name collides with a first-class token attribute: the
-                # value is already reported as `gen_ai.usage.{input,output}_tokens`, and emitting it again
-                # under `gen_ai.usage.details.*` makes consumers like Langfuse sum the two and double-count.
-                if key in _FIRST_CLASS_TOKEN_DETAIL_KEYS:
-                    continue
-                # Zero is a meaningful value, but a `None` would be an invalid OTel attribute value.
-                # Provider data can contain None despite the annotation.
-                if value is not None:  # pyright: ignore[reportUnnecessaryComparison]
-                    result[prefix + key] = value
+        prefix = 'gen_ai.usage.details.'
+        for key, value in details.items():
+            # Never emit a `details` entry whose name collides with a first-class token attribute: the
+            # value is already reported as `gen_ai.usage.{input,output}_tokens`, and emitting it again
+            # under `gen_ai.usage.details.*` makes consumers like Langfuse sum the two and double-count.
+            if key in _FIRST_CLASS_TOKEN_DETAIL_KEYS:
+                continue
+            # Zero is a meaningful value, but a `None` would be an invalid OTel attribute value.
+            # Provider data can contain None despite the annotation.
+            if value is not None:  # pyright: ignore[reportUnnecessaryComparison]
+                result[prefix + key] = value
         return result
 
     def __repr__(self):
@@ -537,7 +553,14 @@ class UsageLimits:
     """Limits on model usage.
 
     The request count is tracked by Pydantic AI, and the request limit is checked at the start of each step of the
-    agent loop. Token counts are provided in responses from the model, and the token limits are checked after each response.
+    agent loop. Token counts are provided in responses from the model: response-token limits are checked after each
+    response, and output usage carried into the next request is also checked against the output-token limit before
+    the request.
+
+    The limits are checked against the run's [`RunUsage`][pydantic_ai.usage.RunUsage], which starts from the usage
+    the run carries in. A run given `conversation=` or `usage=` counts on from that usage, so the limits cover the
+    earlier runs as well as this one. A run given only `message_history=` starts from zero. To limit what each turn of
+    a conversation adds, see [Limiting each turn of a conversation](../agent.md#limiting-each-turn-of-a-conversation).
 
     Each of the limits can be set to `None` to disable that limit.
     """
@@ -642,6 +665,12 @@ class UsageLimits:
                 f'The next request would exceed the `cost_limit` of {self.cost_limit} (`cost`={cost!r})'
             )
 
+        output_tokens = usage.output_tokens
+        if self.output_tokens_limit is not None and output_tokens > self.output_tokens_limit:
+            raise UsageLimitExceeded(
+                f'The next request would exceed the output_tokens_limit of {self.output_tokens_limit} ({output_tokens=})'
+            )
+
     def check_cost(self, usage: RunUsage, *, warn_if_cost_unavailable: bool = True) -> None:
         """Check whether usage exceeds the cost limit.
 
@@ -725,3 +754,12 @@ class UsageLimits:
             )
 
     __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+_REMOVED_IN_V2 = {
+    'Usage': "use `RunUsage` for a run's usage, or `RequestUsage` for a single request's.",
+}
+
+# Kept from type checkers, which would otherwise accept any name on this module.
+if not TYPE_CHECKING:  # pragma: no branch
+    __getattr__ = removed_names_getattr(__name__, _REMOVED_IN_V2)

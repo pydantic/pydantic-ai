@@ -119,6 +119,10 @@ Or initialise the model and provider directly, for example to process a document
     ])
     ```
 
+## Content filters
+
+When Azure's content filter rejects a request with a 400 `content_filter` error, [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] and [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] return a [`ModelResponse`][pydantic_ai.messages.ModelResponse] with `finish_reason='content_filter'` and the filter results in its [`provider_details`][pydantic_ai.messages.ModelResponse.provider_details], which the agent raises as a [`ContentFilterError`][pydantic_ai.exceptions.ContentFilterError]. With a [retrying transport](../retries.md#a-retrying-client) whose `validate_response` rejects the 400, the request raises a [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] instead, so a [fallback model](../retries.md#model-fallback-is-not-a-retry) moves on.
+
 ## Prompt caching
 
 On GPT-5.6 and later, Azure's v1 API honors OpenAI's explicit [prompt caching](openai.md#prompt-caching) settings: [`openai_prompt_cache_options`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_prompt_cache_options], [`openai_cache_instructions`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_cache_instructions] and [`CachePoint`][pydantic_ai.messages.CachePoint] markers, with both the Chat Completions and Responses APIs. Cache writes and reads are reported as [`cache_write_tokens`][pydantic_ai.usage.RequestUsage.cache_write_tokens] and [`cache_read_tokens`][pydantic_ai.usage.RequestUsage.cache_read_tokens] in the response's usage, as on OpenAI. See [Monitoring cache efficiency](../capabilities/caching.md#monitoring-cache-efficiency).
@@ -165,7 +169,9 @@ model = OpenAIResponsesModel(
 )
 ```
 
-This has been verified on the v1 API with `gpt-5.6-luna`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6.1-sol` and `gpt-6-astra`. It hasn't been verified with `gpt-6.1-terra`, which wasn't available to test, or on `api-version`-based deployments.
+This has been verified on the v1 API with `gpt-5.6-luna`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6.1-sol` and `gpt-6-astra`. It hasn't been verified with `gpt-6.1-terra`, `gpt-6.2-sol` or `gpt-6.2-astra`, which weren't available to test, or on `api-version`-based deployments.
+
+Separately from breakpoints, on `gpt-6.2-sol` and `gpt-6.2-astra` deployments Pydantic AI sends the static and [`on_change='append'`](../agent.md#appending-instruction-changes) instructions as [leading input messages](openai.md#prompt-caching), as it does on OpenAI's own API. Measured on Azure OpenAI ([#13923](https://github.com/pydantic/pydantic-ai/issues/13923)), these models read the top-level `instructions` field after the conversation and never cache it, while leading messages are cached with the conversation. The deployment name is matched like a model name, so a deployment with a custom name keeps the instructions in the top-level field unless you pass `profile=OpenAIModelProfile(openai_responses_stable_instructions_as_input=True)` to the model. To keep all instructions in the top-level field on a `gpt-6.2-*` deployment, pass `profile=OpenAIModelProfile(openai_responses_stable_instructions_as_input=False)`. See [Referencing earlier responses](openai.md#referencing-earlier-responses) for what leading messages change when seeding with a concrete `openai_previous_response_id`.
 
 ## Grok tool schemas
 

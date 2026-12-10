@@ -21,9 +21,9 @@ that records only path, body and headers on a live transport, while `timeout` is
 
 `citations`, `tool_choice`, and `thinking` are excluded and stay hand-maintained, for different reasons:
 
-- `citations` changes only requests that contain an inline document or Web Fetch tool, while this harness
-  deliberately uses one plain text request for every model. The provider-specific tests assert the request shapes
-  for Anthropic, Bedrock, and xAI.
+- `citations` changes only requests that contain an inline document, a Web Fetch tool or, on Anthropic, a web search
+  tool, while this harness deliberately uses one plain text request for every model. The provider-specific tests
+  assert the request shapes for Anthropic, Bedrock, and xAI.
 
 - `tool_choice` reaches every adapter through `resolve_tool_choice`, and the adapters that cannot
   express a named subset honor it by *filtering the tool list* instead (Cohere, Mistral). A payload
@@ -36,6 +36,9 @@ that records only path, body and headers on a live transport, while `timeout` is
 - `cache` is excluded for the same reason as `thinking`: it is gated per model name via
   `supports_cache`, and a provider that caches implicitly (OpenAI's automatic caching; Google,
   which warns instead) supports it while sending nothing at all.
+- `thinking_summary` is excluded for the same reason too: whether it moves the payload depends on the
+  model's reasoning support and on `thinking`, and some classes take only one of its two values
+  (OpenAI's Responses API sends `True`, Cerebras and OpenRouter only `False`).
 
 `max_retries` leaves the request it governs unchanged and changes only how many times it is sent, so it
 has its own probe at the end of this file, which answers with a retryable error and counts the attempts.
@@ -51,6 +54,7 @@ from __future__ import annotations
 import ast
 import importlib
 import inspect
+import itertools
 import json
 import pkgutil
 import re
@@ -59,8 +63,9 @@ import types
 import warnings
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import httpx
 import httpx2
@@ -70,28 +75,35 @@ from pydantic_ai import UnsupportedSettingWarning, models
 from pydantic_ai.direct import model_request
 from pydantic_ai.messages import ModelRequest
 from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
 from pydantic_ai.models.system_one import SystemOneModel
+from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 
 from ..conftest import try_import
+from .conftest import anthropic_2023_06_01_client
 
 with try_import() as openai_available:
     from pydantic_ai.models.bedrock_mantle import BedrockMantleChatModel, BedrockMantleResponsesModel
     from pydantic_ai.models.cerebras import CerebrasModel
+    from pydantic_ai.models.cloudflare import CloudflareChatModel
     from pydantic_ai.models.crusoe import CrusoeModel
+    from pydantic_ai.models.deepseek import DeepSeekChatModel, DeepSeekResponsesModel
     from pydantic_ai.models.github_copilot import GitHubCopilotModel
     from pydantic_ai.models.ollama import OllamaModel
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.models.openai_codex import OpenAICodexModel
     from pydantic_ai.models.openai_decisions import OpenAIDecisionsModel
     from pydantic_ai.models.openrouter import OpenRouterModel
+    from pydantic_ai.models.openrouter_decisions import OpenRouterDecisionsModel
     from pydantic_ai.models.snowflake import SnowflakeModel
     from pydantic_ai.models.zai import ZaiModel
     from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
     from pydantic_ai.providers.cerebras import CerebrasProvider
     from pydantic_ai.providers.crusoe import CrusoeProvider
+    from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.github_copilot import GitHubCopilotProvider
     from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -111,7 +123,10 @@ with try_import() as google_available:
     from google.genai.types import HttpRetryOptions
 
     from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.models.google_decisions import GoogleDecisionsModel
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers.google import GoogleProvider
+    from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
 with try_import() as groq_available:
     from pydantic_ai.models.groq import GroqModel
@@ -163,23 +178,25 @@ WARNED_SETTINGS = frozenset(
 )
 """The settings a model warns with `UnsupportedSettingWarning` about ignoring, rather than ignoring silently."""
 
-HAND_MAINTAINED = frozenset({'citations', 'tool_choice', 'thinking', 'cache'})
+HAND_MAINTAINED = frozenset({'citations', 'tool_choice', 'thinking', 'thinking_summary', 'cache'})
 """Fields a payload diff cannot adjudicate; see the module docstring."""
 
-FRAMEWORK_ENFORCED = frozenset({'request_timeout', 'first_event_timeout'})
-"""Fields Pydantic AI enforces itself for every model, so no model sends them or declares that it ignores them."""
+FRAMEWORK_ENFORCED = frozenset({'request_timeout', 'first_event_timeout', 'framing_announcement'})
+"""Fields Pydantic AI applies itself for every model, so no model sends them or declares that it ignores them."""
 
 ATTEMPT_COUNTED = frozenset({'max_retries'})
 """Fields that change how many times a request is sent rather than what it carries; see `RETRY_CASES`."""
 
 PROBE_VALUES: dict[str, tuple[object, ...]] = {
-    'max_tokens': (1234567,),
+    # Below the maximum output of every probed model, which a larger `max_tokens` is lowered to.
+    'max_tokens': (12345,),
     'temperature': (0.123456,),
     'top_p': (0.234567,),
     'top_k': (4242,),
     'timeout': (987.654,),
     'request_timeout': (876.543,),
     'first_event_timeout': (765.432,),
+    'framing_announcement': ('always', 'never'),
     'parallel_tool_calls': (False, True),
     'seed': (424242,),
     'presence_penalty': (0.345678,),
@@ -522,7 +539,8 @@ def xai_sdk_probe(build: Callable[[AsyncXaiClient], Model]) -> Probe:
     return probe
 
 
-xai_probe = xai_sdk_probe(lambda client: XaiModel('grok-4', provider=XaiProvider(xai_client=client)))
+# Grok 4.20's non-reasoning models are the only ones that accept `stop_sequences`.
+xai_probe = xai_sdk_probe(lambda client: XaiModel('grok-4.20-non-reasoning', provider=XaiProvider(xai_client=client)))
 
 
 async def mcp_sampling_probe(settings: ModelSettings) -> ProbeResult:
@@ -644,6 +662,16 @@ def _crusoe(client: httpx2.AsyncClient) -> Model:
     return CrusoeModel('openai/gpt-oss-120b', provider=CrusoeProvider(api_key=PROBE_KEY, http_client=client))
 
 
+def _deepseek_chat(client: httpx2.AsyncClient) -> Model:
+    # `deepseek-chat` doesn't think by default, so the sampling settings aren't dropped for reasoning.
+    return DeepSeekChatModel('deepseek-chat', provider=DeepSeekProvider(api_key=PROBE_KEY, http_client=client))
+
+
+def _deepseek_responses(client: httpx2.AsyncClient) -> Model:
+    # `deepseek-chat`, for the same reason as `_deepseek_chat`.
+    return DeepSeekResponsesModel('deepseek-chat', provider=DeepSeekProvider(api_key=PROBE_KEY, http_client=client))
+
+
 def _github_copilot(client: httpx2.AsyncClient) -> Model:
     # A GPT id: the Anthropic ids that reject sampling settings drop `temperature`/`top_p` before the wire.
     return GitHubCopilotModel('gpt-5.4', provider=GitHubCopilotProvider(api_key=PROBE_KEY, http_client=client))
@@ -686,7 +714,8 @@ def _bedrock_mantle_responses(client: httpx2.AsyncClient) -> Model:
 
 
 def _anthropic(client: httpx2.AsyncClient) -> Model:
-    return AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key=PROBE_KEY, http_client=client))
+    provider = AnthropicProvider(anthropic_client=anthropic_2023_06_01_client(PROBE_KEY, client))
+    return AnthropicModel('claude-sonnet-4-5', provider=provider)
 
 
 def _groq(client: httpx.AsyncClient) -> Model:
@@ -702,7 +731,16 @@ def _cohere(client: httpx.AsyncClient) -> Model:
 
 
 def _google(client: httpx2.AsyncClient) -> Model:
-    return GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key=PROBE_KEY, http_client=client))
+    # Google Cloud, since the Gemini API rejects `presence_penalty` and `frequency_penalty` for every model.
+    return GoogleModel('gemini-2.5-flash', provider=GoogleCloudProvider(api_key=PROBE_KEY, http_client=client))
+
+
+def _google_decisions(client: httpx2.AsyncClient) -> Model:
+    return GoogleDecisionsModel('gemini-decision-1', provider=GoogleProvider(api_key=PROBE_KEY, http_client=client))
+
+
+def _google_interactions(client: httpx2.AsyncClient) -> Model:
+    return GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(api_key=PROBE_KEY, http_client=client))
 
 
 def _typesafe(client: httpx2.AsyncClient) -> Model:
@@ -715,8 +753,26 @@ def _system_one(client: httpx2.AsyncClient) -> Model:
     )
 
 
+def _cloudflare(client: httpx2.AsyncClient) -> Model:
+    return CloudflareDecisionsModel(
+        '@cf/cloudflare/clef-flash',
+        provider=CloudflareProvider(api_key=PROBE_KEY, account_id='probe-account', http_client=client),
+    )
+
+
+def _cloudflare_chat(client: httpx2.AsyncClient) -> Model:
+    return CloudflareChatModel(
+        '@cf/meta/llama-4-scout-17b-16e-instruct',
+        provider=CloudflareProvider(api_key=PROBE_KEY, account_id='probe-account', http_client=client),
+    )
+
+
 def _openai_decisions(client: httpx2.AsyncClient) -> Model:
     return OpenAIDecisionsModel('gpt-6-luna', provider=OpenAIProvider(api_key=PROBE_KEY, http_client=client))
+
+
+def _openrouter_decisions(client: httpx2.AsyncClient) -> Model:
+    return OpenRouterDecisionsModel('liquid/d1.2', provider=OpenRouterProvider(api_key=PROBE_KEY, http_client=client))
 
 
 DECISION_HOLDS_WITHOUT_SENDING = frozenset({'max_tokens', 'stop_sequences', 'parallel_tool_calls'})
@@ -747,6 +803,13 @@ CASES = [
     ),
     Case('CerebrasModel', ('Cerebras',), http_probe(_cerebras), _needs(openai_available, 'openai')),
     Case('CrusoeModel', ('Crusoe',), http_probe(_crusoe), _needs(openai_available, 'openai')),
+    Case(
+        'DeepSeekChatModel',
+        ('DeepSeek', 'DeepSeek Chat Completions'),
+        http_probe(_deepseek_chat),
+        _needs(openai_available, 'openai'),
+    ),
+    Case('DeepSeekResponsesModel', ('DeepSeek',), http_probe(_deepseek_responses), _needs(openai_available, 'openai')),
     Case('GitHubCopilotModel', ('GitHub Copilot',), http_probe(_github_copilot), _needs(openai_available, 'openai')),
     Case('OllamaModel', ('Ollama',), http_probe(_ollama), _needs(openai_available, 'openai')),
     Case('OpenRouterModel', ('OpenRouter',), http_probe(_openrouter), _needs(openai_available, 'openai')),
@@ -768,7 +831,13 @@ CASES = [
     Case('GroqModel', ('Groq',), legacy_http_probe(_groq), _needs(groq_available, 'groq')),
     Case('MistralModel', ('Mistral',), http_probe(_mistral), _needs(mistral_available, 'mistral')),
     Case('CohereModel', ('Cohere',), legacy_http_probe(_cohere), _needs(cohere_available, 'cohere')),
-    Case('GoogleModel', ('Google',), http_probe(_google), _needs(google_available, 'google')),
+    Case(
+        'GoogleInteractionsModel',
+        ('Google', 'Google Interactions'),
+        http_probe(_google_interactions),
+        _needs(google_available, 'google'),
+    ),
+    Case('GoogleModel', ('Google', 'Google GenerateContent'), http_probe(_google), _needs(google_available, 'google')),
     Case('BedrockConverseModel', ('Bedrock',), bedrock_probe, _needs(bedrock_available, 'bedrock')),
     Case('HuggingFaceModel', ('HuggingFace',), huggingface_probe, _needs(huggingface_available, 'huggingface')),
     Case('XaiModel', ('xAI',), xai_probe, _needs(xai_available, 'xai')),
@@ -782,10 +851,37 @@ CASES = [
     ),
     Case('SystemOneModel', ('System One',), decision_probe(_system_one), (), DECISION_HOLDS_WITHOUT_SENDING),
     Case(
+        'CloudflareDecisionsModel',
+        ('Cloudflare Decisions',),
+        decision_probe(_cloudflare),
+        (),
+        DECISION_HOLDS_WITHOUT_SENDING,
+    ),
+    Case(
+        'CloudflareChatModel',
+        ('Cloudflare',),
+        http_probe(_cloudflare_chat),
+        _needs(openai_available, 'openai'),
+    ),
+    Case(
         'OpenAIDecisionsModel',
         ('OpenAI Decisions',),
         decision_probe(_openai_decisions),
         _needs(openai_available, 'openai'),
+        DECISION_HOLDS_WITHOUT_SENDING,
+    ),
+    Case(
+        'OpenRouterDecisionsModel',
+        ('OpenRouter Decisions',),
+        decision_probe(_openrouter_decisions),
+        _needs(openai_available, 'openai'),
+        DECISION_HOLDS_WITHOUT_SENDING,
+    ),
+    Case(
+        'GoogleDecisionsModel',
+        ('Google Decisions',),
+        decision_probe(_google_decisions),
+        _needs(google_available, 'google'),
         DECISION_HOLDS_WITHOUT_SENDING,
     ),
 ]
@@ -855,6 +951,21 @@ async def test_supported_by_lists_match_the_wire(case: Case, allow_model_request
     assert warned == unsupported & WARNED_SETTINGS
 
 
+@pytest.mark.parametrize(
+    'case',
+    [
+        pytest.param(case, id=case.id, marks=case.marks)
+        for case in CASES
+        if case.id in {'CerebrasModel', 'OpenRouterModel', 'SnowflakeModel', 'ZaiModel'}
+    ],
+)
+async def test_extra_body_none_sends_the_same_request(case: Case, allow_model_requests: None):
+    """`extra_body=None` means no extra body on the models whose converters merge their own fields into it."""
+    baseline = (await case.probe({})).payload
+    assert baseline is not None
+    assert (await case.probe({'extra_body': None})).payload == baseline
+
+
 def test_hand_maintained_fields_are_the_only_unprobed_ones():
     """Every field is either probed above or explicitly hand-maintained — none silently unchecked."""
     assert set(SUPPORTED_BY_LISTS) == set(PROBE_VALUES) | HAND_MAINTAINED | ATTEMPT_COUNTED
@@ -884,8 +995,8 @@ _NOT_API_BACKED = frozenset(
 def test_every_api_backed_model_class_is_probed():
     """A new `Model` class in a `pydantic_ai.models` module has to join `CASES`.
 
-    The walk is not recursive, matching the package's flat layout; a model added inside a subpackage would
-    escape it.
+    The walk is not recursive: a provider package such as `models.openai` counts the classes its `__init__`
+    re-exports from its submodules, and a model it does not re-export would escape it.
 
     Derived from the package rather than a hardcoded list because the hardcoded list is the failure
     this file exists to prevent: `CrusoeModel`, `SnowflakeModel` and the Bedrock Mantle models drifted
@@ -900,7 +1011,9 @@ def test_every_api_backed_model_class_is_probed():
         for name, obj in vars(module).items():
             if not isinstance(obj, type) or isinstance(obj, types.GenericAlias):
                 continue
-            if obj.__module__ != module_info.name or not issubclass(obj, Model):
+            if obj.__module__ != module_info.name and not obj.__module__.startswith(f'{module_info.name}.'):
+                continue
+            if not issubclass(obj, Model):
                 continue
             # An abstract base such as `DecisionModel` has no wire of its own; its concrete subclasses are probed.
             if not inspect.isabstract(cast('type[Model[Any]]', obj)):
@@ -997,12 +1110,13 @@ def _anthropic_vertex(client: httpx2.AsyncClient) -> Model:
     return AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=vertex))
 
 
-Attempts = int | Literal['several']
-"""A count, or `'several'` for a retry config bounded by elapsed time rather than by count."""
-
-
 def _no_backoff(response: object, retries: int) -> float:
     return 0
+
+
+_mistral_retry_clock = types.SimpleNamespace(time=partial(next, itertools.count(step=0.02)))
+"""Stands in for `time` in Mistral's retry loop: each reading is 20 ms later, so the client's 50 ms budget runs out after
+the same attempts however long an attempt really takes."""
 
 
 @dataclass(frozen=True)
@@ -1012,13 +1126,13 @@ class RetryCase:
     id: str
     names: tuple[str, ...]
     build: Callable[[Any], Model]
-    attempts: tuple[Attempts, Attempts, Attempts]
+    attempts: tuple[int, int, int]
     """Attempts with no setting, with `max_retries=0`, and with `max_retries=1`."""
     legacy_http: bool = False
     decision: bool = False
     status: int = RETRYABLE_STATUS
-    instant_backoff: tuple[tuple[str, object], ...] = ()
-    """SDK internals to patch where the SDK would otherwise wait a second or more between attempts."""
+    sdk_patches: tuple[tuple[str, object], ...] = ()
+    """SDK internals to patch where the SDK would otherwise wait a second or more between attempts, or read a real clock."""
     marks: tuple[pytest.MarkDecorator, ...] = ()
 
     @property
@@ -1037,6 +1151,8 @@ RETRY_CASES = [
     ),
     RetryCase('CerebrasModel', ('Cerebras',), _cerebras, (3, 1, 2), marks=_OPENAI),
     RetryCase('CrusoeModel', ('Crusoe',), _crusoe, (3, 1, 2), marks=_OPENAI),
+    RetryCase('DeepSeekChatModel', ('DeepSeek',), _deepseek_chat, (3, 1, 2), marks=_OPENAI),
+    RetryCase('DeepSeekResponsesModel', ('DeepSeek',), _deepseek_responses, (3, 1, 2), marks=_OPENAI),
     RetryCase('GitHubCopilotModel', ('GitHub Copilot',), _github_copilot, (3, 1, 2), marks=_OPENAI),
     RetryCase('OllamaModel', ('Ollama',), _ollama, (3, 1, 2), marks=_OPENAI),
     RetryCase('OpenRouterModel', ('OpenRouter',), _openrouter, (3, 1, 2), marks=_OPENAI),
@@ -1047,9 +1163,17 @@ RETRY_CASES = [
     RetryCase(
         'OpenAIDecisionsModel', ('OpenAI Decisions',), _openai_decisions, (3, 1, 2), decision=True, marks=_OPENAI
     ),
+    RetryCase(
+        'OpenRouterDecisionsModel',
+        ('OpenRouter Decisions',),
+        _openrouter_decisions,
+        (3, 1, 2),
+        decision=True,
+        marks=_OPENAI,
+    ),
     RetryCase('AnthropicModel', ('Anthropic',), _anthropic, (3, 1, 2), marks=_needs(anthropic_available, 'anthropic')),
-    # A copy of `AsyncAnthropicBedrock` builds its own HTTP client unless handed this one, which would send the
-    # retries past the mock transport; `AsyncAnthropicVertex` has to keep its region and project.
+    # Below anthropic 2.6, a copy of `AsyncAnthropicBedrock` builds its own HTTP client unless handed this one, which
+    # would send the retries past the mock transport; `AsyncAnthropicVertex` has to keep its region and project.
     RetryCase(
         'AnthropicModel[bedrock]',
         ('Anthropic',),
@@ -1073,26 +1197,36 @@ RETRY_CASES = [
         _cohere,
         (3, 1, 2),
         legacy_http=True,
-        instant_backoff=(('cohere.core.http_client._retry_timeout', _no_backoff),),
+        sdk_patches=(('cohere.core.http_client._retry_timeout', _no_backoff),),
         marks=_needs(cohere_available, 'cohere'),
     ),
     # Without the provider's `retry_options`, the SDK's default delays apply, starting at a second.
     RetryCase(
         'GoogleModel',
-        ('Google',),
+        ('Google GenerateContent',),
         _google,
         (1, 1, 2),
-        instant_backoff=(('google.genai._api_client._RETRY_MAX_DELAY', 0.001),),
+        sdk_patches=(('google.genai._api_client._RETRY_MAX_DELAY', 0.001),),
         marks=_needs(google_available, 'google'),
     ),
     # The per-request retry options keep the provider's delays and its status codes: 418 is retried at all only
     # because the provider's `retry_options` say so.
     RetryCase(
         'GoogleModel[retry_options]',
-        ('Google',),
+        ('Google GenerateContent',),
         _google_with_client_retries,
         (4, 1, 2),
         status=418,
+        marks=_needs(google_available, 'google'),
+    ),
+    # Like `GoogleModel`: no retries without the provider's `retry_options`, and the SDK's default delays apply.
+    RetryCase(
+        'GoogleDecisionsModel',
+        ('Google Decisions',),
+        _google_decisions,
+        (1, 1, 2),
+        decision=True,
+        sdk_patches=(('google.genai._api_client._RETRY_MAX_DELAY', 0.001),),
         marks=_needs(google_available, 'google'),
     ),
     RetryCase('MistralModel', ('Mistral',), _mistral, (1, 1, 1), marks=_needs(mistral_available, 'mistral')),
@@ -1101,7 +1235,8 @@ RETRY_CASES = [
         'MistralModel[retry_config]',
         ('Mistral',),
         _mistral_with_client_retries,
-        ('several', 1, 'several'),
+        (3, 1, 3),
+        sdk_patches=(('mistralai.client.utils.retries.time', _mistral_retry_clock),),
         marks=_needs(mistral_available, 'mistral'),
     ),
     RetryCase(
@@ -1113,6 +1248,8 @@ RETRY_CASES = [
         marks=_needs(typesafe_available, 'typesafe-sdk'),
     ),
     RetryCase('SystemOneModel', ('System One',), _system_one, (1, 1, 1), decision=True),
+    RetryCase('CloudflareDecisionsModel', ('Cloudflare Decisions',), _cloudflare, (1, 1, 1), decision=True),
+    RetryCase('CloudflareChatModel', ('Cloudflare',), _cloudflare_chat, (3, 1, 2), marks=_OPENAI),
 ]
 """Every model reached over a mockable HTTP client.
 
@@ -1124,10 +1261,10 @@ Bedrock and xAI retry inside botocore and a gRPC channel, which no per-request o
 async def test_max_retries_sets_how_many_attempts_the_sdk_makes(
     case: RetryCase, allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
 ):
-    for target, value in case.instant_backoff:
+    for target, value in case.sdk_patches:
         monkeypatch.setattr(target, value)
 
-    attempts: list[Attempts] = []
+    attempts: list[int] = []
     variants: tuple[ModelSettings, ...] = ({}, {'max_retries': 0}, {'max_retries': 1})
     for settings in variants:
         count = await _count_attempts(
@@ -1137,7 +1274,7 @@ async def test_max_retries_sets_how_many_attempts_the_sdk_makes(
             decision=case.decision,
             status=case.status,
         )
-        attempts.append('several' if count > 1 and 'several' in case.attempts else count)
+        attempts.append(count)
 
     assert tuple(attempts) == case.attempts
 
@@ -1152,7 +1289,7 @@ def test_max_retries_supported_by_list_matches_the_attempts():
 async def test_max_retries_keeps_the_bedrock_client_aws_profile(
     allow_model_requests: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
-    """`AsyncAnthropicBedrock.with_options()` drops `aws_profile`, so the retrying copy must be handed it back."""
+    """The retrying copy signs with the client's `aws_profile`, which `with_options()` drops below anthropic 2.6."""
     credentials = tmp_path / 'credentials'
     credentials.write_text('[probe-profile]\naws_access_key_id = AKIAPROBEPROFILE\naws_secret_access_key = probe\n')
     monkeypatch.setenv('AWS_SHARED_CREDENTIALS_FILE', str(credentials))

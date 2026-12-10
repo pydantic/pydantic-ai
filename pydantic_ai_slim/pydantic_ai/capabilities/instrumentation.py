@@ -5,17 +5,22 @@ from __future__ import annotations
 import warnings
 from collections.abc import Awaitable, Callable
 from dataclasses import KW_ONLY, dataclass, field, replace
+from types import MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
-from opentelemetry.context import attach as _otel_attach, detach as _otel_detach
+from opentelemetry.context import Context, attach as _otel_attach, detach as _otel_detach
 from opentelemetry.trace import StatusCode, get_current_span
 from pydantic_core import ValidationError, to_json
 
 from pydantic_ai import _usage_attribution
 from pydantic_ai._cache_health import CacheHealthDetector, CollapseReason, ConversationCacheMarkStore
+from pydantic_ai._durable_replay import start_as_current_span
 from pydantic_ai._instrumentation import (
+    AGENT_NAME_BAGGAGE_KEY,
+    CONVERSATION_ID_BAGGAGE_KEY,
     DEFAULT_INSTRUMENTATION_VERSION,
+    RUN_ID_BAGGAGE_KEY,
     InstrumentationNames,
     MessageJsonCache,
     get_agent_run_baggage_attributes,
@@ -29,10 +34,14 @@ from pydantic_ai._instrumentation import (
     record_exception as _record_exception,
     record_uncaught_errors as _record_uncaught_errors,
     redact_binary_content,
+    root_conversation_attributes,
     safe_to_json,
     serialize_any,
+    tool_result_otel_value,
+    track_top_level_conversation,
 )
 from pydantic_ai._output import build_retried_tool_return
+from pydantic_ai._telemetry import bind_tool_call_span
 from pydantic_ai._utils import UNSET, Unset
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -102,11 +111,47 @@ _conversation_cache_marks = ConversationCacheMarkStore()
 `Agent(instrument=...)` and `Agent.instrument_all()` inject is built afresh for every run."""
 
 
+def _agent_run_baggage(agent_name: str, ctx: RunContext[Any]) -> Context:
+    """Return the OTel context to run an agent in.
+
+    It holds the agent name, run ID and conversation ID as baggage, so the model request and tool
+    spans started inside the run can copy them as attributes.
+    """
+    otel_ctx = _otel_set_baggage(AGENT_NAME_BAGGAGE_KEY, agent_name)
+    otel_ctx = _otel_set_baggage(RUN_ID_BAGGAGE_KEY, ctx.run_id or '', context=otel_ctx)
+    return _otel_set_baggage(CONVERSATION_ID_BAGGAGE_KEY, ctx.conversation_id or '', context=otel_ctx)
+
+
 def _default_settings() -> InstrumentationSettings:
     """Lazy import to avoid loading the OTel SDK eagerly at module import time."""
     from pydantic_ai.models.instrumented import InstrumentationSettings
 
     return InstrumentationSettings()
+
+
+def _run_otel_messages(
+    settings: InstrumentationSettings,
+    message_history: list[ModelMessage],
+    new_messages: list[ModelMessage],
+    mcp_url_ids: frozenset[str],
+) -> tuple[str, int]:
+    """The run's history as OTel messages JSON, and the index of the first entry from `new_messages`, which end it.
+
+    The index counts OTel entries, not `ModelMessage`s: a request makes one entry per role.
+    """
+    from pydantic_ai.models.instrumented import (
+        _DEFAULT_MESSAGES_TO_OTEL_MESSAGES,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    convert = settings.messages_to_otel_messages
+    if isinstance(convert, MethodType) and convert.__func__ is _DEFAULT_MESSAGES_TO_OTEL_MESSAGES:
+        # The built-in conversion converts each message on its own, so the history can be converted in two
+        # pieces, converting each message once.
+        old = convert(message_history[: len(message_history) - len(new_messages)], mcp_url_ids=mcp_url_ids)
+        return safe_to_json([*old, *convert(list(new_messages), mcp_url_ids=mcp_url_ids)]).decode(), len(old)
+    otel_messages = convert(list(message_history), mcp_url_ids=mcp_url_ids)
+    all_messages = safe_to_json(otel_messages).decode()
+    return all_messages, len(otel_messages) - len(convert(list(new_messages), mcp_url_ids=mcp_url_ids))
 
 
 @dataclass
@@ -131,7 +176,10 @@ class Instrumentation(AbstractCapability[Any]):
     continues a conversation is judged against what the previous run cached. A request long enough
     to cache on a model that needs prompt caching configured, but has none configured, sets
     `pydantic_ai.cache.not_enabled` and emits a `pydantic_ai.cache.not_enabled` span event, once per
-    conversation.
+    conversation. An Anthropic request with cache breakpoints records the ones it asked for and the ones that
+    fit the provider's limit as `pydantic_ai.cache.requested_breakpoints` and
+    `pydantic_ai.cache.applied_breakpoints`, as paths into the request as sent to Anthropic (after consecutive
+    request parts are merged into one message), not into the message history.
     """
 
     _safe_at_runtime: ClassVar[bool] = True
@@ -150,7 +198,8 @@ class Instrumentation(AbstractCapability[Any]):
     # a run — if the agent loop ever issues concurrent model requests, accesses to
     # these fields would race.
     _agent_name: str = field(default='agent', repr=False, init=False)
-    _new_message_index: int = field(default=0, repr=False, init=False)
+    _run_start: int = field(default=0, repr=False, init=False)
+    """How many messages the run's history held when it started."""
     _run_usage: RunUsage = field(default_factory=RunUsage, repr=False, init=False)
     """Usage this run recorded while its span was open, credited by `_usage_attribution`.
 
@@ -158,6 +207,8 @@ class Instrumentation(AbstractCapability[Any]):
     what a delegate records is the delegate's; this holds only what this run recorded itself.
     """
     _last_messages: list[ModelMessage] | None = field(default=None, repr=False, init=False)
+    _last_added_messages: list[ModelMessage] = field(default_factory=list[ModelMessage], repr=False, init=False)
+    """The messages this run had added when it sent `_last_messages`, including any a capability left out of it."""
     _last_model_request_parameters: ModelRequestParameters | None = field(default=None, repr=False, init=False)
     _last_formatted_instructions: str | None | Unset = field(default=UNSET, repr=False, init=False)
     """Last formatted instructions sent to the model, or `UNSET` before the first request."""
@@ -210,6 +261,7 @@ class Instrumentation(AbstractCapability[Any]):
         include_binary_content: bool = True,
         include_content: bool = True,
         include_model_request_parameters: bool = True,
+        include_message_history: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
     ) -> Instrumentation:
@@ -239,6 +291,7 @@ class Instrumentation(AbstractCapability[Any]):
                 include_binary_content=include_binary_content,
                 include_content=include_content,
                 include_model_request_parameters=include_model_request_parameters,
+                include_message_history=include_message_history,
                 version=version,
                 use_aggregated_usage_attribute_names=use_aggregated_usage_attribute_names,
             ),
@@ -248,7 +301,7 @@ class Instrumentation(AbstractCapability[Any]):
         """Return a fresh copy for per-run state isolation."""
         inst = replace(self)
         inst._agent_name = (ctx.agent.name if ctx.agent else None) or 'agent'
-        inst._new_message_index = len(ctx.messages)
+        inst._run_start = len(ctx.messages)
         # Usage this run's span is accountable for, credited by `_usage_attribution` for as long as
         # the span is open in `wrap_run`; see `_run_span_end_attributes`.
         inst._run_usage = RunUsage()
@@ -286,6 +339,7 @@ class Instrumentation(AbstractCapability[Any]):
             'gen_ai.operation.name': 'invoke_agent',
             'logfire.msg': f'{agent_name} run',
         }
+        span_attributes.update(root_conversation_attributes(ctx.conversation_id))
 
         if (workspace_ref := ctx.workspace.ref) is not None:
             span_attributes['pydantic_ai.workspace.provider'] = workspace_ref.provider
@@ -297,7 +351,10 @@ class Instrumentation(AbstractCapability[Any]):
                 span_attributes['gen_ai.agent.description'] = rendered
 
         with (
-            settings.tracer.start_as_current_span(
+            # Entered before the span starts, so the span can't take the attribute from baggage.
+            track_top_level_conversation(ctx.conversation_id),
+            start_as_current_span(
+                settings.tracer,
                 names.get_agent_run_span_name(agent_name),
                 attributes=span_attributes,
                 record_exception=False,
@@ -308,10 +365,7 @@ class Instrumentation(AbstractCapability[Any]):
             # the usage this run recorded — nested runs report their own on their own spans.
             _usage_attribution.accumulate(self._run_usage),
         ):
-            otel_ctx = _otel_set_baggage('gen_ai.agent.name', agent_name)
-            otel_ctx = _otel_set_baggage('gen_ai.agent.call.id', ctx.run_id or '', context=otel_ctx)
-            otel_ctx = _otel_set_baggage('gen_ai.conversation.id', ctx.conversation_id or '', context=otel_ctx)
-            token = _otel_attach(otel_ctx)
+            token = _otel_attach(_agent_run_baggage(agent_name, ctx))
             result: AgentRunResult[Any] | None = None
             try:
                 result = await handler()
@@ -329,47 +383,62 @@ class Instrumentation(AbstractCapability[Any]):
                 return result
             finally:
                 _otel_detach(token)
-                if span.is_recording():
-                    # A lazy sandbox may acquire its ref only after the span starts.
-                    if (workspace_ref := ctx.workspace.ref) is not None:
-                        span.set_attribute('pydantic_ai.workspace.provider', workspace_ref.provider)
-                        span.set_attribute('pydantic_ai.workspace.id', workspace_ref.id)
-                    # Get current messages and metadata from the result (which holds the up-to-date state).
-                    # ctx.messages/ctx.metadata may be stale because the run state is mutated during execution.
-                    if result is not None:
-                        message_history = result.all_messages()
-                        metadata = result.metadata
-                    else:
-                        # On error, use the last messages seen during model requests.
-                        message_history = self._last_messages or ctx.messages
-                        metadata = ctx.metadata
-                    span.set_attributes(self._run_span_end_attributes(ctx, message_history, metadata))
-                    if result is not None:
-                        # One O(history) pass per run: turn any silent staleness the per-request
-                        # fragment cache may have recorded into a loud signal. Skipped when the run
-                        # errored: with warnings configured as errors, warning here in the `finally`
-                        # would displace the propagating run exception.
-                        if self._message_json_cache and has_stale_message_json(
-                            settings, message_history, self._message_json_cache
-                        ):
-                            warnings.warn(
-                                'In-place mutation of messages already in the history was detected during this run: '
-                                "the `gen_ai.input.messages` attribute recorded on the run's model request spans may "
-                                'not match the messages actually sent to the model. Mutating history messages in '
-                                'place is not supported; build new message or part objects instead, e.g. via a '
-                                'history processor.',
-                                MessageHistoryMutatedWarning,
-                            )
+                if self._finish_run_span(span, ctx, result):
+                    warnings.warn(
+                        'In-place mutation of messages already in the history was detected during this run: '
+                        "the `gen_ai.input.messages` attribute recorded on the run's model request spans may "
+                        'not match the messages actually sent to the model. Mutating history messages in '
+                        'place is not supported; build new message or part objects instead, e.g. via a '
+                        'history processor.',
+                        MessageHistoryMutatedWarning,
+                    )
+
+    def _finish_run_span(self, span: Span, ctx: RunContext[Any], result: AgentRunResult[Any] | None) -> bool:
+        """Record the end of the run on its span, from `wrap_run`'s `finally`; `result` is `None` when the run errored.
+
+        Returns whether `wrap_run` should warn that the run mutated messages already in its history in place.
+        """
+        if not span.is_recording():
+            return False
+        # A lazy sandbox may acquire its ref only after the span starts.
+        if (workspace_ref := ctx.workspace.ref) is not None:
+            span.set_attribute('pydantic_ai.workspace.provider', workspace_ref.provider)
+            span.set_attribute('pydantic_ai.workspace.id', workspace_ref.id)
+        # Get current messages and metadata from the result (which holds the up-to-date state).
+        # ctx.messages/ctx.metadata may be stale because the run state is mutated during execution.
+        if result is not None:
+            message_history = result.all_messages()
+            new_messages = result.new_messages()
+            metadata = result.metadata
+        else:
+            # On error, use the last messages seen during model requests.
+            message_history = self._last_messages or ctx.messages
+            new_messages = None
+            metadata = ctx.metadata
+        span.set_attributes(self._run_span_end_attributes(ctx, message_history, new_messages, metadata))
+        # One O(history) pass per run: turn any silent staleness the per-request
+        # fragment cache may have recorded into a loud signal. Skipped when the run
+        # errored: with warnings configured as errors, warning in the `finally`
+        # would displace the propagating run exception.
+        return (
+            result is not None
+            and bool(self._message_json_cache)
+            and has_stale_message_json(self.settings, message_history, self._message_json_cache)
+        )
 
     def _run_span_end_attributes(
         self,
         ctx: RunContext[Any],
         message_history: list[ModelMessage],
+        new_messages: list[ModelMessage] | None,
         metadata: dict[str, Any] | None,
     ) -> dict[str, str | int | float | bool]:
-        """Compute the end-of-run span attributes."""
+        """Compute the end-of-run span attributes.
+
+        `new_messages` is the messages a successful run added, which end `message_history`, or `None`
+        when the run failed.
+        """
         settings = self.settings
-        new_message_index = self._new_message_index
 
         last_instructions = get_instructions(message_history, self._last_model_request_parameters)
         mcp_url_ids = (
@@ -381,15 +450,31 @@ class Instrumentation(AbstractCapability[Any]):
                 )
             )
         )
+        history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids)
+
+        if new_messages is None:
+            # A failed run records the last request it sent, which ends with the run's own messages. They start at the
+            # first message carrying this run's `run_id` or a part the run added, like a request that merged the run's
+            # first request into an earlier one, or at the length of the history the run started with if that comes
+            # first, as when a history processor rebuilt the run's first message without either. There are never more
+            # of them than the run added, and that wins: a processor can put messages ahead of the history, and a
+            # request the run resumed without a prompt carries its `run_id` too.
+            added = self._last_added_messages
+            added_parts = {id(part) for message in added for part in message.parts}
+            first = next(
+                (
+                    index
+                    for index, message in enumerate(message_history)
+                    if message.run_id == ctx.run_id or any(id(part) in added_parts for part in message.parts)
+                ),
+                len(message_history),
+            )
+            new_messages = message_history[max(min(first, self._run_start), len(message_history) - len(added)) :]
+        all_messages, new_message_index = _run_otel_messages(settings, message_history, new_messages, history_ids)
         attrs: dict[str, Any] = {
-            'pydantic_ai.all_messages': safe_to_json(
-                settings.messages_to_otel_messages(
-                    list(message_history), mcp_url_ids=mcp_telemetry_history_ids(message_history, mcp_url_ids)
-                )
-            ).decode(),
+            'pydantic_ai.all_messages': all_messages,
             **settings.system_instructions_attributes(last_instructions),
         }
-
         if new_message_index > 0:
             attrs['pydantic_ai.new_message_index'] = new_message_index
 
@@ -433,6 +518,8 @@ class Instrumentation(AbstractCapability[Any]):
     ) -> ModelResponse:
         def track_request(context: ModelRequestContext) -> None:
             self._last_messages = context.messages
+            added = ctx._appended_messages  # pyright: ignore[reportPrivateUsage]
+            self._last_added_messages = (added.messages or [])[added.new_message_index :]
             self._last_model_request_parameters = context.model_request_parameters
             current_instructions = get_instructions(context.messages, context.model_request_parameters)
             if not isinstance(self._last_formatted_instructions, Unset):
@@ -581,7 +668,8 @@ class Instrumentation(AbstractCapability[Any]):
         # span, but say so in the message and mark the failure stage for querying.
         attributes['logfire.msg'] = f'invalid tool call: {call.tool_name}'
         attributes[names.tool_failure_stage_attr] = 'validation'
-        with self.settings.tracer.start_as_current_span(
+        with start_as_current_span(
+            self.settings.tracer,
             names.get_tool_span_name(call.tool_name),
             attributes=attributes,
             record_exception=False,
@@ -638,7 +726,7 @@ class Instrumentation(AbstractCapability[Any]):
         *,
         span_name: str,
         attributes: dict[str, Any],
-        action: Callable[[], Awaitable[Any]],
+        action: Callable[[Span], Awaitable[Any]],
         serialize_result: Callable[[Any], str],
         run_context: RunContext[Any],
         handle_tool_control_flow: bool = False,
@@ -663,40 +751,20 @@ class Instrumentation(AbstractCapability[Any]):
         names = self._instrumentation_names
         include_content = settings.include_content
 
-        with settings.tracer.start_as_current_span(
+        with start_as_current_span(
+            settings.tracer,
             span_name,
             attributes=attributes,
             record_exception=False,
             set_status_on_exception=False,
         ) as span:
             try:
-                result = await action()
+                result = await action(span)
             except (CallDeferred, ApprovalRequired) as exc:
-                if not handle_tool_control_flow:
-                    _record_exception(span, exc, include_content=include_content)
-                    span.set_status(StatusCode.ERROR)
-                    raise
-                # Deferrals are control flow, not errors: capture the deferral name (and
-                # metadata when available) as span attributes, and only mark the span
-                # ERROR for older instrumentation versions that expected that shape.
-                span.set_attribute(names.tool_deferral_name_attr, type(exc).__name__)
-                if include_content and span.is_recording() and exc.metadata is not None:
-                    redacted_metadata = redact_binary_content(exc.metadata, settings)
-                    try:
-                        metadata_str = to_json(redacted_metadata).decode()
-                    except (TypeError, ValueError):
-                        metadata_str = repr(redacted_metadata)
-                    span.set_attribute(names.tool_deferral_metadata_attr, metadata_str)
-                if settings.version < 5:
-                    _record_exception(span, exc, include_content=include_content)
-                    span.set_status(StatusCode.ERROR)
+                self._record_deferral(span, exc, handle_tool_control_flow=handle_tool_control_flow)
                 raise
             except SkipToolExecution as e:
-                if include_content and span.is_recording():
-                    span.set_attribute(
-                        names.tool_result_attr,
-                        e.result if isinstance(e.result, str) else serialize_result(e.result),
-                    )
+                self._record_tool_result(span, e.result, serialize_result)
                 raise
             except ToolRetryError as e:
                 _record_retry(span, names, e, run_context)
@@ -725,13 +793,43 @@ class Instrumentation(AbstractCapability[Any]):
                 span.set_status(StatusCode.ERROR)
                 raise
 
-            if include_content and span.is_recording():
-                span.set_attribute(
-                    names.tool_result_attr,
-                    result if isinstance(result, str) else serialize_result(result),
-                )
+            self._record_tool_result(span, result, serialize_result)
 
         return result
+
+    def _record_deferral(
+        self, span: Span, exc: CallDeferred | ApprovalRequired, *, handle_tool_control_flow: bool
+    ) -> None:
+        """Record a deferral that `_run_tool_span` re-raises: as an error unless `handle_tool_control_flow` is True."""
+        settings = self.settings
+        names = self._instrumentation_names
+        include_content = settings.include_content
+        if not handle_tool_control_flow:
+            _record_exception(span, exc, include_content=include_content)
+            span.set_status(StatusCode.ERROR)
+            return
+        # Deferrals are control flow, not errors: capture the deferral name (and
+        # metadata when available) as span attributes, and only mark the span
+        # ERROR for older instrumentation versions that expected that shape.
+        span.set_attribute(names.tool_deferral_name_attr, type(exc).__name__)
+        if include_content and span.is_recording() and exc.metadata is not None:
+            redacted_metadata = redact_binary_content(exc.metadata, settings)
+            try:
+                metadata_str = to_json(redacted_metadata).decode()
+            except (TypeError, ValueError):
+                metadata_str = repr(redacted_metadata)
+            span.set_attribute(names.tool_deferral_metadata_attr, metadata_str)
+        if settings.version < 5:
+            _record_exception(span, exc, include_content=include_content)
+            span.set_status(StatusCode.ERROR)
+
+    def _record_tool_result(self, span: Span, result: Any, serialize_result: Callable[[Any], str]) -> None:
+        """Record a tool or output function's result, or a `SkipToolExecution` replacement, on its span."""
+        if self.settings.include_content and span.is_recording():
+            span.set_attribute(
+                self._instrumentation_names.tool_result_attr,
+                result if isinstance(result, str) else serialize_result(result),
+            )
 
     async def wrap_tool_execute(
         self,
@@ -748,12 +846,22 @@ class Instrumentation(AbstractCapability[Any]):
             # backends can recognize the session tree; the tool span is shared with classic runs,
             # which stay unmarked.
             attributes['pydantic_ai.realtime'] = True
+        if (answered_by := ctx._answered_by) is not None:  # pyright: ignore[reportPrivateUsage]
+            # Identity, not content, so it's recorded whatever `include_content` says.
+            attributes['pydantic_ai.approval.answered_by'] = answered_by
+
+        async def call_with_bound_span(span: Span) -> Any:
+            # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
+            # `opentelemetry-api` versions leaves an enclosing run's span current.
+            with bind_tool_call_span(span, run_id=ctx.run_id):
+                return await handler(args)
+
         return await self._run_tool_span(
             span_name=self._instrumentation_names.get_tool_span_name(call.tool_name),
             attributes=attributes,
-            action=lambda: handler(args),
+            action=call_with_bound_span,
             serialize_result=lambda value: tool_return_ta.dump_json(
-                redact_binary_content(value, self.settings)
+                tool_result_otel_value(value, self.settings)
             ).decode(),
             run_context=ctx,
             handle_tool_control_flow=True,
@@ -822,9 +930,9 @@ class Instrumentation(AbstractCapability[Any]):
         return await self._run_tool_span(
             span_name=names.get_output_tool_span_name(span_target),
             attributes=attributes,
-            action=lambda: handler(output),
+            action=lambda _span: handler(output),
             serialize_result=lambda value: safe_to_json(
-                serialize_any(redact_binary_content(value, self.settings))
+                serialize_any(tool_result_otel_value(value, self.settings))
             ).decode(),
             run_context=ctx,
         )

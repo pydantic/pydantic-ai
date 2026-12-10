@@ -7,9 +7,10 @@ from typing import Literal, cast
 import httpx2
 
 from pydantic_ai import _model_errors
-from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import map_decode_errors
+from pydantic_ai.models._google_common import caller_api_version
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.usage import RequestUsage
@@ -20,7 +21,15 @@ from .settings import EmbeddingSettings
 
 try:
     from google.genai import Client, errors
-    from google.genai.types import Content, ContentListUnion, EmbedContentConfig, EmbedContentResponse, Part
+    from google.genai.types import (
+        Content,
+        ContentListUnion,
+        CountTokensConfig,
+        EmbedContentConfig,
+        EmbedContentResponse,
+        HttpOptions,
+        Part,
+    )
 except ImportError as _import_error:
     raise ImportError(
         'Please install `google-genai` to use the Google embeddings model, '
@@ -35,29 +44,29 @@ def _map_api_errors(model_name: str) -> Generator[None]:
 
     except errors.APIError as e:
         if (status_code := e.code) >= 400:
-            status = e.status if isinstance(e.status, str) else None
-            raise ModelHTTPError.for_category(
-                _model_errors.google_status_category(
-                    status,
-                    e.message,
-                    _model_errors.google_error_reason(e.details),  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
-                )
-                or _model_errors.http_status_category(status_code, e.message),
+            raise _model_errors.google_status_error(
+                model_name,
                 status_code=status_code,
-                model_name=model_name,
+                status=e.status if isinstance(e.status, str) else None,
+                message=e.message,
                 body=cast(object, e.details),  # pyright: ignore[reportUnknownMemberType]
                 headers=dict(e.response.headers) if e.response is not None else None,  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
-                provider_error_code=status,
             ) from e
 
         raise
+    except httpx2.HTTPStatusError as e:
+        # A retrying transport raises this for a status it gave up on, and `google.genai` lets it through unwrapped.
+        raise _model_errors.google_transport_status_error(model_name, e.response) from e
     except httpx2.TransportError as e:
         # `google.genai` doesn't wrap connection errors and timeouts in its own exceptions.
         timeout = isinstance(e, httpx2.TimeoutException)
         raise _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout) from e
 
 
-LatestGoogleGLAEmbeddingModelNames = Literal['gemini-embedding-001', 'gemini-embedding-2-preview', 'gemini-embedding-2']
+LatestGoogleGLAEmbeddingModelNames = Literal[
+    'gemini-embedding-2',
+    'gemini-embedding-001',
+]
 """Latest Gemini API embedding models.
 
 See the [Google Embeddings documentation](https://ai.google.dev/gemini-api/docs/embeddings)
@@ -65,11 +74,8 @@ for available models and their capabilities.
 """
 
 LatestGoogleVertexEmbeddingModelNames = Literal[
-    'gemini-embedding-001',
-    'gemini-embedding-2-preview',
     'gemini-embedding-2',
-    'text-embedding-005',
-    'text-multilingual-embedding-002',
+    'gemini-embedding-001',
 ]
 """Latest Google Cloud (formerly known as Vertex AI) embedding models.
 
@@ -252,52 +258,13 @@ class GoogleEmbeddingModel(EmbeddingModel):
         inputs, settings = self.prepare_embed(inputs, settings)
         settings = cast(GoogleEmbeddingSettings, settings)
 
-        google_task = settings.get('google_task')
-        google_task_type = settings.get('google_task_type')
-
         if self._model_name == _TASK_PREFIX_MODEL:
-            if google_task_type is not None:
-                warnings.warn(
-                    f'`google_task_type` is not supported by `{_TASK_PREFIX_MODEL}` and is ignored; '
-                    'this model conditions on a task via the `google_task` text prefix instead.',
-                    UserWarning,
-                    stacklevel=2,
-                )
-            task = google_task if google_task is not None else 'search result'
-            # `'raw'` opts out of conditioning (verbatim passthrough). Named `'raw'`, not `'none'`:
-            # the prefix is applied client-side (no provider API value to mirror, unlike VoyageAI's
-            # `'none'` which maps to a null `input_type`), and `'raw'` avoids the `google_task=None`
-            # footgun where `None` would silently fall back to the `'search result'` default.
-            if task == 'raw':
-                texts = inputs
-            elif input_type == 'document' and task not in _SYMMETRIC_TASKS:
-                title = settings.get('google_title') or 'none'
-                texts = [f'title: {title} | text: {text}' for text in inputs]
-            else:
-                texts = [f'task: {task} | query: {text}' for text in inputs]
-            config = EmbedContentConfig(
-                task_type=None,
-                output_dimensionality=settings.get('dimensions'),
-                title=None,
-            )
+            texts, config = self._task_prefix_request(inputs, input_type, settings)
         else:
-            if google_task is not None:
-                warnings.warn(
-                    f'`google_task` is only supported by `{_TASK_PREFIX_MODEL}` and is ignored; '
-                    f'`{self._model_name}` conditions on a task via the `google_task_type` setting instead.',
-                    UserWarning,
-                    stacklevel=2,
-                )
-            if google_task_type is None:
-                google_task_type = 'RETRIEVAL_DOCUMENT' if input_type == 'document' else 'RETRIEVAL_QUERY'
-            texts = inputs
-            config = EmbedContentConfig(
-                task_type=google_task_type,
-                output_dimensionality=settings.get('dimensions'),
-                title=settings.get('google_title'),
-            )
+            texts, config = self._task_type_request(inputs, input_type, settings)
 
         contents: ContentListUnion = [Content(parts=[Part(text=text)]) for text in texts]
+        config.http_options = self._http_options()
 
         with _map_api_errors(self._model_name), map_decode_errors(self._model_name, errors.UnknownApiResponseError):
             response = await self._client.aio.models.embed_content(
@@ -317,6 +284,63 @@ class GoogleEmbeddingModel(EmbeddingModel):
             provider_name=self.system,
         )
 
+    def _task_prefix_request(
+        self, inputs: Sequence[str], input_type: EmbedInputType, settings: GoogleEmbeddingSettings
+    ) -> tuple[Sequence[str], EmbedContentConfig]:
+        """The texts and config for `_TASK_PREFIX_MODEL`, which conditions on a task through a prefix on each text."""
+        google_task = settings.get('google_task')
+        if settings.get('google_task_type') is not None:
+            warnings.warn(
+                f'`google_task_type` is not supported by `{_TASK_PREFIX_MODEL}` and is ignored; '
+                'this model conditions on a task via the `google_task` text prefix instead.',
+                UserWarning,
+                stacklevel=3,
+            )
+        task = google_task if google_task is not None else 'search result'
+        # `'raw'` opts out of conditioning (verbatim passthrough). Named `'raw'`, not `'none'`:
+        # the prefix is applied client-side (no provider API value to mirror, unlike VoyageAI's
+        # `'none'` which maps to a null `input_type`), and `'raw'` avoids the `google_task=None`
+        # footgun where `None` would silently fall back to the `'search result'` default.
+        if task == 'raw':
+            texts = inputs
+        elif input_type == 'document' and task not in _SYMMETRIC_TASKS:
+            title = settings.get('google_title') or 'none'
+            texts = [f'title: {title} | text: {text}' for text in inputs]
+        else:
+            texts = [f'task: {task} | query: {text}' for text in inputs]
+        config = EmbedContentConfig(
+            task_type=None,
+            output_dimensionality=settings.get('dimensions'),
+            title=None,
+        )
+        return texts, config
+
+    def _task_type_request(
+        self, inputs: Sequence[str], input_type: EmbedInputType, settings: GoogleEmbeddingSettings
+    ) -> tuple[Sequence[str], EmbedContentConfig]:
+        """The texts and config for a model that conditions on a task through the `task_type` setting."""
+        google_task_type = settings.get('google_task_type')
+        if settings.get('google_task') is not None:
+            warnings.warn(
+                f'`google_task` is only supported by `{_TASK_PREFIX_MODEL}` and is ignored; '
+                f'`{self._model_name}` conditions on a task via the `google_task_type` setting instead.',
+                UserWarning,
+                stacklevel=3,
+            )
+        if google_task_type is None:
+            google_task_type = 'RETRIEVAL_DOCUMENT' if input_type == 'document' else 'RETRIEVAL_QUERY'
+        config = EmbedContentConfig(
+            task_type=google_task_type,
+            output_dimensionality=settings.get('dimensions'),
+            title=settings.get('google_title'),
+        )
+        return inputs, config
+
+    def _http_options(self) -> HttpOptions | None:
+        """Per-request HTTP options: the API version a client the caller built is sent on, if it needs one."""
+        api_version = caller_api_version(self._client)
+        return None if api_version is None else HttpOptions(api_version=api_version)
+
     async def max_input_tokens(self) -> int | None:
         return _MAX_INPUT_TOKENS.get(self._model_name)
 
@@ -327,6 +351,7 @@ class GoogleEmbeddingModel(EmbeddingModel):
             response = await self._client.aio.models.count_tokens(
                 model=self._model_name,
                 contents=text,
+                config=CountTokensConfig(http_options=self._http_options()),
             )
 
         if response.total_tokens is None:
@@ -343,7 +368,8 @@ def _map_usage(
     """Map Google embedding response to RequestUsage.
 
     Note: The Gemini API doesn't return token usage information.
-    Google Cloud (formerly known as Vertex AI) returns token_count in embedding statistics.
+    Google Cloud (formerly known as Vertex AI) returns token_count in embedding statistics, or for several texts in
+    the response's usage metadata.
     """
     total_tokens = 0
     usage_reported = provider != 'google'
@@ -353,5 +379,15 @@ def _map_usage(
                 # Requires Vertex AI.
                 total_tokens += int(emb.statistics.token_count)  # pragma: lax no cover
                 usage_reported = True
+    # google-genai 3 sends several texts on Google Cloud to `:batchEmbedContents`, which reports their tokens once, in
+    # `usage_metadata`, not per embedding. google-genai 2.x has no `usage_metadata` field.
+    usage_metadata = getattr(response, 'usage_metadata', None)
+    if (
+        provider != 'google'
+        and not total_tokens
+        and usage_metadata is not None
+        and usage_metadata.prompt_token_count is not None
+    ):
+        total_tokens = usage_metadata.prompt_token_count  # pragma: lax no cover
 
     return RequestUsage(input_tokens=total_tokens, unmeasured_requests=int(not usage_reported))

@@ -27,18 +27,20 @@ As in a standard run, a session started without `message_history` records the ag
 [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s, so they carry over when the history is
 handed off or used to seed another session. The model receives them as part of the session instructions.
 A [system prompt sent mid-session](turns.md#system-prompts) is recorded where it was sent, in a request of
-its own, and a reconnect that replays the conversation replays it there as `<system>`-tagged text.
+its own, and a reconnect that replays the conversation replays it there as `<system>`-tagged text. So is a
+[change to the instructions](capabilities.md#instructions-that-change), recorded as the
+[`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] it is.
 
 With [`output_speech_timestamps`](audio.md#speech-timestamps) on, the model's speech parts also record
-when each word was heard, as [`SpeechPart.timestamps`][pydantic_ai.messages.SpeechPart.timestamps]. A
+when each word or segment was heard, as [`SpeechPart.timestamps`][pydantic_ai.messages.SpeechPart.timestamps]. A
 text agent the history is [handed off](#handing-off-to-a-text-agent) to sees only the transcript.
 
 ## Seeding a session
 
 Pass `message_history=` to seed a new session. Replayable text, speech transcripts, thinking text,
 tool rounds, and supported images are projected into provider conversation items.
-[History processors](../message-history.md#processing-message-history) do not run at seeding; see
-[Capabilities and hooks](capabilities.md#seeded-history-is-not-processed).
+[History processors](../message-history.md#processing-message-history) run once over the history before
+it's seeded; see [Capabilities and hooks](capabilities.md#processing-seeded-history).
 
 ```python
 from pydantic_ai import Agent
@@ -284,6 +286,7 @@ With transcription disabled:
   are skipped when seeding another realtime session;
 - transcript-less assistant audio cannot be handed off or seeded on any provider.
 
-If a future session must be portable across providers or models, retain transcripts. Filter or
-transform unsupported parts before passing `message_history`; history-processing capabilities do
-not run during realtime seeding.
+If a future session must be portable across providers or models, retain transcripts. To filter or
+transform unsupported parts, filter `message_history` before passing it, or use a
+[history processor](capabilities.md#processing-seeded-history), which runs once over the history
+before it's seeded.

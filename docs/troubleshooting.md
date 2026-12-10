@@ -15,9 +15,9 @@ Many agent problems don't raise an error at all. The run finishes, but the agent
 ### Look at what the model saw
 
 1. **Reproduce it in one run.** Use the same prompt, `message_history`, dependencies, model and settings. A problem that only shows up in a long conversation usually needs that history.
-2. **Record the run.** With [Pydantic Logfire](logfire.md), `logfire.configure()` and `logfire.instrument_pydantic_ai()` record every run as a trace. Each model request span carries the instructions (`gen_ai.system_instructions`), the messages as sent (`gen_ai.input.messages`), the tool definitions with their descriptions and schemas (`gen_ai.tool.definitions`), the response and its token usage. Message and tool content depends on `include_content`, and prepared request parameters depend on `include_model_request_parameters`. Each tool call gets a span with its arguments and result, and the agent run span has the whole history (`pydantic_ai.all_messages`). Your coding agent can query these traces itself through the [Logfire MCP server](https://pydantic.dev/docs/logfire/guides/mcp-server/), and the [free tier](logfire.md#local-development) is enough for local debugging. The instrumentation is plain OpenTelemetry, so the same spans can go to [any OpenTelemetry backend](logfire.md#using-opentelemetry) instead.
+2. **Record the run.** With [Pydantic Logfire](logfire.md), `logfire.configure()` and `logfire.instrument_pydantic_ai()` record every run as a trace. Each model request span carries the instructions (`gen_ai.system_instructions`), the messages as sent (`gen_ai.input.messages`, only the current request with `include_message_history=False`), the tool definitions with their descriptions and schemas (`gen_ai.tool.definitions`), the response and its token usage. Message and tool content depends on `include_content`, and prepared request parameters depend on `include_model_request_parameters`. Each tool call gets a span with its arguments and result, and the agent run span has the whole history (`pydantic_ai.all_messages`). Your coding agent can query these traces itself through the [Logfire MCP server](https://pydantic.dev/docs/logfire/guides/mcp-server/), and the [free tier](logfire.md#local-development) is enough for local debugging. The instrumentation is plain OpenTelemetry, so the same spans can go to [any OpenTelemetry backend](logfire.md#using-opentelemetry) instead.
 3. **Without a backend**, read the messages: [`result.all_messages()`][pydantic_ai.agent.AgentRunResult.all_messages] after the run, or [`capture_run_messages()`][pydantic_ai.capture_run_messages] when the run raises (see [Model errors](agent.md#model-errors)). Each [`ModelRequest`][pydantic_ai.messages.ModelRequest] carries the instructions it was sent with, but not the tool definitions.
-4. **Read the run in order.** Check the instructions and tool descriptions first: are they what you meant, and do they mention the tool you expected? Then, for each response, check which tools the model called and with what arguments, what each tool returned, and whether any [`RetryPromptPart`][pydantic_ai.messages.RetryPromptPart] sent an error back to the model. Last, check [`model_name`][pydantic_ai.messages.ModelResponse.model_name] on each response, the usage, and where the run stopped.
+4. **Read the run in order.** Check the instructions and tool descriptions first: are they what you meant, and do they mention the tool you expected? Then, for each response, check which tools the model called and with what arguments, what each tool returned, and whether any tool retry ([`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] with `outcome='retried'`) or [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] sent an error back to the model. Last, check [`model_name`][pydantic_ai.messages.ModelResponse.model_name] on each response, the usage, and where the run stopped.
 5. **Pin it down in a test.** Write the responses you recorded into a test function and use it with [`FunctionModel`][pydantic_ai.models.function.FunctionModel]. This checks your tools, validators and history processing without calling a model. [`Agent.override()`][pydantic_ai.agent.Agent.override] swaps the model, dependencies or toolsets for the test. See [Unit testing](testing.md). To check that a prompt or tool description change helps across many inputs, not just the one you looked at, use [Pydantic Evals](evals.md).
 
 ### Where the cause usually is
@@ -28,6 +28,8 @@ Many agent problems don't raise an error at all. The run finishes, but the agent
 - **The agent forgets earlier context.** [History processors](message-history.md#processing-message-history) and [compaction](capabilities/compaction.md) replace the history the model sees. Compare `gen_ai.input.messages` on the model request span with the history you passed in.
 - **A setting has no effect.** See the next section: some settings are dropped for models that don't support them.
 - **Another model answered.** With [`ModelFallback`](capabilities/model-fallback.md) or [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], the response's `model_name` says which model answered and [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts] lists the ones that failed before it.
+- **The model refuses the task.** A safety refusal is a response with a `'content_filter'` finish reason, and an empty one raises [`ContentFilterError`][pydantic_ai.exceptions.ContentFilterError]. To have another model take over, see [Falling back when a model refuses](capabilities/model-fallback.md#refusals).
+- **The answer is cut off.** A response that reached the `max_tokens` limit has a `'length'` finish reason. When it has no usable output, it raises [`OutputTokenLimitExceeded`][pydantic_ai.exceptions.OutputTokenLimitExceeded]. To have another model take over, see [Falling back when the output is cut off](capabilities/model-fallback.md#token-limit).
 - **A request is sent many more times than expected, or a fallback is slow to start.** The transport, the provider SDK and a durable execution engine can each retry the same request, and their attempts multiply. See [Choosing one retry owner](retries.md#choosing-one-retry-owner).
 - **The run stops early.** A [usage limit](agent.md#usage-limits) raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded]; a tool that needs approval or is deferred ends the run with [`DeferredToolRequests`](deferred-tools.md) as its output.
 
@@ -40,6 +42,7 @@ These conditions do not raise an exception. Each appears in a different place: a
 - **History processors drop messages.** A processor or compaction step that removes too much leaves the model without context, with no error. Mutating messages in place instead of building new ones emits a best-effort [`MessageHistoryMutatedWarning`][pydantic_ai.exceptions.MessageHistoryMutatedWarning].
 - **Deferred and approval-required tools pause the run.** The run ends normally with a [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] output instead of the output you expected; see [Deferred Tools](deferred-tools.md).
 - **Cost isn't priced.** [`cost`][pydantic_ai.usage.RunUsage.cost] is `None` for models that [genai-prices](https://github.com/pydantic/genai-prices) has no price for, including models newer than your install. A run with a `cost_limit` emits [`CostNotFoundWarning`][pydantic_ai.exceptions.CostNotFoundWarning] instead of failing, and [`UsageLimitUnavailableWarning`][pydantic_ai.exceptions.UsageLimitUnavailableWarning] when responses omit usage under a token or cost limit. See [Usage Limits](agent.md#usage-limits).
+- **Text output is cut off.** A text answer that reached the `max_tokens` limit is returned as the output, with a [`finish_reason`][pydantic_ai.messages.ModelResponse.finish_reason] of `'length'` on `result.response`. See [Output cut off by the token limit](output.md#truncated-output).
 - **Fallback switches models.** A failed model is skipped without an error as long as a later one answers, so you may be running on your second choice. Check `failed_attempts`.
 
 ## Jupyter Notebook Errors
@@ -48,7 +51,7 @@ These conditions do not raise an exception. Each appears in a different place: a
 
 **Modern Jupyter/IPython (7.0+)**: This environment supports top-level `await` natively. You can use [`Agent.run()`][pydantic_ai.agent.Agent.run] directly in notebook cells without additional setup:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: awaits at the top level, as in a Jupyter notebook" lint="skip"}
 from pydantic_ai import Agent
 
 agent = Agent('{{ openai:medium }}')
@@ -57,7 +60,7 @@ result = await agent.run('Who let the dogs out?')
 
 **Legacy environments or specific integrations**: If you encounter event loop conflicts, use [`nest-asyncio`](https://pypi.org/project/nest-asyncio/):
 
-```python {test="skip"}
+```python {test="skip - nest_asyncio.apply() patches asyncio for the whole process"}
 import nest_asyncio
 
 from pydantic_ai import Agent
@@ -96,9 +99,9 @@ The [V1 → V2 Migration Map](migration.md) lists every renamed or removed API. 
 
 | Error | V1 | V2 |
 |---|---|---|
-| `ImportError: cannot import name 'OpenAIModel' from 'pydantic_ai.models.openai'` | `OpenAIModel` | [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] |
+| `ImportError: ...OpenAIModel was removed in Pydantic AI V2` | `OpenAIModel` | [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] |
 | `TypeError: Agent.__init__() got an unexpected keyword argument 'result_type'` | `result_type=` | `output_type=` |
-| `TypeError: 'RunUsage' object is not callable` | `result.usage()` | `result.usage` |
+| `PydanticAIDeprecationWarning: ...usage is a property, not a method` (`TypeError: 'RunUsage' object is not callable` before v2.64.0) | `result.usage()` | `result.usage` |
 | `AttributeError: 'FunctionToolResultEvent' object has no attribute 'result'` | `event.result` | [`event.part`][pydantic_ai.messages.ToolResultEvent.part] |
 | `AttributeError: 'dict' object has no attribute 'supports_thinking'` | `profile.supports_thinking` | `profile.get('supports_thinking')` |
 
@@ -148,7 +151,7 @@ An agent run from inside a tool or capability with `usage=ctx.usage` counts its 
 
 The model called `my_tool` with arguments that failed validation, or the tool raised [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], more times than the tool's retry budget allows. The default budget is `1` retry per tool. Raise it for one tool with `@agent.tool(retries=N)`, or for every tool with `Agent(retries={'tools': N})`. If the model keeps sending the same wrong arguments, a clearer docstring or argument descriptions usually help more than extra retries. To see what the model sent, wrap the run in [`capture_run_messages()`][pydantic_ai.capture_run_messages] as shown in [Model errors](agent.md#model-errors). [Tool retries](tools-advanced.md#tool-retries) explains which retry setting wins.
 
-A retry can mask a flaky tool when a later attempt succeeds. With instrumentation, each retried call has its own span with `ERROR` status, retry attributes and the feedback sent to the model. Without a trace, the retry appears in message history as a [`RetryPromptPart`][pydantic_ai.messages.RetryPromptPart]. A tool's retry count resets after it succeeds. A [capability](capabilities/overview.md) implementing `on_tool_execute_error` can also turn an exception into a tool result. See [Auditing rejected tool calls](retries.md#auditing-rejected-tool-calls).
+A retry can mask a flaky tool when a later attempt succeeds. With instrumentation, each retried call has its own span with `ERROR` status, retry attributes and the feedback sent to the model. Without a trace, the retry appears in message history as that tool call's [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] with `outcome='retried'`. To find retries in history from code, use [`is_retry()`][pydantic_ai.messages.is_retry]. A tool's retry count resets after it succeeds. A [capability](capabilities/overview.md) implementing `on_tool_execute_error` can also turn an exception into a tool result. See [Auditing rejected tool calls](retries.md#auditing-rejected-tool-calls).
 
 ### A tool raises its original exception and ends the run
 
@@ -159,6 +162,10 @@ Ordinary exceptions from a tool propagate and end the run. Raise [`ModelRetry`][
 The model's final answer failed validation against your `output_type`, or an [output validator](output.md#output-validator-functions) raised `ModelRetry`, more often than the output retry budget allows. A response with no usable output, such as empty text or plain text when the output type needs structured data, also uses up this budget. The default is `1`: raise it with `Agent(retries={'output': N})`, or per run with `agent.run(..., retries={'output': N})`.
 
 Smaller and local models often answer in text instead of calling the output tool. For those, try [`NativeOutput`](output.md#native-output) where the model supports it, or [`PromptedOutput`](output.md#prompted-output). If an empty answer is acceptable, make the output type optional (`output_type=str | None`) so that an empty response ends the run with `None`; see [Optional output](output.md#optional-output). Use [`capture_run_messages()`][pydantic_ai.capture_run_messages] to inspect the response that failed, and see [Output retries](retries.md#output-retries).
+
+### [`OutputTokenLimitExceeded`][pydantic_ai.exceptions.OutputTokenLimitExceeded]: `Model token limit (...) exceeded ...`
+
+The response reached the [`max_tokens`][pydantic_ai.settings.ModelSettings.max_tokens] limit, shown in parentheses (or `provider default` when you didn't set one), before the model finished its output. The rest of the message says where it was cut off: before any output was generated, often while the model was thinking; while generating structured output, leaving incomplete JSON; or, as [`IncompleteToolCall`][pydantic_ai.exceptions.IncompleteToolCall], while generating a tool call's arguments. Re-prompting the model with the same limit would run into it again, so the run ends right away when the arguments don't validate, for a [function tool](tools.md) call as for an output tool call. A function tool call in a response that also has an output tool call with valid arguments is not treated as cut off: under the `'graceful'` and `'exhaustive'` [end strategies](output.md#parallel-output-tool-calls) it's retried, and under `'early'` it's skipped once that output becomes the final result. Raise `max_tokens`, ask for a shorter answer, or have [another model take over](capabilities/model-fallback.md#token-limit). See [Output cut off by the token limit](output.md#truncated-output).
 
 ## Message History
 

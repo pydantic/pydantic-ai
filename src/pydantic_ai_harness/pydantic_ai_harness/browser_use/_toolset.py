@@ -13,6 +13,7 @@ from typing import Literal, Protocol
 from urllib.parse import quote_plus, urlsplit
 
 import anyio
+import anyio.to_thread
 from pydantic import BaseModel, JsonValue, ValidationError
 
 from pydantic_ai.exceptions import ModelRetry
@@ -601,8 +602,9 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         session_scope: Literal['call', 'agent'],
         cdp_url: str | None,
         browser_use_telemetry: bool = False,
+        id: str | None = None,
     ) -> None:
-        super().__init__()
+        super().__init__(id=id)
         self._browser_agent = browser_agent
         self._llm = llm
         self._browser_use_telemetry = browser_use_telemetry
@@ -636,10 +638,12 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         self._session_closed = False
         self._active_call_sessions = 0
         self._call_cleanup_in_progress = False
-        self._call_condition = asyncio.Condition()
+        self._call_condition = asyncio.Condition()  # noqa: TID251  (not converted to anyio yet)
         self._cleanup_lock = anyio.Lock(fast_acquire=True)
         self._session_lock = anyio.Lock(fast_acquire=True)
-        self.add_function(self.browse_web, name=_TOOL_NAME)
+        # Shared `'agent'`-scoped sessions serialize on `_session_lock`; marking the
+        # tool sequential preserves model emission order across calls in one response.
+        self.add_function(self.browse_web, name=_TOOL_NAME, sequential=session_scope == 'agent')
 
     def _build_session(self) -> BrowserSession:
         """A fresh session, merging the profile with the capability's overrides.
@@ -850,7 +854,7 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
             self._active_call_sessions += 1
         session: BrowserSession | None = None
         try:
-            session = self._build_session()
+            session = await anyio.to_thread.run_sync(self._build_session)
             return await self._run_agent(task, llm, session)
         finally:
             with anyio.CancelScope(shield=True):
@@ -872,7 +876,7 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
                     'cannot open another one. Build a new capability to browse again.'
                 )
             if self._shared_session is None:
-                self._shared_session = self._build_session()
+                self._shared_session = await anyio.to_thread.run_sync(self._build_session)
             try:
                 return await self._run_agent(task, llm, self._shared_session)
             except BaseException:

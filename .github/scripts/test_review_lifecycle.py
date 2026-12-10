@@ -19,7 +19,7 @@ REPO = 'pydantic/pydantic-ai'
 PULL = f'repos/{REPO}/pulls/123'
 HEAD = '1' * 40
 RUN_URL = f'https://github.com/{REPO}/actions/runs/456'
-WORKFLOWS: list[str] = ['pydantic-ai-pr-review', 'pydantic-ai-ui-security-review']
+WORKFLOWS: list[str] = ['pydantic-ai-pr-review']
 
 
 class Step(TypedDict, total=False):
@@ -80,6 +80,12 @@ gh() {
     payload='{"state":"DISMISSED"}'
   elif [[ "$endpoint" = "repos/$REPO/issues/123/labels"* ]]; then
     payload='{}'
+  elif [ "$endpoint" = "repos/$REPO/collaborators/maintainer/permission" ]; then
+    payload='{"permission":"write"}'
+  elif [ "$endpoint" = "repos/$REPO/commits/$SHA/pulls" ]; then
+    payload='[{"number":123,"state":"open","head":{"ref":"feature"}}]'
+  elif [ "$endpoint" = "repos/$REPO/contents/scripts/gather-pydantic-ai-review-context.sh" ]; then
+    payload=$CONTEXT_SCRIPT
   else
     echo "unexpected gh request: $*" >&2
     return 91
@@ -100,12 +106,14 @@ def run_shell(script: str, tmp_path: Path, **overrides: str) -> subprocess.Compl
         'RUN_URL': RUN_URL,
         'FAILED': 'false',
         'FAILURE_LABEL': 'ci-review-failed',
-        'REVIEW_MARKER': f'<!-- gh-aw-workflow-call-id: {REPO}/pydantic-ai-pr-review -->',
+        'REVIEW_CALL_ID': f'{REPO}/pydantic-ai-pr-review',
         'WORKFLOW_CALL_ID': f'{REPO}/pydantic-ai-pr-review',
         'EVENT_NAME': 'pull_request',
         'LABEL_NAME': 'final-review',
         'EVENT_HEAD_REPO': REPO,
         'EVENT_PR_NUMBER': '123',
+        'EVENT_BASE_REF': 'main',
+        'DEFAULT_BRANCH': 'main',
         'REVIEW_PAGES': '[[]]',
         'PULL_JSON': json.dumps({'state': 'open', 'head': {'sha': HEAD}}),
         'GITHUB_OUTPUT': str(tmp_path / 'outputs'),
@@ -121,7 +129,7 @@ def check(name: str = 'check', conclusion: str = 'SUCCESS', required: bool = Tru
     return {'name': name, 'conclusion': conclusion, 'isRequired': required}
 
 
-def pr_page(checks: list[dict[str, object]], *, head: str = HEAD) -> dict[str, object]:
+def pr_page(checks: list[dict[str, object]], *, head: str = HEAD, base: str = 'main') -> dict[str, object]:
     return {
         'data': {
             'repository': {
@@ -130,7 +138,7 @@ def pr_page(checks: list[dict[str, object]], *, head: str = HEAD) -> dict[str, o
                     'isDraft': False,
                     'reviewDecision': 'REVIEW_REQUIRED',
                     'isCrossRepository': False,
-                    'baseRefName': 'main',
+                    'baseRefName': base,
                     'headRefName': 'feature',
                     'headRefOid': head,
                     'commits': {'nodes': [{'commit': {'statusCheckRollup': {'contexts': {'nodes': checks}}}}]},
@@ -207,6 +215,66 @@ def test_required_check_after_first_hundred_contexts_is_seen(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
+    ('event', 'base', 'required', 'reason'),
+    [
+        ('pull_request', 'main', True, None),
+        ('pull_request', 'release', False, 'PR #123 is based on release, not main'),
+        ('pull_request_review', 'main', True, None),
+        ('pull_request_review', 'release', False, 'PR #123 is based on release, not main'),
+        ('workflow_run', 'release', False, f'required check has not passed on {HEAD}'),
+        ('workflow_dispatch', 'main', True, None),
+        ('workflow_dispatch', 'release', True, None),
+    ],
+    ids=[
+        'label-main',
+        'label-release',
+        'approval-main',
+        'approval-release',
+        'ci-run-release',
+        'dispatch-main',
+        'dispatch-release',
+    ],
+)
+def test_eligibility_requires_a_default_branch_base(
+    tmp_path: Path, event: str, base: str, required: bool, reason: str | None
+):
+    approval = {'user': {'login': 'maintainer', 'type': 'User'}, 'state': 'APPROVED', 'commit_id': HEAD}
+    result = run_shell(
+        workflow_script(WORKFLOWS[0], 'eligibility', 'Decide whether to review'),
+        tmp_path,
+        EVENT_NAME=event,
+        EVENT_BASE_REF=base if event.startswith('pull_request') else '',
+        REVIEW_STATE='approved',
+        REVIEWER='maintainer',
+        REVIEW_PAGES=json.dumps([[approval]]),
+        AW_CONTEXT=json.dumps({'item_type': 'pull_request', 'item_number': 123}),
+        RUN_EVENT='pull_request',
+        RUN_CONCLUSION='success',
+        RUN_HEAD_SHA=HEAD,
+        RUN_HEAD_BRANCH='feature',
+        RUN_HEAD_REPO=REPO,
+        GRAPHQL_PAGES=json.dumps([pr_page([check(required=required)], base=base)]),
+    )
+    assert result.returncode == 0, result.stderr
+    outputs = (tmp_path / 'outputs').read_text()
+    assert f'eligible={str(reason is None).lower()}' in outputs
+    if reason is not None:
+        assert f'reason={reason}' in outputs
+
+
+def test_eligibility_skips_a_request_without_a_base(tmp_path: Path):
+    result = run_shell(
+        workflow_script(WORKFLOWS[0], 'eligibility', 'Decide whether to review'),
+        tmp_path,
+        EVENT_BASE_REF='',
+        DEFAULT_BRANCH='',
+        GRAPHQL_PAGES=json.dumps([pr_page([check()])]),
+    )
+    assert result.returncode == 0, result.stderr
+    assert 'eligible=false' in (tmp_path / 'outputs').read_text()
+
+
+@pytest.mark.parametrize(
     'pages', ['[]', '[{"errors":[{"message":"denied"}]}]', '[{"data":{"repository":{"pullRequest":null}}}]']
 )
 def test_eligibility_refuses_incomplete_api_data(tmp_path: Path, pages: str):
@@ -275,20 +343,17 @@ def test_compiled_publication_job_binds_each_workflow(workflow: str):
     step = next(step for step in steps if 'FAILED' in step.get('env', {}))
     env = step.get('env')
     assert env is not None
-    is_ci = workflow == 'pydantic-ai-pr-review'
-    pr_number = '${{ needs.eligibility.outputs.pr_number }}' if is_ci else '${{ github.event.pull_request.number }}'
-    head_sha = '${{ needs.eligibility.outputs.head_sha }}' if is_ci else '${{ github.event.pull_request.head.sha }}'
+    pr_number = '${{ needs.eligibility.outputs.pr_number }}'
+    head_sha = '${{ needs.eligibility.outputs.head_sha }}'
     assert env['PR'] == 'repos/${{ github.repository }}/pulls/' + pr_number
     assert env['LABELS'] == 'repos/${{ github.repository }}/issues/' + pr_number + '/labels'
     assert env['SHA'] == head_sha
     assert env['WORKFLOW_CALL_ID'] == '${{ github.repository }}/' + workflow
-    assert env['FAILURE_LABEL'] == ('ci-review-failed' if is_ci else 'ui-security-review-failed')
+    assert env['FAILURE_LABEL'] == 'ci-review-failed'
     assert env['GH_TOKEN'] == '${{ github.token }}'
     assert env['RUN_URL'] == '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
-    expected_needs: list[str] = ['agent', 'eligibility', 'safe_outputs'] if is_ci else ['agent', 'safe_outputs']
-    assert job['needs'] == expected_needs
-    condition = "(!cancelled()) && needs.agent.result != 'skipped'"
-    assert job['if'] == condition + ('' if is_ci else ' && github.event.pull_request.number')
+    assert job['needs'] == ['agent', 'detection', 'eligibility', 'safe_outputs']
+    assert job['if'] == "(!cancelled()) && needs.agent.result != 'skipped'"
     assert job['permissions'] == {'pull-requests': 'write'}
     assert job['runs-on'] == 'ubuntu-slim'
     assert job['timeout-minutes'] == 5
@@ -297,6 +362,64 @@ def test_compiled_publication_job_binds_each_workflow(workflow: str):
     assert script is not None
     assert script.rstrip('\n') == workflow_script(workflow, 'flag_failed_review').rstrip('\n')
     assert 'flag_failed_review' not in workflow_frontmatter(workflow)['jobs']
+
+
+def test_compiled_stale_pr_skip_precedes_the_pr_head_checkout():
+    """Under `pull_request*` the base-restored config dirties the tree, and checking out a moved head then fails."""
+    compiled = TypeAdapter(dict[str | bool, object]).validate_python(
+        yaml.safe_load((ROOT / '.github/workflows/pydantic-ai-pr-review.lock.yml').read_text())
+    )
+    jobs = TypeAdapter(dict[str, dict[str, object]]).validate_python(compiled['jobs'])
+    steps = TypeAdapter(list[dict[str, object]]).validate_python(jobs['agent']['steps'])
+    names = [step.get('name') for step in steps]
+    skip = steps[names.index('Skip a PR that closed or moved on while queued')]
+    checkout_index = names.index('Check out the PR head')
+    assert names.index(skip['name']) < checkout_index
+    assert skip['id'] == 'stale-pr'
+    assert 'echo \'skipped=true\' >> "$GITHUB_OUTPUT"' in str(skip['run'])
+    assert steps[checkout_index]['if'] == "steps.stale-pr.outputs.skipped != 'true'"
+
+
+@pytest.mark.parametrize('fetched', [True, False], ids=['fetched', 'fetch-failed'])
+def test_compiled_review_context_runs_the_default_branch_script(tmp_path: Path, fetched: bool):
+    """The agent job gathers review context with the default branch's script, never the checked-out head's."""
+    compiled = TypeAdapter(dict[str | bool, object]).validate_python(
+        yaml.safe_load((ROOT / '.github/workflows/pydantic-ai-pr-review.lock.yml').read_text())
+    )
+    jobs = TypeAdapter(dict[str, dict[str, object]]).validate_python(compiled['jobs'])
+    steps = TypeAdapter(list[dict[str, object]]).validate_python(jobs['agent']['steps'])
+    script = next(step for step in steps if step.get('name') == 'Gather PR review context').get('run')
+    assert isinstance(script, str)
+    workspace = tmp_path / 'workspace'
+    head_copy = workspace / 'scripts' / 'gather-pydantic-ai-review-context.sh'
+    head_copy.parent.mkdir(parents=True)
+    head_copy.write_text('#!/usr/bin/env bash\necho head > "$RAN"\n')
+    head_copy.chmod(0o755)
+    (tmp_path / 'runner').mkdir()
+    endpoint = f'repos/{REPO}/contents/scripts/gather-pydantic-ai-review-context.sh'
+
+    result = run_shell(
+        f'cd "$WORKSPACE"\n{script}',
+        tmp_path,
+        WORKSPACE=str(workspace),
+        RUNNER_TEMP=str(tmp_path / 'runner'),
+        RAN=str(tmp_path / 'ran'),
+        PR_NUMBER='123',
+        # Runs itself again as `"$0"`, as `--partition-files` does in the real script.
+        CONTEXT_SCRIPT=(
+            '#!/usr/bin/env bash\nset -euo pipefail\n'
+            'if [ "${1:-}" = again ]; then shift; echo "default $*" > "$RAN"; else "$0" again "$@"; fi'
+        ),
+        FAIL_ENDPOINT=endpoint if not fetched else 'none',
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / 'calls').read_text() == f'GET {endpoint} paginate=false slurp=false\n'
+    if fetched:
+        assert (tmp_path / 'ran').read_text() == f'default 123 {REPO}\n'
+    else:
+        assert not (tmp_path / 'ran').exists()
+        assert 'could not fetch' in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -323,7 +446,9 @@ def evaluate_expression(expression: str, values: dict[str, str | bool | int]) ->
     expression = expression.strip().removeprefix('${{').removesuffix('}}')
     for name in sorted(values, key=len, reverse=True):
         expression = expression.replace(name, repr(values[name]))
-    return eval(expression.replace('&&', ' and ').replace('||', ' or ').strip(), {'__builtins__': {}})
+    return eval(
+        expression.replace('&&', ' and ').replace('||', ' or ').strip(), {'__builtins__': {}, 'format': str.format}
+    )
 
 
 @pytest.mark.parametrize(
@@ -351,6 +476,49 @@ def test_unrelated_label_events_cannot_evict_pending_reviews(action: str, label:
     suffix = concurrency['group'].split('}}', 1)[1]
     assert evaluate_expression(suffix, values) == ('-noop-456' if isolated else '')
     assert evaluate_expression(concurrency['cancel-in-progress'], values) == cancels
+
+
+BOTS = '.github/workflows/bots.yml'
+REVIEW_CHECKS = '.github/workflows/pr-review-checks.yml'
+REVIEW_GATES_EVENTS = '.github/workflows/pr-review-gates-events.yml'
+
+
+@pytest.mark.parametrize(
+    ('run_event', 'path', 'conclusion', 'group'),
+    [
+        ('pull_request', BOTS, 'success', f'feature-{HEAD}'),
+        ('pull_request', BOTS, 'skipped', f'feature-{HEAD}'),
+        ('pull_request_review', REVIEW_GATES_EVENTS, 'failure', f'feature-{HEAD}'),
+        ('pull_request_review', REVIEW_GATES_EVENTS, 'cancelled', 'run-456'),
+        ('pull_request', REVIEW_CHECKS, 'success', f'feature-{HEAD}'),
+        ('pull_request', REVIEW_CHECKS, 'skipped', 'run-456'),
+        ('merge_group', REVIEW_CHECKS, 'success', 'run-456'),
+        ('merge_group', REVIEW_CHECKS, 'failure', 'run-456'),
+        ('merge_group', REVIEW_CHECKS, 'cancelled', 'run-456'),
+    ],
+)
+def test_review_gate_wake_ups_collapse_per_head(run_event: str, path: str, conclusion: str, group: str):
+    workflow = TypeAdapter(dict[str | bool, object]).validate_python(
+        yaml.safe_load((ROOT / '.github/workflows/pr-review-gates.yml').read_text())
+    )
+    concurrency = TypeAdapter(dict[str, str | bool]).validate_python(workflow['concurrency'])
+    jobs = TypeAdapter(dict[str, dict[str, object]]).validate_python(workflow['jobs'])
+    values: dict[str, str | bool | int] = {
+        'github.event.workflow_run.event': run_event,
+        'github.event.workflow_run.path': path,
+        'github.event.workflow_run.conclusion': conclusion,
+        'github.event.workflow_run.head_branch': 'feature',
+        'github.event.workflow_run.head_sha': HEAD,
+        'github.run_id': 456,
+    }
+    prefix, expression = TypeAdapter(str).validate_python(concurrency['group']).split('${{', 1)
+    assert prefix == 'pr-review-gates-'
+    assert evaluate_expression(expression, values) == group
+    assert concurrency['cancel-in-progress'] is True
+    # A wake-up that skips the evaluation must not share, and so cancel, the head's group. A merge
+    # group's wake-up always evaluates, in a group of its own.
+    evaluates = run_event == 'merge_group' or group != 'run-456'
+    assert evaluate_expression(TypeAdapter(str).validate_python(jobs['review-target']['if']), values) == evaluates
 
 
 @pytest.mark.parametrize(
@@ -519,5 +687,3 @@ def test_review_receipt_metadata_is_retained(workflow: str):
     assert safe_outputs is not None
     review = TypeAdapter(dict[str, object]).validate_python(safe_outputs['submit-pull-request-review'])
     assert review['footer'] == 'always'
-    if workflow == 'pydantic-ai-ui-security-review':
-        assert review['allowed-events'] == ['COMMENT']

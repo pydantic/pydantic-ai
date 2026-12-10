@@ -36,22 +36,17 @@ __all__ = [
 KnownEmbeddingModelName = TypeAliasType(
     'KnownEmbeddingModelName',
     Literal[
-        'google-cloud:gemini-embedding-001',
-        'google-cloud:gemini-embedding-2-preview',
+        'cloudflare:@cf/baai/bge-small-en-v1.5',
+        'cloudflare:@cf/baai/bge-m3',
         'google-cloud:gemini-embedding-2',
-        'google-cloud:text-embedding-005',
-        'google-cloud:text-multilingual-embedding-002',
-        'google:gemini-embedding-001',
-        'google:gemini-embedding-2-preview',
+        'google-cloud:gemini-embedding-001',
         'google:gemini-embedding-2',
-        'openai:text-embedding-ada-002',
-        'openai:text-embedding-3-small',
+        'google:gemini-embedding-001',
         'openai:text-embedding-3-large',
+        'openai:text-embedding-3-small',
         'cohere:embed-v4.0',
         'cohere:embed-english-v3.0',
-        'cohere:embed-english-light-v3.0',
         'cohere:embed-multilingual-v3.0',
-        'cohere:embed-multilingual-light-v3.0',
         'voyageai:voyage-4-large',
         'voyageai:voyage-4',
         'voyageai:voyage-4-lite',
@@ -61,13 +56,11 @@ KnownEmbeddingModelName = TypeAliasType(
         'voyageai:voyage-code-3',
         'voyageai:voyage-finance-2',
         'voyageai:voyage-law-2',
-        'voyageai:voyage-code-2',
-        'bedrock:amazon.titan-embed-text-v1',
+        'bedrock:amazon.nova-2-multimodal-embeddings-v1:0',
+        'bedrock:cohere.embed-v4:0',
         'bedrock:amazon.titan-embed-text-v2:0',
         'bedrock:cohere.embed-english-v3',
         'bedrock:cohere.embed-multilingual-v3',
-        'bedrock:cohere.embed-v4:0',
-        'bedrock:amazon.nova-2-multimodal-embeddings-v1:0',
     ],
 )
 """Known model names that can be used with the `model` parameter of [`Embedder`][pydantic_ai.embeddings.Embedder].
@@ -102,7 +95,14 @@ def infer_embedding_model(
 
         model_kind = normalize_gateway_provider(model_kind)
 
-    if model_kind in (
+    if model_kind == 'cloudflare':
+        from ..providers.cloudflare import CloudflareProvider
+        from .cloudflare import CloudflareEmbeddingModel
+
+        if not isinstance(provider, CloudflareProvider):
+            raise UserError('Cloudflare embeddings require a `CloudflareProvider`.')
+        return CloudflareEmbeddingModel(model_name, provider=provider)
+    elif model_kind in (
         'openai',
         # For now, we assume that every chat and completions-compatible provider also
         # supports the embeddings endpoint, as at worst the user would get an `ModelHTTPError`.

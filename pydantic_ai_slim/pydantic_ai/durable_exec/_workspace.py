@@ -42,11 +42,12 @@ from pydantic_ai.workspaces import (
     WrapperWorkspace,
 )
 
+from .._run_context import in_durable_unit
 from ._operation import CacheIdentity, CapabilityOperationId
-from ._operation_backend import in_durable_unit
 
 if TYPE_CHECKING:
     from ._base import BaseDurabilityCapability
+    from ._spec import DurabilityEngineSpec
 
 __all__ = ('DurableWorkspace',)
 
@@ -57,7 +58,18 @@ WORKSPACE_OPERATION_ID = CapabilityOperationId('workspace', operation='call')
 _BYTES_CONFIG = ConfigDict(ser_json_bytes='base64', val_json_bytes='base64')
 
 WorkspaceMethod: TypeAlias = Literal[
-    'ensure', 'run', 'read_bytes', 'write_bytes', 'stat', 'list_dir', 'make_dir', 'remove', 'exists', 'realpath'
+    'ensure',
+    'run',
+    'read_bytes',
+    'write_bytes',
+    'stat',
+    'list_dir',
+    'make_dir',
+    'remove',
+    'move',
+    'copy',
+    'exists',
+    'realpath',
 ]
 
 
@@ -100,11 +112,14 @@ class WorkspaceCall:
 
     method: WorkspaceMethod
     path: str = ''
+    destination: str = ''
+    """Where `move` and `copy` put `path`."""
     data: bytes = b''
     command: WorkspaceCommand = ''
     shell: bool = False
     env: dict[str, str] | None = None
     timeout: float | None = None
+    cwd: str | None = None
 
     async def execute(self, workspace: Workspace) -> WorkspaceCallResult:
         match self.method:
@@ -121,7 +136,9 @@ class WorkspaceCall:
                 return WorkspaceCallResult(text=working_dir, ref=workspace.ref)
             case 'run':
                 return WorkspaceCallResult(
-                    command=await workspace.run(self.command, shell=self.shell, env=self.env, timeout=self.timeout)
+                    command=await workspace.run(
+                        self.command, shell=self.shell, env=self.env, timeout=self.timeout, cwd=self.cwd
+                    )
                 )
             case 'read_bytes':
                 return WorkspaceCallResult(data=await workspace.read_bytes(self.path))
@@ -137,6 +154,12 @@ class WorkspaceCall:
                 return WorkspaceCallResult()
             case 'remove':
                 await workspace.remove(self.path)
+                return WorkspaceCallResult()
+            case 'move':
+                await workspace.move(self.path, self.destination)
+                return WorkspaceCallResult()
+            case 'copy':
+                await workspace.copy(self.path, self.destination)
                 return WorkspaceCallResult()
             case 'exists':
                 return WorkspaceCallResult(flag=await workspace.exists(self.path))
@@ -298,11 +321,12 @@ class DurableWorkspace(WrapperWorkspace):
         shell: bool = False,
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        cwd: str | None = None,
     ) -> CommandResult:
         if not self._in_container():
-            return await self.wrapped.run(command, shell=shell, env=env, timeout=timeout)
+            return await self.wrapped.run(command, shell=shell, env=env, timeout=timeout, cwd=cwd)
         call = WorkspaceCall(
-            method='run', command=command, shell=shell, env=dict(env) if env else None, timeout=timeout
+            method='run', command=command, shell=shell, env=dict(env) if env else None, timeout=timeout, cwd=cwd
         )
         result = (await self._call(call)).command
         assert result is not None
@@ -337,6 +361,16 @@ class DurableWorkspace(WrapperWorkspace):
         if not self._in_container():
             return await self.wrapped.remove(path)
         await self._call(WorkspaceCall(method='remove', path=path))
+
+    async def move(self, src: str, dst: str) -> None:
+        if not self._in_container():
+            return await self.wrapped.move(src, dst)
+        await self._call(WorkspaceCall(method='move', path=src, destination=dst))
+
+    async def copy(self, src: str, dst: str) -> None:
+        if not self._in_container():
+            return await self.wrapped.copy(src, dst)
+        await self._call(WorkspaceCall(method='copy', path=src, destination=dst))
 
     async def exists(self, path: str) -> bool:
         if not self._in_container():
@@ -419,18 +453,25 @@ class WorkspaceEnsurer(AbstractCapability[AgentDepsT]):
 
 
 class RejectWorkspaceInContainer(AbstractCapability[AgentDepsT]):
-    """Refuse a workspace inside the container for the deprecated wrapper agents, which cannot make it durable."""
+    """Refuse a workspace inside the container for the deprecated wrapper agents, which cannot make it durable.
+
+    Added to every run inside the container, it also gives the run its engine's spec, so the run refuses a
+    capability that can't run durably as it does under the durability capability.
+    """
 
     _safe_at_runtime = True
 
-    def __init__(self, *, engine: str, container_noun: str, capability: str) -> None:
-        self._engine = engine
-        self._container_noun = container_noun
+    def __init__(self, *, spec: DurabilityEngineSpec, capability: str) -> None:
+        self._spec = spec
         self._capability = capability
 
+    def _durable_container_spec(self) -> DurabilityEngineSpec:
+        return self._spec
+
     def _prepare_workspace(self, ctx: RunContext[AgentDepsT], workspace: Workspace, *, explicit: bool) -> Workspace:
+        spec = self._spec
         raise UserError(
-            f'Workspaces are not supported inside a {self._engine} {self._container_noun} through the deprecated '
+            f'Workspaces are not supported inside a {spec.engine_name} {spec.durable_container_noun} through the deprecated '
             f'wrapper agent. Use `Agent(..., capabilities=[{self._capability}()])`, which runs every workspace '
             f'operation as a durable unit, and attach the workspace through a capability such as `LocalWorkspace`.'
         )

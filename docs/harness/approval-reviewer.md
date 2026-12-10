@@ -14,7 +14,21 @@ Let a second model approve the low-risk tool calls that need approval, and leave
 !!! tip "Approval Reviewer or Tool Call Judge?"
     Both ask a second model one yes/no question about a tool call, but give it opposite powers. Use [Tool Call Judge](tool-call-judge.md) when you want a model to say no: its `yes` blocks a call, whether or not a person is watching. Use Approval Reviewer when you want a model to say yes on a person's behalf: it reviews only calls that already need approval, its `no` approves the call, and everything else still goes to the person. A judge cannot do the second job, because it runs when a call executes, after the person has already approved it.
 
-![ApprovalReviewer runs in the handle_deferred_tool_calls hook, on tool calls that need approval. A second model is asked one risk question about the call run_shell(command="find . -name '*.py' | wc -l"). A no approves the call and it runs in the same run step; a yes, unsure or a failed review leaves the call for a person, as it would be without the reviewer.](../img/harness/approval-reviewer.svg)
+```mermaid
+flowchart TB
+    accTitle: Approval Reviewer: a second model approves low-risk calls
+    accDescr: The model makes a tool call that needs approval, which reaches ApprovalReviewer in the handle_deferred_tool_calls hook. The capability asks a reviewer model one risk question and gets its answer. On no, the call is approved and your tool runs in the same run step, and on yes, unsure or a failed review, the call goes to a person, who approves or denies it.
+    model(["model"])
+    reviewer["ApprovalReviewer()<br/>handle_deferred_tool_calls<br/>hook"]:::capability
+    second(["reviewer model"])
+    tool["your tool<br/>runs in the same<br/>run step"]
+    person(["person<br/>approves or denies"])
+    model -->|"tool call that<br/>needs approval"| reviewer
+    reviewer <-->|"one risk<br/>question"| second
+    reviewer -->|"no: approved"| tool
+    reviewer -->|"yes, unsure or<br/>failed review"| person
+    classDef capability stroke:#E520E9,stroke-width:2px
+```
 
 ## The problem
 
@@ -72,7 +86,7 @@ The reviewing model returns only the literal `yes`, `no`, or `unsure`, not a fre
 
 ## Which calls are reviewed
 
-Only calls that need approval reach the reviewer. A call needs approval when its tool is registered with `requires_approval=True` or raises [`ApprovalRequired`](../deferred-tools.md#human-in-the-loop-tool-approval), which includes a [`ToolGuardrail`](guardrails.md) that returns `GuardrailResult.approve()` and a [`ToolCallJudge`](tool-call-judge.md) with `on_uncertain='ask'`. Calls that run without approval are not reviewed and cost nothing. Externally executed calls (`CallDeferred`) are not approval requests, so they are left alone too.
+Only calls that need approval reach the reviewer. A call needs approval when its tool is registered with `requires_approval=True` or raises [`ApprovalRequired`](../deferred-tools.md#human-in-the-loop-tool-approval), which includes a [`ToolGuardrail`](guardrails.md) that returns `GuardrailResult.approve()` and a [`ToolCallJudge`](tool-call-judge.md) with `on_uncertain='ask'`. Calls that run without approval are not reviewed and cost nothing. Externally executed calls (`CallDeferred`) are not approval requests, so they are left alone too. A call [`Permissions`](permissions.md#protected-paths) holds for one of its `protected_paths` or `protected_commands` is left for the person too, whatever the selector. In a run with such a `Permissions`, the reviewer marks the calls it approves with `{'approval_reviewer': {'approved': True}}` in their `tool_call_metadata`, so `Permissions` still asks a person about such a call that turns out to be protected when it resumes.
 
 `tools` narrows that further. It is a [`ToolSelector`][pydantic_ai.tools.ToolSelector], the same selector the other tool-scoped capabilities take:
 
@@ -83,7 +97,7 @@ Only calls that need approval reach the reviewer. A call needs approval when its
 | `{'risk': 'low'}` | tools whose metadata includes those pairs |
 | `lambda ctx, tool_def: ...` | whatever the predicate returns |
 
-Approval requests for tools the selector does not match go to the person unreviewed. `'all'` also covers the requests a `ToolGuardrail` or a `ToolCallJudge` raises and any approval-required tool added later, all answered by the one `question`, so name the tools the question was written for.
+Approval requests for tools the selector does not match go to the person unreviewed. `'all'` also covers the requests a `ToolGuardrail` or a `ToolCallJudge` raises, the actions Gemini flags for a person under [`ComputerUse`](computer-use.md#safety), and any approval-required tool added later, all answered by the one `question`, so name the tools the question was written for. When the reviewer approves a flagged Gemini action, Gemini is told it was confirmed, although no person saw it, so leave `computer` out of `tools` to keep those for a person.
 
 ## What happens to the rest
 
@@ -96,7 +110,7 @@ Approval requests for tools the selector does not match go to the person unrevie
 
 There is no setting for the failure case, because leaving a call for the person is what happens without a reviewer: a reviewer that is down, overloaded, or out of budget makes the run ask, and never makes it approve.
 
-A call left for the person goes where it would have gone without the reviewer. If the agent has a [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md) handler, the handler receives only the requests the reviewer left; the reviewer is ordered ahead of it whichever order you list them in. Otherwise the requests end the run as [`DeferredToolRequests`](../deferred-tools.md) output, so include `DeferredToolRequests` in the agent's output type, and resume with `DeferredToolResults` once the person decides. A call the person decides is not reviewed again.
+A call left for the person goes where it would have gone without the reviewer. If the agent has a [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md) handler, the handler receives only the requests the reviewer left; the reviewer is ordered ahead of it whichever order you list them in. That includes a handler that takes a resume token, which waits for the person inside the run. Otherwise the requests end the run as [`DeferredToolRequests`](../deferred-tools.md) output, so include `DeferredToolRequests` in the agent's output type, and resume with `DeferredToolResults` once the person decides. A call the person decides is not reviewed again.
 
 ```python {names="defined"}
 from pydantic_ai import Agent

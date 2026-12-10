@@ -18,14 +18,42 @@ PACKAGES = {
     'pydantic_evals': 'pydantic_evals',
     'clai': 'clai',
     'pydantic_ai_harness': 'src/pydantic_ai_harness',
-    'pydantic_clai2': 'src/pydantic_clai2',
+    'pydantic_ai_pax': 'src/pydantic_ai_pax',
 }
-# The `clai2` web UI and the `workspaces` plugin behind it are application code, not an SDK for others to build on,
-# so their changes need no compatibility waiver. Each excludes every module in the package.
-EXCLUDED_PACKAGES = (
-    'pydantic_clai2.builtin_plugins.web',
-    'pydantic_clai2.builtin_plugins.workspaces',
-)
+# Pax is an application whose stable public Python API is its package root, `app` entry points, `commands`, `config`,
+# `pax_docs`, `customization`, the plugin authoring modules (`plugins/__init__.py`, `plugins/keys.py`,
+# `plugins/menus.py`, `plugins/sign_in.py`), and the defining modules of symbols re-exported by
+# `pydantic_ai_pax.__all__` and `pydantic_ai_pax.plugins.__all__` (Griffe reports findings at the defining file path).
+# Internal shell modules (`builtin_plugins/`, `cli/`, `models/`, other `runtime/` and `ui/` modules, and loader
+# internals) are excluded.
+INCLUDED_PATHS: dict[str, tuple[str, ...]] = {
+    'pydantic_ai_pax': (
+        'pydantic_ai_pax/__init__.py',
+        'pydantic_ai_pax/app.py',
+        'pydantic_ai_pax/commands.py',
+        'pydantic_ai_pax/config/__init__.py',
+        'pydantic_ai_pax/config/api_keys.py',
+        'pydantic_ai_pax/config/builtins.py',
+        'pydantic_ai_pax/config/features.py',
+        'pydantic_ai_pax/config/input_bindings.py',
+        'pydantic_ai_pax/config/plugin_requirements.py',
+        'pydantic_ai_pax/customization.py',
+        'pydantic_ai_pax/mcp/tokens.py',
+        'pydantic_ai_pax/pax_docs.py',
+        'pydantic_ai_pax/pkce.py',
+        'pydantic_ai_pax/plugins/__init__.py',
+        'pydantic_ai_pax/plugins/keys.py',
+        'pydantic_ai_pax/plugins/menus.py',
+        'pydantic_ai_pax/plugins/sign_in.py',
+        'pydantic_ai_pax/runtime/auxiliary_usage.py',
+        'pydantic_ai_pax/runtime/session.py',
+        'pydantic_ai_pax/ui/prompt/line_input.py',
+        'pydantic_ai_pax/ui/rendering/rendering.py',
+        'pydantic_ai_pax/ui/rendering/spinners.py',
+        'pydantic_ai_pax/ui/rendering/status.py',
+        'pydantic_ai_pax/ui/rendering/theme.py',
+    ),
+}
 # Run from its own tool environment: `griffe` 1.x, which `prefect` accepts, installs over `griffelib`'s `griffe`
 # module, and `griffecli` crashes against it. A bump of either package can reword or add findings, which changes
 # their fingerprints.
@@ -45,13 +73,16 @@ class Waiver(BaseModel):
 
     model_config = ConfigDict(extra='forbid', frozen=True)
 
-    against: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    against: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r'^v\d+\.\d+\.\d+$')]
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     pull_request: Annotated[str, StringConstraints(pattern=r'^https://github\.com/pydantic/pydantic-ai/pull/\d+$')]
 
 
 class ModelNameLiteral(BaseModel):
     """A type alias listing model names for IDE autocompletion, whose `Literal` members can change without a waiver.
+
+    So can its whole value, when the new one is nothing but string `Literal`s: an SDK type replaced by a curated
+    `Literal` needs no waiver.
 
     Removing a name from an alias without a `str |` arm is still a permitted compatibility impact: it needs the
     `compatibility impact` label and a release note.
@@ -64,10 +95,11 @@ class ModelNameLiteral(BaseModel):
 
 
 class GrowingCollection(BaseModel):
-    """A public `dict` or `set` constant that registers entries, such as CLAI's settings, which can gain entries without a waiver.
+    """A public `dict` or `set` constant that registers entries, such as Pax's settings, which can gain entries without a waiver.
 
     The constant can also be a comprehension over a tuple or list of names, such as the capability types registry,
-    which then gains entries when a name is added to that sequence.
+    or `tuple()` of a generator expression over one, such as Pax's Codex model menu. It then gains entries when a
+    name is added to that sequence.
 
     Removing an entry or changing an entry's value still needs a waiver.
     """
@@ -158,9 +190,17 @@ def main() -> None:
                 emit_annotation('notice', finding, message)
                 continue
             waiver = waivers.get(finding.fingerprint)
-            if waiver is None or waiver.against != args.against:
+            path = args.waivers / f'{finding.fingerprint}.json'
+            # A waiver against an older release that the `--against` release doesn't hold is new since that release, as
+            # when its PR waited in the merge queue across it. One the release holds shipped with its change, so the
+            # finding firing again is a new change that needs a new waiver.
+            unreleased = (
+                waiver is not None
+                and release_version(waiver.against) < release_version(args.against)
+                and not is_released(args.against, path)
+            )
+            if waiver is None or (waiver.against != args.against and not unreleased):
                 failed = True
-                path = f'{args.waivers / finding.fingerprint}.json'
                 message = (
                     f'{finding.message} [fingerprint: {finding.fingerprint}]. '
                     'Preserve compatibility or follow the allowed compatibility-impact process, '
@@ -189,10 +229,32 @@ def main() -> None:
         raise SystemExit(1)
 
 
+def is_released(against: str, path: PurePath) -> bool:
+    """Whether the tree of the `against` release holds `path`.
+
+    `ls-tree` reads only the release's trees, so a checkout without the release's file contents still answers. A
+    release Git can't read fails the check, so it never reads as a release without `path`.
+    """
+    result = subprocess.run(
+        ['git', 'ls-tree', '--name-only', against, '--', path.as_posix()], check=False, capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        raise SystemExit(f'`git ls-tree {against}` failed: {result.stderr.strip()}')
+    return bool(result.stdout)
+
+
+def release_version(tag: str) -> tuple[int, ...]:
+    """The version numbers of a `vX.Y.Z` release tag, compared as CI picks the latest release."""
+    return tuple(int(number) for number in tag.removeprefix('v').split('.'))
+
+
 def is_excluded(finding: Finding, search_path: str) -> bool:
-    """Whether the finding is in a file of one of `EXCLUDED_PACKAGES` under `search_path`."""
+    """Whether the finding is outside the public paths configured in `INCLUDED_PATHS` for its package."""
+    included = INCLUDED_PATHS.get(finding.package)
+    if included is None:
+        return False
     path = Path(finding.path)
-    return any(path.is_relative_to(Path(search_path, *package.split('.'))) for package in EXCLUDED_PACKAGES)
+    return not any(path.is_relative_to(Path(search_path, entry)) for entry in included)
 
 
 def load_allowlist(path: Path) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
@@ -223,25 +285,31 @@ def read_waiver(path: PurePath, text: str) -> tuple[str, Waiver]:
 
 
 def literal_member_changes(message: str) -> tuple[set[str], set[str]] | None:
-    """Return the names a value change adds and removes, if it changes nothing but `Literal` string members."""
+    """Return the names a value change adds and removes, if it changes nothing but `Literal` string members, or if
+    its new side has no other arm.
+
+    An old arm that isn't a string `Literal` and that the new side drops, such as `str` or an SDK type like
+    `ModelParam`, counts as removed under its source: the names it accepted can't be listed.
+    """
     _, _, values = message.partition(_ATTRIBUTE_VALUE_CHANGED)
     # Griffe prints `<old> -> <new>`. A split inside a string member leaves a side that doesn't parse.
     for separator in re.finditer(' -> ', values):
         try:
-            old = _literal_members(values[: separator.start()])
-            new = _literal_members(values[separator.end() :])
+            old_alias, old_arms, old_members = _literal_members(values[: separator.start()])
+            new_alias, new_arms, new_members = _literal_members(values[separator.end() :])
         except SyntaxError:
             continue
-        if old is None or new is None or old[0] != new[0]:
+        if new_arms and (new_alias != old_alias or new_arms != old_arms):
             return None
-        return new[1] - old[1], old[1] - new[1]
+        return new_members - old_members, (old_members - new_members) | (old_arms - new_arms)
     return None
 
 
 def collection_entry_changes(message: str) -> tuple[list[str], list[str]] | None:
     """Return the entries a value change adds and removes, if both sides are `dict` or `set` literals of one kind.
 
-    Both sides can also be the same comprehension over a tuple or list literal, whose items are then the entries.
+    Both sides can also be the same comprehension over a tuple or list literal, or `tuple()` of the same generator
+    expression over one, whose items are then the entries.
 
     An entry whose value changed counts as removed, with its new value added.
     """
@@ -262,17 +330,31 @@ def collection_entry_changes(message: str) -> tuple[list[str], list[str]] | None
 def _collection_entries(value: str) -> tuple[str, set[str]] | None:
     """The kind of a `dict`, `set`, or `frozenset` literal, and its entries as source text.
 
-    For a comprehension over one tuple or list literal, the entries are the sequence's items, and the kind is the
-    rest of the comprehension, which has to be unchanged for a change to add or remove entries.
+    For a comprehension over one tuple or list literal, or `tuple()` of such a generator expression, the entries are
+    the sequence's items, and the kind is the rest of the expression, which has to be unchanged for a change to add or
+    remove entries.
     """
     node = ast.parse(value, mode='eval').body
     if (
-        isinstance(node, ast.DictComp | ast.SetComp)
-        and len(node.generators) == 1
-        and isinstance(sequence := node.generators[0].iter, ast.Tuple | ast.List)
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == 'tuple'
+        and len(node.args) == 1
+        and not node.keywords
+        and isinstance(node.args[0], ast.GeneratorExp)
+    ):
+        comprehension = node.args[0]
+    elif isinstance(node, ast.DictComp | ast.SetComp):
+        comprehension = node
+    else:
+        comprehension = None
+    if (
+        comprehension is not None
+        and len(comprehension.generators) == 1
+        and isinstance(sequence := comprehension.generators[0].iter, ast.Tuple | ast.List)
     ):
         entries = {ast.unparse(item) for item in sequence.elts}
-        node.generators[0].iter = ast.Tuple(elts=[], ctx=ast.Load())
+        comprehension.generators[0].iter = ast.Tuple(elts=[], ctx=ast.Load())
         return ast.dump(node), entries
     if (
         isinstance(node, ast.Call)
@@ -291,31 +373,40 @@ def _collection_entries(value: str) -> tuple[str, set[str]] | None:
     return None
 
 
-def _literal_members(value: str) -> tuple[tuple[str, ...], set[str]] | None:
-    """Split a type alias value into the shape around its `Literal` arms and their string members."""
+def _literal_members(value: str) -> tuple[str, set[str], set[str]]:
+    """Split a type alias value into its `TypeAliasType` call without the aliased value, the source of each arm that
+    isn't a string `Literal`, and the string members of its `Literal` arms."""
     node = ast.parse(value, mode='eval').body
-    alias_name = ''
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'TypeAliasType':
-        if len(node.args) != 2 or node.keywords:
-            return None
-        alias_name = ast.dump(node.args[0])
-        node = node.args[1]
-    shape: list[str] = []
+    alias = ''
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == 'TypeAliasType'
+        and len(node.args) == 2
+    ):
+        *head, aliased = node.args
+        alias = ast.dump(ast.Call(node.func, head, node.keywords))
+        node = aliased
+    other_arms: set[str] = set()
     members: set[str] = set()
     arms = [node]
     while arms:
         arm = arms.pop()
         if isinstance(arm, ast.BinOp) and isinstance(arm.op, ast.BitOr):
             arms += (arm.left, arm.right)
-        elif isinstance(arm, ast.Subscript) and isinstance(arm.value, ast.Name) and arm.value.id == 'Literal':
+            continue
+        if isinstance(arm, ast.Subscript) and isinstance(arm.value, ast.Name) and arm.value.id == 'Literal':
             elements = arm.slice.elts if isinstance(arm.slice, ast.Tuple) else [arm.slice]
-            for element in elements:
-                if not (isinstance(element, ast.Constant) and isinstance(element.value, str)):
-                    return None
-                members.add(element.value)
-        else:
-            shape.append(ast.dump(arm))
-    return (alias_name, *sorted(shape)), members
+            strings = [
+                element.value
+                for element in elements
+                if isinstance(element, ast.Constant) and isinstance(element.value, str)
+            ]
+            members.update(strings)
+            if len(strings) == len(elements):
+                continue
+        other_arms.add(ast.unparse(arm))
+    return alias, other_arms, members
 
 
 def is_field_description_change(message: str) -> bool:
@@ -342,6 +433,11 @@ def _field_without_description(value: str) -> str | None:
 
 
 def run_griffe(package: str, search_path: str, against: str) -> list[Finding]:
+    # A package new since `against`, such as `pydantic_ai_pax` until its first release, has no released API to stay
+    # compatible with. One missing here too still fails.
+    module = Path(search_path, package)
+    if module.is_dir() and not is_released(against, module):
+        return []
     result = subprocess.run(
         [
             'uvx',

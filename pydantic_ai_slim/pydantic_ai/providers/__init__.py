@@ -77,6 +77,12 @@ class Provider(ABC, Generic[InterfaceClient]):
     _own_client_loop: asyncio.AbstractEventLoop | None = None
     _entered_count: int = 0
     _model_id_namespace: str | None = None
+    _pricing_provider: str | None = None
+    """The `genai-prices` provider this provider's responses are priced as, when it isn't `name`.
+
+    Set for a Pydantic AI Gateway route that speaks another provider's API, like the OpenAI-compatible
+    `doubleword` route: its responses keep `name` as their `provider_name`, which history replay keys on.
+    """
 
     @functools.cached_property
     def _enter_lock(self) -> anyio.Lock:
@@ -84,6 +90,31 @@ class Provider(ABC, Generic[InterfaceClient]):
         # it's first used; deferring creation until first access ensures it binds to the correct
         # running loop and avoids issues with Temporal's workflow sandbox.
         return anyio.Lock()
+
+    @classmethod
+    def get_serialization_name(cls) -> str | None:
+        """The name this provider class has in an [agent spec](../agent-spec.md#models-with-a-configured-provider).
+
+        Defaults to the class name without its `Provider` suffix, like `'OpenAICompatible'` for
+        [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider].
+        Return `None` to opt out of spec-based construction.
+        """
+        return cls.__name__.removesuffix('Provider')
+
+    @classmethod
+    def from_spec(cls, *args: Any, **kwargs: Any) -> Self:
+        """Create the provider from the arguments in an agent spec. Defaults to `cls(*args, **kwargs)`.
+
+        The spec's JSON schema is derived from the parameters of this method if it's overridden, and from
+        `__init__` otherwise, including in a subclass that redefines `__init__` but not this method. A spec can
+        only set named parameters with type annotations, and its arguments are validated against those types.
+        Parameters whose types have no JSON schema, like client objects, are left out. A parameter that accepts a
+        [`SecretStr`][pydantic.SecretStr] can only be set from an environment variable, as `{env: VAR_NAME}`, and
+        receives the value as a `SecretStr`.
+
+        Override this when `__init__` takes parameters a spec shouldn't set.
+        """
+        return cls(*args, **kwargs)
 
     @property
     @abstractmethod
@@ -99,10 +130,17 @@ class Provider(ABC, Generic[InterfaceClient]):
 
     @property
     def canonical_system(self) -> str:
-        """The system whose keys and format verify the stateless signed or encrypted data this provider returns.
+        """The service behind this provider, whose replayed signed data and provider-native features it shares.
 
-        That data is encrypted reasoning, thinking and thought signatures, redacted thinking and OpenAI
-        compaction items. A model sends it back only to a provider whose `canonical_system` matches, or
+        Code that decides by service rather than by provider, such as which model IDs a provider-native
+        tool takes, reads this instead of `name`, so a renamed subclass keeps working. It doesn't group
+        providers by wire protocol: `AzureProvider`, and an `OpenAIProvider` subclass for another service,
+        each have their own.
+
+        For replay, it's the system whose keys and format verify the stateless signed or encrypted data
+        this provider returns. That data is encrypted reasoning, thinking and thought signatures,
+        redacted thinking and OpenAI compaction items.
+        A model sends it back only to a provider whose `canonical_system` matches, or
         lists it in [`compatible_systems`][pydantic_ai.providers.Provider.compatible_systems]; other
         providers get the fallback each model uses for foreign data, such as thinking rendered as text.
         Server-side state, such as response, item and container IDs, is judged by endpoint instead: see
@@ -238,10 +276,12 @@ class Provider(ABC, Generic[InterfaceClient]):
         if self._entered_count == 0:
             # No matching `__aenter__` - keep this a no-op so the provider can be re-entered cleanly.
             return
-        async with self._enter_lock:
-            self._entered_count -= 1
-            if self._entered_count == 0 and self._own_http_client is not None:
-                await self._own_http_client.aclose()
+        # Shielded so an exit inside a cancelled scope still releases its entry and closes the client.
+        with anyio.CancelScope(shield=True):
+            async with self._enter_lock:
+                self._entered_count -= 1
+                if self._entered_count == 0 and self._own_http_client is not None:
+                    await self._own_http_client.aclose()
 
     def __repr__(self) -> str:
         return f'{self.__class__.__name__}(name={self.name}, base_url={self.base_url})'  # pragma: lax no cover
@@ -257,168 +297,181 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
 
         provider = normalize_gateway_provider(provider)
 
-    if provider in ('openai', 'openai-chat', 'openai-responses', 'openai-decisions'):
-        from .openai import OpenAIProvider
+    match provider:
+        case 'openai' | 'openai-chat' | 'openai-responses' | 'openai-decisions':
+            from .openai import OpenAIProvider
 
-        return OpenAIProvider
-    elif provider == 'openai-codex':
-        from .openai_codex import OpenAICodexProvider
+            return OpenAIProvider
+        case 'openai-codex':
+            from .openai_codex import OpenAICodexProvider
 
-        return OpenAICodexProvider
-    elif provider == 'openai-chatgpt':
-        from .openai_chatgpt import OpenAIChatGPTProvider
+            return OpenAICodexProvider
+        case 'openai-chatgpt':
+            from .openai_chatgpt import OpenAIChatGPTProvider
 
-        return OpenAIChatGPTProvider
-    elif provider == 'deepseek':
-        from .deepseek import DeepSeekProvider
+            return OpenAIChatGPTProvider
+        case 'deepseek':
+            from .deepseek import DeepSeekProvider
 
-        return DeepSeekProvider
-    elif provider == 'openrouter':
-        from .openrouter import OpenRouterProvider
+            return DeepSeekProvider
+        case 'openrouter' | 'openrouter-decisions':
+            from .openrouter import OpenRouterProvider
 
-        return OpenRouterProvider
-    elif provider == 'vercel':
-        from .vercel import VercelProvider
+            return OpenRouterProvider
+        case 'vercel':
+            from .vercel import VercelProvider
 
-        return VercelProvider
-    elif provider in ('azure', 'azure-responses'):
-        from .azure import AzureProvider
+            return VercelProvider
+        case 'azure' | 'azure-responses':
+            from .azure import AzureProvider
 
-        return AzureProvider
-    elif provider == 'google':
-        from .google import GoogleProvider
+            return AzureProvider
+        case 'google' | 'google-interactions' | 'google-decisions':
+            from .google import GoogleProvider
 
-        return GoogleProvider
-    elif provider == 'google-cloud':
-        from .google_cloud import GoogleCloudProvider
+            return GoogleProvider
+        case 'google-cloud':
+            from .google_cloud import GoogleCloudProvider
 
-        return GoogleCloudProvider
-    elif provider == 'bedrock':
-        from .bedrock import BedrockProvider
+            return GoogleCloudProvider
+        case 'bedrock':
+            from .bedrock import BedrockProvider
 
-        return BedrockProvider
-    elif provider == 'bedrock-mantle':
-        from .bedrock_mantle import BedrockMantleProvider
+            return BedrockProvider
+        case 'bedrock-mantle':
+            from .bedrock_mantle import BedrockMantleProvider
 
-        return BedrockMantleProvider
-    elif provider == 'groq':
-        from .groq import GroqProvider
+            return BedrockMantleProvider
+        case 'groq':
+            from .groq import GroqProvider
 
-        return GroqProvider
-    elif provider == 'anthropic':
-        from .anthropic import AnthropicProvider
+            return GroqProvider
+        case 'anthropic':
+            from .anthropic import AnthropicProvider
 
-        return AnthropicProvider
-    elif provider == 'mistral':
-        from .mistral import MistralProvider
+            return AnthropicProvider
+        case 'mistral':
+            from .mistral import MistralProvider
 
-        return MistralProvider
-    elif provider == 'cerebras':
-        from .cerebras import CerebrasProvider
+            return MistralProvider
+        case 'cerebras':
+            from .cerebras import CerebrasProvider
 
-        return CerebrasProvider
-    elif provider == 'cohere':
-        from .cohere import CohereProvider
+            return CerebrasProvider
+        case 'cohere':
+            from .cohere import CohereProvider
 
-        return CohereProvider
-    elif provider == 'system-one':
-        from .system_one import SystemOneProvider
+            return CohereProvider
+        case 'system-one':
+            from .system_one import SystemOneProvider
 
-        return SystemOneProvider
-    elif provider == 'crusoe':
-        from .crusoe import CrusoeProvider
+            return SystemOneProvider
+        case 'cloudflare' | 'cloudflare-decisions':
+            from .cloudflare import CloudflareProvider
 
-        return CrusoeProvider
-    elif provider == 'elevenlabs':
-        from .elevenlabs import ElevenLabsProvider
+            return CloudflareProvider
+        case 'crusoe':
+            from .crusoe import CrusoeProvider
 
-        return ElevenLabsProvider
-    elif provider == 'xai':
-        from .xai import XaiProvider
+            return CrusoeProvider
+        case 'elevenlabs':
+            from .elevenlabs import ElevenLabsProvider
 
-        return XaiProvider
-    elif provider == 'moonshotai':
-        from .moonshotai import MoonshotAIProvider
+            return ElevenLabsProvider
+        case 'xai':
+            from .xai import XaiProvider
 
-        return MoonshotAIProvider
-    elif provider == 'meta':
-        from .meta import MetaProvider
+            return XaiProvider
+        case 'moonshotai':
+            from .moonshotai import MoonshotAIProvider
 
-        return MetaProvider
-    elif provider == 'fireworks':
-        from .fireworks import FireworksProvider
+            return MoonshotAIProvider
+        case 'meta':
+            from .meta import MetaProvider
 
-        return FireworksProvider
-    elif provider == 'together':
-        from .together import TogetherProvider
+            return MetaProvider
+        case 'fireworks':
+            from .fireworks import FireworksProvider
 
-        return TogetherProvider
-    elif provider == 'heroku':
-        from .heroku import HerokuProvider
+            return FireworksProvider
+        case 'together':
+            from .together import TogetherProvider
 
-        return HerokuProvider
-    elif provider == 'huggingface':
-        from .huggingface import HuggingFaceProvider
+            return TogetherProvider
+        case 'heroku':
+            from .heroku import HerokuProvider
 
-        return HuggingFaceProvider
-    elif provider == 'ollama':
-        from .ollama import OllamaProvider
+            return HerokuProvider
+        case 'huggingface':
+            from .huggingface import HuggingFaceProvider
 
-        return OllamaProvider
-    elif provider == 'github':
-        from .github import GitHubProvider  # pyright: ignore[reportDeprecated]
+            return HuggingFaceProvider
+        case 'ollama':
+            from .ollama import OllamaProvider
 
-        return GitHubProvider  # pyright: ignore[reportDeprecated]
-    elif provider == 'github-copilot':
-        from .github_copilot import GitHubCopilotProvider
+            return OllamaProvider
+        case 'github':
+            from .github import GitHubProvider  # pyright: ignore[reportDeprecated]
 
-        return GitHubCopilotProvider
-    elif provider == 'litellm':
-        from .litellm import LiteLLMProvider
+            return GitHubProvider  # pyright: ignore[reportDeprecated]
+        case 'github-copilot':
+            from .github_copilot import GitHubCopilotProvider
 
-        return LiteLLMProvider
-    elif provider == 'vllm':
-        from .vllm import VLLMProvider
+            return GitHubCopilotProvider
+        case 'litellm':
+            from .litellm import LiteLLMProvider
 
-        return VLLMProvider
-    elif provider == 'nebius':
-        from .nebius import NebiusProvider
+            return LiteLLMProvider
+        case 'vllm':
+            from .vllm import VLLMProvider
 
-        return NebiusProvider
-    elif provider == 'ovhcloud':
-        from .ovhcloud import OVHcloudProvider
+            return VLLMProvider
+        case 'nebius':
+            from .nebius import NebiusProvider
 
-        return OVHcloudProvider
-    elif provider == 'alibaba':
-        from .alibaba import AlibabaProvider
+            return NebiusProvider
+        case 'otari':
+            from .otari import OtariProvider
 
-        return AlibabaProvider
-    elif provider == 'sambanova':
-        from .sambanova import SambaNovaProvider
+            return OtariProvider
+        case 'ovhcloud':
+            from .ovhcloud import OVHcloudProvider
 
-        return SambaNovaProvider
-    elif provider == 'sentence-transformers':
-        from .sentence_transformers import SentenceTransformersProvider
+            return OVHcloudProvider
+        case 'alibaba':
+            from .alibaba import AlibabaProvider
 
-        return SentenceTransformersProvider
-    elif provider == 'snowflake':
-        from .snowflake import SnowflakeProvider
+            return AlibabaProvider
+        case 'sambanova':
+            from .sambanova import SambaNovaProvider
 
-        return SnowflakeProvider
-    elif provider == 'typesafe':
-        from .typesafe import TypeSafeProvider
+            return SambaNovaProvider
+        case 'stav':
+            from .stav import StavProvider
 
-        return TypeSafeProvider
-    elif provider == 'voyageai':
-        from .voyageai import VoyageAIProvider
+            return StavProvider
+        case 'sentence-transformers':
+            from .sentence_transformers import SentenceTransformersProvider
 
-        return VoyageAIProvider
-    elif provider == 'zai':
-        from .zai import ZaiProvider
+            return SentenceTransformersProvider
+        case 'snowflake':
+            from .snowflake import SnowflakeProvider
 
-        return ZaiProvider
-    else:
-        raise ValueError(f'Unknown provider: {provider}')
+            return SnowflakeProvider
+        case 'typesafe':
+            from .typesafe import TypeSafeProvider
+
+            return TypeSafeProvider
+        case 'voyageai':
+            from .voyageai import VoyageAIProvider
+
+            return VoyageAIProvider
+        case 'zai':
+            from .zai import ZaiProvider
+
+            return ZaiProvider
+        case _:
+            raise ValueError(f'Unknown provider: {provider}')
 
 
 def infer_provider(provider: str) -> Provider[Any]:
