@@ -922,12 +922,21 @@ def test_an_application_subclass_of_a_first_party_capability_keeps_its_prefix():
     assert (span.attributes or {})['pydantic_ai.guardrail.action'] == 'blocked'
 
 
-@pytest.mark.parametrize('namespace', ['', 'acme..x', '.acme', 'pydantic_ai.foo', 'gen_ai', 'http.acme'])
+@pytest.mark.parametrize(
+    'namespace', ['', 'acme..x', '.acme', 'pydantic_ai.foo', 'gen_ai', 'http.acme', 'browser', 'db.acme', 'rpc', 'user']
+)
 def test_an_invalid_telemetry_namespace_is_rejected_at_class_definition(namespace: str):
     with pytest.raises(UserError, match='invalid `telemetry_namespace`'):
 
         class Bad(AbstractCapability[object]):  # pyright: ignore[reportUnusedClass]
             telemetry_namespace = namespace
+
+
+def test_every_standard_attribute_prefix_is_a_reserved_namespace_root():
+    """A namespace can never claim keys a capability is also allowed to record as standard ones."""
+    from pydantic_ai._telemetry import _STANDARD_PREFIXES, RESERVED_NAMESPACE_ROOTS  # pyright: ignore[reportPrivateUsage]
+
+    assert {prefix.removesuffix('.') for prefix in _STANDARD_PREFIXES} <= RESERVED_NAMESPACE_ROOTS
 
 
 def test_third_party_capabilities_do_not_get_the_pydantic_ai_prefix():

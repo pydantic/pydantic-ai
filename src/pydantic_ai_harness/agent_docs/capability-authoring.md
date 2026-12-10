@@ -456,7 +456,8 @@ Names:
 - Name attributes `pydantic_ai.<namespace>.*`, where `<namespace>` is the capability's `telemetry_namespace`,
   chosen once and not necessarily the package (`pydantic_ai.guardrail.action` for `guardrails`,
   `pydantic_ai.artifact_scan.threats` for `artifact_scanning`). OpenTelemetry's naming guidance reserves
-  bare top-level namespaces for the conventions themselves, and some (`browser.*`) are already taken.
+  bare top-level namespaces for the conventions themselves, so a `telemetry_namespace` whose first segment
+  is one of its registry's (`browser`, `db`, `rpc`, `user`, ...) raises a `UserError`.
   A capability adding an attribute to core's `execute_tool` span uses the same `pydantic_ai.<namespace>.*`
   prefix. `open_span`, `record_decision` and `annotate_tool_call` enforce it for both `attributes` and `content`.
 - Reuse an OpenTelemetry semantic-convention attribute where one fits (`gen_ai.conversation.compacted`,

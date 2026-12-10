@@ -141,8 +141,99 @@ _CAPABILITY_ID_ATTR = 'pydantic_ai.capability.id'
 _CAPABILITY_NAMESPACE_ATTR = 'pydantic_ai.capability.namespace'
 _STANDARD_PREFIXES = ('gen_ai.', 'error.', 'exception.', 'http.', 'url.', 'server.', 'file.', 'process.')
 """OpenTelemetry namespaces any capability may use for the attributes they define."""
-RESERVED_NAMESPACE_ROOTS = frozenset(('pydantic_ai', *(prefix.removesuffix('.') for prefix in _STANDARD_PREFIXES)))
-"""First segments a `telemetry_namespace` can't start with: Pydantic AI's own and the OpenTelemetry ones above."""
+_OTEL_REGISTRY_ROOTS = frozenset(
+    (
+        'android',
+        'app',
+        'artifact',
+        'aspnetcore',
+        'aws',
+        'az',
+        'azure',
+        'browser',
+        'cassandra',
+        'cicd',
+        'client',
+        'cloud',
+        'cloudevents',
+        'cloudfoundry',
+        'code',
+        'container',
+        'cpu',
+        'cpython',
+        'db',
+        'deployment',
+        'destination',
+        'device',
+        'disk',
+        'dns',
+        'dotnet',
+        'elasticsearch',
+        'enduser',
+        'error',
+        'event',
+        'exception',
+        'faas',
+        'feature_flag',
+        'file',
+        'gcp',
+        'gen_ai',
+        'geo',
+        'go',
+        'graphql',
+        'heroku',
+        'host',
+        'http',
+        'hw',
+        'ios',
+        'jvm',
+        'k8s',
+        'kestrel',
+        'linux',
+        'log',
+        'mainframe',
+        'mcp',
+        'message',
+        'messaging',
+        'network',
+        'nodejs',
+        'oci',
+        'openai',
+        'opentracing',
+        'os',
+        'otel',
+        'peer',
+        'pool',
+        'process',
+        'profile',
+        'rpc',
+        'security_rule',
+        'server',
+        'service',
+        'session',
+        'signalr',
+        'source',
+        'system',
+        'telemetry',
+        'test',
+        'thread',
+        'tls',
+        'url',
+        'user',
+        'user_agent',
+        'v8js',
+        'vcs',
+        'webengine',
+        'zos',
+    )
+)
+"""Top-level namespaces of the OpenTelemetry semantic-conventions attribute registry.
+
+Wider than `_STANDARD_PREFIXES` on purpose: a capability can't claim one as its namespace even while its keys aren't
+allowed, so allowing another standard prefix later doesn't break a capability that had already taken it.
+"""
+RESERVED_NAMESPACE_ROOTS = frozenset(('pydantic_ai', *_OTEL_REGISTRY_ROOTS))
+"""First segments a `telemetry_namespace` can't start with: Pydantic AI's own and OpenTelemetry's."""
 _FIRST_PARTY_PACKAGES = ('pydantic_ai', 'pydantic_ai_harness')
 
 

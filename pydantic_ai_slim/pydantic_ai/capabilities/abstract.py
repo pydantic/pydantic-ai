@@ -382,15 +382,15 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     [`RunContext.instrumentation`][pydantic_ai.tools.RunContext.instrumentation] as `pydantic_ai.capability.namespace`,
     and prefixes the capability's own trace attributes. Those attributes must
     start with `pydantic_ai.<namespace>.` for a capability that ships in Pydantic AI or the Pydantic AI Harness,
-    and with `<namespace>.` for any other. Its first segment can't be `pydantic_ai` or a standard OpenTelemetry
-    namespace such as `gen_ai`.
+    and with `<namespace>.` for any other. Its first segment can't be `pydantic_ai` or a namespace of the
+    OpenTelemetry attribute registry, such as `gen_ai`, `db` or `browser`.
     """
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         namespace = cls.__dict__.get('telemetry_namespace')
         # An empty namespace, or one with an empty dotted segment, would make the attribute prefix `.` or `acme..`. A
-        # namespace under `pydantic_ai` or a standard OpenTelemetry root would claim keys that aren't the capability's.
+        # namespace under `pydantic_ai` or an OpenTelemetry registry root would claim keys that aren't the capability's.
         if namespace is not None and (
             not namespace or not all(namespace.split('.')) or namespace.split('.')[0] in RESERVED_NAMESPACE_ROOTS
         ):
