@@ -38,11 +38,13 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
+from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
     BinaryAudio,
     BinaryContent,
     BinaryImage,
     DataCapabilityPart,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     EnqueuedMessagesEvent,
@@ -9693,6 +9695,33 @@ async def test_agent_realtime_session_denied_tool_returns_denial_message() -> No
     assert isinstance(result.part, ToolReturnPart)
     assert result.part.outcome == 'denied'
     assert 'denied' in str(result.part.content).lower()
+
+
+async def test_agent_realtime_session_shows_a_token_handler_wait() -> None:
+    """A session waiting on a token handler's answer yields the wait's start and end, as a streamed run does."""
+    agent = Agent()
+
+    @agent.tool_plain
+    def danger() -> str:
+        raise ApprovalRequired()
+
+    tokens: list[str] = []
+
+    def ask(ctx: RunContext[Any], requests: DeferredToolRequests, token: str) -> None:
+        tokens.append(token)
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='danger', args='{}'), ResponseDone()])
+    model = FakeRealtimeModel(conn)
+    kinds: list[str] = []
+    async with agent.realtime(model, capabilities=[HandleDeferredToolCalls(ask)]).session() as session:
+        async for event in session:
+            kinds.append(event.event_kind)
+            if isinstance(event, DeferredToolCallsWaitStartEvent):
+                resolve_external_event(tokens[0], {'approvals': {'tc': False}})
+
+    assert kinds[kinds.index('deferred_tool_requests') :][:3] == snapshot(
+        ['deferred_tool_requests', 'deferred_tool_calls_wait_start', 'deferred_tool_calls_wait_end']
+    )
 
 
 async def test_agent_realtime_session_deferred_call_answered_with_a_legacy_retry_prompt() -> None:

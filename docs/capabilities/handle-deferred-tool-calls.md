@@ -333,7 +333,7 @@ async def main():
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
-Currently the events are emitted by the default in-process wait and by Temporal with [`TemporalDurability`](../durable_execution/temporal.md#waiting-for-approvals-and-answers), where they're also published to the run's [Workflow Stream topic](../durable_execution/temporal.md#streaming-events-to-a-frontend-with-workflow-streams). On other engines that support waiting, the run waits without them.
+Currently the events are emitted by the default in-process wait, in a run or a [realtime session](../realtime/events.md), and by Temporal with [`TemporalDurability`](../durable_execution/temporal.md#waiting-for-approvals-and-answers), where they're also published to the run's [Workflow Stream topic](../durable_execution/temporal.md#streaming-events-to-a-frontend-with-workflow-streams). On other engines that support waiting, the run waits without them.
 
 !!! warning "Keep the token on the server"
     Whoever holds the token decides the calls, so it is never on a stream event. Don't forward it to a client, log it, or send it anywhere the handler wouldn't. Let the client answer by the ID your server gave the pending request, and look the token up on your server after checking that this user may decide those calls.
