@@ -12,6 +12,12 @@ LOGIN_ALIASES = {'codex': 'openai-codex', 'copilot': 'github-copilot'}
 """Earlier sign-in names `/login` still accepts."""
 
 
+class SignInCancelled(str):
+    """The message of a sign-in the user cancelled, so `/login` callers need not read it to tell."""
+
+    __slots__ = ()
+
+
 def login_names(plugin_logins: Iterable[str] = ()) -> tuple[str, ...]:
     """What `/login` lists and completes: Pax's sign-ins, then the ones plugins add."""
     return (*LOGINS, *sorted(set(plugin_logins)))
