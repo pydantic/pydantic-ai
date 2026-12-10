@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import warnings
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -159,6 +160,7 @@ async def test_safe_options_and_our_prompt():
                 'ANTHROPIC_API_KEY': '',
                 'ANTHROPIC_AUTH_TOKEN': '',
                 'ANTHROPIC_BASE_URL': '',
+                'ANTHROPIC_UNIX_SOCKET': '',
                 'ANTHROPIC_PROFILE': '',
                 'ANTHROPIC_IDENTITY_TOKEN': '',
                 'ANTHROPIC_IDENTITY_TOKEN_FILE': '',
@@ -562,14 +564,17 @@ async def test_a_native_output_response_in_the_history_is_replayed_as_text():
     )
     agent = Agent(model, output_type=NativeOutput(Place))
 
-    async with model:
-        first = await agent.run('Where is the Eiffel Tower?')
-        second = await agent.run('And another city?', message_history=first.all_messages())
+    # Without a surrounding `async with model`, each run closes its session, so the second replays the history.
+    first = await agent.run('Where is the Eiffel Tower?')
+    second = await agent.run('And another city?', message_history=first.all_messages())
 
     assert second.output == Place(name='Lyon', country='France')
-    # Both runs answer through one session, which continues from the text it produced.
-    [session] = fake.sessions
-    assert frame_shape(session) == [('user', ['text'], True), ('user', ['text'], True)]
+    assert frame_shape(fake.sessions[1]) == snapshot(
+        [('user', ['text'], False), ('assistant', ['text'], True), ('user', ['text'], True)]
+    )
+    assert fake.sessions[1].frames[1]['message']['content'] == snapshot(
+        [{'text': '{"name": "Paris", "country": "France"}', 'type': 'text'}]
+    )
 
 
 async def test_a_cancelled_close_still_removes_the_system_prompt_file():
@@ -621,19 +626,6 @@ async def test_claude_code_runs_in_the_providers_working_directory(tmp_path: Pat
     assert session.options.cwd == tmp_path
 
 
-async def test_config_dir_also_picks_the_store_claude_code_keeps_the_login_in(monkeypatch: pytest.MonkeyPatch):
-    """Claude Code reads its login from `CLAUDE_SECURESTORAGE_CONFIG_DIR` over `CLAUDE_CONFIG_DIR` when it's set."""
-    monkeypatch.setenv('CLAUDE_SECURESTORAGE_CONFIG_DIR', '/elsewhere')
-    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
-    provider = ClaudeAgentProvider(config_dir='~/.claude-work')
-    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
-
-    await Agent(ClaudeAgentModel('claude-sonnet-5-5', provider=provider)).run('Hi')
-
-    [session] = fake.sessions
-    assert session.options.env['CLAUDE_SECURESTORAGE_CONFIG_DIR'] == str(Path.home() / '.claude-work')
-
-
 async def test_a_failing_session_close_still_exits_the_provider():
     fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
     provider = ClaudeAgentProvider()
@@ -653,6 +645,30 @@ async def test_a_failing_session_close_still_exits_the_provider():
             session.client.disconnect = failing_disconnect
 
     assert provider._entered_count == 0  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_failing_session_close_still_closes_the_other_idle_sessions():
+    fake = FakeClaudeCode([FakeResponse([text('A.')]), FakeResponse([text('B.')])])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    model = ClaudeAgentModel('claude-sonnet-5-5', provider=provider)
+
+    with pytest.raises(RuntimeError, match='disconnect failed'):
+        async with model:
+            agent = Agent(model)
+            await agent.run('One.')
+            await agent.run('Two.')
+            first = next(iter(provider._sessions.sessions.values()))  # pyright: ignore[reportPrivateUsage]
+            disconnect = first.client.disconnect
+
+            async def failing_disconnect() -> None:
+                await disconnect()
+                raise RuntimeError('disconnect failed')
+
+            first.client.disconnect = failing_disconnect
+
+    assert len(fake.sessions) == 2
+    assert all(session.closed for session in fake.sessions)
 
 
 async def test_a_client_that_fails_to_start_removes_the_system_prompt_file():
@@ -888,6 +904,35 @@ async def test_a_new_conversation_is_not_kept_while_every_session_is_busy(monkey
     assert all(session.closed for session in fake.sessions)
 
 
+async def test_a_request_cancelled_while_making_room_leaves_no_process_running(monkeypatch: pytest.MonkeyPatch):
+    """The Agent SDK closes the evicted session shielded, so the cancellation reaches the request once its session
+    is kept, and the request's own cleanup closes it."""
+    monkeypatch.setattr(_claude_agent_sessions, '_MAX_SESSIONS', 1)
+    model, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse([text('Two.')]))
+    agent = Agent(model)
+    closing, closed = asyncio.Event(), asyncio.Event()
+
+    async with agent:
+        await agent.run('First conversation.')
+        evicted = fake.sessions[0]
+        close = evicted.close
+
+        async def slow_close() -> None:
+            closing.set()
+            await closed.wait()
+            await close()
+
+        evicted.close = slow_close
+        second = asyncio.create_task(agent.run('Second conversation.'))
+        await closing.wait()
+        second.cancel()
+        closed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+
+    assert all(session.closed for session in fake.sessions)
+
+
 async def test_a_session_whose_process_exited_is_replaced():
     model, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse(exit=True), FakeResponse([text('Two.')]))
     agent = Agent(model)
@@ -1005,6 +1050,9 @@ async def test_a_block_newer_than_the_anthropic_types_replays_the_next_request()
 
     assert (first.output, second.output) == ('One.', 'Two.')
     assert len(fake.sessions) == 2
+    assert frame_shape(fake.sessions[1]) == snapshot(
+        [('user', ['text'], False), ('assistant', ['text'], True), ('user', ['text'], True)]
+    )
 
 
 async def test_a_process_that_fails_between_turns_is_replaced():
@@ -1082,18 +1130,21 @@ async def test_tool_arguments_reach_the_agent_unvalidated_by_the_agent_sdk():
 
 async def test_anthropic_settings_claude_code_doesnt_send_are_reported():
     model, _ = claude_agent(FakeResponse([text('Hi.')]))
-    settings = AnthropicModelSettings(anthropic_effort='low', anthropic_metadata={'user_id': 'u'})
+    settings = AnthropicModelSettings(
+        anthropic_effort='low', anthropic_metadata={'user_id': 'u'}, anthropic_service_tier='standard_only'
+    )
 
-    with pytest.warns(UnsupportedSettingWarning, match='`anthropic_metadata` setting is not supported'):
+    with pytest.warns(UnsupportedSettingWarning) as caught:
         await Agent(model, model_settings=settings).run('Hello')
+    assert [str(w.message).split(' setting')[0] for w in caught] == snapshot(
+        ['The `anthropic_metadata`', 'The `anthropic_service_tier`']
+    )
 
 
 async def test_tuning_settings_are_ignored_silently():
     """Claude Code always caches, and drops tuning knobs like `anthropic_cache_messages` without changing a guarantee."""
     model, _ = claude_agent(FakeResponse([text('Hi.')]))
-    settings = AnthropicModelSettings(
-        cache=True, anthropic_cache_messages=True, anthropic_service_tier='auto', anthropic_cache_diagnostics=True
-    )
+    settings = AnthropicModelSettings(cache=True, anthropic_cache_messages=True, anthropic_cache_diagnostics=True)
 
     with warnings.catch_warnings():
         warnings.simplefilter('error', UnsupportedSettingWarning)
@@ -1115,6 +1166,26 @@ async def test_a_setting_claude_code_would_drop_raises(settings: AnthropicModelS
     with pytest.raises(UserError, match=f"request field\\(s\\) '{field}', which it doesn't apply"):
         await Agent(model, model_settings=settings).run('Hello')
 
+    assert fake.sessions == []
+
+
+async def test_a_strict_tool_is_refused():
+    """Function tools reach Claude Code over MCP, which has no strict mode, so a strict one isn't run without it."""
+    model, fake = claude_agent()
+    agent = Agent(model)
+
+    @agent.tool_plain(strict=True)
+    def double(x: int) -> int:
+        return x * 2  # pragma: no cover
+
+    with pytest.raises(ModelHTTPError, match="Claude Code can't serve this request") as exc_info:
+        await agent.run('Double 2.')
+
+    assert exc_info.value.status_code == 400
+    assert 'strict' in str(exc_info.value.body)
+    # The refusal names the field, not the request's values, which can hold the conversation.
+    assert 'Double 2.' not in str(exc_info.value.body)
+    assert 'input_value' not in str(exc_info.value.body)
     assert fake.sessions == []
 
 
@@ -1330,8 +1401,14 @@ async def test_a_force_download_image_url_tool_result_is_downloaded_and_continue
     )
 
 
-async def test_an_image_url_tool_result_is_not_fetched(monkeypatch: pytest.MonkeyPatch):
-    """A tool result's URL is the tool's (or a client's) to choose, so without `force_download` it isn't fetched."""
+@pytest.mark.parametrize('sequence', [list, tuple])
+async def test_an_image_url_tool_result_is_not_fetched(
+    monkeypatch: pytest.MonkeyPatch, sequence: Callable[[list[object]], Sequence[object]]
+):
+    """A tool result's URL is the tool's (or a client's) to choose, so without `force_download` it isn't fetched.
+
+    A tuple that holds a file is a sequence of items like a list, so it's noted the same way.
+    """
 
     async def download_item(item: ImageUrl, data_format: str, type_format: str = 'mime') -> dict[str, object]:
         raise AssertionError('not downloaded')  # pragma: no cover
@@ -1344,8 +1421,8 @@ async def test_an_image_url_tool_result_is_not_fetched(monkeypatch: pytest.Monke
     agent = Agent(model)
 
     @agent.tool_plain(name='snapshot')
-    def take_snapshot() -> list[object]:
-        return ['Here it is:', ImageUrl(url='https://example.com/kiwi.png')]
+    def take_snapshot() -> Sequence[object]:
+        return sequence(['Here it is:', ImageUrl(url='https://example.com/kiwi.png')])
 
     result = await agent.run('Take a snapshot.')
 
@@ -1354,7 +1431,7 @@ async def test_an_image_url_tool_result_is_not_fetched(monkeypatch: pytest.Monke
     assert [item['text'] for item in session.tool_results[0]['content']] == snapshot(
         [
             'Here it is:',
-            'File 854570 (https://example.com/kiwi.png) was not sent: this model reads an image a tool returns only as data, not by URL.',
+            'File 854570 was not sent: this model reads an image a tool returns only as data, not by URL.',
         ]
     )
 

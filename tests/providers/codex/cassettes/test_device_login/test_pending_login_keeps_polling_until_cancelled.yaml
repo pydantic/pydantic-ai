@@ -1,0 +1,159 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://auth.openai.com/api/accounts/deviceauth/token
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "89"
+      content-type:
+      - application/json
+      host:
+      - auth.openai.com
+    body:
+      type: json
+      content:
+        device_auth_id: scrubbed
+        user_code: scrubbed
+  response:
+    status: 403
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      nel:
+      - "{\"report_to\":\"cf-nel\",\"success_fraction\":0.1,\"max_age\":604800}"
+      openai-processing-ms:
+      - "13"
+      openai-version:
+      - 2020-10-01
+      report-to:
+      - "{\"group\":\"cf-nel\",\"max_age\":604800,\"endpoints\":[{\"url\":\"https://a.nel.cloudflare.com/report/v4?s=raXT2C0B7Oc33I9QyRK%2Fu92fMajH0CQGl%2Bi24y1UPIbAPWbhYmL%2FCC9xsMtuGdBzyNvmMZy5H0o%2FQRFzp8OBgh3jOIN9qQ%2BBeHmCqWYVvIf48GJ4Kt9z3l33dPXu0A96rQ%3D%3D\"}]}"
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      timing-allow-origin:
+      - "*"
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        error:
+          message: Device authorization is pending. Please try again.
+          type: invalid_request_error
+          param: null
+          code: deviceauth_authorization_pending
+  recorded_at: 2026-12-01T00:45:19.123436+00:00
+- request:
+    method: POST
+    uri: https://auth.openai.com/api/accounts/deviceauth/token
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "89"
+      content-type:
+      - application/json
+      host:
+      - auth.openai.com
+    body:
+      type: json
+      content:
+        device_auth_id: scrubbed
+        user_code: scrubbed
+  response:
+    status: 403
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      nel:
+      - "{\"report_to\":\"cf-nel\",\"success_fraction\":0.1,\"max_age\":604800}"
+      openai-processing-ms:
+      - "16"
+      openai-version:
+      - 2020-10-01
+      report-to:
+      - "{\"group\":\"cf-nel\",\"max_age\":604800,\"endpoints\":[{\"url\":\"https://a.nel.cloudflare.com/report/v4?s=OZ2tEHBS72dj6yi16Iw3piA%2Be9tQQBfI2Fs7WEnqJi86dt69Zeo2qh8LaTV2AxRow8BkGMZHN1%2BBR8hSI3baIpQrDNBfFuzpBdqUOD4lZgy2tm4cUHNsbKdghI8z1gKq5A%3D%3D\"}]}"
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      timing-allow-origin:
+      - "*"
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        error:
+          message: Device authorization is pending. Please try again.
+          type: invalid_request_error
+          param: null
+          code: deviceauth_authorization_pending
+  recorded_at: 2026-12-01T00:45:19.217738+00:00
+- request:
+    method: POST
+    uri: https://auth.openai.com/api/accounts/deviceauth/usercode
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "44"
+      content-type:
+      - application/json
+      host:
+      - auth.openai.com
+    body:
+      type: json
+      content:
+        client_id: app_EMoamEEZ73f0CkXaXp7hrann
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      nel:
+      - "{\"report_to\":\"cf-nel\",\"success_fraction\":0.1,\"max_age\":604800}"
+      openai-processing-ms:
+      - "36"
+      openai-version:
+      - 2020-10-01
+      report-to:
+      - "{\"group\":\"cf-nel\",\"max_age\":604800,\"endpoints\":[{\"url\":\"https://a.nel.cloudflare.com/report/v4?s=XjWNx4xkEMDHIFLtqpEcJnC3McSf9Jgm1OeDGN8oIK5Xnu3A%2B%2Bdyba5XRQPEPyTbJ%2Fh%2BhphCKOLUM%2FgWqfo%2FWSJTq2YI%2FRsK%2BZISTzCQVa4jr7b8Ilkq%2FkpFGgyUbs8Xxw%3D%3D\"}]}"
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      timing-allow-origin:
+      - "*"
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        device_auth_id: scrubbed
+        user_code: scrubbed
+        interval: "5"
+        expires_at: "2099-01-01T00:00:00+00:00"
+  recorded_at: 2026-12-01T00:45:19.032513+00:00

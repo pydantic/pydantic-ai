@@ -5,7 +5,7 @@ Like `test_claude_agent.py`, these run the real Claude Agent SDK against `claude
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -20,7 +20,7 @@ from pydantic_ai.messages import ModelResponse, NativeToolReturnPart
 from ..conftest import IsDatetime, try_import
 
 with try_import() as imports_successful:
-    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings, AnthropicWebToolCaller
     from pydantic_ai.models.claude_agent import ClaudeAgentModel
     from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
 
@@ -228,7 +228,9 @@ async def test_the_transport_refuses_web_search_limits_claude_code_cant_apply():
 
 
 @pytest.mark.parametrize(('callers', 'refused'), [(['direct'], False), (['code_execution_20250825'], True)])
-async def test_the_transport_refuses_web_search_only_code_execution_may_call(callers: list[str], refused: bool):
+async def test_the_transport_refuses_web_search_only_code_execution_may_call(
+    callers: list[AnthropicWebToolCaller], refused: bool
+):
     """Claude Code's `WebSearch` is only ever called by the model itself."""
     fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
     provider = ClaudeAgentProvider()
@@ -236,7 +238,7 @@ async def test_the_transport_refuses_web_search_only_code_execution_may_call(cal
     model = AnthropicModel(
         'claude-sonnet-5-5',
         provider=provider,
-        settings={'max_retries': 0, 'anthropic_web_tools_allowed_callers': cast(Any, callers)},
+        settings=AnthropicModelSettings(max_retries=0, anthropic_web_tools_allowed_callers=callers),
     )
     agent = Agent(model, capabilities=[NativeTool(WebSearchTool())])
 
@@ -265,7 +267,7 @@ async def test_a_redacted_search_result_starts_a_new_session():
         ]
         for part in response.parts:
             if isinstance(part, NativeToolReturnPart):
-                for link in cast(list[dict[str, str]], part.content):
+                for link in part.content:
                     link['url'] = 'https://redacted.invalid'
         await agent.run('Really?', message_history=history)
 

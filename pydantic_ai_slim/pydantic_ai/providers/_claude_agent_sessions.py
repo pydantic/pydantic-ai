@@ -134,6 +134,8 @@ _ENV = {
             'ANTHROPIC_API_KEY',
             'ANTHROPIC_AUTH_TOKEN',
             'ANTHROPIC_BASE_URL',
+            # A Unix socket Claude Code would send its API traffic through instead of the network.
+            'ANTHROPIC_UNIX_SOCKET',
             'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR',
             # A profile or workload identity of the `ant` CLI's, which Claude Code also prefers over the login.
             'ANTHROPIC_PROFILE',
@@ -182,11 +184,6 @@ _RUN_ENDED: dict[str, JsonValue] = {
 }
 """What a tool call still waiting for its result gets when its session closes, such as the output tool's last call."""
 
-# Claude Code prefers a login token from the environment over the login saved in its configuration directory.
-_ACCOUNT_ENV_BLANKED = dict.fromkeys(
-    ('CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN'), ''
-)
-
 _ERROR_STATUS: Mapping[str, tuple[int, str]] = {
     'authentication_failed': (401, 'authentication_error'),
     'billing_error': (402, 'billing_error'),
@@ -214,6 +211,9 @@ class _Tool(BaseModel):
     name: str
     description: str = ''
     input_schema: dict[str, JsonValue]
+    # Claude Code offers function tools over MCP, which has no strict mode, so a request for one is refused rather than
+    # run without it.
+    strict: Literal[False] | None = None
 
 
 class _WebSearchTool(BaseModel):
@@ -298,9 +298,10 @@ class _MessagesRequest(BaseModel):
     """The parts of a Messages API request body that a Claude Code session can honor.
 
     Any other field is refused rather than ignored, so a setting Claude Code can't apply is never dropped silently.
+    The refusal names the fields but not their values, which can hold the conversation.
     """
 
-    model_config = ConfigDict(extra='forbid')
+    model_config = ConfigDict(extra='forbid', hide_input_in_errors=True)
 
     model: str
     max_tokens: int
@@ -410,17 +411,6 @@ class ClaudeCodeOptions:
 
     cli_path: str | Path | None = None
     cwd: str | Path | None = None
-    config_dir: str | Path | None = None
-
-    @property
-    def account_env(self) -> dict[str, str]:
-        """The environment that points Claude Code at `config_dir`, and its login, when one is set."""
-        if self.config_dir is None:
-            return {}
-        # A login token in the environment would win over the directory's own login.
-        directory = str(Path(self.config_dir).expanduser())
-        # Claude Code reads its login from `CLAUDE_SECURESTORAGE_CONFIG_DIR` over `CLAUDE_CONFIG_DIR` when it's set.
-        return {'CLAUDE_CONFIG_DIR': directory, 'CLAUDE_SECURESTORAGE_CONFIG_DIR': directory, **_ACCOUNT_ENV_BLANKED}
 
 
 _PROJECTED_FIELDS = frozenset(
@@ -732,8 +722,8 @@ class _Session:
             await anyio.Path(self.system_prompt_file).unlink(missing_ok=True)
 
 
-def _session_env(config: _SessionConfig, options: ClaudeCodeOptions) -> dict[str, str]:
-    env = {**_ENV, **options.account_env, 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': str(config.max_tokens)}
+def _session_env(config: _SessionConfig) -> dict[str, str]:
+    env = {**_ENV, 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': str(config.max_tokens)}
     if config.keep_transcripts:
         del env['CLAUDE_CODE_SKIP_PROMPT_HISTORY']
     if config.betas:
@@ -823,6 +813,9 @@ class ClaudeCodeSessions:
 
     def _fork_point(self, conversation_id: str | None, request: _MessagesRequest) -> tuple[_ForkPoint, int] | None:
         """The latest answer of the history one of this provider's sessions ended, and the history's length to it."""
+        # Without a conversation, nothing says the history is the one whose transcript holds more than was sent.
+        if not conversation_id:
+            return None
         config = _SessionConfig.of(request)
         for length, digest in reversed(_answer_digests(request.messages)):
             if (point := self.fork_points.get((conversation_id, config, digest))) is not None:
@@ -840,8 +833,15 @@ class ClaudeCodeSessions:
             return
         idle = [session for session in self.sessions.values() if not session.busy]
         self.sessions = {key: session for key, session in self.sessions.items() if session.busy}
+        # Each idle session is closed even when closing another fails, so none is left running.
+        failure: BaseException | None = None
         for session in idle:
-            await session.close()
+            try:
+                await session.close()
+            except BaseException as error:
+                failure = failure or error
+        if failure is not None:
+            raise failure
 
     @asynccontextmanager
     async def lease(self) -> AsyncGenerator[None]:
@@ -886,7 +886,7 @@ class ClaudeCodeSessions:
             cli_path=self.options.cli_path,
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
-            env=_session_env(config, self.options),
+            env=_session_env(config),
             stderr=_log_stderr,
             resume=fork.session_id if fork is not None else None,
             fork_session=fork is not None,
@@ -909,7 +909,7 @@ class ClaudeCodeSessions:
             cli_path=self.options.cli_path,
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
-            env={**_ENV, **self.options.account_env},
+            env=_ENV,
             stderr=_log_stderr,
         )
         transport = self.transport_factory(options) if self.transport_factory is not None else None

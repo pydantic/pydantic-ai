@@ -280,8 +280,19 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
     status_token = f'${{{{ steps.{token.id}.outputs.token }}}}'
     assert pending.id == 'pending'
     assert pending.settings['github-token'] == status_token
-    assert all(step.condition == "steps.pending.outputs.active == 'true'" for step in rest)
-    evaluate = rest[-1]
+    *setup, download, wait, again, evaluate = rest
+    assert all(step.condition == "steps.pending.outputs.active == 'true'" for step in [*setup, evaluate])
+    # Only a merge group has a verification to download.
+    assert download.condition == "steps.pending.outputs.active == 'true' && needs.review-target.outputs.group != ''"
+    # One retry, only after the download ran and failed on a verification that succeeded.
+    retry = "steps.download.outcome == 'failure' && needs.merge-group-verify.result == 'success'"
+    assert (wait.condition, again.condition) == (retry, retry)
+    assert wait.run == 'sleep 30'
+    assert (again.uses, again.settings, again.continue_on_error) == (
+        download.uses,
+        download.settings,
+        download.continue_on_error,
+    )
     assert evaluate.env['GATE_STATUS_TOKEN'] == status_token
     for step in (pending, evaluate):
         assert step.env['GH_TOKEN'] == '${{ github.token }}'
@@ -321,8 +332,24 @@ def test_the_merge_verification_job_has_no_environment_no_secret_and_only_read_p
     assert publisher.needs == ['review-target', 'merge-group-verify']
     assert publisher.condition == "${{ !cancelled() && needs.review-target.result == 'success' }}"
     evaluate = publisher.steps[-1].model_dump()['env']
-    assert evaluate['MERGE_VERIFICATION'] == '${{ needs.merge-group-verify.outputs.merges }}'
+    (produce, upload), (download, _, again) = verify.steps[-2:], publisher.steps[-4:-1]
+    assert upload.uses.startswith('actions/upload-artifact@')
+    assert upload.settings['path'] == produce.model_dump()['env']['MERGE_VERIFICATION']
+    assert upload.settings['if-no-files-found'] == 'error'
+    # This run's artifact only, by id: no `run-id` or token, `none` rather than every artifact, and a flat layout.
+    assert download.uses.startswith('actions/download-artifact@')
+    assert download.settings == {
+        'artifact-ids': "${{ needs.merge-group-verify.outputs.artifact-id || 'none' }}",
+        'path': '${{ runner.temp }}/merge-verification',
+        'merge-multiple': 'true',
+    }
+    filename = upload.settings['path'].rsplit('/', 1)[1]
+    assert evaluate['MERGE_VERIFICATION'] == f'{download.settings["path"]}/{filename}'
     assert evaluate['VERIFY_RESULT'] == '${{ needs.merge-group-verify.result }}'
+    # The outcome of whichever download ran last.
+    assert evaluate['DOWNLOAD_OUTCOME'] == (
+        f"${{{{ steps.{download.id}.outcome == 'success' && 'success' || steps.{again.id}.outcome }}}}"
+    )
 
 
 def test_the_review_gates_environment_has_one_user():
@@ -365,6 +392,14 @@ def test_review_observer_is_read_only_and_schema_matches_the_trusted_publisher()
     for job in observer.jobs.values():
         assert not job.permissions
         assert all(not step.uses for step in job.steps)
+    # A burst of events on one PR wakes the gates once: each wake-up waits before it completes, so the next
+    # event's run cancels it, and the gates skip a cancelled wake-up.
+    raw = yaml.load(WORKFLOW.with_name('pr-review-gates-events.yml').read_text(), Loader=yaml.BaseLoader)
+    assert raw['concurrency'] == {
+        'group': 'pr-review-gates-events-${{ github.event.pull_request.number }}',
+        'cancel-in-progress': 'true',
+    }
+    assert observer.jobs['wake'].steps[0].run == 'sleep 15'
     bots = _Workflow.model_validate(yaml.load(WORKFLOW.with_name('bots.yml').read_text(), Loader=yaml.BaseLoader))
     assert bots.run_name is None
     reviewer = bots.jobs['review']
@@ -676,7 +711,7 @@ class ReviewGitHub:
     )
     events: list[review_gates.IssueEvent] = field(default_factory=list[review_gates.IssueEvent])
     pushed: datetime | None = datetime(2026, 11, 26, 12, tzinfo=UTC)
-    """When this PR's newest CI run on the head started."""
+    """When the default activity log's only push, the one that created the branch at the head, happened."""
     permissions: dict[str, str] = field(default_factory=dict[str, str])
     """The permission of each user other than the author."""
     # The other open PRs at the head.
@@ -736,10 +771,6 @@ class ReviewGitHub:
     def issue_events(self) -> list[review_gates.IssueEvent]:
         return self.events.copy()
 
-    def pushed_at(self, head: str) -> datetime | None:
-        assert head == self.head
-        return self.pushed
-
     def pulls_sharing_head(self, pull: review_gates.ReviewPullRequest) -> list[int]:
         return self.shared.copy()
 
@@ -768,8 +799,10 @@ class ReviewGitHub:
     def head_pushes(self, repo: str, ref: str) -> list[review_gates.Push]:
         assert (repo, ref) == ('head/r', 'feature')
         if self.pushes is None:
+            if self.pushed is None:
+                return []
             author = review_gates.ReviewUser(id=5, login=self.author[0], type=self.author[1])
-            return [push(review_gates.NO_COMMIT, self.head, author)]
+            return [push(review_gates.NO_COMMIT, self.head, author, self.pushed)]
         return self.pushes.copy()
 
     def protected_files(self, sha: str) -> dict[str, str]:
@@ -791,8 +824,13 @@ class ReviewGitHub:
         self.statuses.append((head, gate, state))
 
 
-def push(before: str, after: str, actor: review_gates.ReviewUser | None) -> review_gates.Push:
-    return review_gates.Push(before=before, after=after, actor=actor)
+def push(
+    before: str,
+    after: str,
+    actor: review_gates.ReviewUser | None,
+    timestamp: datetime = datetime(2026, 11, 26, 12, tzinfo=UTC),
+) -> review_gates.Push:
+    return review_gates.Push(before=before, after=after, actor=actor, timestamp=timestamp)
 
 
 def verdicts(github: ReviewGitHub) -> dict[review_gates.ReviewGate, pr_gates.Verdict]:
@@ -1759,7 +1797,7 @@ def stub_main(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, merged_files: dic
     monkeypatch.setattr(review_gates, 'merge_protected_files', merge)
     for name, value in {**ENV, 'MERGE_GROUP_SHA': GROUP, 'GATE_STATUS_TOKEN': 'placeholder'}.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setenv('GITHUB_OUTPUT', str(tmp_path / 'output'))
+    monkeypatch.setenv('MERGE_VERIFICATION', str(tmp_path / 'merge-verification.json'))
     monkeypatch.delenv('GITHUB_STEP_SUMMARY', raising=False)
     return github
 
@@ -1769,45 +1807,98 @@ def run_verify_job(monkeypatch: pytest.MonkeyPatch) -> int:
     return review_gates.main()
 
 
-def run_publisher_job(monkeypatch: pytest.MonkeyPatch, payload: str, result: str) -> int:
+def run_publisher_job(monkeypatch: pytest.MonkeyPatch, result: str, download: str = 'success') -> int:
     monkeypatch.setattr(sys, 'argv', ['review_gates.py'])
-    monkeypatch.setenv('MERGE_VERIFICATION', payload)
     monkeypatch.setenv('VERIFY_RESULT', result)
+    monkeypatch.setenv('DOWNLOAD_OUTCOME', download)
     return review_gates.main()
 
 
-def verification_output(tmp_path: Path) -> str:
-    name, _, payload = (tmp_path / 'output').read_text().rstrip('\n').partition('=')
-    assert name == 'merges'
-    return payload
-
-
-def test_the_verify_job_output_feeds_the_publisher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    github = stub_main(monkeypatch, tmp_path, {SCRIPT: '100644 1'})
+@pytest.mark.parametrize('files', [1, 2000], ids=['small', 'over-the-env-limit'])
+def test_the_verify_job_file_feeds_the_publisher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, files: int):
+    merged = {SCRIPT: '100644 1'} | {f'.github/{index:0100}': '100644 1' for index in range(files - 1)}
+    github = stub_main(monkeypatch, tmp_path, merged)
     assert run_verify_job(monkeypatch) == 0
-    assert run_publisher_job(monkeypatch, verification_output(tmp_path), 'success') == 0
+    # Linux caps one environment string at 128 KB.
+    assert ((tmp_path / 'merge-verification.json').stat().st_size > 128 * 1024) == (files > 1)
+    assert run_publisher_job(monkeypatch, 'success') == 0
     assert merge_group_statuses(github)['github-dir'] == 'success'
 
 
-def test_an_oversized_verification_fails_the_verify_job(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    stub_main(monkeypatch, tmp_path, {SCRIPT: 'x' * 900_000})
-    assert run_verify_job(monkeypatch) == 1
-    assert not (tmp_path / 'output').exists()
-
-
 @pytest.mark.parametrize(
-    ('payload', 'result'),
-    [(None, 'failure'), (None, 'skipped'), ('not json', 'success')],
-    ids=['failed-job', 'skipped-job', 'malformed-payload'],
+    ('content', 'result'),
+    [
+        ('kept', 'failure'),
+        ('kept', 'skipped'),
+        (None, 'success'),
+        ('directory', 'success'),
+        (b'not json', 'success'),
+        (b'\xff', 'success'),
+    ],
+    ids=['failed-job', 'skipped-job', 'missing-file', 'unreadable-file', 'invalid-json', 'invalid-utf8'],
 )
 def test_the_publisher_fails_closed_on_a_verification_it_cannot_use(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, payload: str | None, result: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, content: str | bytes | None, result: str
 ):
     github = stub_main(monkeypatch, tmp_path, {SCRIPT: '100644 1'})
     assert run_verify_job(monkeypatch) == 0
-    payload = verification_output(tmp_path) if payload is None else payload
-    assert run_publisher_job(monkeypatch, payload, result) == 1
+    path = tmp_path / 'merge-verification.json'
+    if content != 'kept':
+        path.unlink()
+        if content == 'directory':
+            path.mkdir()
+        elif isinstance(content, bytes):
+            path.write_bytes(content)
+    assert run_publisher_job(monkeypatch, result) == 1
     assert merge_group_statuses(github)['github-dir'] == 'failure'
+
+
+@pytest.mark.parametrize(
+    ('first', 'again', 'expected'),
+    [
+        ('success', 'skipped', 'success'),
+        ('failure', 'success', 'success'),
+        ('failure', 'failure', 'failure'),
+        ('failure', 'skipped', 'failure'),
+    ],
+    ids=['first-download', 'retry-succeeds', 'retry-fails', 'no-retry'],
+)
+def test_the_publisher_reads_the_file_only_after_a_successful_download(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    first: str,
+    again: str,
+    expected: review_gates.CommitStatus,
+):
+    workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
+    expression = workflow.jobs['review-statuses'].steps[-1].env['DOWNLOAD_OUTCOME']
+    # Actions' `&&` and `||` return an operand, as Python's `and` and `or` do.
+    for source, value in {
+        'steps.download.outcome': repr(first),
+        'steps.download-again.outcome': repr(again),
+        '&&': 'and',
+        '||': 'or',
+    }.items():
+        expression = expression.replace(source, value)
+    outcome = str(eval(expression.removeprefix('${{ ').removesuffix(' }}')))
+
+    github = stub_main(monkeypatch, tmp_path, {SCRIPT: '100644 1'})
+    assert run_verify_job(monkeypatch) == 0
+    # The file is there in every case: a failed download can leave one behind.
+    assert run_publisher_job(monkeypatch, 'success', download=outcome) == (expected == 'failure')
+    assert merge_group_statuses(github)['github-dir'] == expected
+
+
+def test_the_publisher_reads_no_verification_outside_a_merge_group(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    stub_main(monkeypatch, tmp_path, {})
+    monkeypatch.delenv('MERGE_GROUP_SHA')
+    monkeypatch.delenv('MERGE_VERIFICATION')
+
+    def reconcile(github: ReviewGitHub, env: object) -> int:
+        return 0
+
+    monkeypatch.setattr(review_gates, 'reconcile_reviews', reconcile)
+    assert run_publisher_job(monkeypatch, 'skipped') == 0
 
 
 def test_merge_group_ignores_an_entry_the_queue_has_not_built():
@@ -2474,7 +2565,12 @@ def test_gh_cli_reads_the_head_branch_activity_and_github_dir_tree():
             calls.append(args)
             match args[-1]:
                 case 'repos/fork/r/activity?ref=refs%2Fheads%2Ffix%2Fa%26b&per_page=100':
-                    activity = {'id': 1, 'ref': 'refs/heads/fix/a&b', 'activity_type': 'push'}
+                    activity = {
+                        'id': 1,
+                        'ref': 'refs/heads/fix/a&b',
+                        'activity_type': 'push',
+                        'timestamp': '2026-11-26T12:00:00Z',
+                    }
                     return json.dumps(
                         [
                             [activity | {'before': BRANCHED, 'after': HEAD, 'actor': APP.model_dump()}],
@@ -2928,12 +3024,26 @@ def test_an_approval_from_before_the_head_doesnt_count(at: datetime, events: lis
     ]
 
 
-def test_a_head_no_run_of_the_pr_shows_fails_closed():
-    """A fork PR's runs aren't linked to it, so when its head was pushed is unknown."""
+def test_a_head_the_activity_log_shows_no_push_of_fails_closed():
     failures = compliance(locked_pr(approval(), pushed=None)).failures
     assert failures == [
         'Changes compliance-locked tests/models/test_claude_agent_compliance.py: '
-        'no workflow run of this PR shows when its head was pushed.'
+        "the repository activity log shows no push of this PR's head."
+    ]
+
+
+def test_an_approval_from_before_the_branch_returned_to_the_head_doesnt_count():
+    """The newest push of the head dates it, so leaving the head and fast-forwarding back needs a new approval."""
+    maintainer = review_gates.ReviewUser(id=5, login='contributor', type='User')
+    pushes = [
+        push(OLD_HEAD, HEAD, maintainer, COMPLIANCE_PUSHED_AT + timedelta(minutes=10)),
+        push(HEAD, OLD_HEAD, maintainer, COMPLIANCE_PUSHED_AT + timedelta(minutes=8)),
+        push(review_gates.NO_COMMIT, HEAD, maintainer, COMPLIANCE_PUSHED_AT),
+    ]
+    failures = compliance(locked_pr(approval(), pushes=pushes)).failures
+    assert failures == [
+        'Changes compliance-locked tests/models/test_claude_agent_compliance.py: '
+        "its approval predates the head's last push; a maintainer approves the head again."
     ]
 
 
@@ -2950,10 +3060,7 @@ def test_the_lock_covers_the_compliance_tests_and_itself():
         assert (Path(__file__).parents[2] / path).is_file(), path
 
 
-def test_the_gh_client_reads_history_and_this_prs_last_push_of_the_head(monkeypatch: pytest.MonkeyPatch):
-    """The newest CI run of this PR on the head dates its push: a branch that left the head and fast-forwarded back to
-    it is dated by the return. A run started for another branch with the same head isn't this PR's.
-    """
+def test_the_gh_client_reads_the_prs_history(monkeypatch: pytest.MonkeyPatch):
     responses = {
         'repos/o/r/issues/7/events?per_page=100': [
             [
@@ -2961,23 +3068,12 @@ def test_the_gh_client_reads_history_and_this_prs_last_push_of_the_head(monkeypa
                 {'event': 'head_ref_force_pushed', 'actor': None, 'created_at': '2026-11-26T12:01:00Z'},
             ]
         ],
-        f'repos/o/r/actions/workflows/ci.yml/runs?head_sha={HEAD}&event=pull_request&per_page=100': [
-            {
-                'workflow_runs': [
-                    {'created_at': '2026-11-26T13:00:00Z', 'pull_requests': [{'number': 8}]},
-                    {'created_at': '2026-11-26T12:05:00Z', 'pull_requests': [{'number': 7}]},
-                    {'created_at': '2026-11-26T12:03:00Z', 'pull_requests': [{'number': 7}]},
-                ]
-            }
-        ],
     }
 
     def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         assert args[:4] == ['gh', 'api', '--paginate', '--slurp']
-        return subprocess.CompletedProcess(args, 0, json.dumps(responses.get(args[-1], [{'workflow_runs': []}])), '')
+        return subprocess.CompletedProcess(args, 0, json.dumps(responses[args[-1]]), '')
 
     monkeypatch.setattr(pr_gates.subprocess, 'run', fake_run)
     client = review_gates.ReviewGhCli('o/r', 7, 'status-token')
     assert [event.event for event in client.issue_events()] == ['labeled', 'head_ref_force_pushed']
-    assert client.pushed_at(HEAD) == datetime(2026, 11, 26, 12, 5, tzinfo=UTC)
-    assert client.pushed_at(OLD_HEAD) is None

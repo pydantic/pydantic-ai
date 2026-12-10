@@ -28,7 +28,13 @@ import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, Tool, ToolReturn
 from pydantic_ai._context_size import mark_context_input_tokens
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, ModelFallback, ToolSearch
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    FileUnderstanding,
+    ModelFallback,
+    ReinjectSystemPrompt,
+    ToolSearch,
+)
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -89,6 +95,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
@@ -148,7 +155,7 @@ from pydantic_ai_harness.compaction._summary import (
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import DelegationTask, is_task_report
-from tests.conftest import legacy_retry_prompt_part, try_import
+from tests.conftest import IsDatetime, legacy_retry_prompt_part, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import SerializedContextDurability
 from tests.harness.conftest import agent_run_names
@@ -214,6 +221,8 @@ def _make_ctx(
         deps: None = None
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
+        # Like a context outside an agent run's event stream, so no compaction events are emitted.
+        _event_stream_buffer: None = None
         # A declared field, like the real `RunContext`: a strategy reached from
         # `before_model_request` sees a context rebuilt for the request's model, and an
         # attribute merely assigned onto the fake would not survive that rebuild.
@@ -814,6 +823,46 @@ class TestSlidingWindowCompaction:
         result = await sw.before_model_request(ctx, rc)
         assert estimate_token_count(result.messages) <= 10
         assert len(result.messages) < 10
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_resumed_run_with_reinjected_system_prompt_excludes_resumed_request(self):
+        """A window that drops messages after the resumed request, with the system prompt replaced on every step.
+
+        `ReinjectSystemPrompt(replace_existing=True)` used to rebuild the resumed request on every step, so a step that
+        also dropped messages after it put it in `new_messages()`:
+        https://github.com/pydantic/pydantic-ai/issues/15205.
+        """
+        calls = 0
+
+        def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id=f'call_{calls}')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model_function),
+            system_prompt='Server prompt',
+            capabilities=[
+                ReinjectSystemPrompt(replace_existing=True),
+                SlidingWindowCompaction(max_messages=4, keep_messages=2),
+            ],
+        )
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'value'
+
+        result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart('Q')])])
+
+        assert result.new_messages() == result.all_messages()[1:]
+        assert result.all_messages()[0].parts == snapshot(
+            [
+                SystemPromptPart(content='Server prompt', timestamp=IsDatetime()),
+                UserPromptPart(content='Q', timestamp=IsDatetime()),
+            ]
+        )
 
 
 class TestFallbackCompaction:
@@ -2945,6 +2994,15 @@ class TestIncrementalSummarization:
         assert '<previous-summary>' in prompt_text
         assert 'Previous context here.' in prompt_text
 
+    async def test_incremental_instruction_is_appended(self):
+        notes = 'Keep the list of open PRs current.'
+        prompts: list[str] = []
+        agent, _ = _recording_agent(_summarizing(prompts, incremental_instruction=notes))
+        await _continue(agent, [f'turn {n}' for n in range(1, 6)])
+        assert len(prompts) == 2
+        assert notes not in prompts[0]
+        assert f'{notes}\n\n<previous-summary>' in prompts[1]
+
     async def test_incremental_no_previous_summary(self):
         """When incremental=True but no prior summary exists, prompt should be plain."""
         comp = SummarizingCompaction(
@@ -3071,7 +3129,9 @@ def _call_args(messages: list[ModelMessage]) -> list[object]:
     return out
 
 
-def _summarizing(prompts: list[str] | None = None, *, receipts: bool = False) -> SummarizingCompaction[None]:
+def _summarizing(
+    prompts: list[str] | None = None, *, receipts: bool = False, incremental_instruction: str | None = None
+) -> SummarizingCompaction[None]:
     """Compact every other run, numbering each summary and recording each summary request."""
     recorded = [] if prompts is None else prompts
 
@@ -3083,7 +3143,13 @@ def _summarizing(prompts: list[str] | None = None, *, receipts: bool = False) ->
         recorded.append(prompt.content)
         return ModelResponse(parts=[TextPart(f'Summary {len(recorded)}.')])
 
-    return SummarizingCompaction(model=FunctionModel(summarize), max_messages=4, keep_messages=1, receipts=receipts)
+    return SummarizingCompaction(
+        model=FunctionModel(summarize),
+        max_messages=4,
+        keep_messages=1,
+        receipts=receipts,
+        incremental_instruction=incremental_instruction,
+    )
 
 
 def _recording_agent(
@@ -4730,7 +4796,7 @@ class TestCompactionSpan:
         assert len(spans) == 1
         attrs = spans[0]['attributes']
         assert attrs['gen_ai.conversation.compacted'] is True
-        assert attrs['compaction.strategy'] == 'SlidingWindowCompaction'
+        assert attrs['compaction.strategy'] == 'sliding_window'
         assert attrs['compaction.messages_before'] > attrs['compaction.messages_after']
         assert attrs['compaction.tokens_before'] > attrs['compaction.tokens_after']
 
@@ -4761,7 +4827,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'SummarizingCompaction'
+        assert spans[0]['attributes']['compaction.strategy'] == 'summarizing'
 
     @pytest.mark.usefixtures('instrument_all_agents')
     async def test_summarizer_run_is_named_after_the_capability(self, capfire: CaptureLogfire) -> None:
@@ -4785,7 +4851,7 @@ class TestCompactionSpan:
         await comp.before_model_request(_make_ctx_with_tracer(oversized), _make_request_context(oversized))
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'ClampOversizedMessages'
+        assert spans[0]['attributes']['compaction.strategy'] == 'clamp_oversized_messages'
 
     async def test_clamp_emits_span_for_oversized_tool_call_args(self, capfire: CaptureLogfire) -> None:
         comp = ClampOversizedMessages(max_part_chars=4, keep_head_chars=1, keep_tail_chars=1, clamp_tool_call_args=True)
@@ -4796,7 +4862,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'ClampOversizedMessages'
+        assert spans[0]['attributes']['compaction.strategy'] == 'clamp_oversized_messages'
 
     async def test_clamp_no_span_for_non_oversized_or_skipped_parts(self, capfire: CaptureLogfire) -> None:
 
@@ -4832,7 +4898,7 @@ class TestCompactionSpan:
         spans = _compact_spans(capfire)
         # The orchestrator drives each tier's `compact` directly, so only one span is emitted.
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'TieredCompaction'
+        assert spans[0]['attributes']['compaction.strategy'] == 'tiered'
 
     async def test_tiered_reports_a_target_its_tiers_cannot_reach(
         self, capfire: CaptureLogfire, caplog: pytest.LogCaptureFixture
@@ -4911,15 +4977,15 @@ class TestCompactionSpan:
         assert result.messages == messages[-1:]
         skipped, tiered = (span['attributes'] for span in _compact_spans(capfire))
         assert {key: value for key, value in skipped.items() if key.startswith(('compaction.', 'error.'))} == {
-            'compaction.strategy': '_FailingTier',
+            'compaction.strategy': 'failing_tier',
             'compaction.skipped': 'tier_failed',
             'error.type': f'pydantic_ai.exceptions.{type(error).__name__}',
             'compaction.messages_before': 5,
             'compaction.tokens_before': 50,
         }
-        assert tiered['compaction.strategy'] == 'TieredCompaction'
+        assert tiered['compaction.strategy'] == 'tiered'
         assert caplog.messages == [
-            f'`TieredCompaction` skipped its `_FailingTier` tier, which raised {type(error).__name__}'
+            f'`TieredCompaction` skipped its `failing_tier` tier, which raised {type(error).__name__}'
         ]
 
     async def test_direct_tiered_compact_logs_an_unreachable_target_without_a_span_scope(
@@ -4960,7 +5026,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'DeduplicateFileReads'
+        assert spans[0]['attributes']['compaction.strategy'] == 'deduplicate_file_reads'
 
     async def test_clear_tool_results_emits_span(self, capfire: CaptureLogfire) -> None:
         # ClearToolResults is otherwise only exercised inside TieredCompaction, which reports the
@@ -4976,7 +5042,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'ClearToolResults'
+        assert spans[0]['attributes']['compaction.strategy'] == 'clear_tool_results'
 
 
 # ---------------------------------------------------------------------------
@@ -5505,7 +5571,7 @@ class TestReceiptSpanEvent:
         receipt_events = [e for e in events if e['name'] == 'compaction.receipt']
         assert len(receipt_events) == 1
         attrs = receipt_events[0]['attributes']
-        assert attrs['compaction.receipt.strategy'] == 'SlidingWindowCompaction'
+        assert attrs['compaction.receipt.strategy'] == 'sliding_window'
         assert attrs['compaction.receipt.by'] == 'the harness'
         assert 'compaction.receipt.handle' not in attrs
 
@@ -5522,7 +5588,7 @@ class TestReceiptSpanEvent:
         messages: list[ModelMessage] = [_user('a' * 40), _assistant('b' * 40), _user('c' * 40), _assistant('d')]
         await tiered.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
 
-        span = next(s for s in _compact_spans(capfire) if s['attributes']['compaction.strategy'] == 'TieredCompaction')
+        span = next(s for s in _compact_spans(capfire) if s['attributes']['compaction.strategy'] == 'tiered')
         assert [event['name'] for event in span['events']].count('compaction.receipt') == 1
 
     async def test_receipt_event_carries_handle(self, capfire: CaptureLogfire) -> None:
@@ -7630,3 +7696,98 @@ def test_estimate_drops_loaded_capability_statements_from_before_a_compaction():
     without = estimate_token_count([ModelRequest(parts=[UserPromptPart('')]), compacted, window_opener])
 
     assert with_loaded == without
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('with_file', [True, False], ids=['file', 'no_file'])
+async def test_sliding_window_keeps_a_resumed_request_file_understanding_rewrote_out_of_new_messages(with_file: bool):
+    """
+    When the resumed request holds a file the model can't read, `FileUnderstanding` replaces it in history with a copy
+    that records the file's description, after the resuming step tracked the request. When `SlidingWindowCompaction`
+    later drops messages after it, `new_messages()` still starts right after the rewritten request, as it does for the
+    same run without the file. Regression test for https://github.com/pydantic/pydantic-ai/issues/15232.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count < 3:
+            return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id=f'call_{call_count}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('A chart.')])
+
+    agent = Agent(
+        FunctionModel(model_function, profile=ModelProfile(supports_image_input=False)),
+        capabilities=[
+            FileUnderstanding(fallback_subagent_model=FunctionModel(describe)),
+            SlidingWindowCompaction(max_messages=4, keep_messages=2),
+        ],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'value'
+
+    content: list[str | BinaryContent] = ['Describe this.']
+    if with_file:
+        content.append(BinaryContent(b'\x89PNG', media_type='image/png'))
+    result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart(content)])])
+
+    # `FileUnderstanding` rewrote the resumed request only when it held the file.
+    assert ('__pydantic_ai__' in (result.all_messages()[0].metadata or {})) == with_file
+    assert result.new_messages() == result.all_messages()[1:]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_sliding_window_keeps_older_messages_out_of_new_messages_when_it_relocates_a_pinned_part():
+    """
+    When the resumed request holds a pinned part, `SlidingWindowCompaction` drops that request after a tool call and
+    gathers the pinned part into a request of its own ahead of the retained first user request. That request isn't the
+    resumed request rewritten, so `new_messages()` doesn't start after it: the older request, and the system prompt it
+    carries, stay out.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count < 3:
+            return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id=f'call_{call_count}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_function), capabilities=[SlidingWindowCompaction(max_messages=4, keep_messages=2)]
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'value'
+
+    result = await agent.run(
+        message_history=[
+            ModelRequest(parts=[SystemPromptPart('Older system prompt'), UserPromptPart('first')]),
+            ModelResponse(parts=[TextPart('answer')]),
+            ModelRequest(parts=[pin('remember this')]),
+        ]
+    )
+
+    assert not any(
+        isinstance(part, SystemPromptPart)
+        for message in result.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
+    assert [type(message).__name__ for message in result.new_messages()] == [
+        'ModelResponse',
+        'ModelRequest',
+        'ModelResponse',
+    ]

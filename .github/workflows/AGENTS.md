@@ -339,12 +339,17 @@ merge.
 
 Git runs on contributor-controlled objects only in the `merge-group-verify` job, which has no environment, no
 secret and only read permissions. It fetches objects into a bare repository with no checkout, takes no hooks, config,
-merge driver or attributes from fetched content, and passes git no token. It outputs, for each carried pull request
-that changes a protected path, the revisions it merged and the merged protected files. `review-statuses` runs no git
-on those objects. It decides which carried pull requests need a merge from its own read of their files, recomputes the
-base, head and merge base through the API, and uses the job's output only when all three match. A missing entry, a
-mismatch, a merge that conflicts or fails, or a verification job that failed or was skipped fails the gate for a pull
-request that needs a merge, and only for it.
+merge driver or attributes from fetched content, and passes git no token. It writes, for each carried pull request
+that changes a protected path, the revisions it merged and the merged protected files to a JSON file. The file goes to
+`review-statuses` as an artifact, because it outgrows the 128 KB Linux allows one environment variable. The job's only
+output is the artifact's id, and `review-statuses` downloads that artifact of its own run and no other. The artifact
+service can list a finished upload late, so after a failed download of a successful verification, the job waits 30 s
+and downloads once more; the last download's outcome counts.
+`review-statuses` runs no git on those objects. It decides which carried pull requests need a merge from its own read
+of their files, recomputes the base, head and merge base through the API, and uses the file's entry only when all three
+match. A missing entry, a mismatch, a merge that conflicts or fails, a verification job that failed or was skipped, a
+download that did not succeed, even one that left a file, or a file that is missing, unreadable or invalid fails the
+gate for a pull request that needs a merge, and only for it.
 
 The gate fails when the queue cannot be read, when no entry matches the group, when the chain does not reach the head
 of `main` or runs through an entry that lacks its pull request or base commit, when a carried pull request cannot be
@@ -375,13 +380,16 @@ The gate and the `prior-findings` job read both attributions; `EARLIER_REVIEW_AT
 `Gate: compliance lock` fails a PR that adds, changes, deletes or renames a file in `LOCKED_PATHS` of
 `.github/scripts/compliance_lock.py`, which lists the module itself, until a maintainer other than its author approves
 its head in a review. The approval counts when GitHub records it on the current head, from a `User` with write access,
-and after GitHub last received that head: after the PR's newest `ci.yml` run on that head and after any force push.
-GitHub records the commit a review approved, so deleting workflow runs can't make an approval of another commit count.
-The time check stays because GitHub can move an earlier review's `commit_id` to the head on a later push. It's the
-newest run, since a branch can leave a commit and later return to it by a fast-forward, which records no force push.
-Both are GitHub's own times; commit dates aren't read. A push after the approval needs a new approval. A fork PR's
-runs aren't linked to it, so the gate fails closed there. The gate runs default-branch code like the others, so a PR
-can't loosen it for itself.
+and after GitHub last received that head: after the newest push of it to the PR's branch in the repository activity
+log, and after any force push. The time check exists because GitHub can move an earlier review's `commit_id` to the
+head on a later push. It's the newest push, since a branch can leave a commit and later return to it by a
+fast-forward, which records no force push. The activity log is GitHub's own record, which deleting workflow runs
+doesn't change; commit dates aren't read. A push after the approval needs a new approval, and a head the log shows
+no push of fails closed. The gate runs default-branch code like the others, so a PR can't loosen it for itself.
+The two people are the PR's author and the approver; who pushed to the branch doesn't count. A maintainer's agents
+open and push PRs as that maintainer, so another maintainer approves those, and a maintainer's approval counts on a PR
+someone else opened even after their agents pushed to it. The verdict itself is `verdict` in `compliance_lock.py`, so
+changing it needs the same approval; `review_gates.py` only reads the reviews, pushes and changed files it needs.
 
 `Gate: review findings dispositioned` applies at every size and counts findings on every head. Each inline
 thread a review bot starts needs a reply from a `User`: the pull request's author or a user with write access.
@@ -406,7 +414,9 @@ reflects them only from the next wake-up.
 
 `pr-review-gates-events.yml` observes PR opens, pushes, reopening, edits, label changes, reviews
 and inline-comment changes with a read-only token, including on forks. GitHub Actions has no
-review-thread trigger, so resolving an optional finding's thread updates the status on the next wake-up. Its completion wakes
+review-thread trigger, so resolving an optional finding's thread updates the status on the next wake-up. A wake-up waits
+15 seconds before it completes, and a newer event on the PR cancels it, so a burst of reviews and replies wakes the gates once.
+Each evaluation spends the repository's `GITHUB_TOKEN` API budget. Its completion wakes
 `PR Review Gates`, which also runs on PR Bots and `PR Review Checks` completion. These
 cover writes by `GITHUB_TOKEN`, which cannot trigger the observer. Do not add a `pull_request_target` trigger to `PR Review Gates`:
 GitHub blocks that event by default in public repositories (#12961). The publisher binds each
@@ -716,9 +726,11 @@ outside this table makes the whole value invalid:
 | Provider | `secret` | Plan the job log names |
 |---|---|---|
 | `opencode-go`, OpenCode Go | `OPENCODE_API_KEY` | `OpenCode Go` |
+| `opencode-go`, a second OpenCode Go subscription | `OPENCODE_API_KEY_2` | `OpenCode Go 2` |
 | `zai-coding-plan`, the GLM Coding Plan | `ZAI_API_KEY` | `the Coding Plan` |
 | `opencode`, OpenCode Zen | `null` | `the OpenCode Zen free tier` |
 | `mistral`, Mistral's API through Mistral's Vibe CLI | `MISTRAL_API_KEY` | `Mistral Vibe` |
+| `mistral`, a second Mistral subscription | `MISTRAL_API_KEY_2` | `Mistral Vibe 2` |
 
 The review step passes each secret by a fixed `secrets.<NAME>` expression, never by `secrets[...]`. The runner hands
 an entry's key only to the provider the table pairs it with. So the variable cannot send a key to another provider,
@@ -743,8 +755,8 @@ the `PR Review Checks` cases included:
 - A Zen run sends Zen the same content a Go run sends Go. Zen offers free models
   for a limited time. Before you add one, check its data retention on
   [Zen's model list](https://opencode.ai/v2/docs/console/models/).
-- A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key the `MISTRAL_API_KEY` secret holds, the
-  Mistral Pro subscription's. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
+- A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key of the Mistral Pro subscription its
+  entry's `secret` names. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
   declares. Mistral bills usage through Vibe to the subscription's Vibe allowance, and the same key's usage through any
   other client, a raw API call or OpenCode included, to its API allowance; see
   [Mistral's billing](https://docs.mistral.ai/admin/billing-usage/subscriptions). A spent API allowance answers 402

@@ -42,7 +42,7 @@ except ImportError as _import_error:
 __all__ = ('ClaudeAgentModel',)
 
 
-_WARNED_ANTHROPIC_SETTINGS = frozenset({'anthropic_metadata'})
+_WARNED_ANTHROPIC_SETTINGS = frozenset({'anthropic_metadata', 'anthropic_service_tier'})
 """The `anthropic_*` settings whose loss changes what the request guarantees, like `extra_headers` and `extra_body`.
 
 Claude Code builds the request itself and drops the other `anthropic_*` settings it doesn't take silently, as tuning
@@ -51,7 +51,7 @@ knobs, apart from those `AnthropicModel` already reports or rejects because the 
 """
 
 
-_IGNORED_ANTHROPIC_SETTINGS = frozenset({'anthropic_service_tier', 'anthropic_cache_diagnostics'})
+_IGNORED_ANTHROPIC_SETTINGS = frozenset({'anthropic_cache_diagnostics'})
 """The tuning `anthropic_*` settings that would add a request field, left out silently like the others."""
 
 
@@ -305,16 +305,16 @@ def _with_tool_image_urls_noted(message: ModelMessage) -> ModelMessage:
 
 
 def _tool_return_noted(part: ToolReturnPart) -> ToolReturnPart:
-    content: object = part.content
-    if isinstance(content, list):
-        return replace(part, content=[_noted(item) for item in cast(list[object], content)])
+    content = part.content
+    if ToolReturnPart._is_item_sequence(content):  # pyright: ignore[reportPrivateUsage]
+        # A list, since a tuple whose files were all noted would become a single value.
+        return replace(part, content=[_noted(item) for item in content])
     return replace(part, content=_noted(content))
 
 
 def _noted(item: object) -> object:
     if isinstance(item, ImageUrl) and not item.force_download:
         return (
-            f'File {item.identifier} ({item.url}) was not sent: '
-            'this model reads an image a tool returns only as data, not by URL.'
+            f'File {item.identifier} was not sent: this model reads an image a tool returns only as data, not by URL.'
         )
     return item

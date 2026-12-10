@@ -300,6 +300,40 @@ async def test_a_call_beside_one_of_ours():
     )
 
 
+async def test_a_result_claude_code_reports_while_the_next_call_is_streaming():
+    """A result Claude Code reports while the API call that made it is still streaming comes after that call's blocks."""
+    model, _ = claude_agent(
+        FakeResponse(
+            [
+                external_tool_use('toolu_1', 'claude_ai_Slack', 'read_thread', {'thread': 'one'}),
+                external_tool_use('toolu_2', 'claude_ai_Slack', 'read_thread', {'thread': 'two'}),
+            ],
+            stop_reason='tool_use',
+            early_results=True,
+        ),
+        FakeResponse([text('Both read.')]),
+    )
+    agent = Agent(model, model_settings=ALL)
+
+    result = await agent.run('Read both threads.')
+
+    assert result.output == 'Both read.'
+    response = result.all_messages()[1]
+    assert isinstance(response, ModelResponse)
+    assert [(part.part_kind, part.tool_call_id) for part in response.parts if not isinstance(part, TextPart)] == (
+        snapshot(
+            [
+                ('builtin-tool-call', 'toolu_1'),
+                ('builtin-tool-call', 'toolu_2'),
+                ('builtin-tool-return', 'toolu_1'),
+                ('builtin-tool-return', 'toolu_2'),
+            ]
+        )
+    )
+    calls = [part for part in response.parts if isinstance(part, NativeToolCallPart)]
+    assert [call.args_as_dict()['tool_args'] for call in calls] == snapshot([{'thread': 'one'}, {'thread': 'two'}])
+
+
 async def test_tool_choice_none_brings_no_servers():
     """A request that allows no tool call can't reach the user's own servers either, nor reuse a process that can."""
     model, fake = claude_agent(FakeResponse([text('One.')]))
