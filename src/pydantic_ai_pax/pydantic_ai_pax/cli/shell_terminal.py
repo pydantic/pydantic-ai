@@ -179,7 +179,7 @@ class PtyRun:
     def _output(self) -> None:
         try:
             data = os.read(self.leader, 65536)
-        except BlockingIOError:  # pragma: no cover -- a spurious wakeup.
+        except BlockingIOError:  # pragma: lax no cover -- a spurious wakeup.
             return
         except OSError:  # pragma: lax no cover -- Linux reports the other end's last close as an error.
             data = b''
