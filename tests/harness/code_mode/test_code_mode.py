@@ -13,7 +13,7 @@ import re
 import sys
 import threading
 import warnings as _warnings
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import replace as dc_replace
 from datetime import datetime
@@ -1347,7 +1347,7 @@ class TestCodeMode:
         portals: list[BlockingPortal] = []
 
         @contextmanager
-        def recording_portal() -> Iterator[BlockingPortal]:
+        def recording_portal() -> Generator[BlockingPortal]:
             with start_blocking_portal() as portal:
                 portals.append(portal)
                 yield portal
