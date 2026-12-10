@@ -23,6 +23,7 @@ import pytest
 from griffe import Docstring
 from opentelemetry.baggage import set_baggage
 from opentelemetry.context import attach, detach
+from opentelemetry.util.types import AttributeValue
 from pydantic import (
     AfterValidator,
     AliasChoices,
@@ -2352,7 +2353,9 @@ def _approval_test_agent(
     return agent
 
 
-def _decision_events(exporter: 'InMemorySpanExporter', operation_name: str) -> list[tuple[str, dict[str, Any]]]:
+def _decision_events(
+    exporter: 'InMemorySpanExporter', operation_name: str
+) -> list[tuple[str, dict[str, AttributeValue]]]:
     """The approval decision events on spans of one `gen_ai.operation.name`: `(span name, event attributes)`.
 
     Approvals are recorded on `execute_tool` spans. A denied call gets no span of its own, so the batch
