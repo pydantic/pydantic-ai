@@ -54,6 +54,7 @@ from pydantic_ai_pax.runtime.permissions import UNANSWERED, approval_handler
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_speculative_mode import streamed
 
 COMMAND = 'rm -rf doomed'
@@ -132,8 +133,8 @@ def _mixed_batch_agent(reads: list[str], ran: list[str], seen_returns: list[Mapp
             return ModelResponse(parts=[TextPart(f'read={returns.get("read_file")} cmd={returns["run_command"]}')])
         return ModelResponse(
             parts=[
-                ToolCallPart('read_file', {'path': 'notes.txt'}),
-                ToolCallPart('run_command', {'command': COMMAND}),
+                ToolCallPart('read_file', {'path': 'notes.txt'}, tool_call_id='read-1'),
+                ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='cmd-1'),
             ]
         )
 
@@ -236,14 +237,16 @@ async def test_resume_after_crash_reasks_pending_approval(tmp_path: Path, approv
     if approved:
         assert ran == [COMMAND]
         assert f'Tool said: ran {COMMAND}' in output.getvalue()
+        # The answered checkpoint is gone once the resumed run completes, so a later restart cannot re-ask.
+        assert await resumed.session.pending_deferred_store.get(conversation_id) is None
     else:
         assert ran == []
         assert 'denied' in output.getvalue().lower()
         assert 'too risky' in output.getvalue()
 
 
-async def test_resume_mixed_batch_reasks_pending_approval_and_completes(tmp_path: Path) -> None:
-    """Mixed batch: resuming via `agent.run(None)` re-asks the gated command and delivers both returns."""
+async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path: Path) -> None:
+    """Mixed batch: no checkpoint is saved, so resume loads the interrupted turn without re-executing the sibling."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     reads: list[str] = []
@@ -262,21 +265,20 @@ async def test_resume_mixed_batch_reasks_pending_approval_and_completes(tmp_path
         asked_after.append(held)
         return PermissionDecision(approved=True)
 
-    resumed, output = _shell(
+    resumed, _output = _shell(
         workspace,
         tmp_path / 'after',
         _mixed_batch_agent(reads, ran, seen_returns),
         plugins=(approval_handler(approve),),
     )
-    resumed.send_input(f'/resume {conversation_id}')
-    resumed.send_input('/exit')
-    assert await resumed.run() == 'exit'
-    await resumed.close('exit')
-
-    assert [req.subject for req in asked_after] == [COMMAND]
-    assert ran == [COMMAND]
-    assert seen_returns == [{'read_file': 'contents of notes.txt', 'run_command': f'ran {COMMAND}'}]
-    assert f'read=contents of notes.txt cmd=ran {COMMAND}' in output.getvalue()
+    await resumed.sessions.resume(conversation_id)
+    # No checkpoint for a mixed batch: the already-run sibling must not be replayed on resume.
+    assert await resumed.session.pending_deferred_store.get(conversation_id) is None
+    assert resumed.session.pending_deferred is None
+    assert resumed.session.messages[-1].state == 'interrupted'
+    assert reads == ['notes.txt']
+    assert ran == []
+    assert asked_after == []
 
 
 async def test_startup_resume_reasks_pending_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -667,7 +669,12 @@ async def test_resume_preserves_tool_return_content(tmp_path: Path) -> None:
                 if isinstance(p, UserPromptPart) and p.content != 'clean up'
             )
             return ModelResponse(parts=[TextPart('done')])
-        return ModelResponse(parts=[ToolCallPart('rich_read', {}), ToolCallPart('run_command', {'command': COMMAND})])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('rich_read', {}, tool_call_id='rich-1'),
+                ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='cmd-1'),
+            ]
+        )
 
     def rich_read() -> ToolReturn[str]:
         return ToolReturn(return_value='ok', content='extra attachment note')
@@ -687,17 +694,17 @@ async def test_resume_preserves_tool_return_content(tmp_path: Path) -> None:
         ],
     )
     rich_cid = await _crash_while_waiting_approval(workspace, tmp_path / 'rb', tmp_path / 'ra', rich_agent)
-
-    async def approve_once(held: PermissionRequest) -> PermissionDecision:
-        return PermissionDecision(approved=True)
-
-    rich_resumed, _ = _shell(workspace, tmp_path / 'ra', rich_agent, plugins=(approval_handler(approve_once),))
-    rich_resumed.send_input(f'/resume {rich_cid}')
-    rich_resumed.send_input('/exit')
-    assert await rich_resumed.run() == 'exit'
-    await rich_resumed.close('exit')
-    assert ran_rich == [COMMAND]
-    assert content_seen == ['extra attachment note']
+    # The rich read completed before the pause in the same batch, so no checkpoint is saved and resume
+    # falls back to the interrupted turn: the approval is never re-asked and nothing re-executes.
+    # (The `content` delivery itself is covered by core's deferred-results tests.)
+    probe, _ = _shell(workspace, tmp_path / 'ra', rich_agent)
+    await probe.sessions.resume(rich_cid)
+    assert probe.session.pending_deferred is None
+    assert await probe.session.pending_deferred_store.get(rich_cid) is None
+    assert probe.session.messages[-1].state == 'interrupted'
+    await probe.close('exit')
+    assert ran_rich == []
+    assert content_seen == []
 
 
 async def test_private_deferred_call_reasks_and_completes_on_resume(tmp_path: Path) -> None:
@@ -748,13 +755,17 @@ async def test_private_deferred_call_reasks_and_completes_on_resume(tmp_path: Pa
         return PermissionDecision(approved=True)
 
     resumed, _ = _shell(workspace, tmp_path / 'priv_after', make_agent(), plugins=(approval_handler(approve),))
-    resumed.send_input(f'/resume {conversation_id}')
-    resumed.send_input('/exit')
-    assert await resumed.run() == 'exit'
+    await resumed.sessions.resume(conversation_id)
+    # The config read completed before the pause in the same batch with a private sibling, so no
+    # checkpoint is saved: resume falls back interrupted, the private call is never re-asked, and
+    # nothing re-executes.
+    assert resumed.session.pending_deferred is None
+    assert await resumed.session.pending_deferred_store.get(conversation_id) is None
+    assert resumed.session.messages[-1].state == 'interrupted'
     await resumed.close('exit')
-
-    assert ran == [COMMAND]
-    assert seen_returns == {'read_config': 'cfg-ok', 'run_command': f'ran {COMMAND}'}
+    assert reads == ['read']
+    assert ran == []
+    assert seen_returns == {}
 
 
 async def test_resumed_question_runs_native_token_answerer_inside_real_run(tmp_path: Path) -> None:
@@ -959,3 +970,72 @@ async def test_cancelled_resume_before_deferred_event_keeps_pending_checkpoint(t
     assert [req.subject for req in asked] == [COMMAND]
     assert ran == [COMMAND]
     assert f'Tool said: ran {COMMAND}' in output.getvalue()
+
+
+async def test_cancel_after_tool_executes_clears_checkpoint_via_deferred_results(tmp_path: Path) -> None:
+    """Cancelling after the tool ran but before completion clears the row via `DeferredToolResultsEvent` alone."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    executed = anyio.Event()
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if returned:
+            return ModelResponse(parts=[TextPart(f'Tool said: {returned[0].content}')])
+        return ModelResponse(parts=[ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='cmd-1')])
+
+    async def run_command(command: str) -> str:
+        ran.append(command)
+        executed.set()
+        await anyio.sleep_forever()
+        return f'ran {command}'  # pragma: no cover
+
+    tool = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
+    blocking_agent = Agent(streamed(respond), deps_type=type(None), tools=[tool])
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'cancel_before', tmp_path / 'cancel_after', blocking_agent
+    )
+    assert ran == []
+
+    asked: list[PermissionRequest] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        asked.append(held)
+        return PermissionDecision(approved=True)
+
+    cancelling, _ = _shell(
+        workspace,
+        tmp_path / 'cancel_after',
+        blocking_agent,
+        plugins=(approval_handler(approve),),
+    )
+    await cancelling.sessions.resume(conversation_id)
+    assert cancelling.session.pending_deferred is not None
+    assert await cancelling.session.pending_deferred_store.get(conversation_id) is not None
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(cancelling.run)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await executed.wait()
+        cancelling.interrupts.cancel(exit_on_repeat=False)
+        cancelling.send_input('/exit')
+    await cancelling.close('exit')
+
+    assert [req.subject for req in asked] == [COMMAND]
+    assert ran == [COMMAND]
+    # Only the `DeferredToolResultsEvent` handler clears the row here: the run never completed.
+    assert await cancelling.session.pending_deferred_store.get(conversation_id) is None
+
+    asked_again: list[PermissionRequest] = []
+
+    async def approve_again(held: PermissionRequest) -> PermissionDecision:
+        asked_again.append(held)
+        return PermissionDecision(approved=True)
+
+    restarted, _ = _shell(
+        workspace, tmp_path / 'cancel_after', blocking_agent, plugins=(approval_handler(approve_again),)
+    )
+    await restarted.sessions.resume(conversation_id)
+    assert restarted.session.pending_deferred is None
+    assert asked_again == []
+    assert ran == [COMMAND]

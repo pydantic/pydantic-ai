@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import sqlite3
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
@@ -21,17 +20,16 @@ from pathlib import Path
 from typing import Any
 
 from anyio.to_thread import run_sync
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import TypeAdapter
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
-from pydantic_ai_pax.runtime.auxiliary_usage import is_lock_error
+from pydantic_ai_pax.runtime.auxiliary_usage import SessionsDb, is_lock_error
 from pydantic_ai_pax.runtime.permissions import UNANSWERED
 
 _REQUESTS_ADAPTER = TypeAdapter(DeferredToolRequests)
-_MESSAGES_ADAPTER = TypeAdapter(list[ModelMessage], config=ConfigDict(ser_json_bytes='base64'))
 _UNANSWERED_CALL = 'No one could be asked to answer this call here.'
 
 
@@ -41,17 +39,6 @@ def _dump_json(adapter: TypeAdapter[Any], value: object) -> str:
         return adapter.dump_json(value).decode()
     except PydanticSerializationError:
         return json.dumps(adapter.dump_python(value, mode='json'))
-
-
-def _ensure_private_file(path: Path) -> None:
-    """Create `path` and its parent directories with owner-only `0o600` permissions when it does not yet exist."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        pass
-    else:
-        os.close(descriptor)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -96,31 +83,11 @@ class PendingDeferredStore:
 
     @contextmanager
     def _connection(self, *, create: bool) -> Generator[sqlite3.Connection | None]:
-        if not create and not self.database.exists():
-            yield None
-            return
-        if create:
-            _ensure_private_file(self.database)
-        conn = sqlite3.connect(self.database, timeout=10)
-        try:
-            if create:
-                conn.execute('PRAGMA journal_mode=WAL')
-                conn.execute(
-                    'CREATE TABLE IF NOT EXISTS pending_deferred ('
-                    'conversation_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, '
-                    'requests_json TEXT NOT NULL, messages_json TEXT NOT NULL)'
-                )
-            with conn:
-                yield conn
-        finally:
-            conn.close()
-
-    @staticmethod
-    def _has_table(conn: sqlite3.Connection) -> bool:
-        return (
-            conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_deferred'").fetchone()
-            is not None
-        )
+        with SessionsDb(self.database, create=create).connection(
+            'CREATE TABLE IF NOT EXISTS pending_deferred (conversation_id TEXT PRIMARY KEY, '
+            'run_id TEXT NOT NULL, requests_json TEXT NOT NULL, messages_json TEXT NOT NULL)'
+        ) as conn:
+            yield conn
 
     async def save(
         self,
@@ -132,7 +99,7 @@ class PendingDeferredStore:
     ) -> None:
         """Record `requests` and pause-time `messages` for `conversation_id`, replacing any earlier row."""
         requests_json = await run_sync(_dump_json, _REQUESTS_ADAPTER, requests)
-        messages_json = await run_sync(_dump_json, _MESSAGES_ADAPTER, list(messages))
+        messages_json = await run_sync(_dump_json, ModelMessagesTypeAdapter, list(messages))
         await run_sync(self._save, conversation_id, run_id, requests_json, messages_json)
 
     def _save(self, conversation_id: str, run_id: str, requests_json: str, messages_json: str) -> None:
@@ -161,7 +128,7 @@ class PendingDeferredStore:
 
     def _get(self, conversation_id: str) -> tuple[str, str, str] | None:
         with self._connection(create=False) as conn:
-            if conn is None or not self._has_table(conn):
+            if conn is None or not SessionsDb.has_table(conn, 'pending_deferred'):
                 return None
             row = conn.execute(
                 'SELECT run_id, requests_json, messages_json FROM pending_deferred WHERE conversation_id = ?',
@@ -178,7 +145,7 @@ class PendingDeferredStore:
     def _delete(self, conversation_id: str) -> None:
         try:
             with self._connection(create=False) as conn:
-                if conn is None or not self._has_table(conn):
+                if conn is None or not SessionsDb.has_table(conn, 'pending_deferred'):
                     return
                 conn.execute('DELETE FROM pending_deferred WHERE conversation_id = ?', (conversation_id,))
         except sqlite3.OperationalError as exc:

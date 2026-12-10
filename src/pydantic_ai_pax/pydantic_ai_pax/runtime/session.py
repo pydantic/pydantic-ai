@@ -45,6 +45,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ToolCallPart,
     UserContent,
     UserPromptPart,
 )
@@ -2292,8 +2293,18 @@ class Session(Generic[DepsT, OutputT]):
         """Checkpoint pending deferred requests at `DeferredToolRequestsEvent` and clear them once answered."""
         assert self.pending_deferred_store is not None
         if isinstance(event, DeferredToolRequestsEvent) and ctx.run_id is not None:
-            await self.pending_deferred_store.save(
-                self.summary.id, run_id=ctx.run_id, requests=event.requests, messages=ctx.messages
-            )
+            # Checkpoint only when every call in the paused response is itself pending: a sibling that
+            # already ran has no saved return yet, so resuming would silently re-execute it. Mixed
+            # batches keep the interrupted-history fallback (no automatic tool replay).
+            paused = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
+            pending_ids = {c.tool_call_id for c in (*event.requests.approvals, *event.requests.calls)}
+            if paused is not None and all(
+                isinstance(part, ToolCallPart) and part.tool_call_id in pending_ids
+                for part in paused.parts
+                if isinstance(part, ToolCallPart)
+            ):
+                await self.pending_deferred_store.save(
+                    self.summary.id, run_id=ctx.run_id, requests=event.requests, messages=ctx.messages
+                )
         elif isinstance(event, DeferredToolResultsEvent):
             await self.pending_deferred_store.delete(self.summary.id)
