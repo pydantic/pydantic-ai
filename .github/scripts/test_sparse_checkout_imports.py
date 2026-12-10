@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -35,9 +36,8 @@ def _optional(tree: ast.Module) -> set[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Try):
             for handler in node.handlers:
-                if 'ImportError' in ast.unparse(handler.type or ast.Name('')) or 'ModuleNotFoundError' in ast.unparse(
-                    handler.type or ast.Name('')
-                ):
+                caught = ast.unparse(handler.type) if handler.type else ''
+                if 'ImportError' in caught or 'ModuleNotFoundError' in caught:
                     optional |= _modules(node.body) - _modules(handler.body)
     return optional
 
@@ -51,12 +51,14 @@ def local_imports(script: Path) -> set[str]:
 
 def sparse_checkouts() -> list[tuple[str, str, set[str]]]:
     """(workflow, step name, sparse paths) for every checkout step with a sparse list."""
-    found = []
+    found: list[tuple[str, str, set[str]]] = []
     for wf in WORKFLOWS:
-        doc = yaml.safe_load(wf.read_text()) or {}
-        for job_id, job in (doc.get('jobs') or {}).items():
-            for step in (job or {}).get('steps') or []:
-                sparse = ((step or {}).get('with') or {}).get('sparse-checkout')
+        doc = cast(dict[str, Any], yaml.safe_load(wf.read_text(encoding='utf-8')) or {})
+        jobs = cast(dict[str, dict[str, Any] | None], doc.get('jobs') or {})
+        for job_id, job in jobs.items():
+            steps = cast(list[dict[str, Any] | None], (job or {}).get('steps') or [])
+            for step in (s for s in steps if s):
+                sparse = cast(dict[str, Any], step.get('with') or {}).get('sparse-checkout')
                 if 'actions/checkout' in str(step.get('uses', '')) and sparse:
                     paths = {p.strip() for p in str(sparse).splitlines() if p.strip()}
                     found.append((wf.name, f'{job_id}: {step.get("name", "checkout")}', paths))
