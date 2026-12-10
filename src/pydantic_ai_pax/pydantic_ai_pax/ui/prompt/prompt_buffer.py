@@ -256,6 +256,7 @@ class PromptBuffer:
         elif key == 'ctrl-r':
             # Each search is its own undo step, even when it picks the same entry as the last.
             self._group = None
+            self.anchor = None
             self.search_original, self.search = self.text, ''
         elif key in (*_MOVES, 'ctrl-home', 'ctrl-end'):
             self._navigate(key)
