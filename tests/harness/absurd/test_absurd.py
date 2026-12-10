@@ -44,6 +44,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponseOrigin,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
@@ -57,10 +58,11 @@ from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolse
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.absurd import AbsurdDurability
 from pydantic_ai_harness.absurd._operation_backend import (
+    _CONTROL_FLOW_KINDS,  # pyright: ignore[reportPrivateUsage]
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
     _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
 )
-from tests.harness._rate_limited_model import rate_limited_once
+from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 
 from .._background_job import BackgroundJobModel
 from ._task import checkpoints, reenter_running_task, running_task_context, wake_sleeping_task
@@ -629,31 +631,48 @@ class TestToolResults:
     def test_every_core_result_kind_is_classified(self) -> None:
         # A result kind core adds must be sorted into checkpointed or not before it can reach a task.
         kinds = set(TypeAdapter(CallToolResult).json_schema()['discriminator']['mapping'])
-        assert kinds == _RAW_RESULT_KINDS | _UNCHECKPOINTED_KINDS
+        assert kinds == _RAW_RESULT_KINDS | _CONTROL_FLOW_KINDS | _UNCHECKPOINTED_KINDS
 
-    async def test_model_retry_is_not_checkpointed_and_the_tool_reruns_on_replay(self, absurd: AsyncAbsurd) -> None:
+    async def test_model_retry_is_checkpointed_and_the_tool_does_not_rerun_on_replay(self, absurd: AsyncAbsurd) -> None:
         model_calls = {'calls': 0}
         tool_calls = {'calls': 0}
         toolset = FunctionToolset(id='tools')
 
         @toolset.tool_plain
         def flaky() -> str:
-            tool_calls['calls'] += 1
-            raise ModelRetry('nope, try again')
+            tool_calls['calls'] += 1  # the side effect, before asking for a retry
+            if tool_calls['calls'] == 1:
+                raise ModelRetry('nope, try again')
+            # Only a replay that runs the recorded call again reaches the line below.
+            return 'fine'  # pragma: no cover
 
         model = _tool_calling_model(ToolCallPart('flaky'), counter=model_calls)
         agent = Agent(model, name='retry', toolsets=[toolset], capabilities=[AbsurdDurability()])
 
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
-        # The `ModelRetry` propagates out of the step, so nothing is stored.
-        assert list(await checkpoints(absurd, ctx.task_id)) == ['retry__model.request', 'retry__model.request#2']
+        assert list(await checkpoints(absurd, ctx.task_id)) == [
+            'retry__model.request',
+            'retry__function_toolset__tools.call_tool:flaky',
+            'retry__model.request#2',
+        ]
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('go')
 
-        # Both model responses come from their checkpoints; only the tool runs again.
+        # Every step, including the retried tool call, is served from its checkpoint.
+        def returned(messages: list[ModelMessage]) -> list[tuple[str, object, str]]:
+            return [
+                (p.tool_name, p.content, p.outcome) for m in messages for p in m.parts if isinstance(p, ToolReturnPart)
+            ]
+
         assert first.output == second.output == 'done'
-        assert model_calls['calls'] == tool_calls['calls'] == 2
+        assert (
+            returned(second.all_messages())
+            == returned(first.all_messages())
+            == [('flaky', 'nope, try again', 'retried')]
+        )
+        assert tool_calls['calls'] == 1
+        assert model_calls['calls'] == 2
 
     async def test_tool_return_with_non_user_content_is_not_checkpointed_and_the_tool_reruns_on_replay(
         self, absurd: AsyncAbsurd
@@ -750,8 +769,9 @@ class TestToolResults:
                     'result': {'kind': 'tool-return', 'return_value': 'x', 'content': 'y'},
                 }
             },
+            {'__pydantic_ai_harness_absurd_control_flow__': {'kind': 'model_retry', 'message': 'try again'}},
         ],
-        ids=['tool-return-kind', 'reserved-key', 'envelope-shaped'],
+        ids=['tool-return-kind', 'reserved-key', 'envelope-shaped', 'control-flow-shaped'],
     )
     async def test_raw_dict_that_looks_encoded_round_trips(self, absurd: AsyncAbsurd, value: dict[str, object]) -> None:
         calls = {'calls': 0}
@@ -1249,6 +1269,56 @@ class TestRetryAfter:
             'unlimited__model.request.retry_after#2',
             'unlimited__model.request#3',
         ]
+
+
+class TestExecutionAttempt:
+    """A model request streamed again reports a higher `execution_attempt`.
+
+    These run against real Absurd tasks. There is no provider traffic to record: a `FunctionModel` fails its stream
+    on purpose, the one thing that makes the engine run the request again.
+    """
+
+    @staticmethod
+    def _agent(model: FunctionModel, origins: list[ModelResponseOrigin | None]) -> Agent[None, str]:
+        async def handler(run_ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                if isinstance(event, PartStartEvent):
+                    origins.append(event.origin)
+
+        return Agent(
+            model, name='attempts', deps_type=type(None), capabilities=[AbsurdDurability(event_stream_handler=handler)]
+        )
+
+    @staticmethod
+    def _assert_later_execution(origins: list[ModelResponseOrigin | None]) -> None:
+        first, second = origins
+        assert first is not None and second is not None
+        assert (first.execution_attempt, second.execution_attempt) == (1, 2)
+        assert first.response_id == second.response_id
+        assert second.supersedes(first)
+
+    async def test_retried_task_streams_a_later_execution(self, absurd: AsyncAbsurd) -> None:
+        origins: list[ModelResponseOrigin | None] = []
+        agent = self._agent(streaming_then_failing_once(RuntimeError('connection lost')), origins)
+
+        async with running_task_context(absurd, 'attempts') as ctx:
+            with pytest.raises(RuntimeError, match='connection lost'):
+                await agent.run('hi')
+        async with reenter_running_task(absurd, ctx.task_id):
+            assert (await agent.run('hi')).output == 'Hello'
+
+        self._assert_later_execution(origins)
+
+    async def test_retry_after_wait_streams_a_later_execution(self, absurd: AsyncAbsurd) -> None:
+        origins: list[ModelResponseOrigin | None] = []
+        error = ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='fn', retry_after=0.0)
+        agent = self._agent(streaming_then_failing_once(error), origins)
+
+        # A wait that has already passed, so the sleep doesn't suspend the task.
+        async with running_task_context(absurd, 'attempts'):
+            assert (await agent.run('hi')).output == 'Hello'
+
+        self._assert_later_execution(origins)
 
 
 @pytest.mark.parametrize('mode', ['sequential', 'parallel_ordered_events'])
