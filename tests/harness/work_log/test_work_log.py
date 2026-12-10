@@ -1476,6 +1476,8 @@ class TestWorkLogStores:
         with pytest.raises(PermissionError, match='not owned by the current user'):
             await WorkspaceWorkLogStore().append(Workspace(LocalWorkspaceBackend(tmp_path)), 'log', _record('k1'))
         assert list((tmp_path / '.pydantic-ai-harness' / 'work-log').iterdir()) == []
+        with pytest.raises(PermissionError, match='not owned by the current user'):
+            await WorkspaceWorkLogStore().read(Workspace(LocalWorkspaceBackend(tmp_path)), 'log')
 
     async def test_workspace_store_names_entries_by_seq_and_key(self, tmp_path: Path) -> None:
         store = WorkspaceWorkLogStore()
