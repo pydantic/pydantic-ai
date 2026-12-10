@@ -7,8 +7,10 @@ import functools
 import inspect
 import linecache
 import math
+import os
 import re
 import sys
+import tempfile
 import textwrap
 import time
 import uuid
@@ -33,6 +35,7 @@ from dataclasses import MISSING, dataclass, fields, is_dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from functools import partial
+from pathlib import Path
 from types import FrameType, GenericAlias
 from typing import (
     TYPE_CHECKING,
@@ -45,11 +48,11 @@ from typing import (
     get_origin,
     overload,
 )
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import anyio
 from anyio.to_thread import run_sync
-from pydantic import BaseModel, JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, SecretStr, TypeAdapter
 from pydantic._internal import _decorators, _typing_extra
 from pydantic.json_schema import JsonSchemaValue
 from typing_extensions import ParamSpec, TypeIs, TypeVar, is_typeddict
@@ -358,6 +361,21 @@ async def cancel_and_drain(*tasks: asyncio.Task[Any], msg: object = None) -> Non
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@asynccontextmanager
+async def acquire_shielded(lock: anyio.Lock) -> AsyncGenerator[None]:
+    """Hold `lock` for the block, shielding only the acquire from `anyio` cancellation.
+
+    A cancelled scope can't stop an exit before it releases its entry, but it still cuts an `await` in the block
+    that doesn't shield itself.
+    """
+    with anyio.CancelScope(shield=True):
+        await lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def in_cancelled_anyio_scope() -> bool:
     """Whether the current task is inside a cancelled `anyio` cancel scope that no shield stops."""
     # `anyio` reports a cancelled enclosing scope as a deadline of minus infinity.
@@ -561,8 +579,13 @@ async def _cleanup_temporal_group(
         # interrupting the source's shielded cleanup. The drain discards the pull's outcome, so read it back to
         # keep propagating a source failure.
         await cancel_and_drain(task, msg='Cancelling group_by_temporal pending task')
-        with suppress(asyncio.CancelledError, StopAsyncIteration):
+        # Not `contextlib.suppress`: on Python 3.12+ it splits an exception group, turning a subclass such as
+        # `FallbackExceptionGroup` into a plain `ExceptionGroup`. This `except` never matches a group,
+        # so one propagates whole.
+        try:
             task.result()
+        except (asyncio.CancelledError, StopAsyncIteration):
+            pass
     aclose = getattr(aiterator, 'aclose', None)
     if aclose is not None:  # pragma: no branch
         await aclose()
@@ -710,8 +733,28 @@ def sync_anext(iterator: Iterator[T]) -> T:
         raise StopAsyncIteration() from e
 
 
+_now_utc_clock: ContextVar[Callable[[], datetime] | None] = ContextVar('pydantic_ai.now_utc_clock', default=None)
+"""A replay-safe clock a durable execution engine installs for `now_utc`, or `None` for the system clock."""
+
+
 def now_utc() -> datetime:
+    if (clock := _now_utc_clock.get()) is not None:
+        return clock()
     return datetime.now(tz=UTC)
+
+
+@contextmanager
+def override_now_utc(clock: Callable[[], datetime]) -> Generator[None]:
+    """Make `now_utc` read `clock` in this context, so a durable engine's replays stamp the same times.
+
+    Durable execution engines whose replay checks what a durable unit is called with install their
+    deterministic clock with this, the way Temporal's workflow sandbox makes `datetime.now` replay-safe.
+    """
+    token = _now_utc_clock.set(clock)
+    try:
+        yield
+    finally:
+        _now_utc_clock.reset(token)
 
 
 def fill_run_metadata(message: _messages.ModelMessage, *, run_id: str | None, conversation_id: str | None) -> None:
@@ -919,6 +962,17 @@ def dataclasses_no_defaults_repr(self: Any) -> str:
 
     kv_pairs = (f'{f.name}={getattr(self, f.name)!r}' for f in fields(self) if include_field(f))
     return f'{self.__class__.__qualname__}({", ".join(kv_pairs)})'
+
+
+def dataclass_setstate(self: Any, state: dict[str, Any]) -> None:
+    """Unpickle a dataclass, filling `default_factory` fields missing from `state`, as in a pickle from before they existed.
+
+    A field with a plain `default` needs nothing: the class attribute stands in for it.
+    """
+    self.__dict__.update(state)
+    for f in fields(self):
+        if f.name not in self.__dict__ and f.default_factory is not MISSING:
+            self.__dict__[f.name] = f.default_factory()
 
 
 def own_annotations(cls: type) -> dict[str, Any]:
@@ -1295,6 +1349,19 @@ def is_str_dict(obj: Any) -> TypeGuard[dict[str, Any]]:
     return isinstance(obj, dict)
 
 
+@overload
+def secret_value(value: str | SecretStr) -> str: ...
+
+
+@overload
+def secret_value(value: str | SecretStr | None) -> str | None: ...
+
+
+def secret_value(value: str | SecretStr | None) -> str | None:
+    """The plain value of a secret, such as an API key, that may be wrapped in a `SecretStr`."""
+    return value.get_secret_value() if isinstance(value, SecretStr) else value
+
+
 def is_str_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
     """Whether a value is a mapping whose keys are all strings."""
     if not isinstance(value, Mapping):
@@ -1314,6 +1381,57 @@ def is_google_files_api_url(url: str) -> bool:
     suffixes without a path separator also match.
     """
     return url.startswith('https://generativelanguage.googleapis.com/v1beta/files')
+
+
+_MAX_HOST_LENGTH = 253
+"""The longest a DNS name can be; `is_provider_file_url` matches a URL whose host is longer."""
+
+_PROVIDER_FILE_HOSTS = ('generativelanguage.googleapis.com', 'storage.googleapis.com')
+"""Hosts whose `http(s)` URLs name files that Google, rather than a public fetch, resolves with the application's
+credentials: the Gemini Files API and Cloud Storage."""
+
+
+def is_provider_file_url(url: str) -> bool:
+    """Whether some model may send `url` for its provider to resolve with the application's credentials.
+
+    `sanitize_messages` doesn't know which model will see a client-submitted file URL, so this is the union of the file
+    references every model passes on for its provider to resolve rather than downloading or having fetched publicly.
+    Keep it in step with those models:
+
+    - `GoogleModel` on the Gemini API sends the Files API URLs `is_google_files_api_url` matches as `file_uri`.
+    - `GoogleModel` on Google Cloud, and `GoogleInteractionsModel` on either transport, send every file URL without
+      `force_download` as `file_uri` or `uri`, so Google resolves any reference it owns: a Files API URL in any API
+      version or letter case, a bare `files/<id>` name, and a Cloud Storage object as `gs://` or
+      `https://storage.googleapis.com/`.
+    - `BedrockConverseModel` sends `s3://` URLs as an S3 location.
+
+    So this matches every URL whose scheme isn't `http` or `https`, every string without a scheme or host, and every
+    `http(s)` URL on a host in `_PROVIDER_FILE_HOSTS` or a subdomain of one, compared case-insensitively in its IDNA
+    form. A URL that can't be parsed, or whose host has no IDNA form or is longer than a DNS name can be, matches too.
+    """
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+    except ValueError:
+        return True
+    if parsed.scheme.lower() not in ('http', 'https') or not host or '\\' in parsed.netloc:
+        return True
+    # Each character of a DNS name takes at most 12 characters percent-encoded (4 UTF-8 bytes), so a longer host is
+    # rejected before decoding copies it.
+    if len(host) > 12 * _MAX_HOST_LENGTH:
+        return True
+    host = unquote(host)
+    if len(host) > _MAX_HOST_LENGTH:
+        # No longer than a DNS name can be, and the IDNA codec's time grows faster than the host's length.
+        return True
+    try:
+        # The IDNA form, so a host written with full-width letters or an ideographic full stop compares as the
+        # host it resolves to.
+        host = host.encode('idna').decode('ascii')
+    except UnicodeError:
+        return True
+    host = host.rstrip('.').lower()
+    return any(host == known or host.endswith(f'.{known}') for known in _PROVIDER_FILE_HOSTS)
 
 
 def host_derived_id(url: str) -> str | None:
@@ -1355,8 +1473,21 @@ def has_yaml_structured_suffix(media_type: str) -> bool:
     return media_type.split(';', 1)[0].strip().endswith('+yaml')
 
 
+_INLINED_FILE_ATTRIBUTE_ESCAPES = str.maketrans(
+    {'"': '&quot;'} | {line_break: f'&#{ord(line_break)};' for line_break in '\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029'}
+)
+"""A `"` and every character `str.splitlines` breaks a line at, as a character reference."""
+
+
 def format_inlined_text_file(text: str, *, media_type: str, identifier: str) -> str:
-    """Format text file content with delimiters for inlining into a text prompt."""
+    """Format text file content with delimiters for inlining into a text prompt.
+
+    The identifier and media type are written with `_INLINED_FILE_ATTRIBUTE_ESCAPES`, so each stays inside its quotes
+    on its own line. Everything else goes in as written: text in the file or in those values that resembles a framework
+    frame gets a lookalike note from `Model.prepare_messages` instead.
+    """
+    identifier = identifier.translate(_INLINED_FILE_ATTRIBUTE_ESCAPES)
+    media_type = media_type.translate(_INLINED_FILE_ATTRIBUTE_ESCAPES)
     return '\n'.join(
         [
             f'-----BEGIN FILE id="{identifier}" type="{media_type}"-----',
@@ -1455,3 +1586,39 @@ def enum_member_docstrings(cls: type[Enum]) -> dict[str, str] | None:
         for name in [target.id for target in targets if isinstance(target, ast.Name) and target.id in cls.__members__]:
             docstrings[name] = inspect.cleandoc(node.value.value)
     return docstrings
+
+
+def user_cache_dir() -> Path:
+    """Where Pydantic AI keeps what it caches for the user: `pydantic-ai` under the platform's user cache directory.
+
+    `LOCALAPPDATA` on Windows, `XDG_CACHE_HOME` or `~/.cache` elsewhere. Shared by every cache, so the
+    places the docs describe as one location can't drift apart. Doesn't create the directory. An empty
+    variable counts as unset, as the XDG spec has it, rather than as the current working directory.
+    """
+    if os.name == 'nt':
+        base = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
+    else:
+        base = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+    return base / 'pydantic-ai'
+
+
+def atomic_write_bytes(path: Path, content: bytes) -> None:
+    """Write `content` to `path` atomically via a same-directory temporary file.
+
+    The temporary file lives in `path.parent` (on the same filesystem, so the rename is atomic)
+    and is unlinked on any failure — including a write failure or interruption — so a crashed
+    write can never leave the destination existing-but-incomplete or leak a temporary file.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f'.{path.name}.', delete=False)
+    tmp_path = Path(tmp_file.name)
+    try:
+        # Close the handle before the rename: Windows refuses to replace a file that still has an
+        # open handle, which would break the atomic write there.
+        with tmp_file:
+            tmp_file.write(content)
+            tmp_file.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise

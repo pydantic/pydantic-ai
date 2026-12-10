@@ -1,0 +1,152 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.z.ai/api/paas/v4/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "510"
+      content-type:
+      - application/json
+      host:
+      - api.z.ai
+    body:
+      type: json
+      content:
+        model: glm-5.2
+        stream: true
+        messages:
+        - role: user
+          content: Describe the weather in Paris in one sentence.
+        stream_options:
+          include_usage: true
+        tool_choice: required
+        tools:
+        - type: function
+          function:
+            name: final_result
+            description: The final response which ends this conversation
+            parameters:
+              properties:
+                weather:
+                  type: string
+              required:
+              - weather
+              type: object
+              additionalProperties: false
+            strict: true
+        thinking:
+          clear_thinking: false
+        tool_stream: true
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=3600
+      content-type:
+      - text/event-stream;charset=UTF-8
+      ga-traceid:
+      - d5f0140711376f7ada60e7b76bab9fc7
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - Access-Control-Request-Method
+      - Access-Control-Request-Headers
+      - Origin
+      - Access-Control-Request-Method
+      - Access-Control-Request-Headers
+    body:
+      type: text
+      content: |+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"The"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" user is"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" asking me"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" to describe"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" the weather"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" in Paris"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" in one"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" sentence."}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" I have"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" a tool"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" called `"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"final_result"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"` that"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" takes a"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" \"weather"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"\" parameter"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"."}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" Let me"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" use it"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" to provide"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" the response"}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"."}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"call_a18d05e208034712a1208b9f","index":0,"type":"function","function":{"name":"final_result","arguments":"{"}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":"\"weather\": "}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":"\"Paris"}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":" typically"}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":" experiences a"}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":" temperate"}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":" climate"}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":" with mild"}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":" winters,"}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":" warm summers"}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":", and"}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":" moderate"}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":" rainfall throughout"}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":" the year"}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":".\""}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"content":"","reasoning_content":"","tool_calls":[{"id":"","index":0,"type":"function","function":{"arguments":"}"}}]}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}
+
+        data: {"id":"20261209225959f2d729b6fa9f493b","created":1796828399,"object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"finish_reason":"tool_calls","delta":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":170,"completion_tokens":72,"total_tokens":242,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":41}}}
+
+        data: [DONE]
+
+  recorded_at: 2026-12-09T15:00:00.957525+00:00

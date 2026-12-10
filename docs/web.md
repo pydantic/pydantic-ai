@@ -8,8 +8,6 @@ Pydantic AI includes a built-in web chat interface that you can use to interact 
 
 ![Web Chat UI](img/web-chat-ui.png)
 
-For CLI usage with `clai web`, see the [CLI - Web Chat UI documentation](cli.md#web-chat-ui).
-
 !!! note
     The web UI is meant for local development and debugging. In production, you can use one of the [UI Event Stream integrations](ui/overview.md) to connect your agent to a custom frontend.
 
@@ -42,6 +40,51 @@ Run the app with any ASGI server:
 ```bash
 uvicorn my_module:app --host 127.0.0.1 --port 7932
 ```
+
+## From the CLI with `clai web` {#clai-web}
+
+The deprecated [`clai`](cli.md) CLI serves this same UI, with no Python file to write. It needs `clai`
+installed; see [its installation](cli.md#installation). [Pax](harness/pax.md) replaces it: `pax --agent my_module:agent --web`.
+
+```bash
+clai web -m {{ openai:medium }}
+```
+
+That starts the server on http://127.0.0.1:7932 by default. To serve an agent you already have,
+point `--agent` at it:
+
+```bash
+# An existing agent, as module:variable
+clai web --agent my_module:my_agent
+
+# Models to offer in the UI; the first is the default when there is no --agent
+clai web -m {{ openai:medium }} -m {{ anthropic:medium }}
+
+# Native tools to offer
+clai web -m {{ openai:medium }} -t web_search -t code_execution
+
+# A generic agent with system instructions
+clai web -m {{ openai:medium }} -i 'You are a helpful coding assistant'
+
+# An existing agent, with extra instructions for each run
+clai web --agent my_module:my_agent -i 'Always respond in Spanish'
+```
+
+**Which model is the default:** with `--agent`, the agent's own configured model is the default and
+any `-m` models are additional options. Without `--agent`, the first `-m` model is the default.
+
+| Option | Description |
+|--------|-------------|
+| `--agent`, `-a` | Agent to serve, in [`module:variable` format](cli.md#custom-agents) |
+| `--model`, `-m` | Models to list as options in the UI (repeatable) |
+| `--tool`, `-t` | [Native tool](native-tools.md)s to list as options in the UI (repeatable). See [available tools](#native-tool-support). |
+| `--instructions`, `-i` | System instructions. With `--agent`, these are additional to the agent's existing instructions. |
+| `--host` | Host to bind the server (default: 127.0.0.1) |
+| `--port` | Port to bind the server (default: 7932) |
+| `--html-source` | URL or file path for the chat UI HTML. See [Custom HTML Source](#custom-html-source). |
+| `--allowed-host` | Hostname to answer to in addition to IP addresses and `localhost` (repeatable). See [Reaching the UI under a hostname](#reaching-the-ui-under-a-hostname). |
+
+`clai web --help` lists them all.
 
 ## Configuring Models
 
@@ -84,7 +127,7 @@ app = agent.to_web(models=['{{ anthropic:medium }}'])
 ```
 
 !!! note "Memory Tool"
-    The `memory` native tool is not supported via `to_web()` or `clai web`. If your agent needs memory, configure the [`MemoryTool`][pydantic_ai.native_tools.MemoryTool] directly on the agent at construction time.
+    The `memory` native tool is not supported via `to_web()` or `clai web`. If your agent needs memory, configure the [`MemoryTool`][pydantic_ai.native_tools.MemoryTool] directly on the agent at construction time, and serve that agent with `to_web()` or `clai web --agent`.
 
 ## Extra Instructions
 

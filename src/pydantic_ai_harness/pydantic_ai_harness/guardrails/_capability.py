@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, assert_never
 
 import anyio
@@ -51,6 +51,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._background_completion import get_background_completion
 from pydantic_ai_harness._peer_message import is_peer_message
 from pydantic_ai_harness._task_report import is_task_report
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
 from pydantic_ai_harness.guardrails._shared import (
     GuardOutcome,
@@ -247,6 +248,7 @@ def _replace_prompt(part: UserPromptPart, new_content: str) -> None:
     )
 
 
+@positional_args_deprecated('guard', 'parallel')
 @dataclass
 class InputGuardrail(AbstractCapability[AgentDepsT]):
     """Validate the user prompt before it reaches the model.
@@ -319,6 +321,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     ones after it inspect.
     """
 
+    _: KW_ONLY
     parallel: bool = False
     """Run the guard concurrently with the model request and cancel the model call on failure."""
 
