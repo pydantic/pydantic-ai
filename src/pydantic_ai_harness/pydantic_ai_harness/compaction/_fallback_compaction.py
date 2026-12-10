@@ -18,6 +18,7 @@ from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness.compaction._background import BackgroundCompaction
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._handler import kept_tail_start, traced_compaction, trigger_fields_removed
+from pydantic_ai_harness.compaction._nested import ComposingCompaction
 from pydantic_ai_harness.compaction._shared import (
     BackgroundOutcome,
     compact_with_span,
@@ -45,7 +46,7 @@ long-lived agent serving one-shot runs, then holds a bounded number of history c
 
 
 @dataclass
-class FallbackCompaction(AbstractCapability[AgentDepsT]):
+class FallbackCompaction(ComposingCompaction[AgentDepsT]):
     """Try compaction strategies in order: the first one that compacts wins, and one that raises falls back.
 
     When compaction is requested, each strategy's `compact_history` is asked in turn. One that returns
@@ -55,6 +56,12 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
     The last matching exception is re-raised if every strategy fails. Entries must derive from
     `Exception`, so cancellation and other `BaseException` subclasses are never caught. It decides how
     to compact, not when: add `CompactionThreshold` to compact as the conversation grows.
+
+    Under durable execution, a nested `SummarizingCompaction` computes its cutoff and bounded prompt
+    chunks in workflow code and records each summary call as this capability's `summarize_strategy`
+    operation; any other strategy with durable operations (`RelevanceCompaction`, `ResetCompaction`)
+    runs as `compact_strategy`. Both require an explicit `id`. Every other strategy runs in workflow
+    code.
     """
 
     strategy_id = 'fallback'
@@ -209,6 +216,12 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         for job in jobs:
             await job.cancel()
 
+    def _nested_strategies(self) -> Sequence[AbstractCapability[AgentDepsT]]:
+        return self.fallback_chain
+
+    def _handled_errors(self) -> tuple[type[Exception], ...]:
+        return self.fallback_on
+
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         """The first strategy's compaction that doesn't decline or raise `fallback_on`; a `focus` reaches each one.
 
@@ -243,9 +256,9 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
                     metadata=result.metadata,
                 )
         last_error: Exception | None = None
-        for strategy in self.fallback_chain:
+        for index in range(len(self.fallback_chain)):
             try:
-                result = await strategy.compact_history(ctx, request)
+                result = await self._compact_nested(index, ctx, request)
             except self.fallback_on as error:
                 last_error = error
                 continue
@@ -282,13 +295,14 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         return request_context
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Reject background compaction inside a durable workflow or flow, before any request."""
+        """Reject background compaction, and a nested durable strategy without an `id`, in a durable run."""
         if self.background_start is not None and in_durable_context(ctx):
             raise UserError(
                 '`FallbackCompaction(background_start=...)` cannot be used inside a durable workflow or flow: '
                 'the background compaction outlives the step that starts it, so it is not recorded and would '
                 'repeat on replay. Leave `background_start` unset under durable execution.'
             )
+        self._check_durable_id(ctx)
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         """Drop the run's latest request route when the run ends, including on an error or cancellation."""

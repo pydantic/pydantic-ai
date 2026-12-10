@@ -41,6 +41,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.exceptions import (
     ModelAPIError,
+    ModelHTTPError,
     ModelRetry,
 )
 from pydantic_ai.messages import (
@@ -936,6 +937,29 @@ class TestFallbackCompaction:
         result = await compacted(fallback, messages)
 
         assert _parts(_kept(result)) == _parts(messages[-1:])
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_exhausted_fallback_preserves_original_error_outside_durable_execution(self):
+        def fail(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            raise ModelHTTPError(503, 'summarizer', 'rejected history')
+
+        agent = Agent(
+            TestModel(),
+            capabilities=[
+                FallbackCompaction(
+                    fallback_chain=[SummarizingCompaction(model=FunctionModel(fail), keep_messages=1)],
+                )
+            ],
+        )
+
+        with pytest.raises(ModelHTTPError) as raised:
+            await agent.run('next', message_history=[_user('first'), _assistant('reply')], compact=True)
+        assert type(raised.value) is ModelHTTPError
+        assert (raised.value.status_code, raised.value.model_name, raised.value.body) == (
+            503,
+            'summarizer',
+            'rejected history',
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -3432,6 +3456,70 @@ class TestTieredCompaction:
     def test_validation_empty_tiers(self):
         with pytest.raises(ValueError, match='tiers must not be empty'):
             TieredCompaction(tiers=[], target_tokens=10)
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_two_summarizer_tiers_escalate_cheap_to_strong_on_an_agent(self):
+        """Two tiers sharing `SummarizingCompaction`'s default `id` stay two tiers, and the failing one is skipped."""
+        calls: list[str] = []
+
+        def cheap(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append('cheap')
+            raise ModelAPIError('cheap', 'unavailable')
+
+        def strong(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append('strong')
+            return ModelResponse(parts=[TextPart('strong summary')])
+
+        def main(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append('main')
+            return ModelResponse(parts=[TextPart('done')])
+
+        tiered = TieredCompaction(
+            tiers=[
+                SummarizingCompaction(model=FunctionModel(cheap), keep_messages=1),
+                SummarizingCompaction(model=FunctionModel(strong), keep_messages=1),
+            ],
+            target_tokens=1,
+        )
+        agent = Agent(FunctionModel(main), capabilities=[CompactionThreshold(tokens=1), tiered])
+
+        result = await agent.run('next', message_history=[_user('first'), ModelResponse(parts=[TextPart('reply')])])
+
+        assert calls == ['cheap', 'strong', 'main']
+        assert result.output == 'done'
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_summarizer_tier_runs_beside_a_top_level_summarizer(self):
+        """A top-level `SummarizingCompaction` beside a summarizer tier leaves the tier in place."""
+        calls: list[str] = []
+
+        def summarizer(label: str) -> FunctionModel:
+            def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                calls.append(label)
+                return ModelResponse(parts=[TextPart(f'{label} summary')])
+
+            return FunctionModel(summarize)
+
+        def main(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append('main')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(main),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                TieredCompaction(
+                    tiers=[ClearToolResults(), SummarizingCompaction(model=summarizer('tier'), keep_messages=1)],
+                    target_tokens=1,
+                ),
+                SummarizingCompaction(model=summarizer('direct')),
+            ],
+        )
+
+        result = await agent.run('next', message_history=[_user('first'), ModelResponse(parts=[TextPart('reply')])])
+
+        assert calls == ['tier', 'main']
+        assert result.output == 'done'
 
     async def test_programming_error_in_a_tier_propagates(self):
         cap = TieredCompaction(tiers=[_FailingTier(RuntimeError('bug'))], target_tokens=1)

@@ -168,6 +168,11 @@ the current turn, `SlidingWindowCompaction`'s first user message, and pins. A ta
 can't be reached: the outermost chain then logs a warning and sets `compaction.target_unreached`,
 `compaction.target_tokens` and `compaction.estimate` on its span. The logger is
 `pydantic_ai_harness.compaction._tiered_compaction`.
+Under durable execution, a nested `SummarizingCompaction` computes its cutoff and bounded prompt
+chunks in workflow code and records each summary call as the outermost composite's
+`summarize_strategy` operation (other tiers with durable operations such as `RelevanceCompaction`
+or `ResetCompaction` run as `compact_strategy`), which requires a stable `id=` on the composite
+(and fixed strategy order while workflows are live); cheap strategies stay in workflow code.
 
 ## The individual strategies
 
@@ -317,6 +322,9 @@ only size `background_start` and never trigger; set without `background_start` t
 Not supported under durable execution. The task can outlive a run, so call `discard_background_compaction()`
 when a conversation ends and `await compaction.aclose()` when done with the instance;
 `take_background_compaction(...)` applies a held result outside a run and returns `None` when there is none.
+Under durable execution, a strategy in the chain with durable operations runs as `FallbackCompaction`'s
+`summarize_strategy` (for `SummarizingCompaction`) or `compact_strategy` operation and needs an
+explicit `id=`.
 
 ```python
 from pydantic_ai import Agent

@@ -6,7 +6,7 @@ import html
 import re
 import warnings
 from bisect import bisect_left, bisect_right
-from collections.abc import AsyncIterable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
 from string import Formatter
@@ -75,6 +75,7 @@ from pydantic_ai_harness.compaction._handler import (
     reject_trigger_fields,
     settle_nested_usage,
     split_standing_prompt,
+    sum_usage,
     traced_compaction,
     with_receipts,
 )
@@ -113,6 +114,7 @@ from pydantic_ai_harness.compaction._summary import (
 )
 
 if TYPE_CHECKING:
+    from pydantic_ai.agent import Agent
     from pydantic_ai.agent.abstract import AgentModelSettings
     from pydantic_ai.messages import AgentStreamEvent, ModelRequestPart, ModelResponsePart, UserContent
     from pydantic_ai.models import AbstractModel, ModelRequestContext
@@ -186,6 +188,24 @@ The marker rides on the items, the way pins do, so a retained copy is still reco
 merges its request into another. Earlier versions also marked the request's `metadata`. That marker is no longer
 read: request metadata isn't trusted as a provenance marker, so a turn marked only there is summarized like any other.
 """
+
+
+@dataclass(frozen=True)
+class _PreparedSummary:
+    """Workflow-side cut and metadata for summarizing a history, before any model call."""
+
+    system_parts: list[SystemPromptPart]
+    to_summarize: list[ModelMessage]
+    preserved: list[ModelMessage]
+    extra: list[ModelMessage]
+    previous_summary: str | None
+    inherited_settings: dict[str, object] | None
+
+
+_SummaryPromptRunner: TypeAlias = Callable[
+    [str, dict[str, object] | None, RequestUsage | None], Awaitable[WrittenSummary]
+]
+"""Async runner for one bounded summary prompt, given inherited settings and earlier uncounted usage."""
 
 
 def _model_name(model: str | AbstractModel | None) -> str | None:
@@ -827,12 +847,23 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             tokenizer=self.tokenizer,
         )
 
-    async def _compact(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+    async def _compact(
+        self,
+        ctx: RunContext[AgentDepsT],
+        request: CompactionRequest,
+        *,
+        run_prompt: _SummaryPromptRunner | None = None,
+    ) -> CompactionResult | None:
         messages = request.messages
         if declines_for_request_limit(ctx, self.strategy_id, request, self.tokenizer):
             return None
         try:
-            result, receipts = await with_receipts(lambda: self._summarized(ctx, request))
+            summarize = (
+                (lambda: self._summarized(ctx, request))
+                if run_prompt is None
+                else (lambda: self._summarized_with_prompt_runner(ctx, request, run_prompt))
+            )
+            result, receipts = await with_receipts(summarize)
         except (UnexpectedModelBehavior, ModelAPIError, FallbackExceptionGroup) as error:
             if is_manual(request.reason):
                 raise
@@ -855,8 +886,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             record_receipt(receipt)
         return result
 
-    async def _summarized(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
-        """The history with its older messages summarized, or `None` when there's nothing to summarize."""
+    def _prepare_summary(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> _PreparedSummary | None:
+        """Compute the cutoff, retained tail, and summary inputs without making any model call."""
         messages = request.messages
         cutoff = self._cutoff(messages)
         if cutoff is None:
@@ -883,13 +914,24 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         # than as an update of it, which would send its text twice.
         previous_summary = extract_previous_summary(after_standing) if self.incremental else None
         inherited_settings = inherit_run_model_settings(ctx.model_settings) if self.model is None else None
-        written = await self._summarize(
-            to_summarize,
-            ctx,
+        return _PreparedSummary(
+            system_parts=system_parts,
+            to_summarize=to_summarize,
+            preserved=preserved,
+            extra=extra,
             previous_summary=previous_summary,
             inherited_settings=inherited_settings,
-            focus=request.focus,
         )
+
+    def _assemble_summary_result(
+        self,
+        ctx: RunContext[AgentDepsT],
+        request: CompactionRequest,
+        prepared: _PreparedSummary,
+        written: WrittenSummary | str,
+    ) -> CompactionResult:
+        """Assemble the compacted history and `CompactionResult` from *prepared* and *written*."""
+        messages = request.messages
         record_summary_calls(written)
         # A durable engine replays the time with the text, so the summary's metadata, which later requests
         # and tools are keyed on, is the same on a retry. A result recorded before the time was kept is a `str`.
@@ -901,20 +943,57 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         # on. So only the standing system prompt goes ahead of it; the recent user turns `keep_user_messages` keeps
         # follow it.
         summary_message = summary_request(summary, created_at)
-        standing: list[ModelMessage] = [ModelRequest(parts=system_parts)] if system_parts else []
+        standing: list[ModelMessage] = [ModelRequest(parts=prepared.system_parts)] if prepared.system_parts else []
 
-        if previous_summary is not None:
+        preserved = prepared.preserved
+        if prepared.previous_summary is not None:
             # The new summary was written as an update of the newest earlier one, so it supersedes any
             # the cutoff kept. Without an anchor the new summary never saw them, so they stay.
             preserved = without_legacy_summaries(preserved)
-        result: list[ModelMessage] = [*standing, summary_message, *extra, *preserved]
+        result: list[ModelMessage] = [*standing, summary_message, *prepared.extra, *preserved]
         result = reinject_pinned(messages, result, protected_tail=len(preserved))
         if self.receipts:
-            result = self._insert_receipt(summary_message, to_summarize, result, ctx, protected_tail=len(preserved))
+            result = self._insert_receipt(
+                summary_message, prepared.to_summarize, result, ctx, protected_tail=len(preserved)
+            )
         part = summary_message.parts[0]
         assert isinstance(part, CompactionPart)
         usage = None if isinstance(written, str) else written.usage
         return handler_result(self.strategy_id, request, result, part, usage=usage)
+
+    async def _summarized(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        """The history with its older messages summarized, or `None` when there's nothing to summarize."""
+        prepared = self._prepare_summary(ctx, request)
+        if prepared is None:
+            return None
+        written = await self._summarize(
+            prepared.to_summarize,
+            ctx,
+            previous_summary=prepared.previous_summary,
+            inherited_settings=prepared.inherited_settings,
+            focus=request.focus,
+        )
+        return self._assemble_summary_result(ctx, request, prepared, written)
+
+    async def _summarized_with_prompt_runner(
+        self,
+        ctx: RunContext[AgentDepsT],
+        request: CompactionRequest,
+        run_prompt: _SummaryPromptRunner,
+    ) -> CompactionResult | None:
+        """Summarize by preparing bounded prompt chunks in workflow code and running each via *run_prompt*."""
+        prepared = self._prepare_summary(ctx, request)
+        if prepared is None:
+            return None
+        written = await run_summary_chunks(
+            self,
+            prepared.to_summarize,
+            ctx,
+            previous_summary=prepared.previous_summary,
+            focus=request.focus,
+            run_prompt=lambda prompt, uncounted: run_prompt(prompt, prepared.inherited_settings, uncounted),
+        )
+        return self._assemble_summary_result(ctx, request, prepared, written)
 
     def _cutoff(self, messages: list[ModelMessage]) -> int | None:
         """Where the messages to summarize end, or `None` when there's nothing to summarize."""
@@ -1115,27 +1194,12 @@ def _scope_summary_settings(
     return _for_model
 
 
-async def write_summary(
+def _summary_agent(
     summarizer: SummarizingCompaction[AgentDepsT],
-    messages: list[ModelMessage],
     ctx: RunContext[AgentDepsT],
-    *,
-    previous_summary: str | None = None,
-    inherited_settings: Mapping[str, object] | None = None,
-    focus: str | None = None,
-    uncounted_usage: RequestUsage | None = None,
-) -> WrittenSummary:
-    """Write *summarizer*'s summary of *messages* with its model, prompts and settings, inline.
-
-    `SummarizingCompaction._summarize` wraps this in its durable operation; another strategy that
-    reuses a summarizer's settings calls it inside an operation of its own.
-
-    When the request doesn't fit the summarizer model's context window, *messages* are summarized in chunks,
-    oldest first, each next request updating the summary so far (see `_SummaryRequests`). The number of
-    requests comes back with the summary, for the caller to record with `record_summary_calls`.
-    *uncounted_usage* is what the same compaction already spent that the run's usage doesn't count yet: the summary
-    is checked against the run's limits with it, and its returned usage leaves it out.
-    """
+    inherited_settings: Mapping[str, object] | None,
+) -> tuple[Agent[None, str], Callable[[RunContext[None]], ModelSettings] | None]:
+    """Build the internal summary `Agent` and per-run `max_summary_tokens` settings resolver."""
     from pydantic_ai import Agent
 
     budget = summarizer.max_summary_tokens
@@ -1181,6 +1245,62 @@ async def write_summary(
         capabilities=[*summarizer.summarization_capabilities, _CompleteSummary()],
         retries=summarizer.retries,
     )
+    return agent, run_settings
+
+
+async def _run_agent_prompt(
+    summarizer: SummarizingCompaction[AgentDepsT],
+    agent: Agent[None, str],
+    run_settings: Callable[[RunContext[None]], ModelSettings] | None,
+    ctx: RunContext[AgentDepsT],
+    prompt: str,
+    *,
+    uncounted_usage: RequestUsage | None = None,
+) -> WrittenSummary:
+    """Run one summary *prompt* on *agent*, settling its requests and returning its `WrittenSummary`."""
+    usage = nested_usage(ctx, uncounted=uncounted_usage)
+    try:
+        with second_model_prompt():
+            result = await agent.run(
+                prompt,
+                model_settings=run_settings,
+                conversation_id=ctx.conversation_id,
+                usage=usage.usage,
+                usage_limits=reserved_usage_limits(ctx.usage_limits),
+                event_stream_handler=summarizer.event_stream_handler,
+            )
+    except BaseException:
+        count_failed_nested_usage(ctx, usage)
+        raise
+    return WrittenSummary(result.output, datetime.now(UTC), 1, settle_nested_usage(ctx, usage))
+
+
+async def run_summary_prompt(
+    summarizer: SummarizingCompaction[AgentDepsT],
+    ctx: RunContext[AgentDepsT],
+    prompt: str,
+    *,
+    inherited_settings: Mapping[str, object] | None = None,
+    uncounted_usage: RequestUsage | None = None,
+) -> WrittenSummary:
+    """Run one bounded summary *prompt* for *summarizer* inline, returning its `WrittenSummary`."""
+    agent, run_settings = _summary_agent(summarizer, ctx, inherited_settings)
+    return await _run_agent_prompt(summarizer, agent, run_settings, ctx, prompt, uncounted_usage=uncounted_usage)
+
+
+async def run_summary_chunks(
+    summarizer: SummarizingCompaction[AgentDepsT],
+    messages: list[ModelMessage],
+    ctx: RunContext[AgentDepsT],
+    *,
+    previous_summary: str | None,
+    focus: str | None,
+    run_prompt: Callable[[str, RequestUsage | None], Awaitable[WrittenSummary]],
+    uncounted_usage: RequestUsage | None = None,
+) -> WrittenSummary:
+    """Split *messages* into bounded summary prompts and run each via *run_prompt*, updating across chunks."""
+    model = summarizer.model if summarizer.model is not None else ctx.model
+    assert not is_realtime_model(model), 'a compaction is for a request-response model'
     requests = _SummaryRequests(
         summarizer,
         _summary_input_budget(summarizer, model),
@@ -1194,7 +1314,8 @@ async def write_summary(
     summary = previous_summary
     start = 0
     calls = 0
-    usage = nested_usage(ctx, uncounted=uncounted_usage)
+    created_at: datetime | None = None
+    chunk_usages: list[RequestUsage] = []
     try:
         while True:
             if requests.needs_more_requests_than(start, summary, max_requests - calls):
@@ -1206,25 +1327,56 @@ async def write_summary(
                     ),
                 )
             prompt, start = requests.next(start, summary)
-            if calls:
-                usage = usage.following(ctx, uncounted=uncounted_usage)
-            with second_model_prompt():
-                result = await agent.run(
-                    prompt,
-                    model_settings=run_settings,
-                    conversation_id=ctx.conversation_id,
-                    usage=usage.usage,
-                    usage_limits=reserved_usage_limits(ctx.usage_limits),
-                    event_stream_handler=summarizer.event_stream_handler,
-                )
-            summary = result.output
-            calls += 1
+            prior = [*([] if uncounted_usage is None else [uncounted_usage]), *chunk_usages]
+            written = await run_prompt(prompt, sum_usage(prior) if prior else None)
+            summary = written.text
+            created_at = written.created_at
+            if written.usage is not None:  # pragma: no branch
+                chunk_usages.append(written.usage)
+            calls += written.summary_calls
             if start == len(messages):
                 break
     except BaseException:
-        count_failed_nested_usage(ctx, usage)
+        if chunk_usages:
+            ctx.usage.incr(sum_usage(chunk_usages))
         raise
-    return WrittenSummary(summary, datetime.now(UTC), calls, settle_nested_usage(ctx, usage))
+    assert summary is not None and created_at is not None
+    return WrittenSummary(summary, created_at, calls, sum_usage(chunk_usages))
+
+
+async def write_summary(
+    summarizer: SummarizingCompaction[AgentDepsT],
+    messages: list[ModelMessage],
+    ctx: RunContext[AgentDepsT],
+    *,
+    previous_summary: str | None = None,
+    inherited_settings: Mapping[str, object] | None = None,
+    focus: str | None = None,
+    uncounted_usage: RequestUsage | None = None,
+) -> WrittenSummary:
+    """Write *summarizer*'s summary of *messages* with its model, prompts and settings, inline.
+
+    `SummarizingCompaction._summarize` wraps this in its durable operation; another strategy that
+    reuses a summarizer's settings calls it inside an operation of its own.
+
+    When the request doesn't fit the summarizer model's context window, *messages* are summarized in chunks,
+    oldest first, each next request updating the summary so far (see `_SummaryRequests`). The number of
+    requests comes back with the summary, for the caller to record with `record_summary_calls`.
+    *uncounted_usage* is what the same compaction already spent that the run's usage doesn't count yet: the summary
+    is checked against the run's limits with it, and its returned usage leaves it out.
+    """
+    agent, run_settings = _summary_agent(summarizer, ctx, inherited_settings)
+    return await run_summary_chunks(
+        summarizer,
+        messages,
+        ctx,
+        previous_summary=previous_summary,
+        focus=focus,
+        run_prompt=lambda prompt, uncounted: _run_agent_prompt(
+            summarizer, agent, run_settings, ctx, prompt, uncounted_usage=uncounted
+        ),
+        uncounted_usage=uncounted_usage,
+    )
 
 
 def record_summary_calls(written: WrittenSummary | str) -> None:

@@ -19,6 +19,7 @@ from pydantic_ai_harness.compaction._handler import (
     sum_usage,
     traced_compaction,
 )
+from pydantic_ai_harness.compaction._nested import ComposingCompaction
 from pydantic_ai_harness.compaction._shared import (
     estimate_context_tokens,
     estimate_token_count,
@@ -33,7 +34,7 @@ _escalating: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.escal
 @reject_trigger_fields('max_messages', 'max_tokens', 'max_fraction')
 @positional_args_deprecated('tiers', 'target_tokens', 'tokenizer')
 @dataclass
-class TieredCompaction(AbstractCapability[AgentDepsT]):
+class TieredCompaction(ComposingCompaction[AgentDepsT]):
     """Escalation orchestrator over a sequence of compaction strategies.
 
     When compaction is requested, it runs each tier's `compact_history` in order, re-measuring the
@@ -47,6 +48,11 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     moves on to the next tier. The compacted history is the last tier's; its usage is the tiers' summed,
     and its metadata lists the handlers that ran, under `'tiers'`. It decides how far to compact, not
     when: add `CompactionThreshold` to compact as the conversation grows.
+
+    Under durable execution, a nested `SummarizingCompaction` computes its cutoff and bounded prompt
+    chunks in workflow code and records each summary call as this capability's `summarize_strategy`
+    operation; any other tier with durable operations (`RelevanceCompaction`, `ResetCompaction`) runs
+    as `compact_strategy`. Both require an explicit `id`. Every other tier runs in workflow code.
 
     Example:
         ```python
@@ -130,6 +136,16 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
             fraction_name='target_fraction',
         )
 
+    def _nested_strategies(self) -> Sequence[AbstractCapability[AgentDepsT]]:
+        return self.tiers
+
+    def _handled_errors(self) -> tuple[type[Exception], ...]:
+        return ()
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Under durable execution, require an `id` to record a tier with durable operations under."""
+        self._check_durable_id(ctx)
+
     def _target(self, request: CompactionRequest) -> int:
         """Absolute token target, resolved against the serving model's window when expressed as a fraction."""
         if self.target_tokens is not None:
@@ -173,10 +189,10 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
         nested = _escalating.get()
         token = _escalating.set(True)
         try:
-            for tier in self.tiers:
+            for index in range(len(self.tiers)):
                 if estimate <= target and not (forced and not results):
                     break
-                result = await _run_tier(ctx, tier, current, [result.usage for result in results])
+                result = await self._run_tier(ctx, index, current, [result.usage for result in results])
                 if result is None:
                     continue
                 results.append(result)
@@ -219,20 +235,20 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
             metadata={'tiers': [result.handler for result in results]},
         )
 
+    async def _run_tier(
+        self,
+        ctx: RunContext[AgentDepsT],
+        index: int,
+        request: CompactionRequest,
+        spent: Sequence[RequestUsage],
+    ) -> CompactionResult | None:
+        """Run the tier at *index*, checked against the run's limits with what the earlier tiers *spent*.
 
-async def _run_tier(
-    ctx: RunContext[AgentDepsT],
-    tier: AbstractCapability[AgentDepsT],
-    request: CompactionRequest,
-    spent: Sequence[RequestUsage],
-) -> CompactionResult | None:
-    """Run *tier*, checked against the run's limits with what the earlier tiers *spent*.
-
-    When it raises, no result carries what the earlier tiers spent, so the run's usage counts it.
-    """
-    with spent_earlier(spent):
-        try:
-            return await tier.compact_history(ctx, request)
-        except Exception:
-            ctx.usage.incr(sum_usage(spent))
-            raise
+        When it raises, no result carries what the earlier tiers spent, so the run's usage counts it.
+        """
+        with spent_earlier(spent):
+            try:
+                return await self._compact_nested(index, ctx, request)
+            except Exception:
+                ctx.usage.incr(sum_usage(spent))
+                raise

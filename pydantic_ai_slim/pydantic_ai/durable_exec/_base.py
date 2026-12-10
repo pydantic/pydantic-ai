@@ -2510,6 +2510,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             compact_messages_segment=compact_messages_segment,
             cancel_suspended_response_segment=cancel_suspended_response_segment,
             count_tokens_segment=count_tokens_segment,
+            durable_model_id=model_id,
         )
 
     def _bind_model_operations(
