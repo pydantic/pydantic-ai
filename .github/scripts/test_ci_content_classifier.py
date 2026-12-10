@@ -661,7 +661,7 @@ def test_python_test_jobs_use_content_only_output():
 
 def test_harness_integration_changes_skips_where_no_live_job_can_run():
     jobs = _workflow()['jobs']
-    assert DEPENDENT_JOB_ADAPTER.validate_python(jobs['harness-integration-changes'])['needs'] == 'classify'
+    assert DEPENDENT_JOB_ADAPTER.validate_python(jobs['harness-integration-changes']).get('needs') == 'classify'
     job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs['harness-integration-changes'])
     for output in ('content_only', 'clai2_only'):
         assert f"needs.classify.outputs.{output} != 'true'" in job['if']
