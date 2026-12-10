@@ -158,6 +158,18 @@ def test_pax_grants_stay_beneath_an_agents_directory_entries(tmp_path: Path) -> 
     }
 
 
+def test_pax_grants_stay_beneath_an_agents_directory_entries_through_a_symlinked_root(tmp_path: Path) -> None:
+    real = tmp_path / 'real'
+    (real / 'x').mkdir(parents=True)
+    link = tmp_path / 'link'
+    link.symlink_to(real)
+    own = LocalWorkspace[None](link, path_authority={'x': 'none'})
+    set_up = agent_workspace([own], link, path_authority={str(real / 'x/AGENTS.md'): 'operator'})
+    assert isinstance(set_up, LocalWorkspace)
+    assert set_up.path_authority is not None
+    assert set_up.path_authority[str(real / 'x/AGENTS.md')] == 'none'
+
+
 async def test_two_spellings_of_one_path_keep_the_lower_level(tmp_path: Path) -> None:
     folder, store = _folder(tmp_path, trusted=True)
     probe = AuthorityProbe()

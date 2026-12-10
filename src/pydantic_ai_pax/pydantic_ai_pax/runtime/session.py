@@ -885,11 +885,13 @@ def _absolute(paths: Mapping[str, Authority] | None, root: Path) -> dict[str, Au
 
 
 def _capped(granted: Mapping[str, Authority], limits: Mapping[str, Authority]) -> dict[str, Authority]:
-    """`granted` with each level kept at most that of the longest entry of `limits` containing it."""
+    """`granted` with each level kept at most that of the longest entry of `limits` containing it, links resolved."""
+    real = {limit: _resolved(Path(limit)) or Path(limit) for limit in limits}
     capped: dict[str, Authority] = {}
     for path, level in granted.items():
-        if within := [limit for limit in limits if Path(path).is_relative_to(limit)]:
-            level = min(level, limits[max(within, key=len)], key=_RANK.__getitem__)
+        target = _resolved(Path(path)) or Path(path)
+        if within := [limit for limit in limits if target.is_relative_to(real[limit])]:
+            level = min(level, limits[max(within, key=lambda limit: len(real[limit].parts))], key=_RANK.__getitem__)
         capped[path] = level
     return capped
 
