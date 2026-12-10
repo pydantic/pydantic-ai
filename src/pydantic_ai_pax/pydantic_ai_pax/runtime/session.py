@@ -1318,10 +1318,23 @@ class Session(Generic[DepsT, OutputT]):
         if self.on_change is not None:
             await self.on_change(ConversationChanged(conversation_id=identity[0], title=identity[1]))
 
-    async def deleted(self, conversation_id: str, *, reason: ConversationDeletedReason = 'deleted') -> None:
+    async def deleted(
+        self,
+        conversation_id: str,
+        *,
+        reason: ConversationDeletedReason = 'deleted',
+        workspace: str | Path | None = None,
+    ) -> None:
         """Tell `on_delete` that `conversation_id` was deleted or claimed fresh, so plugins can drop its state."""
         if self.on_delete is not None:
-            await self.on_delete(ConversationDeleted(conversation_id=conversation_id, reason=reason))
+            target = self.workspace if workspace is None else workspace
+            await self.on_delete(
+                ConversationDeleted(
+                    conversation_id=conversation_id,
+                    reason=reason,
+                    workspace=Path(target) if target else None,
+                )
+            )
 
     async def clear(self, conversation_id: str | None = None, *, notify: bool = True) -> None:
         """Start a new conversation without replacing the agent or plugins.

@@ -3986,20 +3986,23 @@ views inside the browser with **Ctrl+V** (or `v`):
 - **All**: every change against the branch's merge-base with `origin/HEAD`, `main`, or `master`
   (or against `HEAD` on the base branch, or the empty tree before the first commit). Files with
   uncommitted edits are marked `●`.
-- **Uncommitted**: the working tree, including untracked non-ignored files, against `HEAD`. Staged
-  content that differs from the file on disk is not shown separately.
+- **Uncommitted**: the working tree, including untracked non-ignored files, against `HEAD`. Paths
+  whose staged index differs from both `HEAD` and the working tree are flagged so **Ctrl+A** asks
+  again.
 - **Since review**: changes since you last pressed **Ctrl+A** (mark reviewed). When a review
   checkpoint exists and has new changes, `/diffs` opens here directly so you read only new work.
   Committing reviewed files without editing them does not count as new.
 
 Loading or refreshing `/diffs` hashes tracked changes and untracked non-ignored files up to 2 MB
-into an immutable Git tree in `.git/objects` via a temporary index (untracked files above 2 MB are
-listed as `Too large to diff.` without hashing their contents), and diffs all three views against
-that snapshot so concurrent edits never sneak into what you reviewed. Pressing **Ctrl+A** records
-that exact reviewed tree as the checkpoint and reloads, so any edits made while `/diffs` was open
-appear immediately under **Since review**. Outside **Since review** (or **All** before the first checkpoint), or when the view leaves out files
-or content (cut-short, binary, filtered, or too-large files, or a file filter hides some), **Ctrl+A** asks you
-to press it again. For saved sessions, Pax anchors the tree under
+per file (and 20 MB total per snapshot) into an immutable Git tree in `.git/objects` via a
+temporary index (files past either limit are listed as `Too large to diff.`, and untracked nested
+repositories as `Nested repository, not diffed.`, without hashing their contents), and diffs all
+three views against that snapshot so concurrent edits never sneak into what you reviewed. Pressing
+**Ctrl+A** records that exact reviewed tree as the checkpoint and reloads, so any edits made while
+`/diffs` was open appear immediately under **Since review**. Outside **Since review** (or **All**
+before the first checkpoint), or when the view leaves out files or content (cut-short, binary,
+filtered, converted, staged-divergent, nested-repo, or too-large files, or a file filter hides
+some), **Ctrl+A** asks you to press it again. For saved sessions, Pax anchors the tree under
 `refs/pax/reviews/<session-id>`, so it survives restarts and `git gc` keeps those blobs reachable
 until the saved session is deleted (or you remove the ref manually with
 `git update-ref -d refs/pax/reviews/<session-id>`). Unignored files up to 2 MB such as a local
@@ -4012,7 +4015,8 @@ Move to any diff line and press **Ctrl+N** (or `n`) to attach a note; press **En
 file-level note; saving an empty note (press **Enter** on an inline note row, clear it, and press
 **Enter**) removes it. When you close `/diffs` with **Esc**, **Ctrl+C**, or `q`, Pax appends your
 notes to the prompt draft with each `path:line` anchor and surrounding diff context, ready to edit
-or send.
+or send; when the draft starts with `!` or `/` (a shell or slash command line), or when no prompt
+editor is active, Pax prints the notes instead of appending them.
 
 Additional keys: **Tab** switches between the file list and diff pane, **Up**/**Down** (or
 `k`/`j`), **PageUp**/**PageDown**, and **Ctrl+U**/**Ctrl+D** scroll, `[`/`]` jump between files,

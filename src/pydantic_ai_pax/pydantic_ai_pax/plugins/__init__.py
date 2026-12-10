@@ -831,6 +831,8 @@ class ConversationDeleted:
     conversation_id: str
     reason: ConversationDeletedReason = 'deleted'
     """`'deleted'` when a saved conversation was deleted; `'reused'` when a new conversation claimed an unused ID."""
+    workspace: Path | None = None
+    """The deleted conversation's workspace when known, else `None`."""
 
 
 @dataclass(kw_only=True)

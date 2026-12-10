@@ -355,7 +355,7 @@ class Sessions(Generic[DepsT, OutputT]):
             raise ValueError('The current session cannot be deleted. Switch to another one first.')
         source = (await self.store.get(conversation_id=conversation_id)).summary
         await self._delete(source)
-        await self.session.deleted(source.id, reason='deleted')
+        await self.session.deleted(source.id, reason='deleted', workspace=source.workspace)
 
     async def fork(self, conversation_id: str) -> ConversationSummary:
         """Save a copy of a conversation under a new ID, as `--fork-session` does, without switching to it.
@@ -440,14 +440,14 @@ class Sessions(Generic[DepsT, OutputT]):
             return self._browser_entries(saved, on_disk(query, limit), limit=limit, archived=archived, source=source)
 
         retitled: dict[str, str] = {}
-        deleted: list[str] = []
+        deleted: list[tuple[str, str]] = []
 
         async def archive(source: ConversationSummary, archived: bool) -> None:
             await (self.archive(source.id) if archived else self.unarchive(source.id))
 
         async def delete(source: ConversationSummary) -> None:
             await self._delete(source)
-            deleted.append(source.id)
+            deleted.append((source.id, source.workspace))
 
         async def rename(source: ConversationSummary, title: str) -> None:
             await self._rename_saved(source, title)
@@ -478,8 +478,8 @@ class Sessions(Generic[DepsT, OutputT]):
         # Plugins hear of renames and deletes once the browser has closed, so none of them draws over it.
         if (title := retitled.get(self.session.conversation_id)) is not None:
             await self.session.renamed(conversation_id=self.session.conversation_id, title=title)
-        for deleted_id in deleted:
-            await self.session.deleted(deleted_id, reason='deleted')
+        for deleted_id, deleted_workspace in deleted:
+            await self.session.deleted(deleted_id, reason='deleted', workspace=deleted_workspace)
         if not selected:
             return ''
         if (imported := imports.get(selected)) is not None:
