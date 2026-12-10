@@ -250,13 +250,24 @@ def to_v2_prompt_capabilities(
 
 def to_v2_mcp_capabilities(
     caps: v1_schema.McpCapabilities | v2_schema.McpCapabilities | None,
+    *,
+    has_session_config: bool = False,
 ) -> v2_schema.McpCapabilities | None:
-    """Convert v1 or v2 MCP capabilities into ACP v2's object-flagged `McpCapabilities`."""
-    if caps is None or isinstance(caps, v2_schema.McpCapabilities):
+    """Convert v1 or v2 MCP capabilities into ACP v2's object-flagged `McpCapabilities`.
+
+    In ACP v1, stdio MCP servers are implicitly supported whenever a `session_config` is installed,
+    whereas ACP v2 requires advertising `session.mcp.stdio` explicitly. Explicit v2 `McpCapabilities`
+    are returned unchanged; v1 or `None` capabilities advertise `stdio` when `has_session_config`
+    is set so dual-stack servers behave consistently across negotiated protocol versions.
+    """
+    if isinstance(caps, v2_schema.McpCapabilities):
         return caps
-    if not caps.http:
+    if not has_session_config:
         return None
-    return v2_schema.McpCapabilities(http=v2_schema.McpHttpCapabilities())
+    result = v2_schema.McpCapabilities(stdio=v2_schema.McpStdioCapabilities())
+    if caps is not None and caps.http:
+        result.http = v2_schema.McpHttpCapabilities()
+    return result
 
 
 def v2_mcp_servers_to_v1(servers: Sequence[V2McpServer]) -> list[McpServer]:

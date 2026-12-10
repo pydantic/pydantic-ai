@@ -44,10 +44,12 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.experimental.acp import (
+    ACPRouter,
     ACPSession,
     ACPSessionConfig,
     ACPv2Session,
     InMemorySessionStore,
+    PydanticAIACPAgent,
     PydanticAIACPv2Agent,
     StoredSession,
     ToolCallPresentation,
@@ -133,31 +135,53 @@ class TestV2LifecycleAndStreaming:
         assert prompt_caps.audio is not None
         assert prompt_caps.embedded_context is not None
         assert response.capabilities.session.mcp is not None
+        assert response.capabilities.session.mcp.stdio is not None
         assert response.capabilities.session.mcp.http is not None
         assert await adapter.login(method_id='none') == v2_schema.LoginAuthResponse()
 
-        # Also accepts v2 capability models directly and omits empty v1 capabilities.
+        # Also accepts v2 capability models directly and keeps v1 stdio parity when session_config is set.
         v2_caps_adapter = PydanticAIACPv2Agent(
             Agent(TestModel()),
             session_config=lambda _s: ACPSessionConfig(deps=None),
             prompt_capabilities=v2_schema.PromptCapabilities(image=v2_schema.PromptImageCapabilities()),
-            mcp_capabilities=v2_schema.McpCapabilities(stdio=v2_schema.McpStdioCapabilities()),
+            mcp_capabilities=v2_schema.McpCapabilities(http=v2_schema.McpHttpCapabilities()),
         )
         res2 = await v2_caps_adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
         assert res2.capabilities is not None and res2.capabilities.session is not None
         assert res2.capabilities.session.prompt is not None and res2.capabilities.session.prompt.image is not None
-        assert res2.capabilities.session.mcp is not None and res2.capabilities.session.mcp.stdio is not None
+        assert res2.capabilities.session.mcp is not None
+        assert res2.capabilities.session.mcp.http is not None
+        assert res2.capabilities.session.mcp.stdio is None
 
-        empty_caps_adapter = PydanticAIACPv2Agent(
+        v1_shaped_adapter = PydanticAIACPv2Agent(
             Agent(TestModel()),
             session_config=lambda _s: ACPSessionConfig(deps=None),
             prompt_capabilities=v1_schema.PromptCapabilities(),
-            mcp_capabilities=v1_schema.McpCapabilities(),
+            mcp_capabilities=v1_schema.McpCapabilities(sse=True),
         )
-        res3 = await empty_caps_adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        res3 = await v1_shaped_adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
         assert res3.capabilities is not None and res3.capabilities.session is not None
         assert res3.capabilities.session.prompt is None
-        assert res3.capabilities.session.mcp is None
+        assert res3.capabilities.session.mcp is not None
+        assert res3.capabilities.session.mcp.stdio is not None
+        assert res3.capabilities.session.mcp.http is None
+
+        no_cfg_adapter = PydanticAIACPv2Agent(Agent(TestModel()))
+        res_no_cfg = await no_cfg_adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        assert res_no_cfg.capabilities is not None and res_no_cfg.capabilities.session is not None
+        assert res_no_cfg.capabilities.session.mcp is None
+
+        # A dual-stack router with a v1 session_config and no mcp_capabilities advertises stdio on v2.
+        router_stdio = create_acp_router(
+            Agent(TestModel()),
+            session_config=lambda _s: ACPSessionConfig(deps=None),
+        )
+        async with wire_router_v2(router_stdio) as (conn_stdio, _client_stdio):
+            init_stdio = await conn_stdio.initialize(protocol_version=2, info=_CLIENT_INFO)
+            assert init_stdio.capabilities is not None and init_stdio.capabilities.session is not None
+            assert init_stdio.capabilities.session.mcp is not None
+            assert init_stdio.capabilities.session.mcp.stdio is not None
+            assert init_stdio.capabilities.session.mcp.http is None
 
         image_only_adapter = PydanticAIACPv2Agent(
             Agent(TestModel()),
@@ -1509,8 +1533,42 @@ class TestDualStackRouterAndClientToolsetFallback:
             await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
             await conn.new_session(cwd='/ws')
         assert len(captured) == 1
-        with pytest.raises(RuntimeError, match='ACP v1 client methods are unavailable'):
-            await captured[0].client.read_text_file(session_id='s', path='/ws/a.py')
+        bridged_client = captured[0].client
+        assert bridged_client.on_connect(PydanticAIACPAgent(Agent(TestModel()))) is None
+        assert await bridged_client.ext_notification('custom/ping', {}) is None
+        with pytest.raises(RequestError) as ext_err:
+            await bridged_client.ext_method('custom/echo', {})
+        assert ext_err.value.code == -32601
+
+        unsupported_calls = [
+            bridged_client.session_update(
+                's',
+                v1_schema.AgentMessageChunk(
+                    session_update='agent_message_chunk',
+                    content=v1_schema.TextContentBlock(type='text', text='x'),
+                ),
+            ),
+            bridged_client.request_permission('s', v1_schema.ToolCallUpdate(tool_call_id='c'), []),
+            bridged_client.read_text_file(session_id='s', path='/ws/a.py'),
+            bridged_client.write_text_file(session_id='s', path='/ws/a.py', content='x'),
+            bridged_client.create_terminal(session_id='s', command='echo'),
+            bridged_client.wait_for_terminal_exit(session_id='s', terminal_id='t'),
+            bridged_client.terminal_output(session_id='s', terminal_id='t'),
+            bridged_client.kill_terminal(session_id='s', terminal_id='t'),
+            bridged_client.release_terminal(session_id='s', terminal_id='t'),
+            bridged_client.create_elicitation(
+                message='ok?',
+                mode=v1_schema.ElicitationUrlSessionMode(
+                    elicitation_id='e1', session_id='s', url=AnyUrl('https://example.com')
+                ),
+            ),
+            bridged_client.complete_elicitation(elicitation_id='e1'),
+            bridged_client.mcp_message(server_id='m1', request_id='r1', method='tools/list'),
+            bridged_client.auth_status_update(state='authenticated'),
+        ]
+        for coro in unsupported_calls:
+            with pytest.raises(RuntimeError, match='ACP v1 client methods are unavailable'):
+                await coro
 
         # Passing v2_session_config without session_config raises ValueError so v1 clients aren't silently unconfigured.
         with pytest.raises(ValueError, match='v2_session_config overrides session_config'):
@@ -1580,3 +1638,63 @@ class TestDualStackRouterAndClientToolsetFallback:
                 with contextlib.suppress(Exception):
                     await writer.wait_closed()
         assert closed
+
+    async def test_list_sessions_over_wire_and_aclose_race(self) -> None:
+        adapter = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='hi')))
+        async with wire_v2_agent(adapter) as (conn, client):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            s1 = await conn.new_session(cwd='/ws-a')
+            s2 = await conn.new_session(cwd='/ws-b')
+            # Running a prompt on s1 updates its activity timestamp ahead of s2.
+            await conn.prompt(session_id=s1.session_id, prompt=[_v2_text('bump')])
+            await client.wait_for_idle()
+
+            listed = await conn.list_sessions()
+            assert [info.session_id for info in listed.sessions] == [s1.session_id, s2.session_id]
+            assert [info.cwd for info in listed.sessions] == ['/ws-a', '/ws-b']
+            assert all(info.updated_at is not None for info in listed.sessions)
+
+            filtered = await conn.list_sessions(cwd='/ws-b')
+            assert [info.session_id for info in filtered.sessions] == [s2.session_id]
+
+            archived_only = await conn.list_sessions(archived='only')
+            assert archived_only.sessions == []
+
+            with pytest.raises(RequestError) as cursor_err:
+                await conn.list_sessions(cursor='opaque')
+            assert cursor_err.value.code == -32602
+
+        # Direct ACPRouter(v1=..., v2=...) tracks created v2 adapters automatically without an external list.
+        created: list[PydanticAIACPv2Agent[None, str]] = []
+        direct_router = ACPRouter(
+            v1=lambda _c: PydanticAIACPAgent(Agent(TestModel())),
+            v2=lambda _c: (a := PydanticAIACPv2Agent(Agent(TestModel()))) and (created.append(a) or a),
+        )
+        async with wire_router_v2(direct_router) as (conn2, _c2):
+            await conn2.initialize(protocol_version=2, info=_CLIENT_INFO)
+            s_direct = await conn2.new_session(cwd='/ws')
+            assert created and created[0].session_history(s_direct.session_id) == []
+        assert created[0].session_history(s_direct.session_id) is None
+
+        # Two-session aclose() exercises the stale-session guard when a newly scheduled prompt wakes after pop.
+        started = asyncio.Event()
+
+        async def slow_stream(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+            started.set()
+            yield 'started'
+            await asyncio.Event().wait()
+
+        race_adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=slow_stream)))
+        race_client = V2WireClient()
+        race_adapter.on_connect(race_client)
+        await race_adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        r1 = await race_adapter.new_session(cwd='/r1')
+        r2 = await race_adapter.new_session(cwd='/r2')
+        await race_adapter.prompt(session_id=r1.session_id, prompt=[_v2_text('hold')])
+        await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        # Enqueue on r2 without yielding, then immediately aclose(): r1's teardown yields so r2's task
+        # wakes after `_sessions.clear()` and exits via the stale-session guard.
+        await race_adapter.prompt(session_id=r2.session_id, prompt=[_v2_text('raced')])
+        await race_adapter.aclose()
+        assert race_adapter.session_history(r1.session_id) is None
+        assert race_adapter.session_history(r2.session_id) is None

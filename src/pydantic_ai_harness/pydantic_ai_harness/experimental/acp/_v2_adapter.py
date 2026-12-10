@@ -16,6 +16,7 @@ import logging
 import re
 from collections.abc import AsyncIterable, Callable, Hashable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from inspect import isawaitable
 from typing import Generic, Literal
 from uuid import uuid4
@@ -314,7 +315,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         self._prompt_capabilities = to_v2_prompt_capabilities(prompt_capabilities)
         if mcp_capabilities is not None and session_config is None:
             raise ValueError('mcp_capabilities requires a session_config that connects the MCP servers')
-        self._mcp_capabilities = to_v2_mcp_capabilities(mcp_capabilities)
+        self._mcp_capabilities = to_v2_mcp_capabilities(mcp_capabilities, has_session_config=session_config is not None)
         self._tool_presenter = tool_presenter or default_coding_presenter
         self._session_store = session_store
         self._models: tuple[str, ...] = known_model_names() if models == 'all' else tuple(models) if models else ()
@@ -387,9 +388,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         **kwargs: object,
     ) -> v2_schema.ResumeSessionResponse:
         """Reopen a stored or resident session, optionally replaying its stored v2 transcript from the start."""
-        # `on_connect` always runs before `resume_session` on a connected router.
-        if self._conn is None:  # pragma: no cover
-            raise RuntimeError('resume_session called before on_connect()')
+        assert self._conn is not None, 'resume_session called before on_connect()'
         if replay_from is not None and not isinstance(replay_from, v2_schema.ReplayFromStartVariant):
             raise acp.RequestError.invalid_params(
                 {'replay_from': replay_from.type, 'reason': 'unsupported replay cursor'}
@@ -467,6 +466,29 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         )
         return state, []
 
+    async def list_sessions(
+        self,
+        cwd: str | None = None,
+        cursor: str | None = None,
+        archived: Literal['exclude', 'include', 'only'] | str | None = None,
+        **kwargs: object,
+    ) -> v2_schema.ListSessionsResponse:
+        """List resident sessions on this connection, ordered by most recent activity first.
+
+        `SessionStore` does not define enumeration, so only resident sessions are listed.
+        """
+        if cursor is not None:
+            raise acp.RequestError.invalid_params({'cursor': cursor, 'reason': 'invalid pagination cursor'})
+        if archived == 'only':
+            return v2_schema.ListSessionsResponse(sessions=[])
+        states = [s for s in self._sessions.values() if cwd is None or s.cwd == cwd]
+        states.sort(key=lambda s: s.updated_at, reverse=True)
+        return v2_schema.ListSessionsResponse(
+            sessions=[
+                v2_schema.SessionInfo(session_id=s.session_id, cwd=s.cwd, updated_at=s.updated_at) for s in states
+            ]
+        )
+
     async def prompt(
         self,
         session_id: str,
@@ -475,9 +497,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         **kwargs: object,
     ) -> v2_schema.PromptResponse:
         """Accept a user prompt, enqueue its background turn, and return a receipt immediately."""
-        # `on_connect` always runs before `prompt` on a connected router.
-        if self._conn is None:  # pragma: no cover
-            raise RuntimeError('prompt() called before on_connect()')
+        assert self._conn is not None, 'prompt() called before on_connect()'
         state = self._sessions.get(session_id)
         if state is None:
             raise session_not_found(session_id)
@@ -539,6 +559,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         if not isinstance(value, str) or value not in self._models:
             raise acp.RequestError.invalid_params({'model_id': value, 'reason': 'not an advertised model'})
         state.model = value
+        state.updated_at = datetime.now(UTC)
         await self._persist(state)
         options = self._model_config_options(state.model)
         assert options is not None
@@ -581,8 +602,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         """Serialize foreground turns for a session and guarantee an `idle` state transition."""
         try:
             async with state.lock:
-                # Defensive guard if `close_session`/`aclose` popped `state` while this task was waking from `state.lock`.
-                if self._sessions.get(state.session_id) is not state:  # pragma: no cover
+                if self._sessions.get(state.session_id) is not state:
                     return
                 await self._run_turn(state, message_id, prompt, user_content)
         except asyncio.CancelledError:
@@ -672,6 +692,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             return
 
         state.history = history
+        state.updated_at = datetime.now(UTC)
         if self._session_store is not None:
             state.transcript.extend(turn.updates)
             try:
@@ -1005,9 +1026,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         if self._session_config is None:
             reject_unconfigured_mcp_servers(mcp_servers)
             return ACPSessionConfig(deps=self._deps)
-        # `on_connect` always runs before session setup on a connected router.
-        if self._conn is None:  # pragma: no cover
-            raise RuntimeError('_build_config called before on_connect()')
+        assert self._conn is not None, '_build_config called before on_connect()'
         session = ACPv2Session(
             cwd=cwd,
             mcp_servers=mcp_servers or [],

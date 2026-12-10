@@ -35,10 +35,10 @@ class _V2UnsupportedV1Client(Client):
         return RuntimeError('ACP v1 client methods are unavailable on an ACP v2 connection')
 
     def on_connect(self, conn: object) -> None:
-        return None  # pragma: no cover
+        return None
 
     async def session_update(self, session_id: str, update: object, **kwargs: object) -> None:
-        raise self._unsupported()  # pragma: no cover
+        raise self._unsupported()
 
     async def request_permission(
         self,
@@ -47,7 +47,7 @@ class _V2UnsupportedV1Client(Client):
         options: list[schema.PermissionOption],
         **kwargs: object,
     ) -> schema.RequestPermissionResponse:
-        raise self._unsupported()  # pragma: no cover
+        raise self._unsupported()
 
     async def read_text_file(
         self, session_id: str, path: str, line: int | None = None, limit: int | None = None, **kwargs: object
@@ -57,7 +57,7 @@ class _V2UnsupportedV1Client(Client):
     async def write_text_file(
         self, session_id: str, path: str, content: str, **kwargs: object
     ) -> schema.WriteTextFileResponse | None:
-        raise self._unsupported()  # pragma: no cover
+        raise self._unsupported()
 
     async def create_terminal(
         self,
@@ -69,35 +69,35 @@ class _V2UnsupportedV1Client(Client):
         output_byte_limit: int | None = None,
         **kwargs: object,
     ) -> schema.CreateTerminalResponse:
-        raise self._unsupported()  # pragma: no cover
+        raise self._unsupported()
 
     async def wait_for_terminal_exit(
         self, session_id: str, terminal_id: str, **kwargs: object
     ) -> schema.WaitForTerminalExitResponse:
-        raise self._unsupported()  # pragma: no cover
+        raise self._unsupported()
 
     async def terminal_output(
         self, session_id: str, terminal_id: str, **kwargs: object
     ) -> schema.TerminalOutputResponse:
-        raise self._unsupported()  # pragma: no cover
+        raise self._unsupported()
 
     async def kill_terminal(
         self, session_id: str, terminal_id: str, **kwargs: object
     ) -> schema.KillTerminalResponse | None:
-        raise self._unsupported()  # pragma: no cover
+        raise self._unsupported()
 
     async def release_terminal(
         self, session_id: str, terminal_id: str, **kwargs: object
     ) -> schema.ReleaseTerminalResponse | None:
-        raise self._unsupported()  # pragma: no cover
+        raise self._unsupported()
 
     async def create_elicitation(
         self, message: str, mode: schema.ElicitationMode, **kwargs: object
     ) -> schema.CreateElicitationResponse:
-        raise self._unsupported()  # pragma: no cover
+        raise self._unsupported()
 
     async def complete_elicitation(self, elicitation_id: str, **kwargs: object) -> None:
-        raise self._unsupported()  # pragma: no cover
+        raise self._unsupported()
 
     async def mcp_message(
         self,
@@ -109,7 +109,7 @@ class _V2UnsupportedV1Client(Client):
         tool_call_id: str | None = None,
         **kwargs: object,
     ) -> schema.MessageMcpResponse:
-        raise self._unsupported()  # pragma: no cover
+        raise self._unsupported()
 
     async def auth_status_update(
         self,
@@ -117,13 +117,13 @@ class _V2UnsupportedV1Client(Client):
         accounts: list[schema.AuthAccount] | None = None,
         **kwargs: object,
     ) -> None:
-        raise self._unsupported()  # pragma: no cover
+        raise self._unsupported()
 
     async def ext_method(self, method: str, params: dict[str, object]) -> dict[str, object]:
-        raise RequestError.method_not_found(method)  # pragma: no cover
+        raise RequestError.method_not_found(method)
 
     async def ext_notification(self, method: str, params: dict[str, object]) -> None:
-        return None  # pragma: no cover
+        return None
 
 
 def _bridge_v1_session_config(
@@ -160,22 +160,27 @@ class ACPRouter(AgentProtocolRouter):
         *,
         v1: Callable[[V1AgentSideConnection], PydanticAIACPAgent[AgentDepsT, OutputDataT]],
         v2: Callable[[V2AgentSideConnection], PydanticAIACPv2Agent[AgentDepsT, OutputDataT]],
-        v2_adapters: list[PydanticAIACPv2Agent[AgentDepsT, OutputDataT]],
     ) -> None:
-        super().__init__(v1=v1, v2=v2)
-        self._v2_adapters = v2_adapters
+        self._v2_closers: list[Callable[[], Awaitable[None]]] = []
+
+        def tracked_v2(conn: V2AgentSideConnection) -> PydanticAIACPv2Agent[AgentDepsT, OutputDataT]:
+            adapter = v2(conn)
+            self._v2_closers.append(adapter.aclose)
+            return adapter
+
+        super().__init__(v1=v1, v2=tracked_v2)
 
     async def aclose(self) -> None:
         """Cancel and await background turns across all created ACP v2 adapters."""
         with anyio.CancelScope(shield=True):
-            for adapter in list(self._v2_adapters):
-                await adapter.aclose()
-            self._v2_adapters.clear()
+            for closer in list(self._v2_closers):
+                await closer()
+            self._v2_closers.clear()
 
     async def run(
         self,
-        input_stream: object = None,
-        output_stream: object = None,
+        input_stream: asyncio.StreamWriter | None = None,
+        output_stream: asyncio.StreamReader | None = None,
         *,
         stdio_buffer_limit_bytes: int = 50 * 1024 * 1024,
         **connection_kwargs: object,
@@ -241,8 +246,6 @@ def create_acp_router(
     resolved_v1_cls = v1_agent_cls if v1_agent_cls is not None else PydanticAIACPAgent[AgentDepsT, OutputDataT]
     resolved_v2_cls = v2_agent_cls if v2_agent_cls is not None else PydanticAIACPv2Agent[AgentDepsT, OutputDataT]
 
-    v2_adapters: list[PydanticAIACPv2Agent[AgentDepsT, OutputDataT]] = []
-
     def build_v1(_conn: V1AgentSideConnection) -> PydanticAIACPAgent[AgentDepsT, OutputDataT]:
         return resolved_v1_cls(
             agent,
@@ -261,7 +264,7 @@ def create_acp_router(
         )
 
     def build_v2(_conn: V2AgentSideConnection) -> PydanticAIACPv2Agent[AgentDepsT, OutputDataT]:
-        adapter = resolved_v2_cls(
+        return resolved_v2_cls(
             agent,
             deps=deps,
             name=name,
@@ -276,10 +279,8 @@ def create_acp_router(
             model_resolver=model_resolver,
             usage_limits=usage_limits,
         )
-        v2_adapters.append(adapter)
-        return adapter
 
-    return ACPRouter(v1=build_v1, v2=build_v2, v2_adapters=v2_adapters)
+    return ACPRouter(v1=build_v1, v2=build_v2)
 
 
 async def run_acp_stdio(

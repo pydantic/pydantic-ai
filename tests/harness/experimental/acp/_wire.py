@@ -218,16 +218,16 @@ class wire_v2_agent:
                 await writer.wait_closed()
 
 
-class wire_router_v1:
+class _RouterV1Wire(Generic[ClientT]):
     """Connect a v1 client to a dual-stack `AgentProtocolRouter` over an in-memory socket pair."""
 
-    def __init__(self, router: AgentProtocolRouter, client: WireClient | None = None) -> None:
+    def __init__(self, router: AgentProtocolRouter, client: ClientT) -> None:
         self._router = router
-        self._client = client if client is not None else WireClient()
+        self._client = client
         self._server: asyncio.Task[None] | None = None
         self._writers: tuple[asyncio.StreamWriter, asyncio.StreamWriter] | None = None
 
-    async def __aenter__(self) -> tuple[ClientSideConnection, WireClient]:
+    async def __aenter__(self) -> tuple[ClientSideConnection, ClientT]:
         agent_sock, client_sock = socket.socketpair()
         agent_reader, agent_writer = await asyncio.open_connection(sock=agent_sock)
         client_reader, client_writer = await asyncio.open_connection(sock=client_sock)
@@ -247,6 +247,23 @@ class wire_router_v1:
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
+
+
+@overload
+def wire_router_v1(router: AgentProtocolRouter, client: None = None) -> _RouterV1Wire[WireClient]: ...
+
+
+@overload
+def wire_router_v1(router: AgentProtocolRouter, client: ClientT) -> _RouterV1Wire[ClientT]: ...
+
+
+def wire_router_v1(
+    router: AgentProtocolRouter, client: ClientT | None = None
+) -> _RouterV1Wire[WireClient] | _RouterV1Wire[ClientT]:
+    """Connect a v1 client (default `WireClient`) to a dual-stack `AgentProtocolRouter`."""
+    if client is None:
+        return _RouterV1Wire(router, WireClient())
+    return _RouterV1Wire(router, client)
 
 
 class wire_router_v2:
