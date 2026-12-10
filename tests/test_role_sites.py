@@ -113,11 +113,13 @@ ROLE_SITES: dict[Site, str] = {
     ),
     # The framing primitives.
     (CORE + '_framing.py', 'system_frame', SYSTEM_FRAME): (
-        'the primitive that wraps text as a `<system>` block, escaping a `<system>` tag in the body '
-        '(`neutralize_voice_tag`); its callers are the sites listed from `models/__init__.py`'
+        'the primitive that wraps text as a `<system>` block, the body as written: it does not escape a `<system>` tag '
+        'in it, so what reaches it is operator-resolved or framework text, and lookalike notes cover copied tags; '
+        'its callers are the sites listed from `models/__init__.py`'
     ),
     (CORE + '_framing.py', 'system_frame#2', SYSTEM_FRAME): (
-        'the unsealed branch of the same primitive: the `<system>` frame with the tag escaped in the body'
+        'the unsealed branch of the same primitive: the `<system>` frame from `frame(SYSTEM_TAG, body)`, the body as '
+        'written and not escaped'
     ),
     (CORE + '_framing.py', 'lookalike_note_announcement', SYSTEM_FRAME): (
         "the framework's fixed announcement of how `<system>` blocks look on this model; no interpolated content"
