@@ -145,6 +145,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     trust_folder,
     trust_scope,
 )
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFFS
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
@@ -1352,6 +1353,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             *permissions,
             self._question_status,
             self._footer_activity,
+            WRITE_DIFFS,
             NON_STRICT_SCHEMAS,
         )
         if self.session.delegations is not None:
