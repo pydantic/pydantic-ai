@@ -37,15 +37,22 @@ from pydantic_ai_pax.config import Settings, resolve_settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
+from pydantic_ai_pax.runtime.eager_timing import EagerTiming
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.speculation import Speculation
-from pydantic_ai_pax.runtime.speculative_mode import sandboxed_tool
+from pydantic_ai_pax.runtime.speculative_mode import (
+    ShowSandboxCalls,
+    SpeculativeExecution,
+    WorkspaceCodeMode,
+    sandboxed_tool,
+)
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 from tests.conftest import try_import
 
 with try_import() as ipython_imports_successful:
     from pydantic_ai_pax.runtime.ipython_mode import (
+        IPythonExecution,
         SessionIPythonKernel,
         WorkspaceIPythonCodeMode,
         ipython_capabilities,
@@ -204,12 +211,11 @@ class TestCodeModeBackendSetting:
         store.set('run.code_mode', True)
         context = CommandContext(settings=store.load(), store=store, apply_setting=lambda key, settings: None)
         bound = Speculation(context=context, console=Console(file=io.StringIO())).capabilities([])
-        assert [type(cap).__name__ for cap in bound] == [
-            'WorkspaceCodeMode',
-            'EagerTiming',
-            'SpeculativeExecution',
-            'ShowSandboxCalls',
-        ]
+        assert len(bound) == 4
+        assert isinstance(bound[0], WorkspaceCodeMode)
+        assert isinstance(bound[1], EagerTiming)
+        assert isinstance(bound[2], SpeculativeExecution)
+        assert isinstance(bound[3], ShowSandboxCalls)
 
     def test_code_mode_off_binds_nothing_even_with_ipython_backend(self, tmp_path: Path) -> None:
         store = SettingsStore(tmp_path / 'config.db')
@@ -308,7 +314,7 @@ class TestIPythonCodeModeBehavior:
         _assert_process_gone(second_pid)
 
     @pytest.mark.moves_cache_prefix(
-        reason='resuming a conversation on a fresh IPython kernel adds a one-turn restart notice to instructions'
+        reason='resuming a conversation on a fresh IPython kernel adds a restart notice to instructions'
     )
     @pytest.mark.subprocess(
         reason='starts real IPython kernels across a resumed session to verify restart instructions'
@@ -335,11 +341,13 @@ class TestIPythonCodeModeBehavior:
             await resumed_shell.run_turn(TurnStart(text='turn-2'), headless=True)
             await resumed_shell.run_turn(TurnStart(text='turn-3'), headless=True)
             assert resumed_script.results == [10, 11]
-            assert (
+            notice = (
                 'The kernel was restarted; names defined by earlier `run_code` calls in this conversation '
                 'are gone, so re-run what you need.'
-            ) in resumed_script.instructions[0]
-            assert 'The kernel was restarted' not in resumed_script.instructions[1]
+            )
+            assert notice in resumed_script.instructions[0]
+            assert notice in resumed_script.instructions[1]
+            assert resumed_script.instructions[0] == resumed_script.instructions[1]
         finally:
             await resumed_shell.close('exit')
 
@@ -562,6 +570,25 @@ class TestIPythonCodeModeBehavior:
         finally:
             await shell.close('exit')
 
+    async def test_read_only_workspace_refuses_ipython_backend(self, tmp_path: Path) -> None:
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(
+            tmp_path,
+            Agent(script.model()),
+            code_mode=True,
+            backend='ipython',
+            permissions='full',
+            plugins=(LocalWorkspace(tmp_path, read_only=True),),
+        )
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert 'read-only workspace' in str(ended.error)
+            assert 'run.code_mode_backend monty' in str(ended.error)
+        finally:
+            await shell.close('exit')
+
     async def test_session_kernel_scoping_and_standalone_unconfigured_workspace(self, tmp_path: Path) -> None:
         active = 'conv-1'
         session_kernel = SessionIPythonKernel(session_id=lambda: active)
@@ -594,8 +621,12 @@ class TestIPythonCodeModeBehavior:
         await agent.run('no-code')
         assert 'within this run' in script.instructions[0]
         assert script.tool_names == [['run_code']]
-        # Passing `granted=None` (e.g. an opaque agent) leaves static permissions empty.
+        # Passing `granted=None` (e.g. an opaque agent) leaves static permissions empty,
+        # and the IPython bundle excludes Monty-only capabilities (`EagerTiming` / `SpeculativeExecution`).
         opaque_bundle = ipython_capabilities(None)
+        assert len(opaque_bundle) == 3
         assert isinstance(opaque_bundle[0], WorkspaceIPythonCodeMode)
+        assert isinstance(opaque_bundle[1], IPythonExecution)
+        assert isinstance(opaque_bundle[2], ShowSandboxCalls)
         assert opaque_bundle[0] == WorkspaceIPythonCodeMode(tools=sandboxed_tool)
         assert opaque_bundle[0].permissions == ()

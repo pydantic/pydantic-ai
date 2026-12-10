@@ -2648,9 +2648,9 @@ tools become synchronous functions inside the kernel (no `await`), while
 runs full CPython on this machine with your local permissions (not a sandbox),
 requires `/permissions full`, keeps state in memory across `run_code` calls and
 prompts for the live session, and is shut down on `/new`, `/resume`, or exit.
-Bubblewrapped, remote, and VM `/workspace` sandboxes refuse the IPython backend,
-and Monty-only features (eager and speculative execution, saved `sessions.repl/`
-state, workspace mounts, and `/monty`) do not apply.
+Read-only, bubblewrapped, remote, and VM `/workspace` sandboxes refuse the
+IPython backend, and Monty-only features (eager and speculative execution,
+saved `sessions.repl/` state, workspace mounts, and `/monty`) do not apply.
 
 The sandbox keeps its variables, functions, and imports from one prompt to the
 next. Pax saves them with the session when each turn ends, so `/resume` and

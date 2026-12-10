@@ -140,7 +140,7 @@ class SessionIPythonKernel:
     _kernel: IPythonKernel | None = field(default=None, init=False, repr=False)
     _conversation_id: str | None = field(default=None, init=False, repr=False)
     _cwd: str | None = field(default=None, init=False, repr=False)
-    _restarted_for_turn: bool = field(default=False, init=False, repr=False)
+    _started_at_message: int = field(default=0, init=False, repr=False)
 
     def keeps(self, ctx: RunContext[object]) -> bool:
         """Whether `ctx` is the session's own run, which shares this kernel across prompts."""
@@ -148,8 +148,8 @@ class SessionIPythonKernel:
         return active is not None and ctx.conversation_id == active
 
     def restarted(self, ctx: RunContext[object]) -> bool:
-        """Whether this turn started a fresh kernel after earlier `run_code` calls in the conversation."""
-        return self.keeps(ctx) and self._restarted_for_turn
+        """Whether `ctx.messages` contains `run_code` calls from before this kernel started."""
+        return self.keeps(ctx) and _has_run_code(ctx.messages[: self._started_at_message])
 
     async def kernel_for(self, ctx: RunContext[object], *, cwd: str | None) -> IPythonKernel | None:
         """The shared session kernel for the session's own run, or `None` for sub-agents and forks."""
@@ -162,9 +162,7 @@ class SessionIPythonKernel:
             self._kernel = IPythonKernel(cwd=cwd)
             self._conversation_id = conversation_id
             self._cwd = cwd
-            self._restarted_for_turn = _has_run_code(ctx.messages)
-        else:
-            self._restarted_for_turn = False
+            self._started_at_message = len(ctx.messages)
         return self._kernel
 
     async def close(self) -> None:
@@ -172,7 +170,7 @@ class SessionIPythonKernel:
         kernel, self._kernel = self._kernel, None
         self._conversation_id = None
         self._cwd = None
-        self._restarted_for_turn = False
+        self._started_at_message = 0
         if kernel is not None:
             await kernel.shutdown()
 
@@ -224,6 +222,12 @@ class _SessionIPythonToolset(WrapperToolset[AgentDepsT]):
                 'code mode with `/set run.code_mode false`.'
             )
         _require_full_permissions(ctx, permissions=self.permissions, permission_mode=self.permission_mode)
+        if ctx.workspace.read_only:
+            raise UserError(
+                'IPython code mode (`run.code_mode_backend = "ipython"`) cannot be used with a read-only '
+                'workspace. Switch back with `/set run.code_mode_backend monty` or turn off code mode with '
+                '`/set run.code_mode false`.'
+            )
         cwd = None if isinstance(ctx.workspace.backend, UnavailableWorkspace) else await ctx.workspace.working_dir()
         shared = (
             await self.session_kernel.kernel_for(ctx, cwd=cwd) if self.session_kernel is not None else toolset.kernel
