@@ -35,6 +35,7 @@ import pytest
 import tenacity
 import yaml
 from anthropic import APITimeoutError, AsyncAnthropic, RateLimitError
+from openai import APITimeoutError as OpenAIAPITimeoutError
 from opentelemetry.instrumentation.httpx import HTTPX2ClientInstrumentor
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -61,7 +62,7 @@ from pydantic_ai_gh_aw_shim import (
 
 from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.capabilities import NativeTool
-from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
     BinaryContent,
@@ -81,8 +82,11 @@ from pydantic_ai.models import Model as _Model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, PrefixedToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -955,6 +959,11 @@ def test_web_fetch_only_enabled_on_real_anthropic(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://proxy.example.com/api.anthropic.com')
     assert shim._anthropic_native_capabilities() == []  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.delenv('ANTHROPIC_BASE_URL', raising=False)
+    monkeypatch.setenv('OPENAI_BASE_URL', 'http://host.docker.internal:10000/v1')
+    openai_model, _ = shim.build_model(shim.Args(model='openai-chat:deepseek-v4.1-flash-fast'))
+    assert shim._anthropic_native_capabilities(openai_model) == []  # pyright: ignore[reportPrivateUsage]
 
 
 def test_todo_write_renders_plan_via_harness():
@@ -2669,6 +2678,36 @@ def test_build_model_applies_llm_timeout_and_retries(monkeypatch: pytest.MonkeyP
     client = model.provider.client  # type: ignore[attr-defined]
     assert client.timeout == shim._LLM_TIMEOUT  # pyright: ignore[reportPrivateUsage]
     assert client.max_retries == shim._LLM_MAX_RETRIES  # pyright: ignore[reportPrivateUsage]
+
+
+def test_build_model_supports_openai_chat_deepseek_and_compatible(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv('OPENAI_BASE_URL', 'http://host.docker.internal:10000/v1')
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+
+    deepseek_model, deepseek_label = shim.build_model(shim.Args(model='openai-chat:deepseek-v4.1-flash-fast'))
+    assert deepseek_label == 'openai-chat:deepseek-v4.1-flash-fast'
+    assert isinstance(deepseek_model, OpenAIChatModel)
+    assert isinstance(deepseek_model._provider, DeepSeekProvider)  # pyright: ignore[reportPrivateUsage]
+    assert deepseek_model.base_url == 'http://host.docker.internal:10000/v1/'
+    assert deepseek_model.client.api_key == shim.PROXY_BEARER_PLACEHOLDER
+    assert deepseek_model.client.timeout == shim._LLM_TIMEOUT  # pyright: ignore[reportPrivateUsage]
+    assert deepseek_model.client.max_retries == shim._LLM_MAX_RETRIES  # pyright: ignore[reportPrivateUsage]
+    assert deepseek_model.profile.get('supports_thinking') is True
+    assert deepseek_model.profile.get('thinking_enabled_by_default') is True
+    assert deepseek_model.profile.get('openai_chat_thinking_field') == 'reasoning_content'
+
+    other_model, other_label = shim.build_model(shim.Args(model='openai-chat:qwen/qwen3-coder'))
+    assert other_label == 'openai-chat:qwen/qwen3-coder'
+    assert isinstance(other_model, OpenAIChatModel)
+    assert isinstance(other_model._provider, OpenAICompatibleProvider)  # pyright: ignore[reportPrivateUsage]
+    assert other_model.base_url == 'http://host.docker.internal:10000/v1/'
+
+
+def test_failure_details_recognizes_openai_timeout():
+    cause = OpenAIAPITimeoutError(request=httpx2.Request('POST', 'https://api.refuseless.com/v1/chat/completions'))
+    error = ModelAPIError(model_name='deepseek-v4.1-flash-fast', message='Request timed out.')
+    error.__cause__ = cause
+    assert shim.failure_details(error) == {'kind': 'timeout'}
 
 
 _MESSAGE_RESPONSE = {

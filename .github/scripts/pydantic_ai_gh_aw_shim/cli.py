@@ -13,19 +13,15 @@ The legacy runner accepts Claude Code CLI arguments:
 
 With `engine.command` pointing to this shim, `<command>` speaks Claude
 Code's argv, recovers the prompt, builds a `pydantic-ai` agent backed by
-the gh-aw-injected Anthropic-compatible proxy, exposes Claude-named
+the gh-aw-injected API proxy (`OPENAI_BASE_URL` for `openai-chat:` models or
+`ANTHROPIC_BASE_URL` for Anthropic models), exposes Claude-named
 tools plus gh-aw's MCP servers (GitHub + the `safeoutputs` write-sink),
 enforces gh-aw's `--allowed-tools` allow-list, and emits Claude-compatible
 `stream-json` so gh-aw's log parser and token accounting keep working.
 
-Like Claude Code itself, the shim only talks to Anthropic-shape APIs
-(`ANTHROPIC_BASE_URL` → Anthropic or another Anthropic-compatible endpoint).
-No OpenAI path — the legacy `engine.id: claude` contract is
-Anthropic-shape end to end.
-
 Credentials note: under gh-aw the real API key is *excluded* from the
-agent container (`awf --exclude-env ANTHROPIC_API_KEY`). The AWF
-api-proxy injects it transparently; the shim only ever sends a
+agent container (`awf --exclude-env OPENAI_API_KEY` / `ANTHROPIC_API_KEY`).
+The AWF api-proxy injects it transparently; the shim only ever sends a
 placeholder bearer to the proxy base URL — never a real upstream key.
 
 This module is loaded as the `pydantic_ai_gh_aw_shim.cli` submodule;
@@ -59,6 +55,7 @@ import httpx2
 import logfire
 from anthropic import APITimeoutError, AsyncAnthropic
 from fastmcp.exceptions import McpError
+from openai import APITimeoutError as OpenAIAPITimeoutError, AsyncOpenAI
 from opentelemetry.trace import Span, Status, StatusCode, get_current_span, get_tracer
 from pydantic import Field, TypeAdapter, ValidationError
 from tenacity import RetryCallState, wait_random_exponential
@@ -111,8 +108,11 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.native_tools import WebFetchTool
 from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.retries import AsyncHTTPX2TenacityTransport, RetryConfig
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, PrefixedToolset, ToolsetTool, WrapperToolset
@@ -145,12 +145,14 @@ def _is_anthropic(base_url: str | None) -> bool:
     return not base_url or urlparse(base_url).hostname == 'api.anthropic.com'
 
 
-def _anthropic_native_capabilities() -> list[NativeTool]:
+def _anthropic_native_capabilities(model: object | None = None) -> list[NativeTool]:
     """`NativeTool(WebFetchTool())` for real Anthropic only.
 
-    Anthropic-compatible endpoints may not implement Anthropic's
+    Anthropic-compatible and OpenAI-compatible endpoints may not implement Anthropic's
     `web_fetch_20250910` server-side tool.
     """
+    if model is not None and not isinstance(model, AnthropicModel):
+        return []
     if _is_anthropic(os.environ.get('ANTHROPIC_BASE_URL')):
         return [NativeTool(WebFetchTool())]
     return []
@@ -1086,32 +1088,47 @@ def resolve_prompt(args: Args) -> str:
 def build_model(args: Args) -> tuple[Model, str]:
     """Build the `pydantic-ai` model and a human-readable label.
 
-    Anthropic-only — the shim behaves like the stock Claude Code CLI:
-    gh-aw sets `ANTHROPIC_BASE_URL` (its in-cluster transparent proxy)
-    and the AWF api-proxy injects the real key on outgoing requests.
+    Supports `openai-chat:<name>` (OpenAI Chat Completions via `OPENAI_BASE_URL`,
+    using `DeepSeekProvider` for `deepseek-*` models and `OpenAICompatibleProvider`
+    for other models) as well as Anthropic (`anthropic:<name>` or bare model name
+    for the legacy CLI runner via `ANTHROPIC_BASE_URL`).
 
-    **Why we construct `AsyncAnthropic` ourselves** instead of letting
-    `pydantic-ai`'s `AnthropicProvider` auto-configure: gh-aw runs the
-    agent step in a sandbox that excludes `ANTHROPIC_API_KEY` from the
-    container env (`awf --exclude-env ANTHROPIC_API_KEY` — a security
-    measure so the real key never reaches the agent). `pydantic-ai`'s
-    auto-config requires that env var to be present, so it errors out
-    under gh-aw. The explicit `AsyncAnthropic(auth_token=...)` path lets
-    the SDK construct a request with a bearer `Authorization` header
-    (the non-secret placeholder under AWF). The api-proxy sidecar strips
-    client-supplied `Authorization` and `x-api-key` headers, then injects
-    the real `x-api-key` from its isolated `ANTHROPIC_API_KEY`.
-    This is a gh-aw constraint, not a pydantic-ai one; upstream gh-aw
-    could lift it by allowing the agent to read the key directly, but
-    that would break the credential-isolation guarantee.
+    **Why we construct `AsyncOpenAI` / `AsyncAnthropic` ourselves** instead of letting
+    `pydantic-ai` auto-configure: gh-aw runs the agent step in a sandbox that excludes
+    `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` from the container env (`awf --exclude-env`
+    so the real key never reaches the agent). Constructing the SDK client explicitly
+    lets it send a non-secret placeholder token to the AWF api-proxy sidecar, which
+    replaces the auth header with the real upstream key on the outbound wire.
 
     Model name resolution (in priority order):
-      1. `--model X` argv flag (from Claude Code's CLI surface).
-      2. `ANTHROPIC_MODEL` env var (standard Anthropic SDK convention;
-         gh-aw populates this from the workflow's `engine.model:` field).
+      1. `--model X` argv flag (with optional `openai-chat:` or `anthropic:` prefix).
+      2. `ANTHROPIC_MODEL` env var (legacy CLI convention).
       3. Fallback default `claude-sonnet-4-6`.
     """
-    model_name = args.model or os.environ.get('ANTHROPIC_MODEL') or 'claude-sonnet-4-6'
+    raw_model = args.model
+    if raw_model and raw_model.startswith('openai-chat:'):
+        model_name = raw_model.removeprefix('openai-chat:')
+        openai_base = os.environ.get('OPENAI_BASE_URL')
+        api_key = os.environ.get('OPENAI_API_KEY') or PROXY_BEARER_PLACEHOLDER
+        logger.info('openai-chat model=%s base_url=%s', model_name, openai_base or '(default)')
+        client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=openai_base,
+            timeout=_LLM_TIMEOUT,
+            max_retries=_LLM_MAX_RETRIES,
+            http_client=httpx2.AsyncClient(transport=rate_limit_retry_transport(), timeout=_LLM_TIMEOUT),
+        )
+        # DeepSeekProvider applies the DeepSeek V4 thinking/reasoning_content profile on the pinned runtime.
+        provider = (
+            DeepSeekProvider(openai_client=client)
+            if model_name.lower().startswith('deepseek-')
+            else OpenAICompatibleProvider('openai-compatible', openai_client=client)
+        )
+        return OpenAIChatModel(model_name, provider=provider), f'openai-chat:{model_name}'
+
+    if raw_model and raw_model.startswith('anthropic:'):
+        raw_model = raw_model.removeprefix('anthropic:')
+    model_name = raw_model or os.environ.get('ANTHROPIC_MODEL') or 'claude-sonnet-4-6'
     anthropic_base = os.environ.get('ANTHROPIC_BASE_URL')
     auth_token = (
         os.environ.get('ANTHROPIC_AUTH_TOKEN') or os.environ.get('ANTHROPIC_API_KEY') or PROXY_BEARER_PLACEHOLDER
@@ -1317,7 +1334,7 @@ def emit_result(
 
 
 def provider_health() -> dict[str, object]:
-    """The run's identity in the record `agent_provider_health.py` reads; callers add `failure`."""
+    """The run's identity in `PAI_RESULT_METADATA` and the legacy result record; callers add `failure`."""
     run_attempt: int | None = None
     try:
         parsed_attempt = int(os.environ.get('PYDANTIC_AI_RUN_ATTEMPT', ''))
@@ -1344,7 +1361,9 @@ def failure_details(error: BaseException | None) -> dict[str, object]:
         kind = 'time_limit'
     elif isinstance(error, (asyncio.TimeoutError, TimeoutError)):
         kind = 'timeout'
-    elif isinstance(error, ModelAPIError) and isinstance(error.__cause__, (APITimeoutError, httpx2.TimeoutException)):
+    elif isinstance(error, ModelAPIError) and isinstance(
+        error.__cause__, (APITimeoutError, OpenAIAPITimeoutError, httpx2.TimeoutException)
+    ):
         kind = 'timeout'
     elif isinstance(error, ModelHTTPError):
         http_status = error.status_code
@@ -1551,7 +1570,7 @@ async def task(ctx: RunContext[object], description: str, prompt: str) -> str:
         capabilities=[
             local_workspace(),
             MarkTimedOutSpans(),
-            *_anthropic_native_capabilities(),
+            *_anthropic_native_capabilities(ctx.model),
             ProcessEventStream(_stream_events),
         ],
     )
@@ -1635,7 +1654,7 @@ async def _run_with_timeout(
     usage = RunUsage()
     try:
         async with AsyncExitStack() as stack:
-            if isinstance(model, AnthropicModel):
+            if isinstance(model, (AnthropicModel, OpenAIChatModel)):
                 await stack.enter_async_context(model.client)
             async with _wall_clock_cap(budget):
                 return await run(prompt, model, label, claude_code_toolset, mcp_servers, session_id, usage=usage)
@@ -1686,7 +1705,7 @@ async def run(
             # The Claude tools act on `ctx.workspace`: the checkout at `$GITHUB_WORKSPACE`.
             local_workspace(),
             RecoverMCPToolErrors(),
-            *_anthropic_native_capabilities(),
+            *_anthropic_native_capabilities(model),
             ProcessHistory(compact_history),
             ProcessEventStream(_stream_events),
             MarkTimedOutSpans(),
