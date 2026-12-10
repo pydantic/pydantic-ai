@@ -13,6 +13,9 @@ from unittest.mock import MagicMock
 import pytest
 from dirty_equals import IsStr
 from inline_snapshot import snapshot
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from pydantic_ai import Agent, AgentRunResult
@@ -43,6 +46,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext
@@ -979,6 +983,48 @@ ok</judge_feedback></system>
         await agent.run('do the thing')
 
         assert agent_run_names(capfire) == ['trajectory_judge', 'outer']
+
+    async def test_a_judge_agent_keeps_its_own_instrumentation(self, capfire: CaptureLogfire) -> None:
+        """A caller-supplied judge `Agent` is traced by its own instrumentation, not the judged run's."""
+        judged = asyncio.Event()
+        judge_exporter = InMemorySpanExporter()
+        judge_provider = TracerProvider()
+        judge_provider.add_span_processor(SimpleSpanProcessor(judge_exporter))
+        judge = Agent(
+            FunctionModel(lambda _messages, _info: _all_good_response()),
+            name='own-judge',
+            output_type=[AllGood, Steer],
+            capabilities=[Instrumentation(settings=InstrumentationSettings(tracer_provider=judge_provider))],
+        )
+
+        def main_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('work', {})])
+            return _text_response('done')
+
+        agent = Agent(
+            FunctionModel(main_fn),
+            name='outer',
+            capabilities=[
+                TrajectoryJudge(agent=judge, every=1, on_verdict=lambda _: judged.set()),
+                Instrumentation(),
+            ],
+        )
+
+        @agent.tool_plain
+        async def work() -> str:
+            await asyncio.wait_for(judged.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            return 'worked'
+
+        await agent.run('do the thing')
+
+        assert agent_run_names(capfire) == ['outer']
+        # Every judge run, one per verdict, goes to the judge's own tracer.
+        assert {
+            span.attributes['agent_name']
+            for span in judge_exporter.get_finished_spans()
+            if span.attributes and 'agent_name' in span.attributes
+        } == {'own-judge'}
 
     async def test_all_good_injects_nothing(self) -> None:
         delivered = asyncio.Event()

@@ -1,6 +1,6 @@
 """Tests for `parent_instrumentation`, how a capability's internal agent is instrumented.
 
-These are unit tests on `TestModel` and `FunctionModel` rather than VCR recordings: what they check is the spans the
+These are unit tests on `TestModel` rather than VCR recordings: what they check is the spans the
 local OpenTelemetry tracer produces and how they nest, which no recorded provider exchange can show.
 """
 
