@@ -955,10 +955,16 @@ def _classify_validation_failure(error: ValidationError) -> tuple[_ValidationFai
         # The whole arguments string was unparsable; no field-level errors are meaningful.
         return 'not_json', ()
 
-    # Anything that isn't an extra or missing key (int_parsing, string_type, list_type, ...) is a type mismatch.
+    # Models and typed dicts report extra and missing keys as `extra_forbidden` and `missing`; dataclasses and
+    # `validate_call` signatures use the `*_argument` types. Anything else (int_parsing, string_type, ...) is a type
+    # mismatch.
     kind_by_error_type: dict[str, _ValidationFailureKind] = {
         'extra_forbidden': 'unknown_keys_only',
+        'unexpected_keyword_argument': 'unknown_keys_only',
         'missing': 'missing_required_only',
+        'missing_argument': 'missing_required_only',
+        'missing_keyword_only_argument': 'missing_required_only',
+        'missing_positional_only_argument': 'missing_required_only',
     }
     kinds: set[_ValidationFailureKind] = {kind_by_error_type.get(err['type'], 'type_mismatch_only') for err in errors}
     if len(kinds) != 1:

@@ -15,6 +15,7 @@ from dirty_equals import IsJson, IsList
 from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.trace import StatusCode
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, model_serializer
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -1946,7 +1947,17 @@ class _ToolArgsEntry(BaseModel):
     a: int
 
 
-def _raise_extra_key_without_location(ctx: RunContext[Any], x: int, entries: dict[str, _ToolArgsEntry] | None) -> None:
+@pydantic_dataclass(config=ConfigDict(extra='forbid'))
+class _ToolArgsDataclassEntry:
+    a: int
+
+
+def _raise_missing_argument(ctx: RunContext[Any], x: int, **_: Any) -> None:
+    # A hand-built error, as an args validator using `validate_call` might raise for a missing argument.
+    raise ValidationError.from_exception_data('args', [{'type': 'missing_argument', 'loc': ('y',), 'input': {}}])
+
+
+def _raise_extra_key_without_location(ctx: RunContext[Any], x: int, **_: Any) -> None:
     # A hand-built error, as an args validator might raise: it names no location, so there is no key to record.
     raise ValidationError.from_exception_data('args', [{'type': 'extra_forbidden', 'loc': (), 'input': 1}])
 
@@ -1988,11 +1999,25 @@ _UNKNOWN_KEYS = 'pydantic_ai.tool.validation_failure.unknown_keys'
             id='nested-unknown-key-by-leaf-name-once',
         ),
         pytest.param(
+            {'x': 1, 'dataclass_entries': {'e1': {'a': 1, 'bogus': 2}}},
+            True,
+            None,
+            {_KIND: 'unknown_keys_only', _UNKNOWN_KEYS: ('bogus',)},
+            id='nested-dataclass-unknown-key',
+        ),
+        pytest.param(
             {'x': 1},
             True,
             _raise_extra_key_without_location,
             {_KIND: 'unknown_keys_only'},
             id='args-validator-unknown-key-without-location',
+        ),
+        pytest.param(
+            {'x': 1},
+            True,
+            _raise_missing_argument,
+            {_KIND: 'missing_required_only'},
+            id='args-validator-missing-argument',
         ),
         pytest.param({'x': 'not-an-int'}, True, None, {_KIND: 'type_mismatch_only'}, id='type-mismatch'),
         pytest.param({}, True, None, {_KIND: 'missing_required_only'}, id='missing-required'),
@@ -2029,7 +2054,11 @@ def test_tool_argument_validation_failure_span_classifies_the_failure(
 
     # The model never sends arguments that pass validation, so the tool body never runs.
     @agent.tool_plain(args_validator=args_validator)
-    def double(x: int, entries: dict[str, _ToolArgsEntry] | None = None) -> int:  # pragma: no cover
+    def double(  # pragma: no cover
+        x: int,
+        entries: dict[str, _ToolArgsEntry] | None = None,
+        dataclass_entries: dict[str, _ToolArgsDataclassEntry] | None = None,
+    ) -> int:
         return x * 2
 
     agent.run_sync('Use the tool')
