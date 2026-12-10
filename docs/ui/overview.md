@@ -84,6 +84,8 @@ If you're using a web framework not based on Starlette (e.g. Django or Flask) or
 3. The [`UIAdapter.encode_stream()`][pydantic_ai.ui.UIAdapter.encode_stream] method encodes the stream of protocol-specific events as SSE (HTTP Server-Sent Events) strings, which you can then return as a streaming response.
     - You can also use [`UIAdapter.streaming_response()`][pydantic_ai.ui.UIAdapter.streaming_response] to generate a Starlette/FastAPI streaming response directly from the protocol-specific event stream returned by `run_stream()`.
 
+To keep the history on the server here too, pass the same `conversation_store` and `conversation_scope` to the `UIAdapter()` constructor, or to [`UIAdapter.from_request()`][pydantic_ai.ui.UIAdapter.from_request]. The example below leaves them out, so it takes the history from the client.
+
 !!! note
     This example uses FastAPI, but can be modified to work with any web framework.
 
