@@ -143,9 +143,10 @@ asyncio.run(main())
 
 Key parameters: `store` (default `InMemoryStepStore()`), `agent_name` (prefix for the derived run id),
 `run_id` (explicit, single-use), `parent_run_id` (auto-filled when a tool of one persisted agent runs
-another in-process), `metadata: dict[str, str]`, and `capture_frontier=False` (also checkpoint the prompt
-and the model's proposed tool calls before execution, so a first-request failure or a kill mid-tool-cycle
-keeps them).
+another in-process), `metadata: dict[str, str]`, and `capture_frontier=False` (also checkpoint the initial
+prompt, any later request whose history changed after the preceding `CallToolsNode` save, and the model's
+response before tool execution). Regardless of `capture_frontier`, a snapshot whose state and messages
+match the last save is skipped (neither re-saved nor re-announced via `SnapshotSavedEvent`).
 
 Stores, all in `pydantic_ai_harness.step_persistence`, all async, all accepting
 `max_snapshots_per_run=None` (unbounded by default):

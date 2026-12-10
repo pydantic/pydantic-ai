@@ -3,7 +3,7 @@
 A panel asks the server again on triggers the page guesses, such as a turn ending. Three moments have each left one
 showing stale data: a turn the session keeps only after the page hears it end and asks again (#11874), a panel opened during a turn
 (#11983), and a running turn that writes while the panel is open (#12223). Each built-in panel below is checked at each
-one, and a plugin's panel at the two its view can catch.
+one, and a plugin's panel at the two its view can catch, plus a turn that starts and ends in one frame (#14408).
 """
 
 import json
@@ -192,13 +192,16 @@ def panels_ui(tmp_path_factory: pytest.TempPathFactory, serve: Serve) -> Iterato
         async def answer(
             messages: Sequence[ModelMessage], workspace: Path, *, scope: ChangeScope, diffs: bool = True
         ) -> Changes:
-            script = scripts[workspace.name]
-            if not script.hold_after_write and any(
-                isinstance(part, ToolReturnPart) for message in messages for part in message.parts
+            script = scripts.get(workspace.name)
+            if (
+                script is not None
+                and not script.hold_after_write
+                and any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
             ):
                 await script.next_turn_shown.wait()
             changes = await session_changes(messages, workspace, scope=scope, diffs=diffs)
-            script.answered.set()
+            if script is not None:
+                script.answered.set()
             return changes
 
         agents = {
@@ -229,16 +232,8 @@ async def send(page: Page, prompt: str) -> None:
     await composer.press('Enter')
 
 
-async def run_moment(
-    page: Page, panels_ui: PanelsUI, case: tuple[str, Moment], open_panel: Callable[[], Awaitable[None]]
-) -> Callable[[], None]:
-    """Open a fresh session for `case`, bring it to its moment with the panel open, and return what ends a held turn.
-
-    The session has then written `WRITTEN`, and a held turn, if any, is still running.
-    """
-    name = folder(*case)
-    title = f'{case[0]}, {case[1]}'
-    script = panels_ui.scripts[name]
+async def open_session(page: Page, panels_ui: PanelsUI, name: str, title: str) -> str:
+    """Create a fresh session in `name`, rename it to `title`, and open it in `page`."""
     session = panels_ui.fleet.new(name)
     # Saved, so it can be renamed.
     saved: list[ModelMessage] = []
@@ -248,6 +243,19 @@ async def run_moment(
     await page.locator('.sidebar').get_by_text(title, exact=True).click()
     await expect(page.locator('.session.current .session-title')).to_have_text(title)
     await expect(page.locator('.session[aria-busy="true"]')).to_have_count(0)
+    return session
+
+
+async def run_moment(
+    page: Page, panels_ui: PanelsUI, case: tuple[str, Moment], open_panel: Callable[[], Awaitable[None]]
+) -> Callable[[], None]:
+    """Open a fresh session for `case`, bring it to its moment with the panel open, and return what ends a held turn.
+
+    The session has then written `WRITTEN`, and a held turn, if any, is still running.
+    """
+    name = folder(*case)
+    script = panels_ui.scripts[name]
+    await open_session(page, panels_ui, name, f'{case[0]}, {case[1]}')
     activity = page.locator('.topbar-status .activity')
     moment = case[1]
 
@@ -300,3 +308,56 @@ async def test_a_plugin_panel_catches_up(page: Page, panels_ui: PanelsUI, moment
         await expect(page.get_by_role('complementary', name=now.title)).to_contain_text(now.note)
     finally:
         release()
+
+
+async def test_a_plugin_panel_catches_up_after_a_single_frame_turn(page: Page, panels_ui: PanelsUI) -> None:
+    """A plugin's open side panel catches up when a turn starts and ends in the same animation frame."""
+    await page.add_init_script("""
+      window.claiOnMessage = null;
+      const OriginalWebSocket = window.WebSocket;
+      window.WebSocket = class extends OriginalWebSocket {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener('message', (event) => {
+            window.claiOnMessage?.(JSON.parse(event.data));
+          });
+        }
+      };
+    """)
+    session = await open_session(page, panels_ui, 'plugin-panel-one-frame', 'Plugin panel, one frame')
+    [before] = listed(panels_ui)
+    await page.get_by_role('button', name=re.compile(rf'^Show {re.escape(before.title)}')).click()
+    panel = page.get_by_role('complementary', name=before.title)
+    await expect(panel).to_contain_text(before.note)
+
+    await page.evaluate(
+        """(session) => {
+          const real = window.requestAnimationFrame.bind(window);
+          const held = [];
+          let started = false;
+          let ended = false;
+          window.requestAnimationFrame = (callback) => held.push(callback);
+          window.claiOneFrame = new Promise((resolve) => {
+            window.claiOnMessage = (message) => {
+              if (message.type === 'turn_started' && message.session === session) started = true;
+              else if (message.type === 'turn_ended' && message.session === session) ended = true;
+              else if (message.type === 'sessions' && started && ended) {
+                window.claiOnMessage = null;
+                window.requestAnimationFrame = real;
+                queueMicrotask(() => {
+                  for (const callback of held.splice(0)) real(callback);
+                  resolve();
+                });
+              }
+            };
+          });
+        }""",
+        session,
+    )
+    assert panels_ui.fleet.post(f'/api/sessions/{session}/input', {'text': 'ping'}).status_code == 200
+    await page.evaluate('window.claiOneFrame')
+    await expect(page.locator('.user-bubble').filter(has_text='ping')).to_be_visible()
+
+    [now] = listed(panels_ui)
+    assert now.note != before.note
+    await expect(panel).to_contain_text(now.note)
