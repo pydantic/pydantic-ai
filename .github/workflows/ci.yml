@@ -1,4 +1,4 @@
-# description: Runs quality checks and the test matrix on pull requests, pushes to main and tags, and the merge queue, and publishes tagged releases to PyPI.
+# description: Runs quality checks and the test matrix on pull requests, pushes to main and tags, and the merge queue (a push to main can reuse the queue's results), and publishes tagged releases to PyPI.
 name: CI
 
 on:
@@ -862,7 +862,7 @@ jobs:
         # 3.14 collects coverage and 3.13 detects blocking calls, so both run every install; 3.11 and
         # 3.15, the oldest and newest, run only `standard`; 3.12 goes. A `pydantic-ai-pax`-only change
         # keeps its 3.11 leg too, which collects coverage there (see `COLLECT_COVERAGE`). The merge
-        # queue and `main` run every leg (see `merge_group` in `on:`). The value is the string
+        # queue runs every leg, as does a `main` push that doesn't reuse its results (see `merge_group` in `on:`). The value is the string
         # `'true'`, not the boolean `==` yields: `exclude` doesn't match `"true"` to `true`.
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         install:
@@ -1040,7 +1040,7 @@ jobs:
           include-hidden-files: true
 
   # The sharded jobs below assign whole test modules to shards by the per-test durations their
-  # shards uploaded on the latest `main` run (see `.github/scripts/shard_durations.py`). Fetching
+  # shards uploaded on the latest `main` run that ran them (see `.github/scripts/shard_durations.py`). Fetching
   # that baseline once here means every shard of this run splits from the same file, so each module
   # runs exactly once even if the API fails (the files are then empty and the split falls back to
   # module size). The REST fetch costs about 20 calls from the repository's `GITHUB_TOKEN` budget,
@@ -1162,8 +1162,8 @@ jobs:
         # 3.11 and 3.14 collect coverage and 3.13 enforces the per-test budget, so a pull request skips
         # 3.12, and 3.15 unless it changes only `pydantic-ai-harness`: the `test` job runs the newest
         # Python on a pull request, but not for that route, where this one-shard leg is the only 3.15
-        # run of `tests/harness` and `tests/pax`. The merge queue and `main` run every version here
-        # (see the `test` job's matrix).
+        # run of `tests/harness` and `tests/pax`. The merge queue runs every version here, as does a
+        # `main` push that doesn't reuse its results (see the `test` job's matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         include: >-
@@ -1974,7 +1974,8 @@ jobs:
   # Pax pastes images through Pillow's native macOS and Windows clipboard readers and through
   # `xclip` on Linux. Every other job runs on Linux and skips the opt-in native clipboard test, which
   # replaces the system clipboard: safe here, where each runner's clipboard belongs to this job alone.
-  # Skipped on tags: a clipboard regression is caught on its PR and on `main`, and must not hold a release.
+  # Skipped on tags: a change to Pax runs it on its PR and in the merge queue, which catch a clipboard regression
+  # there, and it must not hold a release.
   test-pax-clipboard:
     name: test Pax clipboard on ${{ matrix.os }}
     needs: classify
@@ -2926,7 +2927,7 @@ jobs:
           # Each reduced path must run its selected checks.
           # The harness integration jobs run only when their paths change (always on tags), and
           # LocalStack also skips where its secret is unreadable. `test-pax-clipboard` runs only when
-          # a change reaches `pydantic-ai-pax` (always on pushes to `main`), and never on tags.
+          # a change reaches `pydantic-ai-pax` (on every `main` push that runs the matrix), and never on tags.
           # `test-pax-web` also follows its workflow, `pyproject.toml`, and `uv.lock`; it runs on tags.
           # A `pydantic-ai-harness`-only change runs `docs-only` exactly when it changes documentation.
           # A `main` push that reuses the merge group's results runs `quality` and skips the rest.
