@@ -986,8 +986,8 @@ def store(
 async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_does(round_trip: bool):
     """A revealed `SecretBytes` or `Secret[bytes]` is written with the `val_json_bytes` that applies to its position.
 
-    That's the `config` of the nearest model, dataclass or `TypedDict`, which a nested model doesn't inherit. The non-UTF-8 values can only cross as base64 or hex. Not a VCR
-    test: no model request is involved.
+    That's the `config` of the nearest model, dataclass or `TypedDict`, which a nested model doesn't inherit. The
+    non-UTF-8 values can only cross as base64 or hex. Not a VCR test: no model request is involved.
     """
     toolset = FunctionToolset[None]([store])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
