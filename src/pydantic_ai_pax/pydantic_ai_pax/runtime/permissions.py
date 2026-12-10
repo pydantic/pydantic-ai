@@ -11,7 +11,8 @@ harness `ask_permissions`. A call no handler answered, as in a session no one ca
 import difflib
 import glob
 import unicodedata
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeGuard
@@ -57,6 +58,7 @@ from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETT
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir
+from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
 MODES: dict[PermissionMode, str] = {
@@ -244,6 +246,24 @@ class ApprovalHandler(HandleDeferredToolCalls[AgentDepsT]):
     """Answers the calls `Permissions` holds by asking someone; a session that binds one is attended."""
 
 
+TOOL_APPROVAL_WAIT = 'a tool approval'
+PLAN_APPROVAL_WAIT = 'a plan approval'
+
+
+@contextmanager
+def wait_for_approval(reason: str, /) -> Generator[None]:
+    """Report an approval user wait on the handled live session until the block exits."""
+    session = handled_session()
+    if session is None:
+        yield
+        return
+    finished = session.wait_for_user(reason)
+    try:
+        yield
+    finally:
+        finished()
+
+
 _TOOL_APPROVAL_KEY = 'pax_tool_approval'
 
 
@@ -269,17 +289,20 @@ def host_permission_mode(read_setting: Callable[[str], object]) -> str:
 
 
 @dataclass
-class BrowserGuard(AbstractCapability[AgentDepsT]):
-    """Check browser availability on capability load, and hold its tools outside `full` or while planning.
+class ToolHoldGuard(AbstractCapability[AgentDepsT]):
+    """Hold a capability's tools for approval outside `full` or while planning, optionally checking availability when it loads.
 
     A call uploading a file from outside the workspace is held in every mode.
 
-    Internal to built-ins (`cdp_browser`, `browser`).
+    Internal to built-ins (`cdp_browser`, `browser`, `macroscope`).
     """
 
     capability_id: str
     permission_mode: Callable[[], str]
-    check_available: Callable[[], Awaitable[str | None]]
+    reason: str
+    """Why a held call needs approval, shown on the approval card."""
+    check_available: Callable[[], Awaitable[str | None]] | None = None
+    """Availability check run on capability load; `None` skips the check."""
     outside_uploads: Callable[[ValidatedToolArgs], Awaitable[Sequence[str]]] | None = None
     """The files a call uploads from outside the workspace, which are held for approval in every mode."""
 
@@ -292,7 +315,7 @@ class BrowserGuard(AbstractCapability[AgentDepsT]):
         args: ValidatedToolArgs,
     ) -> ValidatedToolArgs:
         if tool_def.tool_kind == 'capability-load' and args.get('id') == self.capability_id:
-            if (error := await self.check_available()) is not None:
+            if self.check_available is not None and (error := await self.check_available()) is not None:
                 raise ModelRetry(error)
         elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved:
             if self.outside_uploads is not None and (outside := await self.outside_uploads(args)):
@@ -301,11 +324,11 @@ class BrowserGuard(AbstractCapability[AgentDepsT]):
                     + ', '.join(outside)
                 )
             if self._holds(ctx):
-                raise require_tool_approval('Browser access can reach external hosts.')
+                raise require_tool_approval(self.reason)
         return args
 
     def _holds(self, ctx: RunContext[AgentDepsT]) -> bool:
-        """Whether a browser tool asks first: while plan mode is on, or when any run `Permissions` mode isn't `full`.
+        """Whether a tool asks first: while plan mode is on, or when any run `Permissions` mode isn't `full`.
 
         The run's `Permissions` modes win over `permission_mode`, so a mode the session narrows for a turn (such as
         read-only after plan mode is switched on mid-turn) applies here too.

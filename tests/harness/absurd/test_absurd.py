@@ -32,7 +32,7 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ImageUrl, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Toolset, durable_operation
 from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
 from pydantic_ai.mcp import MCPToolset
@@ -133,18 +133,19 @@ def _late_toolset(calls: dict[str, int]) -> FunctionToolset[object]:
     return toolset
 
 
+def _greet_toolset(tool_calls: dict[str, int]) -> FunctionToolset[object]:
+    inner: FunctionToolset[object] = FunctionToolset(id='inner')
+
+    @inner.tool_plain
+    def greet(name: str) -> str:
+        tool_calls['calls'] += 1
+        return f'hi {name}'
+
+    return inner
+
+
 def _dynamic_toolset(tool_calls: dict[str, int], *, id: str | None) -> DynamicToolset[object]:
-    def build(ctx: RunContext[object]) -> FunctionToolset[object]:
-        inner: FunctionToolset[object] = FunctionToolset(id='inner')
-
-        @inner.tool_plain
-        def greet(name: str) -> str:
-            tool_calls['calls'] += 1
-            return f'hi {name}'
-
-        return inner
-
-    return DynamicToolset(build, id=id)
+    return DynamicToolset(lambda ctx: _greet_toolset(tool_calls), id=id)
 
 
 _RUNTIME_TOOLSET_ERROR = 'cannot be added at runtime with Absurd'
@@ -1156,9 +1157,7 @@ class TestCheckpointFormat:
 
 
 class TestDynamicToolset:
-    """Function and MCP toolsets are checkpointed; a construction-time `DynamicToolset` runs as-is."""
-
-    async def test_runs_uncheckpointed_inside_a_task(self, absurd: AsyncAbsurd) -> None:
+    async def test_tool_call_is_checkpointed(self, absurd: AsyncAbsurd) -> None:
         tool_calls = {'calls': 0}
         agent = Agent(
             _tool_calling_model(ToolCallPart('greet', {'name': 'ada'})),
@@ -1169,13 +1168,49 @@ class TestDynamicToolset:
 
         async with running_task_context(absurd) as ctx:
             first = await agent.run('greet ada')
-        assert list(await checkpoints(absurd, ctx.task_id)) == ['d__model.request', 'd__model.request#2']
+        assert list(await checkpoints(absurd, ctx.task_id)) == snapshot(
+            [
+                'd__dynamic_toolset__dyn.get_tools',
+                'd__model.request',
+                'd__dynamic_toolset__dyn.call_tool:greet',
+                'd__dynamic_toolset__dyn.get_tools#2',
+                'd__model.request#2',
+            ]
+        )
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('greet ada')
 
-        # The model responses replay from their checkpoints; the dynamic tool runs again.
         assert first.output == second.output == 'done'
-        assert tool_calls['calls'] == 2
+        assert tool_calls['calls'] == 1
+
+    async def test_dynamic_capability_tool_call_is_checkpointed(self, absurd: AsyncAbsurd) -> None:
+        # The capability's tools reach the run through a `DynamicToolset` the capability contributes.
+        tool_calls = {'calls': 0}
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('greet', {'name': 'ada'})),
+            name='d',
+            capabilities=[
+                DynamicCapability(lambda ctx: Toolset(_greet_toolset(tool_calls)), id='greeter'),
+                AbsurdDurability(),
+            ],
+        )
+
+        async with running_task_context(absurd) as ctx:
+            first = await agent.run('greet ada')
+        assert list(await checkpoints(absurd, ctx.task_id)) == snapshot(
+            [
+                'd__dynamic_toolset__greeter.get_tools',
+                'd__model.request',
+                'd__dynamic_toolset__greeter.call_tool:greet',
+                'd__dynamic_toolset__greeter.get_tools#2',
+                'd__model.request#2',
+            ]
+        )
+        async with reenter_running_task(absurd, ctx.task_id):
+            second = await agent.run('greet ada')
+
+        assert first.output == second.output == 'done'
+        assert tool_calls['calls'] == 1
 
     async def test_toolset_decorated_after_construction_rejected_inside_task(self, absurd: AsyncAbsurd) -> None:
         agent = Agent(_make_model(), name='decorated', capabilities=[AbsurdDurability()])
