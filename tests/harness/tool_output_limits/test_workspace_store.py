@@ -326,6 +326,14 @@ class TestOwnerOnlySpills:
             await WorkspaceOverflowStore().write(workspace, 'run/call.0', b'secret')
         assert list((tmp_path / '.pydantic-ai-harness' / 'tool-output').iterdir()) == []
 
+    async def test_without_posix_ids_the_directory_check_is_skipped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.delattr(os, 'geteuid')
+        handle = await WorkspaceOverflowStore().write(Workspace(LocalWorkspaceBackend(tmp_path)), 'run/call.0', b'data')
+        assert Path(handle).read_bytes() == b'data'
+        assert oct((tmp_path / '.pydantic-ai-harness').stat().st_mode & 0o777) == '0o755'
+
     async def test_refused_directory_takes_the_spill_fallback(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         other_uid = tmp_path.stat().st_uid + 1
         monkeypatch.setattr(os, 'geteuid', lambda: other_uid)

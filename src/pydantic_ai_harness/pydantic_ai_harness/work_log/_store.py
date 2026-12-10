@@ -291,7 +291,8 @@ class WorkspaceWorkLogStore:
 
     Entries are files under `.pydantic-ai-harness/work-log/<log>/` in the working directory, which
     holds a `.gitignore` so they stay out of version control. The agent's own file and shell tools
-    can read them there too. The `Workspace` protocol has no append, so each entry is its own file,
+    can read them there too. With a `LocalWorkspaceBackend`, `.pydantic-ai-harness` is made owner-only (`0700`), and one
+    owned by another user raises `PermissionError`. The `Workspace` protocol has no append, so each entry is its own file,
     named after its `seq` and its key's digest: idempotency is checked from file names alone.
 
     The store caches only file names and keys, never entries, for the 256 most recently used logs
@@ -411,6 +412,8 @@ class WorkspaceWorkLogStore:
             if real_path != posixpath.join(await workspace.realpath(base), file_name(log_id)):
                 raise WorkspaceError(f'`{self.locate(log_id)}` in the workspace is a symlink, so it is not used.')
             directory = directories[log_id] = _LogDirectory(path, real_path)
+        else:
+            await restrict_metadata_dir(workspace)
         return directory
 
 

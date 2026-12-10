@@ -339,7 +339,7 @@ async def metadata_dir(workspace: Workspace, name: str, *, temp_fallback: bool =
 
 
 async def restrict_metadata_dir(workspace: Workspace) -> bool:
-    """On a `LocalWorkspaceBackend`, make the existing `.pydantic-ai-harness` directory owner-only (`0700`).
+    """On a `LocalWorkspaceBackend`, make the `.pydantic-ai-harness` directory owner-only (`0700`).
 
     Refuses one that another user owns, with `PermissionError`. Returns whether the backend is local, so that a
     caller can restrict its files too. This is host I/O the workspace's filesystem operations cannot express, so
@@ -348,7 +348,13 @@ async def restrict_metadata_dir(workspace: Workspace) -> bool:
     if not isinstance(workspace.backend, LocalWorkspaceBackend):
         return False
     directory = Path(await workspace.working_dir()) / METADATA_DIR
-    await anyio.to_thread.run_sync(check_private_dir, directory, 'Harness metadata directory', 'use it')
+
+    def restrict() -> None:
+        # Deleted while a store still has it cached: create it again, owner-only from the start.
+        directory.mkdir(mode=0o700, exist_ok=True)
+        check_private_dir(directory, 'Harness metadata directory', 'use it')
+
+    await anyio.to_thread.run_sync(restrict)
     return True
 
 

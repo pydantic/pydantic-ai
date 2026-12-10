@@ -345,7 +345,7 @@ such as `FileSystem`'s `read_file` can open it too.
 `read_tool_result` only opens handles inside the store's directory.
 
 With a `LocalWorkspace`, spilled results are on this machine, so the store keeps them from other
-users: `.pydantic-ai-harness/` is owner-only (`0700`) and each spill file is `0600`. An existing
+users: `.pydantic-ai-harness/` is owner-only (`0700`) and each spill file it writes is `0600`. An existing
 directory is made owner-only. One that another user owns is refused, and the result is handled by
 the spill's fallback.
 
