@@ -1328,7 +1328,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Update the footer cost from the retained history and recorded auxiliary usage."""
         _refresh_status_cost(self.status, self.session.messages, self.session)
 
-    def run_plugins(self) -> tuple[AgentCapability[DepsT], ...]:
+    def run_plugins(self, write_diffs: WriteDiffs[DepsT] | None = None) -> tuple[AgentCapability[DepsT], ...]:
         """Capabilities bound to the next run: supplied, plugin-registered (guarded), plan mode and its terminal approval fallback, permissions, UI hooks, the write-diff recorder, strict mode off, then speculation.
 
         Speculation sees the others unguarded, and the agent's own capabilities too, so its sandbox
@@ -1358,7 +1358,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             *permissions,
             self._question_status,
             self._footer_activity,
-            self._write_diffs,
+            self._write_diffs if write_diffs is None else write_diffs,
             NON_STRICT_SCHEMAS,
         )
         if self.session.delegations is not None:
@@ -1373,10 +1373,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     async def fork_session(self, model: str | None, history: Sequence[ModelMessage]) -> Session[DepsT, OutputT]:
         """A separately saved session configured like the foreground one, seeded with `history`."""
+        child_write_diffs: WriteDiffs[DepsT] = WriteDiffs()
         child = Session(
             self.agent,
             deps=self.session.deps,
-            plugins=self.run_plugins(),
+            plugins=self.run_plugins(child_write_diffs),
             message_history=history,
             usage_limits=self.session.usage_limits,
             conversations=self.session.conversations,
@@ -1388,7 +1389,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.instructions = self.session.instructions
         child.trust = self.session.trust
         child.folder_trust = self.session.folder_trust
-        child.write_diffs = self.session.write_diffs
+        child.write_diffs = child_write_diffs
         child.agent_folder = self.session.agent_folder
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model

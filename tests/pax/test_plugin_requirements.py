@@ -15,10 +15,12 @@ from pydantic import BaseModel, Field, JsonValue
 from rich.console import Console
 from termflow.tui import MenuItem
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, Hooks
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelRequest, ToolReturnPart
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.file_system import FileChangeRequestedEvent
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
@@ -44,6 +46,7 @@ from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu
 
 FANCY = """
@@ -524,6 +527,32 @@ def delegates(capabilities: Sequence[AgentCapability[None]]) -> bool:
         assert isinstance(capability, AbstractCapability)
         cast(AbstractCapability[None], capability).apply(leaves.append)
     return any(isinstance(leaf, SubAgents) for leaf in leaves)
+
+
+async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_diffs(tmp_path: Path) -> None:
+    """Two sessions sharing a runtime save interleaved turns; a fork's save must not prune the foreground's pending writes."""
+    shell = coder_shell(tmp_path, io.StringIO(), sub_agents_tags=None)
+    (tmp_path / 'a.py').write_text('a\n', encoding='utf-8')
+    npc = shell.session.write_diffs
+    assert npc is not None
+    child = await shell.fork_session(None, [])
+    assert child.write_diffs is not npc
+    child_npc = child.write_diffs
+    assert child_npc is not None
+    event = FileChangeRequestedEvent(
+        path='a.py',
+        root_dir=str(tmp_path),
+        operation='write',
+        diff='--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n+b',
+        truncated=False,
+        tool_call_id='fg',
+    )
+    await npc.on_event(cast(RunContext[None], cast(object, None)), event=event)
+    child_npc.stamp([])
+    assert 'fg' in npc._writes  # pyright: ignore[reportPrivateUsage]
+    part = ToolReturnPart(tool_name='write_file', content='wrote', tool_call_id='fg')
+    npc.stamp([ModelRequest(parts=[part])])
+    assert part.metadata is not None and WRITE_DIFF in part.metadata
 
 
 async def test_forks_report_setup_errors_like_the_foreground(tmp_path: Path) -> None:

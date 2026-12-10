@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing_extensions import TypeIs
 
 from pydantic_ai import RunContext
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent
@@ -48,9 +48,6 @@ class WriteDiffs(AbstractCapability[AgentDepsT]):
         default_factory=dict[str, FileChangeRequestedEvent], init=False, repr=False
     )
     """Announced writes not yet resolved at save time, keyed by `tool_call_id`."""
-
-    def get_ordering(self) -> CapabilityOrdering:
-        return CapabilityOrdering(position='outermost')
 
     async def on_event(self, ctx: RunContext[AgentDepsT], *, event: AgentStreamEvent) -> None:
         if (
