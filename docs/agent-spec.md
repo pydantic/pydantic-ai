@@ -110,12 +110,19 @@ Load specs only from sources you trust. If your application accepts specs from i
 
 #### Loading a spec below operator authority
 
-`Agent.from_file` and `Agent.from_spec` take an `authority=` argument that says where the spec came from, as an [`Authority`][pydantic_ai.messages.Authority]. It defaults to `'operator'`, which leaves everything above as it is. A spec's file can't set it: only the code that loads the spec does.
+`Agent.from_file` and `Agent.from_spec` take an `authority=` argument that says where the spec came from, as an [`Authority`][pydantic_ai.messages.Authority]. It defaults to `'operator'`, which leaves everything above as it is. A spec's file can't set it: only the code that loads the spec does. It doesn't replace the checks above, so an uploaded spec is still checked before it's loaded:
 
 ```python {title="spec_authority.py" test="skip - loads uploaded_agent.yaml from disk"}
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentSpec
 
-agent = Agent.from_file('uploaded_agent.yaml', authority='none')
+
+def check_spec(spec: AgentSpec) -> None:
+    """Your application's checks, as above: each capability and its arguments, and the model's provider."""
+
+
+spec = AgentSpec.from_file('uploaded_agent.yaml')
+check_spec(spec)
+agent = Agent.from_spec(spec, authority='none')
 ```
 
 Below `'operator'`, the text a spec supplies is capped at that authority, the way [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority] caps a capability: the spec's `instructions` and the instructions of its capabilities reach the model as [framed data](capabilities/custom.md#lowered-instructions) at that authority (as the user's own words at `'user'`, with no authority at `'none'`), never in the application's voice. A [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace] the spec names gets the same cap on its files' [authority][pydantic_ai.capabilities.LocalWorkspace.authority], and on any `path_authority` it sets. Instructions you pass as an argument to `from_spec` or `from_file` stay yours. The same goes for a spec passed to `run()`, `iter()` and the other run methods, or to `override()`, with `spec_authority=`, as in `agent.run('Hi', spec=spec, spec_authority='none')`.
