@@ -129,6 +129,7 @@ from pydantic_ai_pax.runtime.session import (
     current_session_id,
     runs_unwrapped,
     shell_line_workspace,
+    supplies_workspace,
 )
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
@@ -162,9 +163,16 @@ from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.input_history import input_history
 from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
-from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptRewind, PromptWakeup
+from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptRewind
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
-from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, QueuedPrompt, can_steer, find_queued, input_kind
+from pydantic_ai_pax.ui.prompt.prompt_queue import (
+    PromptInbox,
+    PromptWakeup,
+    QueuedPrompt,
+    can_steer,
+    find_queued,
+    input_kind,
+)
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
@@ -312,7 +320,9 @@ def _attach_trust(
         )
     )
     if not needs_folder_trust(
-        session.configured_capabilities, folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder)
+        session.configured_capabilities,
+        folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder),
+        workspaceless=session.agent_folder is not None and not supplies_workspace(session.configured_capabilities),
     ):
         session.folder_trust = process.trust_for(Path(session.workspace))
         return
@@ -335,7 +345,7 @@ def _attach_trust(
 
 PINNED_TRUST_NOTE = (
     "Your agent's own workspace keeps the authority it declares; "
-    'this decision applies to what Pax copies from this folder, such as `/sandbox` and `!` lines.'
+    'this decision applies to what Pax copies from this folder, such as `/workspace` and `!` lines.'
 )
 
 
@@ -1927,8 +1937,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         Read on every footer paint, so it skips `run_plugins`: what it adds besides the supplied capabilities,
         such as speculation's code mode, supplies no workspace.
         """
-        supplied = (*(agent_capabilities(self.session.agent) or ()), *self.plugins, *self.loader.run_capabilities())
-        return runs_unwrapped(supplied, self.session.messages)
+        run_level = (*self.plugins, *self.loader.run_capabilities())
+        supplied = (*(agent_capabilities(self.session.agent) or ()), *run_level)
+        folder = folder_pax_picked(Path(self.session.workspace), agent_folder=self.session.agent_folder)
+        return runs_unwrapped(
+            supplied,
+            self.session.messages,
+            folder=folder,
+            attaches=self.session.agent_folder is None,
+            run_level=run_level,
+            linked=self.session.linked_root(folder),
+        )
 
     async def _shell_line(self, command: str) -> str | None:
         """Run a `!` line where the conversation's runs work, its sandbox or this machine; return what to save."""
