@@ -134,3 +134,24 @@ main()
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'loaded before import'
+
+
+def test_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`pax acp` ignores `.env` values for the config-directory variables it had not inherited."""
+    (tmp_path / '.env').write_text(
+        'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nCLAI_DOTENV_TEST=ok\n',
+        encoding='utf-8',
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
+    monkeypatch.delenv('XDG_STATE_HOME', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
+    observed: list[tuple[str | None, str | None, str | None]] = []
+
+    def run(*, splash: Splash | None = None) -> None:
+        observed.append((os.getenv('XDG_CONFIG_HOME'), os.getenv('XDG_STATE_HOME'), os.getenv('CLAI_DOTENV_TEST')))
+
+    monkeypatch.setattr(pydantic_ai_pax.cli.cli, 'run', run)
+    main()
+    assert observed == [(None, None, 'ok')]
