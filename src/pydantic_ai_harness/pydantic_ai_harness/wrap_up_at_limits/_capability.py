@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal, TypeAlias, TypeVar
 
 from pydantic_ai._capability_parts import check_operator_text
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
@@ -24,6 +24,14 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness.compaction import (
+    CompactOnRequest,
+    FallbackCompaction,
+    RelevanceCompaction,
+    ResetCompaction,
+    SummarizingCompaction,
+    TieredCompaction,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
@@ -134,6 +142,20 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
             merged,
             prompt=prompts[-1] if prompts else DEFAULT_WRAP_UP_PROMPT,
             timeout_margin=max(margins) if margins else None,
+        )
+
+    def get_ordering(self) -> CapabilityOrdering:
+        # Inside the compactions that can make model requests, so a summary charged to the run's usage
+        # is counted before this decides whether the request is the last.
+        return CapabilityOrdering(
+            wrapped_by=[
+                SummarizingCompaction,
+                RelevanceCompaction,
+                TieredCompaction,
+                FallbackCompaction,
+                ResetCompaction,
+                CompactOnRequest,
+            ]
         )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> WrapUpAtLimits[AgentDepsT]:
