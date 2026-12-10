@@ -697,6 +697,51 @@ async def test_a_refusal_holds_the_request_while_work_from_the_last_refusal_runs
     assert seen == [['go'], ['go'], ['go'], ['go', 'result']]
 
 
+async def test_a_refusal_for_only_new_work_sends_the_next_request_at_once(emitted: _Emitted):
+    """A second refusal in a row doesn't hold the next request when the work the first was for has settled.
+
+    The first refusal is for `a`, which settles before the second response. The second refusal is for `c`, started
+    since, so the request after it goes out at once. Only the third refusal, again for `c`, holds the request.
+    """
+    seen: list[list[str]] = []
+    drains_before_request: list[int] = []
+    a_done = asyncio.Event()
+
+    async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(_user_texts(messages))
+        drains_before_request.append(emitted.phases.count('draining'))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start_a', args={}), *_answer(1).parts])
+        if len(seen) == 2:
+            a_done.set()
+            await emitted.until('settled')
+            return ModelResponse(parts=[ToolCallPart(tool_name='start_c', args={}), *_answer(2).parts])
+        return _answer(len(seen))
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+
+    @agent.tool
+    async def start_a(ctx: RunContext) -> str:
+        ctx.in_flight.start(a_done.wait, kind='test', name='a', id='a')
+        return 'started'
+
+    @agent.tool
+    async def start_c(ctx: RunContext) -> str:
+        async def c() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(c, kind='test', name='c', id='c')
+        return 'started'
+
+    result = await agent.run('go')
+
+    assert result.output == 'answer 4'
+    # The third request went out without waiting; only the one after the third refusal waited for `c`'s result.
+    assert drains_before_request == [0, 0, 0, 1]
+    assert seen == [['go'], ['go'], ['go'], ['go', 'result']]
+
+
 async def test_a_capability_that_recorded_the_run_before_the_refusal_keeps_the_output():
     """A durability capability can keep an output its engine recorded as accepted, even behind a wrapper."""
 
