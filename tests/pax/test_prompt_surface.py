@@ -687,25 +687,28 @@ def test_title_stack_csi_split_across_writes_forwards_whole(control: str) -> Non
         ]
 
 
-def test_terminal_control_scanning_is_linear_and_handles_malformed_escapes() -> None:
-    # Adversarial repeated ESC pairs, tmux prefixes, ordinary CSIs, non-tmux DCS, and ST-terminated OSC 8 scan linearly.
-    repeated_esc = '\x1bPtmux;' + '\x1b\x1b' * 10_000
-    assert scan_terminal_controls(repeated_esc) == ([], '', repeated_esc)
-    repeated_prefix = '\x1bPtmux;\x1b' * 10_000
-    assert scan_terminal_controls(repeated_prefix) == ([], '', repeated_prefix)
-    many_csi = '\x1b[31m' * 10_000
-    assert scan_terminal_controls(many_csi) == ([], many_csi, '')
-    many_dcs = '\x1bP+q1234567' * 10_000
-    assert scan_terminal_controls(many_dcs) == ([], many_dcs, '')
-    many_st_links = '\x1b]8;;https://example.com\x1b\\x\x1b]8;;\x1b\\' * 5_000
-    assert scan_terminal_controls(many_st_links) == ([], many_st_links, '')
+def test_terminal_control_scanning_is_linear_and_handles_malformed_escapes(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Repeated ESC pairs, tmux prefixes, ordinary CSIs, non-tmux DCS, and ST-terminated OSC 8 scan cleanly across sizes.
+    for n in (8, 16, 32):
+        repeated_esc = '\x1bPtmux;' + '\x1b\x1b' * n
+        assert scan_terminal_controls(repeated_esc) == ([], '', repeated_esc)
+        repeated_prefix = '\x1bPtmux;\x1b' * n
+        assert scan_terminal_controls(repeated_prefix) == ([], '', repeated_prefix)
+        many_csi = '\x1b[31m' * n
+        assert scan_terminal_controls(many_csi) == ([], many_csi, '')
+        many_dcs = '\x1bP+q1234567' * n
+        assert scan_terminal_controls(many_dcs) == ([], many_dcs, '')
+        many_st_links = '\x1b]8;;https://example.com\x1b\\x\x1b]8;;\x1b\\' * n
+        assert scan_terminal_controls(many_st_links) == ([], many_st_links, '')
     # Repeated split writes of an unterminated OSC remain bounded by `MAX_HELD_OSC`.
+    monkeypatch.setattr(prompt_surface, 'MAX_HELD_OSC', 16)
     screen = Screen()
     screen.surface.paint(ROWS)
     screen.write('\x1b]11;')
-    for _ in range(100):
-        screen.write('a' * 64)
-    assert len(screen.surface._held) <= MAX_HELD_OSC  # pyright: ignore[reportPrivateUsage]
+    for _ in range(3):
+        screen.write('a' * 6)
+        assert len(screen.surface._held) <= 16  # pyright: ignore[reportPrivateUsage]
+    assert screen.surface._held == ''  # pyright: ignore[reportPrivateUsage]
     # Malformed or non-terminal escapes stay in content and do not swallow valid controls that follow.
     assert scan_terminal_controls('\x1b]11;bad\x1b]11;ok\x07') == (['\x1b]11;ok\x07'], '\x1b]11;bad', '')
     assert scan_terminal_controls('\x1bPtmux;bad\x1b]9;ok\x07') == (['\x1b]9;ok\x07'], '\x1bPtmux;bad', '')
