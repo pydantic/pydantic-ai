@@ -86,6 +86,8 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, Tool
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.ui.ag_ui import AGUIAdapter
+from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -3477,6 +3479,34 @@ async def test_resuming_on_an_in_request_compaction_response_restores_the_load(a
     assert 'get_forecast' in provider.offered[2]
     assert recorded_load_ids(result.all_messages()) == ['weather']
     assert _stated(provider.sent[2]) == 1
+
+
+def _through_vercel_ai(messages: list[ModelMessage]) -> list[ModelMessage]:
+    return VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(messages))
+
+
+def _through_ag_ui(messages: list[ModelMessage]) -> list[ModelMessage]:
+    return AGUIAdapter.load_messages(AGUIAdapter.dump_messages(messages))
+
+
+@pytest.mark.parametrize('round_trip', [_through_vercel_ai, _through_ag_ui])
+async def test_a_history_rebuilt_without_run_id_keeps_the_reset(
+    round_trip: Callable[[list[ModelMessage]], list[ModelMessage]],
+):
+    """A UI adapter rebuilds the history without `run_id`, so its compaction still unloads the capability.
+
+    The "a compaction resets loads" contract of #7225 and #7271 stays for such a history until the design
+    decision in https://github.com/pydantic/pydantic-ai/issues/17183.
+    """
+    provider = _InRequestCompaction(answers=True)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    history = round_trip((await agent.run('hi')).all_messages())
+    assert all(message.run_id is None for message in history if isinstance(message, ModelResponse))
+
+    result = await agent.run('again', message_history=history)
+
+    assert 'get_forecast' not in provider.offered[2]
+    assert recorded_load_ids(result.all_messages()) == []
 
 
 async def test_a_capability_no_longer_deferred_is_not_recorded_after_an_in_request_compaction():
