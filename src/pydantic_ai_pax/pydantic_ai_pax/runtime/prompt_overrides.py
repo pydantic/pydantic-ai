@@ -106,7 +106,8 @@ async def parse_prompt_overrides(
 
     With `saved_settings`, an effort that `validate_model_options` would refuse against the
     target model's saved settings, or that saved `custom_params` already override, raises
-    `InlineEffortError` instead of returning a mismatched override.
+    `InlineEffortError` instead of returning a mismatched override. A word that reads as a known
+    provider's model but will not build for want of its credentials raises `ModelBuildError`.
     """
     if '$' not in text and '+' not in text:
         return PromptOverrides(text=text)
@@ -262,6 +263,21 @@ async def _match_model_word(
     return None if resolved is None else (raw, None, None, resolved)
 
 
+class ModelBuildError(PromptOverrideError):
+    """A word that reads as a known provider's model, but whose build failed: its credentials or account."""
+
+
+def _known_provider(provider: str) -> bool:
+    """Whether core has a provider class for `provider`, which no profile/account gap can turn into a miss."""
+    from pydantic_ai.providers import infer_provider_class
+
+    try:
+        infer_provider_class(provider)
+    except (UserError, ImportError, ValueError):
+        return False
+    return True
+
+
 async def _expand_candidate(
     candidate: str, *, expand_model: Callable[[str], Sequence[str] | Awaitable[Sequence[str]]]
 ) -> Sequence[str] | None:
@@ -274,7 +290,14 @@ async def _expand_candidate(
     try:
         expanded = expand_model(candidate)
         return (await expanded if isinstance(expanded, Awaitable) else expanded) or None
-    except (UserError, ValueError):
+    except UserError as exc:
+        # Expansion raises `UserError` for a missing chain, account or credential. A known provider
+        # with a named model was clearly meant as an override, so surface that instead of leaving the
+        # word as text; an unknown provider stays a miss, like `$USD:50` or `$foo:bar`.
+        if _known_provider(ref.provider):
+            raise ModelBuildError(str(exc)) from exc
+        return None
+    except ValueError:
         return None
 
 
@@ -282,10 +305,29 @@ async def _probe_member(member: str, *, resolve_model: ModelNameResolver) -> Mod
     member_ref = parse_model(member)
     if not member_ref.provider or not member_ref.name:
         raise ValueError(member)
-    built = await resolve_model_name(resolve_model, member)
+    known = _known_provider(member_ref.provider)
+    try:
+        built = await resolve_model_name(resolve_model, member)
+    except UserError as exc:
+        # Resolvers raise `UserError` both for names they do not own and for names they do own
+        # whose build fails (a signed-out account, a missing chain member). Only the latter is
+        # surfaced, and only for a known provider: an `Unknown model` miss on a known provider
+        # still falls through to the core probe, and an unknown provider stays text.
+        if known and 'unknown model' not in str(exc).lower():
+            raise ModelBuildError(str(exc)) from exc
+        if not known:
+            raise  # resolver does not own an unknown provider's name: whole-candidate miss
+        built = None  # known provider, resolver miss: fall through to the core probe below
     if built is not None:
         return built
-    probed = await to_thread.run_sync(infer_model, member, abandon_on_cancel=True)
+    if not known:
+        # The resolver could not build it and core has no provider for it: raise so the caller
+        # treats the whole candidate as a miss (partial chains stay misses), like `Unknown model`.
+        raise UserError(f'Unknown model: {member}')
+    try:
+        probed = await to_thread.run_sync(infer_model, member, abandon_on_cancel=True)
+    except UserError as exc:
+        raise ModelBuildError(str(exc)) from exc
     async with probed:
         pass
     return None
@@ -306,7 +348,18 @@ async def _try_resolve_model(
         for member in dict.fromkeys(expanded):
             if (built := await _probe_member(member, resolve_model=resolve_model)) is not None:
                 resolved[member] = built
-    except (UserError, ValueError, ImportError):
+    except ModelBuildError:
+        await _close_models(resolved.values())
+        raise
+    except UserError as exc:
+        await _close_models(resolved.values())
+        # The core probe raises for a missing credential on a known provider; surface it as a build
+        # failure rather than quietly leaving the word as text. Unknown-provider misses stay misses.
+        member_ref = parse_model(candidate)
+        if member_ref.provider and _known_provider(member_ref.provider):
+            raise ModelBuildError(str(exc)) from exc
+        return None
+    except (ValueError, ImportError):
         await _close_models(resolved.values())
         return None
     except BaseException:

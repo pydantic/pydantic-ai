@@ -11,7 +11,7 @@ from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import BinaryImage, ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
@@ -26,7 +26,12 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnEnd, TurnStart
-from pydantic_ai_pax.runtime.prompt_overrides import InlineEffortError, PromptOverrideError, parse_prompt_overrides
+from pydantic_ai_pax.runtime.prompt_overrides import (
+    InlineEffortError,
+    ModelBuildError,
+    PromptOverrideError,
+    parse_prompt_overrides,
+)
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
@@ -1220,17 +1225,17 @@ async def test_delegated_task_in_override_turn_keeps_session_selection_fallback(
     await session.close_models()
 
 
-async def test_override_turn_keeps_sandbox_group_workspace(tmp_path: Path) -> None:
-    # A bare (non-stock) session with no selection model: the override's `SessionModels` must not
-    # flatten a sole group plugin that supplies the workspace itself (#16708), or its file tools
-    # would read the host folder instead of the sandbox.
+async def test_override_turn_refused_for_sandbox_group_workspace(tmp_path: Path) -> None:
+    # A sole group plugin that supplies the workspace itself (#16708): composing runs Pax's
+    # `SessionModels`/`SelectionFallback` beside it would make core flatten the group and drop its
+    # `get_workspace` override, so the override turn is refused before anything runs or is saved.
+    # Keeping the group intact is core's job (#16708); a plain turn is unaffected.
     sandbox = tmp_path / 'sandbox'
     sandbox.mkdir()
-    working_dirs: list[str] = []
 
     class Probe(AbstractCapability[None]):
         async def before_run(self, ctx: RunContext[None]) -> None:
-            working_dirs.append(await ctx.workspace.working_dir())
+            raise AssertionError('probe must not run')
 
     class SandboxGroup(CombinedCapability[None]):
         def get_workspace(self, ctx: RunContext[None], *, ref: object) -> LocalWorkspaceBackend:
@@ -1243,5 +1248,34 @@ async def test_override_turn_keeps_sandbox_group_workspace(tmp_path: Path) -> No
         plugins=[SandboxGroup([Probe()])],
     )
     session.resolve_model = lambda name: TestModel(custom_output_text='answer')
-    await session.prompt('go', model='openai:gpt-5')
-    assert working_dirs == [str(sandbox.resolve())]
+    with pytest.raises(UserError, match="aren't available with this agent"):
+        await session.prompt('go', model='openai:gpt-5')
+    assert session._messages == []  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_inline_model_without_credentials_fails_turn_instead_of_staying_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `$anthropic:...` with no key: the word clearly parses as a known provider's model and was meant
+    # as an override, so the turn fails with the build error instead of quietly running the session
+    # model. `$foo:bar` (unknown provider) still stays text. The recording shell's resolver builds
+    # nothing (empty `known` map), so the core probe for a known provider runs and fails on its key,
+    # while the session model itself stays a fake recording model.
+    monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
+    shell, _buf, calls, _ = _recording_shell(tmp_path, session_model='openai:gpt-5', known={})
+    # `_recording_shell`'s session model is a fake, but an empty `known` map starves it too; map the
+    # session model back to a fake so only the override word takes the real probe path.
+    shell.session.resolve_model = lambda name: (
+        calls.append(('openai:gpt-5', name, None)) or _TrackedFunctionModel(_noop_stream, model_name='openai:gpt-5')
+        if name == 'openai:gpt-5'
+        else name
+    )
+    try:
+        ended = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 review this'))
+        assert ended.outcome == 'failed', ended.error
+        assert isinstance(ended.error, ModelBuildError)
+        assert calls == []
+        plain = await shell.run_turn(TurnStart(text='Show $foo:bar and $USD:50 here'))
+        assert plain.outcome == 'completed', plain.error
+    finally:
+        await shell.close('exit')
