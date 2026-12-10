@@ -241,8 +241,8 @@ class Settings(BaseModel):
     code_mode: bool = Field(
         default=True,
         description=(
-            'Fold tools into a sandboxed run_code that runs each statement while the model writes. '
-            'Off, every tool is called natively.'
+            'Fold tools into a run_code tool, running in the Monty sandbox or a local IPython kernel per '
+            'run.code_mode_backend. Off, every tool is called natively.'
         ),
     )
     code_mode_backend: CodeModeBackend = Field(

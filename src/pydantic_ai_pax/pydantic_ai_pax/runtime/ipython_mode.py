@@ -66,14 +66,20 @@ def ipython_guidance(*, keeps_state: bool = False, restarted: bool = False) -> s
     return IPYTHON_GUIDANCE.format(state=state)
 
 
-def _has_unrun_code(messages: Sequence[ModelMessage], ran_call_ids: set[str | None]) -> bool:
-    """Whether `messages` contains a `run_code` tool call that did not run in the current kernel."""
-    return any(
-        isinstance(part, ToolCallPart) and part.tool_name == 'run_code' and part.tool_call_id not in ran_call_ids
+def _run_code_call_ids(messages: Sequence[ModelMessage]) -> frozenset[str]:
+    """Every `run_code` tool call ID present in `messages`."""
+    return frozenset(
+        part.tool_call_id
         for message in messages
         if isinstance(message, ModelResponse)
         for part in message.parts
+        if isinstance(part, ToolCallPart) and part.tool_name == 'run_code'
     )
+
+
+def _has_prior_code(messages: Sequence[ModelMessage], prior_call_ids: frozenset[str]) -> bool:
+    """Whether `messages` still contains a `run_code` call from `prior_call_ids`."""
+    return bool(prior_call_ids) and not prior_call_ids.isdisjoint(_run_code_call_ids(messages))
 
 
 def _is_local_or_unconfigured(workspace: Workspace) -> bool:
@@ -140,20 +146,16 @@ class SessionIPythonKernel:
     _kernel: IPythonKernel | None = field(default=None, init=False, repr=False)
     _conversation_id: str | None = field(default=None, init=False, repr=False)
     _cwd: str | None = field(default=None, init=False, repr=False)
-    _ran_call_ids: set[str | None] = field(default_factory=set[str | None], init=False, repr=False)
+    _prior_call_ids: frozenset[str] = field(default=frozenset(), init=False, repr=False)
 
     def keeps(self, ctx: RunContext[object]) -> bool:
         """Whether `ctx` is the session's own run, which shares this kernel across prompts."""
         active = self.session_id()
         return active is not None and ctx.conversation_id == active
 
-    def record_call(self, tool_call_id: str | None) -> None:
-        """Record a `run_code` call executed in the current session kernel."""
-        self._ran_call_ids.add(tool_call_id)
-
     def restarted(self, ctx: RunContext[object]) -> bool:
-        """Whether `ctx.messages` contains `run_code` calls that never ran in this kernel."""
-        return _has_unrun_code(ctx.messages, self._ran_call_ids)
+        """Whether `ctx.messages` still contains `run_code` calls from before this kernel was created."""
+        return _has_prior_code(ctx.messages, self._prior_call_ids)
 
     async def kernel_for(self, ctx: RunContext[object], *, cwd: str | None) -> IPythonKernel | None:
         """The shared session kernel for the session's own run, or `None` for sub-agents and forks."""
@@ -166,6 +168,7 @@ class SessionIPythonKernel:
             self._kernel = IPythonKernel(cwd=cwd)
             self._conversation_id = conversation_id
             self._cwd = cwd
+            self._prior_call_ids = _run_code_call_ids(ctx.messages)
         return self._kernel
 
     async def close(self) -> None:
@@ -173,7 +176,7 @@ class SessionIPythonKernel:
         kernel, self._kernel = self._kernel, None
         self._conversation_id = None
         self._cwd = None
-        self._ran_call_ids.clear()
+        self._prior_call_ids = frozenset()
         if kernel is not None:
             await kernel.shutdown()
 
@@ -184,7 +187,6 @@ class _RunIPythonToolset(WrapperToolset[AgentDepsT]):
 
     permissions: Sequence[Permissions[AgentDepsT]] = ()
     permission_mode: Callable[[], PermissionMode] | None = None
-    session_kernel: SessionIPythonKernel | None = None
     owned_kernel: IPythonKernel | None = None
 
     async def call_tool(
@@ -192,8 +194,6 @@ class _RunIPythonToolset(WrapperToolset[AgentDepsT]):
     ) -> Any:
         if name == 'run_code':
             _require_full_permissions(ctx, permissions=self.permissions, permission_mode=self.permission_mode)
-            if self.session_kernel is not None:
-                self.session_kernel.record_call(ctx.tool_call_id)
         return await super().call_tool(name, tool_args, ctx, tool)
 
     async def __aexit__(self, *args: object) -> bool | None:
@@ -244,7 +244,6 @@ class _SessionIPythonToolset(WrapperToolset[AgentDepsT]):
             prepared,
             permissions=self.permissions,
             permission_mode=self.permission_mode,
-            session_kernel=self.session_kernel if owned is None else None,
             owned_kernel=owned,
         )
 
@@ -273,28 +272,18 @@ class IPythonExecution(AbstractCapability[AgentDepsT]):
     """Fold `FOLDED_CODE_TOOLS` into `IPythonCodeMode` and provide IPython code-mode instructions."""
 
     session_kernel: SessionIPythonKernel | None = None
-    _run_call_ids: set[str | None] = field(default_factory=set[str | None], init=False, repr=False, compare=False)
+    _prior_call_ids: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
-        return replace(self)
-
-    async def before_tool_execute(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: dict[str, Any],
-    ) -> dict[str, Any]:
-        if call.tool_name == 'run_code':
-            self._run_call_ids.add(call.tool_call_id)
-        return args
+        run_copy = replace(self)
+        run_copy._prior_call_ids = _run_code_call_ids(ctx.messages)
+        return run_copy
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str]:
         def describe(ctx: RunContext[AgentDepsT]) -> str:
             if self.session_kernel is not None and self.session_kernel.keeps(ctx):
                 return ipython_guidance(keeps_state=True, restarted=self.session_kernel.restarted(ctx))
-            return ipython_guidance(keeps_state=False, restarted=_has_unrun_code(ctx.messages, self._run_call_ids))
+            return ipython_guidance(keeps_state=False, restarted=_has_prior_code(ctx.messages, self._prior_call_ids))
 
         return describe
 

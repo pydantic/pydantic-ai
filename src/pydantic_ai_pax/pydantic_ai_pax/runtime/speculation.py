@@ -1,6 +1,7 @@
 """The code mode and Speculative Execution switches, the session counters, and the pinned row they paint.
 
-`run.code_mode`, on by default, folds tools into an eager `run_code` sandbox. The speculation switch
+`run.code_mode`, on by default, folds tools into a `run_code` tool (the eager Monty sandbox by default,
+or a local IPython kernel when `run.code_mode_backend = 'ipython'`). The speculation switch
 is the `run.speculative_code_mode` setting, off by default; it also launches read-only calls early,
 and turns on code mode for its runs. `Ctrl+X Ctrl+S` flips it and saves it at once. Core binds a run's tools when it starts, so a turn already running keeps
 the tools it started with and the next prompt uses the new value; meanwhile the pinned row keeps

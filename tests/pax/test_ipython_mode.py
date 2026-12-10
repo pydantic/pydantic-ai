@@ -232,6 +232,10 @@ class TestCodeModeBackendSetting:
         assert row.choices == ('monty', 'ipython')
         assert row.default == 'monty'
 
+        code_mode_row = next(row for row in SettingsSource(context).rows() if row.key == 'run.code_mode')
+        assert 'sandboxed run_code' not in code_mode_row.description
+        assert 'run.code_mode_backend' in code_mode_row.description
+
     def test_invalid_backend_is_rejected(self, tmp_path: Path) -> None:
         store = SettingsStore(tmp_path / 'config.db')
         context = CommandContext(settings=store.load(), store=store, apply_setting=lambda key, settings: None)
@@ -539,6 +543,42 @@ class TestIPythonCodeModeBehavior:
             await shell.run_turn(TurnStart(text='go'), headless=True)
             assert len(script.results) == 1
             assert 'plan mode' in str(script.results[0]).lower()
+            go_steps = script.step_instructions_by_prompt['go']
+            assert len(go_steps) == 2
+            assert all('The kernel was restarted' not in inst for inst in go_steps)
+            assert go_steps[0] == go_steps[1]
+        finally:
+            await shell.close('exit')
+
+    async def test_invalid_args_run_code_does_not_claim_restart(
+        self, tmp_path: Path, use_shared_kernel: IPythonKernel
+    ) -> None:
+        script = _ScriptedRunner(
+            {
+                'turn-1': [('run_code', {'wrong': 1}), 'x = 41', 'x + 1'],
+                'turn-2': ['x + 1'],
+                'fork-bad': [('run_code', {'wrong': 1}), 'y = 7\ny'],
+            }
+        )
+        shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
+        try:
+            await shell.run_turn(TurnStart(text='turn-1'), headless=True)
+            await shell.run_turn(TurnStart(text='turn-2'), headless=True)
+            assert script.results[1:] == [{}, 42, 42]
+            turn1_steps = script.step_instructions_by_prompt['turn-1']
+            turn2_steps = script.step_instructions_by_prompt['turn-2']
+            assert len(turn1_steps) == 4
+            assert all('The kernel was restarted' not in inst for inst in [*turn1_steps, *turn2_steps])
+            assert len(set([*turn1_steps, *turn2_steps])) == 1
+
+            # Per-run path (fresh fork) also ignores a validation-failed `run_code` call in the same run.
+            fresh_fork = await shell.fork_session(None, [])
+            await fresh_fork.prompt('fork-bad')
+            assert script.results[-1] == 7
+            fork_steps = script.step_instructions_by_prompt['fork-bad']
+            assert len(fork_steps) == 3
+            assert all('within this run' in inst and 'The kernel was restarted' not in inst for inst in fork_steps)
+            assert len(set(fork_steps)) == 1
         finally:
             await shell.close('exit')
 
