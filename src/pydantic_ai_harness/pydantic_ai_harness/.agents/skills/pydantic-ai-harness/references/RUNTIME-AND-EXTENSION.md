@@ -732,9 +732,13 @@ if __name__ == '__main__':
 `workspace` default to `None`, so an agent without file or shell tools needs no workspace.
 
 Gotchas: root tools at `session.cwd` through `session_config`, not a static `FileSystem`. Pass
-`v2_session_config` alongside `session_config` when you want the native `ACPv2Session` on ACP v2
-connections (or build `PydanticAIACPv2Agent` directly for a v2-only server); otherwise `session_config`
-is bridged across both v1 and v2. Tools marked `requires_approval=True` become client approval prompts.
+`v2_session_config` alongside `session_config` when you want the native `ACPv2Session` and
+`ACPv2Client` on ACP v2 connections (or build `PydanticAIACPv2Agent` directly for a v2-only server);
+otherwise `session_config` is bridged across v2 with `client_capabilities=None` and a stub
+`session.client` that raises `RuntimeError` on any v1 RPC call. Embedders that depend on v1 client
+RPCs (`fs/*`, `terminal/*`, or direct `session.client` calls) can keep v1-only behavior by passing
+`PydanticAIACPAgent(...)` directly to `acp.run_agent(...)` instead of `run_acp_stdio`. Tools marked
+`requires_approval=True` become client approval prompts.
 `acp_filesystem(session)` and `acp_terminal(session)` return editor-backed tools on ACP v1, or `None`
 when unsupported (including on ACP v2, which removed client-side `fs/*` and `terminal/*` RPCs), so
 use `acp_filesystem(session) or FileSystem[None]()`. If a client sends MCP servers and there is no

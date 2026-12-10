@@ -45,7 +45,9 @@ flowchart TB
 
 ## What the adapter handles
 
-`run_acp_stdio` serves any Pydantic AI `Agent` over stdin/stdout with dual-stack ACP v1/v2 negotiation (`ACPRouter`, a subclass of `AgentProtocolRouter`), so you do not have to implement the ACP server side yourself. Clients requesting protocol version 2 get the ACP v2 runtime (receipt-based turns, patch-based `tool_call_update`, first-class `terminal_update` / `terminal_output_chunk` streaming, and `session/resume` replay); v1 clients keep the ACP v1 runtime on the same endpoint:
+`run_acp_stdio` serves any Pydantic AI `Agent` over stdin/stdout with dual-stack ACP v1/v2 negotiation (`ACPRouter`, a subclass of `AgentProtocolRouter`), so you do not have to implement the ACP server side yourself. Clients requesting protocol version 2 get the ACP v2 runtime (receipt-based turns, patch-based `tool_call_update`, first-class `terminal_update` / `terminal_output_chunk` streaming, and `session/resume` replay); v1 clients keep the ACP v1 runtime on the same endpoint.
+
+On ACP v2 connections, a shared v1 `session_config` is bridged with `client_capabilities=None` (so `acp_filesystem` and `acp_terminal` return `None` and fall back to local tools) and a stub `session.client` that raises `RuntimeError` if called directly (`session_update`, `request_permission`, `ext_method`, and so on). Pass `v2_session_config` alongside `session_config` when you need the native `ACPv2Session` and `ACPv2Client` on v2 connections, or pass `PydanticAIACPAgent(...)` directly to `acp.run_agent(...)` to stay v1-only if your server relies on v1 client RPCs.
 
 | ACP needs | The adapter provides |
 |---|---|
@@ -156,7 +158,7 @@ def session_config(session: ACPSession) -> ACPSessionConfig[None]:
 
 Each helper returns a core `Toolset` capability wrapping the client-backed toolset. Pass it in `capabilities`, not `toolsets`. To use a bare toolset directly, construct `ACPFileSystemToolset` or `ACPTerminalToolset` instead. These wrappers add no telemetry spans; core already traces their tool calls.
 
-Each helper returns `None` when the client did not advertise the capability (including on ACP v2, which removed client-side `fs/*` and `terminal/*` RPCs), so the `or` falls back to local and the agent works either way. The tool names match the local `FileSystem`/`Shell`, so rich rendering stays identical.
+Each helper returns `None` when the client did not advertise the capability (including on ACP v2, which removed client-side `fs/*` and `terminal/*` RPCs and bridges v1 `session_config` with `client_capabilities=None` and a raising `session.client` stub), so the `or` falls back to local and the agent works either way. The tool names match the local `FileSystem`/`Shell`, so rich rendering stays identical. If your server depends on v1 editor-native `fs/*` / `terminal/*` RPCs or calling `session.client` directly even for clients that advertise protocol version 2, serve `PydanticAIACPAgent(...)` directly with `acp.run_agent(...)` instead of the dual-stack `run_acp_stdio` router.
 
 If a client advertises filesystem reads but not writes, `acp_filesystem` keeps editor-native reads and sends writes through the session's workspace (`ACPSessionConfig.workspace`), bounded by `session.cwd`; without one, they go to this machine at `session.cwd`. Use this only when that workspace shares the editor's disk; for a remote editor, those writes land on the agent's side.
 
