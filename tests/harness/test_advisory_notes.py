@@ -65,7 +65,9 @@ def _data_notes() -> list[tuple[str, str]]:
     for kind, cls in _registered_kinds().items():
         # The class's rendering is the default of its `rendering` field, which new instances store.
         factory = next(field.default_factory for field in dataclasses.fields(cls) if field.name == 'rendering')
-        rendering: CapabilityPartRendering = factory()  # pyright: ignore[reportAssignmentType]
+        assert callable(factory)
+        rendering = factory()
+        assert isinstance(rendering, CapabilityPartRendering)
         if rendering.note is not None:
             notes.append((kind, rendering.note.replace('{frame}', f'<{rendering.tag}>')))
     return notes
