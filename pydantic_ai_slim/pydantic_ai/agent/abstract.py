@@ -408,6 +408,9 @@ class _FinalResultCut:
     When a handler can resolve deferred tool calls, a `FinalResultEvent` set off by a deferred tool call doesn't cut
     the stream: the run goes on to the tool calls, so the handlers get the call first, as in `run()`. A durability
     capability can keep the cut for a run its engine recorded while `run_stream()` ended there.
+
+    Neither does an output tool call's while `'drain'` work runs or content is queued for the model: the run goes on
+    to the tool calls, which refuse that output, as in `run()`.
     """
 
     capability: AbstractCapability[Any]
@@ -428,8 +431,19 @@ class _FinalResultCut:
                     and await self._defers_to_handlers()
                 ):
                     continue
+                if event.tool_name is not None and await self._output_waits_for_pending():
+                    continue
                 self.final_result_event = event
                 break
+
+    async def _output_waits_for_pending(self) -> bool:
+        ctx = self.run_context
+        in_flight = ctx._in_flight  # pyright: ignore[reportPrivateUsage]
+        if not (ctx.pending_messages or (in_flight is not None and in_flight._draining())):  # pyright: ignore[reportPrivateUsage]
+            return False
+        # A durable engine that recorded this run committing the streamed output replays it that way, as the tool
+        # calls would accept it (`pending_output`).
+        return await self.capability._refuses_output_while_pending(ctx)  # pyright: ignore[reportPrivateUsage]
 
     async def _defers_to_handlers(self) -> bool:
         capability, ctx = self.capability, self.run_context

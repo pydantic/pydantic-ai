@@ -23,8 +23,9 @@ Verify that the PR links an issue.
 - The implementation uses Pydantic AI hooks/toolsets instead of duplicating core
   runtime behavior.
 - The change states what it emits to OpenTelemetry. A decision point an operator
-  needs (a refusal, a budget stop, a rewritten history) carries a span on
-  `ctx.tracer`; emitting nothing is documented with its reason. See
+  needs (a refusal, a budget stop, a rewritten history) carries a span from
+  `ctx.instrumentation.record_decision` or `ctx.instrumentation.open_span`, not from
+  `ctx.tracer` directly; emitting nothing is documented with its reason. See
   `capability-authoring.md` "Telemetry".
 - The capability's README and its `docs/harness/` page each have a `## Telemetry`
   section that lists its spans, span attributes (and which are recorded only with
