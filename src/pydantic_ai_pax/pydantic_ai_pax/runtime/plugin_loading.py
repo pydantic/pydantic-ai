@@ -38,7 +38,7 @@ from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax.plugins import DepsT, LoadedPlugin, TurnStart
 from pydantic_ai_pax.plugins.appended_instructions import is_plain
 from pydantic_ai_pax.plugins.compatibility import parts
-from pydantic_ai_pax.plugins.loader import PluginError, PluginSettingsError, SessionPlugins
+from pydantic_ai_pax.plugins.loader import PluginError, PluginSettingsError, SessionPlugins, plugin_handles
 from pydantic_ai_pax.runtime.permissions import require_tool_approval
 
 LOAD_TOOL = 'load_plugin'
@@ -359,7 +359,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         loaded = self.plugins.loaded(name)
         if loaded is None or loaded is mine:
             return None
-        if loaded.handles(TurnStart) or not all(is_plain(capability) for capability in loaded.capabilities):
+        if plugin_handles(loaded, TurnStart) or not all(is_plain(capability) for capability in loaded.capabilities):
             return f'{name} may enforce a policy, so only the user reloads it, with /plugins reload {name}.'
         return None
 
