@@ -21,6 +21,7 @@ from rich.console import Console, RenderableType
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_pax.commands import Commands, added_plugin
 from pydantic_ai_pax.config import PluginSettings
@@ -35,6 +36,7 @@ from pydantic_ai_pax.config.plugin_requirements import (
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations, canonical_plugin_id
 from pydantic_ai_pax.models.profiles import provider_of
 from pydantic_ai_pax.plugins import (
+    HANDLERS,
     ComposerAnswerer,
     Conversation,
     DepsT,
@@ -78,7 +80,7 @@ from pydantic_ai_pax.plugins.compatibility import (
     yielded_to,
 )
 from pydantic_ai_pax.plugins.describe import describe
-from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
+from pydantic_ai_pax.plugins.factories import CapabilitySettingsError, build, scope, settings_capability
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import (
@@ -648,7 +650,7 @@ class SessionPlugins(Generic[DepsT]):
         except Exception as exc:
             await self._failed_load(entry, plugin, loaded)
             entry.error = f'{type(exc).__name__}: {exc}'
-            if activating and isinstance(exc, ValidationError):
+            if activating and isinstance(exc, ValidationError | CapabilitySettingsError):
                 raise PluginSettingsError(name, exc) from exc
             raise PluginError(name, exc) from exc
         entry.error = None
@@ -930,7 +932,7 @@ class SessionPlugins(Generic[DepsT]):
 
     def handles(self, event: type[HostEvent]) -> bool:
         """Whether a loaded plugin handles `event`, so a caller can skip building one that nothing reads."""
-        return any(loaded.handles(event) for loaded in self._loaded.values())
+        return any(plugin_handles(loaded, event) for loaded in self._loaded.values())
 
     async def fire(self, event: HostEvent) -> None:
         """Dispatch to every loaded plugin. `turn_start` fails closed; the rest report and continue.
@@ -1436,7 +1438,7 @@ def _info(entry: PluginEntry[DepsT], *, yielded_to: str | None = None) -> Plugin
         yielded_to=yielded_to,
         error=entry.error,
         notice=entry.ignored,
-        provides=loaded.summary() if loaded is not None else '',
+        provides=plugin_summary(loaded) if loaded is not None else '',
         has_menu=loaded is not None and _has_configure(loaded.plugin),
         settings_menu=loaded is not None and loaded.plugin.settings_menu() is not None,
         settings_model=None if settings is None else model,
@@ -1465,3 +1467,66 @@ async def _end_failed_session(plugin: Plugin[BaseModel, DepsT]) -> BaseException
     except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 -- reported by the caller.
         return exc
     return None
+
+
+def plugin_handles(loaded: LoadedPlugin[DepsT], event: type[HostEvent]) -> bool:
+    """Whether `loaded`'s plugin overrides the `on_*` method for `event`, rather than inheriting the no-op."""
+    name = HANDLERS[event]
+    return getattr(type(loaded.plugin), name) is not getattr(Plugin, name)
+
+
+def plugin_summary(loaded: LoadedPlugin[DepsT]) -> str:
+    """One line for the `/plugins` menu, naming only what `loaded` contributes."""
+    plugin_type = type(loaded.plugin)
+    has_render = plugin_type.render is not Plugin.render or plugin_type.render_task is not Plugin.render_task
+    counts = (
+        (len(list(loaded.commands)), 'command', 'commands'),
+        (sum(plugin_handles(loaded, event) for event in HANDLERS), 'hook', 'hooks'),
+        (len(loaded.capabilities), 'capability', 'capabilities'),
+        (int(has_render), 'renderer', 'renderers'),
+        (len(loaded.status_segments), 'status segment', 'status segments'),
+    )
+    parts = [f'{count} {one if count == 1 else many}' for count, one, many in counts if count]
+    return ', '.join(parts) or 'nothing yet'
+
+
+def plugin_tool_names(loaded: LoadedPlugin[DepsT]) -> list[str] | None:
+    """The function tools `loaded`'s capabilities declare, by the names the model sees, without running anything.
+
+    `None` when some of the names can't be told before a run, so a list is never missing a tool: a capability
+    or toolset function, built per run; a toolset other than a `FunctionToolset`, such as an MCP server;
+    a wrapper toolset, such as `prefixed()`, that can rename its tools; or a capability whose `get_toolset`
+    fails before `for_agent` binds it, such as `Peers` over an in-memory network.
+    """
+    capabilities: list[AbstractCapability[DepsT]] = []
+    for contributed in loaded.capabilities:
+        # A capability function builds its capability per run, so its tools aren't known yet.
+        if callable(contributed):
+            return None
+        contributed.apply(capabilities.append)
+    names: list[str] = []
+    return names if all(_declared_tool_names(found, names) for found in capabilities) else None
+
+
+def _declared_tool_names(capability: AbstractCapability[DepsT], names: list[str]) -> bool:
+    """Add the function tools `capability` declares to `names`; `False` if they can't be told before a run."""
+    try:
+        declared = capability.get_toolset()
+    except Exception:
+        # Only informational, so a capability that can't answer before `for_agent` never fails a launch.
+        # The type only: a capability's repr can hold credentials, such as an MCP server's headers.
+        _LOGGER.debug('Could not list the tools of %s before a run', type(capability).__name__, exc_info=True)
+        return False
+    # A toolset function builds its toolset per run, so its tools aren't known yet.
+    return declared is None or (not callable(declared) and _toolset_tool_names(declared, names))
+
+
+def _toolset_tool_names(toolset: AbstractToolset[DepsT], names: list[str]) -> bool:
+    """Add `toolset`'s function tools to `names`; `False` for any toolset that isn't made of `FunctionToolset`s."""
+    if isinstance(toolset, CombinedToolset):
+        return all(_toolset_tool_names(member, names) for member in toolset.toolsets)
+    if not isinstance(toolset, FunctionToolset):
+        # A wrapper can rename its tools, and another toolset, such as an MCP server, lists them only in a run.
+        return False
+    names.extend(name for name in toolset.tools if name not in names)
+    return True

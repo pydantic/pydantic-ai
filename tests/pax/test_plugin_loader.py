@@ -360,6 +360,9 @@ async def test_declared_plugin_and_capability_classes(tmp_path: Path, monkeypatc
     )
     assert await harness.loader.command(['add', 'single', 'clai_extras.single']) == 'Added and loaded single.'
     assert len(harness.loader.capabilities()) == 3
+    with pytest.raises(PluginSettingsError, match=r'clai_extras.caps:Greeter does not take these settings'):
+        await harness.loader.command(['add', 'typo', 'clai_extras.caps:Greeter', '{"greting": "hello"}'])
+    assert 'typo' not in {plugin.id for plugin in harness.store.plugins()}
     with pytest.raises(PluginError, match='neither a `Plugin` nor a capability class'):
         await harness.loader.command(['add', 'number', 'clai_extras.caps:NOT_A_PLUGIN'])
     with pytest.raises(PluginError, match='neither a `Plugin` nor a capability class'):
@@ -373,10 +376,10 @@ async def test_declared_plugin_and_capability_classes(tmp_path: Path, monkeypatc
             await harness.loader.command(['add', name, factory])
         assert str(legacy.value) == (
             f'Plugin {name!r}: TypeError: {factory} is an `activate(host)` function; plugins are now `Plugin`'
-            ' subclasses. See "What a plugin declares" in PLUGINS.md.'
+            ' subclasses. See "What a plugin declares" in docs/writing-plugins.md.'
         )
-    plugins_md = Path(__file__).parents[2] / 'src' / 'pydantic_ai_pax' / 'PLUGINS.md'
-    assert '\n## What a plugin declares\n' in plugins_md.read_text()
+    guide = Path(__file__).parents[2] / 'src' / 'pydantic_ai_pax' / 'docs' / 'writing-plugins.md'
+    assert '\n## What a plugin declares\n' in guide.read_text()
     with pytest.raises(PluginError, match='ModuleNotFoundError'):
         await harness.loader.command(['add', 'missing', 'clai_extras.nope'])
     listing = await harness.loader.command(['list'])

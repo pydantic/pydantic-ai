@@ -1469,7 +1469,7 @@ retrying (usually because your subscription limit was reached), Pax shows the er
 at once instead of waiting silently. The error says about how long Claude asked you
 to wait. Try again later, or pick another model or a chain with `/model`.
 
-For response-header details, see the [plugin contract](../PLUGINS.md#run-models-under-your-own-prefix-get_model_providers).
+For response-header details, see the [plugin contract](writing-plugins.md#run-models-under-your-own-prefix-get_model_providers).
 
 ### vllm connection
 
@@ -2214,8 +2214,8 @@ Bare `http://` and `https://` URLs, and `<https://...>` autolinks, are shown in 
 link colour and are clickable too; URLs inside code spans are left as code.
 URLs longer than 2,048 characters are shown without clickable metadata to limit
 streaming output size.
-Links survive viewport resizing; following one uses your terminal's usual click
-modifier (often Cmd+click or Ctrl+click).
+Links survive viewport resizing, though the replay doesn't resend clipboard, title, or palette
+commands; following one uses your terminal's usual click modifier (often Cmd+click or Ctrl+click).
 Sign-in links are clickable too: the URL `/login openai-codex` prints, and URLs on
 a sign-in waiting screen, where a URL too long for the pane is folded over several
 rows that each link to all of it.

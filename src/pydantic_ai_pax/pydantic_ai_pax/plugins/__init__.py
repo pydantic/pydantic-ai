@@ -1,7 +1,6 @@
 """The declarative plugin API: subclass `Plugin` and override what it contributes, as with `AbstractCapability`."""
 
 import importlib
-import logging
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -20,12 +19,11 @@ from typing_extensions import TypeVar as DefaultTypeVar, get_original_bases
 
 from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability
+from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.messages import BinaryContent, ModelMessage
 from pydantic_ai.models import Model
 from pydantic_ai.providers import infer_provider_class
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence import StepStore
@@ -70,6 +68,7 @@ if TYPE_CHECKING:
         sign_in_subcommands,
         warn_if_signed_out,
     )
+    from pydantic_ai_pax.runtime.session import WorkspacelessCapability
     from pydantic_ai_pax.ui.prompt.line_input import read_line
 
 __all__ = (
@@ -147,12 +146,14 @@ __all__ = (
     'TurnStart',
     'UpdateStage',
     'UsageWindow',
+    'WorkspacelessCapability',
     'browser_sign_in',
     'build_spinner',
     'choose_key',
     'collect',
     'is_signed_in',
     'load_plugin',
+    'load_plugin_async',
     'read_line',
     'resolve_key',
     'run_subcommand',
@@ -165,7 +166,6 @@ __all__ = (
 DepsT = DefaultTypeVar('DepsT', default=None)
 ModelT = TypeVar('ModelT', bound=BaseModel)
 ResultT = TypeVar('ResultT')
-_LOGGER = logging.getLogger(__name__)
 _SAVED_SETTINGS = TypeAdapter(dict[str, JsonValue])
 
 SessionEndReason = Literal['exit', 'eof', 'error']
@@ -1701,7 +1701,7 @@ class Plugin(Generic[SettingsT, DepsT]):
         """`/update` started installing a newer Pax, uv printed a line, or the install ended."""
 
 
-_HANDLERS: dict[type[HostEvent], str] = {
+HANDLERS: dict[type[HostEvent], str] = {
     SessionStart: 'on_session_start',
     SessionEnd: 'on_session_end',
     TurnStart: 'on_turn_start',
@@ -1714,6 +1714,7 @@ _HANDLERS: dict[type[HostEvent], str] = {
     ForkEnd: 'on_fork_end',
     InstallProgress: 'on_install_progress',
 }
+"""The `Plugin` method each host event calls."""
 
 
 # Re-exported lazily to avoid import cycles (e.g. `mcp` imports `plugins`) and keep UI/keyring/HTTP modules off startup.
@@ -1726,6 +1727,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     'SavedKey': ('pydantic_ai_pax.config.api_keys', 'SavedKey'),
     'SignInMethod': ('pydantic_ai_pax.plugins.sign_in', 'SignInMethod'),
     'SignInRequiredError': ('pydantic_ai_pax.plugins.sign_in', 'SignInRequiredError'),
+    'WorkspacelessCapability': ('pydantic_ai_pax.runtime.session', 'WorkspacelessCapability'),
     'browser_sign_in': ('pydantic_ai_pax.plugins.keys', 'browser_sign_in'),
     'choose_key': ('pydantic_ai_pax.plugins.keys', 'choose_key'),
     'is_signed_in': ('pydantic_ai_pax.plugins.sign_in', 'is_signed_in'),
@@ -1766,69 +1768,7 @@ class LoadedPlugin(Generic[DepsT]):
 
     async def dispatch(self, event: HostEvent) -> None:
         """Hand a host event to the plugin's matching `on_*` method."""
-        await getattr(self.plugin, _HANDLERS[type(event)])(event)
-
-    def handles(self, event: type[HostEvent]) -> bool:
-        """Whether the plugin overrides the `on_*` method for `event`, rather than inheriting the no-op."""
-        name = _HANDLERS[event]
-        return getattr(type(self.plugin), name) is not getattr(Plugin, name)
-
-    def summary(self) -> str:
-        """One line for the `/plugins` menu, naming only what the plugin contributes."""
-        hook_count = sum(self.handles(event) for event in _HANDLERS)
-        has_render = (
-            type(self.plugin).render is not Plugin.render or type(self.plugin).render_task is not Plugin.render_task
-        )
-        counts = (
-            (len(list(self.commands)), 'command', 'commands'),
-            (hook_count, 'hook', 'hooks'),
-            (len(self.capabilities), 'capability', 'capabilities'),
-            (int(has_render), 'renderer', 'renderers'),
-            (len(self.status_segments), 'status segment', 'status segments'),
-        )
-        parts = [f'{count} {one if count == 1 else many}' for count, one, many in counts if count]
-        return ', '.join(parts) or 'nothing yet'
-
-    def tool_names(self) -> list[str] | None:
-        """The function tools its capabilities declare, by the names the model sees, without running anything.
-
-        `None` when some of the names can't be told before a run, so a list is never missing a tool: a capability
-        or toolset function, built per run; a toolset other than a `FunctionToolset`, such as an MCP server;
-        a wrapper toolset, such as `prefixed()`, that can rename its tools; or a capability whose `get_toolset`
-        fails before `for_agent` binds it, such as `Peers` over an in-memory network.
-        """
-        capabilities: list[AbstractCapability[DepsT]] = []
-        for contributed in self.capabilities:
-            # A capability function builds its capability per run, so its tools aren't known yet.
-            if callable(contributed):
-                return None
-            contributed.apply(capabilities.append)
-        names: list[str] = []
-        return names if all(_declared_tool_names(found, names) for found in capabilities) else None
-
-
-def _declared_tool_names(capability: AbstractCapability[DepsT], names: list[str]) -> bool:
-    """Add the function tools `capability` declares to `names`; `False` if they can't be told before a run."""
-    try:
-        declared = capability.get_toolset()
-    except Exception:
-        # Only informational, so a capability that can't answer before `for_agent` never fails a launch.
-        # The type only: a capability's repr can hold credentials, such as an MCP server's headers.
-        _LOGGER.debug('Could not list the tools of %s before a run', type(capability).__name__, exc_info=True)
-        return False
-    # A toolset function builds its toolset per run, so its tools aren't known yet.
-    return declared is None or (not callable(declared) and _toolset_tool_names(declared, names))
-
-
-def _toolset_tool_names(toolset: AbstractToolset[DepsT], names: list[str]) -> bool:
-    """Add `toolset`'s function tools to `names`; `False` for any toolset that isn't made of `FunctionToolset`s."""
-    if isinstance(toolset, CombinedToolset):
-        return all(_toolset_tool_names(member, names) for member in toolset.toolsets)
-    if not isinstance(toolset, FunctionToolset):
-        # A wrapper can rename its tools, and another toolset, such as an MCP server, lists them only in a run.
-        return False
-    names.extend(name for name in toolset.tools if name not in names)
-    return True
+        await getattr(self.plugin, HANDLERS[type(event)])(event)
 
 
 def collect(plugin: Plugin[BaseModel, DepsT]) -> LoadedPlugin[DepsT]:
@@ -1850,14 +1790,23 @@ def collect(plugin: Plugin[BaseModel, DepsT]) -> LoadedPlugin[DepsT]:
 def load_plugin(plugin_type: type[Plugin[BaseModel, DepsT]], host: PluginHost[DepsT]) -> LoadedPlugin[DepsT]:
     """Build `plugin_type` from `host`'s settings and collect what it contributes, as the loader does.
 
-    This is also how a plugin's tests load it without a shell; fire host events with `dispatch`. It is
-    synchronous, so a plugin that overrides `prepare` raises `TypeError`: load it with `from_host`,
-    `await plugin.prepare()`, then `collect`.
+    Synchronous, so a plugin that overrides `prepare` raises `TypeError`; use `load_plugin_async` for it.
     """
     if plugin_type.prepare is not Plugin.prepare:
-        name = plugin_type.__name__
         raise TypeError(
-            f'{name} overrides `prepare`, which `load_plugin` cannot await. Use '
-            f'`plugin = {name}.from_host(host)`, `await plugin.prepare()`, then `collect(plugin)`.'
+            f'{plugin_type.__name__} overrides `prepare`, which `load_plugin` cannot await;'
+            ' use `await load_plugin_async(...)`.'
         )
     return collect(plugin_type.from_host(host))
+
+
+async def load_plugin_async(
+    plugin_type: type[Plugin[BaseModel, DepsT]], host: PluginHost[DepsT]
+) -> LoadedPlugin[DepsT]:
+    """Build `plugin_type` from `host`'s settings, await its `prepare`, and collect what it contributes.
+
+    This is how a plugin's tests load it without a shell, as the loader does; fire host events with `dispatch`.
+    """
+    plugin = plugin_type.from_host(host)
+    await plugin.prepare()
+    return collect(plugin)

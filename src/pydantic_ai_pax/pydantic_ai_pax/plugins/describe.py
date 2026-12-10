@@ -10,6 +10,9 @@ from pathlib import Path
 def describe(factory: str, path: Path | None) -> str:
     """The first paragraph of the factory class's docstring, else the module's; empty when there is none.
 
+    A module-only factory falls back to the one public `Plugin` subclass the module defines, so a drop-in file
+    with only a class docstring still has a description.
+
     `factory` and `path` are a declaration's: `module:Class`, and the drop-in file if it is one. The source
     is parsed, never imported, so an off or unapproved plugin runs no code to describe itself. A parse is
     cached until the file changes, as `/plugins` is listed on every web UI refresh.
@@ -31,10 +34,26 @@ def _docstring(source: Path, mtime_ns: int, size: int, attr: str) -> str:
         tree = ast.parse(source.read_bytes())
     except (OSError, SyntaxError, ValueError):
         return ''
-    owner = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == attr), None)
-    doc = (ast.get_docstring(owner) if owner else None) or ast.get_docstring(tree) or ''
-    text = ' '.join(doc.split('\n\n')[0].split()).replace('`', '')
+    if attr:
+        owner = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == attr), None)
+        doc = (ast.get_docstring(owner) if owner else None) or ast.get_docstring(tree)
+    else:
+        plugins = [node for node in tree.body if isinstance(node, ast.ClassDef) and _declares_plugin(node)]
+        doc = ast.get_docstring(tree) or (ast.get_docstring(plugins[0]) if len(plugins) == 1 else None)
+    text = ' '.join((doc or '').split('\n\n')[0].split()).replace('`', '')
     return ''.join(char for char in text if char.isprintable())
+
+
+def _declares_plugin(node: ast.ClassDef) -> bool:
+    """Whether `node` is a public class with `Plugin` as a base."""
+    if node.name.startswith('_'):
+        return False
+    bases = (base.value if isinstance(base, ast.Subscript) else base for base in node.bases)
+    return any(
+        (isinstance(base, ast.Name) and base.id == 'Plugin')
+        or (isinstance(base, ast.Attribute) and base.attr == 'Plugin')
+        for base in bases
+    )
 
 
 def _source(module: str) -> Path | None:
