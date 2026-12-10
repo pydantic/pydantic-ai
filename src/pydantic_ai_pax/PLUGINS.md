@@ -1366,7 +1366,7 @@ settings using the former import paths are redirected to the new modules.
 | `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
 | `web_search` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web_search` | `{}` | web search and page reading through [Keenable](https://keenable.ai), with no key; your queries go to Keenable; see [below](#web_search-keyless-web-search-through-keenable) |
-| `macroscope` (off until enabled) | `pydantic_ai_pax.builtin_plugins.macroscope` | `{}` | deferred harness `Macroscope` (`run_macroscope_review` tool) and `/review`: runs the local `macroscope` CLI on the current branch, uploading its diff to Macroscope; see [below](#macroscope-local-code-review-through-macroscope) |
+| `macroscope` (off until enabled) | `pydantic_ai_pax.builtin_plugins.macroscope` | `{}` | deferred harness `Macroscope` (`run_macroscope_review` tool, held outside `full` or in plan mode) and `/review`: runs the local `macroscope` CLI on the current branch, uploading its diff to Macroscope; see [below](#macroscope-local-code-review-through-macroscope) |
 
 [`day_ai`](#day_ai-day-ai-crm-tools) and [`grain`](#grain-meetings-with-a-saved-sign-in)
 are built in too, but start disabled because they need your Day AI or Grain
@@ -2954,8 +2954,9 @@ entry, plus a `/review [base or focus]` command that asks the model to run a
 review on the current branch, validate each finding against the real code, and fix
 confirmed issues.
 
-It starts disabled; `/plugins enable macroscope` turns it on for the next prompt.
-It needs the `macroscope` CLI installed and signed in in the workspace (`macroscope`
+It starts disabled; `/plugins enable macroscope` turns it on for the next prompt. Like the
+browser built-ins, the review tool is held for approval outside `full` permission mode or
+while plan mode is on. It needs the `macroscope` CLI installed and signed in in the workspace (`macroscope`
 once to complete setup; the harness runs it through a POSIX `sh`, so the workspace needs
 one); loading never installs the CLI or opens a sign-in flow,
 and a missing or unsigned-in CLI surfaces harness `UserError` when the tool runs.

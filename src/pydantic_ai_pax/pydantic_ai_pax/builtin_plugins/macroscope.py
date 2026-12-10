@@ -5,7 +5,8 @@ deferred until the model loads it, plus a `/review [base or focus]` command that
 
 The `macroscope` CLI must be installed and signed in first; loading never installs or opens a sign-in flow,
 and setup problems surface harness `UserError` when the tool runs. Running a review uploads the current
-branch's diff to Macroscope's service.
+branch's diff to Macroscope's service. Like the browser built-ins, the review tool is held for
+approval outside `full` permission mode or while plan mode is on.
 """
 
 from collections.abc import Sequence
@@ -14,6 +15,7 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.macroscope import Macroscope
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin
+from pydantic_ai_pax.runtime.permissions import BrowserGuard, host_permission_mode
 
 DESCRIPTION = (
     'Run a local Macroscope code review (`run_macroscope_review`) on the current branch; '
@@ -29,11 +31,25 @@ REVIEW_PROMPT = (
 """Prompt submitted by `/review`."""
 
 
+async def _always_available() -> None:
+    """No load-time check: a missing or unsigned-in CLI surfaces at tool time."""
+
+
 class MacroscopePlugin(Plugin[NoSettings, DepsT]):
     """Harness `Macroscope`, deferred until loaded, with a `/review` command."""
 
+    def _permission_mode(self) -> str:
+        return host_permission_mode(self.host.setting)
+
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        return (Macroscope[DepsT](defer_loading=True, description=DESCRIPTION),)
+        return (
+            Macroscope[DepsT](defer_loading=True, description=DESCRIPTION),
+            BrowserGuard[DepsT](
+                capability_id='macroscope',
+                permission_mode=self._permission_mode,
+                check_available=_always_available,
+            ),
+        )
 
     def get_commands(self) -> Sequence[Command]:
         return (

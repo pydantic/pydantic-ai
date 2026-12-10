@@ -4438,7 +4438,8 @@ by default, and accepts `allowed_domains`, `headless`, `chromium_sandbox`, and
 
 `/plugins enable macroscope` gives the agent harness `Macroscope` (`run_macroscope_review`)
 on demand and adds `/review [base or focus]`, which asks the model to run a local Macroscope
-code review on the current branch and fix the confirmed findings, so it can modify workspace
+code review on the current branch and fix the confirmed findings (the review tool is held for
+approval outside `full` or in plan mode), so it can modify workspace
 files. It needs only the `macroscope` CLI installed and signed in (the harness runs it through a
 POSIX `sh`, so the workspace needs one); running a review uploads the branch diff to Macroscope.
 See
