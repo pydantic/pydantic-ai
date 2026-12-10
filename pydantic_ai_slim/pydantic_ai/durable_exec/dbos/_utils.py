@@ -1,4 +1,4 @@
-from collections.abc import Generator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 
 import anyio
@@ -18,6 +18,25 @@ class StepConfig(TypedDict, total=False):
     interval_seconds: float
     max_attempts: int
     backoff_rate: float
+
+    should_retry: Callable[[BaseException], bool | Awaitable[bool]]
+    """Called with the exception a step raised to decide whether DBOS should retry it.
+
+    If it returns `False` (or an awaitable resolving to `False`), DBOS re-raises the exception immediately without
+    further retries. Only consulted when `retries_allowed` is set. Under `DBOSDurability`, an error a retry can't fix
+    ([`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS]) is still never retried, whatever this
+    returns, and a model error's `retry_after` is only waited out when this allows a retry.
+    """
+
+    preemptible: bool
+    """If `True`, DBOS cancels the step if its workflow is cancelled, instead of letting it run to completion."""
+
+    timeout_seconds: float
+    """If set, DBOS cancels the step and raises `DBOSStepTimeoutError` if it runs for longer than this many seconds.
+
+    Each retry attempt gets a fresh timeout. The timeout has no effect outside a workflow, where the step runs as a
+    normal function call.
+    """
 
 
 @with_config(ConfigDict(extra='forbid'))

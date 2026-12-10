@@ -11,7 +11,16 @@ import time
 import uuid
 import warnings
 from collections import Counter, deque
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Generator, Iterator, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+    Iterator,
+    Sequence,
+)
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -150,7 +159,12 @@ pytest.importorskip('dbos')
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID, StepInfo
 from dbos._core import DEFAULT_STEP_OPTIONS
-from dbos._error import DBOSAwaitedWorkflowCancelledError, DBOSMaxStepRetriesExceeded, DBOSPatchNondeterminismError
+from dbos._error import (
+    DBOSAwaitedWorkflowCancelledError,
+    DBOSMaxStepRetriesExceeded,
+    DBOSPatchNondeterminismError,
+    DBOSStepTimeoutError,
+)
 
 from pydantic_ai.durable_exec._toolset import unwrap_recorded_tool_call_result, wrap_tool_call_result
 from pydantic_ai.durable_exec.dbos import (
@@ -3729,6 +3743,68 @@ async def test_dbos_durability_model_error_retry_after_counts_every_attempt(dbos
         'DBOS.sleep',
         'durability_retry_after_attempts__model.request',
     ]
+
+
+async def _never_retry_async(error: BaseException) -> bool:
+    return False
+
+
+@pytest.mark.parametrize(
+    ('error', 'should_retry'),
+    [
+        pytest.param(RuntimeError('connection lost'), lambda error: False, id='step-retry'),
+        pytest.param(_rate_limited(0.01), _never_retry_async, id='retry-after-wait-async-predicate'),
+    ],
+)
+async def test_dbos_durability_step_config_should_retry(
+    dbos: DBOS, error: Exception, should_retry: Callable[[BaseException], bool | Awaitable[bool]]
+) -> None:
+    """A `should_retry` in the step config that declines the error fails the model step on its first attempt, with
+    that error, both for DBOS's own retry and for a model error's `retry_after` wait."""
+    model, attempts = _retry_after_model(error)
+    agent = Agent(
+        model,
+        name=f'durability_should_retry_{uuid.uuid4().hex[:8]}',
+        capabilities=[
+            DBOSDurability(
+                model_step_config=StepConfig(
+                    retries_allowed=True, max_attempts=3, interval_seconds=0.01, should_retry=should_retry
+                )
+            )
+        ],
+    )
+
+    @DBOS.workflow()
+    async def run_durable_agent() -> str:
+        return (await agent.run('Hello DBOS')).output
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid), pytest.raises(type(error)):
+        await run_durable_agent()
+
+    assert len(attempts) == 1
+    assert 'DBOS.sleep' not in [step['function_name'] for step in await dbos.list_workflow_steps_async(wfid)]
+
+
+async def test_dbos_durability_step_config_timeout_seconds(dbos: DBOS) -> None:
+    """`timeout_seconds` and `preemptible` in the step config reach DBOS, which cancels a model step that runs too long."""
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        await asyncio.Event().wait()  # Never set: only the step's timeout ends the wait.
+        raise AssertionError('the step should have timed out')  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(respond),
+        name='durability_step_timeout',
+        capabilities=[DBOSDurability(model_step_config=StepConfig(timeout_seconds=0.05, preemptible=True))],
+    )
+
+    @DBOS.workflow()
+    async def run_durable_agent() -> str:
+        return (await agent.run('Hello DBOS')).output
+
+    with SetWorkflowID(str(uuid.uuid4())), pytest.raises(DBOSStepTimeoutError):
+        await run_durable_agent()
 
 
 async def test_dbos_durability_sticky_fallback_goes_straight_to_the_candidate(dbos: DBOS) -> None:
