@@ -492,7 +492,7 @@ async def test_real_remote_server(tmp_path: Path, kind: str, path: str) -> None:
         )
         # Wait for the port before the first MCP connection: an SSE client that fails to connect
         # leaves its memory streams unclosed, which `filterwarnings = error` reports.
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             while True:
                 try:
                     await (await anyio.connect_tcp('127.0.0.1', port)).aclose()
