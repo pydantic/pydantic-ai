@@ -18,7 +18,7 @@ from rich.console import Console
 from rich.text import Text
 
 from pydantic_ai import Agent, Tool, ToolDefinition
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
@@ -43,7 +43,7 @@ from pydantic_ai_pax.runtime.permissions import approval_handler, session_permis
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.pax.test_speculative_mode import streamed
+from tests.pax.test_speculative_mode import run_command_model, streamed
 
 # AoE only starts Pax in a tmux pane on a POSIX system; the fakes and hook-file checks assume one too.
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='AoE and its hook files are POSIX-only')
@@ -369,13 +369,6 @@ async def test_states_session_and_title(env: Fixture, tmp_path: Path) -> None:
     assert (env.directory / 'session_id').exists()
 
 
-def _run_command(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Run one shell command, which `/permissions auto` holds for approval, then finish."""
-    if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
-        return ModelResponse(parts=[TextPart('done')])
-    return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'rm -rf doomed'})])
-
-
 async def test_pending_approval_reports_waiting_until_decided(env: Fixture, tmp_path: Path) -> None:
     loaded: LoadedPlugin[None] | None = None
 
@@ -397,7 +390,7 @@ async def test_pending_approval_reports_waiting_until_decided(env: Fixture, tmp_
         metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
     )
     agent = Agent(
-        streamed(_run_command),
+        streamed(run_command_model),
         deps_type=type(None),
         tools=[tool],
         capabilities=[*session_permissions(lambda: 'auto'), approval_handler(approve)],
@@ -431,7 +424,7 @@ async def test_cancelled_approval_returns_idle(env: Fixture, tmp_path: Path) -> 
         metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
     )
     agent = Agent(
-        streamed(_run_command),
+        streamed(run_command_model),
         deps_type=type(None),
         tools=[tool],
         capabilities=[*session_permissions(lambda: 'auto'), approval_handler(approve)],

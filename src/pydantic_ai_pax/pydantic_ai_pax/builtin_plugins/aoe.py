@@ -339,7 +339,7 @@ class _Reporter:
 
     @property
     def status(self) -> AoeStatus:
-        return 'waiting' if self.waits.any else 'running' if self.running else 'error' if self.failed else 'idle'
+        return 'waiting' if self.waits.waiting else 'running' if self.running else 'error' if self.failed else 'idle'
 
     def foreground(self, ctx: RunContext[None]) -> bool:
         """A run of the shell's own conversation, rather than a background `/fork`."""

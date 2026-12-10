@@ -391,8 +391,9 @@ It reports `working` while agent runs are in flight, `blocked` while `/permissio
 holds a tool call for approval or `AskUser` waits for an answer, and `idle` otherwise.
 Failed and cancelled runs return to `idle` too. Nested runs are counted; concurrent
 approval and question waits are tracked per run. Tool names supply activity text, never
-tool arguments or results. User-opened menus do not report `blocked`, and a third-party
-plugin's own approval UI is not tracked. Herdr owns
+tool arguments or results. User-opened menus do not report `blocked`. Only `/permissions`
+approvals are tracked; other approval prompts, built-in or from a third-party plugin, are
+not. Herdr owns
 attention notifications; this plugin sends none. Pax's separate `notifications`
 plugin remains enabled by default and is not automatically disabled inside herdr.
 To avoid duplicate desktop alerts, use `/plugins disable notifications` if you

@@ -95,6 +95,13 @@ def streamed(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) 
     return FunctionModel(respond, stream_function=stream)
 
 
+def run_command_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Call `run_command` once, then finish after its return."""
+    if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'rm -rf doomed'})])
+
+
 def fold_agent(model: FunctionModel, counters: SpeculationCounters, root: Path) -> Agent[None, str]:
     """Coder's own `FileSystem` provides the read tools, as in Pax, so they may speculate.
 

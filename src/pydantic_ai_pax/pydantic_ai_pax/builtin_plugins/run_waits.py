@@ -27,7 +27,7 @@ class RunWaits:
         return any(self.questions.values())
 
     @property
-    def any(self) -> bool:
+    def waiting(self) -> bool:
         return self.has_approvals or self.has_questions
 
     def held(self, run_id: str | None, event: DeferredToolRequestsEvent) -> None:

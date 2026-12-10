@@ -11,8 +11,6 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, Tool, ToolDefinition
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
-from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
@@ -23,7 +21,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, TurnEnd, TurnOutcome, TurnStart, load_plugin
 from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from tests.pax.test_speculative_mode import streamed
+from tests.pax.test_speculative_mode import run_command_model, streamed
 
 
 @pytest.fixture
@@ -93,13 +91,6 @@ async def test_question_notifies_before_answerer(sent: list[str]) -> None:
     assert sent == ['Your input is needed.']
 
 
-def _run_command(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Run one shell command, which `/permissions auto` holds for approval, then finish."""
-    if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
-        return ModelResponse(parts=[TextPart('done')])
-    return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'rm -rf doomed'})])
-
-
 async def test_approval_notifies_before_approver(sent: list[str]) -> None:
     plugin = load_plugin(notifications.NotificationsPlugin, host())
 
@@ -113,7 +104,7 @@ async def test_approval_notifies_before_approver(sent: list[str]) -> None:
         metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
     )
     agent = Agent(
-        streamed(_run_command),
+        streamed(run_command_model),
         deps_type=type(None),
         tools=[tool],
         capabilities=[*session_permissions(lambda: 'auto'), approval_handler(approve), *plugin.capabilities],

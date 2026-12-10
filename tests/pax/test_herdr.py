@@ -17,8 +17,7 @@ from pydantic import JsonValue, TypeAdapter
 from rich.console import Console
 
 from pydantic_ai import Agent, Tool, ToolDefinition
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
-from pydantic_ai.models.function import AgentInfo
+from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
@@ -43,7 +42,7 @@ from pydantic_ai_pax.runtime.permissions import approval_handler, session_permis
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests.conftest import no_leaked_tasks
-from tests.pax.test_speculative_mode import streamed
+from tests.pax.test_speculative_mode import run_command_model, streamed
 
 
 class RecordingClient:
@@ -724,13 +723,6 @@ async def test_cancelled_question_returns_idle(recorded: RecordingClient) -> Non
     assert recorded.closed
 
 
-def _run_command(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Run one shell command, which `/permissions auto` holds for approval, then finish."""
-    if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
-        return ModelResponse(parts=[TextPart('done')])
-    return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'rm -rf doomed'})])
-
-
 @pytest.mark.parametrize('approve_error', [False, True])
 async def test_approval_state_and_cleanup(recorded: RecordingClient, approve_error: bool) -> None:
     host = make_host()
@@ -752,7 +744,7 @@ async def test_approval_state_and_cleanup(recorded: RecordingClient, approve_err
         metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
     )
     agent = Agent(
-        streamed(_run_command),
+        streamed(run_command_model),
         deps_type=type(None),
         tools=[tool],
         capabilities=[*session_permissions(lambda: 'auto'), approval_handler(approve), *loaded.capabilities],
@@ -793,7 +785,7 @@ async def test_cancelled_approval_returns_idle(recorded: RecordingClient) -> Non
         metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
     )
     agent = Agent(
-        streamed(_run_command),
+        streamed(run_command_model),
         deps_type=type(None),
         tools=[tool],
         capabilities=[*session_permissions(lambda: 'auto'), approval_handler(approve), *loaded.capabilities],
