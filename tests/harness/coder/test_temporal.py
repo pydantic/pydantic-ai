@@ -5,6 +5,7 @@ These tests start a local Temporal dev server via `WorkflowEnvironment.start_loc
 
 from __future__ import annotations
 
+import os
 import shutil
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -34,7 +35,8 @@ from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.file_system import FileReadEvent, FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandStartedEvent, Shell
-from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
+from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits
+from pydantic_ai_harness.work_log import WorkLog, WorkspaceWorkLogStore
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
@@ -159,6 +161,57 @@ class DelegatingWorkflow:
         return (await delegating_agent.run(prompt)).output
 
 
+def _large_result(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[ToolCallPart('large_output', {})])
+
+
+spilling_agent = Agent(
+    FunctionModel(_large_result),
+    name='spilling_agent',
+    deps_type=type(None),
+    capabilities=[
+        LocalWorkspace[None](WORK),
+        ToolOutputLimits[None](bands=[Band(over=100, action=Spill())]),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+# A separate agent: under Temporal, `WorkLog` beside `ToolOutputLimits` is refused as a toolset added at runtime.
+logging_agent = Agent(
+    FunctionModel(_large_result),
+    name='logging_agent',
+    deps_type=type(None),
+    capabilities=[
+        LocalWorkspace[None](WORK),
+        WorkLog[None](WorkspaceWorkLogStore()),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@spilling_agent.tool_plain
+@logging_agent.tool_plain
+def large_output() -> str:
+    return 'x' * 1000
+
+
+@workflow.defn
+class SpillingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await spilling_agent.run(prompt)).output
+
+
+@workflow.defn
+class LoggingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await logging_agent.run(prompt)).output
+
+
 @pytest.fixture(scope='module')
 def anyio_backend() -> str:
     """Temporal's Python SDK runs on asyncio."""
@@ -279,6 +332,46 @@ async def test_delegation_to_self_runs_in_the_workflow(client: Client, workspace
 
     assert (workspace / 'delegated.txt').read_text() == 'from the delegate\n'
     assert 'Wrote 18 chars (1 lines) to delegated.txt.' in output
+
+
+async def _run_in_activities(
+    client: Client, workflow_class: type[SpillingWorkflow | LoggingWorkflow], agent: Agent[None, str]
+) -> None:
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[workflow_class],
+        plugins=[AgentPlugin(agent)],
+        # A spill imports `ag_ui` lazily in the workflow, which the sandbox warns about.
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_SANDBOXED.with_passthrough_modules('ag_ui')),
+    ):
+        await client.execute_workflow(
+            workflow_class.run,
+            'go',
+            id=f'test_coder_temporal_{workflow_class.__name__}',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+
+
+@pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX permissions')
+async def test_spills_are_owner_only(client: Client, workspace: Path) -> None:
+    """The store restricts the directory with host I/O, which only works inside an activity."""
+    await _run_in_activities(client, SpillingWorkflow, spilling_agent)
+
+    directory = workspace / '.pydantic-ai-harness'
+    [spilled] = [path for path in (directory / 'tool-output').rglob('*') if path.is_file()]
+    assert directory.stat().st_mode & 0o777 == 0o700
+    assert spilled.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX permissions')
+async def test_work_log_is_owner_only(client: Client, workspace: Path) -> None:
+    await _run_in_activities(client, LoggingWorkflow, logging_agent)
+
+    directory = workspace / '.pydantic-ai-harness'
+    assert list((directory / 'work-log').rglob('*.json'))
+    assert directory.stat().st_mode & 0o777 == 0o700
 
 
 def test_workspace_capabilities_register_their_toolsets() -> None:

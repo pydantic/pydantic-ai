@@ -1457,6 +1457,15 @@ class TestWorkLogStores:
         assert len(list(directory.iterdir())) == 2
         assert cold.locate(_CONVERSATION) == store.locate(_CONVERSATION)
 
+    @pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX permissions')
+    async def test_workspace_store_keeps_a_local_directory_owner_only(self, tmp_path: Path) -> None:
+        old_umask = os.umask(0o022)
+        try:
+            await WorkspaceWorkLogStore().append(Workspace(LocalWorkspaceBackend(tmp_path)), 'log', _record('k1'))
+        finally:
+            os.umask(old_umask)
+        assert oct((tmp_path / '.pydantic-ai-harness').stat().st_mode & 0o777) == '0o700'
+
     async def test_workspace_store_names_entries_by_seq_and_key(self, tmp_path: Path) -> None:
         store = WorkspaceWorkLogStore()
         workspace = Workspace(LocalWorkspaceBackend(tmp_path))

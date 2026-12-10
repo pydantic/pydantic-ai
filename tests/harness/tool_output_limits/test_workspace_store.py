@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -295,3 +296,37 @@ class TestWorkspaceOverflowStore:
         handle = await store.write(workspace, 'run/call.0', b'data')
         assert handle == f'{tmp_path.resolve()}/.pydantic-ai-harness/tool-output/run/call.0'
         assert await store.read(workspace, handle) == b'data'
+
+
+@pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX permissions')
+class TestOwnerOnlySpills:
+    @pytest.fixture(autouse=True)
+    def umask(self):
+        previous = os.umask(0o022)
+        yield
+        os.umask(previous)
+
+    async def test_local_workspace_spill_is_owner_only(self, tmp_path: Path):
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        handle = await WorkspaceOverflowStore().write(workspace, 'run/call.0', b'secret')
+        assert oct((tmp_path / '.pydantic-ai-harness').stat().st_mode & 0o777) == '0o700'
+        assert oct(Path(handle).stat().st_mode & 0o777) == '0o600'
+
+    async def test_existing_open_directory_is_tightened(self, tmp_path: Path):
+        directory = tmp_path / '.pydantic-ai-harness'
+        directory.mkdir()
+        await WorkspaceOverflowStore().write(Workspace(LocalWorkspaceBackend(tmp_path)), 'run/call.0', b'secret')
+        assert oct(directory.stat().st_mode & 0o777) == '0o700'
+
+    async def test_directory_owned_by_another_user_is_refused(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        other_uid = tmp_path.stat().st_uid + 1
+        monkeypatch.setattr(os, 'geteuid', lambda: other_uid)
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        with pytest.raises(PermissionError, match='not owned by the current user'):
+            await WorkspaceOverflowStore().write(workspace, 'run/call.0', b'secret')
+        assert list((tmp_path / '.pydantic-ai-harness' / 'tool-output').iterdir()) == []
+
+    async def test_other_backends_keep_their_modes(self, tmp_path: Path):
+        handle = await WorkspaceOverflowStore().write(Workspace(_FilesystemOnly(tmp_path)), 'run/call.0', b'data')
+        assert oct((tmp_path / '.pydantic-ai-harness').stat().st_mode & 0o777) == '0o755'
+        assert oct(Path(handle).stat().st_mode & 0o777) == '0o644'

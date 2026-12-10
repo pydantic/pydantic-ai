@@ -27,7 +27,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceError
 from pydantic_ai_harness._private_dir import check_private_dir
-from pydantic_ai_harness._workspace import METADATA_DIR, metadata_dir, secondary_workspace
+from pydantic_ai_harness._workspace import METADATA_DIR, metadata_dir, restrict_metadata_dir, secondary_workspace
 
 WORK_LOG_DIR = 'work-log'
 """The directory under `.pydantic-ai-harness` in the working directory that `WorkspaceWorkLogStore` writes to."""
@@ -404,6 +404,7 @@ class WorkspaceWorkLogStore:
         directories = self._directories.setdefault(workspace, _RecentLogs())
         if (directory := directories.get(log_id)) is None:
             base = await metadata_dir(workspace, WORK_LOG_DIR)
+            await restrict_metadata_dir(workspace)
             path = posixpath.join(base, file_name(log_id))
             await workspace.make_dir(path)
             real_path = await workspace.realpath(path)

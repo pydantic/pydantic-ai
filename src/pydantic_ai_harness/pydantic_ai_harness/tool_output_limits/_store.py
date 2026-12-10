@@ -30,7 +30,13 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
 from pydantic_ai_harness._private_dir import check_private_dir
-from pydantic_ai_harness._workspace import METADATA_DIR, is_unattached, metadata_dir, secondary_workspace
+from pydantic_ai_harness._workspace import (
+    METADATA_DIR,
+    is_unattached,
+    metadata_dir,
+    restrict_metadata_dir,
+    secondary_workspace,
+)
 
 SPILL_DIR = 'tool-output'
 """The directory under `.pydantic-ai-harness` in the working directory that `WorkspaceOverflowStore` writes to."""
@@ -125,7 +131,11 @@ class WorkspaceOverflowStore:
         """
         workspace = self._target(workspace)
         path = posixpath.join(await metadata_dir(workspace, SPILL_DIR), *_segments(key))
-        await workspace.write_bytes(await _confine(workspace, path, key), data)
+        local = await restrict_metadata_dir(workspace)
+        target = await _confine(workspace, path, key)
+        await workspace.write_bytes(target, data)
+        if local:
+            await anyio.to_thread.run_sync(os.chmod, target, 0o600)
         return path
 
     async def read(self, workspace: Workspace, handle: str) -> bytes:
