@@ -1,7 +1,9 @@
 """The built-in `compaction` plugin, loaded with `collect` and driven through one `chat()` run."""
 
 import asyncio
+import hashlib
 import io
+import stat
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -553,57 +555,74 @@ async def test_a_fork_reads_the_work_log_of_the_conversation_it_was_forked_from(
     assert await tool_calls_logged(logs, fork.conversation_id) == ['read-first', 'read-middle']
 
 
-async def test_only_a_delegated_task_keeps_its_work_log_in_memory(tmp_path: Path) -> None:
-    """A task runs under its own conversation ID, which no `ConversationDeleted` names, so its log gets no file.
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_delegated_task_keeps_its_work_log_with_its_conversation(tmp_path: Path) -> None:
+    """A task runs under its own conversation ID, which no `ConversationDeleted` names, and Pax resumes it from its
+    saved history after a restart, so its log is a file in a folder beside the log of the conversation that started
+    it, deleted with that conversation.
 
-    It is known as a task's from its start, so a task that first logs once `/tasks` no longer lists it, as after
-    `/new`, keeps its log in memory too. It lasts until the task finishes, when it can't be resumed, as for
-    `Explore`, or else until Pax exits. Any other conversation's log is a file, one run in the background while
-    another is shown too, as a `/fork` prompt's copy is: the plugin loaded again, as on Pax's next start, reads it.
+    The task is known as the conversation's from its start, so a task that first logs once `/tasks` lists another
+    conversation's tasks, as after `/new`, is kept there too. A conversation run in the background while another is
+    shown, as a `/fork` prompt's copy is, has a log file of its own.
     """
-    agent = Agent(reads_then_recalls([]), deps_type=type(None))
+    reads: list[str] = []
+    agent = Agent(reads_then_recalls(reads), deps_type=type(None))
+    result = 'line ' * 1500
 
     @agent.tool_plain
     def read() -> str:
-        return 'contents'
+        return result
 
     session = Session(agent, deps=None)
     database = tmp_path / 'config.db'
-    tasks = OneTask(replace(listed_task(), id='task'))
+    task = replace(listed_task(), id='task')
+    tasks = OneTask(task)
 
-    def load() -> LoadedPlugin[None]:
+    def load(threshold_tokens: int) -> LoadedPlugin[None]:
         host = PluginHost[None](
             name='compaction',
             console=Console(file=io.StringIO()),
-            settings={'strategy': 'reset'},
+            settings={'strategy': 'reset', 'threshold_tokens': threshold_tokens},
             conversation=session,
             settings_database=database,
             tasks=lambda: tasks,
         )
         return collect(CompactionPlugin.from_host(host))
 
-    loaded = load()
+    loaded = load(100_000)
+    await loaded.dispatch(SessionStart(agent=agent))
+    work_logs = tmp_path / 'work-logs'
+    assert stat.S_IMODE(work_logs.stat().st_mode) == 0o700
     session.plugins = loaded.capabilities
     await session.prompt('first')
-    await loaded.dispatch(TaskProgress(task=tasks.task))
-    tasks.task = replace(tasks.task, id='listed')
-    for conversation_id in ('task', 'background'):
-        await agent.run('first', conversation_id=conversation_id, capabilities=loaded.capabilities)
+    await loaded.dispatch(TaskProgress(task=task))
+    tasks.task = replace(task, id='another')
+    first = await agent.run('first', conversation_id='task', capabilities=loaded.capabilities)
+    await agent.run('first', conversation_id='background', capabilities=loaded.capabilities)
 
     logs = session_work_logs(loaded)
-    assert logs.locate('task') is None
-    assert await tool_calls_logged(logs, 'task') == ['read-first']
+    task_log = logs.locate('task')
+    assert (
+        task_log is not None
+        and Path(task_log).parent == work_logs / hashlib.sha256(session.conversation_id.encode()).hexdigest()
+    )
     files = {logs.locate(session.conversation_id), logs.locate('background')}
-    assert None not in files and {str(path) for path in (tmp_path / 'work-logs').iterdir()} == files
-    again = session_work_logs(load())
-    assert await tool_calls_logged(again, 'background') == ['read-first']
-    assert await tool_calls_logged(again, 'task') == [], "a task's log lasts as long as the Pax that ran it"
+    assert {str(path) for path in work_logs.iterdir() if path.is_file()} == files
 
-    task = replace(tasks.task, id='task', status='finished')
-    await loaded.dispatch(TaskProgress(task=task))
-    assert await tool_calls_logged(logs, 'task') == ['read-first'], 'a resumed task reads it again'
-    await loaded.dispatch(TaskProgress(task=replace(task, resumable=False)))
-    assert await tool_calls_logged(logs, 'task') == []
+    tasks.task = task
+    second = await agent.run(
+        'second', conversation_id='task', message_history=first.all_messages(), capabilities=load(1).capabilities
+    )
+    assert any(isinstance(part, ResetNoticePart) for message in second.all_messages() for part in message.parts)
+    restarted = load(100_000)
+    await agent.run(
+        'recall', conversation_id='task', message_history=second.all_messages(), capabilities=restarted.capabilities
+    )
+    [recalled] = reads
+    assert result in recalled
+
+    await restarted.dispatch(ConversationDeleted(conversation_id=session.conversation_id))
+    assert [str(path) for path in work_logs.iterdir()] == [logs.locate('background')]
 
 
 async def test_summariser_failure_falls_back_to_truncation() -> None:

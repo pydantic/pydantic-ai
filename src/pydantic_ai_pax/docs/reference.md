@@ -3009,9 +3009,9 @@ strategy is `reset`.
 
 Each conversation has its own log, a file in `work-logs/` beside `sessions.db` named after a hash of the
 conversation's ID, so `/resume` finds it again. A fork's log starts with what the conversation it was forked from
-logged up to the fork. A delegated task's log stays in memory until the task finishes, when it can't be resumed,
-as with `Explore` and `Plan`, or else until Pax exits.
-Deleting a conversation deletes its log while `compaction` is on, whatever its strategy. Logs hold full tool
+logged up to the fork. A delegated task's log is a file in a folder beside the log of the conversation that
+started it, so a task resumed after Pax restarts finds it too.
+Deleting a conversation deletes its log and its tasks' logs while `compaction` is on, whatever its strategy. Logs hold full tool
 results, so the folder is owner-only. `/compact` resets too, whatever the threshold; words after it are ignored,
 since there is no summary to focus. `protected_tokens`, `summarization_model`, `background_compaction` and
 `run.decision_model` don't apply to `reset`. A Pax build without `reset` ignores a saved `reset` and summarizes.

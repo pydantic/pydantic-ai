@@ -1676,8 +1676,8 @@ propagate. With `strategy` `reset`, the chain is harness `ResetCompaction` alone
 harness `WorkLog`, the same instance `ResetCompaction` names in its notice, over a `SessionWorkLogStore`
 (`builtin_plugins/work_logs.py`): each conversation's log in a `FileWorkLogStore` in `work-logs/` beside the
 settings database (in memory on a host without one), and a delegated task's, an ID `host.tasks` lists or
-`on_task_progress` reported running, in memory until Pax exits, or until `on_task_progress` reports it finished and
-not resumable. A fork's log starts with the entries its source logged up to the last one whose run the fork kept,
+`on_task_progress` reported running, in a folder beside the log of the conversation shown as it started, which
+`on_conversation_deleted` deletes with that conversation's log. A fork's log starts with the entries its source logged up to the last one whose run the fork kept,
 copied when the session shows the fork (`on_session_start`, `on_conversation_changed`), or at its first run in a
 `before_run` hook for a fork that runs unshown. The source is read from the conversation ID the fork's copied
 messages carry, since no plugin moment reports a fork.

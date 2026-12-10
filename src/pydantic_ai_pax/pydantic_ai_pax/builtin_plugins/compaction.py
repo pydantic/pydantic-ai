@@ -10,11 +10,14 @@ which raises a summary the model got wrong instead, so the user sees the summari
 The `reset` strategy runs `ResetCompaction` alone instead, with a `WorkLog` the plugin also registers.
 """
 
+import hashlib
 import re
+import shutil
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Literal, Self
 
@@ -471,14 +474,21 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         self._recorder: tuple[AbstractCapability[None], ...] = (_RecordCompactionUsage(host.conversation),)
         database = host.settings_database
         # Kept with the saved conversations, whatever the strategy, so deleting one deletes its log.
-        self._work_logs = None if database is None else FileWorkLogStore(database.with_name(WORK_LOGS))
+        self._work_logs_folder = None if database is None else database.with_name(WORK_LOGS)
+        self._work_logs = None if self._work_logs_folder is None else FileWorkLogStore(self._work_logs_folder)
         self._logs: SessionWorkLogStore | None = None
         self.work_log: WorkLog[None] | None = None
         """The `reset` strategy's log of the model's tool calls, in memory on a host without a settings database."""
         if settings.strategy == 'reset':
-            files = self._work_logs or InMemoryWorkLogStore()
             self._logs = SessionWorkLogStore(
-                files, tasks=lambda: () if (tasks := host.tasks) is None else {task.id for task in tasks.listing()}
+                self._work_logs or InMemoryWorkLogStore(),
+                task_files=lambda conversation_id: (
+                    InMemoryWorkLogStore()
+                    if (folder := self._tasks_folder(conversation_id)) is None
+                    else FileWorkLogStore(folder)
+                ),
+                shown=lambda: host.conversation.conversation_id,
+                tasks=lambda: () if (tasks := host.tasks) is None else {task.id for task in tasks.listing()},
             )
             self.work_log = WorkLog(self._logs)
         self.chain = build_chain(settings, work_log=self.work_log, summarization_capabilities=self._recorder)
@@ -608,7 +618,15 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         await self._discard_left_behind()
 
     async def on_session_start(self, event: SessionStart) -> None:
+        if self._logs is not None and (folder := self._work_logs_folder) is not None:
+            # Owner-only before a task's folder is made inside it, as `mkdir` leaves the parents it makes open.
+            await anyio.to_thread.run_sync(partial(folder.mkdir, mode=0o700, parents=True, exist_ok=True))
         await self._inherit_work_log()
+
+    def _tasks_folder(self, conversation_id: str) -> Path | None:
+        """The folder of the work logs of the tasks a conversation started, beside its own log."""
+        folder = self._work_logs_folder
+        return None if folder is None else folder / hashlib.sha256(conversation_id.encode()).hexdigest()
 
     async def _inherit_work_log(self) -> None:
         """With `reset`, start a fork's work log as soon as the session shows it, while its source is still saved."""
@@ -617,22 +635,22 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             await self._logs.inherit(conversation.conversation_id, conversation.messages)
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
-        """Delete the conversation's work log with it: the log holds the full results of its tool calls."""
+        """Delete the conversation's work log, and its tasks', with it: a log holds the full results of its tool calls."""
         if self._work_logs is not None:
             log = Path(self._work_logs.locate(event.conversation_id))
             await anyio.to_thread.run_sync(lambda: log.unlink(missing_ok=True))
             self._work_logs.forget(event.conversation_id)
+        if (tasks := self._tasks_folder(event.conversation_id)) is not None and await anyio.to_thread.run_sync(
+            tasks.is_dir
+        ):
+            await anyio.to_thread.run_sync(shutil.rmtree, tasks)
         if self._logs is not None:
             self._logs.discard(event.conversation_id)
 
     async def on_task_progress(self, event: TaskProgress) -> None:
-        """Keep a task's work log in memory from its start, and forget it once no resume can read it, as for `Explore`."""
-        if self._logs is None:
-            return
-        if event.task.status == 'running':
+        """Keep a task's work log with the conversation that started it, decided as the task starts."""
+        if self._logs is not None and event.task.status == 'running':
             self._logs.task_started(event.task.id)
-        elif not event.task.resumable:
-            self._logs.discard(event.task.id)
 
     async def on_turn_end(self, event: TurnEnd) -> None:
         await self._discard_left_behind()
