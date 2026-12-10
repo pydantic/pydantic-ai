@@ -6,7 +6,7 @@ import asyncio
 import functools
 import importlib
 import warnings
-from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -379,8 +379,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     # surface, and the Responses API bills replayed pre-boundary items, so the trim is what makes
     # compaction actually compact here.
     #
-    # The compaction item is an opaque blob the API decrypts; without it there is nothing to send in
-    # place of the history the boundary would hide.
+    # Deprecated and no longer read; kept so its value doesn't change before v3.
     compaction_requires_encrypted_content = True
     # `SystemPromptPart`s render as `system` input items *inside* the compacted window, and the item
     # keeps serving them: a latent directive that never fired before the boundary still governs
@@ -1655,6 +1654,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         )
         if server_computer_calls is None:
             previous_response_id, new_messages, server_computer_calls = None, messages, {}
+        server_tool_search_call_ids = (
+            self._server_stored_tool_search_call_ids(messages, new_messages)
+            if previous_response_id or conversation_id
+            else set[str]()
+        )
         messages = new_messages
         if not sends_effort_changes:
             messages = _without_model_settings_deltas(messages)
@@ -1665,6 +1669,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             wire_request_parameters,
             previous_response_id=previous_response_id,
             server_computer_calls=server_computer_calls,
+            server_tool_search_call_ids=server_tool_search_call_ids,
         )
         reasoning = self._translate_thinking(model_settings, effort_request_parameters)
 
@@ -2710,12 +2715,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             return bool(response.provider_details and response.provider_details.get('compaction'))
         return any(
             isinstance(part, CompactionPart)
-            and _compaction_part_is_wire_boundary(
-                response,
-                part,
-                self.accepts_stateless_artifacts,
-                requires_encrypted_content=self.compaction_requires_encrypted_content,
-            )
+            and _compaction_part_is_wire_boundary(response, part, self.accepts_stateless_artifacts)
             for part in response.parts
         )
 
@@ -2795,6 +2795,28 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if not self._is_response_id_reachable(response, store, websocket_mode=websocket_mode):
             return False
         return None
+
+    def _server_stored_tool_search_call_ids(
+        self, messages: list[ModelMessage], new_messages: list[ModelMessage]
+    ) -> set[str]:
+        """The `tool_search_call` IDs the server holds from before `new_messages`.
+
+        A chained request trims those calls from its input, so a result that answers one can't find it among the
+        replayed calls. Only a response this model [`accepts_server_state`][pydantic_ai.models.Model.accepts_server_state]
+        from is held, and a call a model without native tool search made is skipped: its `fc_*` item ID says the
+        server stored a `function_call`, whose result is a `function_call_output`.
+        """
+        restored = self._restore_response_scoped_tool_call_ids(messages)
+        held: set[str] = set()
+        for message in restored[: len(restored) - len(new_messages)]:
+            if not (isinstance(message, ModelResponse) and self.accepts_server_state(message)):
+                continue
+            for part in message.parts:
+                if isinstance(part, ToolSearchCallPart):
+                    call_id, item_id = split_combined_tool_call_id(part.tool_call_id)
+                    if not (item_id or part.id or '').startswith('fc_'):
+                        held.add(call_id)
+        return held
 
     def _server_stored_computer_calls(
         self,
@@ -2975,6 +2997,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         standing_prompt_retained: bool = True,
         previous_response_id: str | None = None,
         server_computer_calls: dict[str, ToolCallPart] | None = None,
+        server_tool_search_call_ids: Set[str] = frozenset(),
     ) -> tuple[str | Omit, list[responses.ResponseInputItemParam]]:
         """Maps a `pydantic_ai.Message` to a `openai.types.responses.ResponseInputParam` i.e. the OpenAI Responses API input format.
 
@@ -3008,6 +3031,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # `search_tools` belongs in the native replay flow whenever tool search is active.
             client_tool_search_active=has_tool_search(model_request_parameters),
             computer_calls_by_id=server_computer_calls or {},
+            held_tool_search_call_ids=server_tool_search_call_ids,
             sends_native_computer=self._native_computer_name(model_request_parameters) is not None,
         )
         for message_index, message in enumerate(messages):
@@ -3118,7 +3142,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             context.openai_messages.extend(
                 map_computer_result(part, call_id, computer_call, changed_after_storing=changed)
             )
-        elif call_id in context.client_replay_call_ids and isinstance(part, ToolSearchReturnPart):
+        elif (
+            context.client_tool_search_active
+            and (call_id in context.client_replay_call_ids or call_id in context.held_tool_search_call_ids)
+            and isinstance(part, ToolSearchReturnPart)
+        ):
             # Replay the local `search_tools` result as a
             # `tool_search_output` so the provider rehydrates the
             # discovered-tool state tied to the `tool_search_call`.
@@ -3751,18 +3779,17 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         context: _ResponsesMapMessagesContext,
     ) -> None:
         # The same predicate `_trim_before_compaction` drops history before a compaction part by.
-        if (
-            self.accepts_stateless_artifacts(response_context.message, item)
-            and item.provider_details
-            and 'encrypted_content' in item.provider_details
-        ):
-            context.openai_messages.append(
-                ResponseCompactionItemParamParam(
-                    id=item.id,
-                    encrypted_content=item.provider_details['encrypted_content'],
-                    type='compaction',
-                )
+        if not _compaction_part_is_wire_boundary(response_context.message, item, self.accepts_stateless_artifacts):
+            return
+        if not item.encrypted_content:
+            # The trim cut the history at this part, so skipping it would send nothing in place of that history.
+            raise UserError(
+                'A `CompactionPart` has a summary but no `encrypted_content`, '
+                'which is all the OpenAI Responses API can take in place of the history it compacted.'
             )
+        context.openai_messages.append(
+            ResponseCompactionItemParamParam(id=item.id, encrypted_content=item.encrypted_content, type='compaction')
+        )
 
     def _map_additional_tools(
         self, tool_names: list[str], model_request_parameters: ModelRequestParameters, *, rendered: set[str]
@@ -3926,6 +3953,8 @@ class _ResponsesMapMessagesContext:
     store_disabled: bool
     client_tool_search_active: bool
     client_replay_call_ids: set[str] = field(default_factory=set[str])
+    held_tool_search_call_ids: Set[str] = frozenset()
+    """Client `tool_search_call` IDs the server holds from the responses this request continues, by `previous_response_id` or conversation, which it doesn't replay."""
     computer_calls_by_id: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
     """The `computer_call`s stored by the server or sent in this request, by tool call ID."""
     sends_native_computer: bool = False

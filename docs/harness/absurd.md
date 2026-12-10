@@ -141,7 +141,6 @@ subclass such as `ContentFilterError`, and a `FallbackExceptionGroup`, `Pydantic
 
 These are not checkpointed and run again on replay:
 
-- a tool call that raises `ModelRetry`, `ToolFailed`, `CallDeferred`, or `ApprovalRequired`;
 - a tool call whose `ToolReturn.content` holds items that aren't `UserContent`.
 
 Upgrading Pydantic AI Harness to a version that checkpoints the tools of a `DynamicToolset`, and of a
@@ -211,6 +210,10 @@ with a different step sequence: let them finish on the previous version before u
   the run and Absurd's own retry applies.
   The suspension leaves `agent.run` as Absurd's `SuspendTask`, so an `on_model_request_error` hook
   that handles every exception has to re-raise it.
+- A model request that streams again after Absurd retries the task, or after a `retry_after` wait, reports a higher
+  [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on the
+  [`origin`](../agent.md#replaced-responses) of its events, so an `event_stream_handler` can drop the earlier run's
+  events. It adds the task's attempt to the waits the request already made, so it can skip numbers.
 
 ## Waiting for approvals and answers
 

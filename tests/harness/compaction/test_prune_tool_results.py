@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
 import pytest
+from pydantic_core import to_jsonable_python
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
@@ -25,7 +26,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai_harness import PruneToolResults
+from pydantic_ai_harness import CodeMode, PruneToolResults
 from pydantic_ai_harness.compaction import ClearToolResults
 from tests.conftest import try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
@@ -318,3 +319,32 @@ async def test_span_marks_the_prune_model_requested(capfire: CaptureLogfire) -> 
     assert attributes['compaction.model_requested'] is True
     assert attributes['compaction.messages_before'] == attributes['compaction.messages_after'] == 4
     assert attributes['compaction.tokens_after'] < attributes['compaction.tokens_before']
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_pruning_a_run_code_result_clears_its_nested_returns() -> None:
+    """`CodeMode` keeps each nested call's result in `metadata['tool_returns']`; pruning clears them with a fixed marker."""
+
+    def run_code(code: str, tool_call_id: str) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id=tool_call_id)])
+
+    script = Script(
+        [
+            run_code("print(await grep(pattern='TODO'))", 'rc'),
+            run_code("await prune_tool_result(tool_call_id='rc', summary='nothing useful')", 'rc2'),
+            DONE,
+        ]
+    )
+
+    result = await _agent(script, CodeMode(), PruneToolResults()).run('find the TODOs')
+
+    [pruned] = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'rc'
+    ]
+    assert pruned.content == '[tool result pruned] nothing useful'
+    nested = to_jsonable_python(pruned.metadata['tool_returns'])
+    assert [value['content'] for value in nested.values()] == ['[cleared with the enclosing result]']
