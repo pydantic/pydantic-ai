@@ -727,3 +727,17 @@ async def test_observer_contains_backend_exceptions_and_caps_probe_concurrency(t
         assert cap_observer.counts() == BackgroundCommandCounts()
     finally:
         cap_observer.close()
+
+
+async def test_opened_unwraps_a_single_body_exception() -> None:
+    """`opened()` propagates a body error directly instead of wrapping it in an `ExceptionGroup`."""
+    store = BackgroundCommandStore()
+    observer = BackgroundCommandObserver(store=store, conversation_id=lambda: 'conv-err')
+    try:
+        with pytest.raises(RuntimeError, match='body failed'):
+            async with observer.opened():
+                assert observer.running is True
+                raise RuntimeError('body failed')
+        assert observer.running is False
+    finally:
+        observer.close()

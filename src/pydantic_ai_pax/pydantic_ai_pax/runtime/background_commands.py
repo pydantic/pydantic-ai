@@ -288,6 +288,11 @@ class BackgroundCommandObserver:
                     yield
                 finally:
                     group.cancel_scope.cancel()
+        except BaseExceptionGroup as errors:
+            if len(errors.exceptions) == 1:
+                raise errors.exceptions[0] from None
+            # Only the caller's body raises: `_watch` catches probe errors.
+            raise  # pragma: no cover
         finally:
             self._running = False
 
