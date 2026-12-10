@@ -2,7 +2,7 @@
 
 Pax is a separately installable terminal client for Pydantic AI. This page covers
 everything it does, in detail. For an overview with screenshots, start with the
-[README](../README.md). For writing plugins, see [PLUGINS.md](../PLUGINS.md).
+[README](../README.md). For writing plugins, see [Writing Pax plugins](writing-plugins.md).
 
 - [Quick reference](#quick-reference): [commands](#commands), [command-line options](#command-line-options), [settings](#settings), [environment variables](#environment-variables-at-a-glance), [files](#files)
 - [Getting started](#getting-started): [Start chatting](#start-chatting), [File access and safety](#file-access-and-safety), [Startup](#startup), [Updating](#updating), [Environment variables](#environment-variables), [Settings and commands](#settings-and-commands), [Project settings](#project-settings)
@@ -156,7 +156,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
 | `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open |
-| `BROWSER` | The command sign-ins open their page with, instead of the system's browser. On Windows, sign-ins Pax opens itself, such as Logfire's, take its program from absolute `PATH` directories other than Pax's working directory; MCP server sign-in starts it through FastMCP without that lookup |
+| `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take its program from absolute `PATH` directories other than Pax's working directory. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when the first browser is a program named without a folder and its file is in the folder Pax runs in |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
@@ -1472,7 +1472,7 @@ retrying (usually because your subscription limit was reached), Pax shows the er
 at once instead of waiting silently. The error says about how long Claude asked you
 to wait. Try again later, or pick another model or a chain with `/model`.
 
-For response-header details, see the [plugin contract](../PLUGINS.md#run-models-under-your-own-prefix-get_model_providers).
+For response-header details, see the [plugin contract](writing-plugins.md#run-models-under-your-own-prefix-get_model_providers).
 
 ### vllm connection
 
@@ -2217,8 +2217,8 @@ Bare `http://` and `https://` URLs, and `<https://...>` autolinks, are shown in 
 link colour and are clickable too; URLs inside code spans are left as code.
 URLs longer than 2,048 characters are shown without clickable metadata to limit
 streaming output size.
-Links survive viewport resizing; following one uses your terminal's usual click
-modifier (often Cmd+click or Ctrl+click).
+Links survive viewport resizing, though the replay doesn't resend clipboard, title, or palette
+commands; following one uses your terminal's usual click modifier (often Cmd+click or Ctrl+click).
 Sign-in links are clickable too: the URL `/login openai-codex` prints, and URLs on
 a sign-in waiting screen, where a URL too long for the pane is folded over several
 rows that each link to all of it.
@@ -2447,7 +2447,7 @@ and working.
 
 A plugin can contribute its own fragment from `get_status_segments`, such
 as a branch name, or a link that ends in `↗` and opens when clicked. Fragments are muted, grouped under the configurable `plugins`
-field, and dropped when the plugin unloads. See [PLUGINS.md](../PLUGINS.md) for the method and its cost
+field, and dropped when the plugin unloads. See [Writing Pax plugins](writing-plugins.md#add-to-the-status-row-get_status_segments) for the method and its cost
 rules.
 
 ### Themes
@@ -2562,7 +2562,8 @@ replace builtins and plugin spinners of the same name. Intervals are clamped to
 0.02-1 seconds and frames to 40 characters, padded to one width so the title does
 not shift. Edits apply on the next frame. `/spinner` lists any entry it skipped
 and why. A saved name that no longer exists, such as a removed plugin's, shows
-`working`. Plugins add spinners from `get_spinners` (see `PLUGINS.md`).
+`working`. Plugins add spinners from
+[`get_spinners`](writing-plugins.md#offer-a-spinner-get_spinners).
 
 ## The agent
 
@@ -3414,7 +3415,7 @@ customization guide before advising on customizing Pax.
   the docs' own heading anchors.
 
 The docs are this reference, the [README](../README.md), the
-[plugin contract](../PLUGINS.md), the customization guide, the
+[plugin contract](../PLUGINS.md), the [plugin authoring guide](writing-plugins.md), the customization guide, the
 [declarative plugins](declarative-plugins.md) design note, and the README of each
 Pydantic AI Harness capability Pax uses, such as `harness/shell` and
 `harness/sub_agents`. They ship with the installed packages and are read only when a
@@ -3431,7 +3432,8 @@ A custom agent can opt in by adding `PaxDocs()` from `pydantic_ai_pax.pax_docs`
 to its capabilities. Existing agents using `ClaiDocs` or `customization_guide()`
 keep the `clai_customization` capability and its `read_clai_docs` and
 `search_clai_docs` tools. New sessions advertise only Pax docs tools. Resuming a session that loaded the old capability restores its tools.
-See [PLUGINS.md](../PLUGINS.md) for the plugin contract.
+See [PLUGINS.md](../PLUGINS.md) for the plugin contract and the
+[plugin authoring guide](writing-plugins.md) for writing one.
 
 ## Sessions
 
@@ -4078,6 +4080,8 @@ included, can read it, and it goes when the sandbox does. A `kubernetes` sandbox
 your [agent-sandbox](https://agent-sandbox.sigs.k8s.io) warm pool, on the cluster `kubectl`'s current
 context names, and reaches through `kubectl port-forward`. Its pod runs commands but takes no file
 uploads, so the token travels base64-encoded inside a command to the pod.
+On Windows, `/sandbox` does not start or reopen a `kubernetes` sandbox while the folder Pax runs in holds a
+`kubectl.exe`: move it out, or start Pax from another folder.
 
 `local smol` and `local boxlite` run a microVM on this machine, with its own kernel and filesystem; neither needs an
 account or key. Nothing of this machine is mounted into it, but it has network access, from this machine's network,
@@ -4291,7 +4295,8 @@ many sessions run at once.
   there is none, as for `pax --web` started from a script or service, the command
   fails with an error saying to enter it in a terminal, and names the page's
   equivalent when there is one, such as `/model` or `/keys`. `/login openai-codex`
-  and a plugin's `read_line` prompt (see `PLUGINS.md`) ask in the page instead.
+  and a plugin's [`read_line`](writing-plugins.md#ask-for-one-line-under-printed-output-read_line)
+  prompt ask in the page instead.
 - **Quitting.** Ctrl+C in the terminal that runs `pax --web` quits Pax and ends
   every session.
 
@@ -4351,7 +4356,7 @@ search, every key you type filters, Enter keeps the matches so the keys act on
 them, and Esc clears the search. Esc or `q` closes the menu without printing the
 plugin list. Use `/plugins list` to print it. Plugins are trusted code running as you.
 
-[PLUGINS.md](../PLUGINS.md) has every method, event, and rule.
+[Writing Pax plugins](writing-plugins.md) has every method, event, and rule.
 
 Every Pax on your machine shares one settings database, so another worktree or
 branch may have saved a plugin setting this one cannot run. When a saved setting
@@ -5178,7 +5183,7 @@ The shell entry point lives in `app.py`. Related implementations live in
 `cli/`, `config/`, `runtime/`, `models/`, `plugins/`, and `ui/` (`prompt/`,
 `menus/`, and `rendering/`). Built-in plugins live in `builtin_plugins/`; MCP has its own
 `mcp/` package. Plugin authors can still import `pydantic_ai_pax.plugins` and
-`pydantic_ai_pax.commands` directly. See [the plugin guide](../PLUGINS.md) for
+`pydantic_ai_pax.commands` directly. See [the plugin guide](writing-plugins.md) for
 examples.
 
 ### Reload Pax during development
