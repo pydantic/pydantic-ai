@@ -1754,6 +1754,8 @@ async def test_terminal_resume_moves_into_the_imported_project(
     monkeypatch.setattr(SessionBrowser, 'run', pick_first)
     notice = await shell.sessions.command([source] if browse else [source, native_id])
     assert notice.startswith('Continuing in ')
+    assert shell.session.conversation_id == copy
+    assert shell.session.messages == (await shell.sessions.store.get(conversation_id=copy)).messages
     untrusted = ', an untrusted folder: /trust shows why.'
     assert notice.endswith(f'Continuing in {project}{"." if trusted else untrusted}')
     assert (shell.session.workspace, shell.status.workspace) == (str(project), str(project))
@@ -1793,11 +1795,14 @@ async def test_terminal_resume_of_an_import_pax_cannot_move_to(
     """A project file that does not load leaves the session here: the browser continues it, `/resume claude ID` says why."""
     project, other, native_id = imported_project(tmp_path, 'claude')
     (project / '.clai' / 'settings.json').write_text('{', encoding='utf-8')
+    imported = await run_sync(find_import, 'claude', native_id)
     shell = terminal_shell(tmp_path, other)
     await shell.loader.load_all()
     if browse:
         monkeypatch.setattr(SessionBrowser, 'run', pick_first)
         assert (await shell.sessions.command(['claude'])).startswith('Continuing here: ')
+        assert shell.session.conversation_id == imported.summary.id
+        assert shell.session.messages == await run_sync(imported.messages)
     else:
         with pytest.raises(ValueError, match=r'settings\.json'):
             await shell.sessions.command(['claude', native_id])
@@ -1881,19 +1886,22 @@ def test_update_restarts_where_the_terminal_session_moved(
         path=other if left else tmp_path, branch='task', head='abc', created=True, remove_if_pushed=True
     )
     monkeypatch.setattr(worktrees, 'current_worktree', lambda: checkout)
-    resumed: list[tuple[str, str]] = []
+    resumed: list[tuple[str, str, str]] = []
+    conversation_ids: list[str] = []
 
     async def chat(*args: object, resume: str | None, **kwargs: object) -> None:
         shell = terminal_shell(tmp_path, await run_sync(Path.cwd))
         await shell.loader.load_all()
         if resume is not None:
             # The new build, restoring the conversation as `chat` does at startup.
-            resumed.append((shell.session.workspace, await shell.sessions.start(resume=resume)))
+            notice = await shell.sessions.start(resume=resume)
+            resumed.append((shell.session.workspace, shell.session.conversation_id, notice))
             await shell.close('exit')
             return
         await shell.sessions.command(['claude', native_id])
         await shell.session.clear()
         await shell.session.prompt('Next task')
+        conversation_ids.append(shell.session.conversation_id)
         shell.updates.relaunch = 'pax'
         relaunch = shell.relaunch(web=None)
         await shell.close('exit')
@@ -1919,8 +1927,7 @@ def test_update_restarts_where_the_terminal_session_moved(
     monkeypatch.setattr(worktrees, 'current_worktree', lambda: None)
     monkeypatch.setattr('sys.argv', argv)
     cli.run()
-    [(workspace, notice)] = resumed
-    assert (workspace, notice) == (str(project), '')
+    assert resumed == [(str(project), conversation_ids[0], '')]
 
 
 def test_update_imports_the_agent_where_pax_started(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

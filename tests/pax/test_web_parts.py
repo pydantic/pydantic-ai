@@ -673,6 +673,14 @@ async def test_run_web_works_in_each_sessions_directory(tmp_path: Path, monkeypa
     """
     opened: list[str] = []
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', opened.append)
+    restored: list[str] = []
+    start = WebPlugin.on_session_start
+
+    async def record_start(plugin: WebPlugin, event: SessionStart) -> None:
+        restored.append(plugin.host.conversation.conversation_id)
+        await start(plugin, event)
+
+    monkeypatch.setattr(WebPlugin, 'on_session_start', record_start)
     launch, other = tmp_path / 'launch', tmp_path / 'other'
     launch.mkdir()
     other.mkdir()
@@ -694,6 +702,7 @@ async def test_run_web_works_in_each_sessions_directory(tmp_path: Path, monkeypa
                 )
             )
             await output.ready.wait()
+            assert restored == [saved.id]
             assert Path.cwd() == launch
             found = re.search(r'(http://\S+)/\?token=(\S+)', output.getvalue())
             assert found is not None
