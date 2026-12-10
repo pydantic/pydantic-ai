@@ -149,11 +149,15 @@ async def test_an_agent_from_pax_agent_has_its_own_folder_wrapped(folder: Path, 
     probe = Probe()
     agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[LocalWorkspace(folder)])
     loaded = load(folder, {'bubblewrap': True})
-    session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=folder)
+    # The session runs elsewhere, as after `--worktree` or `--resume`, so only the agent's own root is wrapped.
+    elsewhere = folder / '.worktrees' / 'task'
+    elsewhere.mkdir(parents=True)
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=elsewhere)
     session.agent_folder = folder
     loaded.host.conversation = session
-    await session.prompt('go')
+    result = await session.prompt('go')
     assert probe.layers == [[BubblewrapWorkspace, LocalWorkspaceBackend]]
+    assert probe.refs == [result.response.workspace_ref] == [WorkspaceRef(provider='local', id=str(folder))]
     assert bwrap_log.exists()
 
 
