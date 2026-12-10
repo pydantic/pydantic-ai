@@ -24,6 +24,9 @@ DESCRIPTION = (
 )
 """The catalog line the model reads before it loads the tool."""
 
+CAPABILITY_ID = 'macroscope'
+
+
 REVIEW_PROMPT = (
     'Load the `macroscope` capability if it is not loaded yet, run a Macroscope code review on the current '
     'branch with `run_macroscope_review`, validate each finding against the real code, and fix the confirmed issues.'
@@ -39,9 +42,9 @@ class MacroscopePlugin(Plugin[NoSettings, DepsT]):
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (
-            Macroscope[DepsT](defer_loading=True, description=DESCRIPTION),
+            Macroscope[DepsT](id=CAPABILITY_ID, defer_loading=True, description=DESCRIPTION),
             ToolHoldGuard[DepsT](
-                capability_id='macroscope',
+                capability_id=CAPABILITY_ID,
                 permission_mode=self._permission_mode,
                 reason='Uploads the current branch diff to Macroscope for review.',
             ),
