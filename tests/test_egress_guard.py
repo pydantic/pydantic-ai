@@ -18,7 +18,7 @@ from pathlib import Path
 import httpx2
 import pytest
 
-import pydantic_ai._ssrf
+import pydantic_ai.models
 from pydantic_ai.messages import ImageUrl
 from pydantic_ai.models import (
     _open_request_download_budget,  # pyright: ignore[reportPrivateUsage]
@@ -70,6 +70,12 @@ GUARDED_BROWSER_LAUNCHES = ('launch_chrome', '.chromium.launch')
 REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
     'pydantic_ai/_http.py': '`create_async_httpx2_client` is the factory, and the one place `proxy=` is applied.',
     'pydantic_ai/_ssrf.py': '`safe_download` resolves `Egress` and passes `proxy=` to `create_async_httpx2_client`.',
+    'pydantic_ai/_version_check.py': 'The update check fetches a fixed endpoint, not a model or client URL.',
+    'pydantic_ai/providers/openai_codex.py': 'Model provider client; opts in explicitly via `http_client=`.',
+    'pydantic_ai_harness/_json_api.py': (
+        "API client of `FirecrawlSearch` and `KeenableSearch`: the base URL is the developer's, and the caller "
+        'routes it with `http_client=`.'
+    ),
     'pydantic_ai/models/__init__.py': (
         '`create_async_http_client` serves SDKs that still take a legacy `httpx.AsyncClient`, which has no proxy '
         "plumbing of ours: it is the caller's client to configure."
@@ -98,10 +104,6 @@ REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
         'equivalents), configured explicitly by the caller.'
     ),
     'pydantic_ai/ui/_web/app.py': 'The web UI fetches its own static assets from its own base URL, not a model URL.',
-    'pydantic_ai_harness/keenable/_toolset.py': (
-        'A per-request client for the Keenable API the tool was configured with; it uses the injected client when '
-        'one is given.'
-    ),
     'pydantic_ai_harness/localstack/_container.py': 'Polls the LocalStack container this process started on loopback.',
     'pydantic_ai_harness/localstack/_toolset.py': 'Reads the health endpoint of the LocalStack the tool targets.',
     'pydantic_ai_harness/media/_s3.py': 'Talks to the S3 endpoint the media store was configured with.',
@@ -109,6 +111,7 @@ REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
 }
 
 REVIEWED_BROWSER_LAUNCH_SITES: dict[str, str] = {
+    'pydantic_ai_harness/cdp_browser/_client.py': '`CDPBrowser` passes `proxied_chromium_args` in as `extra_args`.',
     'pydantic_ai_harness/cdp_browser/_toolset.py': '`CDPBrowser` launches Chrome with `proxied_chromium_args`.',
     'pydantic_ai_harness/playwright/_toolset.py': '`PlaywrightBrowserSession` launches Chromium with `proxied_chromium_args`.',
 }
@@ -238,7 +241,7 @@ async def test_a_file_url_download_refuses_local_urls_unless_opted_in(
             request=httpx2.Request('GET', url),
         )
 
-    monkeypatch.setattr(pydantic_ai._ssrf, 'safe_download', record)
+    monkeypatch.setattr(pydantic_ai.models, 'safe_download', record)
 
     with _open_request_download_budget():
         await download_item(ImageUrl(url='http://example.com/a.txt', media_type='text/plain'), data_format='text')

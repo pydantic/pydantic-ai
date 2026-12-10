@@ -18,11 +18,10 @@ import base64
 import copy
 import ipaddress
 import ssl
-from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import get_args
 
-import anyio
 import httpx2
 
 from pydantic_ai._ssrf import (
@@ -39,24 +38,13 @@ from pydantic_ai_harness._browser_egress import (
     RequestKind,
     url_host,
 )
+from pydantic_ai_harness._browser_proxy import Connection, socks5_relay
 
-SETUP_TIMEOUT_SECONDS = 10.0
-"""How long a connection gets to name its destination and reach it."""
-CLOSE_GRACE_SECONDS = 1.0
-"""How long a closed connection's unsent data gets to reach its peer before it is dropped."""
-READ_SIZE = 65_536
-REPLY_CONNECTED = b'\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00'
-REPLY_NOT_ALLOWED = b'\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00'
 MAX_RESPONSE_HEAD_BYTES = 16_384
 """Largest `CONNECT` response head a proxy may send before the tunnel is refused."""
 MAX_INTERIM_CONNECT_HEADS = 5
 """Most interim `1xx` response heads accepted before a final `CONNECT` status."""
 _FULL_ALLOWLIST_REACH: frozenset[RequestKind] = frozenset(get_args(RequestKind))
-
-Connection = tuple[asyncio.StreamReader, asyncio.StreamWriter]
-"""A connected stream, as `asyncio.open_connection` returns it."""
-Dialer = Callable[[str, int], Awaitable[Connection | None]]
-"""Opens a connection to a host and port, or returns `None` when the destination is refused."""
 
 
 def proxied_chromium_args(http_socks_port: int, ws_socks_port: int) -> list[str]:
@@ -179,101 +167,6 @@ def _websocket_url(host: str, port: int) -> str:
     """A URL naming `host` and `port`, for the policy's host parsing."""
     authority = f'[{host}]' if ':' in host else host
     return f'ws://{authority}:{port}/'
-
-
-@asynccontextmanager
-async def socks5_relay(dial: Dialer, *, name: str) -> AsyncGenerator[int]:
-    """Serve a SOCKS5 `CONNECT` proxy on a loopback port for the lifetime of the block, and yield the port."""
-    connections: set[asyncio.Task[None]] = set()
-    stopping = False
-
-    def accepted(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if stopping:
-            writer.close()
-            return
-        task = asyncio.create_task(relay(dial, reader, writer), name=name)
-        connections.add(task)
-        task.add_done_callback(connections.discard)
-        task.add_done_callback(lambda _: writer.is_closing() or writer.transport.abort())
-
-    server = await asyncio.start_server(accepted, '127.0.0.1', 0)
-    try:
-        yield server.sockets[0].getsockname()[1]
-    finally:
-        stopping = True
-        server.close()
-        for task in connections:
-            task.cancel()
-        with anyio.CancelScope(shield=True):
-            await asyncio.gather(*connections, return_exceptions=True)
-
-
-async def relay(dial: Dialer, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    """Relay one connection to the destination it asks for; anything malformed closes it unrelayed."""
-    writers = [writer]
-    try:
-        with suppress(OSError, EOFError, ValueError):
-            with anyio.fail_after(SETUP_TIMEOUT_SECONDS):
-                host, port = await read_destination(reader, writer)
-                destination = await dial(host, port)
-            if destination is None:
-                writer.write(REPLY_NOT_ALLOWED)
-                await writer.drain()
-                return
-            upstream_reader, upstream_writer = destination
-            writers.append(upstream_writer)
-            writer.write(REPLY_CONNECTED)
-            await writer.drain()
-            async with anyio.create_task_group() as tg:
-
-                async def pipe(source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> None:
-                    with suppress(OSError):
-                        while data := await source.read(READ_SIZE):
-                            sink.write(data)
-                            await sink.drain()
-                    tg.cancel_scope.cancel()
-
-                tg.start_soon(pipe, reader, upstream_writer)
-                tg.start_soon(pipe, upstream_reader, writer)
-    finally:
-        # A transport with unsent data stays open until its peer reads it, which a stalled peer never does.
-        for open_writer in writers:
-            open_writer.close()
-        unclosed = list(writers)
-        try:
-            with anyio.move_on_after(CLOSE_GRACE_SECONDS, shield=True):
-                for open_writer in writers:
-                    with suppress(OSError):
-                        await open_writer.wait_closed()
-                    unclosed.remove(open_writer)
-        finally:
-            # On Python 3.13 and older, aborting a transport whose close has finished raises `AttributeError`.
-            for open_writer in unclosed:
-                open_writer.transport.abort()
-
-
-async def read_destination(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> tuple[str, int]:
-    """Answer the SOCKS5 greeting and return the host and port asked for, raising `ValueError` on anything else."""
-    version, method_count = await reader.readexactly(2)
-    methods = await reader.readexactly(method_count)
-    if version != 5 or 0 not in methods:
-        raise ValueError('not a SOCKS5 client offering no authentication')
-    writer.write(b'\x05\x00')
-    await writer.drain()
-    _, command, _, address_type = await reader.readexactly(4)
-    if command != 1:
-        raise ValueError('only CONNECT is supported')
-    match address_type:
-        case 1:
-            host = str(ipaddress.IPv4Address(await reader.readexactly(4)))
-        case 3:
-            size = (await reader.readexactly(1))[0]
-            host = (await reader.readexactly(size)).decode('ascii')
-        case 4:
-            host = str(ipaddress.IPv6Address(await reader.readexactly(16)))
-        case _:
-            raise ValueError('unknown address type')
-    return host, int.from_bytes(await reader.readexactly(2))
 
 
 async def open_via_egress_proxy(egress_proxy: EgressProxy, host: str, port: int) -> Connection:

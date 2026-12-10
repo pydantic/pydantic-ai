@@ -15,7 +15,7 @@ import importlib.util
 import ipaddress
 import ssl
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import get_args
 
@@ -332,6 +332,18 @@ def _tunnel_ports(flags: Sequence[str]) -> tuple[int, int]:
     return http_port, ws_port
 
 
+class FakeCDPSession:
+    def on(self, event: str, handler: object) -> None:
+        return None
+
+    async def send(self, method: str, params: object = None) -> dict[str, object]:
+        replies: dict[str, dict[str, object]] = {
+            'Target.getTargetInfo': {'targetInfo': {'targetId': 'page', 'browserContextId': 'context'}},
+            'Page.getFrameTree': {'frameTree': {'frame': {'id': 'frame'}}},
+        }
+        return replies.get(method, {})
+
+
 def _install_fake_playwright(
     monkeypatch: pytest.MonkeyPatch, *, fail_launch: bool = False
 ) -> tuple[list[list[str]], list[str], list[str]]:
@@ -351,6 +363,9 @@ def _install_fake_playwright(
     class FakeContext:
         pages: Sequence[FakePage] = ()
 
+        async def new_cdp_session(self, page: object) -> FakeCDPSession:
+            return FakeCDPSession()
+
         async def route(self, pattern: str, handler: object) -> None:
             installed_routes.append(pattern)
 
@@ -368,6 +383,9 @@ def _install_fake_playwright(
 
         async def new_context(self, **kwargs: object) -> FakeContext:
             return FakeContext()
+
+        async def new_browser_cdp_session(self) -> FakeCDPSession:
+            return FakeCDPSession()
 
         async def close(self) -> None:
             return None
@@ -921,6 +939,19 @@ class TestCDPBrowser:
                     async with CDPBrowser(chrome_path=__file__, proxy=proxy_url).get_toolset():
                         pass  # pragma: no cover
 
+    async def test_shared_cdp_browser_refuses_a_run_with_another_egress_route(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`session_scope='agent'` keeps one Chrome, whose connections stay on the route it was launched with."""
+        from pydantic_ai_harness.cdp_browser import CDPBrowser
+
+        toolset = CDPBrowser(session_scope='agent', defer_loading=True).get_toolset()
+        monkeypatch.setattr(toolset, '_exit_stack', AsyncExitStack())
+        with pytest.raises(UserError, match='already bound to a different egress proxy'):
+            async with toolset:
+                monkeypatch.setattr(toolset, '_launched_proxy', EgressProxy('http://127.0.0.1:4750'))
+                await toolset.browser_cdp('Page.captureScreenshot')
+
     async def test_deferred_cdp_browser_navigation_precheck_and_proxy_false_opt_out_under_run_egress(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -967,7 +998,7 @@ class TestCDPBrowser:
                 with pytest.raises(ModelRetry, match='Could not start Chrome: chrome launch reached'):
                     await direct_toolset.browser_cdp('Page.navigate', {'url': 'http://93.184.215.14/'})
                 assert len(launched_args) == 1
-                assert not any('http=socks5://' in arg for arg in launched_args[0])
+                assert not any(arg.startswith('--host-resolver-rules=') for arg in launched_args[0])
             return 'ok'
 
         result = await agent.run('verify')

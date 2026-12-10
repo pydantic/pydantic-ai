@@ -38,7 +38,14 @@ from pydantic_ai_harness.tool_output_limits import Band, LocalFileOverflowStore,
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.wrapped_retry_toolsets import call_probe_once, call_while_listed, failing_toolset, snapshot_probe_toolset
 
-from .conftest import RecordingTaskContext, RecordingWorkflows, ToolTaskConcurrency, mcp_toolset, run_agent_in_task
+from .conftest import (
+    RecordingTaskContext,
+    RecordingWorkflows,
+    ToolTaskConcurrency,
+    mcp_dependency_installed,
+    mcp_toolset,
+    run_agent_in_task,
+)
 
 P = ParamSpec('P')
 R = TypeVar('R')
@@ -659,6 +666,21 @@ async def test_mcp_tool_discovery_and_call_run_as_render_child_tasks() -> None:
     assert 'mcp-support__mcp_server__remote-tools.call_tool' in context.task_names
 
 
+async def test_mcp_app_tool_input_crosses_into_its_render_child_task() -> None:
+    if not mcp_dependency_installed():
+        pytest.skip('mcp not installed')  # pragma: no cover - optional local dependency guard
+    from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
+
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        mcp_app_model(), name='mcp_app', deps_type=type(None), toolsets=[mcp_app_toolset()], capabilities=[runtime]
+    )
+    context = RecordingTaskContext()
+
+    assert await run_agent_in_task(agent, runtime, context) == "{'city': 'a'}"
+    assert 'mcp_app__mcp_server__app.call_tool' in context.task_names
+
+
 async def test_event_stream_handler_and_buffered_stream_run_as_render_child_tasks() -> None:
     seen: list[AgentStreamEvent] = []
 
@@ -808,16 +830,12 @@ def test_binding_an_agent_inside_a_workflow_is_rejected() -> None:
 
 
 def test_engine_spec_declares_how_workflow_code_runs() -> None:
-    """Workflow code doesn't replay, runs on an ordinary loop, and nothing stops it when it blocks.
+    """Workflow code doesn't replay and runs on an ordinary loop.
 
     Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
     """
     spec = RenderWorkflows.engine_spec
-    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
-        False,
-        True,
-        False,
-    )
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (False, True)
 
 
 def test_unbound_backend_has_an_actionable_error() -> None:

@@ -43,6 +43,11 @@ class _Nowhere(io.StringIO):
 NOWHERE = _Nowhere()
 
 
+def is_hidden(console: Console) -> bool:
+    """Whether `console` belongs to a session the terminal does not show."""
+    return console.file is NOWHERE
+
+
 class Terminal(Generic[DepsT, OutputT]):
     """The terminal Pax runs in, showing one live session of its process at a time.
 
@@ -105,8 +110,10 @@ class Terminal(Generic[DepsT, OutputT]):
 
     async def show(self, runtime: 'SessionRuntime[DepsT, OutputT]') -> None:
         """Show `runtime`, live in this process, as `/resume` would: on a clear screen, with its history."""
+        previous = self._shown()
         with runtime.redrawn():
-            self.attach(runtime)
+            async with previous.screen.releasing():
+                self.attach(runtime)
             await runtime.sessions.show_resumed()
             runtime.console.print(
                 f'Showing session {runtime.session.conversation_id}, which is live in this Pax.', markup=False
@@ -160,7 +167,7 @@ class Terminal(Generic[DepsT, OutputT]):
             yield
             return
         drain_late_reply()  # Just before the editor reads keys, the last moment a late reply can be told apart.
-        self.editor = LivePrompt(
+        editor = self.editor = LivePrompt(
             console=self.console,
             commands=self._shown().commands,
             history=self.history,
@@ -194,9 +201,21 @@ class Terminal(Generic[DepsT, OutputT]):
             full_screen=self._shown().context.settings.full_screen,
         )
         try:
-            async with self.editor.opened():
-                self._shown().bind(self.editor)
-                yield
+            async with editor.opened():
+                self._shown().bind(editor)
+                live_segment = self._shown().status.live()
+
+                def repaint_live() -> None:
+                    nonlocal live_segment
+                    if (current := self._shown().status.live()) != live_segment:
+                        live_segment = current
+                        editor.paint()
+
+                unsubscribe = home.process.live.subscribe(repaint_live)
+                try:
+                    yield
+                finally:
+                    unsubscribe()
         finally:
             self._shown().bind(None)
             self.editor = None

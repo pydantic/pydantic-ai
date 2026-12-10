@@ -15,13 +15,14 @@ Let an agent schedule deferred wake-up timers for itself instead of polling or r
 
 With no `registry` argument, [Timers][pydantic_ai_harness.timers.Timers] manages timers inside a single `agent.run()`. Each timer runs as the run's [in-flight work](../capabilities/custom.md#in-flight-work), so if the model finishes its response while timers are pending, the run waits for the next one to fire and enqueue a [TimerFiredPart][pydantic_ai_harness.timers.TimerFiredPart], then continues automatically. A run that pauses for deferred tool calls or a pending model response cancels its timers instead of waiting.
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai_harness import Timers
 
 agent = Agent('{{ anthropic:large }}', capabilities=[Timers()])
 result = agent.run_sync('Check the deployment status in 5 minutes and report back.')
 print(result.output)
+#> The deployment finished and all health checks pass.
 ```
 
 The capability gives the model three tools:
@@ -34,7 +35,7 @@ The capability gives the model three tools:
 
 In a multi-turn host such as Pax, a timer should outlive the turn that scheduled it so the user stays in control while the timer waits. Create a [TimerRegistry][pydantic_ai_harness.timers.TimerRegistry] owner, open it for the session lifetime, and pass it to `Timers(registry=..., conversation_id=...)`:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai_harness import Timers
 from pydantic_ai_harness.timers import TimerRegistry

@@ -1,9 +1,11 @@
 """Conversation content and decorative metadata have independent concurrency boundaries."""
 
+import json
 import os
 import sqlite3
 import subprocess
 import sys
+import tracemalloc
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -20,10 +22,12 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextContent,
     TextPart,
+    ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai_harness import HarnessDeprecationWarning
+from pydantic_ai_harness.media import MediaStore
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, RunRecord, SqliteStepStore, StepEvent
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationSummary,
@@ -277,10 +281,17 @@ async def test_delete_removes_run_data_but_not_other_conversations(tmp_path: Pat
     first = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])
     second = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])
     steps = SqliteStepStore(database=store.database)
-    shared = ModelRequest(parts=[UserPromptPart('shared instructions')])
+    shared_instructions = 'Shared system instructions. ' * 100
+    unique_instructions = 'First conversation only instructions. ' * 100
+    shared = ModelRequest(parts=[UserPromptPart('shared instructions')], instructions=shared_instructions)
     histories: dict[str, list[ModelMessage]] = {}
     for record in (first, second):
-        histories[record.id] = [shared, ModelResponse(parts=[TextPart(f'only in {record.id}')])]
+        extra = (
+            [ModelRequest(parts=[UserPromptPart('only first')], instructions=unique_instructions)]
+            if record.id == first.id
+            else []
+        )
+        histories[record.id] = [shared, *extra, ModelResponse(parts=[TextPart(f'only in {record.id}')])]
         await steps.register_run(RunRecord(run_id=record.id, conversation_id=record.id))
         await steps.append_event(StepEvent(run_id=record.id, kind='run_started', step_index=0))
         await steps.save_snapshot(ContinuableSnapshot(run_id=record.id, step_index=0, messages=histories[record.id]))
@@ -291,12 +302,22 @@ async def test_delete_removes_run_data_but_not_other_conversations(tmp_path: Pat
     kept = await steps.latest_snapshot(run_id=second.id)
     assert kept is not None
     assert kept.messages == histories[second.id]
-    # The deleted conversation's messages go with it; the one both stored stays for the other.
+    # The deleted conversation's messages and unique instructions go with it; shared ones stay for the other.
     with closing(sqlite3.connect(store.database)) as conn:
         stored = [row[0] for row in conn.execute('SELECT message FROM snapshot_messages')]
+        stored_insts = [row[0] for row in conn.execute('SELECT instructions FROM snapshot_instructions')]
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert len(stored) == 2
     assert not any(f'only in {first.id}' in message for message in stored)
+    assert len(stored_insts) == 1
+    assert 'First conversation only' not in stored_insts[0]
+    assert 'media' not in tables
     assert len(await store.listing()) == 1
+    # Deleting the last conversation referencing the shared instructions removes them too.
+    await store.delete(source=second)
+    with closing(sqlite3.connect(store.database)) as conn:
+        assert conn.execute('SELECT COUNT(*) FROM snapshot_instructions').fetchone()[0] == 0
+        assert conn.execute('SELECT COUNT(*) FROM snapshot_message_instructions').fetchone()[0] == 0
 
 
 async def test_stale_naming_usage_is_still_accounted(tmp_path: Path) -> None:
@@ -378,3 +399,177 @@ def test_the_old_session_store_names_are_deprecated_aliases() -> None:
     assert conflict is SessionConflict
     with pytest.raises(AttributeError, match='no attribute'):
         conversations_module.Unknown
+
+
+async def test_only_remembered_writes_keep_their_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: no model request is involved, only what the store rewrites."""
+    monkeypatch.setattr(conversations_module, '_WRITTEN_MESSAGES', 30)
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    other = SqliteSessionStore(database=store.database)
+
+    def large(count: int) -> list[ModelMessage]:
+        return [ModelResponse(parts=[TextPart(f'{i} ' + 'x' * 10_000)]) for i in range(count)]
+
+    async def grow(summary: ConversationSummary, history: list[ModelMessage]) -> tuple[ConversationSummary, bool]:
+        history.append(ModelRequest(parts=[UserPromptPart('next')]))
+        tracemalloc.start()
+        try:
+            summary = await store.save(summary=summary, messages=history)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        loaded = await other.get(conversation_id=summary.id)
+        assert ModelMessagesTypeAdapter.dump_json(loaded.messages) == ModelMessagesTypeAdapter.dump_json(history)
+        # A rewrite allocates at least the 200 KB history; a kept prefix about one message.
+        return summary, peak < 100_000
+
+    first = large(20)
+    a = await store.save(summary=ConversationSummary(workspace='/w'), messages=first)
+    a, kept = await grow(a, first)
+    assert kept
+    # The store's own metadata writes leave the transcript's prefix in place.
+    assert await store.name(source=a, title='named', manual=True)
+    a, kept = await grow(a, first)
+    assert kept
+    await store.set_archived(conversation_id=a.id, archived=True)
+    a, kept = await grow(a, first)
+    assert kept
+    second = large(10)
+    b = await store.save(summary=ConversationSummary(workspace='/w'), messages=second)
+    b, kept = await grow(b, second)
+    assert kept
+    a, kept = await grow(a, first)
+    assert not kept
+    oversized = large(30)
+    c = await store.save(summary=ConversationSummary(workspace='/w'), messages=oversized)
+    _, kept = await grow(c, oversized)
+    assert not kept
+
+    await other.delete(source=b)
+    b = await other.save(summary=ConversationSummary(id=b.id, workspace='/w'), messages=second)
+    b, kept = await grow(b, second)
+    assert not kept
+
+    for statement in (
+        'INSERT OR REPLACE INTO conversations SELECT * FROM conversations WHERE id = ?',
+        "UPDATE conversations SET search_text = search_text || ' ' WHERE id = ?",
+    ):
+        with closing(sqlite3.connect(store.database)) as conn, conn:
+            conn.execute(statement, (b.id,))
+        b, kept = await grow(b, second)
+        assert not kept
+        assert (await other.get(conversation_id=b.id)).summary.revision == b.revision
+
+
+@pytest.mark.parametrize('encoding', ['UTF-8', 'UTF-16le'])
+async def test_kept_prefix_matches_a_full_write(tmp_path: Path, encoding: str) -> None:
+    """Not a VCR test: no model request is involved, only the bytes SQLite stores."""
+    with closing(sqlite3.connect(tmp_path / 'sessions.db')) as conn:
+        conn.execute(f"PRAGMA encoding='{encoding}'")
+        conn.execute('CREATE TABLE created (x)')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    other = SqliteSessionStore(database=store.database)
+
+    def dump(messages: list[ModelMessage]) -> str:
+        return json.dumps(ModelMessagesTypeAdapter.dump_python(messages, mode='json'))
+
+    def row(conversation_id: str) -> tuple[str, str]:
+        with closing(sqlite3.connect(store.database)) as conn:
+            return conn.execute(
+                'SELECT messages, search_text FROM conversations WHERE id=?', (conversation_id,)
+            ).fetchone()
+
+    async def check(saver: SqliteSessionStore, summary: ConversationSummary) -> ConversationSummary:
+        summary = await saver.save(summary=summary, messages=history)
+        fresh = await SqliteSessionStore(database=store.database).save(
+            summary=ConversationSummary(workspace='/w'), messages=history
+        )
+        assert row(summary.id) == row(fresh.id)
+        assert row(summary.id)[1] == conversation_text(history)
+        loaded = await saver.get(conversation_id=summary.id)
+        assert dump(loaded.messages) == dump(history)
+        return summary
+
+    history: list[ModelMessage] = []
+    summary = await check(store, ConversationSummary(workspace='/w'))
+    history += [
+        ModelRequest(
+            parts=[UserPromptPart(['caf\u00e9', BinaryContent(data=b'\xff' * 70000, media_type='image/png')])]
+        ),
+        ModelResponse(parts=[TextPart('first \0 nul')]),
+        ModelRequest(parts=[ToolReturnPart('tool', {'__harness_external_media__': True}, tool_call_id='c')]),
+        ModelResponse(parts=[ToolCallPart('tool', {'arg': '\ufffe\uffff'}, tool_call_id='e')]),
+    ]
+    summary = await check(store, summary)
+    assert '__harness_external_literal__' in row(summary.id)[0]
+    history += [
+        ModelRequest(parts=[ToolReturnPart('tool', 'lone \ud800', tool_call_id='d')]),
+        ModelRequest(parts=[UserPromptPart('more')]),
+    ]
+    summary = await check(store, summary)
+    summary = await check(store, summary)  # Nothing new: only the closing bracket is rewritten.
+    part = history[1].parts[0]
+    assert isinstance(part, TextPart)
+    part.content = 'changed in place'
+    summary = await check(store, summary)
+    del history[3:]
+    summary = await check(store, summary)
+    summary = await check(other, summary)
+    history.append(ModelResponse(parts=[TextPart('after another store')]))
+    summary = await check(store, summary)
+    history.clear()
+    await check(store, summary)
+    # Rewritten as it was, but by a writer without tokens: `store` can't know that, so it writes everything.
+    history.append(ModelResponse(parts=[TextPart('kept')]))
+    first = await store.save(summary=ConversationSummary(workspace='/w'), messages=history)
+    with closing(sqlite3.connect(store.database)) as conn, conn:
+        conn.execute(
+            "UPDATE conversations SET messages=replace(messages, 'kept', 'lost'), search_text='lost' WHERE id=?",
+            (first.id,),
+        )
+    history.append(ModelRequest(parts=[UserPromptPart('after rewrite')]))
+    await check(store, first)
+
+
+async def test_messages_changed_during_a_save_are_written_next(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: no model request is involved, only what the store keeps."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    part = TextPart('before')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart([BinaryContent(data=b'\xff' * 70000, media_type='image/png')])]),
+        ModelResponse(parts=[part]),
+    ]
+    externalize = conversations_module.externalize_media
+
+    async def change_meanwhile(node: object, *, media_store: MediaStore, threshold_bytes: int) -> object:
+        part.content = 'during'
+        return await externalize(node, media_store=media_store, threshold_bytes=threshold_bytes)
+
+    monkeypatch.setattr(conversations_module, 'externalize_media', change_meanwhile)
+    summary = await store.save(summary=ConversationSummary(workspace='/w'), messages=history)
+    monkeypatch.undo()
+    part.content = 'before'
+    summary = await store.save(summary=summary, messages=history)
+    assert (await store.get(conversation_id=summary.id)).messages[1].parts == [TextPart('before')]
+    with closing(sqlite3.connect(store.database)) as conn:
+        assert conn.execute('SELECT search_text FROM conversations').fetchone() == ('assistant: before',)
+
+
+async def test_search_text_matches_a_message_changed_while_its_media_is_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: no model request is involved, only what the store keeps."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    part = UserPromptPart([BinaryContent(data=b'\xff' * 70000, media_type='image/png'), 'secret'])
+    externalize = conversations_module.externalize_media
+
+    async def change_meanwhile(node: object, *, media_store: MediaStore, threshold_bytes: int) -> object:
+        part.content = ['redacted']
+        return await externalize(node, media_store=media_store, threshold_bytes=threshold_bytes)
+
+    monkeypatch.setattr(conversations_module, 'externalize_media', change_meanwhile)
+    summary = await store.save(summary=ConversationSummary(workspace='/w'), messages=[ModelRequest(parts=[part])])
+    stored = (await store.get(conversation_id=summary.id)).messages[0].parts[0]
+    assert isinstance(stored, UserPromptPart) and stored.content[1] == 'secret'
+    with closing(sqlite3.connect(store.database)) as conn:
+        assert conn.execute('SELECT search_text FROM conversations').fetchone() == ('user: secret',)

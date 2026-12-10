@@ -24,7 +24,7 @@ a new worktree of that row's repository: a branch name, generated if empty, and 
 empty; it goes in `.worktrees/` as `--worktree` puts it. You can also type any directory's
 absolute path, which it completes as you type, listing each repository with its worktrees shown.
 The header shows where the session works.
-`/workspace DIRECTORY` or `/resume ID` typed in a session moves that session instead, never while a
+`/cd DIRECTORY` or `/resume ID` typed in a session moves that session instead, never while a
 turn, a background `/fork`, or a delegated task runs in it. `pax --web --resume ID` starts in that
 session's directory. A session left idle for an hour, with nothing running or queued and no browser
 watching it (a page watches the last five sessions it showed), closes, except the one Pax started
@@ -60,7 +60,13 @@ searches sessions (Down moves to the results, Enter opens the first), Cmd/Ctrl+S
 one, Cmd/Ctrl+B hides the sidebar. In the session list, Up and Down move between rows, Enter opens
 one, and Left and Right fold and open a project. As in the terminal, Up on the composer's first line
 recalls the session's sent prompts, newest first, and Down on its last line steps back toward your
-unsent draft.
+unsent draft. Each session's unsent text draft is also saved in this browser's `localStorage` (up to
+the 50 most recently edited sessions and 200,000 characters total), so reloading or reopening a tab
+restores it without sending it while the same `pax --web` server is running (and across restarts
+only with a fixed `web.port`). Clearing a draft, having a sent message accepted, or deleting the
+session removes the saved copy. Pasted images stay in memory for the open page only. Drafts left
+untouched for 30 days are dropped, and those saved under an earlier port stay in the browser
+profile until you clear that address's site data.
 
 While a turn runs, the composer works as the terminal's prompt does. Enter queues your message for
 after the turn. Alt+Enter (Option+Enter on a Mac), or the bolt button beside Send, steers the running
@@ -346,7 +352,8 @@ The web UI has an agent that does that for you: "clone pydantic-ai off main and 
 Click **Orchestrator** in the sidebar, right below **New session**, to open its chat. It is a
 separate agent with its own conversation, and the only one with these tools: it makes workspaces,
 starts a session in each one with a prompt, waits for and reads its turns, steers it with more
-prompts, answers its questions, and reports back. Those sessions are ordinary live sessions, listed
+prompts, answers its questions, and reports back. An approval a session asks for, of a tool call or a plan,
+waits for you, in that session. Those sessions are ordinary live sessions, listed
 in the sidebar under their repository; a tool card's **Open** shows one in the main pane, where you
 can follow it or type too. It destroys a workspace only after you picked **Destroy ID** when it
 asked, in its chat. It also finds the saved sessions of every project and cleans them up by

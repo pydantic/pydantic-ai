@@ -1,4 +1,4 @@
-"""`/sandbox e2b`: the sandbox's network rules have E2B's proxy set GitHub's `Authorization` header.
+"""`/workspace e2b`: the sandbox's network rules have E2B's proxy set GitHub's `Authorization` header.
 
 The token is in the rules as written, so E2B holds it until the sandbox is deleted: a sandbox that times out
 is paused, rules and all. Until then, anyone with an API key for the E2B team can read the rules; an E2B secret
