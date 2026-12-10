@@ -127,26 +127,33 @@ class Sessions(Generic[DepsT, OutputT]):
         One another live session of this Pax holds raises `ValueError`: a conversation is live in one session.
         In the terminal, that session is shown instead, and this one stays live as it is.
         """
+        notice, _ = await self._resume(
+            conversation_id, allow_other_workspace=allow_other_workspace, unarchive=unarchive
+        )
+        return notice
+
+    async def _resume(self, conversation_id: str, *, allow_other_workspace: bool, unarchive: bool) -> tuple[str, bool]:
+        """Return the notice and whether history was restored here rather than focused in another live session."""
         if (shown := await self.show_live(conversation_id)) is not None:
-            return shown
+            return shown, False
         # One another process runs continues in its existing fork, if any, which is then the one to show or hold.
         continuation = await self.session.continuation(conversation_id)
         target = continuation.conversation_id
         if target != conversation_id and (shown := await self.show_live(target)) is not None:
-            return shown
+            return shown, False
         # Held from before moving directory, so no other session resumes it meanwhile.
         with self.session.claim(target):
             moved = await self._move_to(target, allow_other_workspace=allow_other_workspace)
-            notice = await self.session.resume(
+            await self.session.resume(
                 conversation_id,
                 allow_other_workspace=allow_other_workspace,
                 unarchive=unarchive,
                 continuation=continuation,
             )
-        return notice + moved
+        return moved, True
 
     async def _move_to(self, conversation_id: str, *, allow_other_workspace: bool) -> str:
-        """Move into the directory `conversation_id` was saved in, when `resume` says to; what to add to its notice."""
+        """Move into the directory `conversation_id` was saved in, when `resume` says to, and return its notice."""
         if (self.relocate is None or allow_other_workspace) and self.follow_imports is None:
             return ''
         summary = (await self.store.get(conversation_id=conversation_id)).summary
@@ -163,9 +170,9 @@ class Sessions(Generic[DepsT, OutputT]):
             if not allow_other_workspace:
                 raise
             # The browser confirmed continuing it here; `move` changed nothing.
-            return f' Continuing here: {exc}'
+            return f'Continuing here: {exc}'
         untrusted = self.session.trust is not None and not self.session.trust.trusted
-        return f' Continuing in {self.session.workspace}' + (
+        return f'Continuing in {self.session.workspace}' + (
             ', an untrusted folder: /trust shows why.' if untrusted else '.'
         )
 
@@ -265,26 +272,27 @@ class Sessions(Generic[DepsT, OutputT]):
         until `finish_start()` runs after startup plugins load.
         """
         session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork)
+        restored = False
         if resume:
             if resume_from is not None:
                 # The launch already started in its directory, if it could: a startup restore never moves.
                 resume = await self.import_session(resume_from, resume, follow=False)
             # A fork continues in the copy, so an archived original stays archived.
             notice = await self.session.resume(resume, record=False, unarchive=not fork)
+            restored = True
         elif resume is not None:
-            notice = await self.command([resume_from] if resume_from else [], unarchive=not fork)
+            selection = await self.browse(resume_from, unarchive=not fork)
+            restored = selection is not None
+            notice = selection or ''
         else:
             notice = ''
-        if fork and notice:
-            # Keep the resume notice: it warns about an interrupted session, which the copy no longer records.
-            source = self.session.summary
-            forked = await self.session.fork(session_id, notify=not defer_notify)
-            notice = f'{notice}\nForked {source.title} ({source.id}) into {forked.id}.'
+        if fork and restored:
+            await self.session.fork(session_id, notify=not defer_notify)
         elif session_id is not None:
             await self.session.clear(session_id, notify=not defer_notify)
         if defer_notify and session_id is not None:
             self._claimed_id = self.session.conversation_id
-        if notice or session_id is not None:
+        if restored or session_id is not None:
             self.launched = self.session.conversation_id
         return notice
 
@@ -403,7 +411,7 @@ class Sessions(Generic[DepsT, OutputT]):
         if args:
             conversation_id = await self.import_session(source, args[0]) if source else args[0]
             return await self.resume(conversation_id, unarchive=unarchive)
-        return await self.browse(source, unarchive=unarchive)
+        return await self.browse(source, unarchive=unarchive) or ''
 
     def _import_sources(self, source: ImportSource | None) -> tuple[ImportSource, ...]:
         """The agents the browser reads; with `sessions.import_external` off, only a named `source`."""
@@ -411,8 +419,11 @@ class Sessions(Generic[DepsT, OutputT]):
             return IMPORT_SOURCES
         return (source,) if source else ()
 
-    async def browse(self, source: ImportSource | None, *, unarchive: bool = True) -> str:
-        """Pick from Pax's sessions and not-yet-imported ones, listing only one agent's sessions at first with `source`."""
+    async def browse(self, source: ImportSource | None, *, unarchive: bool = True) -> str | None:
+        """Pick from Pax's sessions and not-yet-imported ones, listing only one agent's sessions at first with `source`.
+
+        Return `None` on cancellation or when focusing another live session; a restore here can have no notice.
+        """
         entries = await self.store.listing(archived=None)
         self.namer.backfill([entry for entry in entries if entry.archived_at is None], client=self.naming)
         entries = await self._with_own_copies(entries, query='', limit=200, source=source)
@@ -481,16 +492,17 @@ class Sessions(Generic[DepsT, OutputT]):
         for deleted_id in deleted:
             await self.session.deleted(deleted_id, reason='deleted')
         if not selected:
-            return ''
+            return None
         if (imported := imports.get(selected)) is not None:
             selected = await save_import(self.store, imported, delegations=self.tasks)
         # Another session can be shown while this one runs a turn: that turn goes on.
-        if (notice := await self.show_live(selected)) is not None:
-            return notice
+        if await self.show_live(selected) is not None:
+            return None
         if self.session.running:
             # The browser opens mid-turn, but a running conversation cannot be swapped out.
             return f'A turn is running. Enter /resume {selected} to restore that session once it ends.'
-        return await self.resume(selected, allow_other_workspace=True, unarchive=unarchive)
+        notice, restored = await self._resume(selected, allow_other_workspace=True, unarchive=unarchive)
+        return notice if restored else None
 
     async def _with_own_copies(
         self, saved: list[ConversationSummary], *, query: str, limit: int, source: ImportSource | None

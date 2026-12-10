@@ -1474,7 +1474,7 @@ class Session(Generic[DepsT, OutputT]):
         unarchive: bool = True,
         continuation: Continuation | None = None,
     ) -> str:
-        """Restore a saved head without invoking the model or replaying tools.
+        """Restore a saved head without invoking the model or replaying tools, and return `''`.
 
         A session another live process is running is not taken over: this one continues the newest listed
         fork of it that no other process runs, else a new saved fork of its newest saved state, while the
@@ -1489,19 +1489,18 @@ class Session(Generic[DepsT, OutputT]):
         """
         continuation = continuation or await self.continuation(conversation_id)
         with self.claim(continuation.conversation_id):
-            notice = await self._restore(
+            await self._restore(
                 continuation.conversation_id,
                 allow_other_workspace=allow_other_workspace,
                 record=record,
                 unarchive=unarchive,
-                busy=continuation.busy,
             )
         # Restoring parsed the whole saved history, and the one it replaced is freed.
         release_freed_memory_soon()
         await self._publish()
         if record and self.on_resumed is not None:
             await self.on_resumed()
-        return notice
+        return ''
 
     async def continuation(self, conversation_id: str) -> Continuation:
         """What `resume` restores for `conversation_id`: it, or a new fork of it, or the existing fork it continues.
@@ -1528,12 +1527,8 @@ class Session(Generic[DepsT, OutputT]):
         allow_other_workspace: bool,
         record: bool,
         unarchive: bool,
-        busy: SessionConflict | None = None,
-    ) -> str:
-        """Restore `conversation_id`, or a new fork of it when a live process runs it.
-
-        `busy` tells why the conversation asked for could not be continued, when this is an existing fork of it.
-        """
+    ) -> None:
+        """Restore `conversation_id`, or a new fork of it when a live process runs it."""
         if self._running:
             raise RuntimeError('Cannot resume during a running conversation')
         self._running = True
@@ -1552,17 +1547,9 @@ class Session(Generic[DepsT, OutputT]):
                 snapshot = await self.step_store.latest_snapshot(run_id=saved.summary.run_id, include_interrupted=True)
                 if snapshot is not None:
                     messages = snapshot.messages
-            warning = ''
             if interrupted:
-                warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
                 messages = interrupted_history(messages)
             summary = saved.summary
-            notice = f'Resumed {summary.title} ({summary.id}).{warning}'
-            if busy is not None:
-                notice = (
-                    f'{busy} Resumed its existing fork instead: {summary.title} ({summary.id}). '
-                    f'The original keeps running there and may still change files.{warning}'
-                )
             if unarchive and forking is None and summary.archived_at is not None:
                 # The session being worked in is listed again. Saving new content lists one archived while open
                 # in another Pax again.
@@ -1573,10 +1560,6 @@ class Session(Generic[DepsT, OutputT]):
                 copy = replace(fork_summary(saved.summary), forked_from=saved.summary.id)
                 summary = await self.conversations.save(summary=copy, messages=messages)
                 await self._copy_repl(saved.summary.id, summary.id)
-                notice = (
-                    f'{forking} Resumed a fork of it instead: {summary.title} ({summary.id}). '
-                    'The original keeps running there and may still change files. No tools were replayed.'
-                )
             assert self.auxiliary_store is not None
             loaded_auxiliary = await self.auxiliary_store.get(summary.id)
             self._messages = list(messages)
@@ -1594,7 +1577,6 @@ class Session(Generic[DepsT, OutputT]):
             if record:
                 self.record_resumed()
             # Keep the caller's current model and approval configuration. Saved models are informational.
-            return notice
         finally:
             self._running = False
 

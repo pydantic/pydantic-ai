@@ -545,7 +545,7 @@ async def test_restarted_pane_resumes_its_conversation(env: Fixture, tmp_path: P
     await env.status('idle')
     assert session.conversation_id == earlier.conversation_id
     assert session.messages == earlier.messages
-    assert f'Resumed earlier work ({earlier.conversation_id}).' in Text.from_ansi(output.getvalue()).plain
+    assert 'Resumed' not in Text.from_ansi(output.getvalue()).plain
     await loaded.dispatch(SessionEnd(reason='exit'))
 
     # `--session-id` chose an empty conversation, which wins.
@@ -583,7 +583,7 @@ async def test_restarted_pane_resumes_its_conversation_from_a_moved_directory(en
     await env.status('idle')
     assert session.conversation_id == earlier.conversation_id
     assert session.messages == earlier.messages
-    assert f'Resumed earlier work ({earlier.conversation_id}).' in Text.from_ansi(output.getvalue()).plain
+    assert 'Resumed' not in Text.from_ansi(output.getvalue()).plain
     # The plugin records the resumed conversation, not a fresh one.
     await env.write('mapping', earlier.conversation_id)
     assert (env.state / INSTANCE).read_text() == earlier.conversation_id + '\n'
@@ -614,9 +614,9 @@ async def test_restarted_shell_shows_the_resumed_history(env: Fixture, tmp_path:
         await env.status('idle')
         assert shell.session.conversation_id == earlier.conversation_id
         shown = Text.from_ansi(output.getvalue()).plain
-        assert f'Resumed earlier work ({earlier.conversation_id}).' in shown
+        assert 'Resumed' not in shown
         # The restored history is on screen, as `/resume ID` shows it, not only in the model's context.
-        assert 'earlier work' in shown.split('Resumed earlier work')[0]
+        assert 'earlier work' in shown
     finally:
         await shell.loader.close('exit')
 

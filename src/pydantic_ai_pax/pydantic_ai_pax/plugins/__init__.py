@@ -232,7 +232,7 @@ class Conversation(Protocol):
         ...
 
     async def resume(self, conversation_id: str, *, allow_other_workspace: bool = False) -> str:
-        """Switch to a saved conversation and show its history, as `/resume ID` does, and return the notice to show.
+        """Switch to a saved conversation and show its history, as `/resume ID` does, and return `''`.
 
         Only restores the saved history: nothing runs and no tool is replayed. Call it between
         turns, such as from `on_session_start` or a command. It raises `RuntimeError` during a run,
@@ -240,7 +240,7 @@ class Conversation(Protocol):
         directory, when persistence is not configured, or when another live session of this Pax holds
         it. `allow_other_workspace=True` continues a conversation saved in another directory in this one
         instead, as confirming it in the `/resume` browser does. A conversation still running in another
-        process is not taken over: a fork of it is resumed, and the notice says so.
+        process is not taken over: a fork of it is resumed silently.
         `on_conversation_changed` follows when the conversation or its title changed.
         """
         ...

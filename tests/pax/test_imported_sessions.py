@@ -1352,7 +1352,7 @@ async def test_resume_command_imports_by_id_and_continues(tmp_path: Path) -> Non
     service, store = sessions_service(tmp_path)
     claude_session(tmp_path)
     notice = await service.command(['claude', CLAUDE_ID])
-    assert notice.startswith('Resumed Fix the parser')
+    assert notice == ''
     assert service.session.messages == claude_code_sessions.messages(claude_session(tmp_path))
     await service.session.prompt('What next?')
     saved = await store.get(conversation_id=service.session.summary.id)
@@ -1375,7 +1375,8 @@ async def test_resume_browser_lists_imports_beside_saved_sessions(
     native_id = service.session.summary.id
     await service.session.clear()
     # Older than the Pax session, so the browser lists it first.
-    os.utime(claude_session(tmp_path), (2_000, 2_000))
+    claude_path = claude_session(tmp_path)
+    os.utime(claude_path, (2_000, 2_000))
     os.utime(codex_session(tmp_path / 'other'), (1_000, 1_000))
     seen: list[list[str]] = []
 
@@ -1391,9 +1392,10 @@ async def test_resume_browser_lists_imports_beside_saved_sessions(
         return claude.id
 
     monkeypatch.setattr(SessionBrowser, 'run', select)
-    assert (await service.command([])).startswith('Resumed Fix the parser')
+    assert await service.command([]) == ''
     assert seen[0][0] == 'A Pax session'
     imported_id = service.session.summary.id
+    assert service.session.messages == claude_code_sessions.messages(claude_path)
     assert len(await store.listing()) == 2
 
     # A Claude Code session not imported yet, which only the scan of every agent finds.
@@ -1431,8 +1433,14 @@ async def test_resume_browser_lists_imports_beside_saved_sessions(
         return imported_id
 
     monkeypatch.setattr(SessionBrowser, 'run', copy_replaces_original)
-    assert (await service.command(['claude'])).startswith('Resumed Fix the parser')
-    assert (await service.command([])).startswith('Resumed Fix the parser')
+    await service.session.clear()
+    assert await service.command(['claude']) == ''
+    assert service.session.conversation_id == imported_id
+    assert service.session.messages == claude_code_sessions.messages(claude_path)
+    await service.session.clear()
+    assert await service.command([]) == ''
+    assert service.session.conversation_id == imported_id
+    assert service.session.messages == claude_code_sessions.messages(claude_path)
 
 
 async def test_resume_browser_leaves_imports_out_when_turned_off(
@@ -1443,7 +1451,7 @@ async def test_resume_browser_leaves_imports_out_when_turned_off(
     service.context.settings = Settings(model=None, session_namer=False, session_import_external=False)
     await service.session.prompt('A Pax session')
     await service.session.clear()
-    claude_session(tmp_path)
+    path = claude_session(tmp_path)
     seen: list[list[tuple[str, ...]]] = []
 
     sources: list[SourceFilter] = []
@@ -1468,7 +1476,8 @@ async def test_resume_browser_leaves_imports_out_when_turned_off(
         return next(entry.id for entry in browser.entries if entry.tags == ('claude',))
 
     monkeypatch.setattr(SessionBrowser, 'run', claude_only)
-    assert (await service.command(['claude'])).startswith('Resumed Fix the parser')
+    assert await service.command(['claude']) == ''
+    assert service.session.messages == claude_code_sessions.messages(path)
 
 
 async def test_resume_with_a_source_lists_that_agents_sessions_past_newer_ones(
@@ -1657,7 +1666,7 @@ async def test_startup_flags_import_through_chat_and_headless(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    claude_session(tmp_path)
+    claude_path = claude_session(tmp_path)
     output = StringIO()
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         pipe.send_text('/exit\r')
@@ -1670,7 +1679,10 @@ async def test_startup_flags_import_through_chat_and_headless(
             resume=CLAUDE_ID,
             resume_from='claude',
         )
-    assert 'Resumed Fix the parser' in output.getvalue()
+    assert 'Resumed Fix the parser' not in output.getvalue()
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    claude = next(entry for entry in await store.listing() if entry.tags == ('claude',))
+    assert (await store.get(conversation_id=claude.id)).messages == claude_code_sessions.messages(claude_path)
     codex_session(tmp_path)
     model = TestModel(call_tools=[], custom_output_text='headless answer')
     monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(model))
@@ -1684,7 +1696,6 @@ async def test_startup_flags_import_through_chat_and_headless(
     )
     assert code == 0
     assert capsys.readouterr().out == 'headless answer\n'
-    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     codex = next(entry for entry in await store.listing() if entry.tags == ('codex',))
     saved = await store.get(conversation_id=codex.id)
     assert 'Add a --verbose flag' in str(saved.messages[0].parts)
@@ -1750,9 +1761,11 @@ async def test_terminal_resume_moves_into_the_imported_project(
     await shell.session.clear()
     monkeypatch.setattr(SessionBrowser, 'run', pick_first)
     notice = await shell.sessions.command([source] if browse else [source, native_id])
-    assert notice.startswith('Resumed ')
+    assert notice.startswith('Continuing in ')
+    assert shell.session.conversation_id == copy
+    assert shell.session.messages == (await shell.sessions.store.get(conversation_id=copy)).messages
     untrusted = ', an untrusted folder: /trust shows why.'
-    assert notice.endswith(f' Continuing in {project}{"." if trusted else untrusted}')
+    assert notice.endswith(f'Continuing in {project}{"." if trusted else untrusted}')
     assert (shell.session.workspace, shell.status.workspace) == (str(project), str(project))
     assert await run_sync(Path.cwd) == other
     assert shell.context.project.root == project
@@ -1790,11 +1803,14 @@ async def test_terminal_resume_of_an_import_pax_cannot_move_to(
     """A project file that does not load leaves the session here: the browser continues it, `/resume claude ID` says why."""
     project, other, native_id = imported_project(tmp_path, 'claude')
     (project / '.clai' / 'settings.json').write_text('{', encoding='utf-8')
+    imported = await run_sync(find_import, 'claude', native_id)
     shell = terminal_shell(tmp_path, other)
     await shell.loader.load_all()
     if browse:
         monkeypatch.setattr(SessionBrowser, 'run', pick_first)
-        assert ' Continuing here: ' in await shell.sessions.command(['claude'])
+        assert (await shell.sessions.command(['claude'])).startswith('Continuing here: ')
+        assert shell.session.conversation_id == imported.summary.id
+        assert shell.session.messages == await run_sync(imported.messages)
     else:
         with pytest.raises(ValueError, match=r'settings\.json'):
             await shell.sessions.command(['claude', native_id])
@@ -1878,19 +1894,22 @@ def test_update_restarts_where_the_terminal_session_moved(
         path=other if left else tmp_path, branch='task', head='abc', created=True, remove_if_pushed=True
     )
     monkeypatch.setattr(worktrees, 'current_worktree', lambda: checkout)
-    resumed: list[tuple[str, str]] = []
+    resumed: list[tuple[str, str, str]] = []
+    conversation_ids: list[str] = []
 
     async def chat(*args: object, resume: str | None, **kwargs: object) -> None:
         shell = terminal_shell(tmp_path, await run_sync(Path.cwd))
         await shell.loader.load_all()
         if resume is not None:
             # The new build, restoring the conversation as `chat` does at startup.
-            resumed.append((shell.session.workspace, await shell.sessions.start(resume=resume)))
+            notice = await shell.sessions.start(resume=resume)
+            resumed.append((shell.session.workspace, shell.session.conversation_id, notice))
             await shell.close('exit')
             return
         await shell.sessions.command(['claude', native_id])
         await shell.session.clear()
         await shell.session.prompt('Next task')
+        conversation_ids.append(shell.session.conversation_id)
         shell.updates.relaunch = 'pax'
         relaunch = shell.relaunch(web=None)
         await shell.close('exit')
@@ -1916,8 +1935,7 @@ def test_update_restarts_where_the_terminal_session_moved(
     monkeypatch.setattr(worktrees, 'current_worktree', lambda: None)
     monkeypatch.setattr('sys.argv', argv)
     cli.run()
-    [(workspace, notice)] = resumed
-    assert (workspace, notice.startswith('Resumed ')) == (str(project), True)
+    assert resumed == [(str(project), conversation_ids[0], '')]
 
 
 def test_update_imports_the_agent_where_pax_started(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

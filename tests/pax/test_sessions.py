@@ -13,7 +13,7 @@ import anyio
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent, AgentStreamEvent, FunctionToolCallEvent, ModelRetry, RunContext
+from pydantic_ai import Agent, AgentStreamEvent, FunctionToolCallEvent, ModelRetry, RunContext, capture_run_messages
 from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -83,7 +83,7 @@ async def test_multi_turn_restart_new_and_compaction(tmp_path: Path) -> None:
     assert (await store.get(conversation_id=first_id)).messages == session.messages
     restored = saved_session(tmp_path)
     notice = await restored.resume(first_id)
-    assert 'Resumed' in notice
+    assert notice == ''
     assert restored.messages == session.messages
     assert restored.summary.id == first_id
     third = await restored.prompt('third')
@@ -117,7 +117,9 @@ async def test_failed_first_request_keeps_accepted_prompt(tmp_path: Path) -> Non
     part = record.messages[0].parts[0]
     assert isinstance(part, UserPromptPart) and part.content == 'do not lose this'
     restored = saved_session(tmp_path)
-    assert 'Interrupted session' in await restored.resume(session.summary.id)
+    assert await restored.resume(session.summary.id) == ''
+    assert restored.conversation_id == session.conversation_id
+    assert restored.messages == [*session.messages[:-1], replace(session.messages[-1], state='interrupted')]
 
 
 async def test_stale_writer_and_failed_compaction_leave_memory_unchanged(tmp_path: Path) -> None:
@@ -170,7 +172,7 @@ async def test_recover_latest_frontier_without_replaying_tools(tmp_path: Path) -
     notice = await second.resume(head.id)
     assert second.messages == [*frontier[:-1], replace(frontier[-1], state='interrupted')]
     await second.prompt('continue without replaying tools')
-    assert 'No tools were replayed' in notice
+    assert notice == ''
 
 
 async def test_busy_session_resumes_as_a_fork_of_its_latest_step(tmp_path: Path) -> None:
@@ -189,12 +191,11 @@ async def test_busy_session_resumes_as_a_fork_of_its_latest_step(tmp_path: Path)
         )
     )
     second = saved_session(tmp_path)
-    notice = await second.resume(head.id)
+    with capture_run_messages() as requests:
+        notice = await second.resume(head.id)
+    assert requests == []
     fork = second.summary
-    assert notice == (
-        f'Session is busy in process {os.getpid()}. Resumed a fork of it instead: first (fork) ({fork.id}). '
-        'The original keeps running there and may still change files. No tools were replayed.'
-    )
+    assert notice == ''
     assert fork.id != head.id
     assert (fork.workspace, fork.outcome, fork.owner_pid, fork.run_id) == (head.workspace, 'ready', None, None)
     assert second.messages == [*frontier[:-1], replace(frontier[-1], state='interrupted')]
@@ -221,11 +222,13 @@ async def test_busy_session_resumes_in_its_existing_fork(tmp_path: Path) -> None
     await second.prompt('continue in the fork')
 
     third = saved_session(tmp_path)
-    notice = await third.resume(head.id)
-    assert notice == (
-        f'Session is busy in process {os.getpid()}. Resumed its existing fork instead: first (fork) ({fork.id}). '
-        'The original keeps running there and may still change files.'
-    )
+    continuation = await third.continuation(head.id)
+    assert continuation.conversation_id == fork.id
+    assert isinstance(continuation.busy, SessionConflict)
+    with capture_run_messages() as requests:
+        notice = await third.resume(head.id)
+    assert requests == []
+    assert notice == ''
     assert third.summary.id == fork.id
     assert third.messages == second.messages
     assert len(await store.listing()) == 2
@@ -233,7 +236,7 @@ async def test_busy_session_resumes_in_its_existing_fork(tmp_path: Path) -> None
     # Another process runs the fork too, so a new fork is the only way to continue here.
     await store.save(summary=replace(third.summary, outcome='running', owner_pid=os.getppid()), messages=[])
     fourth = saved_session(tmp_path)
-    assert 'Resumed a fork of it instead' in await fourth.resume(head.id)
+    assert await fourth.resume(head.id) == ''
     assert fourth.summary.id not in (head.id, fork.id)
     assert fourth.summary.forked_from == head.id
 
@@ -255,7 +258,7 @@ async def test_a_fork_this_process_left_running_is_continued_not_forked_again(tm
     third = saved_session(tmp_path)
     notice = await third.resume(head.id)
     assert third.summary.id == fork.id
-    assert notice.endswith('Interrupted session: inspect external effects before continuing. No tools were replayed.')
+    assert notice == ''
     assert len(await store.listing()) == 2
 
 
@@ -299,7 +302,7 @@ async def test_cancellation_persists_and_live_session_resumes_as_a_fork(tmp_path
         async with anyio.create_task_group() as group:
             group.start_soon(session.prompt, 'interrupted prompt')
             await entered.wait()
-            assert 'Resumed a fork of it instead' in await other.resume(session.summary.id)
+            assert await other.resume(session.summary.id) == ''
             assert other.summary.id != session.summary.id
             assert other.messages == [replace(session.messages[0], state='interrupted')]
             with pytest.raises(RuntimeError):

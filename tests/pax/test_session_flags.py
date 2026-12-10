@@ -15,7 +15,8 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, capture_run_messages
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax import chat
@@ -122,9 +123,7 @@ async def test_launch_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     await session.clear()
 
     assert not service.chosen
-    assert await service.start(resume=saved, session_id=NEW_ID, fork=True) == (
-        f'Resumed saved work ({saved}).\nForked saved work ({saved}) into {NEW_ID}.'
-    )
+    assert await service.start(resume=saved, session_id=NEW_ID, fork=True) == ''
     assert session.conversation_id == NEW_ID
     assert service.chosen
     # Only while the shell holds that conversation: a plugin loaded after `/new` was not given one.
@@ -139,7 +138,7 @@ async def test_launch_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(SessionBrowser, 'run', cancel)
     assert await service.start(resume='', session_id=OTHER_ID, fork=True) == ''
     assert (session.conversation_id, session.messages) == (OTHER_ID, [])
-    assert 'Resumed' in await service.start(resume=saved)
+    assert await service.start(resume=saved) == ''
     assert session.conversation_id == saved
 
     # The Python API refuses what the CLI refuses, before changing the conversation.
@@ -234,9 +233,7 @@ async def test_browser_selection_forks(tmp_path: Path, monkeypatch: pytest.Monke
         return saved
 
     monkeypatch.setattr(SessionBrowser, 'run', pick)
-    assert await service.start(resume='', session_id=NEW_ID, fork=True) == (
-        f'Resumed saved work ({saved}).\nForked saved work ({saved}) into {NEW_ID}.'
-    )
+    assert await service.start(resume='', session_id=NEW_ID, fork=True) == ''
     assert (session.conversation_id, service.chosen) == (NEW_ID, True)
     copy = await store.get(conversation_id=NEW_ID)
     original = await store.get(conversation_id=saved)
@@ -299,20 +296,57 @@ async def test_deferred_startup_claim_fires_once(tmp_path: Path) -> None:
         await shell.close('exit')
 
 
-async def test_fork_keeps_the_interrupted_warning(tmp_path: Path) -> None:
+async def test_browser_restore_of_current_session_is_chosen_without_a_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = session_in(tmp_path)
+    await session.prompt('saved work')
+    assert session.conversations is not None
+    service = Sessions(
+        session=session,
+        store=session.conversations,
+        context=CommandContext(
+            settings=Settings(model=None, session_namer=False),
+            store=SettingsStore(tmp_path / 'config.db'),
+            apply_setting=lambda key, settings: None,
+        ),
+    )
+
+    def pick(browser: SessionBrowser) -> str:
+        return session.conversation_id
+
+    monkeypatch.setattr(SessionBrowser, 'run', pick)
+    assert await service.start(resume='') == ''
+    assert service.chosen
+
+
+@pytest.mark.parametrize('has_history', [False, True])
+async def test_fork_of_interrupted_session_is_silent(tmp_path: Path, has_history: bool) -> None:
     session = session_in(tmp_path)
     store = session.conversations
     assert store is not None
-    interrupted = await store.save(summary=replace(session.summary, outcome='failed'), messages=[])
+    if has_history:
+        await session.prompt('earlier work')
+    interrupted = await store.save(summary=replace(session.summary, outcome='failed'), messages=session.messages)
     context = CommandContext(
         settings=Settings(model=None, session_namer=False),
         store=SettingsStore(tmp_path / 'config.db'),
         apply_setting=lambda key, settings: None,
     )
-    notice = await Sessions(session=session_in(tmp_path), store=store, context=context).start(
-        resume=interrupted.id, fork=True
+    original = await store.get(conversation_id=interrupted.id)
+    restored = session_in(tmp_path)
+    with capture_run_messages() as requests:
+        notice = await Sessions(session=restored, store=store, context=context).start(resume=interrupted.id, fork=True)
+    expected: list[ModelMessage] = (
+        [*original.messages[:-1], replace(original.messages[-1], state='interrupted')] if has_history else []
     )
-    assert 'Interrupted session' in notice and 'Forked' in notice
+    assert requests == []
+    assert notice == ''
+    assert restored.conversation_id != interrupted.id
+    assert restored.messages == expected
+    assert (await store.get(conversation_id=restored.conversation_id)).messages == expected
+    assert await store.get(conversation_id=interrupted.id) == original
+    assert len(await store.listing()) == 2
 
 
 async def test_headless_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -336,7 +370,7 @@ async def test_headless_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert len(copy.messages) > len(original.messages) == len(saved.messages)
 
 
-async def test_headless_resume_after_failed_turn_prints_interrupted_warning_on_stderr(
+async def test_headless_resume_after_failed_turn_keeps_stderr_free_of_warnings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -355,14 +389,20 @@ async def test_headless_resume_after_failed_turn_prints_interrupted_warning_on_s
         resume=saved.conversation_id,
     )
     assert result == 0
+    continued = await store.get(conversation_id=saved.conversation_id)
+    assert continued.messages[: len(saved.messages)] == [
+        *saved.messages[:-1],
+        replace(saved.messages[-1], state='interrupted'),
+    ]
+    assert len(continued.messages) > len(saved.messages)
     captured = capsys.readouterr()
-    assert 'Interrupted session' in captured.err
-    assert 'No tools were replayed' in captured.err
+    assert 'Resumed' not in captured.err and 'Forked' not in captured.err
+    assert 'Interrupted session' not in captured.err and 'No tools were replayed' not in captured.err
     assert 'success' in captured.out
     assert 'Interrupted session' not in captured.out
 
 
-async def test_headless_fork_of_interrupted_session_prints_interrupted_warning_on_stderr(
+async def test_headless_fork_of_interrupted_session_keeps_stderr_free_of_warnings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -372,7 +412,6 @@ async def test_headless_fork_of_interrupted_session_prints_interrupted_warning_o
     assert store is not None
     await store.save(summary=replace(saved.summary, outcome='failed'), messages=saved.messages)
     monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(TestModel(call_tools=[])))
-    # `--fork-session` appends the fork notice on a line after the restore notice that carries the warning.
     result = await headless.run_headless(
         text='go',
         settings=Settings(model=None),
@@ -383,8 +422,16 @@ async def test_headless_fork_of_interrupted_session_prints_interrupted_warning_o
         fork_session=True,
     )
     assert result == 0
+    forked = await store.get(conversation_id=NEW_ID)
+    assert forked.messages[: len(saved.messages)] == [
+        *saved.messages[:-1],
+        replace(saved.messages[-1], state='interrupted'),
+    ]
+    assert len(forked.messages) > len(saved.messages)
+    assert (await store.get(conversation_id=saved.conversation_id)).messages == saved.messages
     captured = capsys.readouterr()
-    assert 'Interrupted session' in captured.err
+    assert 'Resumed' not in captured.err and 'Forked' not in captured.err
+    assert 'Interrupted session' not in captured.err and 'No tools were replayed' not in captured.err
     assert 'success' in captured.out
     assert 'Interrupted session' not in captured.out
 
@@ -408,13 +455,16 @@ async def test_headless_ordinary_resume_keeps_stderr_free_of_warnings(
         resume=saved.conversation_id,
     )
     assert result == 0
+    continued = await store.get(conversation_id=saved.conversation_id)
+    assert continued.messages[: len(saved.messages)] == saved.messages
+    assert len(continued.messages) > len(saved.messages)
     captured = capsys.readouterr()
     assert 'success' in captured.out
     assert 'Resumed' not in captured.out
     assert 'Resumed' not in captured.err
 
 
-async def test_headless_resume_of_busy_session_prints_fork_warning_on_stderr(
+async def test_headless_resume_of_busy_session_is_silent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -433,14 +483,25 @@ async def test_headless_resume_of_busy_session_prints_fork_warning_on_stderr(
         resume=saved.conversation_id,
     )
     assert result == 0
+    summaries = await store.listing()
+    assert len(summaries) == 2
+    forked_id = next(summary.id for summary in summaries if summary.id != saved.conversation_id)
+    forked = await store.get(conversation_id=forked_id)
+    assert forked.messages[: len(saved.messages)] == [
+        *saved.messages[:-1],
+        replace(saved.messages[-1], state='interrupted'),
+    ]
+    assert len(forked.messages) > len(saved.messages)
+    assert (await store.get(conversation_id=saved.conversation_id)).messages == saved.messages
     captured = capsys.readouterr()
-    assert f'Session is busy in process {os.getpid()}.' in captured.err
-    assert 'Resumed a fork of it instead' in captured.err
+    assert 'Session is busy' not in captured.err
+    assert 'Resumed' not in captured.err and 'Forked' not in captured.err
+    assert 'Interrupted session' not in captured.err and 'No tools were replayed' not in captured.err
     assert 'success' in captured.out
     assert 'Resumed a fork of it instead' not in captured.out
 
 
-async def test_headless_resume_of_busy_session_with_a_fork_prints_redirect_warning_on_stderr(
+async def test_headless_resume_of_busy_session_with_a_fork_is_silent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -465,8 +526,14 @@ async def test_headless_resume_of_busy_session_with_a_fork_prints_redirect_warni
         resume=head.id,
     )
     assert result == 0
+    continued = await store.get(conversation_id=forked.conversation_id)
+    assert continued.messages[: len(forked.messages)] == forked.messages
+    assert len(continued.messages) > len(forked.messages)
+    assert len(await store.listing()) == 2
+    assert (await store.get(conversation_id=saved.conversation_id)).messages == saved.messages
     captured = capsys.readouterr()
-    assert 'Resumed its existing fork instead' in captured.err
+    assert 'Resumed' not in captured.err and 'Forked' not in captured.err
+    assert 'Interrupted session' not in captured.err and 'No tools were replayed' not in captured.err
     assert 'success' in captured.out
     assert 'Resumed its existing fork instead' not in captured.out
 

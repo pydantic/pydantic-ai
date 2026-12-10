@@ -3370,7 +3370,10 @@ already committed snapshot. No new Pax lifecycle hooks are introduced.
 
 Session naming is a shell-owned background service (`runtime/session_naming.py`).
 It never writes into the agent transcript or loads plugin code. `/resume` does
-not fire plugin load/unload hooks or restore previous plugin approvals; it fires
+not send a prompt to the agent or print a confirmation, including when continuing
+in a fork. The `/fork` history picker and `--fork-session` also copy history
+without starting an agent turn or printing a success message. It does not fire
+plugin load/unload hooks or restore previous plugin approvals; it fires
 `on_conversation_changed`, as does a name the namer saves for the current conversation. Cross-project
 resume keeps the current working directory and the saved conversation's original
 project grouping. The

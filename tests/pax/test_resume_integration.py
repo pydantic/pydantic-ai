@@ -28,6 +28,7 @@ from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionNamer, generate_name
 from pydantic_ai_pax.runtime.sessions import Sessions
@@ -86,11 +87,11 @@ async def test_resume_command_uses_browser_and_naming_model(tmp_path: Path, monk
         return browser.selected.id
 
     monkeypatch.setattr(SessionBrowser, 'run', select)
-    assert 'Manual name' in await service.command([])
-    assert session.summary.id == saved_id
+    assert await service.command([]) == ''
+    assert (session.summary.id, session.title) == (saved_id, 'Manual name')
     with pytest.raises(ValueError, match='Usage:'):
         await service.command(['one', 'two'])
-    assert 'Resumed' in await service.command([saved_id])
+    assert await service.command([saved_id]) == ''
     monkeypatch.setattr(SessionBrowser, 'run', cancel_browser)
     assert await service.command([]) == ''
     assert (await service.usage(console=Console(file=StringIO()))).startswith('Retained history cost ')
@@ -254,7 +255,7 @@ async def test_browser_opened_mid_turn_defers_the_restore(tmp_path: Path, monkey
         )
         release.set()
     assert session.summary.id != prior.summary.id
-    assert 'Resumed' in await service.command([])
+    assert await service.command([]) == ''
     assert session.summary.id == prior.summary.id
 
 
@@ -283,7 +284,7 @@ async def test_browser_resumes_other_directory_without_confirmation(
         return browser.loop()
 
     monkeypatch.setattr(SessionBrowser, 'run', select)
-    assert 'Resumed' in await service.command([])
+    assert await service.command([]) == ''
     assert session.summary.id == prior.summary.id
     assert session.messages == prior.messages
     assert session.workspace == str(tmp_path)
@@ -310,9 +311,9 @@ async def test_startup_restore_and_new_session_are_persisted(tmp_path: Path) -> 
     entries = await store.listing()
     assert len(entries) == 2
     assert (await store.get(conversation_id=prior.summary.id)).summary.message_count > prior.summary.message_count
-    assert 'Resumed' in output.getvalue()
-    # `/new` is `/clear`, so the banner follows the resumed conversation.
-    assert '/resume restores one' in output.getvalue().rsplit('Resumed', 1)[1]
+    assert 'Resumed' not in output.getvalue()
+    # `/new` is `/clear`, so its fresh-session hint is still shown.
+    assert output.getvalue().count('/resume restores one') == 2
 
 
 async def test_empty_startup_browser_and_invalid_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -401,12 +402,14 @@ async def test_simultaneous_service_failures_remain_grouped(tmp_path: Path, monk
         finally:
             raise ValueError('worker cleanup failed')
 
-    async def broken_command(self: Sessions[None, str], args: list[str], *, unarchive: bool = True) -> str:
+    async def broken_browser(
+        self: Sessions[None, str], source: ImportSource | None, *, unarchive: bool = True
+    ) -> str | None:
         await entered.wait()
         raise ValueError('browser failed')
 
     monkeypatch.setattr(SessionNamer, 'run', broken_worker)
-    monkeypatch.setattr(Sessions, 'command', broken_command)
+    monkeypatch.setattr(Sessions, 'browse', broken_browser)
     with pytest.raises(BaseExceptionGroup) as caught:
         await chat(
             Agent(TestModel()),
@@ -454,18 +457,18 @@ async def test_archived_sessions_are_hidden_and_resuming_one_lists_it_again(
         return old
 
     monkeypatch.setattr(SessionBrowser, 'run', browse)
-    assert (await service.command([])).startswith('Resumed')
+    assert await service.command([]) == ''
     assert session.conversation_id == old and session.summary.archived_at is None
     assert old in [entry.id for entry in await service.listing()]
     copy = await service.start(resume=old, fork=True)
-    assert 'Resumed' in copy and session.conversation_id != old, 'a fork continues in the copy'
+    assert copy == '' and session.conversation_id != old, 'a fork continues in the copy'
     assert (await store.get(conversation_id=old)).summary.archived_at is None, 'it was unarchived above'
     await service.archive(old)
     await service.start(resume=old, fork=True)
     assert (await store.get(conversation_id=old)).summary.archived_at is not None, 'the original stays archived'
     assert session.summary.archived_at is None
     # Picked in the browser, as `--resume --fork-session` does, it stays archived too.
-    assert (await service.start(resume='', fork=True)).startswith('Resumed')
+    assert await service.start(resume='', fork=True) == ''
     assert (await store.get(conversation_id=old)).summary.archived_at is not None
     assert session.conversation_id != old
     await service.resume(old)

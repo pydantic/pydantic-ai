@@ -220,7 +220,7 @@ async def test_deleting_a_conversation_removes_its_plan(tmp_path: Path, monkeypa
             return ''
 
         monkeypatch.setattr(SessionBrowser, 'run', delete_in_browser)
-        assert await shell.sessions.browse(None) == ''
+        assert await shell.sessions.browse(None) is None
         assert seen_deleted == [ConversationDeleted(conversation_id=second_id, reason='deleted')]
         assert await SqlitePlanStore(str(database), session=second_id).get_items() == []
     finally:

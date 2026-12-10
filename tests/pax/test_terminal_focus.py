@@ -1,6 +1,7 @@
 """The terminal shows one live session at a time: `/resume` of one the browser opened shows it there."""
 
 import io
+import os
 import signal
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -17,8 +18,17 @@ from pydantic import JsonValue
 from rich.console import Console
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai import Agent
-from pydantic_ai.messages import BinaryContent, ModelMessage, ToolCallPart, UserContent, UserPromptPart
+from pydantic_ai import Agent, capture_run_messages
+from pydantic_ai.messages import (
+    BinaryContent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    UserContent,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserResponse
@@ -160,6 +170,120 @@ async def test_resume_of_a_session_live_in_the_browser_shows_it_without_forking(
     assert 'b answered' in desk.shown()
     assert home.console.file is not NOWHERE
     await home.close('exit')
+
+
+@pytest.mark.parametrize('busy_fork', [False, True])
+async def test_startup_browser_does_not_fork_after_focusing_another_live_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy_fork: bool
+) -> None:
+    agent = Agent(TestModel())
+    desk = Desk(tmp_path, agent=agent)
+    desk.agents['home'] = agent
+    home = desk.home
+    own_id = home.session.conversation_id
+    own_history: list[ModelMessage] = [ModelRequest([UserPromptPart('unrelated work')])]
+    home.session.replace_messages(own_history)
+    history: list[ModelMessage] = [
+        ModelRequest([UserPromptPart('saved work')]),
+        ModelResponse([TextPart('saved answer')]),
+    ]
+    saved = await desk.process.conversations.save(
+        summary=ConversationSummary(
+            workspace=home.session.workspace,
+            title='Saved work',
+            outcome='running' if busy_fork else 'ready',
+            run_id='live' if busy_fork else None,
+            owner_pid=os.getpid() if busy_fork else None,
+        ),
+        messages=history,
+    )
+
+    target = (
+        await desk.process.conversations.save(
+            summary=ConversationSummary(
+                workspace=home.session.workspace, title='Saved work (fork)', forked_from=saved.id
+            ),
+            messages=history,
+        )
+        if busy_fork
+        else saved
+    )
+    before = await desk.process.conversations.get(conversation_id=saved.id)
+
+    def pick_saved(browser: SessionBrowser) -> str:
+        return saved.id
+
+    monkeypatch.setattr(SessionBrowser, 'run', pick_saved)
+    try:
+        with capture_run_messages() as requests:
+            async with desk.live.serving():
+                opened = await desk.live.open(target.id)
+                other = desk.runtimes[opened.id]
+                assert await home.sessions.start(resume='', fork=True) == ''
+                assert desk.terminal.shown is other
+                assert home.session.conversation_id == own_id
+                assert home.session.messages == own_history
+                assert not home.sessions.chosen
+                assert 'Showing session' not in desk.shown()
+                assert other.session.conversation_id == target.id
+                assert other.session.messages == history
+                assert await desk.process.conversations.get(conversation_id=saved.id) == before
+                assert {entry.id for entry in await desk.process.conversations.listing()} == {saved.id, target.id}
+                assert requests == []
+    finally:
+        await home.close('exit')
+
+
+@pytest.mark.parametrize('same_workspace', [True, False])
+@pytest.mark.parametrize('busy_fork', [False, True])
+async def test_resume_focusing_a_live_session_is_silent_in_the_same_workspace(
+    tmp_path: Path, same_workspace: bool, busy_fork: bool
+) -> None:
+    agent = Agent(TestModel())
+    desk = Desk(tmp_path, agent=agent)
+    home = desk.home
+    workspace = desk.folder('home' if same_workspace else 'other')
+    desk.agents[workspace.name] = agent
+    history: list[ModelMessage] = [
+        ModelRequest([UserPromptPart('saved work')]),
+        ModelResponse([TextPart('saved answer')]),
+    ]
+    original = await desk.process.conversations.save(
+        summary=ConversationSummary(
+            workspace=str(workspace),
+            title='Original',
+            outcome='running' if busy_fork else 'ready',
+            run_id='live' if busy_fork else None,
+            owner_pid=os.getpid() if busy_fork else None,
+        ),
+        messages=history,
+    )
+    target = (
+        await desk.process.conversations.save(
+            summary=ConversationSummary(workspace=str(workspace), title='Original (fork)', forked_from=original.id),
+            messages=history,
+        )
+        if busy_fork
+        else original
+    )
+    before = await desk.process.conversations.get(conversation_id=original.id)
+    own_id = home.session.conversation_id
+    try:
+        with capture_run_messages() as requests:
+            async with desk.live.serving():
+                opened = await desk.live.open(target.id)
+                other = desk.runtimes[opened.id]
+                assert await home.sessions.resume(original.id) == ''
+                assert desk.terminal.shown is other
+                assert home.session.conversation_id == own_id
+                assert other.session.conversation_id == target.id
+                assert other.session.messages == history
+                assert ('Showing session' in desk.shown()) is not same_workspace
+                assert await desk.process.conversations.get(conversation_id=original.id) == before
+                assert {entry.id for entry in await desk.process.conversations.listing()} == {original.id, target.id}
+                assert requests == []
+    finally:
+        await home.close('exit')
 
 
 async def test_restarts_are_refused_while_other_sessions_run_turns(

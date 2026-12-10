@@ -1159,7 +1159,7 @@ so its client closes after them, unless `model` is `None`: the agent's own model
 run or task, so never enter that one. `conversation_id` is the ID `--resume` restores it by, and
 `title` its saved title (`None` until the first prompt is saved); `on_conversation_changed` says
 when either changes. `await resume(conversation_id)` switches to a saved conversation and
-shows its history, as `/resume ID` does, returning the notice to show: it only restores
+shows its history, as `/resume ID` does, returning `''`: it only restores
 history, never runs the model or replays a tool. Call it between turns, for example from
 `on_session_start`; it raises `RuntimeError` during a run, `LookupError` for an unknown ID,
 and `ValueError` for a conversation saved in another directory or when persistence is not
@@ -1168,7 +1168,7 @@ configured.
 directory in this one instead, as confirming it in the `/resume` browser does: tools then run
 in this directory, and the saved conversation keeps its original one. A conversation
 still running in another process is not taken over: the newest unarchived copy Pax made to
-continue it that no other process runs is resumed, else a new copy, and the notice says which.
+continue it that no other process runs is resumed, else a new copy. Both restore silently.
 When the conversation or its title changed, every loaded plugin, the caller included, then
 receives `on_conversation_changed`; when the ID changed, the status row starts afresh.
 Resuming the conversation already held only shows its history again. An in-memory
