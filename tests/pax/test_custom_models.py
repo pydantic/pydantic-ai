@@ -1,5 +1,7 @@
 """Guided model creation and cosmetic labels, with request IDs kept separate."""
 
+import asyncio
+import io
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -25,6 +27,7 @@ from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model, prov
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.model_menu import ModelMenu, ModelSettingsSource, add_model, model_settings_menu
 from pydantic_ai_pax.ui.menus.model_picker import EditModel, build_model_picker, model_command
+from tests.pax import test_forks
 from tests.pax.dialog_script import Answer, Back, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import QUIET, Script, make_context, pick, typed
 
@@ -143,10 +146,10 @@ def test_model_id_collision_never_overwrites(tmp_path: Path, occupied: str) -> N
 def test_in_flight_provider_id_change_is_refused(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.set_setting(['model', 'openai:old'])
-    context.running_models = lambda: ['openai:old']
+    context.identity_busy = lambda: True
     source = ModelSettingsSource(context.store, 'openai:old', rename_model=context.rename_model)
     rows = {row.key: row for row in source.rows()}
-    assert 'running turn finishes' in source.apply(rows['model_id'], 'new')
+    assert 'all active turns, forks and tasks finish' in source.apply(rows['model_id'], 'new')
     assert context.settings.model == source.model == 'openai:old'
     source.apply(rows['display_name'], 'Work')
     assert model_label(context.store, 'openai:old') == 'Work (openai:old)'
@@ -228,13 +231,13 @@ def test_live_model_references_and_project_pins(tmp_path: Path, running: bool) -
     other = CommandContext(settings=context.store.load(), store=context.store, apply_setting=lambda key, settings: None)
     other.set_setting(['model', 'openai:old'])
     other.project = ProjectSettings(path=tmp_path / '.pax' / 'settings.json', overrides={'model': 'openai:old'})
-    other.running_models = lambda: ['openai:old'] if running else []
+    other.identity_busy = lambda: running
     context.model_contexts = lambda: [other]
     source = ModelSettingsSource(context.store, 'openai:old', rename_model=context.rename_model)
     row = next(row for row in source.rows() if row.key == 'model_id')
     message = source.apply(row, 'new')
     if running:
-        assert 'running turn finishes' in message
+        assert 'all active turns, forks and tasks finish' in message
         assert other.settings.model == 'openai:old'
         assert context.store.load().model == 'openai:old'
     else:
@@ -412,21 +415,127 @@ def test_plugin_pin_detection_preserves_unrelated_and_retired_fields(plugin_id: 
     assert plugin_model_pins(plugin_id, settings, model='openai:old') == []
 
 
-def test_running_turn_allows_unrelated_identity_edits_and_keeps_captured_ids(tmp_path: Path) -> None:
-    from pydantic_ai_pax.runtime.session_runtime import _turn_model_ids  # pyright: ignore[reportPrivateUsage]
-
+def test_identity_change_rechecks_activity_before_commit(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
-    context.store.save_chain(name='fallback', models=['openai:active', 'openai:backup'])
-    context.set_setting(['model', 'chain:fallback'])
-    captured = _turn_model_ids(context, 'chain:fallback')
-    assert set(captured) == {'chain:fallback', 'openai:active', 'openai:backup'}
-    context.running_models = lambda: captured
-    context.store.add_model(name='openai:unrelated')
-    context.rename_model('openai:unrelated', 'openai:renamed')
-    assert 'openai:renamed' in context.store.models()
-    context.set_setting(['model', 'openai:next'])
-    context.store.save_chain(name='fallback', models=['openai:next'])
-    with pytest.raises(ValueError, match='running turn finishes'):
-        context.rename_model('openai:backup', 'openai:renamed-backup')
-    assert context.store.chains() == {'fallback': ['openai:next']}
-    assert 'openai:renamed-backup' not in context.store.models()
+    context.set_setting(['model', 'openai:old'])
+    context.store.save_model_settings('openai:old', {'display_name': 'Work', 'future_field': 7})
+    context.store.save_chain(name='team', models=['openai:old', 'openai:backup'])
+    checks = iter([False, True])
+    context.identity_busy = lambda: next(checks)
+    with pytest.raises(ValueError, match='all active turns, forks and tasks finish'):
+        context.rename_model('openai:old', 'openai:new')
+    assert context.settings.model == context.store.load().model == 'openai:old'
+    assert context.store.model_settings('openai:old') == {'display_name': 'Work', 'future_field': 7}
+    assert context.store.model_settings('openai:new') == {}
+    assert context.store.chains() == {'team': ['openai:old', 'openai:backup']}
+    assert 'openai:new' not in context.store.models()
+
+
+async def test_background_fork_blocks_identity_but_not_settings(tmp_path: Path) -> None:
+
+    model = test_forks.Model()
+    shell = test_forks.shell_for(tmp_path, model, io.StringIO())
+    context = shell.context
+    context.store.add_model(name='openai:old')
+    context.store.save_model_settings('openai:old', {'max_tokens': 5})
+    try:
+        await shell.commands.execute_async('/fork block')
+        await model.started.wait()
+        assert not shell.turning and shell.forks.records[0].status == 'running'
+        with pytest.raises(ValueError, match='all active turns, forks and tasks finish'):
+            context.rename_model('openai:old', 'openai:new')
+        source = ModelSettingsSource(context.store, 'openai:old', rename_model=context.rename_model)
+        rows = {row.key: row for row in source.rows()}
+        source.apply(rows['display_name'], 'Work')
+        source.apply(rows['max_tokens'], '11')
+        assert context.store.model_settings('openai:old') == {'max_tokens': 11, 'display_name': 'Work'}
+        assert 'openai:new' not in context.store.models()
+        model.release.set()
+        await shell.forks.records[0].task
+        context.rename_model('openai:old', 'openai:new')
+        assert context.store.model_settings('openai:new') == {'max_tokens': 11, 'display_name': 'Work'}
+    finally:
+        model.release.set()
+        await shell.forks.records[0].task
+        await shell.close('exit')
+
+
+async def test_background_delegated_task_blocks_identity(tmp_path: Path) -> None:
+    from pydantic_ai_harness.sub_agents import DelegationTask
+
+    shell = test_forks.shell_for(tmp_path, test_forks.Model(), io.StringIO())
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def run(record: DelegationTask) -> str:
+        started.set()
+        await release.wait()
+        return 'done'
+
+    context = shell.context
+    context.set_setting(['model', 'openai:old'])
+    context.store.save_model_settings('openai:old', {'max_tokens': 5})
+    try:
+        async with shell.tasks.owner.opened():
+            await shell.tasks.owner.delegate(
+                agent_name='worker',
+                prompt='work',
+                conversation_id=shell.session.summary.id,
+                model='openai:old',
+                background=True,
+                resume=None,
+                run=run,
+            )
+            try:
+                await started.wait()
+                assert not shell.turning and shell.tasks.running()
+                with pytest.raises(ValueError, match='all active turns, forks and tasks finish'):
+                    context.rename_model('openai:old', 'openai:new')
+                assert context.settings.model == context.store.load().model == 'openai:old'
+                assert context.store.model_settings('openai:old') == {'max_tokens': 5}
+                assert 'openai:new' not in context.store.models()
+            finally:
+                release.set()
+                await shell.tasks.owner.wait_children(None)
+        context.rename_model('openai:old', 'openai:new')
+        assert context.settings.model == 'openai:new'
+    finally:
+        await shell.close('exit')
+
+
+async def test_pooled_fallback_chain_blocks_a_member_identity_edit(tmp_path: Path) -> None:
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai_pax.models.accounts import remember
+    from pydantic_ai_pax.plugins import ModelProvider, TurnStart
+    from tests.pax.test_accounts import plugin_login
+
+    model = test_forks.Model()
+    shell = test_forks.shell_for(tmp_path, model, io.StringIO())
+    context = shell.context
+    login = plugin_login(name='claude-code', models=('claude-code:deployment',))
+    for profile in ('work', 'side'):
+        remember(context.store, login='claude-code', profile=profile, plugin=login)
+    context.store.save_chain(name='team', models=['claude-code@*:deployment', 'test'])
+    context.set_setting(['model', 'chain:team'])
+    providers: dict[str, ModelProvider] = {
+        'claude-code': ModelProvider(
+            prefix='claude-code',
+            resolve=lambda name: FunctionModel(stream_function=model.respond),
+            resolve_profile=lambda name, profile: FunctionModel(stream_function=model.respond),
+        ),
+    }
+    resolver = ModelResolver(console=QUIET, store=context.store, plugins=lambda: providers)
+    assert await resolver.expand('chain:team') == ['claude-code@work:deployment', 'claude-code@side:deployment', 'test']
+    shell.session.resolve_model, shell.session.expand_model = resolver.resolve, resolver.expand
+    context.store.save_model_settings('claude-code@side:deployment', {'max_tokens': 5})
+    turn = asyncio.create_task(shell.run_turn(TurnStart(text='block'), headless=True))
+    try:
+        await model.started.wait()
+        with pytest.raises(ValueError, match='all active turns, forks and tasks finish'):
+            context.rename_model('claude-code@side:deployment', 'claude-code@side:new')
+        assert context.store.model_settings('claude-code@side:deployment') == {'max_tokens': 5}
+        assert 'claude-code@side:new' not in context.store.models()
+        assert context.store.chains() == {'team': ['claude-code@*:deployment', 'test']}
+    finally:
+        model.release.set()
+        await turn
+        await shell.close('exit')

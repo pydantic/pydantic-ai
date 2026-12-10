@@ -974,8 +974,8 @@ The terminal's `/model settings` also has **Provider model ID**. Changing it kee
 the provider and account, moves all saved settings, and updates saved defaults,
 decision and naming models, and fallback-chain references. Other live sessions in
 the same process follow the changed ID. A conflicting saved entry or settings row
-is rejected without overwriting it. A live session using the ID must finish its
-turn first; request settings and labels remain editable during turns. Project
+is rejected without overwriting it. Provider-ID edits wait until every live turn,
+fork and delegated task in this Pax finishes; request settings and labels remain editable. Project
 files and historical messages keep their original IDs. Pax names project files
 that still pin the old ID, so you can update them before restarting. Explicit plugin pins in `coder.delegate_models[*].model` or
 `compaction.summarization_model` refuse an ID change before saving anything.

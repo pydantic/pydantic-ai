@@ -77,7 +77,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations
 from pydantic_ai_pax.errors import error_message
 from pydantic_ai_pax.models import login_names
-from pydantic_ai_pax.models.chains import chain_name, settings_model as chain_settings_model
+from pydantic_ai_pax.models.chains import settings_model as chain_settings_model
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.profiles import base_model, provider_of
 from pydantic_ai_pax.models.resolver import ModelResolver
@@ -444,7 +444,6 @@ def create_shell(
     )
     session.project_instructions = lambda: ProjectInstructions[DepsT].pending(context.project)
     models.settings = lambda: context.settings
-    context.running_models = lambda: shell.turn_models
     models.select_default = partial(_select_default, context)
 
     def effort_menu() -> SettingsMenu:
@@ -807,6 +806,7 @@ def create_shell(
         spinners=spinners,
         updates=updates,
     )
+    context.identity_busy = shell.identity_busy
     footer.on_switch = shell.plan_mode.reset
 
     async def on_delete(event: ConversationDeleted) -> None:
@@ -1057,8 +1057,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Input `send_input` entered while no editor reads keys, as in a shell driven only by a plugin."""
     _wake_requested: bool = field(default=False, init=False, repr=False)
     """Whether a plugin requested an automated wake-up turn via `wake()`."""
-    turn_models: tuple[str, ...] = field(default=(), init=False)
-    """Model identities the current turn captured, independent of the next turn's selection."""
     turning: bool = field(default=False, init=False)
     """Whether a turn runs: from its `TurnStart` until its run ends, before plugins hear `TurnEnd`."""
     _handling: bool = field(default=False, init=False, repr=False)
@@ -1770,6 +1768,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             async for text in commands:
                 menus.start_soon(self._run_mid_turn, text)
 
+    def identity_busy(self) -> bool:
+        """Whether foreground or background work can still use saved model identities."""
+        return self.turning or self.background_running()
+
     def background_running(self) -> bool:
         """Whether a background fork or a delegated task of this session runs, using the plugins loaded now."""
         return any(record.status == 'running' for record in self.forks.records) or self.tasks.running()
@@ -2090,14 +2092,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     ) -> TurnEnd:
         """Apply turn hooks and settings, then run with optional terminal rendering."""
         self.status.restore_text_age(self.session.messages, keep_live=False)
-        self.turn_models = _turn_model_ids(self.context, self.session.model or _model_label(self.agent))
         self.turning = True
         self.live_session.changed()
         try:
             return await self._run_turn(start, images=images, headless=headless, automated=automated)
         finally:
             self.turning = False
-            self.turn_models = ()
             self.live_session.changed()
 
     async def _run_turn(
@@ -2118,7 +2118,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return TurnEnd(text=start.text, outcome='cancelled')
         self.session.plugins = self.run_plugins()
         model = self.session.model or _model_label(self.agent)
-        self.turn_models = _turn_model_ids(self.context, model)
         try:
             self.session.model_settings = self.context.live_model_overrides(model)
             self.session.model_defaults = self.context.model_defaults(model)
@@ -2175,11 +2174,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if ended.outcome == 'completed':
             self._measured_model = model
         return ended
-
-
-def _turn_model_ids(context: CommandContext, model: str) -> tuple[str, ...]:
-    """Capture the selected identity, its settings identity and fallback members before a turn awaits."""
-    return (model, context.settings_model(model), *context.chains().get(chain_name(model) or '', ()))
 
 
 def _last_context_tokens(messages: Sequence[ModelMessage]) -> int | None:

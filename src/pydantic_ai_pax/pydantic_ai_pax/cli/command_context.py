@@ -56,8 +56,8 @@ class CommandContext:
     """
     model_contexts: Callable[[], Sequence['CommandContext']] = lambda: ()
     """Other live contexts sharing this model store, read when a provider ID changes."""
-    running_models: Callable[[], Collection[str]] = lambda: ()
-    """Model identities captured by this session's current turn, including fallback members."""
+    identity_busy: Callable[[], bool] = lambda: False
+    """Whether a turn, fork or delegated task can still use saved model identities."""
     edits: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     """Held by each save, so the terminal's `/set` menu, typed commands, and the web UI, each on its own thread, never lose one."""
     settings_for: Callable[[ProjectSettings], Settings] | None = None
@@ -223,16 +223,22 @@ class CommandContext:
         self.validate('model', new)
         contexts = [self, *self.model_contexts()]
         projects: set[str] = set()
+
+        def check_activity() -> None:
+            if any(context.identity_busy() for context in (self, *self.model_contexts())):
+                raise ValueError(
+                    'Wait until all active turns, forks and tasks finish before changing the provider model ID.'
+                )
+
         with self.edits:
+            check_activity()
             updates: list[tuple[CommandContext, dict[str, JsonValue], Settings]] = []
             for context in contexts:
                 changed, settings = _renamed_model_settings(context, old=old, new=new)
-                if old in context.running_models():
-                    raise ValueError('Wait until the running turn finishes before changing the provider model ID.')
                 updates.append((context, changed, settings))
                 if renamed_references(context.project.overrides, old=old, new=new):
                     projects.add(terminal_text(str(context.project.path or 'project settings'), keep=''))
-            self.store.rename_model(old=old, new=new)
+            self.store.rename_model(old=old, new=new, before_commit=check_activity)
             for context, changed, settings in updates:
                 for key in changed:
                     context._apply(key, settings)

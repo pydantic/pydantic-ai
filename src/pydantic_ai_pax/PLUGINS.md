@@ -3222,7 +3222,8 @@ Tab completes added models. **Display label** changes menu text while requests
 keep using the provider-qualified ID. The terminal's **Provider model ID** moves
 the saved model and all overrides without overwriting an existing entry. Saved
 defaults, decision and naming models, fallback chains, and live sessions in the
-same process follow the new ID. A live turn using it must finish first. Project
+same process follow the new ID. Provider-ID edits wait for every live turn, fork
+and delegated task in this Pax to finish; labels and request settings remain editable. Project
 files and historical messages keep their IDs; Pax warns about project pins. Explicit plugin pins in `coder.delegate_models[*].model` or
 `compaction.summarization_model` refuse an ID change before saving anything.
 Update those plugin settings first; project plugin pins require `/reload` too.

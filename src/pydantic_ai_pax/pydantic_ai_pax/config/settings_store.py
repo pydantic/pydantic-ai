@@ -5,7 +5,7 @@ import os
 import re
 import sqlite3
 import stat
-from collections.abc import Collection, Generator, Iterable, Mapping
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -317,7 +317,7 @@ class SettingsStore:
             connection.execute('DELETE FROM model_chains WHERE name = ?', (name.removeprefix('chain:'),))
         return True
 
-    def rename_model(self, *, old: str, new: str) -> None:
+    def rename_model(self, *, old: str, new: str, before_commit: Callable[[], None] = lambda: None) -> None:
         """Move a saved model and all overrides atomically, updating saved model references.
 
         An occupied destination, including settings for an unlisted model, is never overwritten.
@@ -334,6 +334,7 @@ class SettingsStore:
             connection.execute('DELETE FROM models WHERE name = ?', (old,))
             connection.execute('UPDATE model_settings SET model = ? WHERE model = ?', (new, old))
             _rename_stored_model_references(connection, old=old, new=new)
+            before_commit()
 
     def chains(self) -> dict[str, list[str]]:
         """Saved fallback chains by name, each its models in order; an unreadable row is skipped, not changed."""
