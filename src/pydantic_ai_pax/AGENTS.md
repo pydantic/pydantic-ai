@@ -662,7 +662,10 @@ repaints unconditionally, or one that wakes an idle editor more than once a seco
 Mouse reporting stops most terminals from selecting text, so a left-button drag,
 double-click (a word) or triple-click (a line) selects painted cells in `PromptSurface`,
 and its release copies them through `text_clipboard.copy_text`. Do not drop the drag modes
-(`?1002h`) or copy-out breaks. Words, lines, and copies join rows only where
+(`?1002h`) or copy-out breaks. Draft selection belongs to `PromptBuffer` as source offsets,
+including folded paste content. Map mouse cells through its painted layout; never use transcript
+selection over the pinned editor. While the composer owns focus, Ctrl+C copies selected draft text
+and Esc clears its selection before normal routing. Keep inline mouse ownership native. Words, lines, and copies join rows only where
 `TranscriptView.joins` says a row wraps on; rows Rich wrapped are separate lines.
 
 Resize rebuilds from `TranscriptBuffer`, not guessed row coordinates or cursor

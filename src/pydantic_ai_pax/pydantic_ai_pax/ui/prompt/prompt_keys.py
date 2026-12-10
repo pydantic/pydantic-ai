@@ -64,6 +64,9 @@ def _key_name(key: Keys | str) -> str:
     name = key.value if isinstance(key, Keys) else key
     if name.startswith('c-'):
         name = 'ctrl-' + name[2:]
+    if name.startswith('s-'):
+        name = 'shift-' + name[2:]
+    name = name.replace('ctrl-s-', 'ctrl-shift-')
     return _KEY_ALIASES.get(name, name)
 
 

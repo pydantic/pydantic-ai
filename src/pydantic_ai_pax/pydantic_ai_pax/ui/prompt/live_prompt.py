@@ -44,9 +44,19 @@ from pydantic_ai_pax.ui.prompt.prompt_queue import (
     requeue_index,
 )
 from pydantic_ai_pax.ui.prompt.prompt_resize import resize_notifications
-from pydantic_ai_pax.ui.prompt.prompt_selection import LINK_END, LINK_START, hyperlink
+from pydantic_ai_pax.ui.prompt.prompt_selection import (
+    LEFT,
+    LINK_END,
+    LINK_START,
+    MOTION,
+    MouseReport,
+    Selection,
+    hyperlink,
+    mouse_report,
+)
 from pydantic_ai_pax.ui.prompt.prompt_surface import TRANSCRIPT_KEYS, PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
+from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS, DEFAULT_SPINNER, Spinner
@@ -152,6 +162,12 @@ class LivePrompt:
         self.notice = ''
         self._chord_prefix = ''
         self._last_escape: float | None = None
+        self._draft_row: int | None = None
+        self._draft_rows = 0
+        self._draft_left = 0
+        self._draft_mouse = Selection()
+        self._draft_origin = (0, 0)
+        self._draft_paint_scheduled = False
         self.buffer = PromptBuffer(history=list(reversed(list(history.load_history_strings()))))
         self.output = PromptSurface(output=console.file, size=lambda: console.size, transcript=transcript)
         self.output.full_screen = full_screen
@@ -427,11 +443,10 @@ class LivePrompt:
             self.paint()
             return
         key = self.effective_key(key)
+        if key == 'mouse' and self.draft_mouse(data):
+            return
         if key in TRANSCRIPT_KEYS:
-            # Leave the draft alone, and the notice unless a drag copied text.
-            if self.output.transcript_key(key, data):
-                self.notice = 'Copied the selection to the clipboard.'
-                self.paint()
+            self.transcript_input(key, data)
             return
         if self.queue_key(key, data):
             self.paint()
@@ -453,12 +468,81 @@ class LivePrompt:
         ):
             self.paint()
             return
+        if self.draft_selection_key(key):
+            self.paint()
+            return
+        self._draft_mouse.held = False
         self.notice = ''
         if key != 'escape':
             self._last_escape = None
         if not self._chord(key):
             self._route(key, data)
         self.paint()
+
+    def transcript_input(self, key: str, data: str) -> None:
+        """A new transcript gesture ends draft selection; scrolling keeps it."""
+        report = mouse_report(data) if key == 'mouse' else None
+        cleared = False
+        if report is not None and report.button == LEFT and not report.released:
+            cleared = self.buffer.clear_selection()
+        copied = self.output.transcript_key(key, data)
+        if copied:
+            self.notice = 'Copied the selection to the clipboard.'
+        if cleared or copied:
+            self.paint()
+
+    def draft_selection_key(self, key: str) -> bool:
+        """Handle selected-draft copy and dismissal before ordinary composer shortcuts."""
+        if self.buffer.selection is None or key not in ('ctrl-c', 'escape'):
+            return False
+        self._last_escape = None
+        self._chord_prefix = ''
+        if key == 'ctrl-c':
+            self.copy_draft_selection()
+        else:
+            self.buffer.clear_selection()
+            self._draft_mouse.clear()
+        return True
+
+    def copy_draft_selection(self) -> None:
+        """Copy original selected draft text, keeping the selection for further editing."""
+        if text := self.buffer.selected_text:
+            copy_text(text, output=self.output.output)
+            self.notice = 'Copied the selection to the clipboard.'
+
+    def draft_mouse(self, data: str) -> bool:
+        """Route left-button gestures that begin in the editable draft to draft offsets."""
+        report = mouse_report(data)
+        if report is None or report.button not in (LEFT, LEFT | MOTION) or self._draft_row is None:
+            return False
+        cell = self.output.pinned_cell(report.cell)
+        if cell is None:
+            return False
+        row, column = cell
+        row -= self._draft_row
+        if not self._draft_mouse.held and (report.released or report.button != LEFT or not 0 <= row < self._draft_rows):
+            return False
+        ended = self._draft_mouse.feed(report, now=self.clock())
+        if not report.released:
+            self._select_draft_mouse(report, row=row, column=column)
+        if ended:
+            self.copy_draft_selection()
+        if not self._draft_paint_scheduled:
+            self._draft_paint_scheduled = True
+            asyncio.get_running_loop().call_soon(self.paint)
+        return True
+
+    def _select_draft_mouse(self, report: MouseReport, *, row: int, column: int) -> None:
+        """Extend a held gesture from its original draft offsets, across repaints and wraps."""
+        unit = 'line' if self._draft_mouse.clicks == 3 else 'word' if self._draft_mouse.clicks == 2 else 'character'
+        span = self.buffer.cell_span(row, column - self._draft_left, unit=unit)
+        if report.button == LEFT:
+            self.output.selection.clear()
+            self._draft_origin = span
+            self.buffer.select(*span) if self._draft_mouse.clicks > 1 else self.buffer.select(span[0], span[0])
+        elif self._draft_mouse.held:
+            start, end = self._draft_origin
+            self.buffer.select(start, span[1]) if span[0] >= start else self.buffer.select(end, span[0])
 
     def effective_key(self, key: str) -> str:
         """Fold Ctrl+Enter into Enter, or into the steer binding where Ctrl+Enter steers.
@@ -1216,12 +1300,14 @@ class LivePrompt:
         """Build the reserved rows; transcript contents are deliberately absent."""
         width, height = self.console.size
         width, height = max(1, width), max(2, height)
+        self._draft_row = None
         muted, reset = theme.sgr(theme.MUTED), '\x1b[0m'
         controls = self.input_control_frame(width=width, height=height)
         if controls is not None:
             return controls
         if width < 6 or height < 6 + (self._editing is not None):
             self._panel_shown = False
+            self._draft_row, self._draft_rows, self._draft_left = 0, 1, 0
             return tuple(self.buffer.rows(width=width, limit=1))
         # `paint` keeps `height - 2` rows; the title, one draft row, the rule, and the footer need four.
         room = height - 6
@@ -1274,6 +1360,7 @@ class LivePrompt:
         popup_want = min(6, len(self._completions))
         draft = self.buffer.rows(width=width - 2, limit=max(1, min(height // 3, inner - popup_want)))
         accent = theme.sgr(theme.ACCENT)
+        self._draft_row, self._draft_rows, self._draft_left = len(rows), len(draft), 2
         rows.append(f'{accent}❯{reset} {draft[0]}')
         rows.extend(map('  {}'.format, draft[1:]))
         popup_limit = max(0, min(6, len(self._completions), inner - len(draft)))
@@ -1390,6 +1477,7 @@ class LivePrompt:
 
     def paint(self) -> None:
         """Draw only when the editor owns the terminal."""
+        self._draft_paint_scheduled = False
         if self._opened and not self._suspended:
             self.output.paint(self.frame())
             self._painted_at = self.clock()

@@ -259,6 +259,13 @@ class PromptSurface(io.StringIO):
             self._dirty = True
         self._paint_soon()
 
+    def pinned_cell(self, cell: tuple[int, int]) -> tuple[int, int] | None:
+        """Translate an alternate-screen cell to the pinned frame, leaving inline mouse ownership native."""
+        if not self._screen:
+            return None
+        row, column = cell
+        return row - self._geometry()[1] + len(self._rows), column
+
     def transcript_key(self, key: str, data: str = '') -> str | None:
         """Page, wheel, select, or click a URL for one of `TRANSCRIPT_KEYS`; return the text a selection copied.
 

@@ -3,8 +3,11 @@
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
+from typing import Literal
 
 from termflow.ansi.utils import visible_length
+
+from pydantic_ai_pax.ui.prompt.prompt_selection import WORD_BOUNDARIES
 
 UNDO_KEYS = ('ctrl-z', 'super-z')
 """Ctrl+Z on every platform, since the editor's raw mode receives it instead of suspending; Cmd+Z when reported."""
@@ -21,6 +24,7 @@ class _Snapshot:
     text: str
     cursor: int
     pastes: tuple[tuple[int, int], ...]
+    anchor: int | None
 
 
 def _steps() -> deque[_Snapshot]:
@@ -33,17 +37,47 @@ class PromptBuffer:
 
     text: str = ''
     cursor: int = 0
+    anchor: int | None = None
+    """The fixed end of a draft selection; the cursor is its moving end."""
     history: list[str] = field(default_factory=list[str])
     history_index: int | None = None
     saved_draft: str = ''
     search: str | None = None
     search_original: str = ''
     _pastes: list[tuple[int, int]] = field(default_factory=list[tuple[int, int]], init=False, repr=False)
+    _cells: list[list[tuple[int, int]]] = field(default_factory=list[list[tuple[int, int]]], init=False, repr=False)
+    _ends: list[int] = field(default_factory=list[int], init=False, repr=False)
     _entries: list[str] = field(default_factory=list[str], init=False, repr=False)
     _undo: deque[_Snapshot] = field(default_factory=_steps, init=False, repr=False)
     _redo: deque[_Snapshot] = field(default_factory=_steps, init=False, repr=False)
     _group: tuple[str, int] | None = field(default=None, init=False, repr=False)
     """The kind of the last change and the cursor after it, while further changes extend its undo step."""
+
+    @property
+    def selection(self) -> tuple[int, int] | None:
+        """The selected half-open draft range, independent of wrapping or folded paste labels."""
+        if self.anchor is None or self.anchor == self.cursor:
+            return None
+        return min(self.anchor, self.cursor), max(self.anchor, self.cursor)
+
+    @property
+    def selected_text(self) -> str:
+        """Original text, including the content behind selected paste labels."""
+        span = self.selection
+        return '' if span is None else self.text[span[0] : span[1]]
+
+    def clear_selection(self) -> bool:
+        """Clear the anchor without moving the cursor; report whether text was selected."""
+        selected = self.selection is not None
+        self.anchor = None
+        self._group = None
+        return selected
+
+    def select(self, anchor: int, cursor: int) -> None:
+        """Set a draft range and end the current undo group."""
+        self.anchor = max(0, min(len(self.text), anchor))
+        self.cursor = max(0, min(len(self.text), cursor))
+        self._group = None
 
     def replace(self, text: str, *, group: str | None = None) -> None:
         """Set a draft and put its cursor at the end.
@@ -53,6 +87,7 @@ class PromptBuffer:
         if text != self.text:
             self._checkpoint(group)
         self.text, self.cursor = text, len(text)
+        self.anchor = None
         self._pastes.clear()
         self._group = None if group is None else (group, self.cursor)
 
@@ -77,6 +112,7 @@ class PromptBuffer:
             if not (self.saved_draft and self.history_index is not None and self.history_index < len(self._entries)):
                 self.history_index = None
             self._checkpoint(group)
+        self.anchor = None
         shift = len(text) - (end - start)
         self._pastes = [
             (left, right) if right <= start else (left + shift, right + shift)
@@ -95,7 +131,7 @@ class PromptBuffer:
         self._redo.clear()
 
     def _snapshot(self) -> _Snapshot:
-        return _Snapshot(text=self.text, cursor=self.cursor, pastes=tuple(self._pastes))
+        return _Snapshot(text=self.text, cursor=self.cursor, pastes=tuple(self._pastes), anchor=self.anchor)
 
     def undo(self) -> None:
         """Restore the draft before the latest change, keeping the current one for redo."""
@@ -116,6 +152,7 @@ class PromptBuffer:
         target.append(self._snapshot())
         snapshot = source.pop()
         self.text, self.cursor, self._pastes = snapshot.text, snapshot.cursor, list(snapshot.pastes)
+        self.anchor = snapshot.anchor
         # Restored text is an edit: it ends a recall walk, and the next change starts its own step.
         self.history_index = None
 
@@ -127,11 +164,13 @@ class PromptBuffer:
         """
         text = text.replace('\r\n', '\n').replace('\r', '\n')
         text = ''.join(char for char in text if char.isprintable() or char in ('\n', '\t'))
-        start = self.cursor
+        if not text:
+            return
+        start, end = self.selection or (self.cursor, self.cursor)
         typed = not paste and len(text) == 1 and text != '\n'
         if typed and not text.isspace() and self.text[:start][-1:].isspace():
             self._group = None
-        self.replace_range(start, start, text, group='type' if typed else None)
+        self.replace_range(start, end, text, group='type' if typed else None)
         if paste and (len(text.splitlines()) >= 5 or len(text) >= 1000):
             self._pastes.append((start, self.cursor))
             self._pastes.sort()
@@ -162,8 +201,16 @@ class PromptBuffer:
             group='recall',
         )
 
-    def vertical(self, *, backwards: bool, queued: tuple[str, ...] = (), recorded: tuple[str, ...] = ()) -> None:
+    def vertical(
+        self, *, backwards: bool, selecting: bool = False, queued: tuple[str, ...] = (), recorded: tuple[str, ...] = ()
+    ) -> None:
         """Move within multiline text before falling back to history recall."""
+        if selecting:
+            self._group = None
+            if self.anchor is None:
+                self.anchor = self.cursor
+        else:
+            self.anchor = None
         lines = self.text.split('\n')
         before = self.text[: self.cursor]
         row, column = before.count('\n'), len(before.rsplit('\n', 1)[-1])
@@ -171,6 +218,8 @@ class PromptBuffer:
         if len(lines) > 1 and 0 <= target < len(lines):
             self._group = None
             self.cursor = sum(len(line) + 1 for line in lines[:target]) + min(column, len(lines[target]))
+        elif selecting:
+            self.cursor = 0 if backwards else len(self.text)
         else:
             self.recall(backwards=backwards, queued=queued, recorded=recorded)
 
@@ -200,12 +249,16 @@ class PromptBuffer:
             self.search_key(key)
             return True
         before = self.text[: self.cursor]
-        if key == 'ctrl-r':
+        if self._select_key(key):
+            return True
+        if key in ('backspace', 'delete') and self.selection is not None:
+            self.replace_range(*self.selection, '')
+        elif key == 'ctrl-r':
             # Each search is its own undo step, even when it picks the same entry as the last.
             self._group = None
             self.search_original, self.search = self.text, ''
-        elif key in _MOVES:
-            self._move(key)
+        elif key in (*_MOVES, 'ctrl-home', 'ctrl-end'):
+            self._navigate(key)
         elif key in UNDO_KEYS:
             self.undo()
         elif key in REDO_KEYS:
@@ -224,11 +277,38 @@ class PromptBuffer:
             return False
         return True
 
+    def _navigate(self, key: str) -> None:
+        """Unshifted arrows collapse a selection; other movement starts from its cursor."""
+        span = self.selection
+        self.anchor = None
+        if span is not None and key in ('left', 'right'):
+            self.cursor = span[key == 'right']
+            self._group = None
+        else:
+            self._move(key)
+
+    def _select_key(self, key: str) -> bool:
+        """Selection movement is an editing action, separate from ordinary navigation."""
+        move = key.replace('shift-', '')
+        if 'shift-' in key and move in (*_MOVES, 'ctrl-home', 'ctrl-end'):
+            if self.anchor is None:
+                self.anchor = self.cursor
+            self._move(move)
+        elif key in ('shift-up', 'shift-down'):
+            self.vertical(backwards=key == 'shift-up', selecting=True)
+        elif key in ('ctrl-shift-a', 'super-a'):
+            self.select(0, len(self.text))
+        else:
+            return False
+        return True
+
     def _move(self, key: str) -> None:
         """Move the cursor; the next change starts a new undo step, even back where the last one ended."""
         self._group = None
         before, after = self.text[: self.cursor], self.text[self.cursor :]
-        if key in ('left', 'right'):
+        if key in ('ctrl-home', 'ctrl-end'):
+            self.cursor = 0 if key == 'ctrl-home' else len(self.text)
+        elif key in ('left', 'right'):
             self.cursor = max(0, min(len(self.text), self.cursor + (-1 if key == 'left' else 1)))
         elif key in ('home', 'ctrl-a'):
             self.cursor = before.rfind('\n') + 1
@@ -259,8 +339,7 @@ class PromptBuffer:
         parts: list[str] = []
         previous, cursor = 0, self.cursor
         for start, end in self._pastes:
-            lines = max(1, len(self.text[start:end].splitlines()))
-            label = f'[paste {lines} lines]'
+            label = _paste_label(self.text[start:end])
             parts.extend((self.text[previous:start], label))
             previous = end
             if self.cursor >= end:
@@ -269,71 +348,135 @@ class PromptBuffer:
         return ''.join(parts), cursor
 
     def rows(self, *, width: int, limit: int) -> list[str]:
-        """Wrap into terminal cells at word boundaries and keep the nonblinking cursor in view."""
-        width = max(1, width)
-        rows = ['']
-        cells = 0
+        """Wrap into terminal cells at word boundaries and keep the cursor and selection in view."""
         text, cursor = self.display()
-        # Where the last space or tab painted in this row ended, as (row length, cells), so a word
-        # that does not fit can move to the next row whole. Painted tabs are one character but four
-        # cells, so the cut must be recorded while painting, not derived from the text afterwards.
-        break_at: tuple[int, int] | None = None
-        # The cursor's (row, offset into that row's painted string), kept current as words move.
-        cursor_pos = (0, 0)
+        positions = self._display_positions()
+        selection = self.selection
+        layout = _DraftLayout(width=max(1, width))
         for index, char in enumerate(text + ' '):
-            is_cursor = index == cursor
-            if index == len(text) and not is_cursor:
+            if index == len(text) and index != cursor:
                 break
-            display = _painted(char, is_cursor=is_cursor)
-            size = visible_length(display)
-            if cells + size > width:
-                cells, cursor_pos = _wrap_row(
-                    rows, char=char, cells=cells, size=size, width=width, break_at=break_at, cursor_pos=cursor_pos
-                )
-                break_at = None
-            if is_cursor:
-                cursor_pos = (len(rows) - 1, len(rows[-1]))
-                display = f'\x1b[7m{display}\x1b[27m'
-            rows[-1] += display
-            cells += size
-            if char in (' ', '\t'):
-                break_at = (len(rows[-1]), cells)
-            if char == '\n':
-                rows.append('')
-                cells = 0
-                break_at = None
-        cursor_row = cursor_pos[0]
-        start = max(0, cursor_row - limit + 1)
-        return rows[start : start + limit]
+            span = positions[index]
+            selected = selection is not None and span[0] < selection[1] and span[1] > selection[0]
+            layout.append(char, span=span, is_cursor=index == cursor, selected=selected)
+        start = max(0, layout.cursor_pos[0] - limit + 1)
+        self._cells = layout.cells[start : start + limit]
+        self._ends = layout.ends[start : start + limit]
+        return layout.rows[start : start + limit]
+
+    def _display_positions(self) -> list[tuple[int, int]]:
+        """Map each displayed codepoint to its source range after the folding pass."""
+        positions: list[tuple[int, int]] = []
+        previous = 0
+        for start, end in self._pastes:
+            positions.extend((index, index + 1) for index in range(previous, start))
+            positions.extend([(start, end)] * len(_paste_label(self.text[start:end])))
+            previous = end
+        positions.extend((index, index + 1) for index in range(previous, len(self.text)))
+        positions.append((len(self.text), len(self.text)))
+        return positions
+
+    def cell_span(
+        self, row: int, column: int, *, unit: Literal['character', 'word', 'line'] = 'character'
+    ) -> tuple[int, int]:
+        """Map a painted draft cell to its original character, word, or logical line.
+
+        Tabs, wide characters and paste labels map every cell to the complete source range.
+        Blank space after a row maps to its end; drags outside the viewport clamp to its edges.
+        """
+        if not self._cells:
+            return self.cursor, self.cursor
+        row = max(0, min(len(self._cells) - 1, row))
+        cells = self._cells[row]
+        start, end = cells[max(0, column)] if cells and column < len(cells) else (self._ends[row], self._ends[row])
+        if unit == 'line':
+            start = self.text.rfind('\n', 0, start) + 1
+            newline = self.text.find('\n', end)
+            end = len(self.text) if newline < 0 else newline + 1
+        elif (
+            unit == 'word'
+            and start < len(self.text)
+            and (start, end) not in self._pastes
+            and not self.text[start].isspace()
+            and self.text[start] not in WORD_BOUNDARIES
+        ):
+            while start > 0 and not self.text[start - 1].isspace() and self.text[start - 1] not in WORD_BOUNDARIES:
+                start -= 1
+            while end < len(self.text) and not self.text[end].isspace() and self.text[end] not in WORD_BOUNDARIES:
+                end += 1
+        return start, end
 
 
-def _wrap_row(
-    rows: list[str],
-    *,
-    char: str,
-    cells: int,
-    size: int,
-    width: int,
-    break_at: tuple[int, int] | None,
-    cursor_pos: tuple[int, int],
-) -> tuple[int, tuple[int, int]]:
-    """Start a new row for a character that does not fit, returning its cells so far and the cursor position.
+@dataclass(kw_only=True)
+class _DraftLayout:
+    """Parallel painted rows and source ranges for each terminal cell."""
 
-    The last word moves to the new row whole when it fits there with the character, otherwise it is
-    split at the cell edge. A separator (or the cursor's blank after the text) ends a word that already
-    fits, so it wraps alone. `break_at` is where the last space or tab ended, as (row length, cells).
-    """
-    # The moved word plus the character must fit the new row: a tab can be wider than what moved.
-    if char in (' ', '\t', '\n') or break_at is None or cells - break_at[1] + size > width:
-        rows.append('')
-        return 0, cursor_pos
-    cut, moved = break_at
-    rows.append(rows[-1][cut:])
-    rows[-2] = rows[-2][:cut]
-    row, offset = cursor_pos
-    if row == len(rows) - 2 and offset >= cut:
-        cursor_pos = row + 1, offset - cut
-    return cells - moved, cursor_pos
+    width: int
+    rows: list[str] = field(default_factory=lambda: [''])
+    cells: list[list[tuple[int, int]]] = field(default_factory=lambda: [[]])
+    ends: list[int] = field(default_factory=lambda: [0])
+    count: int = 0
+    break_at: tuple[int, int] | None = None
+    cursor_pos: tuple[int, int] = (0, 0)
+
+    def append(self, char: str, *, span: tuple[int, int], is_cursor: bool, selected: bool) -> None:
+        display = _painted(char, is_cursor=is_cursor or selected)
+        size = visible_length(display)
+        if self.count + size > self.width:
+            self.wrap(char, size=size, start=span[0])
+        if is_cursor:
+            self.cursor_pos = len(self.rows) - 1, len(self.rows[-1])
+        if is_cursor or selected:
+            display = f'\x1b[7m{display}\x1b[27m'
+        self.rows[-1] += display
+        self.cells[-1].extend([span] * size)
+        if size == 0 and char != '\n':
+            self.combine(span)
+        self.ends[-1] = span[0] if char == '\n' else span[1]
+        self.count += size
+        if char in (' ', '\t'):
+            self.break_at = len(self.rows[-1]), self.count
+        if char == '\n':
+            self.rows.append('')
+            self.cells.append([])
+            self.ends.append(span[1])
+            self.count, self.break_at = 0, None
+
+    def combine(self, span: tuple[int, int]) -> None:
+        """A combining mark belongs to the preceding character, including its wide tail."""
+        if not self.cells[-1]:
+            return
+        base = self.cells[-1][-1][0]
+        for column in range(len(self.cells[-1]) - 1, -1, -1):
+            if self.cells[-1][column][0] != base:
+                break
+            self.cells[-1][column] = base, span[1]
+
+    def wrap(self, char: str, *, size: int, start: int) -> None:
+        """Move a word whole when it fits, keeping cells and the cursor beside their painted text."""
+        count = 0
+        if (
+            char not in (' ', '\t', '\n')
+            and self.break_at is not None
+            and self.count - self.break_at[1] + size <= self.width
+        ):
+            cut, before = self.break_at
+            self.rows.append(self.rows[-1][cut:])
+            self.rows[-2] = self.rows[-2][:cut]
+            row, offset = self.cursor_pos
+            if row == len(self.rows) - 2 and offset >= cut:
+                self.cursor_pos = row + 1, offset - cut
+            count = self.count - before
+        else:
+            self.rows.append('')
+        cut = len(self.cells[-1]) - count
+        moved = self.cells[-1][cut:]
+        del self.cells[-1][cut:]
+        self.cells.append(moved)
+        last = self.ends[-1]
+        self.ends[-1] = moved[0][0] if moved else start
+        self.ends.append(last)
+        self.count, self.break_at = count, None
 
 
 def _painted(char: str, *, is_cursor: bool) -> str:
@@ -341,3 +484,7 @@ def _painted(char: str, *, is_cursor: bool) -> str:
     if char == '\n':
         return ' ' if is_cursor else ''
     return '    ' if char == '\t' else char if char.isprintable() else '?'
+
+
+def _paste_label(text: str) -> str:
+    return f'[paste {max(1, len(text.splitlines()))} lines]'
