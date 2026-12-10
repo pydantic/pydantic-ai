@@ -11,7 +11,7 @@ maintainer-voice standards review, driven by the repo's `AGENTS.md` and
 | `douwebot` | `bots.yml` | only when a `User` with `write` or `admin` permission applies the **`douwebot` label** to a same-repository PR. Claude Opus 5.5 reviews. A rejected Claude subscription window reruns the review with `opencode-go/deepseek-v4.1-flash` and its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan). Deletes the label when it finishes. A trusted publisher posts structured findings as one formal `APPROVE`, `REQUEST_CHANGES`, or incomplete `COMMENT` review. |
 | `douwebot:review-agent-config` | `bots.yml` | one explicit review request for one PR head; the labeling sender must be a `User` with current `write` or `admin` permission. The label is not standing approval. |
 
-`douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
+`douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain, always inline, so that resolving their threads settles them. The prompt keeps an approval's discussion empty: discussion has no thread, so nothing would settle a point made there. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
 
 `.github/scripts/douwebot_opencode_result.py` unwraps a Markdown code fence that ends the OpenCode answer.
 It then validates the JSON object that ends the answer, so prose before the object passes, even prose that holds a `{`.
@@ -463,7 +463,7 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   also reviews `THREAT_MODEL.md`, every `AGENTS.md` and `CLAUDE.md`, every file under an
   `agent_docs/`, `.agents/`, `.claude/` or `.opencode/` directory, and a file renamed from one, even
   when another check owns them. These are the instruction layer the review job strips from the
-  head. A change only to the documentation `is_content` lists selects nothing and passes. Files
+  head. A change only to the documentation `is_content` lists selects no security check and passes, but still gets the `area-labeler`. Files
   under `.github/` always get a review, a generated `*.lock.yml` included: Actions runs the lock,
   and nothing checks that it matches its `.md` source.
 - Each review job runs OpenCode with `opencode-go/deepseek-v4.1-flash`, its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan), or the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names, and only read, grep and glob,
@@ -520,6 +520,22 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   an `INCOMPLETE` check, or a check without a result fails the status. `medium` findings do not.
   The artifact service can list a finalized upload seconds late, so when every review job
   succeeded and a result is still missing, `publish` waits 30 s and downloads the results once more.
+- The `area-labeler` check runs on every head with a changed file, content-only changes included, and
+  claims the review areas the pull request touches. `review_areas.py` is the one table of the 14 areas, with
+  their ids, scopes, doc paths and path floors, and the gate later reads the same table. The model answers
+  `areas` as `{area, evidence}` pairs and is told to include an area when unsure. Its findings and private
+  report are discarded in the review job. `publish` accepts only an id that equals a table id, adds
+  `area-review:<id>` for each, and adds each area the changed paths, or a renamed file's previous path, put in
+  the path floor. It only adds: no code path removes an `area-review:*` label, a label already present is left
+  alone, and a label that a `User` with write access removed is not added again, because that removal is a
+  maintainer's decision. Each new label and its evidence line go in the review comment, which the new label
+  alone is enough to post. A labeler run that failed (no result) leaves only the floor labels. An INCOMPLETE
+  run's claims still count, since over-claiming is preferred and a maintainer's removal is the waiver. The
+  labeler never fails the status or the publish: a label API error is logged, and a review that only adds labels
+  is posted on a best-effort basis. Model text is untrusted data, so evidence is length-limited, flattened to
+  one line and stripped of mentions, tags, code spans and links; a floor path is shown in a code span. A
+  label `publish` adds that does not exist yet is created by GitHub with a default color, so a maintainer
+  creates the 14 labels first to give them one.
 - A `User` with write access applies `pr-review-checks:accepted` to pass the current head despite its
   findings. Every event that reviews the head again, a push included, removes the label; apply it
   again after that review.

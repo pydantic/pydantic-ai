@@ -2,7 +2,7 @@
 
 This guide describes the installed pydantic_ai_pax shell. Read relevant installed
 source before editing: versions of Pydantic AI and Termflow can differ. Do not
-invent registration APIs. PLUGINS.md in the Pax repository is the full plugin
+invent registration APIs. `read_pax_docs('writing-plugins')` is the full plugin
 contract; this guide is shipped with the package for use without a checkout.
 
 ## Choose the extension point
@@ -829,8 +829,8 @@ builders headlessly, with injected runners instead of a real terminal.
 
 In a Pax checkout run Ruff format/check, strict Pyright on changed source/tests,
 and focused pytest tests. Check /plugins list for loading errors, reload after
-edits, and verify disable removes your commands and tools. Keep README.md, docs/reference.md, and
-PLUGINS.md aligned with user-facing API changes. For UI capabilities not exposed
+edits, and verify disable removes your commands and tools. Keep README.md, PLUGINS.md, and docs/*.md
+aligned with user-facing API changes. For UI capabilities not exposed
 by Plugin or PluginHost, state that limitation and propose a focused source change rather
 than monkeypatching a private global registry.
 
