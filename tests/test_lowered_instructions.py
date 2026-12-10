@@ -966,7 +966,9 @@ async def test_a_deferred_groups_lowered_guidance_leaves_with_a_load_history_pro
         deferred = CombinedCapability(
             [inner.with_authority('none')], id='group', description='A group.', defer_loading=True
         )
-        return Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[deferred, *capabilities])
+        return Agent(
+            FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[deferred, *capabilities]
+        )
 
     first = await group_agent().run('Hi')
     assert 'Group guidance.' in str(received.messages[-1])
@@ -997,6 +999,7 @@ async def test_holding_a_deferred_groups_sources_back_reads_the_active_capabilit
         group = CombinedCapability(children, id='group', description='A group.', defer_loading=True)
         agent = Agent(
             FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')])),
+            deps_type=type(None),
             capabilities=[group.with_authority('none')],
         )
         reads.clear()

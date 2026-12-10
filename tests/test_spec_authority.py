@@ -337,7 +337,11 @@ async def test_a_spec_instructions_carrier_never_displaces_an_application_capabi
             guard_ran.append(True)
 
     model, _ = model_and_received()
-    agent = Agent(model, capabilities=[Guard(id='run_spec'), Guard(id='agent_spec'), Guard(id='override_spec')])
+    agent = Agent(
+        model,
+        deps_type=type(None),
+        capabilities=[Guard(id='run_spec'), Guard(id='agent_spec'), Guard(id='override_spec')],
+    )
 
     result = await agent.run('Hi', spec={'instructions': 'Spec instructions.'}, spec_authority='none')
 
@@ -407,7 +411,9 @@ class GroupGuidance(CombinedCapability[None]):
 async def test_an_instruction_only_override_keeps_a_parent_groups_instructions(explicit_capabilities: bool):
     """The carrier is composed with the root as it is, so a group's own `get_instructions()` stays in force."""
     model, received = model_and_received()
-    agent = Agent(model, capabilities=[GroupGuidance(capabilities=[Capability[None](id='tools')])])
+    agent = Agent(
+        model, deps_type=type(None), capabilities=[GroupGuidance(capabilities=[Capability[None](id='tools')])]
+    )
 
     kwargs: dict[str, Any] = {'capabilities': [GroupGuidance(capabilities=[Capability[None](id='tools')])]}
     with agent.override(

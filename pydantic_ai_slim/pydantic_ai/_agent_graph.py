@@ -4802,7 +4802,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             [capability_id for capability_id in loaded if capability_id not in self._resolved_loaded_parts],
         )
         # A deferred group's lowered block goes only where the processed history still loads the group.
-        lowered_authorities = {
+        lowered_authorities: dict[str, _messages.Authority] = {
             block_id: authority
             for block_id, authority in self._lowered_authorities.items()
             if (gate_id := self._lowered_gates.get(block_id)) is None or gate_id in loaded
