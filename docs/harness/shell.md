@@ -80,6 +80,8 @@ next to `Shell()`. Use the workspace capability instead to set its `env`,
 workspace as well fails at its start rather than picking one. A read-only
 workspace can't run commands, so `Shell` offers no tools for that run.
 
+[Why the workspace is a separate capability](../workspace.md#why-the-workspace-is-a-separate-capability) explains why none is picked for you.
+
 ## Tools
 
 `Shell` contributes four tools by default, plus the opt-in persistent `shell` tool:
