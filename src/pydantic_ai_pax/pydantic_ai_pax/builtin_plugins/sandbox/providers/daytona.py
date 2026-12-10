@@ -1,4 +1,4 @@
-"""`/sandbox daytona`: Daytona's proxy swaps a stand-in in the sandbox's `GH_TOKEN` for the user's GitHub token.
+"""`/workspace daytona`: Daytona's proxy swaps a stand-in in the sandbox's `GH_TOKEN` for the user's GitHub token.
 
 The token is a secret in the user's Daytona organization, made just before the sandbox, bound to `GITHUB_HOSTS`,
 and deleted with the sandbox. The sandbox's `GH_TOKEN` holds Daytona's `dtn_secret_...` stand-in, which the

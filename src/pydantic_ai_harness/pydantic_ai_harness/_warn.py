@@ -138,6 +138,12 @@ SET_WORKING_DIR_ON_THE_WORKSPACE = (
 )
 """The fix for a removed working-directory argument, for `warn_argument_ignored`."""
 
+PASS_WORKING_DIR = (
+    "commands/paths start in the workspace's working directory; pass `working_dir='./repo'`, or set it on the "
+    "workspace, e.g. `LocalWorkspace('./repo')`."
+)
+"""`SET_WORKING_DIR_ON_THE_WORKSPACE` for a capability that takes `working_dir=`."""
+
 
 def warn_argument_ignored(owner: str, argument: str, fix: str, *, stacklevel: int = 4) -> None:
     """Emit a `HarnessDeprecationWarning` that `<owner>(<argument>=...)` is deprecated and now has no effect.

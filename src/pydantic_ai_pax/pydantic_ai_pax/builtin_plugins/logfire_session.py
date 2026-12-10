@@ -11,7 +11,7 @@ from weakref import ref
 import logfire
 from anyio import move_on_after, run_process, to_thread
 from opentelemetry.context import Context
-from opentelemetry.trace import Span, SpanContext, get_current_span
+from opentelemetry.trace import NonRecordingSpan, Span, SpanContext, get_current_span, set_span_in_context
 
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation, WrapRunHandler
@@ -43,6 +43,8 @@ class SessionTracing(AbstractCapability[None]):
     """The loop the session started on, while it is active."""
     _rotation: asyncio.TimerHandle | None = field(default=None, init=False)
     _roots: dict[str, Span] = field(default_factory=dict[str, Span], init=False)
+    _left: dict[str, SpanContext] = field(default_factory=dict[str, SpanContext], init=False)
+    """The ended roots of conversations the shell left, so resuming one continues its trace until `ROOT_LIFETIME`."""
     _turns: dict[str, SpanContext] = field(default_factory=dict[str, SpanContext], init=False)
     """Each conversation's latest run span, by `agent_session_id`."""
     _fallback_id: str = field(default_factory=lambda: str(uuid4()), init=False)
@@ -58,7 +60,7 @@ class SessionTracing(AbstractCapability[None]):
         self.root()
 
     def root(self) -> Span | None:
-        """Reuse a saved conversation's root, including when it is resumed later in this shell.
+        """Reuse the conversation's root; a conversation resumed in this shell gets one under its left root.
 
         A root ended by `ROOT_LIFETIME` is still returned inside its own trace, so a run that was under way keeps
         its nesting; anything else gets a new root for the same conversation.
@@ -72,12 +74,13 @@ class SessionTracing(AbstractCapability[None]):
             not current.is_recording()
             and get_current_span().get_span_context().trace_id != current.get_span_context().trace_id
         ):
+            left = self._left.get(session_id)
             root = (
                 self.instance.config.get_tracer_provider()
                 .get_tracer(SCOPE)
                 .start_span(
                     'Pax session',
-                    context=Context(),
+                    context=Context() if left is None else set_span_in_context(NonRecordingSpan(left), Context()),
                     attributes={
                         'agent_session_id': session_id,
                         'logfire.msg': 'Pax session',
@@ -93,6 +96,21 @@ class SessionTracing(AbstractCapability[None]):
             # Roots also open on worker threads, such as for a UI record, so the timer is set from the loop.
             loop.call_soon_threadsafe(self._schedule_rotation)
         return self._roots[session_id]
+
+    def switch(self, held: set[str]) -> None:
+        """End the roots of conversations neither current nor `held` by a live session, to continue them on resume."""
+        held = {*held, self._bind_identity()}
+        for left, span in tuple(self._roots.items()):
+            if left not in held:
+                del self._roots[left]
+                if span.is_recording():
+                    self._left.setdefault(left, span.get_span_context())
+                    span.end()
+
+    def forget(self, conversation_id: str) -> None:
+        """Drop a deleted or reused conversation's left root and latest run, so a new one with its ID starts afresh."""
+        self._left.pop(conversation_id, None)
+        self._turns.pop(conversation_id, None)
 
     def turn(self) -> tuple[SpanContext, SpanContext | None] | None:
         """The current conversation's root and, once one ran under it, its latest run; `None` before a root opens.
@@ -114,10 +132,13 @@ class SessionTracing(AbstractCapability[None]):
     def _rotate(self) -> None:
         """End every open root while Logfire still accepts it, even in a session left idle until exit."""
         self._rotation = None
+        self._left.clear()
         # A snapshot: a worker thread can open a root meanwhile.
         for span in tuple(self._roots.values()):
             if span.is_recording():
                 span.end()
+        for session_id in self._turns.keys() - self._roots.keys():
+            del self._turns[session_id]
 
     def _tags(self) -> list[str]:
         return [self._email] if self._email else []
@@ -161,6 +182,7 @@ class SessionTracing(AbstractCapability[None]):
                 span.set_attribute('reason', reason)
                 span.end()
         self._roots.clear()
+        self._left.clear()
         self._turns.clear()
 
     def get_ordering(self) -> CapabilityOrdering:

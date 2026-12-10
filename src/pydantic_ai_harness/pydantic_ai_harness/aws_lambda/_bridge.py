@@ -275,6 +275,17 @@ async def _wait_within_budget(awaitable: Awaitable[object], loop: asyncio.Abstra
 
 _agent_loop = _AgentLoop()
 
+_step_attempt: contextvars.ContextVar[int] = contextvars.ContextVar(
+    'pydantic_ai_harness.aws_lambda.step_attempt', default=1
+)
+"""The SDK's attempt number of the step whose operation runs under this context, starting at `1`."""
+
+
+def current_step_attempt() -> int:
+    """The attempt of the durable step now running, `1` outside a step or on an SDK that doesn't report it."""
+    return _step_attempt.get()
+
+
 _in_step_body: contextvars.ContextVar[bool] = contextvars.ContextVar(
     'pydantic_ai_harness.aws_lambda.in_step_body', default=False
 )
@@ -584,13 +595,16 @@ def _schedule(loop: asyncio.AbstractEventLoop, what: str, callback: Callable[[],
 
 
 def _run_step_body(
-    loop: asyncio.AbstractEventLoop, name: str, operation: Callable[[], Awaitable[T]], _step_context: object
+    loop: asyncio.AbstractEventLoop, name: str, operation: Callable[[], Awaitable[T]], sdk_step_context: object
 ) -> T:
     # Runs on the handler thread, inside `context.step(...)`. Hand the real work back to
     # the agent loop and block until it finishes.
     result: Future[T] = Future()
     step_context = contextvars.copy_context()
     step_context.run(_in_step_body.set, True)
+    # `StepContext.attempt` was added after the oldest supported SDK, which doesn't report an attempt.
+    attempt = getattr(sdk_step_context, 'attempt', 1)
+    step_context.run(_step_attempt.set, attempt if isinstance(attempt, int) else 1)
 
     _schedule(
         loop,

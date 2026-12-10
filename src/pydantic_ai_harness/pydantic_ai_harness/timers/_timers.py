@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
-from contextlib import ExitStack, asynccontextmanager, contextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Literal
 from uuid import uuid4
 
 import anyio
-import anyio.abc
 
-from pydantic_ai._enqueue import PendingMessage, PendingMessagePriority, PendingMessageQueue
+from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import DataCapabilityPart, ModelSource
 
@@ -21,6 +20,9 @@ register_tag('scheduled_wakeup')
 
 _EnqueuePart = Callable[['TimerFiredPart', PendingMessagePriority], str | None]
 """Callback that enqueues a fired wake-up part into an active run, returning its enqueue ID or `None` if closed."""
+
+_StartTimer = Callable[['ScheduledTimer', Callable[[], Awaitable[None]]], None]
+"""Callback that runs a timer's task."""
 
 
 def format_duration_seconds(seconds: float) -> str:
@@ -117,6 +119,7 @@ class _ActiveTimer:
 class _RunReceiver:
     enqueue: _EnqueuePart
     dequeue: Callable[[str], bool]
+    track: Callable[[ScheduledTimer], None]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -125,34 +128,19 @@ class TimerRunBinding:
 
     registry: TimerRegistry
     acknowledge: Callable[[str], None]
-    wait_for_change: Callable[[Sequence[PendingMessage] | None], Awaitable[None]]
-
-
-def _threadsafe_event_setter(event: anyio.Event) -> Callable[[], None]:
-    try:
-        loop = asyncio.get_running_loop()
-    # Non-asyncio backends (such as Trio) have no running asyncio loop; set the event directly.
-    except RuntimeError:  # pragma: no cover
-        return event.set
-
-    def _set() -> None:
-        # Closed-loop guard for callbacks invoked during shutdown after loop teardown.
-        if not loop.is_closed():  # pragma: no branch
-            loop.call_soon_threadsafe(event.set)
-
-    return _set
+    on_settled: Callable[[str, Callable[[], None]], Callable[[], None]]
 
 
 @dataclass
 class _RunState:
-    """Package-internal delivery, pending-queue, and waiter state for a `TimerRegistry`."""
+    """Package-internal delivery and pending-queue state for a `TimerRegistry`."""
 
     receivers: dict[str | None, _RunReceiver] = field(default_factory=dict[str | None, _RunReceiver])
     pending: dict[str | None, list[TimerFiredPart]] = field(default_factory=dict[str | None, list[TimerFiredPart]])
     in_flight: dict[str, tuple[str | None, TimerFiredPart]] = field(
         default_factory=dict[str, tuple[str | None, TimerFiredPart]]
     )
-    waiters: dict[str | None, list[anyio.Event]] = field(default_factory=dict[str | None, list[anyio.Event]])
+    settlers: dict[str, list[Callable[[], None]]] = field(default_factory=dict[str, list[Callable[[], None]]])
 
     @contextmanager
     def receiving(
@@ -161,10 +149,11 @@ class _RunState:
         conversation_id: str | None,
         enqueue: _EnqueuePart,
         dequeue: Callable[[str], bool],
+        track: Callable[[ScheduledTimer], None],
         get_on_wakeup: Callable[[], Callable[[str | None], None] | None],
     ) -> Generator[None]:
         """Register an active run to receive fired wake-ups for `conversation_id`, draining any already queued."""
-        receiver = _RunReceiver(enqueue=enqueue, dequeue=dequeue)
+        receiver = _RunReceiver(enqueue=enqueue, dequeue=dequeue, track=track)
         self.receivers[conversation_id] = receiver
         queued = self.pending.pop(conversation_id, [])
         for part in queued:
@@ -188,31 +177,6 @@ class _RunState:
     def acknowledge(self, enqueue_id: str) -> None:
         """Mark a delivered wake-up part as received by the run."""
         self.in_flight.pop(enqueue_id, None)
-
-    async def wait_for_change(
-        self,
-        *,
-        conversation_id: str | None = None,
-        pending_messages: Sequence[PendingMessage] | None = None,
-    ) -> None:
-        """Suspend until a timer fires/cancels or a message is appended to `pending_messages`."""
-        event = anyio.Event()
-        waiters = self.waiters.setdefault(conversation_id, [])
-        waiters.append(event)
-        try:
-            with ExitStack() as stack:
-                # `RunContext.pending_messages` is always a `PendingMessageQueue` during a live run.
-                if isinstance(pending_messages, PendingMessageQueue):  # pragma: no branch
-                    stack.enter_context(pending_messages.watch_append(_threadsafe_event_setter(event)))
-                    # Guard the narrow race where a message arrives before `watch_append` registers.
-                    if pending_messages:  # pragma: no cover
-                        return
-                await event.wait()
-        finally:
-            waiters.remove(event)
-            # Only one run per conversation waits at a time in normal usage.
-            if not waiters:  # pragma: no branch
-                self.waiters.pop(conversation_id, None)
 
     def enqueue_or_pend(
         self,
@@ -269,9 +233,17 @@ class _RunState:
                 receiver.dequeue(enqueue_id)
         return bool(matching)
 
-    def notify_waiters(self, conversation_id: str | None) -> None:
-        for event in list(self.waiters.get(conversation_id, ())):
-            event.set()
+    def on_settled(self, timer_id: str, callback: Callable[[], None]) -> Callable[[], None]:
+        """Call `callback` once the timer finishes, fired for the last time or cancelled; returns an unsubscribe."""
+        callbacks = self.settlers.setdefault(timer_id, [])
+        callbacks.append(callback)
+
+        # Bound to this timer's callbacks, not the registry's state, which an unsubscribe can outlive. Each is called once.
+        return partial(callbacks.remove, callback)
+
+    def settle(self, timer_id: str) -> None:
+        for callback in tuple(self.settlers.pop(timer_id, ())):
+            callback()
 
 
 class TimerRegistry:
@@ -291,26 +263,33 @@ class TimerRegistry:
         self.clock = clock
         self.sleep = sleep
         self.on_wakeup = on_wakeup
-        self._task_group: anyio.abc.TaskGroup | None = None
+        self._start: _StartTimer | None = None
         self._active: dict[str, _ActiveTimer] = {}
         self._state = _RunState()
 
     @property
     def is_open(self) -> bool:
         """Whether the timer task group is currently open."""
-        return self._task_group is not None
+        return self._start is not None
 
     @asynccontextmanager
     async def opened(self) -> AsyncGenerator[TimerRegistry]:
         """Run scheduled timers for the lifetime of this context; exiting cancels all pending timers."""
-        if self._task_group is not None:
+        if self._start is not None:
             raise RuntimeError('`TimerRegistry` is already opened.')
         async with anyio.create_task_group() as group:
-            self._task_group = group
+
+            def start(record: ScheduledTimer, run: Callable[[], Awaitable[None]]) -> None:
+                async def run_timer() -> None:
+                    await run()
+
+                group.start_soon(run_timer, name=f'timer {record.id}')
+
+            self._start = start
             try:
                 yield self
             finally:
-                self._task_group = None
+                self._start = None
                 group.cancel_scope.cancel()
         self._active.clear()
 
@@ -324,12 +303,12 @@ class TimerRegistry:
         conversation_id: str | None = None,
     ) -> ScheduledTimer:
         """Schedule a new one-shot or recurring timer."""
-        if self._task_group is None:
+        if self._start is None:
             raise RuntimeError('`TimerRegistry` is not opened; enter `async with registry.opened():` first.')
         now = self.clock()
         timer_id = uuid4().hex[:8]
-        # Random 32-bit hex collision guard; unreachable under normal timer counts.
-        while timer_id in self._active:  # pragma: no branch
+        # Random 32-bit hex collision guard, also against a cancelled timer not yet settled; unreachable in practice.
+        while timer_id in self._active or timer_id in self._state.settlers:  # pragma: no branch
             timer_id = uuid4().hex[:8]  # pragma: no cover
         record = ScheduledTimer(
             id=timer_id,
@@ -343,7 +322,9 @@ class TimerRegistry:
         )
         active = _ActiveTimer(record=record, scope=anyio.CancelScope())
         self._active[timer_id] = active
-        self._task_group.start_soon(self._run_timer, timer_id, name=f'timer {timer_id}')
+        self._start(record, partial(self._run_timer, active))
+        if (receiver := self._state.receivers.get(conversation_id)) is not None:
+            receiver.track(record)
         return record
 
     def list_timers(
@@ -373,7 +354,6 @@ class TimerRegistry:
         if active is not None and (all_conversations or active.record.conversation_id == conversation_id):
             del self._active[timer_id]
             active.scope.cancel()
-            self._state.notify_waiters(active.record.conversation_id)
             matched = True
         if self._state.drop_pending(timer_id, conversation_id=conversation_id, all_conversations=all_conversations):
             matched = True
@@ -397,10 +377,8 @@ class TimerRegistry:
         self._state.drop_in_flight(None, conversation_id=conversation_id, all_conversations=all_conversations)
         return len(matching)
 
-    async def _run_timer(self, timer_id: str) -> None:
-        active = self._active.get(timer_id)
-        if active is None:
-            return
+    async def _run_timer(self, active: _ActiveTimer) -> None:
+        timer_id = active.record.id
         try:
             with active.scope:
                 while True:
@@ -437,17 +415,16 @@ class TimerRegistry:
         finally:
             if self._active.get(timer_id) is active:
                 self._active.pop(timer_id, None)
+            self._state.settle(timer_id)
 
     def _deliver(self, conversation_id: str | None, part: TimerFiredPart) -> None:
         receiver = self._state.receivers.get(conversation_id)
         if receiver is not None and self._state.enqueue_or_pend(
             conversation_id, part, receiver.enqueue, priority='when_idle'
         ):
-            self._state.notify_waiters(conversation_id)
             return
         if receiver is None:
             self._state.append_pending(conversation_id, part)
-        self._state.notify_waiters(conversation_id)
         if self.on_wakeup is not None:
             self.on_wakeup(conversation_id)
 
@@ -459,19 +436,26 @@ def bind_timer_run(
     conversation_id: str | None,
     enqueue: _EnqueuePart,
     dequeue: Callable[[str], bool],
+    track: Callable[[ScheduledTimer], None],
+    start: _StartTimer | None = None,
 ) -> Generator[TimerRunBinding]:
-    """Attach an active run to `registry`; drains queued wake-ups as `'asap'` and live fires as `'when_idle'`."""
+    """Attach an active run to `registry`; drains queued wake-ups as `'asap'` and live fires as `'when_idle'`.
+
+    `track` is called with each timer scheduled for the conversation while bound. With `start`, the run runs an
+    unopened `registry`'s timers.
+    """
     state = registry._state  # pyright: ignore[reportPrivateUsage]
-    with state.receiving(
-        conversation_id=conversation_id,
-        enqueue=enqueue,
-        dequeue=dequeue,
-        get_on_wakeup=lambda: registry.on_wakeup,
-    ):
-        yield TimerRunBinding(
-            registry=registry,
-            acknowledge=state.acknowledge,
-            wait_for_change=lambda pending_messages: state.wait_for_change(
-                conversation_id=conversation_id, pending_messages=pending_messages
-            ),
-        )
+    if start is not None:
+        registry._start = start  # pyright: ignore[reportPrivateUsage]
+    try:
+        with state.receiving(
+            conversation_id=conversation_id,
+            enqueue=enqueue,
+            dequeue=dequeue,
+            track=track,
+            get_on_wakeup=lambda: registry.on_wakeup,
+        ):
+            yield TimerRunBinding(registry=registry, acknowledge=state.acknowledge, on_settled=state.on_settled)
+    finally:
+        if start is not None:
+            registry._start = None  # pyright: ignore[reportPrivateUsage]

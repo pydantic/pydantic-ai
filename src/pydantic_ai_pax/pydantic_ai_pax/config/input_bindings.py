@@ -1,10 +1,10 @@
 """Composer bindings expressed as decoded keys, not keyboard or server detection."""
 
-from typing import Literal, get_args
+from typing import Literal, assert_never, get_args
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-InputAction = Literal['send', 'steer', 'newline']
+InputAction = Literal['send', 'steer', 'newline', 'question', 'queue']
 KeyboardLabels = Literal['neutral', 'mac', 'pc']
 QuestionSubmit = Literal['ask', 'answer', 'follow-up']
 QuestionPlacement = Literal['picker', 'composer']
@@ -31,15 +31,25 @@ BINDABLE_KEYS: tuple[str, ...] = (
     'alt-shift-enter',
     'super-shift-enter',
     'ctrl-s',
+    'ctrl-t',
     'alt-s',
     'alt-n',
+    'alt-a',
+    'alt-q',
+    'f2',
     'f3',
+    'f4',
 )
 
 
 def canonical_key(key: str) -> str:
     """Use the decoder's identity for aliases, rejecting unknown editing shortcuts."""
-    key = KEY_ALIASES.get(key.lower(), key.lower())
+    key = key.lower()
+    key = KEY_ALIASES.get(key, key)
+    if key.startswith('option-'):
+        key = 'alt-' + key.removeprefix('option-')
+    elif key.startswith('cmd-'):
+        key = 'super-' + key.removeprefix('cmd-')
     if key not in BINDABLE_KEYS:
         raise ValueError(
             f'Choose a decoded key from: {", ".join(BINDABLE_KEYS)}. Ctrl+J inserts a newline, or steers on Windows.'
@@ -54,11 +64,19 @@ class InputBindings(BaseModel):
     send: str = 'enter'
     steer: str = 'alt-enter'
     newline: str = 'shift-enter'
+    question: str = 'f2'
+    queue: str = 'f4'
 
     @model_validator(mode='after')
     def distinct_actions(self) -> 'InputBindings':
         """Reject aliases and collisions at the shared settings boundary."""
-        keys = (canonical_key(self.send), canonical_key(self.steer), canonical_key(self.newline))
+        keys = (
+            canonical_key(self.send),
+            canonical_key(self.steer),
+            canonical_key(self.newline),
+            canonical_key(self.question),
+            canonical_key(self.queue),
+        )
         if len(set(keys)) != len(keys):
             raise ValueError(
                 'Input actions collide after decoding. Test a key with /input test; use Ctrl+J for newline.'
@@ -73,6 +91,10 @@ class InputBindings(BaseModel):
             return 'send'
         if key == canonical_key(self.steer):
             return 'steer'
+        if key == canonical_key(self.question):
+            return 'question'
+        if key == canonical_key(self.queue):
+            return 'queue'
         return None
 
     def key(self, action: InputAction) -> str:
@@ -84,6 +106,12 @@ class InputBindings(BaseModel):
                 return self.steer
             case 'newline':
                 return self.newline
+            case 'question':
+                return self.question
+            case 'queue':
+                return self.queue
+            case _:
+                assert_never(action)
 
     def label(self, action: InputAction, *, keyboard: KeyboardLabels = 'neutral') -> str:
         """Label keys for the user's keyboard, independent of the remote machine's OS."""

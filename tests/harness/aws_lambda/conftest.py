@@ -57,8 +57,11 @@ class ExecutionState:
     durable_execution_arn: str = _ARN
 
 
+@dataclass
 class StepContext:
     """Stand-in for the `StepContext` the SDK passes to a step body."""
+
+    attempt: int = 1
 
 
 class FakeCallback:
@@ -89,6 +92,8 @@ class FakeDurableContext:
         self.journal: list[Operation] = journal or []
         self.operations: list[Operation] = []
         self.invoked: list[str | None] = []
+        self.step_attempt: int | None = 1
+        """The attempt the next step body is told it's on, or `None` for an SDK whose step context has no attempt."""
         self._cursor = 0
 
     def step(
@@ -105,7 +110,7 @@ class FakeDurableContext:
 
         self.invoked.append(name)
         try:
-            value = func(StepContext())
+            value = func(StepContext(self.step_attempt) if self.step_attempt is not None else object())
             payload = self._dump(value)
         except BaseException as exc:
             self.operations.append(Operation(name=name, status='failed', error=exc, config=config))

@@ -70,7 +70,7 @@ Other durable units don't carry messages. These include an `event_stream_handler
 
 An engine runs each function tool call in a durable unit (an activity, step or task) so a restarted run reuses its recorded result. To run a tool in the workflow code itself instead, set [`durable=False`][pydantic_ai.tools.ToolDefinition.durable] on it, as you would `sequential` or `timeout`: on `@agent.tool`, `Tool(...)`, `@toolset.tool` or a `FunctionToolset` for all its tools. The tool then runs again on every replay, so keep it deterministic: no I/O, clock or randomness of its own. What it does through a [workspace](../workspace.md#durable-execution) call or a durable agent's run is still recorded, unit by unit. Use it for a tool that has to see live run state, or that starts work which should be recorded step by step rather than as one unit:
 
-```python {title="durable_opt_out.py" test="skip"}
+```python {title="durable_opt_out.py"}
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.durable_exec.temporal import TemporalDurability
@@ -100,7 +100,7 @@ agent = Agent(
 
 To set it on function tools you don't define yourself, such as a capability's, change the tool definition in a `prepare` function or with [`PrepareTools`](../capabilities/prepare-tools.md). `durable=True` undoes an earlier `durable=False`, but not an opt-out in the engine's own per-tool config, such as Temporal's `tool_activity_config`:
 
-```python {title="durable_prepare_tools.py" test="skip"}
+```python {title="durable_prepare_tools.py"}
 from dataclasses import replace
 
 from pydantic_ai import Agent, RunContext

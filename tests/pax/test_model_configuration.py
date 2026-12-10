@@ -158,9 +158,8 @@ async def test_direct_command_persists_without_switching(tmp_path: Path) -> None
         )
         == 'No changes.'
     )
-    for args in (['a', 'b'], ['missing']):
-        with pytest.raises(ValueError):
-            await model_settings_command(context, args)
+    with pytest.raises(ValueError):
+        await model_settings_command(context, ['a', 'b'])
     context.settings = context.settings.model_copy(update={'model': None})
     assert (
         await model_settings_command(

@@ -1,4 +1,4 @@
-"""A running subagent's own figures on the status row, and the main run's once it settles."""
+"""A running sub-agent's own figures on the status row, and the main run's once it settles."""
 
 import asyncio
 import io
@@ -85,13 +85,16 @@ def test_row_shows_the_subagent_then_restores_the_main_run() -> None:
         subagent=lambda: shown[0] if shown else None,
     )
     assert status.text() == (
-        'Explore [abcd1234] | context: 8k/200k tokens | ~0 streamed tokens | running: grep | plugin'
+        'context: 8k/200k tokens | ~0 streamed tokens | running: grep (Explore [abcd1234]) | plugin'
     )
-    assert status.toolbar()[0] == (INFO, 'Explore [abcd1234]')
+    assert (INFO, 'Explore [abcd1234]') in status.toolbar()
+    # The name stays when a narrow row hides every other field but the context figure.
+    assert (INFO, 'Explore [abcd1234]') in status.toolbar(width=30)
+    assert child.agent_activity == 'running: grep (Explore [abcd1234])'
     assert (MUTED, 'context: ') in status.toolbar()
     assert ''.join(text for _, text in status.toolbar()) == status.text()
     child.model = 'child-model'
-    assert status.text().startswith('Explore [abcd1234]: child-model | context: ')
+    assert status.text().startswith('child-model | context: ')
     assert ''.join(text for _, text in status.toolbar()) == status.text()
     shown.clear()
     assert status.text().startswith('main | /srv/app | context: 30k/? tokens')
@@ -130,8 +133,8 @@ async def test_foreground_delegation_takes_the_row_until_it_settles(tmp_path: Pa
         async with ui.owner.opened(), anyio.create_task_group() as group:
             group.start_soon(session.prompt, 'parent')
             await child_started.wait()
-            assert status.text().startswith('general-purpose [')
-            assert ': function::stream | context: ?/64k tokens | ' in status.text()
+            assert status.text().startswith('function::stream | context: ?/64k tokens | ')
+            assert ' (general-purpose [' in status.text()
             release.set()
         assert status.text().startswith('main | context: ')
 

@@ -141,6 +141,7 @@ from ._utils import (
     require_pcm_audio,
     resolve_advertised_tools,
     session_instructions,
+    with_long_running_tools_note,
 )
 from .codec import (
     AudioDelta,
@@ -1714,6 +1715,7 @@ class OpenAIRealtimeModel(RealtimeModel):
         advertised_tools, tool_choice = resolve_advertised_tools(tools, model_settings.get('tool_choice'))
         if advertised_tools:
             config['tools'] = [tool_def_to_openai(t) for t in advertised_tools]
+            config['instructions'] = with_long_running_tools_note(instructions, advertised_tools)
         # Note: GA realtime sessions have no `temperature` field, so it is intentionally not forwarded.
         if (max_tokens := model_settings.get('max_tokens')) is not None:
             config['max_output_tokens'] = max_tokens

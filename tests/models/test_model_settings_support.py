@@ -689,7 +689,7 @@ def _openrouter(client: httpx2.AsyncClient) -> Model:
 
 def _snowflake(client: httpx2.AsyncClient) -> Model:
     return SnowflakeModel(
-        'llama3.1-70b', provider=SnowflakeProvider(account='probe', token=PROBE_KEY, http_client=client)
+        'openai-gpt-4.1', provider=SnowflakeProvider(account='probe', token=PROBE_KEY, http_client=client)
     )
 
 

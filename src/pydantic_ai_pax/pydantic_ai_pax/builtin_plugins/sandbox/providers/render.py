@@ -1,4 +1,4 @@
-"""`/sandbox render`: the GitHub token is written into the sandbox, where anything run there can read it.
+"""`/workspace render`: the GitHub token is written into the sandbox, where anything run there can read it.
 
 Render's network has no proxy that could sign requests, so `give_github_login` writes the token into the
 sandbox's home, and it goes when the sandbox does. A Render sandbox lives at most 24 hours.

@@ -39,5 +39,11 @@ HATCHET_ENGINE_SPEC = DurabilityEngineSpec(
     journal_discovery=True,
     sequential_tools_in_durable_context=False,
     tool_config_key='hatchet',
+    # A replay re-runs the durable task's code and checks each child task it spawns against the recorded
+    # one, in spawn order, raising `NonDeterminismError` when they differ.
+    replays_orchestrator_code=True,
+    # A replay returns each recorded child task's result as soon as it's spawned, without reproducing when it
+    # completed, so `ctx.in_flight` work could spawn its tasks in another order than on the original run (#14500).
+    _steps_identified_by_start_order=True,
     nondeterminism_error_types=(NonDeterminismError,),
 )

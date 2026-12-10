@@ -1,18 +1,34 @@
 from __future__ import annotations as _annotations
 
 import re
+from collections.abc import Callable
 
 import pytest
 from dirty_equals import IsOneOf
+from pydantic import BaseModel
 
 from pydantic_ai import (
     Agent,
+    AgentStreamEvent,
     BinaryImage,
+    FinalResultEvent,
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
     ModelRequest,
     ModelResponse,
     ModelSettingsDeltaPart,
+    OutputToolCallEvent,
+    OutputToolResultEvent,
+    PartDeltaEvent,
+    PartEndEvent,
+    PartStartEvent,
     TextPart,
+    TextPartDelta,
     ThinkingPart,
+    ThinkingPartDelta,
+    ToolCallPart,
+    ToolCallPartDelta,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.exceptions import ContentFilterError
@@ -27,13 +43,18 @@ from ..conftest import IsDatetime, IsDecimal, IsStr, RequestCapture, try_import
 with try_import() as imports_successful:
     from openai.types import chat
     from openai.types.chat.chat_completion import Choice
-    from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice, ChoiceDelta
+    from openai.types.chat.chat_completion_chunk import (
+        Choice as ChunkChoice,
+        ChoiceDelta,
+        ChoiceDeltaToolCall,
+        ChoiceDeltaToolCallFunction,
+    )
     from openai.types.chat.chat_completion_message import ChatCompletionMessage
 
     from pydantic_ai.models.zai import ZaiModel, ZaiModelSettings
     from pydantic_ai.providers.zai import ZaiProvider
 
-    from .mock_openai import MockOpenAI
+    from .mock_openai import MockOpenAI, get_mock_chat_completion_kwargs
 
 
 pytestmark = [
@@ -52,7 +73,7 @@ def zai_request_fields(capture: RequestCapture) -> list[dict[str, object]]:
     since drifted still replays green against its recording.
     """
     return [
-        {key: body[key] for key in ('thinking', 'reasoning_effort', 'user_id') if key in body}
+        {key: body[key] for key in ('thinking', 'reasoning_effort', 'tool_stream', 'user_id') if key in body}
         for body in capture.bodies('/chat/completions')
     ]
 
@@ -561,6 +582,18 @@ async def test_zai_non_standard_finish_reason(
     assert (result.response.provider_details or {})['finish_reason'] == raw_finish_reason
 
 
+def zai_chunk(
+    delta: ChoiceDelta, finish_reason: str | None = None, *, model: str = 'glm-5.2'
+) -> chat.ChatCompletionChunk:
+    return chat.ChatCompletionChunk.model_construct(
+        id='123',
+        choices=[ChunkChoice.model_construct(index=0, delta=delta, finish_reason=finish_reason)],
+        created=1704067200,  # 2024-01-01
+        model=model,
+        object='chat.completion.chunk',
+    )
+
+
 @pytest.mark.parametrize(
     'raw_finish_reason,expected_finish_reason',
     [
@@ -579,20 +612,10 @@ async def test_zai_non_standard_finish_reason_stream(
     same reason as `test_zai_non_standard_finish_reason`.
     """
 
-    def chunk(content: str, finish_reason: str | None = None) -> chat.ChatCompletionChunk:
-        return chat.ChatCompletionChunk.model_construct(
-            id='123',
-            choices=[
-                ChunkChoice.model_construct(
-                    index=0, delta=ChoiceDelta(content=content, role='assistant'), finish_reason=finish_reason
-                )
-            ],
-            created=1704067200,  # 2024-01-01
-            model='glm-5.1',
-            object='chat.completion.chunk',
-        )
-
-    stream = [chunk('Partial '), chunk('answer.', finish_reason=raw_finish_reason)]
+    stream = [
+        zai_chunk(ChoiceDelta(content='Partial ', role='assistant'), model='glm-5.1'),
+        zai_chunk(ChoiceDelta(content='answer.', role='assistant'), finish_reason=raw_finish_reason, model='glm-5.1'),
+    ]
     model = ZaiModel('glm-5.1', provider=ZaiProvider(openai_client=MockOpenAI.create_mock_stream(stream)))
 
     async with Agent(model).run_stream('Tell me something.') as result:
@@ -624,3 +647,441 @@ async def test_zai_sensitive_without_content_raises_content_filter_error(allow_m
 
     with pytest.raises(ContentFilterError, match=re.escape("Content filter triggered. Finish reason: 'sensitive'")):
         await Agent(model).run('Tell me something.')
+
+
+def weather(city: str) -> str:
+    return 'sunny'
+
+
+class Forecast(BaseModel):
+    weather: str
+
+
+@pytest.mark.parametrize(
+    'model_name,stream,tools,output,settings,expected_extra_body',
+    [
+        pytest.param(
+            'glm-5.2',
+            True,
+            [weather],
+            'Paris is sunny.',
+            None,
+            snapshot({'thinking': {'clear_thinking': False}, 'tool_stream': True}),
+            id='streamed-with-function-tools',
+        ),
+        pytest.param(
+            'glm-5.2',
+            True,
+            [],
+            Forecast(weather='sunny'),
+            None,
+            snapshot({'thinking': {'clear_thinking': False}, 'tool_stream': True}),
+            id='streamed-with-output-tool',
+        ),
+        pytest.param(
+            'glm-5.2',
+            True,
+            [weather],
+            'Paris is sunny.',
+            ModelSettings(extra_body={'tool_stream': False}),
+            snapshot({'tool_stream': False, 'thinking': {'clear_thinking': False}}),
+            id='explicit-tool-stream-kept',
+        ),
+        pytest.param(
+            'glm-5.2',
+            True,
+            [weather],
+            'Paris is sunny.',
+            ModelSettings(extra_body=None),
+            snapshot({'thinking': {'clear_thinking': False}, 'tool_stream': True}),
+            id='extra-body-none',
+        ),
+        pytest.param(
+            'glm-5.2',
+            True,
+            [],
+            'Paris is sunny.',
+            None,
+            snapshot({'thinking': {'clear_thinking': False}}),
+            id='streamed-without-tools',
+        ),
+        pytest.param(
+            'glm-5.2',
+            False,
+            [weather],
+            'Paris is sunny.',
+            None,
+            snapshot({'thinking': {'clear_thinking': False}}),
+            id='non-streamed',
+        ),
+        pytest.param(
+            'glm-4.5',
+            True,
+            [weather],
+            'Paris is sunny.',
+            None,
+            snapshot({'thinking': {'clear_thinking': False}}),
+            id='unflagged-model',
+        ),
+    ],
+)
+async def test_zai_tool_stream_extra_body(
+    allow_model_requests: None,
+    model_name: str,
+    stream: bool,
+    tools: list[Callable[[str], str]],
+    output: str | Forecast,
+    settings: ModelSettings | None,
+    expected_extra_body: dict[str, object],
+):
+    """`tool_stream` goes only on streamed requests with tools for a flagged model, and an explicit value wins.
+
+    Function tools and output tools both count. Each case pins the whole `extra_body` handed to the SDK, so it
+    also shows `tool_stream` sitting next to the `thinking` payload rather than replacing it. Unit test because
+    the cases differ only in what is sent (non-streamed, no tools, unflagged `glm-4.5`, explicit or `None`
+    `extra_body`), so a live recording per case would add nothing; the wire itself is covered by
+    `test_zai_tool_stream_streams_tool_call_arguments`.
+    """
+    if isinstance(output, Forecast):
+        tool_call = ChoiceDeltaToolCallFunction(name='final_result', arguments=output.model_dump_json())
+        delta = ChoiceDelta(
+            role='assistant',
+            tool_calls=[ChoiceDeltaToolCall(index=0, id='call_1', type='function', function=tool_call)],
+        )
+    else:
+        delta = ChoiceDelta(role='assistant', content=output)
+    if stream:
+        client = MockOpenAI.create_mock_stream([zai_chunk(delta, finish_reason='stop', model=model_name)])
+    else:
+        client = MockOpenAI.create_mock(
+            chat.ChatCompletion.model_construct(
+                id='123',
+                choices=[
+                    Choice.model_construct(
+                        finish_reason='stop',
+                        index=0,
+                        message=ChatCompletionMessage(role='assistant', content=delta.content),
+                    )
+                ],
+                created=1704067200,  # 2024-01-01
+                model=model_name,
+                object='chat.completion',
+            )
+        )
+    model = ZaiModel(model_name, provider=ZaiProvider(openai_client=client))
+    agent = Agent(model, output_type=type(output), tools=tools)
+
+    if stream:
+        async with agent.run_stream('What is the weather in Paris?', model_settings=settings) as result:
+            assert await result.get_output() == output
+    else:
+        assert (await agent.run('What is the weather in Paris?', model_settings=settings)).output == output
+
+    assert get_mock_chat_completion_kwargs(client)[-1].get('extra_body') == expected_extra_body
+
+
+@pytest.mark.parametrize(
+    'tools,output_type,prompt,expected_request_fields,expected_events',
+    [
+        pytest.param(
+            [weather],
+            str,
+            'Use the weather tool to look up the weather in Paris.',
+            snapshot(
+                [
+                    {'thinking': {'clear_thinking': False}, 'tool_stream': True},
+                    {'thinking': {'clear_thinking': False}, 'tool_stream': True},
+                ]
+            ),
+            snapshot(
+                [
+                    PartStartEvent(
+                        index=0, part=ThinkingPart(content='The', id='reasoning_content', provider_name='zai')
+                    ),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' user wants')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' me')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' to look')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' up the')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' weather in')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' Paris using')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' the weather')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' tool.')),
+                    PartEndEvent(
+                        index=0,
+                        part=ThinkingPart(
+                            content='The user wants me to look up the weather in Paris using the weather tool.',
+                            id='reasoning_content',
+                            provider_name='zai',
+                        ),
+                        next_part_kind='tool-call',
+                    ),
+                    PartStartEvent(
+                        index=1,
+                        part=ToolCallPart(tool_name='weather', args='{', tool_call_id='call_ba5762f87a9e4c01bea0e6e0'),
+                        previous_part_kind='thinking',
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta='"city": ', tool_call_id='call_ba5762f87a9e4c01bea0e6e0'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta='"Paris', tool_call_id='call_ba5762f87a9e4c01bea0e6e0'),
+                    ),
+                    PartDeltaEvent(
+                        index=1, delta=ToolCallPartDelta(args_delta='"}', tool_call_id='call_ba5762f87a9e4c01bea0e6e0')
+                    ),
+                    PartEndEvent(
+                        index=1,
+                        part=ToolCallPart(
+                            tool_name='weather',
+                            args='{"city": "Paris"}',
+                            tool_call_id='call_ba5762f87a9e4c01bea0e6e0',
+                        ),
+                    ),
+                    FunctionToolCallEvent(
+                        part=ToolCallPart(
+                            tool_name='weather',
+                            args='{"city": "Paris"}',
+                            tool_call_id='call_ba5762f87a9e4c01bea0e6e0',
+                        ),
+                        args_valid=True,
+                    ),
+                    FunctionToolResultEvent(
+                        part=ToolReturnPart(
+                            tool_name='weather',
+                            content='sunny',
+                            tool_call_id='call_ba5762f87a9e4c01bea0e6e0',
+                            timestamp=IsDatetime(),
+                        )
+                    ),
+                    PartStartEvent(
+                        index=0, part=ThinkingPart(content='The', id='reasoning_content', provider_name='zai')
+                    ),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' weather tool')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' returned "')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='sunny')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='" for')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' Paris')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='. Let')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' me relay')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' this information')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' to the')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' user.')),
+                    PartEndEvent(
+                        index=0,
+                        part=ThinkingPart(
+                            content='The weather tool returned "sunny" for Paris. Let me relay this information to the user.',
+                            id='reasoning_content',
+                            provider_name='zai',
+                        ),
+                        next_part_kind='text',
+                    ),
+                    PartStartEvent(index=1, part=TextPart(content='The'), previous_part_kind='thinking'),
+                    FinalResultEvent(tool_name=None, tool_call_id=None),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' weather in')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' Paris is')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' currently **')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta='sunny')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta='**!')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' ☀')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta='️ It')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' looks like')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' a great')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' day to')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' enjoy the')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' city.')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' Is')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' there anything')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' else you')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta="'d like")),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta=' to know')),
+                    PartDeltaEvent(index=1, delta=TextPartDelta(content_delta='?')),
+                    PartEndEvent(
+                        index=1,
+                        part=TextPart(
+                            content="The weather in Paris is currently **sunny**! ☀️ It looks like a great day to enjoy the city. Is there anything else you'd like to know?"
+                        ),
+                    ),
+                    AgentRunResultEvent(
+                        result=AgentRunResult(
+                            output="The weather in Paris is currently **sunny**! ☀️ It looks like a great day to enjoy the city. Is there anything else you'd like to know?"
+                        )
+                    ),
+                ]
+            ),
+            id='function-tool',
+        ),
+        pytest.param(
+            [],
+            Forecast,
+            'Describe the weather in Paris in one sentence.',
+            snapshot([{'thinking': {'clear_thinking': False}, 'tool_stream': True}]),
+            snapshot(
+                [
+                    PartStartEvent(
+                        index=0, part=ThinkingPart(content='The', id='reasoning_content', provider_name='zai')
+                    ),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' user is')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' asking me')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' to describe')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' the weather')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' in Paris')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' in one')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' sentence.')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' I have')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' a tool')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' called `')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='final_result')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='` that')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' takes a')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' "weather')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='" parameter')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='.')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' Let me')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' use it')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' to provide')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=' the response')),
+                    PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='.')),
+                    PartEndEvent(
+                        index=0,
+                        part=ThinkingPart(
+                            content='The user is asking me to describe the weather in Paris in one sentence. I have a tool called `final_result` that takes a "weather" parameter. Let me use it to provide the response.',
+                            id='reasoning_content',
+                            provider_name='zai',
+                        ),
+                        next_part_kind='tool-call',
+                    ),
+                    PartStartEvent(
+                        index=1,
+                        part=ToolCallPart(
+                            tool_name='final_result',
+                            args='{',
+                            tool_call_id='call_a18d05e208034712a1208b9f',
+                            tool_kind='output',
+                        ),
+                        previous_part_kind='thinking',
+                    ),
+                    FinalResultEvent(tool_name='final_result', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta='"weather": ', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta='"Paris', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=' typically', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(
+                            args_delta=' experiences a', tool_call_id='call_a18d05e208034712a1208b9f'
+                        ),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=' temperate', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=' climate', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=' with mild', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=' winters,', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(
+                            args_delta=' warm summers', tool_call_id='call_a18d05e208034712a1208b9f'
+                        ),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=', and', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=' moderate', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(
+                            args_delta=' rainfall throughout', tool_call_id='call_a18d05e208034712a1208b9f'
+                        ),
+                    ),
+                    PartDeltaEvent(
+                        index=1,
+                        delta=ToolCallPartDelta(args_delta=' the year', tool_call_id='call_a18d05e208034712a1208b9f'),
+                    ),
+                    PartDeltaEvent(
+                        index=1, delta=ToolCallPartDelta(args_delta='."', tool_call_id='call_a18d05e208034712a1208b9f')
+                    ),
+                    PartDeltaEvent(
+                        index=1, delta=ToolCallPartDelta(args_delta='}', tool_call_id='call_a18d05e208034712a1208b9f')
+                    ),
+                    PartEndEvent(
+                        index=1,
+                        part=ToolCallPart(
+                            tool_name='final_result',
+                            args='{"weather": "Paris typically experiences a temperate climate with mild winters, warm summers, and moderate rainfall throughout the year."}',
+                            tool_call_id='call_a18d05e208034712a1208b9f',
+                            tool_kind='output',
+                        ),
+                    ),
+                    OutputToolCallEvent(
+                        part=ToolCallPart(
+                            tool_name='final_result',
+                            args='{"weather": "Paris typically experiences a temperate climate with mild winters, warm summers, and moderate rainfall throughout the year."}',
+                            tool_call_id='call_a18d05e208034712a1208b9f',
+                            tool_kind='output',
+                        ),
+                        args_valid=True,
+                    ),
+                    OutputToolResultEvent(
+                        part=ToolReturnPart(
+                            tool_name='final_result',
+                            content='Final result processed.',
+                            tool_call_id='call_a18d05e208034712a1208b9f',
+                            tool_kind='output',
+                            timestamp=IsDatetime(),
+                        )
+                    ),
+                    AgentRunResultEvent(
+                        result=AgentRunResult(
+                            output=Forecast(
+                                weather='Paris typically experiences a temperate climate with mild winters, warm summers, and moderate rainfall throughout the year.'
+                            )
+                        )
+                    ),
+                ]
+            ),
+            id='output-tool',
+        ),
+    ],
+)
+async def test_zai_tool_stream_streams_tool_call_arguments(
+    allow_model_requests: None,
+    zai_api_key: str,
+    request_capture: RequestCapture,
+    tools: list[Callable[[str], str]],
+    output_type: type[str] | type[Forecast],
+    prompt: str,
+    expected_request_fields: list[dict[str, object]],
+    expected_events: list[AgentStreamEvent | AgentRunResultEvent[str | Forecast]],
+):
+    """With `tool_stream`, GLM-5.2 streams a tool call's arguments as several deltas, for function and output tools."""
+    provider = ZaiProvider(api_key=zai_api_key, http_client=request_capture.client)
+    agent = Agent(ZaiModel('glm-5.2', provider=provider), output_type=output_type, tools=tools)
+    async with agent.run_stream_events(prompt) as stream:
+        events = [event async for event in stream]
+
+    assert zai_request_fields(request_capture) == expected_request_fields
+    assert events == expected_events

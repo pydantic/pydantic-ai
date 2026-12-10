@@ -636,7 +636,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     lead the input when the chain starts or resends the history, and are left out while it continues: each response's
     history digest records them, so a request with different ones resends the history.
 
-    Set by `OpenAIProvider` for `gpt-6.2-sol` and `gpt-6.2-astra`, which put the top-level `instructions` after
+    Set by `OpenAIProvider` and `AzureProvider` for `gpt-6.2-sol` and `gpt-6.2-astra` (on Azure, matched against the
+    deployment name), which put the top-level `instructions` after
     `input` and bill them at the uncached rate on every request:
     https://developers.openai.com/api/docs/guides/prompt-caching#how-prefix-matching-works.
     """
@@ -839,6 +840,12 @@ def openai_model_profile(model_name: str) -> ModelProfile:
         profile['reinterprets_malformed_inputs'] = True
         profile['omits_handoff_evidence'] = True
         profile['ignores_stated_runtime_constraints'] = True
+        if model_name.startswith('gpt-6.1-sol'):
+            # With its native mid-conversation system role, GPT-6.1 Sol lost a request-scoped reminder once it called
+            # a tool. With sealed `<system>` blocks it kept it, and measured the same on every other cell (see
+            # `needs_sealed_system_blocks`).
+            profile['supports_inline_system_prompts'] = False
+            profile['needs_sealed_system_blocks'] = True
     return profile
 
 

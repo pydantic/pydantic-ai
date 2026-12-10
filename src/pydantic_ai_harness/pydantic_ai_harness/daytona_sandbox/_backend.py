@@ -759,7 +759,9 @@ class DaytonaSandboxBackend(
                 )
             if result.exit_code != 0:
                 raise WorkspaceError(f'Could not resolve {path!r}: {result.result}')
-            return result.result.strip()
+            # Only the line terminator `realpath` prints is dropped: other whitespace belongs to the name.
+            output = result.result
+            return output.removesuffix('\r\n') if output.endswith('\r\n') else output.removesuffix('\n')
 
     async def read_bytes(self, path: str) -> bytes:
         async with self._operation():

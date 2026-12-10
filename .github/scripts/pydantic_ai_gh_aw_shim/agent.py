@@ -190,7 +190,7 @@ def workflow_model(ctx: ModelResolutionContext[object], model_id: str) -> Model:
 
 # Workflows that get no shell. gh-aw rejects `tools: bash: []` for this engine and passes it no tool
 # allowlist, so this set is the only place the restriction exists. Each name is the source's `name:`.
-NO_SHELL_WORKFLOWS = frozenset({cli.ATTENTION_WORKFLOW, 'Pydantic AI Community Demand', 'Pydantic AI Feature Digest'})
+NO_SHELL_WORKFLOWS = frozenset({cli.ATTENTION_WORKFLOW})
 
 
 def build_agent() -> Agent[None, str]:
@@ -214,7 +214,6 @@ def build_agent() -> Agent[None, str]:
             # Inside `WorkflowPolicy`, whose run budget it reads through `wall_clock_caps`.
             cli.MarkTimedOutSpans(),
             cli.RecordRunTotals(),
-            cli.CIReviewToolPolicy(),
             cli.EndRunAfterReserveNoop(),
             cli.RecoverMCPToolErrors(),
             PrepareTools(cli.hold_time_reserve_for_safe_output),

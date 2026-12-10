@@ -57,6 +57,7 @@ from pydantic_ai.tools import (
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.toolsets.function import FunctionToolsetTool
+from pydantic_ai.usage import RunUsage
 
 from ._engine_support import revalidate_function_args
 from ._operation import ToolsetCallToolParams
@@ -383,7 +384,16 @@ async def run_args_validator(tool: ToolsetTool[AgentDepsT], args: dict[str, Any]
 
 
 @dataclass(kw_only=True)
-class _CarriesSideEffects:
+class _CarriesUsage:
+    # Set only by a tool call's child workflow, and left out of the payload otherwise, so other results record as
+    # they did before it existed.
+    usage_delta: Annotated[RunUsage | None, Field(exclude_if=lambda usage: usage is None)] = field(
+        default=None, compare=False
+    )
+
+
+@dataclass(kw_only=True)
+class _CarriesSideEffects(_CarriesUsage):
     side_effects: RecordedSideEffects = field(default=None, compare=False)
 
 
@@ -622,6 +632,25 @@ async def record_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
     return replace(result, side_effects=effects) if effects else result
 
 
+async def record_child_workflow_usage(ctx: RunContext[Any], coro: Awaitable[CallToolResult]) -> CallToolResult:
+    """Run a tool call in its child workflow, carrying what it adds to `ctx.usage` in its recorded result."""
+    # A custom run context may not carry `usage` across the boundary, and reading it would then raise.
+    usage: RunUsage | None = ctx.__dict__.get('usage')
+    if usage is None:
+        return await coro
+    usage_before = copy.copy(usage)
+    result = await coro
+    usage_delta = usage - usage_before
+    if usage_delta.has_values() or usage_delta.unmeasured_requests:
+        return replace(result, usage_delta=usage_delta)
+    return result
+
+
+def tool_call_usage_delta(result: CallToolResult) -> RunUsage | None:
+    """What a tool call's child workflow added to its usage, or `None` for a result that carries none."""
+    return result.usage_delta if isinstance(result, _CarriesUsage) else None
+
+
 def tool_call_side_effects(result: CallToolResult) -> UnitSideEffects | None:
     """What a tool call's recorded result carries, or `None` for a raw result an engine recorded before results were wrapped."""
     return result.side_effects if isinstance(result, _CarriesSideEffects) else None
@@ -725,13 +754,14 @@ class DispatchSnapshots:
     `__dataclass_fields__` alone, so those contexts add these fields to that set whenever the
     payload carried them. Otherwise each copy made inside a durable unit, such as a tool's
     `prepare` context, would lose them. The fields are `repr=False` because `RunContext.__repr__`
-    walks the same instance fields: without it, every reconstructed context would print all four snapshots.
+    walks the same instance fields: without it, every reconstructed context would print all the snapshots.
     """
 
     available_tool_names: set[str] = field(repr=False)
     active_capability_ids: set[str] = field(repr=False)
     _deferred_capability_ids: set[str] = field(repr=False)
     _tool_names_by_kind: dict[str, str] = field(repr=False)
+    _model_call_args: dict[str, Any] = field(repr=False)
 
 
 class CompactionRequestGuard(CompactionRequests):

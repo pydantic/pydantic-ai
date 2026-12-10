@@ -70,7 +70,7 @@ pip/uv-add pydantic-ai-slim[dbos]
 
 After that, run the following example code:
 
-```python {title="dbos_durability.py" test="skip"}
+```python {title="dbos_durability.py" test="skip - launches DBOS, whose process-wide instance would outlive the example"}
 from dbos import DBOS, DBOSConfig
 
 from pydantic_ai import Agent
@@ -125,7 +125,7 @@ For more information on how to use DBOS in Python applications, see their [Pytho
 
 Any agent can be wrapped in a [`DBOSAgent`][pydantic_ai.durable_exec.dbos.DBOSAgent] to get a durable agent variant that routes model requests and MCP communication through DBOS steps:
 
-```python {title="dbos_agent.py" test="skip"}
+```python {title="dbos_agent.py" test="skip - shows the deprecated DBOSAgent, whose warning fails the docs tests"}
 from pydantic_ai import Agent
 from pydantic_ai.durable_exec.dbos import DBOSAgent
 
@@ -192,7 +192,7 @@ A plain function tool runs as workflow code. Recovering a workflow runs its code
 
 Put the call in a `@DBOS.step`, so a recovered workflow replays its recorded result instead of calling again. A crash in the middle of the step, after the effect happened but before DBOS recorded the result, still runs the step again, so also pass the external system an idempotency key. Key it on `f'{DBOS.workflow_id}:{ctx.run_step}:{ctx.tool_call_id}'`:
 
-```python {title="dbos_side_effects.py" test="skip"}
+```python {title="dbos_side_effects.py"}
 import httpx
 from dbos import DBOS
 
@@ -235,7 +235,7 @@ To find out after a crash which tool calls completed and which may or may not ha
 
 A tool that [requires approval](../deferred-tools.md#human-in-the-loop-tool-approval) or is executed externally ends the run with [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] output. On DBOS, end the workflow there as well, and resume the conversation in a new workflow with the stored history and the [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults]. Nothing stays pending while a person decides, so you can deploy in between:
 
-```python {title="dbos_human_in_the_loop.py" test="skip"}
+```python {title="dbos_human_in_the_loop.py" test="skip - runs a DBOS workflow, which needs DBOS launched"}
 from dbos import DBOS
 
 from pydantic_ai import Agent, Conversation, DeferredToolRequests, DeferredToolResults
@@ -375,6 +375,24 @@ With [`count_tokens_before_request=True`](../agent.md#usage-limits), the token c
 
 When a provider pauses a model turn mid-flight (Anthropic `pause_turn`) or runs it as a server-side job that's polled until it's ready ([OpenAI background mode](../models/openai.md#background-mode)), each segment runs in a separate model request step, and the wait between polls is a durable `DBOS.sleep` step, so recovery skips completed waits. The suspended [`ModelResponse`][pydantic_ai.messages.ModelResponse] and background job ID are checkpointed between segments, while the final response is merged and usage is recorded once. A [`message_history`](../message-history.md) ending in a suspended response is passed to the first step. Size step timeouts for one provider round trip. If an error abandons a suspended job, its provider teardown runs in a dedicated cancellation step. [Batched requests](../batch.md#durable-execution) work the same way: submitting a request and each check on its batch are separate steps, with durable sleeps between checks.
 
+### Waiting for approvals and answers
+
+A [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) handler that takes a resume token, and Pydantic AI Harness's [`AskUser`](../harness/ask-user.md), get an answer on a deferred tool call without ending the run, through [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]. Under `DBOSDurability`, in workflow code, the workflow records the wait, so a person can take days and a recovered workflow keeps waiting without asking again. [The same agent on DBOS](../capabilities/handle-deferred-tool-calls.md#the-same-agent-on-dbos) shows an approval flow end to end.
+
+- **The token names the workflow**: it's `<workflow ID>:<event key>`, where the event key is a UUID a `{agent}__external_event.{name}` step draws for each wait (`{agent}` is the `DBOSDurability` name, and `{name}` the wait's: the `name` of `HandleDeferredToolCalls`, `'deferred_tool_calls'` by default, or `'ask_user_question'` for `AskUser`), so a token for an earlier wait never resolves a later one.
+- **The handler runs in a `{agent}__external_event.{name}.ask` step**, in the workflow's process, with the run's own [`RunContext`][pydantic_ai.tools.RunContext]. The step records its result, so a recovered workflow doesn't call it again, and an answer it returns in place is reused. It takes DBOS's default step options, so DBOS doesn't retry it when it fails, but a step that was running when the process died runs again on recovery: keep it quick and idempotent, for example by keying the message it sends on the token.
+- **The answer is a DBOS message**: [`resolve_external_event(token, payload)`][pydantic_ai.durable_exec.dbos.resolve_external_event] sends it to the workflow on a topic of the wait's own, and [`fail_external_event(token, reason)`][pydantic_ai.durable_exec.dbos.fail_external_event] ends the wait without an answer. Both use `DBOS.send_async` from a process that launched DBOS, or the `client=` you pass, a `DBOSClient` for the application's system database, from anywhere else. The message is in DBOS's portable JSON format, so the workflow reads it whatever serializer the sender has. The workflow receives it with `DBOS.recv_async`, which records it; the first message ends the wait, and DBOS doesn't store a later one for the same token. A message sent before the workflow starts waiting is kept until it does. When no workflow has the ID, sending raises DBOS's `DBOSNonExistentWorkflowError`.
+- **A `timeout` is the receive's timeout**: DBOS records when it expires as a `DBOS.sleep` step, so a recovered workflow keeps the original deadline. A message already sent when a recovered workflow reaches the receive still ends the wait, even if it arrived after the deadline while no process was running the workflow. When it expires, the wait raises [`ExternalEventError`][pydantic_ai.external_events.ExternalEventError], and `HandleDeferredToolCalls` denies the pending calls. Without a `timeout`, the receive waits a hundred years.
+- **A fork taken mid-wait waits on its own**: a workflow forked with `DBOS.fork_workflow` while a wait is pending replays the same event key, but under the fork's workflow ID, so an answer sent with the original token reaches only the original. To resolve the fork's wait, pass a token that names the fork, `<fork workflow ID>:<event key>`; otherwise it waits until its timeout, a hundred years when none is set.
+
+The event key is in the workflow's recorded steps and isn't a secret: anyone who can write to the system database can send the workflow a message and resolve its waits without going through your approval endpoint, so protect the system database as you would the workflows themselves, and authorize the approver in your endpoint.
+
+!!! warning "Compatibility impact: recorded wait steps"
+
+    A wait records four steps in the workflow (the key, the handler's answer, the receive and its timeout), or two when the handler answers in place, and their names include the wait's `name`. Changing a wait's `name`, or adding or removing a wait, changes the step sequence, so let in-flight workflows finish or deploy the change as a new DBOS application version. Recovering an older workflow with the new code can raise `DBOSUnexpectedStepError`.
+
+Waiting from inside a step, such as an MCP tool call, isn't possible: the wait has to be recorded by the workflow, so `wait_for_external_event` raises a `UserError` there.
+
 ### Delegating to Another Agent
 
 A tool that [delegates to another agent](../multi-agent-applications.md#agent-delegation) needs that agent to have its own `DBOSDurability` with a unique `name`: the nested agent's step and child workflow names are prefixed with it, and without the capability its model requests would run as unrecorded workflow code.
@@ -389,7 +407,7 @@ An async function tool can run as a DBOS [child workflow](https://docs.dbos.dev/
 
 Set the tool's `'dbos'` metadata to a dictionary whose only key is `'child_workflow'`, with a [`ChildWorkflowConfig`][pydantic_ai.durable_exec.dbos.ChildWorkflowConfig] value, directly or with [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata]:
 
-```python {title="dbos_child_workflow.py" test="skip"}
+```python {title="dbos_child_workflow.py"}
 from dbos import DBOS
 
 from pydantic_ai import Agent
@@ -425,7 +443,15 @@ Each `research` call starts a `lead__function_toolset__delegation.call_tool__chi
 
 The child workflow's ID is derived from the parent workflow ID, the run ID, the run step, the tool call ID, and how many times the call has run (a capability can run it again). Recovery matches each tool call to its own child, even when parallel tool calls start their children in a different order than before the crash. If you pass `run_id=`, give each run in a workflow a different ID, and the same ID when the workflow re-executes on recovery.
 
-Only the tool's result is recorded as the child's output. The child runs in the parent's process and gets the parent run's `deps` and `usage` objects, so changes the tool makes to them, including the usage a nested run given `usage=ctx.usage` adds, reach the parent only when the parent's own execution runs the child body. They're lost when recovery hands the parent the child's recorded result instead, and when it resumes an interrupted child, which DBOS reruns from its recorded inputs. So the same code accounts differently from one execution to the next, as a [step's mutations](temporal.md#agent-run-context-and-dependencies) do. A per-run budget the tool keeps in `deps`, like a cap on how often it runs, therefore becomes unreliable when the tool moves from the parent workflow, where function tools run by default, into a child workflow. Enforce it from the parent instead: in a tool hook like `before_tool_execute`, which runs in the parent workflow with its live `deps`, or with [usage limits](../agent.md#usage-limits) on the nested run, as the [Temporal example](temporal.md#child-workflows) shows. Carrying usage back across durable boundaries is discussed in [pydantic-ai#6886](https://github.com/pydantic/pydantic-ai/issues/6886), and what nested runs inherit from their parent in [pydantic-ai#13135](https://github.com/pydantic/pydantic-ai/issues/13135).
+The tool's result is recorded as the child's output, along with the usage the child added to `ctx.usage`, for example through a nested run given `usage=ctx.usage`. The child runs in the parent's process and gets the parent run's `deps` object, so changes the tool makes to it reach the parent only when the parent's own execution runs the child body. They're lost when recovery hands the parent the child's recorded result instead, and when it resumes an interrupted child, which DBOS reruns from its recorded inputs. A per-run budget the tool keeps in `deps`, like a cap on how often it runs, therefore becomes unreliable when the tool moves from the parent workflow, where function tools run by default, into a child workflow. Enforce it from the parent instead, in a tool hook like `before_tool_execute`, which runs in the parent workflow with its live `deps`. What nested runs inherit from their parent is discussed in [pydantic-ai#13135](https://github.com/pydantic/pydantic-ai/issues/13135).
+
+#### Usage and usage limits
+
+The usage a child records is added to the parent run's usage when its result arrives, on recovery too, including with a `ModelRetry` or another control-flow exception. The parent's [token and cost limits](../agent.md#usage-limits) are checked right then, its request limit before its next request, and its tool call limit before the next batch of tool calls the model requests.
+
+- The child gets a copy of the parent's usage as it was when the child started. Parallel children don't see each other's usage, so together they can exceed a limit before the parent raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded].
+- A child workflow that fails returns no usage.
+- A workflow started by an earlier version recovers as it did then: the child shares the parent's live usage, and its recorded result adds nothing. A `DBOS.patch_async()` marker tells the two apart, which a run on an agent with child workflows records as it starts.
 
 Child workflows are only supported for async tools in a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] with a unique `id`. Select the child workflow before the agent is constructed, in the tool's metadata or with a `SetToolMetadata` passed to the agent: that's when its toolset registers the child workflow, which DBOS must have before `DBOS.launch()` to recover it. A tool decorated with `@agent.tool` after construction raises a `UserError` inside a workflow, and a `SetToolMetadata` passed at run time, or a `prepare` function that adds the metadata, is only honored in toolsets that already register a child workflow: in any other toolset the tool runs in the parent workflow. DBOS hashes registered workflows into the [application version](https://docs.dbos.dev/python/tutorials/upgrading-workflows) it computes, so adding a child workflow, or renaming its toolset `id` or agent `name`, is a version change: let in-flight workflows finish or pin `application_version` before such deploys.
 
@@ -433,7 +459,7 @@ A child workflow inherits its parent's deadline. `ChildWorkflowConfig(workflow_t
 
 The child workflows Pydantic AI starts don't go through a queue. If a tool enqueues workflows itself and waits for them, don't enqueue them on a queue with a concurrency limit whose slots their waiting parents also hold: once parents fill every slot, no child can start, and the parents wait forever. Give the children a queue of their own, or start them directly. To give such a workflow a deterministic ID of your own, use [`SetWorkflowID`](https://docs.dbos.dev/python/reference/contexts#setworkflowid) with an ID built from the run, which stays the same when the parent is recovered:
 
-```python {title="dbos_enqueue_children.py" test="skip"}
+```python {title="dbos_enqueue_children.py" test="skip - launches DBOS without the DBOS(config=...) set up earlier on the page"}
 import asyncio
 
 from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
@@ -476,11 +502,11 @@ async def main():
 
 Every run of an agent records its model requests and tool calls as steps with the same names, and DBOS replays a recovered workflow's steps in the order they start, checking only their names. When one workflow runs the same agent more than once at the same time, like `asyncio.gather(agent.run(...), agent.run(...))` or parallel tool calls that each run the same nested agent, the runs can start their steps in a different order during recovery than they originally did. Recovery then hands each run the results the other one recorded, and the workflow carries on with them.
 
-A run holding a `Tool` instance that a `FunctionToolset` made sequential or deferred also patches its workflow when it starts. If another run in the workflow starts a step at that moment, the workflow lists those tools without `sequential` and `defer_loading`, as Pydantic AI did before applying them. If the patch was recorded, recovery can fail with `DBOSUnexpectedStepError` when another run starts a step while recovery checks for it.
+A run also patches its workflow when it starts if it holds a `Tool` instance that a `FunctionToolset` made sequential or deferred, or if its agent has [child workflow](#child-workflows) tools. If another run in the workflow starts a step at that moment, the workflow behaves as it did before that patch: it lists those instances' tools without `sequential` and `defer_loading`, or its child workflows share the parent's live usage and their recorded results [add nothing](#usage-and-usage-limits). If a patch was recorded, recovery can fail with `DBOSUnexpectedStepError` when another run starts a step while recovery checks for it.
 
 Give each concurrent run a workflow of its own, so its steps are recorded and replayed in a sequence of their own: call a `@DBOS.workflow` function that runs the agent once, or run a tool that runs a nested agent in a [child workflow](#child-workflows).
 
-```python {title="dbos_concurrent_runs.py" test="skip"}
+```python {title="dbos_concurrent_runs.py"}
 import asyncio
 
 from dbos import DBOS
@@ -515,6 +541,10 @@ It's equivalent to the behavior of [`with agent.parallel_tool_call_execution_mod
 
     For this pattern, set `parallel_execution_mode='sequential'` on [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability]. To run independent sequences concurrently, put each sequence in a separate [child workflow](https://docs.dbos.dev/python/tutorials/workflow-tutorial#running-async-steps-in-parallel).
 A run with a [workspace](../workspace.md) runs its tool calls sequentially, except for tools that run in a [child workflow](#child-workflows): their workspace calls are steps of their own child workflow, so they still run in parallel, while every other tool call runs alone. Tool hooks such as `before_tool_execute` still run in the parent workflow, so they shouldn't make workspace calls.
+
+Set `max_tool_concurrency` on [`Agent`][pydantic_ai.Agent] to bound parallel step fan-out within
+each run. This limit is independent of `parallel_execution_mode`; sequential mode remains a
+stricter limit of one.
 
 ### Toolsets at Runtime
 

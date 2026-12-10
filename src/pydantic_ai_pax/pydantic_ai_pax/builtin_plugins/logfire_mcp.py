@@ -100,6 +100,7 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
             handlers,
             default='status',
             usage=usage,
+            during_turn=True,
         )
         return (command, replace(command, name='logfire_mcp', description='The old name of /logfire.'))
 

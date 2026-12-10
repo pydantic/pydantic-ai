@@ -107,9 +107,26 @@ class Case:
     output: object
     capable_profile: ModelProfile | None = None
     model_settings: ModelSettings = field(default_factory=lambda: ModelSettings())
+    tools: Sequence[Callable[..., object]] = ()
+
+
+def capital(country: str) -> str:  # pragma: no cover
+    """A function tool that no request in these tests calls."""
+    return 'Paris'
 
 
 CASES = [
+    pytest.param(
+        Case(
+            feature='function_tools',
+            output_type=str,
+            incapable=lambda: incapable_function_model(ModelProfile(supports_tools=False)),
+            tools=[capital],
+            message='Tools are not supported by this model.',
+            output='Paris',
+        ),
+        id='function_tools',
+    ),
     pytest.param(
         Case(
             feature='native_output',
@@ -194,9 +211,11 @@ async def test_fallback_moves_past_a_model_that_cant_serve_the_request(case: Cas
     """Both fallbacks move on to the next model without sending the request to the one that can't serve it."""
     incapable = case.incapable()
     if chain == 'ModelFallback':
-        agent = Agent(incapable.model, output_type=case.output_type, capabilities=[ModelFallback(capable(case))])
+        agent = Agent(
+            incapable.model, output_type=case.output_type, tools=case.tools, capabilities=[ModelFallback(capable(case))]
+        )
     else:
-        agent = Agent(FallbackModel(incapable.model, capable(case)), output_type=case.output_type)
+        agent = Agent(FallbackModel(incapable.model, capable(case)), output_type=case.output_type, tools=case.tools)
 
     result = await agent.run('Where?', model_settings=case.model_settings)
 
@@ -215,7 +234,7 @@ async def test_fallback_moves_past_a_model_that_cant_serve_the_request(case: Cas
 async def test_without_a_fallback_the_error_is_raised(case: Case):
     """The error keeps the message it had as a plain `UserError`, and is also a model error naming the feature."""
     incapable = case.incapable()
-    agent = Agent(incapable.model, output_type=case.output_type)
+    agent = Agent(incapable.model, output_type=case.output_type, tools=case.tools)
 
     with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
         await agent.run('Where?', model_settings=case.model_settings)
@@ -233,9 +252,11 @@ async def test_without_a_fallback_the_error_is_raised(case: Case):
 async def test_a_chain_of_models_that_cant_serve_the_request_raises_their_errors(case: Case, chain: str):
     first, second = case.incapable(), case.incapable()
     if chain == 'ModelFallback':
-        agent = Agent(first.model, output_type=case.output_type, capabilities=[ModelFallback(second.model)])
+        agent = Agent(
+            first.model, output_type=case.output_type, tools=case.tools, capabilities=[ModelFallback(second.model)]
+        )
     else:
-        agent = Agent(FallbackModel(first.model, second.model), output_type=case.output_type)
+        agent = Agent(FallbackModel(first.model, second.model), output_type=case.output_type, tools=case.tools)
 
     with pytest.raises(FallbackExceptionGroup) as exc_info:
         await agent.run('Where?', model_settings=case.model_settings)

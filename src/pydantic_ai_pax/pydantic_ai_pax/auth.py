@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
+from typing import Self
 from urllib.parse import parse_qs, urlparse
 
 import anyio
@@ -272,6 +273,16 @@ class CodexCredentials(OpenAICodexCredentialSource):
         )
 
 
+class _SharedCodexModel(OpenAICodexModel):
+    """Never entered or closed by a turn: its provider is the process's, shared by every session and usage check."""
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
 class CodexAuth:
     """One session's Codex login command, over the native Codex provider cached per profile."""
 
@@ -431,7 +442,7 @@ class CodexAuth:
     def model(self, name: str, *, base_url: str | None = None) -> OpenAICodexModel:
         """Reuse each profile's core provider so it owns refresh and credential persistence."""
         ref = parse_model(name)
-        return OpenAICodexModel(ref.name, provider=self.account_provider(ref.account, base_url))
+        return _SharedCodexModel(ref.name, provider=self.account_provider(ref.account, base_url))
 
     def account_provider(self, account: str, base_url: str | None = None) -> OpenAICodexProvider:
         """The core provider for `openai-codex` or `openai-codex@PROFILE`, shared by models and usage checks.

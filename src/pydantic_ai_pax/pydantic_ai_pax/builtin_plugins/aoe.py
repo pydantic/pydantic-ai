@@ -2,9 +2,9 @@
 
 AoE launches Pax as a custom agent in a tmux session and reads a non-built-in agent's state from
 `/tmp/aoe-hooks-<euid>/<instance>/status`. This plugin writes that file the way AoE's own hooks do,
-publishes the conversation ID beside it, remembers which conversation the AoE session holds so a
-restarted pane picks it up again, and, when its `titles` setting is on, pushes the conversation
-title with `aoe session rename`.
+publishes the conversation ID and Pax's full idle check (`host.process_idle`) beside it, remembers which
+conversation the AoE session holds so a restarted pane picks it up again, and, when its `titles`
+setting is on, pushes the conversation title with `aoe session rename`.
 """
 
 import asyncio
@@ -53,6 +53,9 @@ _AGENT_SESSION = re.compile(r'aoe_(?!term_).*_([A-Za-z0-9_-]{1,8})')
 _PAX_COMMANDS = frozenset({'pax', 'pydantic-ai-pax', 'clai2', 'pydantic-clai2'})
 _RUNNING_REFRESH = 60.0
 """AoE ignores a `running` status older than 15 minutes, so a long run rewrites it well before that."""
+_IDLE_POLL = 1.0
+"""Commands, queued input, and background work send no event, so the full idle check is polled; this also
+wakes the `running` refresh."""
 _LOOKUP_ATTEMPTS = 20
 _LOOKUP_INTERVAL = 0.25
 """AoE sets the instance ID on the tmux session just after starting the pane, so allow it five seconds."""
@@ -309,6 +312,7 @@ def rename(aoe: str, profile: str, instance_id: str, title: str) -> bool | None:
 class _Published:
     status: AoeStatus | None = None
     status_at: float = -math.inf
+    idle: bool | None = None
     session_id: str | None = None
     title: str | None = None
 
@@ -374,18 +378,24 @@ class _Reporter:
         """Write whatever changed, one write at a time, until the plugin unloads."""
         while True:
             self.changed = anyio.Event()
-            for step in (self.publish_status, self.publish_session, self.publish_title):
+            for step in (self.publish_idle, self.publish_status, self.publish_session, self.publish_title):
                 try:
                     await step()
                 except Exception:
                     _LOGGER.debug('aoe: publishing failed', exc_info=True)
-            with anyio.move_on_after(_RUNNING_REFRESH if self.published.status == 'running' else math.inf):
+            with anyio.move_on_after(_IDLE_POLL):
                 await self.changed.wait()
 
     @property
     def instance(self) -> HookFiles:
         assert self.hooks is not None, 'only an attached reporter publishes'
         return self.hooks
+
+    async def publish_idle(self) -> None:
+        idle = self.host.process_idle
+        if idle != self.published.idle:
+            await run_sync(self.instance.write, 'idle', 'true' if idle else 'false')
+            self.published.idle = idle
 
     async def publish_status(self) -> None:
         published, status = self.published, self.status
@@ -433,10 +443,11 @@ class _Reporter:
                 except asyncio.CancelledError:
                     pass
             if self.hooks is not None:
-                try:
-                    await run_sync(self.hooks.remove, 'status')
-                except OSError:
-                    _LOGGER.debug('aoe: could not remove the status file', exc_info=True)
+                for name in ('status', 'idle'):
+                    try:
+                        await run_sync(self.hooks.remove, name)
+                    except OSError:
+                        _LOGGER.debug('aoe: could not remove %s', name, exc_info=True)
 
 
 @dataclass

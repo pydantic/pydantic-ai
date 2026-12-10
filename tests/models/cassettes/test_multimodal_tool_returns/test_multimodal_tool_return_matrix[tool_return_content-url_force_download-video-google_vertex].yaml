@@ -30,7 +30,7 @@ interactions:
             additionalProperties: false
             properties: {}
             type: object
-    uri: https://aiplatform.googleapis.com/v1beta1/projects/gen-lang-client-0498264908/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent
+    uri: https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent
   response:
     headers:
       alt-svc:
@@ -136,7 +136,7 @@ interactions:
             additionalProperties: false
             properties: {}
             type: object
-    uri: https://aiplatform.googleapis.com/v1beta1/projects/gen-lang-client-0498264908/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent
+    uri: https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent
   response:
     headers:
       alt-svc:
@@ -14132,7 +14132,7 @@ interactions:
             additionalProperties: false
             properties: {}
             type: object
-    uri: https://aiplatform.googleapis.com/v1beta1/projects/gen-lang-client-0498264908/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent
+    uri: https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent
   response:
     headers:
       alt-svc:

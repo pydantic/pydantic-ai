@@ -19,6 +19,7 @@ from pydantic_ai_harness.shell import Shell, ShellToolset
 from ._tool_calls import call_tool
 
 _ON_THE_WORKSPACE = r"set it on the workspace, e\.g\. `LocalWorkspace\('\./repo'\)`"
+_PASS_WORKING_DIR = rf"pass `working_dir='\./repo'`, or {_ON_THE_WORKSPACE}"
 
 
 def _coder(elsewhere: str, fake_cli: Path) -> AbstractCapability[None]:
@@ -46,21 +47,21 @@ def _repo_context(elsewhere: str, fake_cli: Path) -> AbstractCapability[None]:
     [
         (
             _coder,
-            r"`Coder\(workspace=\.\.\.\)` is deprecated and ignored: .* attach `LocalWorkspace\('elsewhere'\)`",
+            r"`Coder\(workspace=\.\.\.\)` is deprecated and ignored: .* pass `working_dir='elsewhere'`",
             'shell',
             {'command': 'ls marker.txt'},
             'marker.txt',
         ),
         (
             _file_system,
-            rf'`FileSystem\(cwd=\.\.\.\)` is deprecated and ignored: .*{_ON_THE_WORKSPACE}',
+            rf'`FileSystem\(cwd=\.\.\.\)` is deprecated and ignored: .*{_PASS_WORKING_DIR}',
             'read_file',
             {'path': 'marker.txt'},
             'in the working directory',
         ),
         (
             _shell,
-            rf'`Shell\(cwd=\.\.\.\)` is deprecated and ignored: .*{_ON_THE_WORKSPACE}',
+            rf'`Shell\(cwd=\.\.\.\)` is deprecated and ignored: .*{_PASS_WORKING_DIR}',
             'run_command',
             {'command': 'ls marker.txt'},
             'marker.txt',

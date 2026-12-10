@@ -182,10 +182,14 @@ class FakeWorkspace(WorkspaceBackend, SupportsCommands, SupportsFilesystem):
         return posixpath.normpath(path)
 
 
-class FilesystemOnlyWorkspaceBackend(WorkspaceBackend, SupportsFilesystem):
-    """Expose a fake backend's native filesystem without command execution."""
+class _FilesystemWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, Protocol):
+    pass
 
-    def __init__(self, inner: FakeWorkspace | ProviderBackend) -> None:
+
+class FilesystemOnlyWorkspaceBackend(WorkspaceBackend, SupportsFilesystem):
+    """Expose a backend's native filesystem without command execution or any optional method."""
+
+    def __init__(self, inner: _FilesystemWorkspaceBackend) -> None:
         self.inner = inner
 
     @property

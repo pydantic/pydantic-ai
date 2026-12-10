@@ -6,14 +6,17 @@ from ._warn import HarnessDeprecationWarning, MCPReadOnlyNoToolsWarning
 
 if TYPE_CHECKING:
     from .absurd import AbsurdDurability
+    from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
     from .announce_current_time import AnnounceCurrentTime
     from .announce_working_directory import AnnounceWorkingDirectory
     from .approval_reviewer import ApprovalReviewer
-    from .artifact_scanning import ArtifactScanner
+    from .artifact_scanning import DEFAULT_ARTIFACT_PATTERNS, ArtifactScanner
     from .ask_user import AskUser
+    from .aws_lambda import AWSLambdaDurability
     from .azure_durable_task import AzureDurableTaskDurability
     from .background_tools import BackgroundTools
+    from .bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
     from .boxd_sandbox import BoxdSandbox, BoxdSandboxBackend
     from .boxlite_sandbox import BoxLiteSandbox, BoxLiteSandboxBackend
     from .browser_use import BrowserUse
@@ -23,11 +26,13 @@ if TYPE_CHECKING:
     from .code_mode import CodeMode
     from .coder import BenchmarkInstructions, Coder
     from .compaction import (
+        DEFAULT_CONTEXT_WINDOW,
         ClampOversizedMessages,
         ClearToolResults,
         CompactOnRequest,
         DeduplicateFileReads,
         FallbackCompaction,
+        InContextCompaction,
         PruneToolResults,
         RelevanceCompaction,
         ReportContextUsage,
@@ -54,8 +59,11 @@ if TYPE_CHECKING:
     from .dynamic_workflow import DynamicWorkflow
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
     from .exa import ExaAgent, ExaSearch
-    from .file_system import READ_ONLY_TOOL_NAMES, FileSystem
+    from .file_system import FILE_SYSTEM_TOOL_NAMES, READ_ONLY_TOOL_NAMES, RIPGREP_TOOL_NAMES, FileSystem
+    from .firecrawl import FirecrawlSearch
+    from .github import GitHub
     from .goal import Goal, GoalVerifier
+    from .google_workspace import GoogleWorkspace
     from .grain import Grain
     from .guardrails import (
         GuardrailError,
@@ -68,26 +76,36 @@ if TYPE_CHECKING:
         OutputGuardrailFunc,
         StreamGuardrail,
         StreamGuardrailFunc,
+        StreamGuardrailPart,
+        ToolBlocked,
+        ToolCallInfo,
         ToolGuardrail,
+        ToolGuardrailFunc,
+        ToolResultGuardrailFunc,
+        ToolResultInfo,
     )
     from .ipython_code_mode import IPythonCodeMode
     from .keenable import KeenableSearch
     from .kubernetes_sandbox import KubernetesSandbox, KubernetesSandboxBackend
     from .label_cross_model_history import DEFAULT_CROSS_MODEL_NOTICE, LabelCrossModelHistory
+    from .linear import Linear
     from .localstack import LocalStack
     from .logfire import ManagedPrompt
+    from .logfire_mcp import LogfireMCP
     from .macroscope import Macroscope
     from .memory import Memory
     from .modal_sandbox import ModalSandbox, ModalSandboxBackend
     from .model_router import ModelChoice, ModelRouter
+    from .notion import Notion
     from .opensandbox_sandbox import OpenSandbox, OpenSandboxBackend
     from .ordinal import Ordinal
     from .peers import Peers
-    from .permissions import Permissions
+    from .permissions import DEFAULT_ASK_COMMANDS, Permissions
     from .pgtask import PGTaskDurability
     from .pixeltable import Pixeltable
-    from .plan_mode import DEFAULT_PLAN_MODE_INSTRUCTIONS, PlanMode
+    from .plan_mode import DEFAULT_PLAN_MODE_INSTRUCTIONS, PlanMode, PlanModeGuard
     from .planning import Planning
+    from .playwright import PlaywrightBrowser
     from .posthog import PostHog
     from .prefect import PrefectDurability
     from .prompt_injection_defender import PromptInjectionDefender
@@ -96,14 +114,21 @@ if TYPE_CHECKING:
     from .refine_output import DEFAULT_REFINE_OUTPUT_INSTRUCTIONS, RefineOutput
     from .render import RenderWorkflows
     from .render_sandbox import RenderSandbox, RenderSandboxBackend
+    from .repair_tool_arguments import RepairToolArguments
     from .repo_context import RepoContext
     from .report_remaining_budget import ReportRemainingBudget
     from .report_stale_files import ReportStaleFiles
     from .report_tool_errors import ReportToolErrors
-    from .require_verification import DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS, RequireVerification
+    from .require_verification import (
+        DEFAULT_EDIT_COMMANDS,
+        DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS,
+        DEFAULT_VERIFICATION_COMMANDS,
+        RequireVerification,
+    )
     from .researcher import DEFAULT_RESEARCHER_INSTRUCTIONS, Researcher
-    from .shell import LLM_API_KEY_ENV_PATTERNS, Shell
+    from .shell import LLM_API_KEY_ENV_PATTERNS, RUN_SCOPED_TOOL_NAMES, SHELL_TOOL_NAMES, Shell
     from .skills import Skills
+    from .slack import Slack
     from .smart_search import SmartSearch
     from .smol_sandbox import SmolSandbox, SmolSandboxBackend
     from .spend_limits import SpendLimits
@@ -111,7 +136,7 @@ if TYPE_CHECKING:
     from .ssh_workspace import SSHWorkspace, SSHWorkspaceBackend
     from .stackone import StackOne
     from .step_persistence import StepPersistence
-    from .sub_agents import SubAgent, SubAgents
+    from .sub_agents import DelegationReports, SubAgent, SubAgents
     from .system_reminders import SystemReminders
     from .temporal import TemporalDurability
     from .timers import Timers
@@ -127,14 +152,18 @@ if TYPE_CHECKING:
 
 __all__ = [
     'AbsurdDurability',
+    'AdaptiveReasoning',
     'Advisor',
     'AnnounceCurrentTime',
     'AnnounceWorkingDirectory',
     'ApprovalReviewer',
     'ArtifactScanner',
     'AskUser',
+    'AWSLambdaDurability',
     'AzureDurableTaskDurability',
     'BackgroundTools',
+    'BedrockAgentCoreSandbox',
+    'BedrockAgentCoreSandboxBackend',
     'BenchmarkInstructions',
     'BoxdSandbox',
     'BoxdSandboxBackend',
@@ -160,11 +189,19 @@ __all__ = [
     'DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS',
     'DEFAULT_RESEARCHER_INSTRUCTIONS',
     'DEFAULT_WRAP_UP_PROMPT',
+    'DEFAULT_ARTIFACT_PATTERNS',
+    'DEFAULT_ASK_COMMANDS',
+    'DEFAULT_CONTEXT_WINDOW',
+    'DEFAULT_EDIT_COMMANDS',
+    'DEFAULT_VERIFICATION_COMMANDS',
+    'RIPGREP_TOOL_NAMES',
+    'RUN_SCOPED_TOOL_NAMES',
     'DayAI',
     'DaytonaSandbox',
     'DaytonaSandboxBackend',
     'DBOSDurability',
     'DeduplicateFileReads',
+    'DelegationReports',
     'DenyUnanswered',
     'DetectLoops',
     'DockerContainer',
@@ -176,14 +213,19 @@ __all__ = [
     'ExaAgent',
     'ExaSearch',
     'FallbackCompaction',
+    'FILE_SYSTEM_TOOL_NAMES',
     'FileSystem',
+    'FirecrawlSearch',
+    'GitHub',
     'Goal',
     'GoalVerifier',
+    'GoogleWorkspace',
     'Grain',
     'GuardrailError',
     'GuardrailResult',
     'HarnessDeprecationWarning',
     'IPythonCodeMode',
+    'InContextCompaction',
     'InputBlocked',
     'InputGuardrail',
     'InputGuardrailFunc',
@@ -191,8 +233,10 @@ __all__ = [
     'KubernetesSandbox',
     'KubernetesSandboxBackend',
     'LabelCrossModelHistory',
+    'Linear',
     'LLM_API_KEY_ENV_PATTERNS',
     'LocalStack',
+    'LogfireMCP',
     'MCPReadOnlyNoToolsWarning',
     'Macroscope',
     'ManagedPrompt',
@@ -201,6 +245,7 @@ __all__ = [
     'ModalSandboxBackend',
     'ModelChoice',
     'ModelRouter',
+    'Notion',
     'OpenSandbox',
     'OpenSandboxBackend',
     'Ordinal',
@@ -212,7 +257,9 @@ __all__ = [
     'Permissions',
     'Pixeltable',
     'PlanMode',
+    'PlanModeGuard',
     'Planning',
+    'PlaywrightBrowser',
     'PostHog',
     'PrefectDurability',
     'PromptInjectionDefender',
@@ -225,6 +272,7 @@ __all__ = [
     'RenderSandbox',
     'RenderSandboxBackend',
     'RenderWorkflows',
+    'RepairToolArguments',
     'ReportContextUsage',
     'ReportRemainingBudget',
     'ReportStaleFiles',
@@ -233,9 +281,11 @@ __all__ = [
     'RequireVerification',
     'Researcher',
     'ResetCompaction',
+    'Slack',
     'Timers',
     'SSHWorkspace',
     'SSHWorkspaceBackend',
+    'SHELL_TOOL_NAMES',
     'Shell',
     'Skills',
     'SlidingWindowCompaction',
@@ -249,6 +299,7 @@ __all__ = [
     'StepPersistence',
     'StreamGuardrail',
     'StreamGuardrailFunc',
+    'StreamGuardrailPart',
     'SubAgent',
     'SubAgents',
     'SummarizingCompaction',
@@ -257,9 +308,14 @@ __all__ = [
     'TieredCompaction',
     'ToolBridge',
     'ToolBudgets',
+    'ToolBlocked',
+    'ToolCallInfo',
     'ToolCallJudge',
     'ToolGuardrail',
+    'ToolGuardrailFunc',
     'ToolOutputLimits',
+    'ToolResultGuardrailFunc',
+    'ToolResultInfo',
     'TrajectoryJudge',
     'WarnNearLimits',
     'WarnOnCacheBusts',
@@ -272,14 +328,18 @@ __all__ = [
 
 _LAZY_EXPORTS = {
     'AbsurdDurability': 'absurd',
+    'AdaptiveReasoning': 'adaptive_reasoning',
     'Advisor': 'advisor',
     'AnnounceCurrentTime': 'announce_current_time',
     'AnnounceWorkingDirectory': 'announce_working_directory',
     'ApprovalReviewer': 'approval_reviewer',
     'ArtifactScanner': 'artifact_scanning',
     'AskUser': 'ask_user',
+    'AWSLambdaDurability': 'aws_lambda',
     'AzureDurableTaskDurability': 'azure_durable_task',
     'BackgroundTools': 'background_tools',
+    'BedrockAgentCoreSandbox': 'bedrock_agentcore_sandbox',
+    'BedrockAgentCoreSandboxBackend': 'bedrock_agentcore_sandbox',
     'BenchmarkInstructions': 'coder',
     'BoxdSandbox': 'boxd_sandbox',
     'BoxdSandboxBackend': 'boxd_sandbox',
@@ -310,6 +370,14 @@ _LAZY_EXPORTS = {
     'DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS': 'require_verification',
     'DEFAULT_RESEARCHER_INSTRUCTIONS': 'researcher',
     'DEFAULT_WRAP_UP_PROMPT': 'wrap_up_at_limits',
+    'DEFAULT_ARTIFACT_PATTERNS': 'artifact_scanning',
+    'DEFAULT_ASK_COMMANDS': 'permissions',
+    'DEFAULT_CONTEXT_WINDOW': 'compaction',
+    'DEFAULT_EDIT_COMMANDS': 'require_verification',
+    'DEFAULT_VERIFICATION_COMMANDS': 'require_verification',
+    'RIPGREP_TOOL_NAMES': 'file_system',
+    'RUN_SCOPED_TOOL_NAMES': 'shell',
+    'DelegationReports': 'sub_agents',
     'DenyUnanswered': 'deny_unanswered',
     'DetectLoops': 'detect_loops',
     'DockerContainer': 'docker_container',
@@ -321,12 +389,17 @@ _LAZY_EXPORTS = {
     'ExaAgent': 'exa',
     'ExaSearch': 'exa',
     'FallbackCompaction': 'compaction',
+    'FILE_SYSTEM_TOOL_NAMES': 'file_system',
     'FileSystem': 'file_system',
+    'FirecrawlSearch': 'firecrawl',
+    'GitHub': 'github',
     'Goal': 'goal',
     'GoalVerifier': 'goal',
+    'GoogleWorkspace': 'google_workspace',
     'Grain': 'grain',
     'GuardrailError': 'guardrails',
     'GuardrailResult': 'guardrails',
+    'InContextCompaction': 'compaction',
     'InputBlocked': 'guardrails',
     'InputGuardrail': 'guardrails',
     'InputGuardrailFunc': 'guardrails',
@@ -335,8 +408,10 @@ _LAZY_EXPORTS = {
     'KubernetesSandbox': 'kubernetes_sandbox',
     'KubernetesSandboxBackend': 'kubernetes_sandbox',
     'LabelCrossModelHistory': 'label_cross_model_history',
+    'Linear': 'linear',
     'LLM_API_KEY_ENV_PATTERNS': 'shell',
     'LocalStack': 'localstack',
+    'LogfireMCP': 'logfire_mcp',
     'Macroscope': 'macroscope',
     'ManagedPrompt': 'logfire',
     'Memory': 'memory',
@@ -344,6 +419,7 @@ _LAZY_EXPORTS = {
     'ModalSandboxBackend': 'modal_sandbox',
     'ModelChoice': 'model_router',
     'ModelRouter': 'model_router',
+    'Notion': 'notion',
     'OpenSandbox': 'opensandbox_sandbox',
     'OpenSandboxBackend': 'opensandbox_sandbox',
     'Ordinal': 'ordinal',
@@ -355,7 +431,9 @@ _LAZY_EXPORTS = {
     'Permissions': 'permissions',
     'Pixeltable': 'pixeltable',
     'PlanMode': 'plan_mode',
+    'PlanModeGuard': 'plan_mode',
     'Planning': 'planning',
+    'PlaywrightBrowser': 'playwright',
     'PostHog': 'posthog',
     'PrefectDurability': 'prefect',
     'PromptInjectionDefender': 'prompt_injection_defender',
@@ -368,6 +446,7 @@ _LAZY_EXPORTS = {
     'RenderSandbox': 'render_sandbox',
     'RenderSandboxBackend': 'render_sandbox',
     'RenderWorkflows': 'render',
+    'RepairToolArguments': 'repair_tool_arguments',
     'RepoContext': 'repo_context',
     'ReportContextUsage': 'compaction',
     'ReportRemainingBudget': 'report_remaining_budget',
@@ -376,7 +455,9 @@ _LAZY_EXPORTS = {
     'RequireVerification': 'require_verification',
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
+    'Slack': 'slack',
     'Timers': 'timers',
+    'SHELL_TOOL_NAMES': 'shell',
     'Shell': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',
@@ -392,6 +473,7 @@ _LAZY_EXPORTS = {
     'StepPersistence': 'step_persistence',
     'StreamGuardrail': 'guardrails',
     'StreamGuardrailFunc': 'guardrails',
+    'StreamGuardrailPart': 'guardrails',
     'SubAgent': 'sub_agents',
     'SubAgents': 'sub_agents',
     'SummarizingCompaction': 'compaction',
@@ -400,9 +482,14 @@ _LAZY_EXPORTS = {
     'TieredCompaction': 'compaction',
     'ToolBridge': 'tool_bridge',
     'ToolBudgets': 'tool_budgets',
+    'ToolBlocked': 'guardrails',
+    'ToolCallInfo': 'guardrails',
     'ToolCallJudge': 'tool_call_judge',
     'ToolGuardrail': 'guardrails',
+    'ToolGuardrailFunc': 'guardrails',
     'ToolOutputLimits': 'tool_output_limits',
+    'ToolResultGuardrailFunc': 'guardrails',
+    'ToolResultInfo': 'guardrails',
     'TrajectoryJudge': 'trajectory_judge',
     'WarnNearLimits': 'compaction',
     'WarnOnCacheBusts': 'warn_on_cache_busts',

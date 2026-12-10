@@ -66,7 +66,7 @@ agent = Agent(model)
 
 To use a service account JSON file, explicitly create the provider and model:
 
-```python {title="google_model_service_account.py" test="skip"}
+```python {title="google_model_service_account.py" test="skip - reads a service account file"}
 from google.oauth2 import service_account
 
 from pydantic_ai import Agent
@@ -103,7 +103,7 @@ agent = Agent('google-cloud:{{ google:medium.name }}')
 
 Or you can explicitly create the provider and model:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -126,7 +126,7 @@ agent = Agent(model)
 
 You can specify the location and/or project when using Google Cloud:
 
-```python {title="google_model_location.py" test="skip"}
+```python {title="google_model_location.py"}
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -146,7 +146,7 @@ multi-regions rather than a single region. Model availability differs between si
 and `global`; see the
 [Vertex AI locations docs](https://cloud.google.com/vertex-ai/generative-ai/docs/learn/locations#available-regions).
 
-```python {title="google_model_multi_region.py" test="skip"}
+```python {title="google_model_multi_region.py"}
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -166,7 +166,7 @@ You can access models from the [Model Garden](https://cloud.google.com/model-gar
 - `publishers/{publisher}/models/{model_id}`
 - `projects/{project}/locations/{location}/publishers/{publisher}/models/{model_id}`
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider

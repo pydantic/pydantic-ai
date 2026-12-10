@@ -1,18 +1,22 @@
 """Open links in the user's browser without letting the opener print over the terminal UI."""
 
+import copy
 import subprocess
 import sys
 import webbrowser
+
+from pydantic_ai_pax.runtime.processes import program_executable
 
 
 def open_browser(url: str) -> bool:
     """Open `url` like `webbrowser.open`, but discard the output of a command-line opener.
 
-    `$BROWSER` and `xdg-open` run as plain commands that share Pax's terminal, so whatever they print
-    lands on top of the display: VS Code's remote `$BROWSER` helper, for one, is a Node script that prints
-    deprecation warnings. Those commands run here with their streams sent to `os.devnull`; every other
-    browser (macOS, Windows, and the GUI browsers `webbrowser` drives itself) opens through
-    `webbrowser.open` as before.
+    `$BROWSER` and `xdg-open` run as plain commands that share Pax's terminal, so whatever they print lands on
+    top of the display: VS Code's remote `$BROWSER` helper, for one, is a Node script that prints deprecation
+    warnings. Those commands run here with their streams sent to `os.devnull`; every other browser (macOS,
+    Windows's default, and the GUI browsers `webbrowser` drives itself) opens through `webbrowser.open` as
+    before. On Windows, a browser that `webbrowser` would start by bare name, such as `$BROWSER=microsoft-edge`,
+    gets its program from `PATH` instead.
 
     Returns whether the browser opened, as `webbrowser.open` does.
     """
@@ -20,6 +24,16 @@ def open_browser(url: str) -> bool:
         browser = webbrowser.get()
     except webbrowser.Error:
         return False
+    if isinstance(browser, webbrowser.UnixBrowser):
+        try:
+            program = program_executable(browser.name)
+            if program != browser.name:
+                resolved = copy.copy(browser)
+                resolved.name = program
+                # Not `webbrowser.open`, which goes on to other browsers by their bare names.
+                return resolved.open(url)
+        except OSError:
+            return False
     if not isinstance(browser, webbrowser.GenericBrowser):
         return webbrowser.open(url)
 
@@ -31,7 +45,7 @@ def open_browser(url: str) -> bool:
     background = isinstance(browser, webbrowser.BackgroundBrowser)
     try:
         process = subprocess.Popen(
-            [browser.name, *(arg.replace('%s', url) for arg in browser.args)],
+            [program_executable(browser.name), *(arg.replace('%s', url) for arg in browser.args)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

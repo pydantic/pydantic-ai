@@ -663,6 +663,9 @@ Live refuses a stated requirement it cannot meet rather than accepting and ignor
   `finish_reason='error'` and the error in `provider_details['error']`. The rejected content stays in
   the server's conversation, so every later response fails the same way:
   [seed a new session](history.md#seeding-a-session) with history that leaves it out.
+- The instruction line for [long-running tools](tools.md#long-running-tools) is a hint: in our testing
+  `gpt-realtime-2.1-mini` followed it, while `gpt-realtime-2.1` and `gpt-realtime-2` announced every tool call
+  either way.
 
 ## Gateway
 

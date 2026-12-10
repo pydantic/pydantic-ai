@@ -16,9 +16,10 @@ import pytest
 from pydantic import JsonValue
 
 from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.messages import ModelMessage, UserPromptPart
+from pydantic_ai.messages import ModelMessage, NativeToolCallPart, NativeToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import (
     AgentInfo,
+    BuiltinToolCallsReturns,
     DeltaThinkingCalls,
     DeltaThinkingPart,
     DeltaToolCall,
@@ -149,11 +150,15 @@ CELL = "await lookup(query='y')\nawait shell(command='echo sub')\n"
 
 async def turns(
     messages: list[ModelMessage], info: AgentInfo
-) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls]:
+) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls | BuiltinToolCallsReturns]:
     last = messages[-1].parts[-1]
     if isinstance(last, UserPromptPart) and last.content == TOOLS:
         yield {0: DeltaThinkingPart(content='Planning')}
         yield {0: DeltaThinkingPart(content=' the edits.')}
+        yield {
+            10: NativeToolCallPart('web_search', {'query': 'x'}, 'search', provider_name='test'),
+            11: NativeToolReturnPart('web_search', [{'url': 'https://example.com/'}], 'search', provider_name='test'),
+        }
         yield 'Looking '
         yield 'around.'
         calls: list[tuple[str, JsonValue]] = [
@@ -280,6 +285,7 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
     )
     live = live_transcript(messages)
     reload = snapshot.items
+    assert any(isinstance(entry, Item) and entry.name == 'web_search (test)' for entry in reload)
     missing_kinds = set(get_args(ItemKind)) - {entry.kind for entry in reload if isinstance(entry, Item)}
     assert not missing_kinds, f'the reload shows no {sorted(missing_kinds)} item: make `turns` produce one'
     [entry_types] = get_args(get_type_hints(history_entries)['return'])

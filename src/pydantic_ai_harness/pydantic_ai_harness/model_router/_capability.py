@@ -28,6 +28,7 @@ from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import ModelSelectionContext
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._models import host_instrumentation
 from pydantic_ai_harness._usage import reserved_usage_limits
 
 _SPAN_NAME = 'model_router.select'
@@ -258,10 +259,7 @@ def _instrumentation(ctx: RunContext[AgentDepsT]) -> list[AbstractCapability[Non
     """
     if isinstance(ctx, DurableRunContext):
         return []
-    for capability in (ctx.capabilities or {}).values():
-        if isinstance(capability, Instrumentation):
-            return [Instrumentation(settings=capability.settings)]
-    return [Instrumentation(settings=_uninstrumented())]
+    return [Instrumentation(settings=host_instrumentation(ctx) or _uninstrumented())]
 
 
 @cache

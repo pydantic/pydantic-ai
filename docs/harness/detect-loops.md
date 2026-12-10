@@ -184,7 +184,7 @@ Your last 3 calls to `read_file` used the same arguments and returned the same r
 
 The text names tools using only letters, digits, and `_`; any other character becomes `_`. The part's `pattern` and `tool_names` fields hold the pattern and the real names, and never reach the model. Find nudges in history by their type, not by their text:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: messages is a run's message history" lint="skip"}
 from pydantic_ai_harness.detect_loops import LoopNudgePart
 
 nudges = [part for message in messages for part in message.parts if isinstance(part, LoopNudgePart)]

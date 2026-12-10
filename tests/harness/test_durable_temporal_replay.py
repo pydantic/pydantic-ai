@@ -3,7 +3,7 @@
 Temporal runs a function tool in an activity named after its toolset's `id`, so the tool's I/O is recorded by
 construction, and what can go wrong is around it: workflow code (hooks, instructions, workflow-side tools) that
 doesn't replay the way it ran. A capability that declares `durable_unsupported_reason` for Temporal is verified
-to raise `UserError` at construction and checked against `DURABLE_TEMPORAL.exempt` via `assert_holds`. Each case in
+to raise `UserError` at construction, which its `refused` cell in `ENGINE_SUPPORT` must name. Each case in
 `tests/capability_cases.py` and `tests/harness/capability_cases.py` with `calls` makes them in a workflow, one per
 response. A `Replayer` must replay the recorded history equal, without a request, and the activities the run
 scheduled must be the ones the case's `durable_steps.temporal` lists. `tests/harness/test_durable_tool_io.py` runs
@@ -30,7 +30,7 @@ from tests.temporal_utils import temporal_dev_server_cache_dir
 
 from ..append_only import skip_unless_installed
 from ..capability_cases import DURABLE_TEMPORAL
-from ._contracts import CASES, assert_holds, contract_cases
+from ._contracts import CASES, assert_cell_holds, contract_cases
 from ._durable_cases import build_case, counting_requests, installed, journal_breaks
 
 pytest.importorskip('temporalio')
@@ -55,7 +55,7 @@ from ._temporal_cases import (
 pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
 
 _BUILD_ERRORS: dict[str, str] = {}
-"""Verified durable-unsupported refusals recorded per case so `assert_holds` checks `DURABLE_TEMPORAL.exempt`."""
+"""The refusal each case's agent raised when it was built, which the case's `refused` cell must name."""
 
 
 @dataclass
@@ -91,6 +91,16 @@ async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_T
     _BUILD_ERRORS.clear()
 
 
+def _causes(error: BaseException) -> str:
+    """The messages of `error`'s cause chain: the workflow's failure wraps the activity's, which wraps the error."""
+    messages: list[str] = []
+    cause: BaseException | None = error.__cause__ or getattr(error, 'cause', None)
+    while cause is not None:
+        messages.append(f'{type(cause).__name__}: {cause}')
+        cause = cause.__cause__ or getattr(cause, 'cause', None)
+    return ' <- '.join(messages)
+
+
 async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], Counter[str]]) -> list[str]:
     """How the case of `name` breaks `DURABLE_TEMPORAL`."""
     if name in _BUILD_ERRORS:
@@ -107,7 +117,7 @@ async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], C
             execution_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
         )
     except WorkflowFailureError as error:
-        return [f'the workflow fails: {error.cause!r}']
+        return [f'the workflow fails: {_causes(error)}']
     assert output == 'done'
     history = await temporal.client.get_workflow_handle(workflow_id).fetch_history()
 
@@ -143,4 +153,4 @@ async def test_a_case_replays_equal_under_temporal(
 ) -> None:
     skip_unless_installed(name, CASES[name].requires)
     count_requests = counting_requests(monkeypatch, tmp_path)
-    assert_holds(DURABLE_TEMPORAL, name, await _breaks(name, temporal, count_requests))
+    assert_cell_holds('temporal', DURABLE_TEMPORAL, name, await _breaks(name, temporal, count_requests))

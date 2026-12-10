@@ -12,7 +12,7 @@ from opentelemetry.trace import NoOpTracer
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models import AbstractModel, Model
+from pydantic_ai.models import AbstractModel, KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness._durable import in_durable_context
@@ -31,6 +31,7 @@ from pydantic_ai_harness.compaction._shared import (
     estimate_token_count,
     record_compaction_reclaim,
     resolve_token_trigger,
+    strategy_id,
     validate_token_trigger,
 )
 from pydantic_ai_harness.compaction._summarizing_compaction import SummarizingCompaction
@@ -60,6 +61,8 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
     fails. Entries must derive from `Exception`, so cancellation and other `BaseException`
     subclasses are never caught.
     """
+
+    strategy_id = 'fallback'
 
     fallback_chain: Sequence[CompactionStrategy[AgentDepsT]]
     fallback_on: tuple[type[Exception], ...] = (ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior)
@@ -131,7 +134,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         self,
         messages: list[ModelMessage],
         *,
-        model: Model | str,
+        model: Model | KnownModelName | str,
         conversation_id: str | None,
         tracer: Tracer | None = None,
     ) -> list[ModelMessage] | None:
@@ -161,11 +164,13 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
 
         return await compact_with_span(
             ctx,
-            strategy='FallbackCompaction',
+            strategy=self.strategy_id,
             messages=messages,
             compact=applied,
             tokenizer=self.tokenizer,
             background=outcome,
+            # Outside a run, like `compact_now`: there is no event stream to dispatch on.
+            reason=None,
         )
 
     async def discard_background_compaction(self, conversation_id: str | None) -> None:
@@ -205,7 +210,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
                     return await strategy.compact(list(messages), ctx)
                 compacted = await compact_if_smaller(
                     ctx,
-                    strategy='SummarizingCompaction',
+                    strategy=strategy_id(strategy),
                     messages=messages,
                     compact=partial(strategy.compact, list(messages), ctx),
                     tokenizer=self.tokenizer,
@@ -243,7 +248,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         )
         compacted = await compact_with_span(
             request_ctx,
-            strategy='FallbackCompaction',
+            strategy=self.strategy_id,
             messages=messages,
             compact=lambda: self._compact_pinned(messages, request_ctx, held),
             tokenizer=self.tokenizer,

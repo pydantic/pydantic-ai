@@ -194,6 +194,7 @@ def sign_in_command(name: str, method: SignInMethod) -> Command:
         f'Sign in to {method.service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
         sign_in_subcommands(method),
         default='status',
+        during_turn=True,
     )
 
 

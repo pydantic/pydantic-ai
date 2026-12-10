@@ -1,5 +1,0 @@
-{
-  "against": "v2.79.0",
-  "reason": "Pax 0.x: adds the built-in `cdp_browser` plugin, enabled by default. It uses `defer_loading=True`, so no browser starts until the model loads it and calls `browser_cdp`, which is held for approval outside `full` mode and while plan mode is on; `/plugins disable cdp_browser` opts out. Every other declaration is unchanged.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15748"
-}

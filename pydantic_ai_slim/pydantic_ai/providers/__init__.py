@@ -418,6 +418,7 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .ollama import OllamaProvider
 
             return OllamaProvider
+        # TODO(v3): remove `GitHubProvider`
         case 'github':
             from .github import GitHubProvider  # pyright: ignore[reportDeprecated]
 

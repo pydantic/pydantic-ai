@@ -54,7 +54,7 @@ async def conversation_switched(service: 'WebService', event: ConversationChange
     """Have a workspace name the conversation its session switched to with `/new` or `/resume`, in its checkout.
 
     Call it before the page and the orchestrator hear of the switch. A session that left the checkout, with
-    `/workspace` or a `/resume` of a session from another folder, is no longer the workspace's.
+    `/cd` or a `/resume` of a session from another folder, is no longer the workspace's.
     """
     workspaces = configured(service.host.plugins)
     switched = [

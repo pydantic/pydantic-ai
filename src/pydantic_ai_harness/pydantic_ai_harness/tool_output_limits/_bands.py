@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 from pydantic_ai_harness.tool_output_limits._payload import TruncationStrategy
 
 if TYPE_CHECKING:
-    from pydantic_ai.models import Model
+    from pydantic_ai.models import KnownModelName, Model
 
 _DEFAULT_TRUNCATE_CHARS = 4_000
 _DEFAULT_PREVIEW_CHARS = 1_000
@@ -85,7 +85,7 @@ class Summarize:
     failed call.
     """
 
-    model: str | Model | None = None
+    model: Model | KnownModelName | str | None = None
     summarize: SummarizeFunc | None = None
     then: Action | None = None
 

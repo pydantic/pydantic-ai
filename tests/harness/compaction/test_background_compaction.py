@@ -241,7 +241,7 @@ async def test_held_summary_swaps_in_and_keeps_what_came_after_verbatim() -> Non
     assert second.usage.requests == 1
     [background] = named(spans, 'background_compaction')
     assert dict(background.attributes or {}) == {
-        'compaction.strategy': 'SummarizingCompaction',
+        'compaction.strategy': 'summarizing',
         'compaction.messages_before': 3,
     }
     [compacted] = named(spans, 'compact_messages')

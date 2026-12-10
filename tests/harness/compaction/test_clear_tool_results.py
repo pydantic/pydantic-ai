@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 from inline_snapshot import snapshot
+from pydantic_core import to_jsonable_python
 
 from pydantic_ai import Agent, ToolOutput, ToolReturn
 from pydantic_ai.agent.spec import AgentSpec
@@ -23,10 +26,16 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness import CodeMode
 from pydantic_ai_harness.compaction import ClearToolResults, DeduplicateFileReads, pin
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 CLEARED = '[tool result cleared]'
+_BLOBS_CODE = 'total = 0\nfor i in range(2):\n    total += len(await read_blob(i=i))\nprint(total)'
+
+
+def _call_id_placeholder(part: ToolReturnPart) -> str:
+    return f'[{part.tool_call_id}]'
 
 
 def _first_line(part: ToolReturnPart) -> str:
@@ -578,3 +587,76 @@ class TestClearToolResultsTargeting:
         ]['properties']
         assert params['placeholder'] == snapshot({'title': 'Placeholder', 'type': 'string'})
         assert {'tools', 'keep_turns', 'keep_pairs', 'exclude_tools'} <= set(params)
+
+
+@pytest.mark.parametrize('placeholder', [CLEARED, _call_id_placeholder])
+async def test_clearing_again_clears_nested_returns_an_older_clear_left(
+    placeholder: str | Callable[[ToolReturnPart], str],
+):
+    """A `run_code` result cleared before #16758 keeps its outer content, but its nested returns get cleared."""
+    marks = {'pydantic-ai-harness.compaction.cleared-tool-result.v1': True}
+    if not isinstance(placeholder, str):
+        marks['pydantic-ai-harness.compaction.cleared-by-placeholder-function.v1'] = True
+    nested = ToolReturnPart('read_blob', 'A' * 2_000, tool_call_id='n')
+    content = '[legacy]' if callable(placeholder) else placeholder
+    metadata = {'code_mode': True, 'tool_returns': {'n': nested}, **marks}
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Run it')]),
+        ModelResponse(parts=[ToolCallPart('run_code', {'code': 'x'}, tool_call_id='rc')]),
+        ModelRequest(parts=[ToolReturnPart('run_code', content, tool_call_id='rc', metadata=metadata)]),
+        ModelResponse(parts=[TextPart('Done')]),
+        ModelRequest(parts=[UserPromptPart('Again')]),
+    ]
+    clear = ClearToolResults[None](max_messages=1, keep_pairs=0, placeholder=placeholder)
+    result = await Agent(
+        FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])), deps_type=type(None), capabilities=[clear]
+    ).run(message_history=history)
+
+    cleared = _returns(result.all_messages())['rc']
+    assert cleared.content == content
+    assert cleared.metadata['tool_returns']['n'].content == '[cleared with the enclosing result]'
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize(
+    ('code', 'placeholder', 'expected'),
+    [
+        pytest.param(_BLOBS_CODE, CLEARED, CLEARED, id='string'),
+        pytest.param(_BLOBS_CODE, _call_id_placeholder, '[rc]', id='function'),
+        # Code returning the placeholder itself doesn't count as an earlier clear.
+        pytest.param(
+            f'await read_blob(i=0)\nawait read_blob(i=1)\n{CLEARED!r}', CLEARED, CLEARED, id='placeholder-output'
+        ),
+    ],
+)
+async def test_clearing_a_run_code_result_clears_its_nested_returns(
+    code: str, placeholder: str | Callable[[ToolReturnPart], str], expected: str
+):
+    """`CodeMode` keeps each nested call's full result in `metadata['tool_returns']`, unseen by the model (#16758)."""
+    responses = [
+        ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='rc')]),
+        ModelResponse(parts=[TextPart('done')]),
+        ModelResponse(parts=[TextPart('again')]),
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return responses.pop(0)
+
+    def read_blob(i: int) -> str:
+        """Return a large blob."""
+        return 'A' * 2_000
+
+    def agent(*capabilities: ClearToolResults[None]) -> Agent[None, str]:
+        return Agent(
+            FunctionModel(respond), deps_type=type(None), tools=[read_blob], capabilities=[CodeMode(), *capabilities]
+        )
+
+    history = (await agent().run('Read the blobs')).all_messages()
+    clear = ClearToolResults[None](max_messages=1, keep_pairs=0, placeholder=placeholder)
+    result = await agent(clear).run('Again', message_history=history)
+
+    cleared = _returns(result.all_messages())['rc']
+    assert cleared.content == expected
+    assert cleared.metadata['pydantic-ai-harness.compaction.cleared-tool-result.v1'] is True
+    nested = to_jsonable_python(cleared.metadata['tool_returns'])
+    assert [value['content'] for value in nested.values()] == ['[cleared with the enclosing result]'] * 2

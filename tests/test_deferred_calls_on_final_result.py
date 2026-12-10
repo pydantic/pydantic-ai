@@ -107,7 +107,7 @@ async def test_call_deferred_while_running_gets_a_result_when_the_run_ends_on_ou
     output, messages, events = await run_agent(deferring_agent(end_strategy, deferral), route)
 
     assert output == Summary(text='done')
-    assert delete_file_results(messages) == [(DEFERRED_RESULT, 'success')]
+    assert delete_file_results(messages) == [(DEFERRED_RESULT, 'skipped')]
     if route == 'run_stream_events':
         call_events = [
             e for e in events if isinstance(e, FunctionToolCallEvent) and e.part.tool_call_id == 'call_delete'
@@ -116,7 +116,7 @@ async def test_call_deferred_while_running_gets_a_result_when_the_run_ends_on_ou
             e for e in events if isinstance(e, FunctionToolResultEvent) and e.tool_call_id == 'call_delete'
         ]
         assert len(call_events) == 1
-        assert [(e.part.content, e.part.outcome) for e in result_events] == [(DEFERRED_RESULT, 'success')]
+        assert [(e.part.content, e.part.outcome) for e in result_events] == [(DEFERRED_RESULT, 'skipped')]
 
 
 # `run_stream()` raises `UserError` for a call deferred by its tool's kind next to an output it committed, which is
@@ -130,7 +130,7 @@ async def test_call_deferred_by_its_tool_kind_is_not_executed_when_the_run_ends_
     output, messages, _ = await run_agent(deferring_agent(end_strategy, 'requires_approval'), route)
 
     assert output == Summary(text='done')
-    assert delete_file_results(messages) == [(SKIPPED_RESULT, 'success')]
+    assert delete_file_results(messages) == [(SKIPPED_RESULT, 'skipped')]
 
 
 async def test_calls_deferred_while_running_get_results_in_the_response_order():
@@ -166,7 +166,7 @@ async def test_calls_deferred_while_running_get_results_in_the_response_order():
         if isinstance(part, ToolReturnPart)
     ] == [
         ('call_output', 'Final result processed.', 'success', None),
-        ('call_export', DEFERRED_RESULT, 'success', None),
+        ('call_export', DEFERRED_RESULT, 'skipped', None),
         # The result keeps its call's `ui_visibility`, as every return built from a call does.
-        ('call_delete', DEFERRED_RESULT, 'success', 'private'),
+        ('call_delete', DEFERRED_RESULT, 'skipped', 'private'),
     ]

@@ -38,6 +38,7 @@ from pydantic_ai.messages import (
 )
 
 from ._special_tokens import StreamRestorer
+from ._text_tag_scanner import Segment, TagBody, TagEnd, TagSpec, TagStart, Text, TextTagScanner
 from ._utils import generate_tool_call_id as _generate_tool_call_id
 
 if TYPE_CHECKING:
@@ -116,6 +117,22 @@ PartT = TypeVar('PartT', bound=ManagedPart)
 
 
 @dataclass
+class _EmbeddedThinkingState:
+    """What the manager keeps for a vendor ID whose text is scanned for thinking tags."""
+
+    scanner: TextTagScanner
+    part_index: int | None = None
+    """The `ThinkingPart` being streamed from between the thinking tags, if one is open."""
+    provider_name: str | None = None
+    ignore_leading_whitespace: bool = False
+    id: str | None = None
+    provider_details: dict[str, Any] | None = None
+    citations: list[Citation] | None = None
+    """The settings of the latest delta, for the text released without one. The citations are only kept until
+    some text carries them."""
+
+
+@dataclass
 class ModelResponsePartsManager:
     """Manages a sequence of parts that make up a model's streamed response.
 
@@ -147,6 +164,17 @@ class ModelResponsePartsManager:
         default_factory=dict[str, ToolUIVisibility], init=False, repr=False
     )
     """Cached `ui_visibility_stamps(model_request_parameters)`, built at construction time."""
+
+    _embedded_thinking: dict[VendorId | None, _EmbeddedThinkingState] = field(
+        default_factory=dict[VendorId | None, _EmbeddedThinkingState], init=False, repr=False, compare=False
+    )
+    """The thinking-tag scanners of the vendor IDs that have text with `thinking_tags`, which hold back text that may
+    be the start of a tag."""
+    _holding_thinking: dict[VendorId | None, _EmbeddedThinkingState] = field(
+        default_factory=dict[VendorId | None, _EmbeddedThinkingState], init=False, repr=False, compare=False
+    )
+    """The entries of `_embedded_thinking` whose scanner holds text back, so releasing it on every delta doesn't
+    walk the scanners of all the response's text parts."""
 
     def __post_init__(self) -> None:
         self._tool_kind_by_name = tool_part_kinds(self.model_request_parameters)
@@ -259,47 +287,172 @@ class ModelResponsePartsManager:
             provider_name: An optional provider name for the text part.
             provider_details: An optional dictionary of provider-specific details for the text part.
             citations: Citations to attach to the text part.
-            thinking_tags: If provided, will handle content between the thinking tags as thinking parts.
+            thinking_tags: If provided, will handle content between the thinking tags as thinking parts. The tags
+                are only recognized at the start of a text part (after any whitespace), as `<think>` further into the
+                text may be an example in code. They are found however the stream is chunked, so when split across deltas
+                the text that may be the start of a tag is held back until the next delta (or `flush_text_tags`).
             ignore_leading_whitespace: If True, will ignore leading whitespace in the content.
 
         Yields:
-            A `PartStartEvent` if a new part was created, or a `PartDeltaEvent` if an existing part was updated.
-            Yields nothing if no event should be emitted (e.g., the first text part was all whitespace).
+            The events for the text, and for each thinking part it contains: usually a `PartStartEvent` if a new part
+            was created or a `PartDeltaEvent` if an existing part was updated, but none if no event should be emitted
+            (e.g., the first text part was all whitespace, or the text is held back).
 
         Raises:
             UnexpectedModelBehavior: If attempting to apply text content to a part that is not a TextPart.
         """
-        existing_text_part_and_index: tuple[TextPart, int] | None = None
+        # Text held back for another vendor ID came first, so it's released before this delta's text is added.
+        yield from self.release_held_text(keep=(vendor_part_id,))
+        if thinking_tags is None:
+            yield from self._handle_plain_text_delta(
+                vendor_part_id, content, id, provider_name, provider_details, citations, ignore_leading_whitespace
+            )
+            return
 
+        state = self._embedded_thinking.get(vendor_part_id)
+        if state is None:
+            state = self._embedded_thinking[vendor_part_id] = _EmbeddedThinkingState(
+                TextTagScanner([TagSpec.literal(*thinking_tags, start_only=True)])
+            )
+        elif (
+            state.scanner.streaming_spec is None
+            and not state.scanner.holding
+            and self._existing_text_part(vendor_part_id) is None
+        ):
+            # This text starts a new part (say after a tool call), where the thinking tags are recognized again.
+            # Nothing is held back or open, so flushing only resets the scanner to the start of the text.
+            state.scanner.flush()
+        state.provider_name = provider_name
+        state.ignore_leading_whitespace = ignore_leading_whitespace
+        state.id = id
+        state.provider_details = provider_details
+        segments: list[Segment] = state.scanner.feed(content)
+        if state.scanner.holding:
+            self._holding_thinking[vendor_part_id] = state
+        else:
+            self._holding_thinking.pop(vendor_part_id, None)
+        if not content and (state.scanner.streaming_spec is not None or not state.scanner.holding):
+            # A delta without text still carries metadata, which goes to the part the text would have been part of.
+            segments = [TagBody(spec, '') if (spec := state.scanner.streaming_spec) else Text('')]
+        # The citations are for the text of this delta, wherever it ends up: released now or held back.
+        state.citations = None if any(isinstance(segment, Text) for segment in segments) else citations
+        yield from self._handle_embedded_thinking_segments(
+            vendor_part_id,
+            state,
+            segments,
+            id=id,
+            provider_name=provider_name,
+            provider_details=provider_details,
+            citations=citations,
+        )
+
+    def flush_text_tags(self) -> Iterator[ModelResponseStreamEvent]:
+        """Release the text that `handle_text_delta` held back in case it was the start of a thinking tag.
+
+        Call this when the response has ended, so no more text is coming. A thinking part that is still open ends here.
+        """
+        for vendor_part_id, state in tuple(self._embedded_thinking.items()):
+            yield from self._flush_embedded_thinking(vendor_part_id, state, end_tag=True)
+
+    def release_held_text(self, *, keep: tuple[VendorId | None, ...] = ()) -> Iterator[ModelResponseStreamEvent]:
+        """Release held-back text, as it can't be the start of a tag once another part has started.
+
+        `handle_text_delta`, `handle_thinking_delta` and `handle_tool_call_delta_events` call this themselves.
+        `handle_part`, `handle_tool_call_part` and `handle_tool_call_delta` return a single event and don't, so call
+        it first when one of them may run while text is held back. Call it first for any handler when the vendor ID
+        you pass depends on the parts the released text starts.
+
+        Args:
+            keep: The vendor IDs whose text stays held back, as the part that started is theirs.
+        """
+        for vendor_part_id, state in tuple(self._holding_thinking.items()):
+            if vendor_part_id not in keep:
+                yield from self._flush_embedded_thinking(vendor_part_id, state, end_tag=False)
+
+    def _flush_embedded_thinking(
+        self, vendor_part_id: VendorId | None, state: _EmbeddedThinkingState, *, end_tag: bool
+    ) -> Iterator[ModelResponseStreamEvent]:
+        segments = state.scanner.flush(end_tag=end_tag)
+        self._holding_thinking.pop(vendor_part_id, None)
+        yield from self._handle_embedded_thinking_segments(
+            vendor_part_id,
+            state,
+            segments,
+            id=state.id,
+            provider_name=state.provider_name,
+            provider_details=state.provider_details,
+            citations=state.citations,
+        )
+        state.citations = None
+
+    def _handle_embedded_thinking_segments(
+        self,
+        vendor_part_id: VendorId | None,
+        state: _EmbeddedThinkingState,
+        segments: list[Segment],
+        *,
+        id: str | None = None,
+        provider_name: str | None = None,
+        provider_details: dict[str, Any] | None = None,
+        citations: list[Citation] | None = None,
+    ) -> Iterator[ModelResponseStreamEvent]:
+        """Turn the segments the thinking-tag scanner found into text and thinking part events."""
+        for segment in segments:
+            if isinstance(segment, Text):
+                yield from self._handle_plain_text_delta(
+                    vendor_part_id,
+                    segment.text,
+                    id,
+                    provider_name,
+                    provider_details,
+                    citations,
+                    state.ignore_leading_whitespace,
+                )
+                citations = None
+            elif isinstance(segment, TagStart):
+                event = self._handle_embedded_thinking_start(vendor_part_id, provider_name, provider_details)
+                state.part_index = event.index
+                yield event
+            elif isinstance(segment, TagBody):
+                assert state.part_index is not None
+                existing_part = self._parts[state.part_index]
+                assert isinstance(existing_part, ThinkingPart)
+                yield from self._handle_embedded_thinking_content(
+                    existing_part, state.part_index, segment.text, provider_name, provider_details
+                )
+            else:
+                assert isinstance(segment, TagEnd)
+                # When we see the thinking end tag, we're done with the thinking part and the next text delta will need a new part
+                self._handle_embedded_thinking_end(vendor_part_id)
+                state.part_index = None
+
+    def _existing_text_part(self, vendor_part_id: VendorId | None) -> tuple[TextPart, int] | None:
+        """The `TextPart` that text for `vendor_part_id` is appended to, if there is one."""
         if vendor_part_id is None:
             # If the vendor_part_id is None, check if the latest part is a TextPart to update
-            existing_text_part_and_index = self._latest_part_if_of_type(TextPart)
-        else:
-            # Otherwise, attempt to look up an existing TextPart by vendor_part_id
-            part_index = self._vendor_id_to_part_index.get(vendor_part_id)
-            if part_index is not None:
-                existing_part = self._parts[part_index]
+            return self._latest_part_if_of_type(TextPart)
+        # Otherwise, attempt to look up an existing TextPart by vendor_part_id
+        part_index = self._vendor_id_to_part_index.get(vendor_part_id)
+        if part_index is None:
+            return None
+        existing_part = self._parts[part_index]
+        if isinstance(existing_part, TextPart):
+            return existing_part, part_index
+        existing_part = self._materialize_and_cache_part(part_index)
+        raise UnexpectedModelBehavior(f'Cannot apply a text delta to {existing_part=}')
 
-                if thinking_tags and isinstance(existing_part, ThinkingPart):
-                    # We may be building a thinking part instead of a text part if we had previously seen a thinking tag
-                    if content == thinking_tags[1]:
-                        # When we see the thinking end tag, we're done with the thinking part and the next text delta will need a new part
-                        self._handle_embedded_thinking_end(vendor_part_id)
-                        return
-                    yield from self._handle_embedded_thinking_content(
-                        existing_part, part_index, content, provider_name, provider_details
-                    )
-                    return
-                elif isinstance(existing_part, TextPart):
-                    existing_text_part_and_index = existing_part, part_index
-                else:
-                    existing_part = self._materialize_and_cache_part(part_index)
-                    raise UnexpectedModelBehavior(f'Cannot apply a text delta to {existing_part=}')
-
-        if thinking_tags and content == thinking_tags[0]:
-            # When we see a thinking start tag (which is a single token), we'll build a new thinking part instead
-            yield from self._handle_embedded_thinking_start(vendor_part_id, provider_name, provider_details)
-            return
+    def _handle_plain_text_delta(
+        self,
+        vendor_part_id: VendorId | None,
+        content: str,
+        id: str | None,
+        provider_name: str | None,
+        provider_details: dict[str, Any] | None,
+        citations: list[Citation] | None,
+        ignore_leading_whitespace: bool,
+    ) -> Iterator[ModelResponseStreamEvent]:
+        """Append text to the `TextPart` of `vendor_part_id`, creating it if there is none yet."""
+        existing_text_part_and_index = self._existing_text_part(vendor_part_id)
 
         if existing_text_part_and_index is None:
             # This is a workaround for models that emit `<think>\n</think>\n\n` or an empty text part ahead of tool calls (e.g. Ollama + Qwen3),
@@ -369,6 +522,7 @@ class ModelResponsePartsManager:
         Raises:
             UnexpectedModelBehavior: If attempting to apply a thinking delta to a part that is not a ThinkingPart.
         """
+        yield from self.release_held_text()
         existing_thinking_part_and_index: tuple[ThinkingPart, int] | None = None
 
         if vendor_part_id is None:
@@ -588,6 +742,7 @@ class ModelResponsePartsManager:
             UnexpectedModelBehavior: If attempting to apply a tool call delta to a part that is not
                 a ToolCallPart, NativeToolCallPart, or ToolCallPartDelta.
         """
+        yield from self.release_held_text()
         event = self.handle_tool_call_delta(
             vendor_part_id=vendor_part_id,
             tool_name=tool_name,
@@ -866,13 +1021,13 @@ class ModelResponsePartsManager:
         return None
 
     def _handle_embedded_thinking_start(
-        self, vendor_part_id: VendorId, provider_name: str | None, provider_details: dict[str, Any] | None
-    ) -> Iterator[ModelResponseStreamEvent]:
+        self, vendor_part_id: VendorId | None, provider_name: str | None, provider_details: dict[str, Any] | None
+    ) -> PartStartEvent:
         """Handle <think> tag - create new ThinkingPart."""
         self._stop_tracking_vendor_id(vendor_part_id)
         part = ThinkingPart(content='', provider_name=provider_name, provider_details=provider_details)
         new_index = self._append_part(part, vendor_part_id)
-        yield PartStartEvent(index=new_index, part=part)
+        return PartStartEvent(index=new_index, part=part)
 
     def _handle_embedded_thinking_content(
         self,
@@ -901,7 +1056,7 @@ class ModelResponsePartsManager:
         self._parts[part_index] = updated_part
         yield PartDeltaEvent(index=part_index, delta=part_delta)
 
-    def _handle_embedded_thinking_end(self, vendor_part_id: VendorId) -> None:
+    def _handle_embedded_thinking_end(self, vendor_part_id: VendorId | None) -> None:
         """Handle </think> tag - stop tracking so next delta creates new part."""
         self._stop_tracking_vendor_id(vendor_part_id)
 

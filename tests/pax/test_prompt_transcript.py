@@ -251,7 +251,7 @@ def _block(buffer: TranscriptBuffer, *, width: int = 40, streaming: bool = False
     def render(*, source: str, width: int) -> str:
         return f'rendered at {width}: {source}\n'
 
-    return buffer.markdown(render=render, width=width, changed=lambda: None, streaming=streaming)
+    return buffer.markdown(render=render, width=width, streaming=streaming)
 
 
 def test_markdown_part_starts_on_its_own_row_and_keeps_its_id() -> None:
@@ -299,6 +299,20 @@ def test_markdown_parts_count_towards_the_line_limit() -> None:
     assert plain(buffer) == ['one', 'two', '']
 
 
+def test_line_limit_counts_every_line_of_a_markdown_part() -> None:
+    buffer = TranscriptBuffer(max_lines=3)
+    for answer in ('a', 'b'):
+        block = _block(buffer)
+        block.extend(answer)
+        block.write(f'{answer}1\n{answer}2\n')
+    assert plain(buffer, width=40) == ['b1', 'b2', '']
+
+
+def test_decoding_shares_styles_between_spans_without_a_new_link() -> None:
+    text = TranscriptDecoder().decode_line('\x1b[31mone\x1b[0m \x1b[31mtwo')
+    assert text.spans[0].style is text.spans[1].style, 'a style per span costs each retained line'
+
+
 def test_oversized_markdown_keeps_a_bounded_tail_and_does_not_evict_itself() -> None:
     buffer = TranscriptBuffer(max_chars=10, max_lines=2)
     block = _block(buffer)
@@ -323,7 +337,7 @@ def test_a_long_preview_cannot_evict_the_lines_it_is_shown_after() -> None:
     block = _block(buffer)
     block.write('a\nb\n')
     block.write(f'{PREVIEW}1\n2\n3\n4\n5\n{"p" * 20}')
-    assert plain(buffer, width=40) == ['a', 'b', '2', '3', '4', '5', 'p' * 20, ''], 'the preview prunes itself'
+    assert plain(buffer, width=40) == ['a', 'b', '4', '5', 'p' * 20, ''], 'the preview prunes itself to what is left'
     block.write(f'{DROP}c\n')
     assert plain(buffer, width=40) == ['a', 'b', 'c', '']
 
@@ -430,6 +444,14 @@ def test_live_transcript_rebinds_nested_markdown_state_without_resetting_output(
     assert transcript.printed(width=40) == 'latest\n'
 
 
+def test_rebind_prunes_a_transcript_over_its_line_limit() -> None:
+    transcript = TranscriptBuffer(max_lines=3)
+    transcript.write('one\ntwo\nthree\n')
+    transcript.max_lines = 1
+    TranscriptBuffer.rebind(transcript)
+    assert plain(transcript) == ['three', '']
+
+
 @pytest.mark.parametrize('repaint', ['width', 'theme'])
 def test_markdown_repaint_respects_configured_character_and_line_limits(repaint: str) -> None:
     transcript = TranscriptBuffer(max_chars=8, max_lines=1)
@@ -437,7 +459,7 @@ def test_markdown_repaint_respects_configured_character_and_line_limits(repaint:
     def render(*, source: str, width: int) -> str:
         return 'one\ntwo\nthree\n'
 
-    block = transcript.markdown(render=render, width=40, changed=lambda: None)
+    block = transcript.markdown(render=render, width=40)
     block.extend('x')
     block.write('ok\n')
     assert plain(transcript, width=40) == ['ok', '']

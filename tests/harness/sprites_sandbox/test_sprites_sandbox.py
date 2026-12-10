@@ -963,12 +963,34 @@ class TestSpritesSandbox:
         # Three attempts for the command; with no socket opened there is no stderr capture to read back.
         assert (transport.connects, transport.execs) == (3, [])
 
-    async def test_the_command_timeout_starts_once_the_exec_socket_is_open(self, transport: SpriteTransport) -> None:
+    async def test_the_command_timeout_starts_once_the_exec_socket_is_open(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        connect = transport.connect
+        wait = WSCommand.wait
+        connected_at: list[float] = []
+        deadlines: list[float] = []
+
+        async def observed_connect(url: str, **kwargs: object) -> FakeExecSocket:
+            socket = await connect(url, **kwargs)
+            connected_at.append(anyio.current_time())
+            return socket
+
+        async def observed_wait(command: WSCommand) -> int:
+            deadlines.append(anyio.current_effective_deadline())
+            return await wait(command)
+
         backend = SpritesSandboxBackend()
         await backend.get_sandbox()
-        # The handshake alone outlasts the timeout; the command itself is fast.
+        monkeypatch.setattr('sprites.websocket.connect', observed_connect)
+        monkeypatch.setattr(WSCommand, 'wait', observed_wait)
         transport.exec_latency = 0.5
-        assert (await backend.run(['echo', 'ok'], timeout=0.3)).stdout == 'ok\n'
+
+        # The deadline is compared rather than raced: a short `timeout` would also bound the fake exec socket's
+        # local subprocess.
+        assert (await backend.run(['echo', 'ok'], timeout=60)).stdout == 'ok\n'
+        # The 60 s count from when the socket opened, so the handshake used none of them.
+        assert connected_at[0] + 60 <= deadlines[0] <= anyio.current_time() + 60
 
     async def test_a_stalled_handshake_fails_after_its_retries(
         self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch

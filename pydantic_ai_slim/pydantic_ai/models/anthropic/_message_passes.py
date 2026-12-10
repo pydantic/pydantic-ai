@@ -39,6 +39,10 @@ this text on the shipped code.
 """
 
 
+THINKING_BLOCK_TYPES = ('thinking', 'redacted_thinking')
+"""The signed reasoning blocks, which Anthropic checks together when no other block is between them."""
+
+
 def end_tool_results_before_system_messages(anthropic_messages: list[BetaMessageParam]) -> None:
     """End each tool-result user turn that a text-carrying `system` section follows with `END_OF_TOOL_RESULTS_TEXT`.
 
@@ -76,8 +80,9 @@ def drop_unpaired_native_tool_calls(anthropic_messages: list[BetaMessageParam]) 
     `container_upload` injection so the two cannot drift.
     """
     returned_native_tool_call_ids = returned_tool_call_ids(anthropic_messages)
+    leave_out_thinking_joined_by_drops(anthropic_messages, returned_native_tool_call_ids)
 
-    suffix_is_tool_result_only = True
+    drops_end = last_index_before_tool_results(anthropic_messages)
     for index in range(len(anthropic_messages) - 1, -1, -1):
         message = anthropic_messages[index]
         content = message['content']
@@ -89,11 +94,7 @@ def drop_unpaired_native_tool_calls(anthropic_messages: list[BetaMessageParam]) 
             # Every block `_map_message` emits is a request param TypedDict.
             assert is_str_dict(block)
 
-            unpaired = (
-                block['type'] in ('server_tool_use', 'mcp_tool_use')
-                and block['id'] not in returned_native_tool_call_ids
-            )
-            if suffix_is_tool_result_only or not unpaired:
+            if index >= drops_end or not is_unpaired_native_call(block, returned_native_tool_call_ids):
                 kept.append(block_param)
                 continue
             keep_cache_boundary_before(block, anthropic_messages[:index], kept)
@@ -106,9 +107,67 @@ def drop_unpaired_native_tool_calls(anthropic_messages: list[BetaMessageParam]) 
                 continue
             message['content'] = kept
 
-        suffix_is_tool_result_only = (
-            suffix_is_tool_result_only and message['role'] == 'user' and is_tool_result_only(kept)
-        )
+
+def leave_out_thinking_joined_by_drops(
+    anthropic_messages: list[BetaMessageParam], returned_native_tool_call_ids: set[str]
+) -> None:
+    """Leave out the thinking that dropping unpaired native calls would put directly after other thinking.
+
+    Anthropic rejects signed thinking blocks that end up side by side after the blocks between them are removed:
+    "`thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified". It checks
+    consecutive assistant messages as one turn. Leaving out the whole later run is accepted (both verified live on
+    Claude Haiku 5.5):
+    https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/change-tools-or-instructions
+    Thinking blocks that are already side by side stay as they are.
+
+    Runs before the calls are dropped, so it can tell which blocks a drop is about to join.
+    """
+    drops_end = last_index_before_tool_results(anthropic_messages)
+    follows_thinking = follows_drop = False
+    emptied: list[int] = []
+    for index, message in enumerate(anthropic_messages):
+        if message['role'] != 'assistant':
+            follows_thinking = follows_drop = False
+            continue
+        content = message['content']
+        assert isinstance(content, list)
+        kept: list[BetaContentBlockParam] = []
+        for block in content:
+            # Preserve the union type before `is_str_dict` narrows `block` to `dict[str, Any]`.
+            block_param = block
+            assert is_str_dict(block)
+            if index < drops_end and is_unpaired_native_call(block, returned_native_tool_call_ids):
+                follows_drop = True
+            elif follows_drop and follows_thinking and block['type'] in THINKING_BLOCK_TYPES:
+                continue
+            else:
+                follows_thinking = block['type'] in THINKING_BLOCK_TYPES
+                follows_drop = False
+            kept.append(block_param)
+        message['content'] = kept
+        if not kept:
+            emptied.append(index)
+    for index in reversed(emptied):
+        del anthropic_messages[index]
+
+
+def last_index_before_tool_results(anthropic_messages: list[BetaMessageParam]) -> int:
+    """The index of the last message that isn't a user turn of only tool results, or 0 if there's none.
+
+    `drop_unpaired_native_tool_calls` drops no call from that message or from any after it.
+    """
+    for index in range(len(anthropic_messages) - 1, -1, -1):
+        message = anthropic_messages[index]
+        content = message['content']
+        assert isinstance(content, list)
+        if message['role'] != 'user' or not is_tool_result_only(content):
+            return index
+    return 0
+
+
+def is_unpaired_native_call(block: dict[str, Any], returned_native_tool_call_ids: set[str]) -> bool:
+    """Whether `block` is a native tool call that no result block answers."""
+    return block['type'] in ('server_tool_use', 'mcp_tool_use') and block['id'] not in returned_native_tool_call_ids
 
 
 def returned_tool_call_ids(anthropic_messages: list[BetaMessageParam]) -> set[str]:

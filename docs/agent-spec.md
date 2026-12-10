@@ -59,7 +59,7 @@ A provider without a secret argument in the spec still uses its usual environmen
 
 [`Agent.from_file`][pydantic_ai.agent.Agent.from_file] loads a spec from a YAML or JSON file and constructs an agent:
 
-```python {title="from_file_example.py" test="skip"}
+```python {title="from_file_example.py" test="skip - loads agent.yaml from disk"}
 from pydantic_ai import Agent
 
 agent = Agent.from_file('agent.yaml')

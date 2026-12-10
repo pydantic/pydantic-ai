@@ -30,8 +30,8 @@ That means that you should always start by gathering context about the task at h
 Considering that the user's input does not necessarily match what the wider user base or maintainers would prefer, you should "trust but verify" and are encouraged to do your own research to fill any gaps in your (and their) knowledge, by looking up things like:
 
 - relevant GitHub issues and PRs, especially if cross-linked from the main issue/PR
-- LLM provider API docs and SDK type definitions
-- other LLM/agent libraries' solutions to similar problems
+- LLM provider API docs and SDK type definitions. For work on a model adapter or other provider-specific behavior, this is required, not optional: check the provider's SDK types in the installed package, its API reference and the adapter's cassettes, as [Provider Adapters](agent_docs/provider-adapters.md#provider-facts-live-next-to-the-code-that-decides-them-with-their-source-and-a-test) describes
+- other LLM/agent libraries' solutions to similar problems, including Claude Code's
 - Pydantic AI documentation on related features and established API patterns
     - In particular, the docs on [agents](docs/agent.md), [dependency injection](docs/dependencies.md), [tools](docs/tools.md), [output](docs/output.md), and [message history](docs/message-history.md) are going to be relevant to many tasks.
 
@@ -161,6 +161,7 @@ Additionally, always read the directory-specific instructions when working in th
 - [docs/model_aliases/AGENTS.md](docs/model_aliases/AGENTS.md)
 - [docs/realtime/AGENTS.md](docs/realtime/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/AGENTS.md](pydantic_ai_slim/pydantic_ai/AGENTS.md)
+- [pydantic_ai_slim/pydantic_ai/agent/AGENTS.md](pydantic_ai_slim/pydantic_ai/agent/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/capabilities/AGENTS.md](pydantic_ai_slim/pydantic_ai/capabilities/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md](pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/models/AGENTS.md](pydantic_ai_slim/pydantic_ai/models/AGENTS.md)

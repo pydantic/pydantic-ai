@@ -397,3 +397,59 @@ async def test_stock_agent_and_self_delegate_load_user_global_instructions(tmp_p
     assert 'path="~/.claude/CLAUDE.md"' in seen_parent[0]
     assert seen_self[0].count('Global rule: skip heavy local runs.') == 1
     assert seen_self[0].index('Global rule: skip heavy local runs.') < seen_self[0].index('Repo rule: use uv.')
+
+
+_FILES_SENTENCE = "Instruction files (AGENTS.md, CLAUDE.md) for the project, if any, are already in your context; don't search for them."
+_NESTED_SENTENCE = (
+    "A subdirectory's instruction files are added to your context "
+    'the first time you read, list, write or edit something in it.'
+)
+
+
+async def _stock_instructions(tmp_path: Path, plugin_settings: dict[str, dict[str, JsonValue]] | None = None) -> str:
+    (tmp_path / 'AGENTS.md').write_text('Project rules.')
+    seen: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(info.instructions or '')
+        yield 'ok'
+
+    async with open_stock_agent(
+        workspace=tmp_path, model=FunctionModel(stream_function=stream), plugin_settings=plugin_settings
+    ) as agent:
+        await agent.run('hi')
+    return seen[0]
+
+
+async def test_instructions_say_where_the_project_is_and_that_its_instruction_files_are_loaded(
+    tmp_path: Path,
+) -> None:
+    """`coder` sets `repo_context: false`, so the `repo_context` plugin says what `Coder` would have said."""
+    instructions = await _stock_instructions(tmp_path)
+    assert 'Project rules.' in instructions
+    assert instructions.count(_FILES_SENTENCE) == 1
+    assert instructions.count(_NESTED_SENTENCE) == 1
+    assert instructions.count(f'The working directory is `{tmp_path}`.') == 1
+
+
+async def test_instruction_file_sentences_follow_the_repo_context_plugin(tmp_path: Path) -> None:
+    pointer = await _stock_instructions(tmp_path, {'repo_context': {'nested_inject': 'pointer'}})
+    assert pointer.count(_FILES_SENTENCE) == 1
+    assert _NESTED_SENTENCE not in pointer
+    untraversed = await _stock_instructions(tmp_path, {'repo_context': {'nested_traversal': False}})
+    assert untraversed.count(_FILES_SENTENCE) == 1
+    assert _NESTED_SENTENCE not in untraversed
+
+
+async def test_no_instruction_file_sentences_without_the_repo_context_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        stock_agent,
+        'STOCK_PLUGINS',
+        tuple(plugin for plugin in stock_agent.STOCK_PLUGINS if plugin.id != 'repo_context'),
+    )
+    instructions = await _stock_instructions(tmp_path)
+    assert 'Project rules.' not in instructions
+    assert _FILES_SENTENCE not in instructions
+    assert _NESTED_SENTENCE not in instructions

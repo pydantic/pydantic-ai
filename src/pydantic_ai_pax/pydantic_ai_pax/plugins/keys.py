@@ -32,6 +32,8 @@ from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
 
+__all__ = ('KeySlot', 'browser_sign_in', 'choose_key')
+
 ResultT = TypeVar('ResultT')
 
 _ENTER = 'enter'

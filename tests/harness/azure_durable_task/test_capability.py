@@ -1375,6 +1375,15 @@ def test_unbound_capability_cannot_register() -> None:
         AzureDurableTaskDurability().get_durable_operation_backend()
 
 
+def test_engine_spec_declares_how_orchestrator_code_runs() -> None:
+    """Orchestrator code replays on a loop other threads can't wake.
+
+    Not a VCR test: the spec is a static configuration value that involves no provider request for a cassette to cover.
+    """
+    spec = AzureDurableTaskDurability.engine_spec
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, False)
+
+
 def test_tool_activity_events_are_carried_to_the_run(durable_worker: InMemoryWorker) -> None:
     """A tool's activity result carries what it emits, and the orchestrator emits it into the run's event stream."""
     agent = Agent(TestModel(), name='emit', capabilities=[AzureDurableTaskDurability()])

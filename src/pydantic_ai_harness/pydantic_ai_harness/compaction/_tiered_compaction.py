@@ -32,6 +32,7 @@ from pydantic_ai_harness.compaction._shared import (
     record_failed_compaction,
     record_span_attributes,
     resolve_token_trigger,
+    strategy_id,
     validate_token_trigger,
 )
 
@@ -80,6 +81,8 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
         )
         ```
     """
+
+    strategy_id = 'tiered'
 
     tiers: Sequence[CompactionStrategy[AgentDepsT]]
     """Strategies to apply in order, cheap-to-expensive.  The last is typically a summarizer."""
@@ -242,7 +245,7 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
             compacted = await tier.compact(messages, ctx)
             receipts = drain_receipts()
         except skip_on as error:
-            strategy = type(tier).__name__
+            strategy = strategy_id(tier)
             record_failed_compaction(
                 ctx, strategy=strategy, skipped='tier_failed', error=error, messages=messages, tokenizer=self.tokenizer
             )
@@ -290,7 +293,7 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
             return request_context
         compacted = await compact_with_span(
             request_ctx,
-            strategy='TieredCompaction',
+            strategy=self.strategy_id,
             messages=messages,
             compact=lambda: self._escalate(
                 messages, request_ctx, target, request_context.model_request_parameters, self.skip_on

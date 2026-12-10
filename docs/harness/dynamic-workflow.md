@@ -122,6 +122,23 @@ The catalog the model sees renders each output type as a `TypedDict`, so it know
 
 Sub-agent runs cannot pause for [tool approval](../deferred-tools.md) or a [pending model response](../batch.md#ending-a-run-while-it-waits). The catalog omits [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] and [`PendingModelResponse`][pydantic_ai.output.PendingModelResponse]; a sub-agent run that ends with either raises `RuntimeError` in the script. Pending requests are cancelled best effort; a batch is cancelled only when no other request in it is waiting.
 
+### Choosing the shape per call
+
+A sub-agent wrapped in `WorkflowAgent(agent, allow_output_schema=True)` lets the script choose the shape of a single call's result: pass `output_schema`, a JSON schema with `"type": "object"`, and that call returns a `dict` in that shape instead of the sub-agent's own output. This lets the orchestrating model define the format a later step consumes:
+
+```python
+finding = await researcher(task="Who first described the effect?", output_schema={
+    "type": "object",
+    "properties": {"claim": {"type": "string"}, "source_url": {"type": "string"}},
+    "required": ["claim", "source_url"],
+})
+finding["source_url"]
+```
+
+The schema replaces the sub-agent's `output_type` for that run, as [`StructuredDict(schema, validate=True)`](../output.md#structured-dict): it is sent to the model as the output tool's schema, and an output that does not match it goes back to the sub-agent's model as a retry, within the sub-agent's output retry budget. The sub-agent's own output type, and any validation it does, is bypassed for that call, which is why it is opt-in per sub-agent. The `dynamic-workflow` extra installs `jsonschema`, which the validation uses.
+
+The schema is model output that is processed on the host, so nested objects are written inline and it can use only the keywords `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `anyOf`, `allOf`, `oneOf`, the numeric, length, item and property bounds (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`, `minItems`, `maxItems`, `minProperties`, `maxProperties`), and the annotations `format`, `title`, `description`, `default` and `examples`. A schema that is not an object schema, that uses any other keyword (such as `$ref`, `$defs`, `pattern` or `uniqueItems`), that holds more than 1,000 values, exceeds 64,000 bytes, nests more than 32 levels deep, has more than 16 `anyOf`, `allOf` and `oneOf` options in total, has more than 64 `enum` entries in total, or has more than 64 `properties`/`required` entries under `items`, fails the call before it counts against `max_agent_calls` (up to 8 rejected schemas per `run_workflow` call; on the 9th, further `output_schema` calls in that script raise `RuntimeError` and end the call with an error result without spending `max_agent_calls`). A sub-agent with [output validators](../output.md#output-validator-functions) cannot take a per-run output type, so a call to it with `output_schema` raises a `RuntimeError` in the script.
+
 ## How results come back
 
 The value of the script's last expression becomes the tool result, so the script does not need to `print()` it.
@@ -169,7 +186,7 @@ These limits guard the orchestration script's own memory, not the sub-agents it 
 DynamicWorkflow(agents=[...], resource_limits={'max_duration_seconds': 30})
 ```
 
-`max_duration_seconds` counts sandbox execution time, excluding waits for sub-agents. There is no default duration cap. A CPU-bound loop that never awaits is not stopped by sub-agent budgets and blocks the workflow thread under Temporal. Set `max_duration_seconds` to stop such loops. A partial limits dict overrides only the named caps. Pass `'unlimited'` to remove sandbox resource limits; the separate 10 MiB print cap remains. `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a warning.
+`max_duration_seconds` counts sandbox execution time, excluding waits for sub-agents. There is no default duration cap. A CPU-bound loop that never awaits is not stopped by sub-agent budgets. Set `max_duration_seconds` to stop such loops, except in Temporal workflow code (see below). A partial limits dict overrides only the named caps. Pass `'unlimited'` to remove sandbox resource limits; the separate 10 MiB print cap remains. `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a warning.
 
 ### Workflows do not nest
 
@@ -259,7 +276,7 @@ workflow = DynamicWorkflow(agents=[reviewer], monty_sandbox='https://sandbox.exa
 
 It takes the same values as [Code Mode's `monty_sandbox`](code-mode.md#remote-workers). A URL with a path, query, or fragment, or a pool passed instead of a function, raises a `UserError` when `DynamicWorkflow` is built. A URL connects without a key. To send credentials or set other pool options, pass a sync or async function returning a `pydantic_monty.AsyncMontyRemote`, such as `logfire.agent_sandboxes` for Logfire Agent Sandboxes:
 
-```python {test="skip"}
+```python
 import logfire
 
 from pydantic_ai import Agent
@@ -281,7 +298,9 @@ Under Temporal the script runs in workflow code, so the worker must be reachable
 
 ## Running inside a Temporal workflow
 
-Attach `TemporalDurability` to the orchestrating agent alongside `DynamicWorkflow`, and to each sub-agent whose model requests should run as activities, then register every agent with its own `AgentPlugin`. The script runs in workflow code, like [Code Mode's `run_code`](code-mode.md#temporal-durability), and is re-executed during replay against the recorded sub-agent results. Unlike Code Mode, a `max_duration_seconds` you set still applies inside the workflow, so a script that runs close to it can stop at a different point on replay and cause a `NondeterminismError`.
+Attach `TemporalDurability` to the orchestrating agent alongside `DynamicWorkflow`, and to each sub-agent whose model requests should run as activities, then register every agent with its own `AgentPlugin`. The script runs in workflow code, like [Code Mode's `run_code`](code-mode.md#temporal-durability), and is re-executed during replay against the recorded sub-agent results. As in Code Mode, `max_duration_seconds` doesn't apply there: a limit that fired on the run but not on replay would make the replay silently take another path, since Temporal matches recorded activities by type, not input. The cost: a script that never yields can hold the worker, and only Temporal's deadlock detector flags it, failing the workflow task after 2 seconds.
+
+`DynamicWorkflow` doesn't support `AzureDurableTaskDurability` yet: the script would run in orchestrator code, where nothing stops one that computes forever, so `run_workflow` raises `UserError` there ([#14974](https://github.com/pydantic/pydantic-ai/issues/14974)).
 
 ## Running under other durable engines
 

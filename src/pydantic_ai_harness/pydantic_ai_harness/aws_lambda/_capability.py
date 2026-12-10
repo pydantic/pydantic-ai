@@ -103,6 +103,9 @@ class AWSLambdaDurability(BaseDurabilityCapability[AgentDepsT]):
         engine_name=_ENGINE_NAME,
         durable_unit_noun='step',
         durable_container_noun='handler',
+        # Each invocation re-runs the handler and matches its steps to checkpoints in order (SDK 2.0+ raises
+        # `NonDeterministicExecutionError` when a replay takes a different path).
+        replays_orchestrator_code=True,
         codec=JSON_CODEC,
         serialization_failure=lambda exc: ExecutionError(str(exc)),
         sequential_tools_in_durable_context=True,

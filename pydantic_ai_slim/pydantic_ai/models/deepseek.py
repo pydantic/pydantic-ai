@@ -690,11 +690,12 @@ class DeepSeekChatStreamedResponse(OpenAIStreamedResponse):
     def _map_web_tool_event(self, event: _ChatWebToolEvent) -> Iterator[ModelResponseStreamEvent]:
         if event.type == 'call_started':
             call = _ChatWebToolCall.model_validate(event.call)
-            yield self._start_web_tool_call(call, event.step)
+            yield from self._start_web_tool_call(call, event.step)
         elif event.type == 'call_completed':
             result = _ChatWebToolResult.model_validate(event.call)
             call_part = self._parts_manager.get_part_by_vendor_id(('web_tool_call', result.id))
             if isinstance(call_part, NativeToolCallPart):
+                yield from self._release_held_text()
                 yield self._parts_manager.handle_part(
                     vendor_part_id=('web_tool_return', result.id),
                     part=result.return_part(call_part.tool_name, self.provider_name),
@@ -703,7 +704,7 @@ class DeepSeekChatStreamedResponse(OpenAIStreamedResponse):
     def _map_final_web_tool_call(self, call: _ChatWebToolCall, step: int) -> Iterator[ModelResponseStreamEvent]:
         """Map a call of the last chunk, which repeats each call with its signature and any result still missing."""
         if self._parts_manager.get_part_by_vendor_id(('web_tool_call', call.id)) is None:
-            yield self._start_web_tool_call(call, step)
+            yield from self._start_web_tool_call(call, step)
         elif call.signature:
             yield from self._parts_manager.handle_tool_call_delta_events(
                 vendor_part_id=('web_tool_call', call.id),
@@ -712,17 +713,20 @@ class DeepSeekChatStreamedResponse(OpenAIStreamedResponse):
                 provider_details=call.call_part(step, self.provider_name).provider_details,
             )
         if self._parts_manager.get_part_by_vendor_id(('web_tool_return', call.id)) is None:
+            yield from self._release_held_text()
             yield self._parts_manager.handle_part(
                 vendor_part_id=('web_tool_return', call.id), part=call.return_part(call.tool_name, self.provider_name)
             )
 
-    def _start_web_tool_call(self, call: _ChatWebToolCall, step: int) -> ModelResponseStreamEvent:
+    def _start_web_tool_call(self, call: _ChatWebToolCall, step: int) -> Iterator[ModelResponseStreamEvent]:
+        # Text held back as a possible tag start is released first, so it stays ahead of the call.
+        yield from self._release_held_text()
         event = self._parts_manager.handle_part(
             vendor_part_id=('web_tool_call', call.id), part=call.call_part(step, self.provider_name)
         )
         # Thinking after the call is the next step's. DeepSeek streams the thinking of all steps without a separator.
         self._advance_part_boundary('tool')
-        return event
+        yield event
 
     @override
     def _map_usage(self, response: chat.ChatCompletionChunk) -> usage.RequestUsage:

@@ -396,6 +396,8 @@ APPROVED_ONLY: dict[str, JsonValue] = {
     'run.permissions': 'full',
     'run.instructions': 'Project rule.',
     'accounts.pool': True,
+    'accounts.list': [{'account': 'openai-codex@work', 'label': 'Work'}],
+    'models.chains': {'team': ['openai-codex@work:gpt-6-astra', 'anthropic:claude-sonnet-4-5']},
     'sessions.naming': False,
     'sessions.naming_model': 'test:namer',
     'sessions.import_external': False,

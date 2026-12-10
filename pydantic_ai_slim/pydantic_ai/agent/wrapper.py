@@ -99,6 +99,9 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
     def root_capability(self) -> CombinedCapability[AgentDepsT]:
         return self.wrapped.root_capability
 
+    def _overridden(self) -> bool:
+        return self.wrapped._overridden()
+
     @property
     def validation_context(self) -> Any | Callable[[RunContext[AgentDepsT]], Any]:
         """The Pydantic validation context used to validate tool arguments and outputs.

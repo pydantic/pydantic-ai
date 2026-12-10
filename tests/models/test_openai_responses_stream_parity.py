@@ -146,10 +146,11 @@ def _comparable_details(part: ModelResponsePart) -> dict[str, Any]:
     # (`output_item.added`, `output_item.done` and the terminal response), so only its presence compares.
     if isinstance(part, ThinkingPart):
         return {'signature': part.signature is not None}
-    if isinstance(part, CompactionPart) and part.provider_details:
+    if isinstance(part, CompactionPart):
         return {
+            'encrypted_content': part.encrypted_content is not None,
             'provider_details': part.provider_details
-            | {'encrypted_content': 'encrypted_content' in part.provider_details}
+            and part.provider_details | {'encrypted_content': 'encrypted_content' in part.provider_details},
         }
     if isinstance(part, TextPart) and part.provider_details and 'logprobs' in part.provider_details:
         # The `output_text.done` event keeps the logprobs of the deltas where the terminal response rounds them
