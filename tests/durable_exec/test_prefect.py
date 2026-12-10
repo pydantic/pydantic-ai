@@ -2850,7 +2850,7 @@ def test_cache_policy_keys_for_unset_unforced_tool_choice_are_pinned():
     tool_def = ToolDefinition(name='get_weather', parameters_json_schema={'type': 'object'})
     parameters = ModelRequestParameters(function_tools=[tool_def])
 
-    def key_for(value: Any) -> str | None:
+    def key_for(value: ModelRequestParameters) -> str | None:
         return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
 
     assert key_for(parameters) == snapshot('feac05e3f14461938e4e34e24d9c1493')

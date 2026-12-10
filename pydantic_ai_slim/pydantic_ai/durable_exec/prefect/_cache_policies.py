@@ -283,23 +283,29 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
     elif isinstance(obj, InstructionDeltaPart) and obj.authority == 'operator':
         # A lowered authority changes how the block is rendered, so it stays in the key.
         excluded_fields |= _OPERATOR_AUTHORITY_EXCLUDED_FIELDS
-    elif isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
-        # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the key,
-        # since the model task's cached response carries it.
-        excluded_fields |= {'ui_visibility'}
-    elif isinstance(obj, ModelRequestParameters) and not obj._unforced_tool_choice:  # pyright: ignore[reportPrivateUsage]
-        # Left out while unset, as for `ui_visibility`: a run that unforced the tool choice sends a different request.
-        excluded_fields |= {'_unforced_tool_choice'}
-    elif isinstance(obj, WorkspaceCall) and not obj.destination:
-        # Only `move` and `copy` set it, so every other workspace call keeps the key it had before the field existed.
-        excluded_fields |= {'destination'}
+    return excluded_fields | _unset_added_fields(obj)
+
+
+def _unset_added_fields(obj: object) -> frozenset[str]:
+    """Fields added after keys were first pinned, left out while unset so the keys stay what they were before.
+
+    A set value stays in the key, since it changes what the task does or returns.
+    """
+    unset: set[str] = set()
+    if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
+        # A set stamp stays in the key, since the model task's cached response carries it.
+        unset.add('ui_visibility')
+    if isinstance(obj, ModelRequestParameters) and not obj._unforced_tool_choice:  # pyright: ignore[reportPrivateUsage]
+        # A run that unforced the tool choice sends a different request.
+        unset.add('_unforced_tool_choice')
+    if isinstance(obj, WorkspaceCall) and not obj.destination:
+        # Only `move` and `copy` set it.
+        unset.add('destination')
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
-        # Left out while unset, for the same reason: keys stay what they were before the field was added.
-        excluded_fields |= {'pricing_provider'}
+        unset.add('pricing_provider')
     if isinstance(obj, ToolDefinition) and obj.annotations is None:
-        # Left out while unset, so keys stay what they were before the field was added.
-        excluded_fields |= {'annotations'}
-    return excluded_fields
+        unset.add('annotations')
+    return frozenset(unset)
 
 
 def _strip_cache_excluded_fields(
