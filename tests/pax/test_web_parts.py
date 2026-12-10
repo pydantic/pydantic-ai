@@ -558,7 +558,9 @@ def test_a_reloaded_write_ignores_invalid_diff_metadata() -> None:
         'no_meta': ('success', None),
         'non_dict_saved': ('success', {WRITE_DIFF: 'not a dict'}),
         'bad_fields': ('success', {WRITE_DIFF: {'path': 1, 'diff': '-a', 'truncated': False}}),
+        'bad_diff': ('success', {WRITE_DIFF: {'path': 'a.py', 'diff': 1, 'truncated': False}}),
         'bad_truncated': ('success', {WRITE_DIFF: {'path': 'a.py', 'diff': '-a', 'truncated': 'yes'}}),
+        'foreign_dict': ('success', {'other': 1}),
         'valid_truncated': (
             'success',
             {WRITE_DIFF: {'path': 'a.py', 'diff': '--- a/a.py\n+++ b/a.py', 'truncated': True}},
@@ -582,6 +584,8 @@ def test_a_reloaded_write_ignores_invalid_diff_metadata() -> None:
         ),
     ]
     assert [item.diffs for item in history_items(messages)] == [
+        [],
+        [],
         [],
         [],
         [],
