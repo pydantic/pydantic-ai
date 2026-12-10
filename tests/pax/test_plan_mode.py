@@ -54,6 +54,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, TurnStart, bare_screen, load_plugin
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime.permissions import (
+    PLAN_APPROVAL_WAIT,
     PLAN_UNANSWERED,
     ApprovalHandler,
     approval_handler,
@@ -362,7 +363,7 @@ async def test_browser_answerer_and_web_plugin_plan_approval(tmp_path: Path) -> 
     assert decision == PlanApprovalDecision(approved=True)
     assert answerer.questions == []
 
-    # Both terminal and web plan approvals report `'a plan approval'` (not `'a tool approval'`) while open.
+    # Both terminal and web plan approvals report `PLAN_APPROVAL_WAIT` (not `TOOL_APPROVAL_WAIT`) while open.
     live = LiveRuntime(
         live_id='plan-live',
         host=PluginHost[None](name='test', console=Console(file=io.StringIO(), color_system=None), settings={}),
@@ -379,7 +380,7 @@ async def test_browser_answerer_and_web_plugin_plan_approval(tmp_path: Path) -> 
         await terminal_plan_approver(
             TerminalAnswerer(full_screen=bare_screen, console=live.host.console, composer=capture_terminal)
         )(_plan_request('short summary'))
-    assert observed == ['a plan approval'] and live.waiting_for is None
+    assert observed == [PLAN_APPROVAL_WAIT] and live.waiting_for is None
 
     web_asked = anyio.Event()
     web_answerer = BrowserAnswerer(publish=lambda _m, _s: web_asked.set(), terminal=None)
@@ -394,7 +395,7 @@ async def test_browser_answerer_and_web_plugin_plan_approval(tmp_path: Path) -> 
         tg.start_soon(reply_web)
         with handling(live):
             await web_answerer.approve_plan(_plan_request('plan via web'))
-    assert observed == ['a plan approval', 'a plan approval'] and live.waiting_for is None
+    assert observed == [PLAN_APPROVAL_WAIT, PLAN_APPROVAL_WAIT] and live.waiting_for is None
 
     # `ask_call_approvals` skips `exit_plan_mode` requests held by `PlanMode`.
     held_plan = DeferredToolRequests(

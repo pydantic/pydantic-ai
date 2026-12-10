@@ -41,6 +41,7 @@ from pydantic_ai_pax.runtime.live_registry import (
     listing as live_listing,
 )
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
+from pydantic_ai_pax.runtime.permissions import TOOL_APPROVAL_WAIT
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
@@ -401,7 +402,7 @@ async def test_asked_approval_status_follows_decision_and_turn_end(tmp_path: Pat
             await until(fleet.live, lambda: runtime.idle)
             home.send_input('clean up')
             await until(fleet.live, lambda: bool(answerer.questions))
-            assert home.waiting_for == 'a tool approval'
+            assert home.waiting_for == TOOL_APPROVAL_WAIT
             assert fleet.live.registry.snapshot().sessions[0].status == 'waiting'
             if cancel:
                 assert home.interrupt()

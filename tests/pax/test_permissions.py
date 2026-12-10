@@ -41,13 +41,16 @@ from pydantic_ai_pax.config import PERMISSIONS_SETTING, PermissionMode, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, bare_screen
+from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime.capability_guard import PluginGuard
 from pydantic_ai_pax.runtime.permissions import (
     APPROVE,
     APPROVE_SESSION,
     DENY,
     HEADER,
+    PLAN_APPROVAL_WAIT,
     PROTECTED,
+    TOOL_APPROVAL_WAIT,
     UNANSWERED,
     approval_handler,
     approval_question,
@@ -58,6 +61,7 @@ from pydantic_ai_pax.runtime.permissions import (
     protected_paths,
     require_tool_approval,
     session_permissions,
+    wait_for_approval,
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -848,3 +852,45 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
     assert results is not None and asked == ['plain']
     assert list(results.approvals) == ['plain']
     assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None
+
+
+def test_wait_for_approval() -> None:
+    """`wait_for_approval` reports `TOOL_APPROVAL_WAIT` by default or the given wait reason on the handled session."""
+    assert TOOL_APPROVAL_WAIT == 'a tool approval'
+    assert PLAN_APPROVAL_WAIT == 'a plan approval'
+
+    with wait_for_approval():
+        pass
+
+    live = LiveRuntime(
+        live_id='perm-live',
+        host=PluginHost[None](name='test', console=Console(file=io.StringIO(), color_system=None), settings={}),
+        running=lambda: True,
+    )
+    seen: list[str | None] = []
+    unlisten = live.listen(lambda: seen.append(live.waiting_for))
+    try:
+        with handling(live):
+            with wait_for_approval():
+                assert live.waiting_for == TOOL_APPROVAL_WAIT
+            assert live.waiting_for is None
+            with wait_for_approval(TOOL_APPROVAL_WAIT):
+                assert live.waiting_for == TOOL_APPROVAL_WAIT
+            with wait_for_approval(PLAN_APPROVAL_WAIT):
+                assert live.waiting_for == PLAN_APPROVAL_WAIT
+            with pytest.raises(RuntimeError, match='boom'), wait_for_approval(PLAN_APPROVAL_WAIT):
+                assert live.waiting_for == PLAN_APPROVAL_WAIT
+                raise RuntimeError('boom')
+            assert live.waiting_for is None
+    finally:
+        unlisten()
+    assert seen == [
+        TOOL_APPROVAL_WAIT,
+        None,
+        TOOL_APPROVAL_WAIT,
+        None,
+        PLAN_APPROVAL_WAIT,
+        None,
+        PLAN_APPROVAL_WAIT,
+        None,
+    ]

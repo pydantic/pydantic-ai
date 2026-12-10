@@ -31,6 +31,8 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     questions_info,
 )
 from pydantic_ai_pax.runtime.permissions import (
+    PLAN_APPROVAL_WAIT,
+    TOOL_APPROVAL_WAIT,
     approval_action,
     approval_question,
     approval_reason,
@@ -207,21 +209,21 @@ class BrowserAnswerer:
         )
         terminal = None if self._terminal_approval is None else partial(self._terminal_approval, request)
         response = await self._ask(
-            approval_question(request), approval=approval, approval_wait='a tool approval', terminal=terminal
+            approval_question(request), approval=approval, approval_wait=TOOL_APPROVAL_WAIT, terminal=terminal
         )
         return decision(response)
 
     async def approve_plan(self, request: PlanApprovalRequest) -> PlanApprovalDecision:
         """Ask whether a proposed plan is approved, in the browser and racing the terminal when present."""
         terminal = None if self._terminal_plan_approval is None else partial(self._terminal_plan_approval, request)
-        response = await self._ask(plan_approval_question(request), approval_wait='a plan approval', terminal=terminal)
+        response = await self._ask(plan_approval_question(request), approval_wait=PLAN_APPROVAL_WAIT, terminal=terminal)
         return plan_approval_decision(response)
 
     async def approve_call(self, call: ToolCallPart) -> PermissionDecision:
         """Ask whether a held call `/permissions` does not hold may run, such as a `requires_approval=True` tool's."""
         request = call_approval_question(call)
         terminal = None if self._terminal is None else partial(self._terminal, request)
-        return decision(await self._ask(request, approval_wait='a tool approval', terminal=terminal))
+        return decision(await self._ask(request, approval_wait=TOOL_APPROVAL_WAIT, terminal=terminal))
 
     async def _ask(
         self,

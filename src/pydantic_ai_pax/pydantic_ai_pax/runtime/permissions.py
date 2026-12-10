@@ -246,8 +246,12 @@ class ApprovalHandler(HandleDeferredToolCalls[AgentDepsT]):
     """Answers the calls `Permissions` holds by asking someone; a session that binds one is attended."""
 
 
+TOOL_APPROVAL_WAIT = 'a tool approval'
+PLAN_APPROVAL_WAIT = 'a plan approval'
+
+
 @contextmanager
-def wait_for_approval(reason: str = 'a tool approval') -> Generator[None]:
+def wait_for_approval(reason: str = TOOL_APPROVAL_WAIT) -> Generator[None]:
     """Report an approval user wait on the handled live session until the block exits."""
     session = handled_session()
     if session is None:

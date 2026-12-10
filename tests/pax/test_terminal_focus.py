@@ -34,6 +34,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LiveSessions, NoSettings, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.process_plugins import handling
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
+from pydantic_ai_pax.runtime.permissions import TOOL_APPROVAL_WAIT
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
@@ -1114,7 +1115,7 @@ async def test_the_live_count_shows_a_hidden_session_waiting_on_an_approval(
         assert home.status.live() == '', 'hidden sessions render no live segment'
         home.send_input('clean up')
         await settle(lambda: bool(answerer.questions) or home.idle)
-        assert home.live_session.waiting_for == 'a tool approval'
+        assert home.live_session.waiting_for == TOOL_APPROVAL_WAIT
         assert toolbar(other).endswith(' 2 live · 1 waiting')
         assert any('2 live · 1 waiting' in line for line in desk.screen.lines())
         # A second hidden session waiting increases the count and repaints too.
@@ -1159,7 +1160,7 @@ async def test_the_live_count_shows_a_terminal_only_hidden_session_waiting_on_an
         home.send_input(f'/resume {b.conversation.conversation_id}')
         await until(desk.live, lambda: terminal.shown is other and home.idle)
         home.send_input('clean up')
-        await until(desk.live, lambda: home.live_session.waiting_for == 'a tool approval')
+        await until(desk.live, lambda: home.live_session.waiting_for == TOOL_APPROVAL_WAIT)
         assert toolbar(other).endswith(' 2 live · 1 waiting')
         assert any('2 live · 1 waiting' in line for line in desk.screen.lines())
         assert home.live_session.interrupt()

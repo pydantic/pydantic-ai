@@ -28,6 +28,8 @@ from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_pax.plugins import ComposerAnswerer, FullScreen, Plugin
 from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.runtime.permissions import (
+    PLAN_APPROVAL_WAIT,
+    TOOL_APPROVAL_WAIT,
     approval_handler,
     approval_question,
     decision,
@@ -227,7 +229,7 @@ def terminal_approver(answerer: TerminalAnswerer) -> Approver:
     """Ask about each call `Permissions` holds in the terminal's picker."""
 
     async def approve(request: PermissionRequest) -> PermissionDecision:
-        with wait_for_approval():
+        with wait_for_approval(TOOL_APPROVAL_WAIT):
             return decision(await answerer.ask_approval(request))
 
     return approve
@@ -237,7 +239,7 @@ def terminal_plan_approver(answerer: TerminalAnswerer) -> PlanApprover:
     """Ask about each `exit_plan_mode` call `PlanMode` holds in the terminal's picker or composer."""
 
     async def approve(request: PlanApprovalRequest) -> PlanApprovalDecision:
-        with wait_for_approval('a plan approval'):
+        with wait_for_approval(PLAN_APPROVAL_WAIT):
             return plan_approval_decision(await answerer.ask_plan_approval(request))
 
     return approve
