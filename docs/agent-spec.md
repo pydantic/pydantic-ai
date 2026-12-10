@@ -96,7 +96,7 @@ Keyword arguments interact with spec fields as follows:
 * **`model_settings`** — merged additively: keyword argument settings override matching spec settings.
 * **`output_type`** — takes precedence over `output_schema` from the spec.
 
-Both methods construct the class they're called on, so calling one on an `Agent` subclass returns that subclass.
+[`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec] and [`Agent.from_file`][pydantic_ai.agent.Agent.from_file] construct the class they're called on, so calling either on a subclass of [`Agent`][pydantic_ai.agent.Agent] returns an instance of that subclass.
 
 The spec may omit `model`; it can instead be supplied to `Agent.from_spec` or when running the agent.
 
