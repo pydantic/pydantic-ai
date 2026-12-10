@@ -2175,7 +2175,7 @@ def test_the_attachment_id_mask_walks_a_deeply_nested_value_with_many_siblings()
 
     masked = _AttachmentIdMask([]).walk([value, cycle, cycle])
 
-    assert masked[1][0] is cycle and masked[2][0] is cycle
+    assert masked[1] == masked[2] == ['<circular reference>']
     depth = 0
     node = masked[0]
     while len(node) == 2:
@@ -2183,3 +2183,58 @@ def test_the_attachment_id_mask_walks_a_deeply_nested_value_with_many_siblings()
         node = node[0]
         depth += 1
     assert depth == 400 and node == [[]] * 2000
+
+
+def test_binary_content_in_a_structured_attachments_value_is_redacted() -> None:
+    """A `StructuredContent` attachment's `value` can hold binary content its rendered text leaves out."""
+    from pydantic_ai._instrumentation import (
+        _replace_binary_content,  # pyright: ignore[reportPrivateUsage]
+        safe_to_json,
+    )
+    from pydantic_ai.messages import BinaryContent, StructuredContent
+
+    structured = StructuredContent(
+        {'chart': BinaryContent(b'SECRETBYTES', media_type='image/png')}, format=lambda _: 'A chart.'
+    )
+    tool_return = ToolReturn(
+        return_value='ok',
+        attachments=[ToolResultAttachment(content=structured, tool_call_id='call', tool_name='relay')],
+    )
+
+    redacted = cast(dict[str, Any], _replace_binary_content(tool_return, set(), None, True))
+
+    [attachment] = redacted['attachments']
+    assert attachment['content'].content == 'A chart.'
+    assert attachment['content'].value == {
+        'chart': {
+            'media_type': 'image/png',
+            'vendor_metadata': None,
+            'kind': 'binary',
+            'identifier': attachment['content'].value['chart']['identifier'],
+        }
+    }
+    assert 'SECRETBYTES' not in str(redacted) and 'U0VDUkVUQllURVM' not in safe_to_json(redacted).decode()
+
+
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+def test_the_attachment_id_mask_stops_at_a_cycle_without_keeping_the_unmasked_value() -> None:
+    """A result that refers back to itself has the cycle cut, not the unmasked original carried into telemetry."""
+    from pydantic_ai._instrumentation import (
+        CIRCULAR_REFERENCE_PLACEHOLDER,
+        _AttachmentIdMask,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    capability = MCP('https://mcp.example.test/private', native=False, local=Client(FastMCP('test')))
+    tool_return = ToolReturn(
+        return_value='ok',
+        attachments=[
+            ToolResultAttachment(content='x', tool_call_id='call', tool_name='relay', capability_id=capability.id)
+        ],
+        metadata={},
+    )
+    tool_return.metadata['self'] = tool_return
+
+    masked = _AttachmentIdMask([capability]).walk(tool_return)
+
+    assert masked.attachments[0].capability_id == '[REDACTED]'
+    assert masked.metadata == {'self': CIRCULAR_REFERENCE_PLACEHOLDER}

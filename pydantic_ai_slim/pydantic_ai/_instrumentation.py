@@ -464,6 +464,7 @@ def _replace_binary_content(
         BaseToolReturnPart,
         BinaryContent,
         FileUrl,
+        StructuredContent,
         TextContent,
         ToolReturn,
         is_multi_modal_content,
@@ -500,6 +501,9 @@ def _replace_binary_content(
             case FileUrl():
                 # Its `vendor_metadata` is typed `Any`, so a URL's can carry a binary preview.
                 return replace(value, vendor_metadata=walk(value.vendor_metadata))
+            case StructuredContent():
+                # Its `value` is typed `Any` too, and is serialized next to the text rendered from it.
+                return replace(value, value=walk(value.value), metadata=walk(value.metadata))
             case TextContent():
                 # Its `metadata` is typed `Any`, so it can hold binary content, as in a tool result's attachment.
                 return replace(value, metadata=walk(value.metadata))
@@ -767,7 +771,10 @@ class _AttachmentIdMask:
             active = set()
         # Taken before the `isinstance` check, which leaves a container's type arguments unknown.
         identity = id(value)
-        if identity in active or not isinstance(value, (ToolReturn, BaseToolReturnPart, Mapping, list, tuple)):
+        if identity in active:
+            # Keeping the container would keep its IDs unmasked; the binary walker stops a cycle the same way.
+            return CIRCULAR_REFERENCE_PLACEHOLDER
+        if not isinstance(value, (ToolReturn, BaseToolReturnPart, Mapping, list, tuple)):
             return value
         active.add(identity)
         try:
