@@ -971,8 +971,8 @@ class TestSpritesSandbox:
         connected_at: list[float] = []
         deadlines: list[float] = []
 
-        async def observed_connect(*args: Any, **kwargs: Any) -> Any:
-            socket = await connect(*args, **kwargs)
+        async def observed_connect(url: str, **kwargs: object) -> FakeExecSocket:
+            socket = await connect(url, **kwargs)
             connected_at.append(anyio.current_time())
             return socket
 
