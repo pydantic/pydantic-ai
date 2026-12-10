@@ -111,11 +111,12 @@ class TestWorkingDir:
             )
             with pytest.raises(UserError, match=message):
                 await agent.run('go')
-        # Two `working_dir`s: whichever checks first names the other.
+        # Two `working_dir`s: whichever checks first names the other. Two `Shell`s share an id, so `Agent(...)`
+        # combines them, which refuses the two directories before any run.
         pair = [Shell[object](working_dir=other_dir), make(tmp_path)]
-        agent = Agent(TestModel(call_tools=[]), capabilities=pair if other_first else pair[::-1])
-        with pytest.raises(UserError, match='so the run cannot also use `') as raised:
-            await agent.run('go')
+        refusal = 'disagree on `working_dir`' if owner == 'Shell' else 'so the run cannot also use `'
+        with pytest.raises(UserError, match=refusal) as raised:
+            await Agent(TestModel(call_tools=[]), capabilities=pair if other_first else pair[::-1]).run('go')
         assert str(other_dir) in str(raised.value)
 
     async def test_a_wrapper_around_it_is_not_another_workspace(
