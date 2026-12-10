@@ -1223,7 +1223,8 @@ async def test_a_lower_path_that_is_a_link_out_of_the_workspace_does_not_bring_i
     direct = str(outside / 'AGENTS.md')
 
     assert await plain.authority_of(direct) == 'none'
-    for lower in ({'linked': 'operator'}, {'vendor': 'none', 'vendor/rules': 'operator'}):
+    lowers: list[dict[str, Authority]] = [{'linked': 'operator'}, {'vendor': 'none', 'vendor/rules': 'operator'}]
+    for lower in lowers:
         ws = AuthorityWorkspace(plain, lower=lower)
         assert await ws.authority_of(direct) == 'none'
         assert await ws.authority_of('linked/AGENTS.md') == 'none'
