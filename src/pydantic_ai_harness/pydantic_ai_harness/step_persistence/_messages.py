@@ -1,60 +1,119 @@
-"""Storing each snapshot message once, shared by the step stores."""
+"""Storing each snapshot message and long `instructions` once, shared by the step stores."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-from typing import cast
+import re
+from collections.abc import Iterable, Mapping
 
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
-from pydantic_ai_harness.media import MediaContext, MediaStore, externalize_media, restore_media
+from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
 
-# Every request repeats the run's instructions, so any this long are stored once in the media store.
+# Every request repeats the run's instructions, so any this long are stored once by SHA-256.
 _INSTRUCTIONS_THRESHOLD_BYTES = 1024
-_INSTRUCTIONS_URI = '__harness_instructions_uri__'
-_INSTRUCTIONS_CONTEXT = MediaContext(media_type='text/plain')
+_INSTRUCTIONS_SHA256 = '__harness_instructions_sha256__'
+_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 
 
-def _requests(tree: object) -> list[dict[str, object]]:
-    """The serialized `ModelRequest`s of a history tree, a list of message dicts."""
-    return [m for m in cast('list[dict[str, object]]', tree) if m.get('kind') == 'request']
+def instruction_ref(message: object) -> str | None:
+    """The stored-instructions SHA-256 on a serialized `ModelRequest`, or `None`."""
+    if not is_object_dict(message) or message.get('kind') != 'request':
+        return None
+    ref = message.get('instructions')
+    if not is_object_dict(ref):
+        return None
+    sha256 = ref.get(_INSTRUCTIONS_SHA256)
+    if ref.keys() != {_INSTRUCTIONS_SHA256} or not isinstance(sha256, str) or not _SHA256_RE.fullmatch(sha256):
+        raise ValueError(f'invalid stored instructions reference: {ref!r}')
+    return sha256
 
 
-async def externalize_history(tree: object, *, media_store: MediaStore, threshold_bytes: int) -> object:
-    """`externalize_media`, and each request's long `instructions` replaced by a reference to one stored copy."""
-    tree = await externalize_media(tree, media_store=media_store, threshold_bytes=threshold_bytes)
-    uris: dict[str, str] = {}
-    for request in _requests(tree):
-        instructions = request.get('instructions')
+def instruction_refs(messages: object) -> set[str]:
+    """The distinct instructions SHA-256 keys referenced by a serialized history."""
+    if not is_object_list(messages):
+        return set()
+    refs: set[str] = set()
+    for message in messages:
+        if (sha256 := instruction_ref(message)) is not None:
+            refs.add(sha256)
+    return refs
+
+
+def instruction_refs_in_json(messages: Iterable[str]) -> set[str]:
+    """The distinct instructions SHA-256 keys referenced in serialized message JSON strings."""
+    refs: set[str] = set()
+    for text in messages:
+        if _INSTRUCTIONS_SHA256 not in text:
+            continue
+        try:
+            sha256 = instruction_ref(json.loads(text))
+        except ValueError:
+            continue
+        if sha256 is not None:
+            refs.add(sha256)
+    return refs
+
+
+def extract_instructions(messages: list[object]) -> tuple[list[object], dict[str, str]]:
+    """Replace each request's long `instructions` with a SHA-256 reference and return the stored payloads."""
+    hashes: dict[str, str] = {}
+    stored: dict[str, str] = {}
+    out: list[object] = []
+    changed = False
+    for message in messages:
+        if not is_object_dict(message) or message.get('kind') != 'request':
+            out.append(message)
+            continue
+        instructions = message.get('instructions')
         if not isinstance(instructions, str):
+            out.append(message)
             continue
-        raw = instructions.encode('utf-8', errors='surrogatepass')
-        if len(raw) < _INSTRUCTIONS_THRESHOLD_BYTES:
-            continue
-        if (uri := uris.get(instructions)) is None:
-            uri = uris[instructions] = await media_store.put(raw, context=_INSTRUCTIONS_CONTEXT)
+        if (sha256 := hashes.get(instructions)) is None:
+            if len(instructions.encode('utf-8', errors='surrogatepass')) < _INSTRUCTIONS_THRESHOLD_BYTES:
+                out.append(message)
+                continue
+            dumped = json.dumps(instructions)
+            sha256 = hashes[instructions] = hashlib.sha256(dumped.encode('utf-8')).hexdigest()
+            stored[sha256] = dumped
         # `ModelRequest.instructions` is a string, so a mapping here can only be this reference.
-        request['instructions'] = {_INSTRUCTIONS_URI: uri}
-    return tree
+        out.append({**message, 'instructions': {_INSTRUCTIONS_SHA256: sha256}})
+        changed = True
+    return (out if changed else messages), stored
 
 
-async def restore_history(tree: object, *, media_store: MediaStore) -> object:
-    """Inverse of `externalize_history`."""
-    tree = await restore_media(tree, media_store=media_store)
-    texts: dict[str, str] = {}
-    for request in _requests(tree):
-        reference = request.get('instructions')
-        if not isinstance(reference, dict):
+def _decode_instructions(sha256: str, stored: Mapping[str, str]) -> str:
+    raw = stored.get(sha256)
+    if raw is None:
+        raise ValueError(f'snapshot references missing stored instructions: {sha256}')
+    if hashlib.sha256(raw.encode('utf-8')).hexdigest() != sha256:
+        raise ValueError(f'stored instructions digest mismatch for {sha256}')
+    decoded: object = json.loads(raw)
+    if not isinstance(decoded, str):
+        raise ValueError(f'stored instructions payload is not a string for {sha256}')
+    return decoded
+
+
+def restore_instructions(messages: object, stored: Mapping[str, str]) -> object:
+    """Restore extracted `instructions` references from `stored`, verifying each SHA-256 digest."""
+    if not is_object_list(messages):
+        return messages
+    verified: dict[str, str] = {}
+    out: list[object] = []
+    changed = False
+    for message in messages:
+        sha256 = instruction_ref(message)
+        if sha256 is None:
+            out.append(message)
             continue
-        uri = cast('dict[str, str]', reference)[_INSTRUCTIONS_URI]
-        if (text := texts.get(uri)) is None:
-            text = texts[uri] = (await media_store.get(uri, context=_INSTRUCTIONS_CONTEXT)).decode(
-                'utf-8', errors='surrogatepass'
-            )
-        request['instructions'] = text
-    return tree
+        if (text := verified.get(sha256)) is None:
+            text = verified[sha256] = _decode_instructions(sha256, stored)
+        assert is_object_dict(message)
+        out.append({**message, 'instructions': text})
+        changed = True
+    return out if changed else messages
 
 
 def keyed_messages(messages: list[object]) -> list[tuple[str, str]]:

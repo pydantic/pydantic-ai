@@ -388,9 +388,12 @@ compacted history, and retention may delete older ones.
     - `snapshots/{seq}.json`: `ContinuableSnapshot`s, named by a per-run
       counter rather than `step_index`, which resets to 0 each `Agent.run` call
       and would collide when a `run_id` is reused.
+    - `instructions/{sha256}.json`: distinct `ModelRequest.instructions` of
+      1 KiB or more, keyed by SHA-256.
 - `SqliteStepStore(database='runs.db')`: one SQLite file with tables `runs`,
   `events`, `snapshots`, `snapshot_idempotency_keys`, `tool_effects`,
-  `snapshot_messages` and `snapshot_message_refs` (see
+  `snapshot_messages`, `snapshot_message_refs`, `snapshot_instructions`, and
+  `snapshot_message_instructions` (see
   [Storing each message once](#storing-each-message-once)), and `media` (see
   [Persisting media](#persisting-media)). It uses WAL mode; a write waits up to
   30 seconds for another writer, such as another process, before raising
@@ -561,20 +564,33 @@ return the same messages. Deleting a snapshot, by pruning or
 `SqliteSessionStore.delete`, also deletes messages no remaining snapshot
 references.
 
-Databases from earlier releases keep working: their rows hold history inline and
-still read, and new snapshots store messages once. Earlier releases can't read
-the new rows, so don't downgrade a store a newer release wrote to. Old rows keep
-their history until pruned or their conversation is deleted, and SQLite keeps
-freed space until you run `VACUUM`.
+Every `ModelRequest` also repeats the run's `instructions`, so
+`SqliteStepStore`, `FileStepStore`, `PostgresStepStore`, and `MongoStepStore`
+store each distinct `instructions` string of 1 KiB or more once by SHA-256
+inside the step store's own storage -- never in the `MediaStore` -- and verify
+the digest on read. `SqliteStepStore` keeps them in `snapshot_instructions`
+linked through `snapshot_message_instructions` and deletes unreferenced rows by
+trigger on pruning or `SqliteSessionStore.delete`. `FileStepStore` keeps them in
+`<run_id>/instructions/{sha256}.json` and deletes files no retained snapshot
+references when pruning. `PostgresStepStore` and `MongoStepStore` store them in
+`{table}_messages` / `snapshot_messages` alongside message rows.
+
+Databases from earlier releases keep working: their rows hold history and
+instructions inline and still read, and new snapshots store messages and long
+instructions once. Earlier releases can't read the new rows, so don't downgrade
+a store a newer release wrote to. Old rows keep their history until pruned or
+their conversation is deleted, and SQLite keeps freed space until you run
+`VACUUM`.
 
 `PostgresStepStore` and `MongoStepStore` also store each message once
 (`{table}_messages`, `snapshot_messages`), each snapshot holding its message
-keys in order. Unlike SQLite, they keep messages after their snapshots are
-pruned, as with media, because with concurrent writers deleting a message with
-its last snapshot could race a save about to reference it. So pruning neither
-bounds their size nor removes that content, such as messages compaction
-replaced. `FileStepStore` still writes each snapshot as a complete JSON file, so
-a run directory stays readable and greppable on its own.
+keys in order. Unlike SQLite, they keep messages and stored instructions after
+their snapshots are pruned, as with media, because with concurrent writers
+deleting a row with its last snapshot could race a save about to reference it.
+So pruning neither bounds their size nor removes that content, such as messages
+compaction replaced. `FileStepStore` still writes each snapshot as a JSON file
+(with long instructions deduplicated under `<run_id>/instructions/`), so a run
+directory stays readable and greppable on its own.
 
 ## Persisting media
 
@@ -584,10 +600,8 @@ message past MongoDB's 16 MiB document cap. Every store except
 `InMemoryStepStore` moves any `BinaryContent.data` or string part `content` at
 or above `media_threshold_bytes` (default 64 KiB, shared by binary and text) to
 a `MediaStore` and leaves a content-addressed `media+sha256://` URI in the
-snapshot; `media_store=None` is the only opt-out. A request's `instructions` of
-1 KiB or more, which every request in a run repeats, are stored there too, once
-per distinct value. Reads are transparent: `latest_snapshot(...).messages`
-returns the original bytes and text.
+snapshot; `media_store=None` is the only opt-out. Reads are transparent:
+`latest_snapshot(...).messages` returns the original bytes and text.
 
 The marker format is versioned and upgrade-only: current readers restore older
 snapshots, but older releases can misread or reject newer markers, so keep a

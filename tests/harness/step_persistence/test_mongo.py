@@ -9,6 +9,7 @@ The store uses only the async collection surface `mongomock-motor` provides
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import UTC, datetime, timedelta, timezone
 
@@ -669,3 +670,45 @@ class TestMongoStepStoreStoresEachMessageOnce:
             await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=step, messages=history))
 
         assert [s.messages for s in await store.list_snapshots(run_id='r1')] == histories
+
+    async def test_repeated_instructions_are_stored_once_outside_media_and_verified(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = _mock_client()
+        store = MongoStepStore(client=client, database='t')
+        instructions = 'Follow the rules. ' * 500
+        history: list[ModelMessage] = []
+        for turn in range(20):
+            history += [
+                ModelRequest(parts=[UserPromptPart(content=f'question {turn}')], instructions=instructions),
+                ModelResponse(parts=[TextPart(content=f'answer {turn}')]),
+            ]
+        history.append(ModelRequest(parts=[UserPromptPart(content='short')], instructions='Be brief.'))
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
+
+        # 41 messages + 1 shared instructions document; nothing written to `media`.
+        assert await client['t']['snapshot_messages'].count_documents({}) == len(history) + 1
+        assert await client['t']['media'].count_documents({}) == 0
+        snap = await store.latest_snapshot(run_id='r1')
+        assert snap is not None
+        assert snap.messages == history
+        assert [s.messages for s in await store.list_snapshots(run_id='r1')] == [history]
+
+        # Tampering with the stored instructions document fails the SHA-256 digest check.
+        await client['t']['snapshot_messages'].update_one(
+            {'message': {'$regex': '^"Follow the rules\\.'}},
+            {'$set': {'message': json.dumps('Tampered instructions.')}},
+        )
+        with pytest.raises(ValueError, match='digest mismatch'):
+            await store.latest_snapshot(run_id='r1')
+        with caplog.at_level(logging.WARNING):
+            assert await store.list_snapshots(run_id='r1') == []
+        assert any('unparsable' in record.message for record in caplog.records)
+
+        # Non-string instruction document is treated as missing.
+        await client['t']['snapshot_messages'].update_one(
+            {'message': {'$regex': '^"Tampered instructions\\.'}},
+            {'$set': {'message': 42}},
+        )
+        with pytest.raises(ValueError, match='missing stored instructions'):
+            await store.latest_snapshot(run_id='r1')

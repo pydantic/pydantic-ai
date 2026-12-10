@@ -21,9 +21,9 @@ lifecycle.
   whose `step_index` reset to 0 cannot clobber an earlier snapshot. `messages`
   holds `{"message_refs": [sha256, ...]}`; rows written before messages were
   stored once hold the history's JSON list, and still read.
-- `{table}_messages` -- each message's JSON once, keyed by its SHA-256. Like
-  externalized media, a message stays when the snapshots referencing it are
-  pruned.
+- `{table}_messages` -- each message's JSON and each distinct long
+  `instructions` string once, keyed by SHA-256. Like externalized media, rows
+  stay when the snapshots referencing them are pruned.
 - `{table}_snapshot_keys` -- `(run_id, idempotency_key)` primary key; replay
   suppression retained after pruning.
 - `{table}_tool_effects` -- upsert per `(run_id, tool_call_id)`.
@@ -50,14 +50,17 @@ from pydantic_ai_harness.media import (
     PostgresConnection,
     PostgresMediaStore,
     PostgresPool,
+    externalize_media,
+    restore_media,
 )
 from pydantic_ai_harness.step_persistence._messages import (
     MessageRefs,
-    externalize_history,
+    extract_instructions,
+    instruction_refs_in_json,
     keyed_messages,
     message_refs,
     referenced_history_json,
-    restore_history,
+    restore_instructions,
 )
 from pydantic_ai_harness.step_persistence._store import (
     _DEFAULT_MEDIA_THRESHOLD_BYTES,  # pyright: ignore[reportPrivateUsage]
@@ -351,12 +354,12 @@ class PostgresStepStore:
 
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
         await self._ensure_schema()
-        messages_json: object = json.loads(ModelMessagesTypeAdapter.dump_json(snapshot.messages).decode('utf-8'))
+        messages_json: object = ModelMessagesTypeAdapter.dump_python(snapshot.messages, mode='json')
         # Externalize before opening the transaction: the default media store
         # acquires its own connection from the same pool, so doing it inside
         # would hold two connections per save and can exhaust a small pool.
         if self._media_store is not None:
-            messages_json = await externalize_history(
+            messages_json = await externalize_media(
                 messages_json,
                 media_store=self._media_store,
                 threshold_bytes=self._media_threshold_bytes,
@@ -374,8 +377,9 @@ class PostgresStepStore:
                 )
                 if claimed is None:
                     return
-            keyed = keyed_messages(_OBJECT_LIST_ADAPTER.validate_python(messages_json))
-            await self._store_messages(connection, dict(keyed))
+            extracted, instructions = extract_instructions(_OBJECT_LIST_ADAPTER.validate_python(messages_json))
+            keyed = keyed_messages(extracted)
+            await self._store_messages(connection, {**instructions, **dict(keyed)})
             await connection.execute(
                 f'INSERT INTO {self._snapshots_table} ({_SNAPSHOT_COLUMNS}) '
                 'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
@@ -407,7 +411,7 @@ class PostgresStepStore:
             )
 
     async def _load_messages(self, connection: PostgresConnection, rows: Sequence[Sequence[object]]) -> dict[str, str]:
-        """The stored messages the snapshot rows reference, by key."""
+        """The stored messages and instructions the snapshot rows reference, by key."""
         refs = {
             ref
             for row in rows
@@ -419,7 +423,14 @@ class PostgresStepStore:
         found = await connection.fetch(
             f'SELECT sha256, message FROM {self._messages_table} WHERE sha256 = ANY($1::text[])', sorted(refs)
         )
-        return {str(sha256): str(message) for sha256, message in found}
+        stored = {str(sha256): str(message) for sha256, message in found}
+        inst_refs = instruction_refs_in_json(stored.values()) - stored.keys()
+        if inst_refs:
+            inst_found = await connection.fetch(
+                f'SELECT sha256, message FROM {self._messages_table} WHERE sha256 = ANY($1::text[])', sorted(inst_refs)
+            )
+            stored.update((str(sha256), str(message)) for sha256, message in inst_found)
+        return stored
 
     async def _prune_snapshots(self, connection: PostgresConnection, run_id: str) -> None:
         """Delete this run's snapshot rows outside the retain set when bounded.
@@ -466,9 +477,9 @@ class PostgresStepStore:
         refs = message_refs(messages_text)
         if refs is not None:
             messages_text = referenced_history_json(refs, stored)
-        messages_json: object = json.loads(messages_text)
+        messages_json: object = restore_instructions(json.loads(messages_text), stored)
         if self._media_store is not None:
-            messages_json = await restore_history(messages_json, media_store=self._media_store)
+            messages_json = await restore_media(messages_json, media_store=self._media_store)
         messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
             messages_json, context=STORED_HISTORY_CONTEXT
         )

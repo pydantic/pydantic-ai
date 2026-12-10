@@ -19,9 +19,9 @@ Collections (created lazily on first write):
   `run_id` whose `step_index` reset to 0 cannot clobber an earlier snapshot.
   `messages` holds `{"message_refs": [sha256, ...]}`; documents written before
   messages were stored once hold the history's JSON list, and still read.
-- `snapshot_messages` -- `_id = sha256`, each message's JSON once. Like
-  externalized media, a message stays when the snapshots referencing it are
-  pruned.
+- `snapshot_messages` -- `_id = sha256`, each message's JSON and each distinct
+  long `instructions` string once. Like externalized media, documents stay when
+  the snapshots referencing them are pruned.
 - `snapshot_idempotency_keys` -- replay suppression retained after pruning.
 - `tool_effects` -- upsert per `(run_id, tool_call_id)`.
 - `counters` -- one document per sequence name, incremented atomically with
@@ -43,15 +43,16 @@ from pymongo.errors import BulkWriteError, DuplicateKeyError
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._mongo_driver_info import harness_driver_info
-from pydantic_ai_harness.media import MediaStore
+from pydantic_ai_harness.media import MediaStore, externalize_media, restore_media
 from pydantic_ai_harness.media._mongo import MongoMediaStore
 from pydantic_ai_harness.step_persistence._messages import (
     MessageRefs,
-    externalize_history,
+    extract_instructions,
+    instruction_refs_in_json,
     keyed_messages,
     message_refs,
     referenced_history_json,
-    restore_history,
+    restore_instructions,
 )
 from pydantic_ai_harness.step_persistence._store import (
     _DEFAULT_MEDIA_THRESHOLD_BYTES,  # pyright: ignore[reportPrivateUsage]
@@ -261,14 +262,16 @@ class MongoStepStore:
 
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
         await self._ensure_indexes()
-        messages_json: object = json.loads(ModelMessagesTypeAdapter.dump_json(snapshot.messages).decode('utf-8'))
+        messages_json: object = ModelMessagesTypeAdapter.dump_python(snapshot.messages, mode='json')
         if self._media_store is not None:
-            messages_json = await externalize_history(
+            messages_json = await externalize_media(
                 messages_json,
                 media_store=self._media_store,
                 threshold_bytes=self._media_threshold_bytes,
             )
-        keyed = keyed_messages(_OBJECT_LIST_ADAPTER.validate_python(messages_json))
+        extracted, instructions = extract_instructions(_OBJECT_LIST_ADAPTER.validate_python(messages_json))
+        keyed = keyed_messages(extracted)
+        to_store = {**instructions, **dict(keyed)}
         doc: _MongoDocument = {
             'run_id': snapshot.run_id,
             'step_index': snapshot.step_index,
@@ -282,7 +285,7 @@ class MongoStepStore:
         }
         if snapshot.idempotency_key is None:
             del doc['idempotency_key']
-            await self._store_messages(dict(keyed))
+            await self._store_messages(to_store)
             doc['seq'] = await self._next_seq('snapshots')
             await self._db['snapshots'].insert_one(doc)
         else:
@@ -290,7 +293,7 @@ class MongoStepStore:
             if await self._db['snapshot_idempotency_keys'].find_one({'_id': key_id}) is not None:
                 return
             # Before the snapshot, so a reader never sees it without its messages.
-            await self._store_messages(dict(keyed))
+            await self._store_messages(to_store)
             doc['seq'] = await self._next_seq('snapshots')
             try:
                 await self._db['snapshots'].insert_one(doc)
@@ -322,7 +325,7 @@ class MongoStepStore:
         return find_message_docs(self._db['snapshot_messages'], keys, projection)
 
     async def _load_messages(self, docs: list[_MongoDocument]) -> dict[str, str]:
-        """The stored messages the snapshot documents reference, by key."""
+        """The stored messages and instructions the snapshot documents reference, by key."""
         refs = {
             ref
             for doc in docs
@@ -334,6 +337,11 @@ class MongoStepStore:
             # A message that isn't text is left out, so reading its snapshot fails as a missing message.
             if isinstance(message := doc.get('message'), str):
                 stored[str(doc['_id'])] = message
+        inst_refs = instruction_refs_in_json(stored.values()) - stored.keys()
+        if inst_refs:
+            async for doc in self._find_message_docs(inst_refs):
+                if isinstance(message := doc.get('message'), str):
+                    stored[str(doc['_id'])] = message
         return stored
 
     async def _prune_snapshots(self, run_id: str) -> None:
@@ -369,9 +377,9 @@ class MongoStepStore:
         if refs is not None:
             messages_text = referenced_history_json(refs, stored)
 
-        messages_json: object = json.loads(messages_text)
+        messages_json: object = restore_instructions(json.loads(messages_text), stored)
         if self._media_store is not None:
-            messages_json = await restore_history(messages_json, media_store=self._media_store)
+            messages_json = await restore_media(messages_json, media_store=self._media_store)
         messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
             messages_json, context=STORED_HISTORY_CONTEXT
         )
