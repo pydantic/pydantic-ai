@@ -167,7 +167,8 @@ class FileSystem(AbstractCapability[AgentDepsT]):
     """
 
     content_hashes: bool = True
-    """Whether tool results report content hashes and `write_file`/`edit_file` accept `expected_hash`.
+    """Whether tool results report content hashes, and `write_file`, `edit_file`, `delete_file` and `move_file`
+    accept `expected_hash`.
 
     The hashes give a model optimistic concurrency control over a workspace
     that something else may also be editing. Turn them off for a single-writer

@@ -227,8 +227,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
     approved. Calls no rule matches follow the mode.
 
     The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, `create_directory`, and the
-    opt-in `delete_file`, `move_file`, and `copy_file`, recognized by their tool kind whatever they are named, and commands, the tools whose metadata declares
-    `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do. Sub-agents'
+    opt-in `delete_file`, `move_file`, and `copy_file`, recognized by their tool kind whatever they are named,
+    and commands, the tools whose metadata declares `code_arg_language='shell'` and a `code_arg_name`, as the
+    `Shell` tools that take a command do. Sub-agents'
     runs this capability does not reach are not checked: pass it in `SubAgents(shared_capabilities=[...])`.
 
     `mode` can be a function of the run context. It is read on every call, so a mode changed during a run
