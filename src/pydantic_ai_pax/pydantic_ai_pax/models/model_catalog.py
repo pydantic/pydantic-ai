@@ -36,7 +36,7 @@ CODEX_MODELS = tuple(
 """Subscription models offered in the catalog and setting completions."""
 
 EXTRA_PROVIDERS = frozenset({'github-copilot', 'openai-codex', *hosted.ENDPOINTS})
-"""Provider prefixes core can run but does not list in `known_model_names()`."""
+"""Provider prefixes Pax or core can run that core does not list in `known_model_names()`."""
 
 _SLIM_EXTRA = re.compile(r'pydantic-ai-slim\[([\w-]+)\]')
 """The extra core's missing-SDK `ImportError` names."""
@@ -54,7 +54,7 @@ class CatalogModel:
 
 
 def runnable_providers() -> frozenset[str]:
-    """Provider prefixes that `infer_model` accepts."""
+    """Provider prefixes Pax can run: core's, plus the ones only its resolver accepts."""
     return frozenset(name.partition(':')[0] for name in known_model_names()) | EXTRA_PROVIDERS
 
 

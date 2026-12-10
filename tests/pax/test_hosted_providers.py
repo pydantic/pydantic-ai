@@ -55,6 +55,7 @@ SERVICES = (
     ('synthetic', 'https://api.synthetic.new/openai/v1/'),
     ('deepinfra', 'https://api.deepinfra.com/v1/openai/'),
 )
+PROVIDERS = [provider for provider, _ in SERVICES]
 
 
 @pytest.mark.parametrize(('provider', 'endpoint'), SERVICES)
@@ -78,16 +79,14 @@ async def test_named_provider_resolves_with_its_own_environment(
     check_installed(f'{provider}:vendor/model')
 
 
-@pytest.mark.parametrize(('provider', 'endpoint'), SERVICES)
-def test_commands_do_not_get_the_api_key(provider: str, endpoint: str, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize('provider', PROVIDERS)
+def test_commands_do_not_get_the_api_key(provider: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(f'{provider.upper()}_API_KEY', 'service-key')
     assert f'{provider.upper()}_API_KEY' not in git_environment()
 
 
-@pytest.mark.parametrize(('provider', 'endpoint'), SERVICES)
-async def test_missing_key_never_falls_back_to_openai(
-    provider: str, endpoint: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.parametrize('provider', PROVIDERS)
+async def test_missing_key_never_falls_back_to_openai(provider: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(f'{provider.upper()}_API_KEY', raising=False)
     monkeypatch.setenv('OPENAI_API_KEY', 'never-send-this')
     resolver = ModelResolver(console=Console(file=io.StringIO()))
@@ -115,9 +114,9 @@ async def test_login_saves_and_resolves_the_selected_account(
     assert str(model.client.base_url) == endpoint
 
 
-@pytest.mark.parametrize(('provider', 'endpoint'), SERVICES)
+@pytest.mark.parametrize('provider', PROVIDERS)
 async def test_default_login_is_listed_and_can_sign_out(
-    provider: str, endpoint: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    provider: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def prompt_api_key(*, prompt: object, label: str) -> KeyReference:
         return KeyReference(name='SERVICE_KEY')
@@ -136,8 +135,8 @@ async def test_default_login_is_listed_and_can_sign_out(
     assert not [item for item in accounts(store) if item.provider == provider]
 
 
-@pytest.mark.parametrize(('provider', 'endpoint'), SERVICES)
-async def test_model_key_and_endpoint_overrides(provider: str, endpoint: str, tmp_path: Path) -> None:
+@pytest.mark.parametrize('provider', PROVIDERS)
+async def test_model_key_and_endpoint_overrides(provider: str, tmp_path: Path) -> None:
     save_key(name='OVERRIDE', value='override-key')
     store = SettingsStore(tmp_path / 'settings.db')
     name = f'{provider}@work:model'
@@ -149,9 +148,9 @@ async def test_model_key_and_endpoint_overrides(provider: str, endpoint: str, tm
     assert model.system == provider
 
 
-@pytest.mark.parametrize(('provider', 'endpoint'), SERVICES)
+@pytest.mark.parametrize('provider', PROVIDERS)
 async def test_explicit_profile_does_not_fall_back_to_environment(
-    provider: str, endpoint: str, monkeypatch: pytest.MonkeyPatch
+    provider: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(f'{provider.upper()}_API_KEY', 'environment-key')
     resolver = ModelResolver(console=Console(file=io.StringIO()))
