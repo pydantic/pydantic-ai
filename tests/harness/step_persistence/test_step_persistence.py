@@ -735,7 +735,9 @@ class TestFileStepStore:
         top, listed, nested = (cast(ToolReturnPart, part).content for part in snapshot.messages[-1].parts)
         rebuilt = ImageUrl('https://example.com/chart.png', media_type='image/png', identifier=local.identifier)
         assert top == rebuilt
+        assert isinstance(top, ImageUrl)
         assert top.force_download is False
+        assert isinstance(listed, list)
         assert listed == [rebuilt, *saved_others]
         assert nested == {'outer': {'files': [rebuilt, *saved_others]}}
         assert [type(item) for item in listed[1:]] == [dict, dict, dict]
