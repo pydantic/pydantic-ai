@@ -1124,6 +1124,31 @@ async def test_capability_loaded_before_a_compaction_marker_is_unloaded_when_the
     )
 
 
+@pytest.mark.moves_cache_prefix(reason='a loaded capability the run lacks takes its tools out of the request')
+async def test_capability_a_resumed_run_lacks_is_unloaded_even_if_no_factory_returned_it() -> None:
+    """With a per-step `DynamicCapability`, a loaded capability the run doesn't have is unloaded, wherever it came from.
+
+    History doesn't record which capability returned a loaded one, so one an earlier run was given with
+    `agent.run(capabilities=...)` is unloaded too when a later run isn't given it.
+    """
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if responses(messages) == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[DynamicCapability(lambda ctx: None, per_run_step=True)])
+    first = await agent.run('Refund order A1', capabilities=[make_refunds()])
+    second = await agent.run('And order B2?', message_history=first.all_messages())
+    assert [
+        part.unloaded
+        for message in second.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, CapabilityLoadDeltaPart)
+    ] == [['refunds']]
+
+
 async def test_factory_is_called_once_per_step_including_a_resumed_suspended_response() -> None:
     steps: list[int] = []
 

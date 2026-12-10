@@ -6689,12 +6689,13 @@ def _deliver_capability_loads(
 def _record_capability_unloads(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]], targets: Sequence[_messages.ModelRequest]
 ) -> None:
-    """Unload the capabilities history loads that a per-step `DynamicCapability` no longer returns, on `targets`.
+    """Unload the capabilities history loads that the run doesn't have, in a run with a per-step `DynamicCapability`, on `targets`.
 
     A `CapabilityLoadDeltaPart` naming them in `unloaded`, on the request of the step they left at, so a capability
     returned again later has to be loaded again. Recorded after the withdrawal of their instructions, which the
     unload takes out of scope. Read from history, so a retried request or a durable replay finds the unload it
-    already recorded, and a step that sends no request leaves it to the next one.
+    already recorded, and a step that sends no request leaves it to the next one. History doesn't record which
+    capability returned a loaded one, so this covers any the run lacks, such as one an earlier run was given.
     """
     if not has_per_step_capabilities(ctx.deps.capabilities.values()):
         return
