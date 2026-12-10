@@ -415,7 +415,7 @@ class Sessions(Generic[DepsT, OutputT]):
     async def browse(self, source: ImportSource | None, *, unarchive: bool = True) -> str | None:
         """Pick from Pax's sessions and not-yet-imported ones, listing only one agent's sessions at first with `source`.
 
-        Return `None` on cancellation; a successful restore can have no notice.
+        Return `None` on cancellation or when focusing another live session; a restore here can have no notice.
         """
         entries = await self.store.listing(archived=None)
         self.namer.backfill([entry for entry in entries if entry.archived_at is None], client=self.naming)
@@ -489,8 +489,8 @@ class Sessions(Generic[DepsT, OutputT]):
         if (imported := imports.get(selected)) is not None:
             selected = await save_import(self.store, imported, delegations=self.tasks)
         # Another session can be shown while this one runs a turn: that turn goes on.
-        if (notice := await self.show_live(selected)) is not None:
-            return notice
+        if await self.show_live(selected) is not None:
+            return None
         if self.session.running:
             # The browser opens mid-turn, but a running conversation cannot be swapped out.
             return f'A turn is running. Enter /resume {selected} to restore that session once it ends.'
