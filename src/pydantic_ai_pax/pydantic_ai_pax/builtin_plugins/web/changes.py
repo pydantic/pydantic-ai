@@ -435,10 +435,11 @@ async def _git_changes(workspace: Path, *, scope: Literal['uncommitted', 'branch
     base: str | None = None
     try:
         if scope == 'branch':
-            base = await base_branch(workspace, timeout=GIT_TIMEOUT)
-            if base is None:
+            resolved = await base_branch(workspace, timeout=GIT_TIMEOUT)
+            if resolved is None:
                 return Changes(scope=scope, note='No base branch found: neither origin/HEAD nor main or master.')
-            against = (await git(workspace, 'merge-base', 'HEAD', base, timeout=GIT_TIMEOUT)).strip()
+            base, base_commit = resolved
+            against = (await git(workspace, 'merge-base', 'HEAD', base_commit, timeout=GIT_TIMEOUT)).strip()
             result = await diff_against(workspace, against, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT)
         else:
             async with temp_index(workspace, intent_to_add=True, timeout=GIT_TIMEOUT) as index:

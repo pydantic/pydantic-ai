@@ -164,12 +164,16 @@ async def test_special_paths_binary_empty_and_subdirectory(repo: Path) -> None:
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX executable bit')
-async def test_mode_only_change_reports_note(repo: Path) -> None:
+async def test_mode_only_change_reports_meta_rows(repo: Path) -> None:
     mode = (repo / 'keep.py').stat().st_mode
     (repo / 'keep.py').chmod(mode | stat.S_IXUSR)
     bundle = await load_review_bundle(repo, conversation_id='mode-1', persistent=True)
     by_path = {f.path: f for f in bundle.uncommitted.files}
-    assert by_path['keep.py'].note == 'Mode changed.'
+    assert by_path['keep.py'].note is None
+    assert [(e.kind, e.text) for e in by_path['keep.py'].lines] == [
+        ('meta', 'old mode 100644'),
+        ('meta', 'new mode 100755'),
+    ]
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX filename characters')
@@ -402,7 +406,7 @@ async def test_vanished_untracked_file_between_listing_and_snapshot_does_not_fai
 
     async def git_with_vanishing_file(workspace: Path, *args: str, **kwargs: Any) -> bytes:
         result = await real_run_git(workspace, *args, **kwargs)
-        if args and args[0] == 'ls-files':
+        if args and args[0] == 'ls-files' and '--others' in args:
             await to_thread.run_sync(transient.unlink)
         return result
 
@@ -525,6 +529,8 @@ async def test_type_changes_and_ignored_submodule_commits_are_shown(repo: Path) 
     by_path = {f.path: f for f in bundle.uncommitted.files}
     assert set(by_path) == {'keep.py', 'sub'}
     assert [(e.kind, e.raw) for e in by_path['keep.py'].lines if e.kind != 'hunk'] == [
+        ('meta', 'old mode 100644'),
+        ('meta', 'new mode 120000'),
         ('remove', '-stay = 1'),
         ('meta', '\\ new file mode 120000'),
         ('add', '+a.py'),
@@ -1001,3 +1007,336 @@ def test_editor_args_formats_line_numbers_by_editor() -> None:
     assert editor_args(['code'], colon, line=7) == ['code', '/tmp/app.py:2']
     assert editor_args(['hx'], colon, line=7) is None
     assert editor_args(['nvim'], colon, line=7) == ['nvim', '+7', '/tmp/app.py:2']
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX modes and symlinks')
+async def test_mode_metadata_shown_for_mode_only_edit_and_new_symlink(repo: Path) -> None:
+    """Mode-only changes, content+mode changes, and new symlinks expose mode metadata as meta rows."""
+    # Mode-only change.
+    (repo / 'keep.py').chmod((repo / 'keep.py').stat().st_mode | stat.S_IXUSR)
+    # Content + mode change.
+    (repo / 'a.py').write_text('def a():\n    return 2\n')
+    (repo / 'a.py').chmod((repo / 'a.py').stat().st_mode | stat.S_IXUSR)
+    # New symlink.
+    (repo / 'link.py').symlink_to('a.py')
+
+    bundle = await load_review_bundle(repo, conversation_id='mode-meta-1', persistent=True)
+    by_path = {f.path: f for f in bundle.uncommitted.files}
+
+    assert [(e.kind, e.text) for e in by_path['keep.py'].lines] == [
+        ('meta', 'old mode 100644'),
+        ('meta', 'new mode 100755'),
+    ]
+    assert by_path['keep.py'].note is None
+
+    assert [(e.kind, e.text) for e in by_path['a.py'].lines[:2]] == [
+        ('meta', 'old mode 100644'),
+        ('meta', 'new mode 100755'),
+    ]
+    assert any(e.kind == 'add' and 'return 2' in e.text for e in by_path['a.py'].lines)
+
+    assert (by_path['link.py'].lines[0].kind, by_path['link.py'].lines[0].text) == ('meta', 'new file mode 120000')
+    assert any(e.kind == 'add' and e.text == 'a.py' for e in by_path['link.py'].lines)
+
+    # Deleted symlink shows `deleted file mode 120000`.
+    git(repo, 'add', 'link.py')
+    git(repo, 'commit', '-q', '-m', 'add symlink')
+    (repo / 'link.py').unlink()
+    del_bundle = await load_review_bundle(repo, conversation_id='mode-meta-2', persistent=True)
+    del_link = {f.path: f for f in del_bundle.uncommitted.files}['link.py']
+    assert (del_link.lines[0].kind, del_link.lines[0].text) == ('meta', 'deleted file mode 120000')
+
+    # Synthetic mode-changed entry with no mode metadata falls back to `'Mode changed.'`.
+    fallback = module._build_reviewed_file(git_diff.GitDiffFile(path='x.py', status='M'))  # pyright: ignore[reportPrivateUsage]
+    assert fallback.note == 'Mode changed.'
+
+
+def test_parse_unified_diff_shows_cr_only_differences() -> None:
+    """CR-only changes surface a visible `\u240d` marker where sides differ, while uniform CRLF stays clean."""
+    cr_added = '--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-hello\n+hello\r\n'
+    entries, _ = parse_unified_diff(cr_added)
+    assert [(e.kind, e.text) for e in entries if e.kind != 'hunk'] == [
+        ('remove', 'hello'),
+        ('add', 'hello\u240d'),
+    ]
+
+    cr_removed = '--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-hello\r\n+hello\n'
+    entries_rm, _ = parse_unified_diff(cr_removed)
+    assert [(e.kind, e.text) for e in entries_rm if e.kind != 'hunk'] == [
+        ('remove', 'hello\u240d'),
+        ('add', 'hello'),
+    ]
+
+    uniform_crlf = '--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n same\r\n-old\r\n+new\r\n'
+    entries_crlf, _ = parse_unified_diff(uniform_crlf)
+    assert [(e.kind, e.text) for e in entries_crlf if e.kind != 'hunk'] == [
+        ('context', 'same'),
+        ('remove', 'old'),
+        ('add', 'new'),
+    ]
+
+    # Clipping exactly before a second hunk stops cleanly and reports truncation.
+    two_hunks = '--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+b\n@@ -10 +10 @@\n-c\n+d\n'
+    clipped, was_clipped = parse_unified_diff(two_hunks, max_lines=3)
+    assert was_clipped and len(clipped) == 3
+
+
+async def test_builtin_git_conversions_flag_hidden_working_tree_edits(repo: Path) -> None:
+    """Working-tree edits hidden by `ident` or `eol` conversion are still flagged as unreviewed."""
+    (repo / '.gitattributes').write_text('*.id ident\n*.eol text eol=lf\n')
+    (repo / 'tag.id').write_text('$Id$\n')
+    (repo / 'line.eol').write_bytes(b'hello\n')
+    git(repo, 'add', '.gitattributes', 'tag.id', 'line.eol')
+    git(repo, 'commit', '-q', '-m', 'add converted files')
+
+    # Edit inside $Id$ expansion and change LF -> CRLF: update-index normalizes both back to HEAD.
+    (repo / 'tag.id').write_text('$Id: edited payload $\n')
+    (repo / 'line.eol').write_bytes(b'hello\r\n')
+
+    bundle = await load_review_bundle(repo, conversation_id='conv-hide-1', persistent=True)
+    by_path = {f.path: f for f in bundle.uncommitted.files}
+    assert 'tag.id' in by_path and by_path['tag.id'].hides_content
+    assert 'line.eol' in by_path and by_path['line.eol'].hides_content
+
+    # Checkpointing remembers raw bytes and detects a subsequent hidden edit.
+    await save_checkpoint(repo, conversation_id='conv-hide-1', persistent=True, tree_oid=bundle.snapshot_oid)
+    clean = await load_review_bundle(repo, conversation_id='conv-hide-1', persistent=True)
+    assert clean.since_review.files == ()
+    (repo / 'tag.id').write_text('$Id: second payload $\n')
+    again = await load_review_bundle(repo, conversation_id='conv-hide-1', persistent=True)
+    assert [f.path for f in again.since_review.files] == ['tag.id']
+
+    # Editing an `ident` file both outside and inside `$Id$` still flags it even though staged OID changed.
+    (repo / 'tag.id').write_text('$Id: third payload $\nextra = 1\n')
+    mixed = await load_review_bundle(repo, conversation_id='conv-hide-1', persistent=True)
+    assert {f.path: f for f in mixed.uncommitted.files}['tag.id'].hides_content
+
+    # Deleting every tracked file in a repo handles an empty temporary index cleanly.
+    solo = repo.parent / 'solo'
+    solo.mkdir()
+    git(solo, 'init', '-q', '-b', 'main')
+    (solo / 'only.txt').write_text('one\n')
+    git(solo, 'add', 'only.txt')
+    git(solo, 'commit', '-q', '-m', 'init')
+    (solo / 'only.txt').unlink()
+    solo_bundle = await load_review_bundle(solo, conversation_id='solo-1', persistent=True)
+    assert [(f.path, f.status) for f in solo_bundle.uncommitted.files] == [('only.txt', 'D')]
+
+
+async def test_base_branch_ignores_tag_named_main(tmp_path: Path) -> None:
+    """A tag named `main` never shadows `refs/remotes/origin/main` or `refs/heads/main`."""
+    root = tmp_path / 'tag_repo'
+    root.mkdir()
+    git(root, 'init', '-q', '-b', 'trunk')
+    (root / 'f.py').write_text('v = 1\n')
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'c1')
+    git(root, 'tag', 'main')
+    (root / 'f.py').write_text('v = 2\n')
+    git(root, 'commit', '-q', '-am', 'c2')
+    git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    git(root, 'switch', '-q', '-c', 'feature')
+    (root / 'feat.py').write_text('ok = True\n')
+    git(root, 'add', 'feat.py')
+    git(root, 'commit', '-q', '-m', 'feat')
+
+    bundle = await load_review_bundle(root, conversation_id='tag-1', persistent=True)
+    assert bundle.all.base == 'origin/main'
+    assert [f.path for f in bundle.all.files] == ['feat.py']
+
+    # Even when local `refs/heads/main` exists alongside tag `refs/tags/main`, merge-base uses the branch commit.
+    git(root, 'branch', 'main', 'refs/remotes/origin/main')
+    bundle2 = await load_review_bundle(root, conversation_id='tag-2', persistent=True)
+    assert bundle2.all.base == 'main'
+    assert [f.path for f in bundle2.all.files] == ['feat.py']
+
+    # `origin/HEAD` pointing outside `refs/remotes/` and `refs/heads/` (e.g. a tag) is ignored, while `refs/heads/...` works.
+    git(root, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/tags/main')
+    assert (await git_diff.base_branch(root, isolated=True)) is not None
+    tag_ignored = await git_diff.base_branch(root, isolated=True)
+    assert tag_ignored is not None and tag_ignored[0] == 'main'
+    git(root, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/heads/trunk')
+    heads_ref = await git_diff.base_branch(root, isolated=True)
+    assert heads_ref is not None and heads_ref[0] == 'trunk'
+
+
+async def test_staged_content_differing_from_head_and_worktree_is_flagged(repo: Path) -> None:
+    """Paths whose index entry differs from both HEAD and the working tree are surfaced and flagged."""
+    # Case 1: Staged edit reverted on disk (index != HEAD and index != worktree, while worktree == HEAD).
+    (repo / 'keep.py').write_text('stay = 99\n')
+    git(repo, 'add', 'keep.py')
+    (repo / 'keep.py').write_text('stay = 1\n')
+
+    # Case 2: Partially staged file (HEAD != index != worktree).
+    (repo / 'a.py').write_text('def a():\n    return 2\n')
+    git(repo, 'add', 'a.py')
+    (repo / 'a.py').write_text('def a():\n    return 3\n')
+
+    # Case 3: Fully staged file matching worktree (index == worktree): NOT flagged as hidden.
+    (repo / 'staged_ok.py').write_text('ok = 1\n')
+    git(repo, 'add', 'staged_ok.py')
+
+    bundle = await load_review_bundle(repo, conversation_id='staged-1', persistent=True)
+    by_path = {f.path: f for f in bundle.uncommitted.files}
+    assert 'keep.py' in by_path and by_path['keep.py'].hides_content
+    assert by_path['keep.py'].note is not None and 'Staged' in by_path['keep.py'].note
+    assert 'a.py' in by_path and by_path['a.py'].hides_content
+    assert by_path['a.py'].note is not None and 'Staged' in by_path['a.py'].note
+    assert any(e.kind == 'add' and 'return 3' in e.text for e in by_path['a.py'].lines)
+    assert 'staged_ok.py' in by_path and not by_path['staged_ok.py'].hides_content
+
+    # With a checkpoint, `since_review` flags modified staged-divergent files without adding untouched reverted ones.
+    await save_checkpoint(repo, conversation_id='staged-1', persistent=True, tree_oid=bundle.snapshot_oid)
+    (repo / 'a.py').write_text('def a():\n    return 4\n')
+    after_cp = await load_review_bundle(repo, conversation_id='staged-1', persistent=True)
+    assert [f.path for f in after_cp.since_review.files] == ['a.py']
+    assert after_cp.since_review.files[0].hides_content
+
+    # Partially staged only (no hidden reverted file): `extra` is empty while `a.py` stays flagged.
+    git(repo, 'reset', '-q', 'HEAD', '--', 'keep.py')
+    partial_only = await load_review_bundle(repo, conversation_id='staged-1', persistent=True)
+    partial_by_path = {f.path: f for f in partial_only.uncommitted.files}
+    assert 'keep.py' not in partial_by_path and partial_by_path['a.py'].hides_content
+
+
+async def test_index_flags_rescan_present_files_and_keep_sparse_absent(repo: Path) -> None:
+    """Edits to `assume-unchanged` and present `skip-worktree` files are shown; absent sparse files are not deletions."""
+    (repo / 'assume_clean.py').write_text('c = 1\n')
+    (repo / 'skip_present.py').write_text('sp = 1\n')
+    (repo / 'skip_absent.py').write_text('sa = 1\n')
+    git(repo, 'add', 'assume_clean.py', 'skip_present.py', 'skip_absent.py')
+    git(repo, 'commit', '-q', '-m', 'add flagged fixtures')
+
+    git(repo, 'update-index', '--assume-unchanged', 'a.py', 'assume_clean.py')
+    git(repo, 'update-index', '--skip-worktree', 'skip_present.py', 'skip_absent.py')
+    (repo / 'a.py').write_text('def a():\n    return 42\n')
+    (repo / 'skip_present.py').write_text('sp = 2\n')
+    (repo / 'skip_absent.py').unlink()
+    index_before = (repo / '.git' / 'index').read_bytes()
+
+    bundle = await load_review_bundle(repo, conversation_id='flags-1', persistent=True)
+    by_path = {f.path: f for f in bundle.uncommitted.files}
+    assert set(by_path) == {'a.py', 'skip_present.py'}
+    assert any(e.kind == 'add' and 'return 42' in e.text for e in by_path['a.py'].lines)
+    assert any(e.kind == 'add' and 'sp = 2' in e.text for e in by_path['skip_present.py'].lines)
+    assert (repo / '.git' / 'index').read_bytes() == index_before
+
+    # Dual-flagged (`assume-unchanged` + `skip-worktree`) present file is rescanned; absent-only `skip-worktree` does no-op.
+    git(repo, 'update-index', '--no-assume-unchanged', 'a.py', 'assume_clean.py')
+    git(repo, 'update-index', '--no-skip-worktree', 'skip_present.py')
+    git(repo, 'checkout', '-q', '--', 'a.py', 'skip_present.py')
+    # Only absent `skip_absent.py` remains flagged: clean working tree and no deletion.
+    absent_only = await load_review_bundle(repo, conversation_id='flags-2', persistent=True)
+    assert absent_only.uncommitted.files == ()
+    # Dual-flagged (`s`) present file is detected when edited.
+    git(repo, 'update-index', '--assume-unchanged', 'skip_present.py')
+    git(repo, 'update-index', '--skip-worktree', 'skip_present.py')
+    (repo / 'skip_present.py').write_text('sp = 3\n')
+    dual_bundle = await load_review_bundle(repo, conversation_id='flags-3', persistent=True)
+    assert [f.path for f in dual_bundle.uncommitted.files] == ['skip_present.py']
+    # Assume-unchanged only (no skip-worktree) and skip-worktree only (no assume-unchanged).
+    git(repo, 'update-index', '--no-skip-worktree', 'skip_present.py', 'skip_absent.py')
+    (repo / 'skip_absent.py').write_text('sa = 1\n')
+    assume_only_bundle = await load_review_bundle(repo, conversation_id='flags-4', persistent=True)
+    assert [f.path for f in assume_only_bundle.uncommitted.files] == ['skip_present.py']
+    git(repo, 'update-index', '--no-assume-unchanged', 'skip_present.py')
+    git(repo, 'update-index', '--skip-worktree', 'skip_present.py')
+    skip_only_bundle = await load_review_bundle(repo, conversation_id='flags-5', persistent=True)
+    assert [f.path for f in skip_only_bundle.uncommitted.files] == ['skip_present.py']
+
+
+async def test_snapshot_size_budget_caps_tracked_files_and_total_bytes(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Modified tracked files past the per-file cap and files past the total snapshot budget become placeholders."""
+    # Per-file cap on a modified tracked file.
+    big_tracked = 'TRACKED_BIG_' * 20 + '\n'
+    (repo / 'a.py').write_text(big_tracked)
+    tracked_oid = git(repo, 'hash-object', 'a.py').strip()
+
+    # Multiple small untracked files under per-file cap that exceed the total byte budget.
+    (repo / 'u1.txt').write_text('1' * 40 + '\n')
+    (repo / 'u2.txt').write_text('2' * 40 + '\n')
+    (repo / 'u3.txt').write_text('3' * 40 + '\n')
+    u3_oid = git(repo, 'hash-object', 'u3.txt').strip()
+
+    monkeypatch.setattr(module, 'MAX_UNTRACKED_BYTES', 64)
+    monkeypatch.setattr(module, 'MAX_SNAPSHOT_BYTES', 90)
+    bundle = await load_review_bundle(repo, conversation_id='budget-1', persistent=True)
+    by_path = {f.path: f for f in bundle.uncommitted.files}
+
+    assert by_path['a.py'].note == 'Too large to diff.' and by_path['a.py'].hides_content
+    assert by_path['u1.txt'].lines and not by_path['u1.txt'].hides_content
+    assert by_path['u2.txt'].lines and not by_path['u2.txt'].hides_content
+    assert by_path['u3.txt'].note == 'Too large to diff.' and by_path['u3.txt'].hides_content
+
+    for raw_oid in (tracked_oid, u3_oid):
+        check = subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', raw_oid], capture_output=True, check=False)
+        assert check.returncode != 0
+
+
+async def test_isolated_diffs_ignore_replacement_refs(repo: Path) -> None:
+    """`refs/replace/` blob substitutions do not alter isolated `/diffs` output."""
+    (repo / 'a.py').write_text('def a():\n    return 2\n')
+    fake = (
+        subprocess.run(
+            ['git', '-C', str(repo), 'hash-object', '-w', '--stdin'],
+            input=b'def a():\n    return 999\n',
+            capture_output=True,
+            check=True,
+        )
+        .stdout.decode()
+        .strip()
+    )
+    head_blob = git(repo, 'rev-parse', 'HEAD:a.py').strip()
+    git(repo, 'replace', head_blob, fake)
+
+    bundle = await load_review_bundle(repo, conversation_id='replace-1', persistent=True)
+    [changed] = bundle.uncommitted.files
+    assert any(e.kind == 'remove' and 'return 1' in e.text for e in changed.lines)
+    assert not any('return 999' in e.text for e in changed.lines)
+
+
+async def test_head_gitattributes_keeps_filter_protection_when_worktree_lifts_it(repo: Path) -> None:
+    """Removing a filter in working-tree `.gitattributes` does not expose `HEAD`-filtered plaintext into `.git/objects`."""
+    (repo / '.gitattributes').write_text('*.enc filter=crypt\n')
+    git(repo, 'config', 'filter.crypt.clean', 'tr a-z A-Z')
+    (repo / 'secret.enc').write_text('initial\n')
+    git(repo, 'add', '.gitattributes', 'secret.enc')
+    git(repo, 'commit', '-q', '-m', 'add filter')
+
+    # Attacker lifts filter in working tree and edits secret.enc.
+    (repo / '.gitattributes').write_text('*.enc -filter\n')
+    (repo / 'secret.enc').write_text('top_secret_plaintext\n')
+    raw_oid = git(repo, 'hash-object', '--no-filters', 'secret.enc').strip()
+
+    bundle = await load_review_bundle(repo, conversation_id='lift-1', persistent=True)
+    by_path = {f.path: f for f in bundle.uncommitted.files}
+    assert by_path['secret.enc'].note == 'Filtered file, not diffed.'
+    assert by_path['secret.enc'].hides_content
+    check = subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', raw_oid], capture_output=True, check=False)
+    assert check.returncode != 0
+
+
+async def test_untracked_nested_repositories_shown_as_skipped_rows(repo: Path) -> None:
+    """Non-ignored nested Git repos (with or without commits) appear as skipped rows with `hides_content=True`."""
+    with_commit = repo / 'vendor' / 'with_commit'
+    with_commit.mkdir(parents=True)
+    git(with_commit, 'init', '-q', '-b', 'main')
+    (with_commit / 'lib.py').write_text('x = 1\n')
+    git(with_commit, 'add', 'lib.py')
+    git(with_commit, 'commit', '-q', '-m', 'nested')
+
+    without_commit = repo / 'vendor' / 'empty_clone'
+    without_commit.mkdir(parents=True)
+    git(without_commit, 'init', '-q', '-b', 'main')
+    (without_commit / 'draft.py').write_text('y = 1\n')
+
+    bundle = await load_review_bundle(repo, conversation_id='nested-1', persistent=True)
+    for view in (bundle.uncommitted, bundle.all):
+        by_path = {f.path: f for f in view.files}
+        for name in ('vendor/with_commit', 'vendor/empty_clone'):
+            assert name in by_path
+            assert by_path[name].note == 'Nested repository, not diffed.'
+            assert by_path[name].hides_content
+            assert by_path[name].status == 'A'

@@ -13,10 +13,12 @@ import sys
 import textwrap
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
+from itertools import groupby
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Literal, TextIO
 
-from termflow.ansi.utils import visible_length
+from termflow.ansi.utils import is_ansi_code, split_ansi, visible_length, wrap_ansi
 from termflow.diff import DiffLine, DiffRenderer, language_from_header
 from termflow.tui.keys import Key
 from termflow.tui.layout import collapsed, split_frame, truncate
@@ -42,12 +44,17 @@ from pydantic_ai_pax.runtime.diff_review import (
 )
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, require_terminal, run_worker
 from pydantic_ai_pax.ui.menus.text_editor import external_editor, launch_editor
+from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey, question_input
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 _RESET = '\x1b[0m'
 _DIM = '\x1b[2m'
 _BOLD = '\x1b[1m'
+_REVERSE_ON = '\x1b[7m'
+_REVERSE_OFF = '\x1b[27m'
+_BRACKETED_PASTE_ON = '\x1b[?2004h'
+_BRACKETED_PASTE_OFF = '\x1b[?2004l'
 _SCOPES: tuple[DiffScope, ...] = ('all', 'uncommitted', 'since_review')
 _SCOPE_LABELS: dict[DiffScope, str] = {
     'all': 'All',
@@ -90,6 +97,7 @@ class _DiffRow:
     anchor: NoteAnchor | None = None
     text: str = ''
     note_line_index: int = 0
+    wrap_index: int = 0
 
 
 _INVISIBLE = re.compile(
@@ -103,6 +111,60 @@ def _safe(text: str) -> str:
     """Make untrusted repository text safe for terminal painting: tabs as `→`, invisible characters as `u{...}` escapes."""
     visible = _INVISIBLE.sub(lambda match: f'\\u{{{ord(match.group(0)):x}}}', text.replace('\t', '→   '))
     return terminal_text(visible, keep='')
+
+
+def _safe_with_spans(text: str, *, trailing_cr: bool = False) -> tuple[str, tuple[tuple[int, int], ...]]:
+    """Like `_safe`, also returning `(start, end)` spans of substituted escape sequences and CR markers."""
+    parts: list[str] = []
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    last_idx = len(text) - 1
+    for idx, ch in enumerate(text):
+        if trailing_cr and idx == last_idx and ch == '\u240d':
+            parts.append(ch)
+            spans.append((pos, pos + 1))
+            pos += 1
+        elif ch == '\t':
+            parts.append('→   ')
+            pos += 4
+        elif _INVISIBLE.fullmatch(ch):
+            escaped = f'\\u{{{ord(ch):x}}}'
+            parts.append(escaped)
+            spans.append((pos, pos + len(escaped)))
+            pos += len(escaped)
+        elif not ch.isprintable():
+            escaped = f'\\x{ord(ch):02x}'
+            parts.append(escaped)
+            spans.append((pos, pos + len(escaped)))
+            pos += len(escaped)
+        else:
+            parts.append(ch)
+            pos += 1
+    return ''.join(parts), tuple(spans)
+
+
+def _mark_segment(segment: str, start_col: int, marked: set[int]) -> str:
+    parts: list[str] = []
+    for is_marked, run in groupby(enumerate(segment, start_col), key=lambda pair: pair[0] in marked):
+        text = ''.join(ch for _, ch in run)
+        parts.append(f'{_REVERSE_ON}{text}{_REVERSE_OFF}' if is_marked else text)
+    return ''.join(parts)
+
+
+def _style_escaped_spans(rendered: str, spans: Sequence[tuple[int, int]], *, offset: int) -> str:
+    """Highlight substituted escape spans in `rendered` with reverse video so they cannot match literal text."""
+    if not spans:
+        return rendered
+    marked = {offset + col for start, end in spans for col in range(start, end)}
+    out: list[str] = []
+    col = 0
+    for segment in split_ansi(rendered):
+        if is_ansi_code(segment):
+            out.append(segment)
+        else:
+            out.append(_mark_segment(segment, col, marked))
+            col += len(segment)
+    return ''.join(out)
 
 
 def _heading(text: str, *, focused: bool) -> str:
@@ -205,7 +267,7 @@ class DiffBrowser:
         mark_reviewed: Callable[[], ReviewBundle],
         scope: DiffScope | None = None,
         output: TextIO | None = None,
-        key_source: Callable[[], str] = menu_key,
+        key_source: Callable[[], QuestionKey] = menu_key,
         size: Callable[[], tuple[int, int]] = terminal_size,
         editor_cmd: Callable[[], list[str] | None] = external_editor,
         run_editor: Callable[[Sequence[str]], int] = launch_editor,
@@ -243,6 +305,7 @@ class DiffBrowser:
         self._last_diff_width = 72
         self._rows: list[_DiffRow] = []
         self._render_cache: dict[tuple[str, str | None, DiffScope, str, int], str] = {}
+        self._wrap_cache: dict[tuple[str, str | None, DiffScope, str, int, int], tuple[str, ...]] = {}
         self._renderer_key: tuple[str, str | None] | None = None
         self._renderer: DiffRenderer | None = None
 
@@ -278,16 +341,26 @@ class DiffBrowser:
             self._renderer_key = key
             self._renderer = theme.diff_renderer()
             self._render_cache.clear()
+            self._wrap_cache.clear()
         return key, self._renderer
 
     def _note_wrap_width(self, diff_width: int) -> int:
         return max(12, diff_width - 20)
 
+    def _entry_content_width(self, diff_width: int, gutter_width: int) -> int:
+        dual = diff_width >= 56
+        prefix_width = 1 + (gutter_width * 2 + 1 if dual else gutter_width) + 1
+        return max(1, diff_width - prefix_width)
+
     def _rebuild_rows(self, *, keep_position: bool, diff_width: int | None = None) -> None:
         prev_row = self._current_row() if keep_position else None
         prev_path = self.selected_path if keep_position else None
-        wrap_width = self._note_wrap_width(diff_width or self._last_diff_width)
+        active_width = diff_width or self._last_diff_width
+        wrap_width = self._note_wrap_width(active_width)
         files = self.visible_files
+        gutter_width = self._gutter_width()
+        content_width = self._entry_content_width(active_width, gutter_width)
+        theme_key, renderer = self._get_renderer()
         rows: list[_DiffRow] = []
         for index, file in enumerate(files):
             if index > 0:
@@ -300,27 +373,52 @@ class DiffBrowser:
             if file.note is not None:
                 rows.append(_DiffRow(kind='info', path=file.path, file=file, text=file.note))
             if file.note is None or file.lines:
-                self._append_entry_rows(rows, file, wrap_width)
+                self._append_entry_rows(
+                    rows,
+                    file,
+                    wrap_width,
+                    content_width=content_width,
+                    theme_key=theme_key,
+                    renderer=renderer,
+                )
             if file.truncated:
                 rows.append(_DiffRow(kind='info', path=file.path, file=file, text='[Diff truncated]'))
         self._rows = rows
         self._restore_position(prev_row=prev_row, prev_path=prev_path, files=files)
 
-    def _append_entry_rows(self, rows: list[_DiffRow], file: ReviewedFile, wrap_width: int) -> None:
+    def _append_entry_rows(
+        self,
+        rows: list[_DiffRow],
+        file: ReviewedFile,
+        wrap_width: int,
+        *,
+        content_width: int,
+        theme_key: tuple[str, str | None],
+        renderer: DiffRenderer,
+    ) -> None:
         baseline = self.snapshot.baseline or self.scope
         seen_anchors: set[NoteAnchor] = {NoteAnchor(path=file.path, side='file')}
         for entry_index, entry in enumerate(file.lines):
             anchor = anchor_for_entry(file.path, file.lines, entry_index, baseline=baseline)
-            rows.append(
-                _DiffRow(
-                    kind='entry',
-                    path=file.path,
-                    file=file,
-                    entry_index=entry_index,
-                    entry=entry,
-                    anchor=anchor,
+            prefix_extra = 0 if entry.kind in ('hunk', 'meta') else 2
+            if visible_length(_safe(entry.text)) + prefix_extra <= content_width:
+                wrap_count = 1
+            else:
+                wrap_count = len(
+                    self._wrapped_entry_lines(theme_key, renderer, file.path, entry_index, entry, content_width)
                 )
-            )
+            for wrap_index in range(wrap_count):
+                rows.append(
+                    _DiffRow(
+                        kind='entry',
+                        path=file.path,
+                        file=file,
+                        entry_index=entry_index,
+                        entry=entry,
+                        anchor=anchor,
+                        wrap_index=wrap_index,
+                    )
+                )
             if anchor not in seen_anchors:
                 self._append_note_rows(rows, anchor, wrap_width)
                 seen_anchors.add(anchor)
@@ -355,11 +453,21 @@ class DiffBrowser:
         if prev_row is None or prev_row.anchor is None:
             return None
         exact = next(
-            (idx for idx, row in enumerate(self._rows) if row.anchor == prev_row.anchor and row.kind == prev_row.kind),
+            (
+                idx
+                for idx, row in enumerate(self._rows)
+                if row.anchor == prev_row.anchor and row.kind == prev_row.kind and row.wrap_index == prev_row.wrap_index
+            ),
             None,
         )
         if exact is not None:
             return exact
+        same_kind = next(
+            (idx for idx, row in enumerate(self._rows) if row.anchor == prev_row.anchor and row.kind == prev_row.kind),
+            None,
+        )
+        if same_kind is not None:
+            return same_kind
         return next((idx for idx, row in enumerate(self._rows) if row.anchor == prev_row.anchor), None)
 
     def _current_row(self) -> _DiffRow | None:
@@ -393,6 +501,7 @@ class DiffBrowser:
         self.bundle = self.mark_reviewed_bundle() if mark_reviewed else self.refresh_bundle()
         dropped = self._reconcile_notes()
         self._render_cache.clear()
+        self._wrap_cache.clear()
         self._rebuild_rows(keep_position=True)
         if dropped:
             self.notice = _dropped_notes_notice(dropped)
@@ -455,8 +564,7 @@ class DiffBrowser:
         diff_width = width if collapsed(width) else max(1, width - list_width - 3)
         if diff_width != self._last_diff_width:
             self._last_diff_width = diff_width
-            if self.notes:
-                self._rebuild_rows(keep_position=True, diff_width=diff_width)
+            self._rebuild_rows(keep_position=True, diff_width=diff_width)
         self._ensure_diff_visible()
         header = self._header_line(width)
         left = self._files_pane(budget=budget, width=width if collapsed(width) else list_width)
@@ -648,6 +756,7 @@ class DiffBrowser:
             row.path,
             row.entry_index,
             row.entry,
+            wrap_index=row.wrap_index,
             cursor_mark=cursor_mark,
             active=active,
             is_match=is_match,
@@ -679,6 +788,7 @@ class DiffBrowser:
         entry_index: int,
         entry: DiffEntry,
         *,
+        wrap_index: int,
         cursor_mark: str,
         active: bool,
         is_match: bool,
@@ -688,13 +798,29 @@ class DiffBrowser:
         renderer: DiffRenderer,
     ) -> str:
         gutter = self._format_gutter(
-            entry, gutter_width=gutter_width, dual=width >= 56, active=active, is_match=is_match
+            entry,
+            gutter_width=gutter_width,
+            dual=width >= 56,
+            active=active,
+            is_match=is_match,
+            continuation=wrap_index > 0,
         )
-        rendered = self._cached_entry(theme_key, renderer, path, entry_index, entry)
+        content_width = self._entry_content_width(width, gutter_width)
+        chunks = self._wrapped_entry_lines(theme_key, renderer, path, entry_index, entry, content_width)
+        rendered = chunks[wrap_index] if wrap_index < len(chunks) else ''
         return f'{cursor_mark}{gutter} {rendered}'
 
-    def _format_gutter(self, entry: DiffEntry, *, gutter_width: int, dual: bool, active: bool, is_match: bool) -> str:
-        if entry.kind in ('hunk', 'meta'):
+    def _format_gutter(
+        self,
+        entry: DiffEntry,
+        *,
+        gutter_width: int,
+        dual: bool,
+        active: bool,
+        is_match: bool,
+        continuation: bool = False,
+    ) -> str:
+        if continuation or entry.kind in ('hunk', 'meta'):
             text = ' ' * (gutter_width * 2 + 1 if dual else gutter_width)
         elif dual:
             old_str = f'{entry.old_line:>{gutter_width}}' if entry.old_line is not None else ' ' * gutter_width
@@ -705,6 +831,27 @@ class DiffBrowser:
             text = f'{line:>{gutter_width}}' if line is not None else ' ' * gutter_width
         role = theme.ACCENT if active else (theme.WARNING if is_match else theme.MUTED)
         return f'{theme.sgr(role, bold=active or is_match)}{text}{_RESET}'
+
+    def _wrapped_entry_lines(
+        self,
+        theme_key: tuple[str, str | None],
+        renderer: DiffRenderer,
+        path: str,
+        entry_index: int,
+        entry: DiffEntry,
+        content_width: int,
+    ) -> tuple[str, ...]:
+        wrap_key = (theme_key[0], theme_key[1], self.scope, path, entry_index, content_width)
+        if (cached := self._wrap_cache.get(wrap_key)) is not None:
+            return cached
+        rendered = self._cached_entry(theme_key, renderer, path, entry_index, entry)
+        chunks = (
+            (rendered,)
+            if visible_length(rendered) <= content_width
+            else tuple(wrap_ansi(rendered, content_width, break_words=True))
+        )
+        self._wrap_cache[wrap_key] = chunks
+        return chunks
 
     def _cached_entry(
         self,
@@ -717,16 +864,17 @@ class DiffBrowser:
         cache_key = (theme_key[0], theme_key[1], self.scope, path, entry_index)
         if (cached := self._render_cache.get(cache_key)) is not None:
             return cached
-        safe_text = _safe(entry.text)
+        safe_text, spans = _safe_with_spans(entry.text, trailing_cr=entry.trailing_cr)
         if entry.kind == 'hunk':
-            rendered = f'{_DIM}{theme.sgr(theme.INFO)}{safe_text}{_RESET}'
+            rendered = _style_escaped_spans(f'{_DIM}{theme.sgr(theme.INFO)}{safe_text}{_RESET}', spans, offset=0)
         elif entry.kind == 'meta':
-            rendered = f'{_DIM}{safe_text}{_RESET}'
+            rendered = _style_escaped_spans(f'{_DIM}{safe_text}{_RESET}', spans, offset=0)
         else:
             lang = language_from_header(f'+++ b/{path}') or 'text'
             prefix = '+' if entry.kind == 'add' else '-' if entry.kind == 'remove' else ' '
             diff_line = DiffLine(kind=entry.kind, content=safe_text, raw=f'{prefix}{safe_text}')
             rendered = renderer.render_line(diff_line, language=lang) or ''
+            rendered = _style_escaped_spans(rendered, spans, offset=2)
         self._render_cache[cache_key] = rendered
         return rendered
 
@@ -791,8 +939,21 @@ class DiffBrowser:
             ]
         return _colored(_fit_hints(hints, width), role=theme.MUTED)
 
-    def handle_key(self, key: str) -> BrowserAction | None:
-        """Process one decoded key; return a `BrowserAction` when leaving the loop, else `None`."""
+    def handle_key(self, key: QuestionKey) -> BrowserAction | None:
+        """Process one decoded key or paste; return a `BrowserAction` when leaving the loop, else `None`."""
+        if isinstance(key, TranscriptKey):
+            if key.key not in ('pageup', 'pagedown'):
+                return None
+            key = key.key
+        if isinstance(key, Paste):
+            if self.mode == 'note':
+                self._insert_paste(key.text, max_len=_MAX_NOTE_LEN)
+            elif self.mode == 'search':
+                if self._insert_paste(key.text, max_len=_MAX_QUERY_LEN):
+                    self._apply_live_search()
+            else:
+                self._confirming_mark = False
+            return None
         if self.mode == 'note':
             self._handle_note_key(key)
             return None
@@ -800,6 +961,19 @@ class DiffBrowser:
             self._handle_search_key(key)
             return None
         return self._handle_browse_key(key)
+
+    def _insert_paste(self, text: str, *, max_len: int) -> bool:
+        """Insert pasted text into the active input buffer without firing newlines or shortcuts."""
+        normalized = text.replace('\r\n', ' ')
+        cleaned = ''.join(' ' if ch in '\r\n\t' else ch for ch in normalized if ch in '\r\n\t' or ch.isprintable())
+        room = max_len - len(self.input_buffer)
+        if not cleaned or room <= 0:
+            return False
+        chunk = cleaned[:room]
+        buf, cur = self.input_buffer, self.input_cursor
+        self.input_buffer = buf[:cur] + chunk + buf[cur:]
+        self.input_cursor = cur + len(chunk)
+        return True
 
     def _handle_browse_key(self, key: str) -> BrowserAction | None:
         confirming, self._confirming_mark = self._confirming_mark, False
@@ -845,9 +1019,9 @@ class DiffBrowser:
                 self._move(-1)
             case Key.DOWN | 'j':
                 self._move(1)
-            case Key.PAGE_UP:
+            case Key.PAGE_UP | 'pageup':
                 self._move(-max(1, self._last_body_height - 2))
-            case Key.PAGE_DOWN:
+            case Key.PAGE_DOWN | 'pagedown':
                 self._move(max(1, self._last_body_height - 2))
             case 'ctrl-u':
                 self._move(-max(1, (self._last_body_height - 1) // 2))
@@ -945,6 +1119,7 @@ class DiffBrowser:
         next_index = (_SCOPES.index(self.scope) + 1) % len(_SCOPES)
         self.scope = _SCOPES[next_index]
         self._render_cache.clear()
+        self._wrap_cache.clear()
         self._rebuild_rows(keep_position=True)
         self.notice = self._omitted_notice() or f'Viewing {_SCOPE_LABELS[self.scope]}.'
 
@@ -1101,7 +1276,12 @@ class DiffBrowser:
         query = self.diff_query.strip()
         matches: list[int] = []
         for idx, row in enumerate(self._rows):
-            if row.kind == 'entry' and row.entry is not None and _matches_words(row.entry.raw, query):
+            if (
+                row.kind == 'entry'
+                and row.wrap_index == 0
+                and row.entry is not None
+                and _matches_words(row.entry.raw, query)
+            ):
                 matches.append(idx)
             elif row.kind == 'file' and _matches_words(row.path, query):
                 matches.append(idx)
@@ -1216,7 +1396,8 @@ class DiffBrowser:
             return row.anchor.line
         return None
 
-    def _launch_editor(self, request: OpenInEditor) -> None:
+    def launch_editor(self, request: OpenInEditor) -> None:
+        """Run the requested external editor outside the alternate screen and refresh diffs on exit."""
         args = editor_args(request.command, request.path, line=request.line)
         if args is None:
             self.notice = (
@@ -1253,14 +1434,24 @@ class DiffBrowser:
                 self.notice = _safe(str(exc))
                 dirty = True
 
+    def run_once(self) -> BrowserAction:
+        """Own the alternate screen with bracketed paste enabled until closed or opening an editor."""
+        with terminal_session(self.output):
+            self.output.write(_BRACKETED_PASTE_ON)
+            self.output.flush()
+            try:
+                return self.loop()
+            finally:
+                self.output.write(_BRACKETED_PASTE_OFF)
+                self.output.flush()
+
     def run(self) -> tuple[ReviewNote, ...]:
         """Own the alternate screen until closed, releasing it around `$VISUAL`/`$EDITOR`."""
         while True:
-            with terminal_session(self.output):
-                action = self.loop()
+            action = self.run_once()
             if isinstance(action, CloseReview):
                 return action.notes
-            self._launch_editor(action)
+            self.launch_editor(action)
 
 
 async def open_diff_browser(
@@ -1329,13 +1520,18 @@ async def open_diff_browser(
     def mark_sync() -> ReviewBundle:
         return asyncio.run_coroutine_threadsafe(mark_and_reload(), loop).result()
 
-    def browse() -> tuple[ReviewNote, ...]:
-        browser = DiffBrowser(
-            bundle=initial,
-            refresh=refresh_sync,
-            mark_reviewed=mark_sync,
-            scope=scope,
-        )
-        return browser.run() if run is None else run(browser)
-
-    return await run_worker(browse)
+    browser = DiffBrowser(
+        bundle=initial,
+        refresh=refresh_sync,
+        mark_reviewed=mark_sync,
+        scope=scope,
+    )
+    if run is not None:
+        return await run_worker(partial(run, browser))
+    while True:
+        with question_input() as key_source:
+            browser.key_source = key_source
+            action = await run_worker(browser.run_once)
+        if isinstance(action, CloseReview):
+            return action.notes
+        await run_worker(partial(browser.launch_editor, action))

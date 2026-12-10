@@ -14,7 +14,7 @@ import hashlib
 import os
 import re
 import stat
-from collections.abc import AsyncGenerator, Iterable, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from functools import partial
@@ -35,7 +35,9 @@ NoteSide = Literal['file', 'new', 'old', 'hunk']
 MAX_DIFF_LINES = 2_000
 """Parsed diff entries kept per file before clipping."""
 MAX_UNTRACKED_BYTES = 2_000_000
-"""Untracked files larger than this are listed as too large without hashing them into `.git/objects`."""
+"""Files larger than this (tracked edits or untracked) become placeholders without hashing into `.git/objects`."""
+MAX_SNAPSHOT_BYTES = 20_000_000
+"""Total working-tree byte budget hashed into `.git/objects` per snapshot; paths past it become placeholders."""
 REF_PREFIX = 'refs/pax/reviews/'
 """Private Git ref namespace for saved conversation review checkpoints."""
 _HUNK_RE = re.compile(r'^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@')
@@ -56,6 +58,8 @@ class DiffEntry:
     raw: str
     old_line: int | None = None
     new_line: int | None = None
+    trailing_cr: bool = False
+    """Whether `text` ends with a visible `␍` marker representing a trailing CR that differs across sides."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -181,43 +185,88 @@ def parse_unified_diff(diff: str, *, max_lines: int | None = None) -> tuple[tupl
     """Parse one file's unified diff into numbered `DiffEntry` rows, clipping at `max_lines`."""
     limit = MAX_DIFF_LINES if max_lines is None else max_lines
     entries: list[DiffEntry] = []
-    old_line = 0
-    new_line = 0
-    in_hunk = False
     truncated = False
-    # Split strictly on LF so form feeds, vertical tabs, and Unicode line separators stay inside their source lines.
-    for raw in diff.removesuffix('\n').split('\n'):
-        raw = raw.removesuffix('\r')
-        if not in_hunk and not raw.startswith('@@'):
-            continue
-        if raw.startswith('@@'):
-            match = _HUNK_RE.match(raw)
-            if match is None:
-                continue
-            in_hunk = True
-            old_line = int(match.group(1))
-            new_line = int(match.group(2))
-            entry = DiffEntry(kind='hunk', text=raw, raw=raw, old_line=old_line, new_line=new_line)
-        else:
-            entry, old_line, new_line = _parse_hunk_line(raw, old_line, new_line)
+    for header, old_line, new_line, body in _split_hunks(diff):
         if len(entries) >= limit:
             truncated = True
             break
-        entries.append(entry)
+        entries.append(DiffEntry(kind='hunk', text=header, raw=header, old_line=old_line, new_line=new_line))
+        show_cr = _hunk_has_mixed_cr(body)
+        for raw in body:
+            if len(entries) >= limit:
+                truncated = True
+                break
+            entry, old_line, new_line = _parse_hunk_line(raw, old_line, new_line, show_cr=show_cr)
+            entries.append(entry)
+        if truncated:
+            break
     return tuple(entries), truncated
 
 
-def _parse_hunk_line(raw: str, old_line: int, new_line: int) -> tuple[DiffEntry, int, int]:
+def _split_hunks(diff: str) -> list[tuple[str, int, int, list[str]]]:
+    """Split `diff` strictly on LF into `(header, old_start, new_start, raw_body_lines)` tuples."""
+    hunks: list[tuple[str, int, int, list[str]]] = []
+    current: list[str] | None = None
+    for raw in diff.removesuffix('\n').split('\n'):
+        if raw.startswith('@@'):
+            clean = raw.removesuffix('\r')
+            if (match := _HUNK_RE.match(clean)) is None:
+                continue
+            current = []
+            hunks.append((clean, int(match.group(1)), int(match.group(2)), current))
+        elif current is not None:
+            current.append(raw)
+    return hunks
+
+
+def _hunk_has_mixed_cr(body: Sequence[str]) -> bool:
+    r"""True when some content lines in a hunk end in `\r` and others do not, so CR differences must be shown."""
+    has_cr = False
+    has_lf = False
+    for raw in body:
+        if raw.startswith('\\'):
+            continue
+        if raw.endswith('\r'):
+            has_cr = True
+        else:
+            has_lf = True
+        if has_cr and has_lf:
+            return True
+    return False
+
+
+def _parse_hunk_line(raw: str, old_line: int, new_line: int, *, show_cr: bool = False) -> tuple[DiffEntry, int, int]:
     """Classify one body line inside a unified diff hunk and advance line counters."""
-    if raw.startswith('+'):
-        return DiffEntry(kind='add', text=raw[1:], raw=raw, new_line=new_line), old_line, new_line + 1
-    if raw.startswith('-'):
-        return DiffEntry(kind='remove', text=raw[1:], raw=raw, old_line=old_line), old_line + 1, new_line
-    if raw.startswith('\\'):
-        return DiffEntry(kind='meta', text=raw, raw=raw), old_line, new_line
-    text = raw[1:] if raw.startswith(' ') else raw
+    has_cr = raw.endswith('\r')
+    clean = raw.removesuffix('\r')
+    if clean.startswith('\\'):
+        return DiffEntry(kind='meta', text=clean, raw=clean), old_line, new_line
+    mark_cr = show_cr and has_cr
+    suffix = '\u240d' if mark_cr else ''
+    if clean.startswith('+'):
+        return (
+            DiffEntry(kind='add', text=clean[1:] + suffix, raw=clean + suffix, new_line=new_line, trailing_cr=mark_cr),
+            old_line,
+            new_line + 1,
+        )
+    if clean.startswith('-'):
+        return (
+            DiffEntry(
+                kind='remove', text=clean[1:] + suffix, raw=clean + suffix, old_line=old_line, trailing_cr=mark_cr
+            ),
+            old_line + 1,
+            new_line,
+        )
+    text = clean[1:] if clean.startswith(' ') else clean
     return (
-        DiffEntry(kind='context', text=text, raw=f' {text}', old_line=old_line, new_line=new_line),
+        DiffEntry(
+            kind='context',
+            text=text + suffix,
+            raw=f' {text}{suffix}',
+            old_line=old_line,
+            new_line=new_line,
+            trailing_cr=mark_cr,
+        ),
         old_line + 1,
         new_line + 1,
     )
@@ -350,6 +399,7 @@ async def load_review_bundle(
             all_target=all_target,
             uncommitted_target=uncommitted_target,
             checkpoint_oid=checkpoint_oid,
+            has_head=head is not None,
         )
 
 
@@ -374,17 +424,60 @@ async def save_checkpoint(
         return tree_oid
 
 
-def _oversized_untracked(root: Path, paths: Sequence[bytes], *, max_bytes: int) -> frozenset[bytes]:
-    """Return untracked regular files larger than `max_bytes` without following symlinks; skip vanished paths."""
+def _oversized_candidates(
+    root: Path, paths: Sequence[bytes], *, max_file_bytes: int, max_total_bytes: int
+) -> frozenset[bytes]:
+    """Return regular files exceeding `max_file_bytes` or the cumulative `max_total_bytes` snapshot budget."""
     oversized: set[bytes] = set()
-    for rel in paths:
+    total = 0
+    for rel in sorted(paths):
         try:
             st = (root / os.fsdecode(rel)).lstat()
         except FileNotFoundError:
             continue
-        if stat.S_ISREG(st.st_mode) and st.st_size > max_bytes:
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_size > max_file_bytes or total + st.st_size > max_total_bytes:
             oversized.add(rel)
+        else:
+            total += st.st_size
     return frozenset(oversized)
+
+
+def _stat_times(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return st.st_atime_ns, st.st_mtime_ns
+
+
+def _existing_paths(root: Path, paths: Sequence[bytes]) -> list[bytes]:
+    """Return paths in `paths` that currently exist on disk (without following symlinks)."""
+    present: list[bytes] = []
+    for rel in paths:
+        try:
+            (root / os.fsdecode(rel)).lstat()
+        except FileNotFoundError:
+            continue
+        present.append(rel)
+    return present
+
+
+def _raw_blob_oids(root: Path, paths: Sequence[bytes], *, sha256: bool) -> dict[bytes, str]:
+    """Compute raw Git blob OIDs for existing regular files in `paths`, without filters or writing objects."""
+    oids: dict[bytes, str] = {}
+    for rel in paths:
+        full = root / os.fsdecode(rel)
+        try:
+            st = full.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            data = full.read_bytes()
+        except OSError:
+            continue
+        digest = hashlib.sha256() if sha256 else hashlib.sha1()
+        digest.update(f'blob {len(data)}\0'.encode())
+        digest.update(data)
+        oids[rel] = digest.hexdigest()
+    return oids
 
 
 async def _configured_filters(root: Path) -> tuple[tuple[str, ...], frozenset[str]]:
@@ -413,8 +506,85 @@ def _nul_split(raw: bytes) -> list[bytes]:
     return raw.rstrip(b'\0').split(b'\0') if raw else []
 
 
-async def _dirty_tracked_statuses(root: Path, filter_args: Sequence[str]) -> dict[bytes, FileStatus]:
-    """Return tracked paths whose working-tree state differs from the index, without running filters."""
+async def _inspect_index(root: Path, index: Path) -> tuple[dict[bytes, str], list[bytes], list[bytes], list[bytes]]:
+    """Read stage-0 blob OIDs plus `assume-unchanged`, `skip-worktree`, and dual-flagged paths from `index`."""
+    entries = _nul_split(await git_diff.run_git(root, 'ls-files', '-v', '--stage', '-z', index=index, isolated=True))
+    blob_oids: dict[bytes, str] = {}
+    assume_only: list[bytes] = []
+    skip_only: list[bytes] = []
+    both_flagged: list[bytes] = []
+    for entry in entries:
+        meta, _, path = entry.partition(b'\t')
+        parts = meta.split(b' ')
+        tag = parts[0]
+        if len(parts) >= 4 and parts[3] == b'0':
+            blob_oids[path] = parts[2].decode()
+        if tag == b'S':
+            skip_only.append(path)
+        elif tag == b's':
+            both_flagged.append(path)
+        elif len(tag) == 1 and b'a' <= tag <= b'z':
+            assume_only.append(path)
+    return blob_oids, assume_only, skip_only, both_flagged
+
+
+async def _index_blob_oids(root: Path, index: Path) -> dict[bytes, str]:
+    """Return stage-0 blob OIDs currently recorded in `index`."""
+    entries = _nul_split(await git_diff.run_git(root, 'ls-files', '--stage', '-z', index=index, isolated=True))
+    return {
+        path: parts[1].decode()
+        for entry in entries
+        for meta, _, path in (entry.partition(b'\t'),)
+        if (parts := meta.split(b' '))[2] == b'0'
+    }
+
+
+async def _clear_index_flags(
+    root: Path,
+    index: Path,
+    *,
+    assume_only: Sequence[bytes],
+    skip_only: Sequence[bytes],
+    both_flagged: Sequence[bytes],
+) -> None:
+    """Clear `assume-unchanged` and present `skip-worktree` bits on `index`, keeping absent sparse paths intact."""
+    if not (assume_only or skip_only or both_flagged):
+        return
+    times = await to_thread.run_sync(_stat_times, index)
+    present_skip = await to_thread.run_sync(_existing_paths, root, skip_only) if skip_only else []
+    present_both = await to_thread.run_sync(_existing_paths, root, both_flagged) if both_flagged else []
+    clear_assume = [*assume_only, *present_both]
+    clear_skip = [*present_skip, *present_both]
+    if clear_assume:
+        await git_diff.run_git(
+            root,
+            'update-index',
+            '--no-assume-unchanged',
+            '-z',
+            '--stdin',
+            input=b''.join(p + b'\0' for p in clear_assume),
+            index=index,
+            isolated=True,
+        )
+    if clear_skip:
+        await git_diff.run_git(
+            root,
+            'update-index',
+            '--no-skip-worktree',
+            '-z',
+            '--stdin',
+            input=b''.join(p + b'\0' for p in clear_skip),
+            index=index,
+            isolated=True,
+        )
+    if clear_assume or clear_skip:
+        await to_thread.run_sync(partial(os.utime, index, ns=times))
+
+
+async def _dirty_tracked_statuses(
+    root: Path, filter_args: Sequence[str], *, index: Path | None = None
+) -> dict[bytes, FileStatus]:
+    """Return tracked paths whose working-tree state differs from `index`, without running filters."""
     parts = _nul_split(
         await git_diff.run_git(
             root,
@@ -424,97 +594,228 @@ async def _dirty_tracked_statuses(root: Path, filter_args: Sequence[str]) -> dic
             '--no-renames',
             '--ignore-submodules=dirty',
             '-z',
+            index=index,
             isolated=True,
         )
     )
     return {parts[idx + 1]: ('D' if parts[idx] == b'D' else 'M') for idx in range(0, len(parts) - 1, 2)}
 
 
-async def _filtered_paths(root: Path, candidates: Sequence[bytes], clean_drivers: frozenset[str]) -> frozenset[bytes]:
-    """Return paths in `candidates` whose `filter` attribute names a configured clean/process driver."""
-    parts = _nul_split(
-        await git_diff.run_git(
-            root, 'check-attr', '-z', '--stdin', 'filter', input=b''.join(c + b'\0' for c in candidates), isolated=True
+async def _check_attr_matches(
+    root: Path,
+    candidates: Sequence[bytes],
+    attrs: Sequence[str],
+    *,
+    has_head: bool,
+    match_value: Callable[[bytes], bool],
+) -> frozenset[bytes]:
+    """Return paths in `candidates` matching `attrs` under either working-tree or `HEAD` `.gitattributes`."""
+    payload = b''.join(c + b'\0' for c in candidates)
+    sources: tuple[tuple[str, ...], ...] = ((), ('--source=HEAD',)) if has_head else ((),)
+    matched: set[bytes] = set()
+    for source in sources:
+        parts = _nul_split(
+            await git_diff.run_git(
+                root, 'check-attr', *source, '-z', '--stdin', *attrs, '--', input=payload, isolated=True
+            )
         )
-    )
+        for idx in range(0, len(parts) - 2, 3):
+            if match_value(parts[idx + 2]):
+                matched.add(parts[idx])
+    return frozenset(matched)
+
+
+async def _filtered_paths(
+    root: Path, candidates: Sequence[bytes], clean_drivers: frozenset[str], *, has_head: bool
+) -> frozenset[bytes]:
+    """Return paths in `candidates` whose `HEAD` or working-tree `filter` attribute names a configured clean/process driver."""
     drivers = {name.encode() for name in clean_drivers}
-    return frozenset(parts[idx] for idx in range(0, len(parts) - 2, 3) if parts[idx + 2] in drivers)
+    return await _check_attr_matches(
+        root, candidates, ('filter',), has_head=has_head, match_value=lambda val: val in drivers
+    )
 
 
-async def _snapshot_working_tree(root: Path) -> tuple[str, tuple[ReviewedFile, ...]]:
-    """Write the working tree as a tree object, staging only the byte-exact paths that passed the filter and size checks."""
-    untracked = _nul_split(
-        await git_diff.run_git(root, 'ls-files', '-z', '--others', '--exclude-standard', isolated=True)
+async def _converted_placeholders(
+    root: Path,
+    *,
+    index: Path,
+    staged: Sequence[bytes],
+    prev_oids: dict[bytes, str],
+    has_head: bool,
+) -> dict[bytes, bytes]:
+    """Detect paths where Git's built-in conversions (`ident`, `eol`, `working-tree-encoding`) hid raw disk bytes."""
+    if not staged:
+        return {}
+    staged_oids = await _index_blob_oids(root, index)
+    if not staged_oids:
+        return {}
+    sha256 = len(next(iter(staged_oids.values()))) == 64
+    raw_oids = await to_thread.run_sync(partial(_raw_blob_oids, root, staged, sha256=sha256))
+    mismatched = {rel: raw for rel, raw in raw_oids.items() if rel in staged_oids and raw != staged_oids[rel]}
+    if not mismatched:
+        return {}
+    hidden = {rel for rel in mismatched if staged_oids[rel] == prev_oids.get(rel)}
+    remaining = [rel for rel in mismatched if rel not in hidden]
+    if remaining:
+        attr_converted = await _check_attr_matches(
+            root,
+            remaining,
+            ('ident', 'working-tree-encoding'),
+            has_head=has_head,
+            match_value=lambda val: val not in (b'unspecified', b'unset', b'false'),
+        )
+        hidden |= attr_converted
+    return {rel: f'Converted file, raw oid {mismatched[rel]}\n'.encode() for rel in hidden}
+
+
+def _skipped_note(
+    path: bytes, *, filtered: frozenset[bytes], nested: frozenset[bytes], oversized: frozenset[bytes]
+) -> str:
+    if path in filtered:
+        return 'Filtered file, not diffed.'
+    if path in nested:
+        return 'Nested repository, not diffed.'
+    if path in oversized:
+        return 'Too large to diff.'
+    return 'Git conversion hides working-tree changes.'
+
+
+async def _stage_snapshot_entries(
+    root: Path,
+    *,
+    index: Path,
+    filter_args: Sequence[str],
+    staged: Sequence[bytes],
+    vanished: Sequence[bytes],
+    placeholders: dict[bytes, bytes],
+    prev_oids: dict[bytes, str],
+    has_head: bool,
+) -> tuple[str, frozenset[bytes]]:
+    """Populate `index` with byte-exact `staged` files, removals, and placeholders, returning `(tree_oid, converted)`."""
+    if staged:
+        # `update-index` takes exact paths and skips ones that vanished, so nothing unchecked is staged.
+        await git_diff.run_git(
+            root,
+            *filter_args,
+            'update-index',
+            '--add',
+            '--remove',
+            '-z',
+            '--stdin',
+            input=b''.join(path + b'\0' for path in staged),
+            index=index,
+            isolated=True,
+        )
+    converted_placeholders = await _converted_placeholders(
+        root, index=index, staged=staged, prev_oids=prev_oids, has_head=has_head
     )
-    filter_args, clean_drivers = await _configured_filters(root)
-    candidates: dict[bytes, FileStatus] = {
-        **(await _dirty_tracked_statuses(root, filter_args)),
-        **dict.fromkeys(untracked, 'A'),
-    }
-    filtered: frozenset[bytes] = (
-        await _filtered_paths(root, tuple(candidates), clean_drivers) if clean_drivers and candidates else frozenset()
-    )
-    oversized = await to_thread.run_sync(
-        partial(_oversized_untracked, root, [p for p in untracked if p not in filtered], max_bytes=MAX_UNTRACKED_BYTES)
-    )
-    skipped = tuple(
+    placeholders.update(converted_placeholders)
+    if vanished:
+        await git_diff.run_git(
+            root,
+            'update-index',
+            '--force-remove',
+            '-z',
+            '--stdin',
+            input=b''.join(path + b'\0' for path in vanished),
+            index=index,
+            isolated=True,
+        )
+    if placeholders:
+        await git_diff.run_git(
+            root,
+            'update-index',
+            '-z',
+            '--index-info',
+            input=await _placeholder_index_info(root, placeholders),
+            index=index,
+            isolated=True,
+        )
+    tree_oid = (await git_diff.git(root, *filter_args, 'write-tree', index=index, isolated=True)).strip()
+    return tree_oid, frozenset(converted_placeholders)
+
+
+def _build_skipped_files(
+    candidates: dict[bytes, FileStatus],
+    *,
+    skipped_paths: frozenset[bytes],
+    filtered: frozenset[bytes],
+    nested: frozenset[bytes],
+    oversized: frozenset[bytes],
+) -> tuple[ReviewedFile, ...]:
+    return tuple(
         sorted(
             (
                 ReviewedFile(
                     path=path.decode(errors='replace'),
                     status=candidates[path],
-                    note='Filtered file, not diffed.' if path in filtered else 'Too large to diff.',
+                    note=_skipped_note(path, filtered=filtered, nested=nested, oversized=oversized),
                     hides_content=True,
                     uncommitted=True,
                 )
-                for path in filtered | oversized
+                for path in skipped_paths
             ),
             key=lambda item: item.path,
         )
     )
-    unstaged = filtered | oversized
-    placeholders = await to_thread.run_sync(_placeholders, root, unstaged)
-    # A skipped path is never staged from the working tree, even if it reappears; one that vanished is removed.
-    staged = [path for path in candidates if path not in unstaged]
-    vanished = [path for path in unstaged if path not in placeholders]
+
+
+async def _snapshot_working_tree(
+    root: Path, *, has_head: bool
+) -> tuple[str, tuple[ReviewedFile, ...], frozenset[bytes]]:
+    """Write the working tree as a tree object, staging only byte-exact paths within filter, conversion, and size guards."""
+    raw_untracked = _nul_split(
+        await git_diff.run_git(root, 'ls-files', '-z', '--others', '--exclude-standard', isolated=True)
+    )
+    nested = frozenset(p.rstrip(b'/') for p in raw_untracked if p.endswith(b'/'))
+    untracked = [p for p in raw_untracked if not p.endswith(b'/')]
+    filter_args, clean_drivers = await _configured_filters(root)
     async with git_diff.temp_index(root, intent_to_add=False, isolated=True) as index:
-        if staged:
-            # `update-index` takes exact paths and skips ones that vanished, so nothing unchecked is staged.
-            await git_diff.run_git(
+        prev_oids, assume_only, skip_only, both_flagged = await _inspect_index(root, index)
+        await _clear_index_flags(root, index, assume_only=assume_only, skip_only=skip_only, both_flagged=both_flagged)
+        candidates: dict[bytes, FileStatus] = {
+            **(await _dirty_tracked_statuses(root, filter_args, index=index)),
+            **dict.fromkeys(untracked, 'A'),
+            **dict.fromkeys(nested, 'A'),
+        }
+        filter_targets = [p for p in candidates if p not in nested]
+        filtered: frozenset[bytes] = (
+            await _filtered_paths(root, filter_targets, clean_drivers, has_head=has_head)
+            if clean_drivers and filter_targets
+            else frozenset()
+        )
+        size_targets = [
+            p for p, status in candidates.items() if status != 'D' and p not in filtered and p not in nested
+        ]
+        oversized = await to_thread.run_sync(
+            partial(
+                _oversized_candidates,
                 root,
-                *filter_args,
-                'update-index',
-                '--add',
-                '--remove',
-                '-z',
-                '--stdin',
-                input=b''.join(path + b'\0' for path in staged),
-                index=index,
-                isolated=True,
+                size_targets,
+                max_file_bytes=MAX_UNTRACKED_BYTES,
+                max_total_bytes=MAX_SNAPSHOT_BYTES,
             )
-        if vanished:
-            await git_diff.run_git(
-                root,
-                'update-index',
-                '--force-remove',
-                '-z',
-                '--stdin',
-                input=b''.join(path + b'\0' for path in vanished),
-                index=index,
-                isolated=True,
-            )
-        if placeholders:
-            await git_diff.run_git(
-                root,
-                'update-index',
-                '-z',
-                '--index-info',
-                input=await _placeholder_index_info(root, placeholders),
-                index=index,
-                isolated=True,
-            )
-        tree_oid = (await git_diff.git(root, *filter_args, 'write-tree', index=index, isolated=True)).strip()
-    return tree_oid, skipped
+        )
+        unstaged = filtered | oversized | nested
+        placeholders = await to_thread.run_sync(_placeholders, root, unstaged)
+        # A skipped path is never staged from the working tree, even if it reappears; one that vanished is removed.
+        staged = [path for path in candidates if path not in unstaged]
+        vanished = [path for path in unstaged if path not in placeholders]
+        tree_oid, converted = await _stage_snapshot_entries(
+            root,
+            index=index,
+            filter_args=filter_args,
+            staged=staged,
+            vanished=vanished,
+            placeholders=placeholders,
+            prev_oids=prev_oids,
+            has_head=has_head,
+        )
+    skipped_paths = unstaged | converted
+    skipped = _build_skipped_files(
+        candidates, skipped_paths=skipped_paths, filtered=filtered, nested=nested, oversized=oversized
+    )
+    return tree_oid, skipped, skipped_paths
 
 
 def _placeholders(root: Path, paths: Iterable[bytes]) -> dict[bytes, bytes]:
@@ -599,6 +900,71 @@ async def _toplevel(workspace: Path) -> Path:
     return Path((await git_diff.git(workspace, 'rev-parse', '--show-toplevel', isolated=True)).removesuffix('\n'))
 
 
+_STAGED_DIVERGENT_NOTE = 'Staged changes differ from the working tree.'
+
+
+async def _diff_index_statuses(root: Path, tree: str) -> dict[bytes, FileStatus]:
+    """Paths where the real index differs from `tree`, excluding unmerged conflict entries."""
+    parts = _nul_split(
+        await git_diff.run_git(
+            root, 'diff-index', '--cached', '--name-status', '--no-renames', '-z', tree, isolated=True
+        )
+    )
+    statuses: dict[bytes, FileStatus] = {}
+    for idx in range(0, len(parts) - 1, 2):
+        code = parts[idx]
+        if code == b'U':
+            continue
+        statuses[parts[idx + 1]] = 'A' if code == b'A' else 'D' if code == b'D' else 'M'
+    return statuses
+
+
+async def _staged_divergent_statuses(
+    root: Path, *, uncommitted_target: str, snapshot_oid: str, skipped_paths: frozenset[bytes]
+) -> dict[str, FileStatus]:
+    """Paths whose real index entry differs from both `HEAD` (or empty tree) and the working-tree snapshot."""
+    vs_head = await _diff_index_statuses(root, uncommitted_target)
+    if not vs_head:
+        return {}
+    vs_snapshot = await _diff_index_statuses(root, snapshot_oid)
+    return {
+        path.decode(errors='replace'): status
+        for path, status in vs_head.items()
+        if path in vs_snapshot and path not in skipped_paths
+    }
+
+
+def _merge_staged_divergent(
+    files: Sequence[ReviewedFile],
+    staged_divergent: dict[str, FileStatus],
+    *,
+    all_paths: frozenset[str],
+    include_missing: bool,
+) -> tuple[tuple[ReviewedFile, ...], frozenset[str]]:
+    """Flag files whose staged index differs from both HEAD and the working tree, adding hidden reverted ones."""
+    if not staged_divergent:
+        return tuple(files), all_paths
+    updated: list[ReviewedFile] = []
+    present: set[str] = set()
+    for file in files:
+        present.add(file.path)
+        if file.path in staged_divergent:
+            note = f'{file.note} {_STAGED_DIVERGENT_NOTE}' if file.note else _STAGED_DIVERGENT_NOTE
+            updated.append(replace(file, note=note, hides_content=True, uncommitted=True))
+        else:
+            updated.append(file)
+    if include_missing:
+        extra = [
+            ReviewedFile(path=path, status=status, note=_STAGED_DIVERGENT_NOTE, hides_content=True, uncommitted=True)
+            for path, status in staged_divergent.items()
+            if path not in present and path not in all_paths
+        ]
+        if extra:
+            updated = sorted((*updated, *extra), key=lambda item: item.path)
+            all_paths = all_paths | {item.path for item in extra}
+    return tuple(updated), all_paths
+
+
 def _merge_skipped(files: Sequence[ReviewedFile], skipped: Sequence[ReviewedFile]) -> tuple[ReviewedFile, ...]:
     """Show each skipped path's row in place of its placeholder diff."""
     by_path = {item.path: item for item in skipped}
@@ -612,23 +978,38 @@ async def _load_views(
     all_target: str,
     uncommitted_target: str,
     checkpoint_oid: str | None,
+    has_head: bool,
 ) -> ReviewBundle:
-    snapshot_oid, skipped = await _snapshot_working_tree(root)
+    snapshot_oid, skipped, skipped_paths = await _snapshot_working_tree(root, has_head=has_head)
+    staged_divergent = await _staged_divergent_statuses(
+        root, uncommitted_target=uncommitted_target, snapshot_oid=snapshot_oid, skipped_paths=skipped_paths
+    )
     uncommitted_files, uncommitted_omitted, uncommitted_paths = await _diff_view(
         root, uncommitted_target, right=snapshot_oid
     )
-    uncommitted_marked = _merge_skipped(_mark_uncommitted(uncommitted_files, uncommitted_paths), skipped)
+    uncommitted_marked, uncommitted_paths = _merge_staged_divergent(
+        _merge_skipped(_mark_uncommitted(uncommitted_files, uncommitted_paths), skipped),
+        staged_divergent,
+        all_paths=uncommitted_paths,
+        include_missing=True,
+    )
     if all_target == uncommitted_target:
         all_files, all_omitted, all_paths = uncommitted_marked, uncommitted_omitted, uncommitted_paths
     else:
         raw_all, all_omitted, all_paths = await _diff_view(root, all_target, right=snapshot_oid)
-        all_files = _merge_skipped(_mark_uncommitted(raw_all, uncommitted_paths), skipped)
+        all_files, all_paths = _merge_staged_divergent(
+            _merge_skipped(_mark_uncommitted(raw_all, uncommitted_paths), skipped),
+            staged_divergent,
+            all_paths=all_paths,
+            include_missing=True,
+        )
     since_snapshot = await _since_review_snapshot(
         root,
         checkpoint_oid=checkpoint_oid,
         snapshot_oid=snapshot_oid,
         uncommitted_paths=uncommitted_paths,
         skipped=skipped,
+        staged_divergent=staged_divergent,
     )
     return ReviewBundle(
         repo_root=root,
@@ -661,6 +1042,7 @@ async def _since_review_snapshot(
     snapshot_oid: str,
     uncommitted_paths: frozenset[str],
     skipped: Sequence[ReviewedFile],
+    staged_divergent: dict[str, FileStatus],
 ) -> DiffSnapshot:
     if checkpoint_oid is None:
         return DiffSnapshot(
@@ -669,7 +1051,12 @@ async def _since_review_snapshot(
             has_checkpoint=False,
         )
     raw_since, since_omitted, since_paths = await _diff_view(root, checkpoint_oid, right=snapshot_oid)
-    since_files = _merge_skipped(_mark_uncommitted(raw_since, uncommitted_paths), skipped)
+    since_files, since_paths = _merge_staged_divergent(
+        _merge_skipped(_mark_uncommitted(raw_since, uncommitted_paths), skipped),
+        staged_divergent,
+        all_paths=since_paths,
+        include_missing=False,
+    )
     return DiffSnapshot(
         scope='since_review',
         files=since_files,
@@ -688,10 +1075,11 @@ async def _resolve_all_target(root: Path, *, head: str | None, fallback: str) ->
     """Return `(base_label, target_oid)` for the `All` view."""
     if head is None:
         return None, fallback
-    base = await git_diff.base_branch(root, isolated=True)
-    if base is None:
+    resolved = await git_diff.base_branch(root, isolated=True)
+    if resolved is None:
         return 'HEAD', head
-    merge_base = await git_diff.try_git(root, 'merge-base', 'HEAD', base, isolated=True)
+    base, base_commit = resolved
+    merge_base = await git_diff.try_git(root, 'merge-base', 'HEAD', base_commit, isolated=True)
     if not merge_base:
         return 'HEAD', head
     return (base if merge_base != head else 'HEAD'), merge_base
@@ -735,9 +1123,26 @@ async def _diff_view(root: Path, target: str, *, right: str) -> tuple[list[Revie
     return [_build_reviewed_file(entry) for entry in result.files], result.omitted, result.all_paths
 
 
+def _mode_entries(old_mode: str, new_mode: str) -> tuple[DiffEntry, ...]:
+    """Mode metadata rows for mode changes and non-regular added/deleted files (symlinks, executables, submodules)."""
+    if old_mode and new_mode and old_mode != '000000' and new_mode != '000000' and old_mode != new_mode:
+        return (
+            DiffEntry(kind='meta', text=f'old mode {old_mode}', raw=f'old mode {old_mode}'),
+            DiffEntry(kind='meta', text=f'new mode {new_mode}', raw=f'new mode {new_mode}'),
+        )
+    if old_mode == '000000' and new_mode not in ('', '000000', '100644'):
+        return (DiffEntry(kind='meta', text=f'new file mode {new_mode}', raw=f'new file mode {new_mode}'),)
+    if new_mode == '000000' and old_mode not in ('', '000000', '100644'):
+        return (DiffEntry(kind='meta', text=f'deleted file mode {old_mode}', raw=f'deleted file mode {old_mode}'),)
+    return ()
+
+
 def _build_reviewed_file(entry: GitDiffFile) -> ReviewedFile:
+    mode_rows = _mode_entries(entry.old_mode, entry.new_mode)
     if entry.binary:
-        return ReviewedFile(path=entry.path, status=entry.status, note='Binary file.', hides_content=True)
+        return ReviewedFile(
+            path=entry.path, status=entry.status, lines=mode_rows, note='Binary file.', hides_content=True
+        )
     if not entry.diff:
         if entry.truncated:
             return ReviewedFile(
@@ -745,19 +1150,35 @@ def _build_reviewed_file(entry: GitDiffFile) -> ReviewedFile:
                 status=entry.status,
                 added=entry.added,
                 removed=entry.removed,
+                lines=mode_rows,
                 truncated=True,
                 note='Diff output exceeded size limit.',
             )
-        note = 'Empty file.' if entry.status in ('A', 'D') else 'Mode changed.'
-        return ReviewedFile(path=entry.path, status=entry.status, added=entry.added, removed=entry.removed, note=note)
+        if entry.status in ('A', 'D'):
+            return ReviewedFile(
+                path=entry.path,
+                status=entry.status,
+                added=entry.added,
+                removed=entry.removed,
+                lines=mode_rows,
+                note='Empty file.',
+            )
+        return ReviewedFile(
+            path=entry.path,
+            status=entry.status,
+            added=entry.added,
+            removed=entry.removed,
+            lines=mode_rows,
+            note=None if mode_rows else 'Mode changed.',
+        )
     clipped, char_truncated = git_diff.clip_diff_chars(entry.diff, max_chars=git_diff.MAX_DIFF_CHARS)
-    entries, line_truncated = parse_unified_diff(clipped)
+    entries, line_truncated = parse_unified_diff(clipped, max_lines=max(1, MAX_DIFF_LINES - len(mode_rows)))
     return ReviewedFile(
         path=entry.path,
         status=entry.status,
         added=entry.added,
         removed=entry.removed,
-        lines=entries,
+        lines=(*mode_rows, *entries),
         truncated=entry.truncated or char_truncated or line_truncated,
         note='Bytes that are not UTF-8 are shown as �.' if entry.undecodable else None,
         hides_content=entry.undecodable,

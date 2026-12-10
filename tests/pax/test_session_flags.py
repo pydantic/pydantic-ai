@@ -285,14 +285,14 @@ async def test_deferred_startup_claim_fires_once(tmp_path: Path) -> None:
         await shell.sessions.start(resume=None, session_id=NEW_ID, defer_notify=True)
         assert seen == []
         await shell.sessions.finish_start()
-        assert seen == [ConversationDeleted(conversation_id=NEW_ID, reason='reused')]
+        assert seen == [ConversationDeleted(conversation_id=NEW_ID, reason='reused', workspace=tmp_path.resolve())]
         await shell.sessions.finish_start()
         assert len(seen) == 1
 
         # Non-deferred claim (as after startup plugins load): fires immediately and leaves nothing for `finish_start()`.
         seen.clear()
         await shell.sessions.start(resume=None, session_id=OTHER_ID)
-        assert seen == [ConversationDeleted(conversation_id=OTHER_ID, reason='reused')]
+        assert seen == [ConversationDeleted(conversation_id=OTHER_ID, reason='reused', workspace=tmp_path.resolve())]
         await shell.sessions.finish_start()
         assert len(seen) == 1
     finally:

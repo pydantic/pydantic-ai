@@ -34,8 +34,13 @@ MAX_FILES = 300
 """Files listed in one scope before remaining entries are counted as omitted."""
 MAX_PATCH_BYTES = 8 * 1024 * 1024
 """Maximum patch stdout bytes buffered per `diff_against` call before terminating Git early."""
-BASES = ('main', 'master', 'origin/main', 'origin/master')
-"""Branches tried, in order, as the base when `origin/HEAD` names none."""
+BASES: tuple[tuple[str, str], ...] = (
+    ('main', 'refs/heads/main'),
+    ('master', 'refs/heads/master'),
+    ('origin/main', 'refs/remotes/origin/main'),
+    ('origin/master', 'refs/remotes/origin/master'),
+)
+"""`(label, full_ref)` branches tried, in order, as the base when `origin/HEAD` names none."""
 DIFF_OPTIONS = (
     '--no-color',
     '--no-ext-diff',
@@ -71,6 +76,8 @@ class GitDiffFile:
     added: int = 0
     removed: int = 0
     binary: bool = False
+    old_mode: str = ''
+    new_mode: str = ''
     diff: str = ''
     truncated: bool = False
     undecodable: bool = False
@@ -94,7 +101,10 @@ async def _git_command(args: Sequence[str]) -> list[str]:
 
 def _git_environment(index: Path | None = None, *, isolated: bool = False) -> dict[str, str]:
     # Force English messages so callers can recognize "not a git repository" reliably.
-    env = {**git_environment(), 'LC_ALL': 'C'} if isolated else {**os.environ, 'LC_ALL': 'C'}
+    if isolated:
+        env = {**git_environment(), 'LC_ALL': 'C', 'GIT_NO_REPLACE_OBJECTS': '1'}
+    else:
+        env = {**os.environ, 'LC_ALL': 'C'}
     if index is not None:
         env['GIT_INDEX_FILE'] = str(index)
     return env
@@ -234,21 +244,27 @@ async def try_git(
         return None
 
 
-async def base_branch(workspace: Path, *, timeout: float | None = None, isolated: bool = False) -> str | None:
-    """The branch this one is compared with: `origin/HEAD`'s target, else the first of `BASES` that exists."""
-    names: list[str] = []
+async def base_branch(
+    workspace: Path, *, timeout: float | None = None, isolated: bool = False
+) -> tuple[str, str] | None:
+    """`(label, commit_oid)` of the base branch: `origin/HEAD`'s target, else the first of `BASES` that exists.
+
+    Resolves only `refs/heads/...` and `refs/remotes/...` so a tag sharing a branch name (such as `main`)
+    never becomes the base.
+    """
+    candidates: list[tuple[str, str]] = []
     if head_ref := await try_git(
-        workspace, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD', timeout=timeout, isolated=isolated
+        workspace, 'symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD', timeout=timeout, isolated=isolated
     ):
-        names.append(head_ref)
-    for name in (*names, *BASES):
-        if (
-            await try_git(
-                workspace, 'rev-parse', '--verify', '--quiet', f'{name}^{{commit}}', timeout=timeout, isolated=isolated
-            )
-            is not None
+        for prefix in ('refs/remotes/', 'refs/heads/'):
+            if head_ref.startswith(prefix):
+                candidates.append((head_ref.removeprefix(prefix), head_ref))
+                break
+    for label, ref in (*candidates, *BASES):
+        if commit := await try_git(
+            workspace, 'rev-parse', '--verify', '--quiet', f'{ref}^{{commit}}', timeout=timeout, isolated=isolated
         ):
-            return name
+            return label, commit
     return None
 
 
@@ -355,6 +371,8 @@ async def diff_against(
             added=entry.added,
             removed=entry.removed,
             binary=entry.binary,
+            old_mode=entry.old_mode,
+            new_mode=entry.new_mode,
             diff='' if entry.binary else _readable(bodies.get(entry.path, '')),
             truncated=entry.path in truncated_paths,
             undecodable=_SURROGATE.search(bodies.get(entry.path, '')) is not None,
@@ -448,14 +466,15 @@ def _mark_truncated_tail(
 
 
 def parse_diff_listing(listing: str) -> list[GitDiffFile]:
-    """Parse `git diff --raw --numstat -z` output into per-file statuses and line counts."""
+    """Parse `git diff --raw --numstat -z` output into per-file statuses, modes, and line counts."""
     fields = listing.split('\0')
-    statuses: dict[str, str] = {}
+    meta: dict[str, tuple[str, str, str]] = {}
     counts: list[tuple[str, str, str]] = []
     at = 0
     while at < len(fields) - 1:
         if fields[at].startswith(':'):
-            statuses[fields[at + 1]] = fields[at].split()[-1]
+            tokens = fields[at][1:].split()
+            meta[fields[at + 1]] = (tokens[0], tokens[1], tokens[-1])
             at += 2
         else:
             added, removed, path = fields[at].split('\t', 2)
@@ -463,12 +482,21 @@ def parse_diff_listing(listing: str) -> list[GitDiffFile]:
             at += 1
     files: list[GitDiffFile] = []
     for added, removed, path in counts:
-        letter = statuses.get(path)
+        old_mode, new_mode, letter = meta.get(path, ('', '', ''))
         status: FileStatus = 'A' if letter == 'A' else 'D' if letter == 'D' else 'M'
         if added == '-':
-            files.append(GitDiffFile(path=path, status=status, binary=True))
+            files.append(GitDiffFile(path=path, status=status, binary=True, old_mode=old_mode, new_mode=new_mode))
         else:
-            files.append(GitDiffFile(path=path, status=status, added=int(added), removed=int(removed)))
+            files.append(
+                GitDiffFile(
+                    path=path,
+                    status=status,
+                    added=int(added),
+                    removed=int(removed),
+                    old_mode=old_mode,
+                    new_mode=new_mode,
+                )
+            )
     return files
 
 

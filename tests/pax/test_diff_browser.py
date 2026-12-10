@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from io import StringIO
@@ -49,6 +50,7 @@ from pydantic_ai_pax.ui.menus.diff_browser import (
     open_diff_browser,
 )
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
+from pydantic_ai_pax.ui.prompt.question_input import Paste, TranscriptKey
 from pydantic_ai_pax.ui.rendering import theme
 from tests.pax.test_live_prompt import editor
 from tests.pax.test_web_changes import git
@@ -1385,3 +1387,194 @@ async def test_open_diff_browser_and_session_runtime_integration(
         assert await diffs([]) == ''
     finally:
         await shell.close('exit')
+
+
+def test_long_diff_lines_wrap_in_diff_pane(tmp_path: Path) -> None:
+    """Long diff lines wrap inside the diff pane so changes past the visible width can be read without Ctrl+E."""
+    tail_old = 'OLD_TAIL_MARKER'
+    tail_new = 'NEW_TAIL_MARKER'
+    pad = 'x' * 90
+    long_diff, _ = parse_unified_diff(
+        f'--- a/wide.py\n+++ b/wide.py\n@@ -1 +1 @@\n-{pad}{tail_old}\n+{pad}{tail_new}\n'
+    )
+    wide_file = ReviewedFile(path='wide.py', status='M', added=1, removed=1, lines=long_diff)
+    bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(scope='all', files=(wide_file,), base='main'),
+        uncommitted=DiffSnapshot(scope='uncommitted', files=(wide_file,), base='HEAD'),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+    )
+    browser, _ = make_browser(tmp_path, bundle=bundle)
+    frame = browser.frame(width=80, height=24)
+    text = plain_frame(frame)
+    assert tail_old in text
+    assert tail_new in text
+    assert all(visible_length(line) <= 79 for line in frame)
+    # Moving onto a wrapped continuation row and widening the terminal restores the cursor onto the unwrapped row.
+    browser.handle_key(Key.DOWN)
+    browser.handle_key(Key.DOWN)
+    browser.handle_key(Key.DOWN)
+    wider = browser.frame(width=200, height=24)
+    assert tail_old in plain_frame(wider) and tail_new in plain_frame(wider)
+
+
+def test_bracketed_paste_inserts_in_inputs_and_drops_in_browse(tmp_path: Path) -> None:
+    """Bracketed paste inserts literal text in note/search modes (no newline submit) and drops in browse mode."""
+    browser, events = make_browser(tmp_path)
+    initial_scope_val = browser.scope
+    # Browse mode drops Paste completely: none of q/v/n/r fire.
+    assert browser.handle_key(Paste(text='qvnr\nq')) is None
+    assert browser.mode == 'browse'
+    assert browser.scope == initial_scope_val
+    assert events == []
+
+    # Note mode inserts multiline paste as literal text and stays in note mode.
+    browser.handle_key('ctrl-n')
+    assert browser.mode == 'note'
+    assert browser.handle_key(Paste(text='line one\nline two\nq')) is None
+    assert browser.mode == 'note'
+    assert browser.input_buffer == 'line one line two q'
+    browser.handle_key(Key.ENTER)
+    assert browser.mode == 'browse'
+    assert browser.ordered_notes()[0].text == 'line one line two q'
+
+    # Search mode inserts multiline paste as literal text and stays in search mode.
+    browser.handle_key('/')
+    assert browser.mode == 'search'
+    assert browser.handle_key(Paste(text='SAMPLE\nq')) is None
+    assert browser.mode == 'search'
+    assert browser.input_buffer == 'SAMPLE q'
+    # Empty/control-only paste is a no-op; TranscriptKey unwraps pageup/pagedown and drops mouse reports.
+    assert browser.handle_key(Paste(text='\x00')) is None
+    assert browser.input_buffer == 'SAMPLE q'
+    browser.handle_key(Key.ESCAPE)
+    assert browser.handle_key(TranscriptKey(key='mouse', data='')) is None
+    assert browser.handle_key(TranscriptKey(key='pagedown')) is None
+    assert browser.handle_key(TranscriptKey(key='pageup')) is None
+
+
+def test_escaped_characters_render_distinctly_from_literal_text(tmp_path: Path) -> None:
+    """Substituted escapes (`\\xa0`, `\\u{200b}`) render with distinct ANSI styling from literal escape text."""
+    ambiguous_diff, _ = parse_unified_diff(
+        '--- a/check.py\n+++ b/check.py\n@@ -1,3 +1,3 @@\n'
+        '-a = "\\xa0"\n+a = "\xa0"\n'
+        '-b = "\\u{200b}"\n+b = "\u200b"\n'
+        '-c = "cr\u240d"\n+c = "cr"\r\n'
+    )
+    ambiguous_file = ReviewedFile(path='check.py', status='M', added=3, removed=3, lines=ambiguous_diff)
+    bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(scope='all', files=(ambiguous_file,), base='main'),
+        uncommitted=DiffSnapshot(scope='uncommitted', files=(ambiguous_file,), base='HEAD'),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+    )
+    browser, _ = make_browser(tmp_path, bundle=bundle)
+    frame = browser.frame(width=110, height=20)
+    # Find the rendered ANSI rows for literal vs real NBSP, ZWSP, and trailing CR marker.
+    nbsp_rows = [line for line in frame if '\\xa0' in Text.from_ansi(line).plain]
+    zwsp_rows = [line for line in frame if '\\u{200b}' in Text.from_ansi(line).plain]
+    cr_rows = [line for line in frame if '\u240d' in Text.from_ansi(line).plain]
+    assert len(nbsp_rows) == 2
+    assert len(zwsp_rows) == 2
+    assert len(cr_rows) == 2
+    # Substituted escapes (added lines) carry reverse-video SGR (`\x1b[7m`); literal text (removed lines) do not.
+    assert '\x1b[7m' not in nbsp_rows[0] and '\x1b[7m' in nbsp_rows[1]
+    assert '\x1b[7m' not in zwsp_rows[0] and '\x1b[7m' in zwsp_rows[1]
+    assert '\x1b[7m' not in cr_rows[0] and '\x1b[7m' in cr_rows[1]
+
+
+async def test_cross_repo_session_delete_removes_checkpoint_ref(tmp_path: Path) -> None:
+    """Deleting a saved session from another repo removes `refs/pax/reviews/<id>` in the deleted session's repo."""
+    repo_a = tmp_path / 'repo_a'
+    repo_b = tmp_path / 'repo_b'
+    for repo in (repo_a, repo_b):
+        repo.mkdir()
+        git(repo, 'init', '-q', '-b', 'main')
+        (repo / 'a.py').write_text('x = 1\n')
+        git(repo, 'add', '.')
+        git(repo, 'commit', '-q', '-m', 'init')
+
+    store = SettingsStore(tmp_path / 'settings.db')
+    # Session saved in repo_b with a review checkpoint ref in repo_b.
+    shell_b = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(PluginSettings(id='diffs', factory='pydantic_ai_pax.builtin_plugins.diffs'),),
+        project=ProjectSettings(),
+        workspace=repo_b,
+        headless=True,
+    )
+    try:
+        await shell_b.loader.load_all()
+        await shell_b.session.prompt('in repo b')
+        saved_b_id = shell_b.session.summary.id
+        bundle_b = await load_review_bundle(repo_b, conversation_id=saved_b_id, persistent=True)
+        await save_checkpoint(repo_b, conversation_id=saved_b_id, persistent=True, tree_oid=bundle_b.snapshot_oid)
+        assert git(repo_b, 'for-each-ref', checkpoint_ref(saved_b_id)).strip()
+    finally:
+        await shell_b.close('exit')
+
+    # Now open a shell in repo_a and delete repo_b's saved session.
+    shell_a = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(PluginSettings(id='diffs', factory='pydantic_ai_pax.builtin_plugins.diffs'),),
+        project=ProjectSettings(),
+        workspace=repo_a,
+        headless=True,
+    )
+    try:
+        await shell_a.loader.load_all()
+        await shell_a.sessions.delete(saved_b_id)
+        assert git(repo_b, 'for-each-ref', checkpoint_ref(saved_b_id)).strip() == ''
+    finally:
+        await shell_a.close('exit')
+
+
+async def test_open_diff_browser_detaches_question_input_around_editor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interactive `open_diff_browser` detaches `question_input` while launching an external editor, then reattaches."""
+    repo = tmp_path / 'ed_repo'
+    repo.mkdir()
+    git(repo, 'init', '-q', '-b', 'main')
+    (repo / 'app.py').write_text('x = 1\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-q', '-m', 'init')
+    (repo / 'app.py').write_text('x = 2\n')
+
+    events: list[str] = []
+
+    @contextmanager
+    def fake_question_input() -> Iterator[object]:
+        events.append('attach')
+        try:
+            yield lambda: 'q'
+        finally:
+            events.append('detach')
+
+    actions = iter([OpenInEditor(command=('vi',), path=repo / 'app.py', line=1), CloseReview(notes=())])
+
+    def fake_run_once(self: DiffBrowser) -> CloseReview | OpenInEditor:
+        return next(actions)
+
+    def fake_launch(self: DiffBrowser, request: OpenInEditor) -> None:
+        events.append(f'edit:{request.path.name}')
+
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser.question_input', fake_question_input)
+    monkeypatch.setattr(DiffBrowser, 'run_once', fake_run_once)
+    monkeypatch.setattr(DiffBrowser, 'launch_editor', fake_launch)
+
+    notes = await open_diff_browser(repo, conversation_id='ed-1', persistent=lambda: True, memory_checkpoints={})
+    assert notes == ()
+    assert events == ['attach', 'detach', 'edit:app.py', 'attach', 'detach']

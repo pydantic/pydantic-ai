@@ -1196,7 +1196,7 @@ async def test_session_fork_at_earlier_point_keeps_original_and_diverges_indepen
     explicit_repl = session.repl_states.path(explicit_id)
     assert explicit_repl is not None and explicit_repl.read_bytes() == b'branch-b-repl'
     assert replayed == 1
-    assert deletes == [ConversationDeleted(conversation_id=explicit_id, reason='reused')]
+    assert deletes == [ConversationDeleted(conversation_id=explicit_id, reason='reused', workspace=tmp_path.resolve())]
 
     # Out-of-range message counts fail fast; truncated fork with `repl_states = None` and no `on_resumed` works.
     with pytest.raises(ValueError, match='out of range'):

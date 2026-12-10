@@ -204,7 +204,9 @@ async def test_deleting_a_conversation_removes_its_plan(tmp_path: Path, monkeypa
 
         # `host.sessions.delete` dispatches `ConversationDeleted(reason='deleted')` and removes only that plan.
         await shell.sessions.delete(first_id)
-        assert seen_deleted == [ConversationDeleted(conversation_id=first_id, reason='deleted')]
+        assert seen_deleted == [
+            ConversationDeleted(conversation_id=first_id, reason='deleted', workspace=tmp_path.resolve())
+        ]
         assert await SqlitePlanStore(str(database), session=first_id).get_items() == []
         kept = await SqlitePlanStore(str(database), session=second_id).get_items()
         assert [item.id for item in kept] == ['migrate', 'endpoint', 'tests']
@@ -221,7 +223,9 @@ async def test_deleting_a_conversation_removes_its_plan(tmp_path: Path, monkeypa
 
         monkeypatch.setattr(SessionBrowser, 'run', delete_in_browser)
         assert await shell.sessions.browse(None) == ''
-        assert seen_deleted == [ConversationDeleted(conversation_id=second_id, reason='deleted')]
+        assert seen_deleted == [
+            ConversationDeleted(conversation_id=second_id, reason='deleted', workspace=tmp_path.resolve())
+        ]
         assert await SqlitePlanStore(str(database), session=second_id).get_items() == []
     finally:
         await shell.close('exit')
@@ -268,7 +272,7 @@ async def test_reusing_a_session_id_clears_a_stale_plan(tmp_path: Path) -> None:
     # Write a stale plan under `REUSED_ID` with no saved session row in `sessions.db`.
     await SqlitePlanStore(str(database), session=REUSED_ID).set_items([PlanItem(id='old', content='Old step')])
     await shell.session.clear(REUSED_ID)
-    assert seen == [ConversationDeleted(conversation_id=REUSED_ID, reason='reused')]
+    assert seen == [ConversationDeleted(conversation_id=REUSED_ID, reason='reused', workspace=tmp_path.resolve())]
     assert await SqlitePlanStore(str(database), session=REUSED_ID).get_items() == []
     await shell.session.prompt('read')
     assert 'No plan yet.' in script.results[-1]
@@ -307,7 +311,7 @@ async def test_reusing_a_session_id_clears_a_stale_plan(tmp_path: Path) -> None:
         other_id = '6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b'
         await SqlitePlanStore(str(database), session=other_id).set_items([PlanItem(id='stale', content='Stale step')])
         await fork_shell.sessions.start(resume=saved_id, session_id=other_id, fork=True)
-        assert seen == [ConversationDeleted(conversation_id=other_id, reason='reused')]
+        assert seen == [ConversationDeleted(conversation_id=other_id, reason='reused', workspace=tmp_path.resolve())]
         assert await SqlitePlanStore(str(database), session=other_id).get_items() == []
         assert len(await SqlitePlanStore(str(database), session=saved_id).get_items()) == len(PLAN)
         await fork_shell.session.prompt('read')
