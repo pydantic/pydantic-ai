@@ -299,8 +299,9 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
 
     store = SettingsStore(path)
     assert store.load() == Settings(model='test', thinking=False)
-    # Databases from before speculative execution keep it off.
+    # Databases from before speculative execution keep it off, and default code mode backend to monty.
     assert store.load().speculative_code_mode is False
+    assert store.load().code_mode_backend == 'monty'
     # Databases from before `/spinner` keep the braille they always showed.
     assert store.load().spinner == 'working'
     # Databases from before `/update` follow stable releases.
@@ -732,6 +733,7 @@ def test_unknown_saved_settings_survive_edits(tmp_path: Path, key: str, value_js
         ('display.theme', '"light"'),
         ('display.spinner', '""'),
         ('display.spinner', '3'),
+        ('run.code_mode_backend', '"invalid"'),
         ('run.speculative_code_mode', '"yes"'),
         ('run.instructions', '42'),
         ('run.permissions', '"sometimes"'),

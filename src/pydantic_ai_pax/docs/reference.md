@@ -129,7 +129,8 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `display.tool_arg_chars` | `40` | Characters shown per tool argument value; 0 hides arguments. |
 | `display.smooth_seconds` | `0.5` | Catch-up window for smoothed response streaming, 0.1 to 5 seconds. |
 | `run.tool_retries` | `3` | Default retries per tool call. Explicit tool retry limits take precedence. |
-| `run.code_mode` | `true` | Fold tools into a sandboxed run_code that runs each statement while the model writes. Off, every tool is called natively. |
+| `run.code_mode` | `true` | Fold tools into a `run_code` tool, running in the Monty sandbox or a local IPython kernel per `run.code_mode_backend`. Off, every tool is called natively. |
+| `run.code_mode_backend` | `monty` | Code mode runner: `monty` runs inside the Monty sandbox with eager execution; `ipython` runs full CPython in a persistent local IPython kernel (requires `pydantic-ai-pax[ipython]`). |
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
 | `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network, always asks before changes to Pax's own settings, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system_prompt edits them. |
@@ -2638,6 +2639,18 @@ native as `CodeMode` keeps them by default.
 `run_code` is a persistent Python sandbox with isolated environment variables,
 the host clock (through `datetime`), and no network. The model writes one snippet that calls many tools, and Pax runs it while the model
 is still writing.
+
+To run `run_code` in a persistent local IPython kernel instead of Monty, install
+Pax with the `ipython` extra (`uv tool install 'pydantic-ai-pax[ipython]'`),
+enable `/permissions full`, and set `/set run.code_mode_backend ipython`. Folded
+tools become synchronous functions inside the kernel (no `await`), while
+`write_file` and `edit_file` stay native and `shell` still folds in. The kernel
+runs full CPython on this machine with your local permissions (not a sandbox),
+requires `/permissions full`, keeps state in memory across `run_code` calls and
+prompts for the live session, and is shut down on `/new`, `/resume`, or exit.
+Read-only, bubblewrapped, remote, and VM `/workspace` sandboxes refuse the
+IPython backend, and Monty-only features (eager and speculative execution,
+saved `sessions.repl/` state, workspace mounts, and `/monty`) do not apply.
 
 The sandbox keeps its variables, functions, and imports from one prompt to the
 next. Pax saves them with the session when each turn ends, so `/resume` and
