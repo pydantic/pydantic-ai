@@ -12,13 +12,21 @@ from __future__ import annotations as _annotations
 
 import json
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import Capability, CombinedCapability, Hooks, ModelFallback, PrefixTools
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    CombinedCapability,
+    Hooks,
+    ModelFallback,
+    PrefixTools,
+    ProcessHistory,
+)
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -35,6 +43,7 @@ from pydantic_ai.messages import (
     TextContent,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
     sanitize_messages,
 )
@@ -924,6 +933,45 @@ async def test_a_deferred_groups_lowered_container_states_its_guidance_only_once
     assert [(s.content, s.authority) for s in statements(result.all_messages()) if s.content == 'Group guidance.'] == [
         ('Group guidance.', 'none')
     ]
+
+
+async def test_a_deferred_groups_lowered_guidance_leaves_with_a_load_history_processing_removed():
+    """A history processor that removes a group's load, and what it stated, unloads the group's lowered blocks too."""
+    received = Received()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.messages.append(messages)
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'group'}, tool_call_id='load')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    def without_the_load(messages: list[ModelMessage]) -> list[ModelMessage]:
+        kept: list[ModelMessage] = []
+        for message in messages:
+            parts = [
+                part
+                for part in message.parts
+                if not isinstance(part, InstructionDeltaPart)
+                and not (isinstance(part, ToolCallPart | ToolReturnPart) and part.tool_name == 'load_capability')
+            ]
+            if parts:
+                kept.append(replace(message, parts=parts))
+        return kept
+
+    def group_agent(*capabilities: AbstractCapability[None]) -> Agent[None, str]:
+        inner = GroupGuidance(capabilities=[Capability[None](id='inner')], id='inner_group')
+        deferred = CombinedCapability(
+            [inner.with_authority('none')], id='group', description='A group.', defer_loading=True
+        )
+        return Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[deferred, *capabilities])
+
+    first = await group_agent().run('Hi')
+    assert 'Group guidance.' in str(received.messages[-1])
+
+    second = await group_agent(ProcessHistory(without_the_load)).run('Again', message_history=first.all_messages())
+
+    assert 'Group guidance.' not in str(received.messages[-1])
+    assert 'Group guidance.' not in str(second.new_messages())
 
 
 async def test_holding_a_deferred_groups_sources_back_reads_the_active_capabilities_once(
