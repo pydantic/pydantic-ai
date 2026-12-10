@@ -22,6 +22,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from importlib.util import find_spec
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -366,3 +367,55 @@ def test_a_field_assigned_after_construction_is_stated() -> None:
     shell = Shell()
     shell.default_timeout = 10.0
     assert _combined_shell(_coders_leaf(Shell, Coder()), shell).default_timeout == 10.0
+
+
+@pytest.mark.parametrize('capability_type', [FileSystem, Shell], ids=lambda capability_type: capability_type.__name__)
+@pytest.mark.parametrize('stated_first', [True, False], ids=['stated-first', 'stated-last'])
+def test_a_stated_working_dir_is_kept_whichever_instance_states_it(
+    capability_type: type[FileSystem[None] | Shell[None]], stated_first: bool, tmp_path: Path
+) -> None:
+    """`working_dir` says where the workspace is, so the one an instance states survives the combine."""
+    stated, unstated = capability_type(working_dir=tmp_path), capability_type()
+    merged = capability_type.combine([stated, unstated] if stated_first else [unstated, stated])
+    assert isinstance(merged, capability_type)
+    assert merged.working_dir == stated.working_dir
+
+
+@pytest.mark.parametrize('capability_type', [FileSystem, Shell], ids=lambda capability_type: capability_type.__name__)
+def test_the_same_working_dir_written_two_ways_is_kept(
+    capability_type: type[FileSystem[None] | Shell[None]], tmp_path: Path
+) -> None:
+    merged = capability_type.combine(
+        [capability_type(working_dir=tmp_path), capability_type(working_dir=str(tmp_path))]
+    )
+    assert isinstance(merged, capability_type)
+    assert merged.working_dir == capability_type(working_dir=tmp_path).working_dir
+
+
+@pytest.mark.parametrize('capability_type', [FileSystem, Shell], ids=lambda capability_type: capability_type.__name__)
+def test_two_different_working_dirs_raise(
+    capability_type: type[FileSystem[None] | Shell[None]], tmp_path: Path
+) -> None:
+    """One instance holds one workspace, so two directories can't both apply."""
+    (tmp_path / 'a').mkdir()
+    (tmp_path / 'b').mkdir()
+    with pytest.raises(UserError, match='disagree on `working_dir`'):
+        capability_type.combine(
+            [capability_type(working_dir=tmp_path / 'a'), capability_type(working_dir=tmp_path / 'b')]
+        )
+
+
+@pytest.mark.parametrize('capability_type', [FileSystem, Shell], ids=lambda capability_type: capability_type.__name__)
+def test_a_working_dir_beside_coders_own_other_one_fails_the_run(
+    capability_type: type[FileSystem[None] | Shell[None]], tmp_path: Path
+) -> None:
+    """`Coder(working_dir=...)` brings its own workspace, so another directory beside it is refused, not dropped."""
+    (tmp_path / 'a').mkdir()
+    (tmp_path / 'b').mkdir()
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[Coder(working_dir=tmp_path / 'a'), capability_type(working_dir=tmp_path / 'b')],
+    )
+    with pytest.raises(UserError, match='brings its own workspace'):
+        agent.run_sync('go')

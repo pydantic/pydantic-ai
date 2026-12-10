@@ -14,7 +14,7 @@ from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Wra
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._conjoin import RecordsStated, intersection, merged_mapping, union
+from pydantic_ai_harness._conjoin import RecordsStated, agreed, intersection, merged_mapping, union
 from pydantic_ai_harness._warn import (
     PASS_WORKING_DIR,
     positional_args_deprecated,
@@ -215,6 +215,9 @@ class Shell(RecordsStated, AbstractCapability[AgentDepsT]):
         when an instance was constructed with them, so a `Shell(allowed_commands=['pytest'])` added beside
         `Coder()` keeps `Coder`'s timeout, while `Shell(default_timeout=30.0)` lowers it. A copy made with
         `dataclasses.replace()` counts every field as passed.
+
+        `working_dir` says where the run's workspace is rather than restricting it: the one directory any instance
+        states is kept, and two different ones raise.
         """
         shells = [capability for capability in capabilities if isinstance(capability, Shell)]
         assert len(shells) == len(capabilities)
@@ -236,6 +239,7 @@ class Shell(RecordsStated, AbstractCapability[AgentDepsT]):
             denied_env_patterns=union(shell.denied_env_patterns for shell in shells),
             secret_env=merged_mapping((shell.secret_env for shell in shells), owner='Shell', field='secret_env'),
             tools=tools,
+            working_dir=agreed([shell.working_dir for shell in shells], owner='Shell', field='working_dir'),
         )
         _require_supported_by_the_persistent_tool(merged)
         _require_secrets_to_have_reached_the_persistent_tool(shells, merged)

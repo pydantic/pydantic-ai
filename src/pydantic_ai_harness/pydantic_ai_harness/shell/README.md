@@ -363,6 +363,7 @@ one only ever narrows: `Shell(allowed_commands=['pytest'])` beside `Coder()` res
   with them: lists intersect, and limits take the smaller value. Two lists with nothing in common raise a `UserError`.
 - `allow_interactive` applies only if both allow it, and `persist_cwd` if either sets it.
 - `env` and `secret_env` keys add up, and one key given two values raises.
+- `working_dir` says where the workspace is, so the one either states is kept, and two different directories raise.
 
 To keep two apart, give the second its own `id`, as in `Shell(id='background_shell', tools=['start_command',
 'check_command'])` beside `Coder()`, whose `Shell` registers only `shell`. Beside a plain `Shell()`, which registers

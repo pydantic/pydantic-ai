@@ -271,6 +271,9 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
         and the limits count only when an instance was constructed with them, so a
         `FileSystem(allowed_patterns=[...])` added beside `Coder()` keeps `Coder`'s limits and tools. A copy made
         with `dataclasses.replace()` counts every field as passed.
+
+        `working_dir` says where the run's workspace is rather than restricting it: the one directory any instance
+        states is kept, and two different ones raise.
         """
         file_systems = [capability for capability in capabilities if isinstance(capability, FileSystem)]
         assert len(file_systems) == len(capabilities)
@@ -311,6 +314,7 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
             content_hashes=all(fs.content_hashes for fs in file_systems),
             tools=tools,
             max_retries=agreed([fs.max_retries for fs in file_systems], owner='FileSystem', field='max_retries'),
+            working_dir=agreed([fs.working_dir for fs in file_systems], owner='FileSystem', field='working_dir'),
             _also_within=_also_within(file_systems, root_dir),
         )
         # `replace` resets the `init=False` authority ceiling; lowering authority is a restriction, so all apply.

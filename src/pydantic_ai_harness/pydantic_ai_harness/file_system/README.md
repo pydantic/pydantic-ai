@@ -175,6 +175,7 @@ states, so adding one only ever narrows:
   `root_dir` beside a different root raises, since only the workspace can compare them.
 - Two different `allowed_patterns` lists raise, as do patterns written for a `root_dir` other than the combined one,
   and two different `max_retries`.
+- `working_dir` says where the workspace is, so the one either states is kept, and two different directories raise.
 
 To keep two apart, give the second its own `id`. Two instances also raise when they load at different times, such as
 one inside a deferred capability beside an always-on one. A `FileSystem` passed to `agent.run(capabilities=[...])`
