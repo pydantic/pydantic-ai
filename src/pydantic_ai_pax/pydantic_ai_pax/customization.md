@@ -709,8 +709,8 @@ agent = Agent(model, capabilities=[Coder(), PaxDocs()])
 asyncio.run(chat(agent, deps=None))
 ```
 
-Pax attaches the launch directory as the workspace, so Coder() needs none of
-its own. Here it restricts file tools to that directory, unlike the stock CLI's
+A chat() launcher gets the launch directory as its workspace, so Coder() needs
+none of its own. Here it restricts file tools to that directory, unlike the stock CLI's
 unrestricted Coder. A launcher gets no built-in plugins unless it passes them.
 Choose one source of coding tools, never both: either keep Coder() in
 capabilities as above, or drop it from capabilities and call chat(agent,
@@ -733,7 +733,11 @@ reports them off. The agent keeps its model unless -m or PAX_MODEL/CLAI_MODEL
 overrides it (saved/project models do not). Code mode starts off until /set
 run.code_mode true. -p, --resume, and --worktree work as usual; --agent cannot
 combine with the config or plugins subcommands. Use a launcher to pass deps,
-plugins, or builtin_plugins.
+plugins, or builtin_plugins. Pax gives an --agent agent no workspace of its own:
+its file and shell tools use only the workspace the agent brings, and one
+without a workspace runs with none. To work in the folder you start Pax in, add
+LocalWorkspace('.') to the agent (or LocalWorkspace: '.' under a spec's
+capabilities).
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
