@@ -83,9 +83,10 @@ async def test_custom_model_wizard_cancel_is_atomic(tmp_path: Path, step: int) -
     assert context.store.model_settings('openai:my-deployment') == {}
 
 
-async def test_custom_model_with_known_provider_and_no_label(tmp_path: Path) -> None:
+@pytest.mark.parametrize('label', ['', '  '])
+async def test_custom_model_with_known_provider_and_no_label(tmp_path: Path, label: str) -> None:
     context, _ = make_context(tmp_path)
-    dialogs = ScriptedDialogs([Type(text='deployment:version@date'), Type(text='')])
+    dialogs = ScriptedDialogs([Type(text='deployment:version@date'), Type(text=label)])
     name = await create_custom_model(context, dialogs, provider='openai@work')
     assert not dialogs.unused
     assert name == 'openai@work:deployment:version@date'
@@ -197,11 +198,15 @@ def test_in_flight_provider_id_change_is_refused(tmp_path: Path) -> None:
     assert model_label(context.store, 'openai:old') == 'Work (openai:old)'
 
 
-async def test_terminal_custom_model_opens_settings_then_selects_edited_id(tmp_path: Path) -> None:
+async def test_terminal_custom_model_opens_settings_then_selects_edited_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     context, _ = make_context(tmp_path)
-    custom = model_menu._AddModel.CUSTOM  # pyright: ignore[reportPrivateUsage]
+    pressed = iter(['home', 'enter'])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(pressed))
+    custom = model_menu.ModelMenu(context).build_providers().run()
     script = Script(
-        lists=[pick(custom), pick('model_id'), CLOSE],
+        lists=[custom, pick('model_id'), CLOSE],
         choices=[],
         texts=[typed('openai'), typed('old'), typed('Work'), typed('new')],
     )
@@ -298,14 +303,19 @@ def test_picker_keys_on_an_ordinary_model(tmp_path: Path, monkeypatch: pytest.Mo
     assert result.item.value == EditModel(name='openai:deployment', label_only=shortcut == 'ctrl-r')
 
 
-async def test_custom_creation_from_a_provider_catalog_and_cancelled_creation(tmp_path: Path) -> None:
+async def test_custom_creation_from_a_provider_catalog_and_cancelled_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     context, _ = make_context(tmp_path)
-    custom = model_menu._AddModel.CUSTOM  # pyright: ignore[reportPrivateUsage]
-    script = Script(lists=[pick('openai'), pick(custom), CLOSE], choices=[], texts=[typed('deployment'), typed('')])
+    pressed = iter(['home', 'enter', 'home', 'enter'])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(pressed))
+    custom = model_menu.ModelMenu(context, provider='openai').build().run()
+    script = Script(lists=[pick('openai'), custom, CLOSE], choices=[], texts=[typed('deployment'), typed('')])
     assert 'Saved model' in await model_command(context, ['add'], console=QUIET, runners=script.runners)
     assert context.settings.model == 'openai:deployment'
     before = context.store.models()
-    cancelled = Script(lists=[pick(custom), CLOSE], choices=[], texts=[TextInputResult(cancelled=True)])
+    custom = model_menu.ModelMenu(context).build_providers().run()
+    cancelled = Script(lists=[custom, CLOSE], choices=[], texts=[TextInputResult(cancelled=True)])
     assert await model_command(context, ['add'], console=QUIET, runners=cancelled.runners) == 'No changes.'
     assert context.store.models() == before
     dialogs = ScriptedDialogs([Pick(value='custom'), Back(), Back()])
@@ -425,8 +435,8 @@ def test_plugin_pins_refuse_id_changes_atomically(
 
 
 def test_project_plugin_pin_is_a_visible_refusal(tmp_path: Path) -> None:
-    context, _ = make_context(tmp_path)
-    context.store.add_model(name='openai:old')
+    context, applied = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
     context.project = ProjectSettings(
         path=tmp_path / '.pax' / 'settings.json',
         plugins=(
@@ -437,6 +447,13 @@ def test_project_plugin_pin_is_a_visible_refusal(tmp_path: Path) -> None:
             ),
         ),
     )
+    before = context.store.models(), context.store.overrides(), context.project, list(applied)
+    assert context.rename_model('openai:old', 'openai:old') == ''
+    source = model_menu.ModelMenu(context).settings_menu('openai:old').source
+    assert isinstance(source, ModelSettingsSource)
+    row = next(row for row in source.rows() if row.key == 'model_id')
+    assert source.apply(row, 'old') == 'No changes.'
+    assert (context.store.models(), context.store.overrides(), context.project, list(applied)) == before
     with pytest.raises(ValueError, match='project plugin settings and /reload') as error:
         context.rename_model('openai:old', 'openai:new')
     assert str(context.project.path) in str(error.value)
@@ -604,13 +621,18 @@ async def test_identity_migration_preserves_each_live_sessions_chain_settings(tm
 
 
 @pytest.mark.parametrize('cancel', [False, True])
-async def test_custom_model_after_returning_from_settings(tmp_path: Path, cancel: bool) -> None:
+async def test_custom_model_after_returning_from_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
     context, _ = make_context(tmp_path)
     context.set_setting(['model', 'openai:old'])
-    custom = model_menu._AddModel.CUSTOM  # pyright: ignore[reportPrivateUsage]
-    edit = model_menu._EditSettings(model='openai:old')  # pyright: ignore[reportPrivateUsage]
+    pressed = iter(['tab', 'home', 'enter'])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(pressed))
+    menu = model_menu.ModelMenu(context, provider='openai')
+    edit = menu.build(menu.index_of('openai:old')).run()
+    custom = menu.build().run()
     script = Script(
-        lists=[pick('openai'), pick(edit), CLOSE, pick(custom), *([CLOSE, CLOSE] if cancel else [CLOSE])],
+        lists=[pick('openai'), edit, CLOSE, custom, *([CLOSE, CLOSE] if cancel else [CLOSE])],
         choices=[],
         texts=[TextInputResult(cancelled=True)] if cancel else [typed('after-settings'), typed('Work')],
     )
@@ -868,3 +890,17 @@ async def test_connection_dependency_guard_includes_default_account_from_pool(tm
     with pytest.raises(ValueError, match='dependent model'):
         context.rename_model('deepseek:old', 'deepseek:new')
     assert (await resolved_model(resolver, 'deepseek@*:old')).client.api_key == 'sk-proxy'
+
+
+@pytest.mark.parametrize(
+    ('current', 'offered'), [('openai:active', False), ('chain:fast', False), ('openai:active', True)]
+)
+def test_saved_chains_stay_out_of_the_provider_catalog(tmp_path: Path, current: str, offered: bool) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_chain(name='fast', models=['openai:deployment'])
+    context.set_setting(['model', current])
+    if offered:
+        context.plugin_models = lambda: ('chain:fast',)
+    assert 'chain' not in model_menu.ModelMenu(context).providers()
+    assert 'chain:fast' in context.models()
+    assert context.store.chains() == {'fast': ['openai:deployment']}

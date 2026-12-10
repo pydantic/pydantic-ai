@@ -982,8 +982,9 @@ in this Pax finishes; request settings and labels remain editable. Project files
 messages keep their original IDs. Pax names project files that still pin the old ID, so you can
 update them before restarting. Explicit plugin pins in `coder.delegate_models[*].model` or
 `compaction.summarization_model` refuse an ID change before saving anything. Update those plugin
-settings first; project plugin pins require `/reload` too. The web settings menu edits labels and
-request settings; use the terminal for ID changes.
+settings first; project plugin pins require `/reload` too. Pax checks these reference fields under
+every plugin ID, including custom IDs. The web settings menu edits labels and request settings; use
+the terminal for ID changes.
 
 `/model add` opens a searchable provider list, then a model picker for that provider.
 Esc from the model list returns to providers. Providers are unique prefixes from

@@ -201,6 +201,8 @@ class ModelSettingsSource:
         if row.key == 'model_id':
             old = self.model
             new = self._model_id(raw)
+            if new == old:
+                return 'No changes.'
             assert self._rename_model is not None
             try:
                 warning = self._rename_model(old, new)
@@ -306,7 +308,11 @@ class ModelMenu:
         self.models = [
             model
             for model in catalog(
-                include=[context.settings.model or '', *context.store.models(), *context.plugin_models()],
+                include=[
+                    name
+                    for name in (context.settings.model or '', *context.store.models(), *context.plugin_models())
+                    if chain_name(name) is None
+                ],
                 discovered=self.discovered,
             )
             if provider is None or model.provider == provider

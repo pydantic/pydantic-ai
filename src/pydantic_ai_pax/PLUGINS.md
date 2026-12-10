@@ -3225,8 +3225,9 @@ and live sessions in the same process follow the new ID. Provider-ID edits wait 
 fork and delegated task in this Pax to finish; labels and request settings remain editable. Project
 files and historical messages keep their IDs; Pax warns about project pins. Explicit plugin pins in
 `coder.delegate_models[*].model` or `compaction.summarization_model` refuse an ID change before
-saving anything. Update those plugin settings first; project plugin pins require `/reload` too. The
-web settings menu edits display labels and request settings; ID changes use the terminal.
+saving anything. Update those plugin settings first; project plugin pins require `/reload` too. Pax
+checks these reference fields under every plugin ID, including custom IDs. The web settings menu
+edits display labels and request settings; ID changes use the terminal.
 
 `Tab` in `/model add` opens the same editor. Edits save immediately and apply
 from the model's next request, even in a running turn. Space cycles fields with

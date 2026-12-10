@@ -219,6 +219,8 @@ class CommandContext:
 
     def rename_model(self, old: str, new: str) -> str:
         """Move a provider ID with its settings, following saved and live references; warn about project pins."""
+        if old == new:
+            return ''
         self.validate('model', new)
         contexts = [self, *self.model_contexts()]
         projects: set[str] = set()
