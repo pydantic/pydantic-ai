@@ -27,7 +27,13 @@ from pydantic_ai.tools import (
 from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
-from pydantic_ai_harness.permissions._protected import command_locations, matches_any, working_dir, write_locations
+from pydantic_ai_harness.permissions._protected import (
+    command_locations,
+    command_write_locations,
+    matches_any,
+    working_dir,
+    write_locations,
+)
 from pydantic_ai_harness.permissions._rules import (
     COMMAND_LIMIT,
     PermissionRule,
@@ -199,8 +205,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     `mode` can be a function of the run context. It is read on every call, so a mode changed during a run
     applies from the run's next call.
 
-    Outside `'full'`, a call that changes one of `protected_paths`, or runs one of `protected_commands`, always
-    asks, whatever the rules allow, and an `ApprovalReviewer` leaves it to the person.
+    Outside `'full'`, a call that changes one of `protected_paths` or `protected_write_paths`, or runs one of
+    `protected_commands`, always asks, whatever the rules allow, and an `ApprovalReviewer` leaves it to the person.
     """
 
     mode: PermissionMode | Callable[[RunContext[AgentDepsT]], PermissionMode] = 'full'
@@ -228,6 +234,16 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     A command that can't be checked asks, such as one over 64 KiB; the Protected paths section of the permissions
     docs lists every case.
+    """
+
+    protected_write_paths: Sequence[str] = ()
+    """Globs for paths a command may only write, held like a change to a `protected_paths` path.
+
+    Outside `'full'`, a file write to a matching path asks, and so does a command whose write targets name one:
+    a redirection target, the file arguments of `tee`, `truncate` and `rm`, the files a `sed -i` or `perl -i`
+    rewrites, and the destination of `cp`, `mv`, `install` and `ln`. A command that only reads or stages one
+    runs, so `git add AGENTS.md` and `rg -g '*.md' AGENTS.md` do not ask. Use it for paths a command names for
+    reading as often as writing, such as instruction files an agent must read to be steered.
     """
 
     protected_commands: Sequence[str] = ()
@@ -270,6 +286,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         rules: Sequence[PermissionRuleSpec] = (),
         ask_commands: Sequence[str] = DEFAULT_ASK_COMMANDS,
         protected_paths: Sequence[str] = (),
+        protected_write_paths: Sequence[str] = (),
         protected_commands: Sequence[str] = (),
         id: str | None = None,
         description: str | None = None,
@@ -281,6 +298,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             rules=[PermissionRule[AgentDepsT](**rule) for rule in rules],
             ask_commands=ask_commands,
             protected_paths=protected_paths,
+            protected_write_paths=protected_write_paths,
             protected_commands=protected_commands,
             id=id,
             description=description,
@@ -403,7 +421,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], *, tool_def: ToolDefinition, args: dict[str, Any]
     ) -> _Asked | None:
         """What to ask a person about a call that changes a protected path, unless a rule denies the call."""
-        if not (self.protected_paths or self.protected_commands) or self.mode_for(ctx) == 'full':
+        if (
+            not (self.protected_paths or self.protected_write_paths or self.protected_commands)
+            or self.mode_for(ctx) == 'full'
+        ):
             return None
         rule, _, subject, posix = await self._rule(ctx, tool_def=tool_def, args=args)
         if rule is not None and rule.verdict == 'deny':
@@ -432,27 +453,42 @@ class Permissions(AbstractCapability[AgentDepsT]):
     async def _protects(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str], *, posix: bool
     ) -> bool:
-        """Whether a file write or command changes one of `protected_paths` or runs one of `protected_commands`."""
+        """Whether a file write or command changes a protected path, or runs one of `protected_commands`."""
         action, text = subject
-        if not (self.protected_paths or self.protected_commands):
+        if not (self.protected_paths or self.protected_write_paths or self.protected_commands):
             return False
         if action == 'command' and (
             # Too long to check in reasonable time: it counts as protected.
             len(text) > COMMAND_LIMIT or command_matches(self._protected_rules, text, posix=posix)
         ):
             return True
-        if not self.protected_paths:
-            return False
-        durable = in_durable_context(ctx)
         if action == 'write':
-            return matches_any(await write_locations(ctx.workspace, text), self.protected_paths, posix=posix)
+            locations = await write_locations(ctx.workspace, text)
+            globs = (*self.protected_paths, *self.protected_write_paths)
+            return bool(globs) and matches_any(locations, globs, posix=posix)
+        if not (self.protected_paths or self.protected_write_paths):
+            return False
+        return await self._command_protects(ctx, text, posix=posix)
+
+    async def _command_protects(self, ctx: RunContext[AgentDepsT], command: str, *, posix: bool) -> bool:
+        """Whether `command` names a protected path in a word, or writes one of `protected_write_paths`."""
+        durable = in_durable_context(ctx)
         cwd = await working_dir(ctx.workspace)
         # Inside a durable run, expanding `~` or a variable from this process's environment could decide
         # differently on replay: such a command counts as protected.
-        locations = await command_locations(ctx.workspace, text, cwd=cwd, posix=posix, expand=not durable)
-        return locations is None or matches_any(
-            locations, self.protected_paths, posix=posix, pattern=True, home=not durable, cwd=cwd
-        )
+        if self.protected_paths:
+            locations = await command_locations(ctx.workspace, command, cwd=cwd, posix=posix, expand=not durable)
+            if locations is None or matches_any(
+                locations, self.protected_paths, posix=posix, pattern=True, home=not durable, cwd=cwd
+            ):
+                return True
+        if self.protected_write_paths:
+            targets = await command_write_locations(ctx.workspace, command, cwd=cwd, posix=posix, expand=not durable)
+            if targets is None or matches_any(
+                targets, self.protected_write_paths, posix=posix, pattern=True, home=not durable, cwd=cwd
+            ):
+                return True
+        return False
 
     def _mode_asks(
         self,

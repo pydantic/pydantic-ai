@@ -29,6 +29,7 @@ judge model, and have the agent revise its answer before the run ends. All are
 | Ask a person before file writes and commands, by permission mode (full, auto, read-only) | `Permissions(mode)` with core `HandleDeferredToolCalls(approval_ask(approver))` |
 | Allow, ask about, or deny tool calls and shell commands by rule | `Permissions(rules=[PermissionRule(...)])` |
 | Always ask a person before changes to the agent's own settings | `Permissions(protected_paths=[...], protected_commands=[...])` |
+| Ask before a command writes an instruction file, but let reads and staging run | `Permissions(protected_write_paths=[...])` |
 | Cap USD or tokens per day/month/run, per tenant, across workers | `SpendLimits(budgets=[Budget(...)])` |
 | Cap tokens/cost for one run, or for a conversation whose runs carry its usage with `conversation=` | core `UsageLimits` (no harness capability needed) |
 | Tell the model how much of its usage limits and spend budgets is left, every request | `ReportRemainingBudget(spend_limits=...)` |
@@ -442,7 +443,7 @@ A denied call returns a `ToolReturnPart` with `outcome='denied'`, even when it w
 Claude Code-style strings: `Bash(cmd:*)` is a `command` rule, `tool(glob)` globs `path`, `tool(arg=glob)` a named
 argument. `Bash(cmd)` without `:*` raises in `'allow'`, and Claude Code tool names such as `Edit` raise.
 
-`protected_paths` (globs) and `protected_commands` (command words) mark what only a person may approve a change to,
+`protected_paths` (globs), `protected_write_paths` (globs a command may only write; reads and staging run), and `protected_commands` (command words) mark what only a person may approve a change to,
 such as the agent's own settings: outside `'full'`, a file write to a matching path, a command naming one in a word
 (unless it only runs reading programs such as `cat`), or a matching command always asks, whatever the rules allow,
 and the request is `person_only`: `ApprovalReviewer` never reviews it and `remember=True` doesn't cover later calls.

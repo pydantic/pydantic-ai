@@ -105,6 +105,9 @@ class _Segment:
     descriptors: set[int] = field(default_factory=set[int])
     """Indexes of `words` that may be the file descriptor of the redirection after them, as in `2>`."""
 
+    targets: list[str] = field(default_factory=list[str])
+    """Words a redirection in this segment writes to, in order, as in `> AGENTS.md`."""
+
 
 def _words(command: str) -> list[str]:
     try:
@@ -178,22 +181,35 @@ def _segments(command: str) -> list[_Segment] | None:
         return None
     segments = [_Segment()]
     target = False
+    redirect = False
     for token, following in itertools.pairwise([*tokens, '']):
-        segment = segments[-1]
         if target:
-            target = False
+            target, redirect = _redirect_target(segments[-1], token, redirect)
         elif token in _SEPARATORS:
             segments.append(_Segment())
         elif _is_word(token):
-            segment.words.append(token)
+            segments[-1].words.append(token)
         elif _UNSPLITTABLE_OPERATOR.search(token):
             return None
         else:
-            target = True
-            segment.redirected |= (token, following) not in _HARMLESS_REDIRECTS
-            if segment.words and segment.words[-1].isdigit():
-                segment.descriptors.add(len(segment.words) - 1)
+            target, redirect = _redirect(segments[-1], token, following)
     return [segment for segment in segments if segment.words or segment.redirected]
+
+
+def _redirect_target(segment: _Segment, token: str, redirect: bool) -> tuple[bool, bool]:
+    """The word after a redirection operator: a write target when the operator writes, and no longer a target."""
+    if redirect and _is_word(token):
+        segment.targets.append(token)
+    return False, False
+
+
+def _redirect(segment: _Segment, token: str, following: str) -> tuple[bool, bool]:
+    """A redirection operator in `segment`: the next word is its target, writing unless harmless, as in `>&2`."""
+    redirect = (token, following) not in _HARMLESS_REDIRECTS
+    segment.redirected |= redirect
+    if segment.words and segment.words[-1].isdigit():
+        segment.descriptors.add(len(segment.words) - 1)
+    return True, redirect
 
 
 def _loose(words: Iterable[str]) -> list[str]:
@@ -442,6 +458,59 @@ def command_segments(command: str) -> list[tuple[list[str], bool]] | None:
     """
     segments = _segments(command)
     return None if segments is None else [(segment.words, segment.redirected) for segment in segments]
+
+
+def command_write_targets(command: str) -> list[str] | None:
+    """The paths `command` writes, best effort; `None` when it is too complex to split.
+
+    A redirection target, the file arguments of `tee`, `truncate` and `rm`, the files a `sed -i` or `perl -i`
+    rewrites in place, and the destination of `cp`, `mv`, `install` and `ln` are write targets, as are the paths
+    a copy into a folder would land on, checked by the caller. The caller checks `COMMAND_LIMIT` first.
+    """
+    segments = _segments(command)
+    if segments is None:
+        return None
+    targets: list[str] = []
+    for segment in segments:
+        targets += segment.targets
+        targets += _program_targets(segment.words)
+    return targets
+
+
+def _program_targets(words: list[str]) -> list[str]:
+    """The arguments of `words` a shell command writes: `tee` and `rm` files, an in-place edit's files, a copy's destination."""
+    if not words:
+        return []
+    program = words[0].replace('\\', '/').rsplit('/', 1)[-1].lower()
+    operands = [word for word in words[1:] if word != '--' and not word.startswith(('-', '+'))]
+    if program in {'cp', 'mv'} and len(operands) > 2:
+        # `cp a b dest`, `mv a b dir`: with more than one source, every argument after the first is a destination.
+        return operands[1:]
+    if program in _DESTINATION_PROGRAMS:
+        return operands[-1:] if operands else []
+    if program in _FILE_PROGRAMS:
+        return operands
+    if program in _IN_PLACE_PROGRAMS and any(_in_place(word) for word in words[1:]):
+        return operands
+    return []
+
+
+def _in_place(word: str) -> bool:
+    """Whether `word` is `sed` or `perl`'s in-place option, such as `-i`, `-i.bak`, `-pi`, or `--in-place`."""
+    return word == '--in-place' or bool(_IN_PLACE.search(word))
+
+
+_DESTINATION_PROGRAMS = frozenset({'cp', 'mv', 'install', 'ln'})
+"""Programs whose last file argument is where the files they name land."""
+
+_FILE_PROGRAMS = frozenset({'tee', 'truncate', 'rm'})
+"""Programs that write or remove every file argument they name."""
+
+_IN_PLACE_PROGRAMS = frozenset({'sed', 'perl'})
+"""Programs that rewrite the files they name under an in-place option."""
+
+_IN_PLACE = re.compile(r'-[A-Za-z]*i')
+"""An in-place flag in a short-option cluster, as in `-i`, `-i.bak` or `-pi`."""
 
 
 _SHELL_NAMES = frozenset({'Bash', 'Shell'})

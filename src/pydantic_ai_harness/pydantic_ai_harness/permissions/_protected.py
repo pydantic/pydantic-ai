@@ -11,7 +11,7 @@ from functools import cache
 from typing import NamedTuple
 
 from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths
-from pydantic_ai_harness.permissions._rules import COMMAND_LIMIT, command_segments
+from pydantic_ai_harness.permissions._rules import COMMAND_LIMIT, command_segments, command_write_targets
 
 _OPERATORS = ';&|()<>'
 """Characters the shell reads as operators outside quotes, which split words like whitespace does."""
@@ -439,14 +439,60 @@ async def command_locations(
     if posix and _only_reads(command):
         return []
     words = _words(command, posix=posix)
-    if words is None or _matches_dots(command, words):
+    if words is None:
+        return None
+    return await _locations_for_words(workspace, command, words, cwd=cwd, posix=posix, expand=expand)
+
+
+async def command_write_locations(
+    workspace: Workspace, command: str, *, cwd: str | None, posix: bool, expand: bool = True
+) -> list[str] | None:
+    """The paths `command` writes, resolved against the working directory; `None` when they cannot be known.
+
+    Write targets, as `command_write_targets` finds them, and where a copy into a folder would land: the
+    destinations of `cp`, `mv`, `install` and `ln` are its last file arguments, and a copy into the working
+    directory or home folder lands on a named file there, so those are added. `Permissions` matches
+    `protected_write_paths` against these, so a read or staging of a protected path runs.
+    """
+    if not posix:
+        # Windows shells split commands by their own words, and a write-target split there is best effort only;
+        # every word then counts, so a write here still holds and a read asks rather than never being checked.
+        every_word = _words(command, posix=posix)
+        if every_word is None:
+            return None
+        return await _locations_for_words(workspace, command, every_word, cwd=cwd, posix=posix, expand=expand)
+    targets = command_write_targets(command)
+    if targets is None:
+        return None
+    words: list[str] = []
+    for target in targets:
+        words += _word_parts(target, posix=posix) or [target]
+    return await _locations_for_words(
+        workspace, command, list(dict.fromkeys(words)), cwd=cwd, posix=posix, expand=expand
+    )
+
+
+async def _locations_for_words(
+    workspace: Workspace,
+    command: str,
+    words: Sequence[str],
+    *,
+    cwd: str | None,
+    posix: bool,
+    expand: bool,
+) -> list[str] | None:
+    """Where `words` lead from `cwd`, plus where a copy into a named folder would land."""
+    if _matches_dots(command, list(words)):
         return None
     paths = workspace.paths
-    expanded = _expanded(words, cwd, posix=posix, expand=expand)
+    expanded = _expanded(list(words), cwd, posix=posix, expand=expand)
     locations = None if expanded is None else _locations(expanded, paths, cwd, posix=posix)
     if locations is None:
         return None
     folders = [_home(posix=posix) if expand else None, cwd and _folded(cwd, posix=posix)]
+    # A destination that is a folder, as in `cp x sub/`, may land on a protected file under it, so the folder
+    # itself is matched against the globs by `matches(pattern=True)`; a copy into the working directory or
+    # home folder lands on the source's name there, added by `_into` below.
     return locations + [
         joined for folder in folders if folder for joined in _into(locations, folder, paths, posix=posix)
     ]

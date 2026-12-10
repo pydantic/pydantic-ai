@@ -5,8 +5,8 @@ the browser's question card both answer it; a typed answer denies the call with 
 plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` that asks it through
 harness `ask_permissions`. A call no handler answered, as in a session no one can be asked in, is denied by
 `DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
-`full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings or a rule file (`run.rule_files`)
-always asks: see `protected_paths`.
+`full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings always asks, and a write to a
+rule file (`run.rule_files`) asks wherever it happens: see `protected_paths`.
 """
 
 import difflib
@@ -55,7 +55,7 @@ from pydantic_ai_harness.permissions import (
     ask_permissions,
     permission_requests,
 )
-from pydantic_ai_harness.permissions._rules import command_matches as _command_matches
+from pydantic_ai_harness.permissions._rules import command_matches as _command_matches, command_write_targets
 from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests, plan_mode_guards
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -158,8 +158,8 @@ ASK_COMMANDS = (*DEFAULT_ASK_COMMANDS, r'\bplaywright\s+install\b')
 """The harness's `'auto'` asks, plus the Chromium installer the `browser` plugin suggests."""
 
 
-def protected_paths(store: SettingsStore | None = None, rule_files: Sequence[str] = ()) -> tuple[str, ...]:
-    """Globs for Pax's own settings and `rule_files`, which the agent may not change without asking outside `full`.
+def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
+    """Globs for Pax's own settings, which the agent may not change without asking outside `full`.
 
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
     name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
@@ -180,7 +180,7 @@ def protected_paths(store: SettingsStore | None = None, rule_files: Sequence[str
     patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']
     # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
     # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.
-    patterns += ['.git/config', '.git/config.worktree', '.git/worktrees/*/config.worktree', *rule_files]
+    patterns += ['.git/config', '.git/config.worktree', '.git/worktrees/*/config.worktree']
     return tuple(dict.fromkeys(patterns))
 
 
@@ -197,7 +197,7 @@ def session_permissions(
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
     """What a session binds: `Permissions` reading `mode` on each call, and its two backstops.
 
-    Outside `full`, `Permissions` asks before every change to `protected_paths(store, rule_files)` and every
+    Outside `full`, `Permissions` asks before every change to `protected_paths(store)` and every
     `PROTECTED_COMMANDS` command. The runtime keeps them for the session, so approvals remembered for its
     conversations end with it. It binds the `DenyUnanswered` backstop only to runs no one can be asked in: see
     `unattended_only`.
@@ -205,7 +205,8 @@ def session_permissions(
     permissions = RuleFilePermissions[AgentDepsT](
         lambda ctx: mode(),
         ask_commands=ASK_COMMANDS,
-        protected_paths=protected_paths(store, rule_files),
+        protected_paths=protected_paths(store),
+        protected_write_paths=rule_files,
         protected_commands=PROTECTED_COMMANDS,
         rule_files=rule_files,
     )
@@ -271,8 +272,7 @@ class RuleFilePermissions(Permissions[AgentDepsT]):
             [request] = permission_requests(
                 DeferredToolRequests(approvals=[call], metadata={call.tool_call_id: metadata})
             )
-            others = [path for path in self.protected_paths if path not in self.rule_files]
-            note = await _note(ctx, request, self.rule_files, others, self.protected_commands)
+            note = await _note(ctx, request, self.rule_files, self.protected_paths, self.protected_commands)
             if note is None:
                 raise
             raise ApprovalRequired(metadata={**metadata, _RULE_FILE_KEY: note.model_dump()}) from None
@@ -290,11 +290,18 @@ async def _note(
     if request.action == 'command':
         return _command_note(request.subject, globs, others, protected, posix=posix)
     path = request.subject
-    real = await _realpath(ctx, path)
-    kind = _kind(path, globs) or (_kind(real, globs) if real else None)
+    kind = _kind(path, globs)
     if kind is None:
-        return None
-    current = await _current(ctx, real or path)
+        # Only a link whose own spelling matches nothing is resolved: a symlink to a rule file counts as one.
+        real = await _realpath(ctx, path)
+        kind = _kind(real, globs) if real else None
+        if kind is None:
+            return None
+        current_path = real or path
+    else:
+        # Reading the current contents goes through where the path leads, usually itself resolved.
+        current_path = await _realpath(ctx, path) or path
+    current = await _current(ctx, current_path)
     if current is None or len(current) + len(request.call.args_as_json_str()) > _PREVIEW_LIMIT:
         return _RuleFileNote(kind=kind, paths=[path])
     return _RuleFileNote(kind=kind, paths=[path], diff=_diff(request, current))
@@ -311,11 +318,20 @@ def _command_note(
     """The rule files `command` names; none when it also names another protected path or a protected command."""
     if len(command) > _COMMAND_LIMIT or _matches_protected(command, protected, posix=posix):
         return None
-    words = dict.fromkeys(_words(command, posix=posix))
-    if any(_matched(word, others) for word in words):
+    # Only a write target can change a rule file, so only those name the files the question lists.
+    targets = dict.fromkeys(_write_targets(command, posix=posix))
+    if any(_matched(word, others) for word in targets):
         return None
-    matched: list[tuple[str, RuleFileKind]] = [(word, kind) for word in words if (kind := _kind(word, globs))]
+    matched: list[tuple[str, RuleFileKind]] = [(word, kind) for word in targets if (kind := _kind(word, globs))]
     return _RuleFileNote(kind=matched[0][1], paths=[word for word, _ in matched[:_LISTED_LIMIT]]) if matched else None
+
+
+def _write_targets(command: str, *, posix: bool) -> list[str]:
+    """The paths `command` writes, best effort, as the harness finds them; every word when it cannot tell."""
+    if not posix:
+        return _words(command, posix=posix)
+    targets = command_write_targets(command)
+    return _words(command, posix=posix) if targets is None else targets
 
 
 def _matches_protected(command: str, rules: Sequence[str], *, posix: bool) -> bool:
