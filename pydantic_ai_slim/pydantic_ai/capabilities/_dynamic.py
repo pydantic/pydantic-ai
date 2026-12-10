@@ -12,7 +12,11 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 
-from .abstract import AbstractCapability, CapabilityOrdering
+from .abstract import (
+    AbstractCapability,
+    CapabilityOrdering,
+    _inner_context,  # pyright: ignore[reportPrivateUsage]
+)
 from .wrapper import WrapperCapability
 
 CapabilityFunc: TypeAlias = Callable[
@@ -98,8 +102,9 @@ class DynamicCapability(AbstractCapability[AgentDepsT]):
 
     async def _call(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
         """Call the factory and bind what it returns to the agent, without calling its `for_run`."""
-        # The factory is this capability's code, so what it enqueues is held to this capability's authority.
-        capability = self.capability_func(ctx._attributed_to(self))  # pyright: ignore[reportPrivateUsage]
+        # The factory is this capability's code, so what it enqueues is held to this capability's authority, or to that
+        # of a wrapper with less authority.
+        capability = self.capability_func(_inner_context(ctx, self))
         if inspect.isawaitable(capability):
             capability = await capability
         if capability is None:
