@@ -699,12 +699,14 @@ async def test_fork_conversation_is_silent_and_handles_edge_cases(tmp_path: Path
     )
     await compacted_session.commit_messages(compacted_session.messages)
     original_id = compacted_session.conversation_id
+    compacted_messages = compacted_session.messages
     compacted_point = ForkPoint(turn=0, message_count=2, prompt='', response='old', current=False)
     notice = await fork_conversation(
         compacted_session, runners=MenuScript(lists=[pick(compacted_point)], choices=[], texts=[]).runners
     )
     assert notice == ''
     assert compacted_session.conversation_id != original_id
+    assert compacted_session.messages == compacted_messages[:2]
 
     full_point = ForkPoint(turn=0, message_count=2, prompt='', response='old', current=True)
     parent_id = compacted_session.conversation_id
@@ -713,6 +715,7 @@ async def test_fork_conversation_is_silent_and_handles_edge_cases(tmp_path: Path
     )
     assert full_notice == ''
     assert compacted_session.conversation_id != parent_id
+    assert compacted_session.messages == compacted_messages[:2]
 
 
 async def test_slash_fork_command_end_to_end_and_without_terminal(

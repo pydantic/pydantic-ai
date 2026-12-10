@@ -375,6 +375,9 @@ async def test_headless_resume_after_failed_turn_keeps_stderr_free_of_warnings(
         resume=saved.conversation_id,
     )
     assert result == 0
+    continued = await store.get(conversation_id=saved.conversation_id)
+    assert continued.messages[: len(saved.messages)] == saved.messages
+    assert len(continued.messages) > len(saved.messages)
     captured = capsys.readouterr()
     assert 'Resumed' not in captured.err and 'Forked' not in captured.err
     assert 'Interrupted session' not in captured.err and 'No tools were replayed' not in captured.err
@@ -402,6 +405,10 @@ async def test_headless_fork_of_interrupted_session_keeps_stderr_free_of_warning
         fork_session=True,
     )
     assert result == 0
+    forked = await store.get(conversation_id=NEW_ID)
+    assert forked.messages[: len(saved.messages)] == saved.messages
+    assert len(forked.messages) > len(saved.messages)
+    assert (await store.get(conversation_id=saved.conversation_id)).messages == saved.messages
     captured = capsys.readouterr()
     assert 'Resumed' not in captured.err and 'Forked' not in captured.err
     assert 'Interrupted session' not in captured.err and 'No tools were replayed' not in captured.err
@@ -428,6 +435,9 @@ async def test_headless_ordinary_resume_keeps_stderr_free_of_warnings(
         resume=saved.conversation_id,
     )
     assert result == 0
+    continued = await store.get(conversation_id=saved.conversation_id)
+    assert continued.messages[: len(saved.messages)] == saved.messages
+    assert len(continued.messages) > len(saved.messages)
     captured = capsys.readouterr()
     assert 'success' in captured.out
     assert 'Resumed' not in captured.out
@@ -453,6 +463,13 @@ async def test_headless_resume_of_busy_session_is_silent(
         resume=saved.conversation_id,
     )
     assert result == 0
+    summaries = await store.listing()
+    assert len(summaries) == 2
+    forked_id = next(summary.id for summary in summaries if summary.id != saved.conversation_id)
+    forked = await store.get(conversation_id=forked_id)
+    assert forked.messages[: len(saved.messages)] == saved.messages
+    assert len(forked.messages) > len(saved.messages)
+    assert (await store.get(conversation_id=saved.conversation_id)).messages == saved.messages
     captured = capsys.readouterr()
     assert 'Session is busy' not in captured.err
     assert 'Resumed' not in captured.err and 'Forked' not in captured.err
@@ -486,6 +503,11 @@ async def test_headless_resume_of_busy_session_with_a_fork_is_silent(
         resume=head.id,
     )
     assert result == 0
+    continued = await store.get(conversation_id=forked.conversation_id)
+    assert continued.messages[: len(forked.messages)] == forked.messages
+    assert len(continued.messages) > len(forked.messages)
+    assert len(await store.listing()) == 2
+    assert (await store.get(conversation_id=saved.conversation_id)).messages == saved.messages
     captured = capsys.readouterr()
     assert 'Resumed' not in captured.err and 'Forked' not in captured.err
     assert 'Interrupted session' not in captured.err and 'No tools were replayed' not in captured.err

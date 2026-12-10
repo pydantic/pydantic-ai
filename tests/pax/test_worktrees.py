@@ -161,9 +161,13 @@ def test_session_belongs_to_worktree_and_can_be_resumed(repository: Path, launch
     summaries = asyncio.run(store.listing())
     assert len(summaries) == 1
     assert summaries[0].workspace == str(workspace)
-    resumed = launch(workspace, '--database', str(repository / 'config.db'), '--resume', summaries[0].id)
+    resumed = launch(
+        workspace, '--database', str(repository / 'config.db'), '--resume', summaries[0].id, prompt='again\n/exit\n'
+    )
     assert resumed.returncode == 0, resumed.stderr
     assert 'Resumed' not in resumed.stdout
+    assert asyncio.run(store.get(conversation_id=summaries[0].id)).summary.message_count > summaries[0].message_count
+    assert len(asyncio.run(store.listing())) == 1
 
 
 def test_startup_error_keeps_created_worktree(repository: Path, launch: Launcher) -> None:
