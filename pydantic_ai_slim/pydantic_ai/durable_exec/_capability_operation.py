@@ -19,6 +19,7 @@ from pydantic_ai._function_schema import (
 )
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
+from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequestPart, ModelResponsePart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
@@ -452,12 +453,44 @@ def durable_operation_dispatch(
     # it was built from. Another instance sharing the `id`, such as one held in a registered
     # capability's field, runs inline as itself, like a nested capability with an `id` of its own.
     run_capabilities = ctx._run_capabilities_by_id or {}  # pyright: ignore[reportPrivateUsage]
-    if run_capabilities.get(capability_id) is capability:
+    registered = run_capabilities.get(capability_id)
+    if registered is not None and capability in (registered, operation_capability(registered)):
         return dispatcher
     agent = ctx.agent
-    if agent is not None and any(leaf is capability for leaf in leaf_capabilities(agent.root_capability)):
+    if agent is not None and any(
+        capability in (leaf, operation_capability(leaf)) for leaf in leaf_capabilities(agent.root_capability)
+    ):
         return dispatcher
     return None
+
+
+def operation_capability(capability: AbstractCapability[Any]) -> AbstractCapability[Any]:
+    """The capability that declares the durable operations `capability` binds and dispatches under its `id`.
+
+    A `WrapperCapability` sharing the `id` of the capability it wraps, as it does by default, is what the capability
+    tree registers in that capability's place, so the operations bound under the `id` are the wrapped capability's.
+    """
+    # The rule is per wrapper, not per hook. An operation dispatches where the wrapped capability's decorated method
+    # is called, so a wrapper's override of a hook runs in container code either way, and the wrapped hook dispatches
+    # only if the override delegates to it, like `super()` does. A wrapper that declares durable operations of its
+    # own keeps its place as the bound capability, as before: binding both under the one `id` could collide.
+    while (
+        isinstance(capability, WrapperCapability)
+        and capability.id is not None
+        and capability.wrapped.id == capability.id
+        and not _declares_durable_operations(capability)
+    ):
+        capability = capability.wrapped
+    return capability
+
+
+def _declares_durable_operations(capability: AbstractCapability[Any]) -> bool:
+    """Whether `collect_capability_operations` would find any operation on `capability`."""
+    return bool(_overridden_base_hooks(capability)) or any(
+        (marker := get_durable_operation_marker(member)) is not None
+        and not (marker.base_hook and member is marker.function)
+        for _, member in inspect.getmembers(type(capability))
+    )
 
 
 def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
@@ -894,7 +927,7 @@ def _add_argument(args: list[Any], kwargs: dict[str, Any], name: str, value: Any
 async def recover_capability(ctx: RunContext[Any], *, capability_id: str) -> AbstractCapability[Any]:
     run_capabilities = ctx._run_capabilities_by_id or {}  # pyright: ignore[reportPrivateUsage]
     if capability := run_capabilities.get(capability_id):
-        return capability
+        return operation_capability(capability)
     agent = ctx.agent
     if agent is None:
         raise RuntimeError('A durable capability operation requires the worker agent on `RunContext`.')
@@ -903,8 +936,8 @@ async def recover_capability(ctx: RunContext[Any], *, capability_id: str) -> Abs
         raise RuntimeError(f'Expected one bound capability with id {capability_id!r}, found {len(matches)}.')
     capability = matches[0]
     if type(capability).for_run is AbstractCapability.for_run:
-        return capability
-    return await capability._for_run_keeping_authority(ctx)  # pyright: ignore[reportPrivateUsage]
+        return operation_capability(capability)
+    return operation_capability(await capability._for_run_keeping_authority(ctx))  # pyright: ignore[reportPrivateUsage]
 
 
 CapabilityBoundOperation = BoundDurableOperation[CapabilityOperationParams, Any, Any]

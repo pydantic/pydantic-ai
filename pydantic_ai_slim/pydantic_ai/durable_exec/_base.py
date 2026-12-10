@@ -108,6 +108,7 @@ from ._capability_operation import (
     call_declaration,
     capability_operation_result_type,
     collect_capability_operations,
+    operation_capability,
     recover_capability,
 )
 from ._engine_support import dump_function_call_args
@@ -1065,7 +1066,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self._capability_declarations = {}
         backend = self.get_durable_operation_backend()
         for capability in leaf_capabilities(agent.root_capability):
-            declarations = collect_capability_operations(capability)
+            declarations = collect_capability_operations(operation_capability(capability))
             if not declarations or (capability_id := _operation_capability_id(capability)) is None:
                 continue
             for operation_name, declaration in declarations.items():
@@ -1201,14 +1202,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             raise RuntimeError('A durable operation capability must have an explicit `id`.')
         key = (capability_id, operation)
         declaration = self._capability_declarations[key]
+        # The body is the declaring capability's, while what it does is attributed to the registered one: a wrapper
+        # standing in for it carries the lower of their authorities.
+        declaring = operation_capability(capability)
         if not self.in_durable_context:
-            return await bind_declaration_body(declaration, capability)(*args, **kwargs)
+            return await bind_declaration_body(declaration, declaring)(*args, **kwargs)
         if in_durable_unit():
             # The body runs as the capability, as it would in its own unit, so the events it emits
             # are its own rather than those of the capability whose tool called it.
             args = tuple(_as_capability(value, capability) for value in args)
             kwargs = {key: _as_capability(value, capability) for key, value in kwargs.items()}
-            return await bind_declaration_body(declaration, capability)(*args, **kwargs)
+            return await bind_declaration_body(declaration, declaring)(*args, **kwargs)
 
         args, kwargs = _project_request_context(args, kwargs)
         arguments = bind_arguments(declaration, ctx=ctx, args=args, kwargs=kwargs)
