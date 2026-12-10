@@ -722,18 +722,18 @@ https://pydantic.dev/docs/ai/models/overview/ and inspect installed core abstrac
 classes for required methods. Supply that Model instance to Agent as above.
 To run an existing Agent without a launcher, pass pax --agent MODULE:ATTR (or
 -a), e.g. pax --agent pydantic_ai.main:my_cool_agent, or a .yaml/.yml/.json
-agent spec (https://pydantic.dev/docs/ai/core-concepts/agent-spec/). ATTR must
-name an Agent instance, not a class or factory; Pax appends the launch directory
-to sys.path after installed packages only when nothing installed shares the
-module's top-level name (otherwise the installed package wins). Either runs with
-deps=None, so an agent with required deps_type or deps_schema is refused at
-launch. For that session only (without changing saved settings), Pax loads no
-plugins (no built-in Coder/ask_user, user, or project plugins) and /plugins
-reports them off. The agent keeps its model unless -m or PAX_MODEL/CLAI_MODEL
-overrides it (saved/project models do not). Code mode starts off until /set
-run.code_mode true. -p, --resume, and --worktree work as usual; --agent cannot
-combine with the config or plugins subcommands. Use a launcher to pass deps,
-plugins, or builtin_plugins.
+agent spec (https://pydantic.dev/docs/ai/core-concepts/agent-spec/). ATTR names
+an Agent instance, or a zero-argument function that returns an agent or an
+(agent, deps) tuple; Pax appends the launch directory to sys.path after
+installed packages only when nothing installed shares the module's top-level
+name (otherwise the installed package wins). An agent with a required deps_type
+or deps_schema and no deps is refused at launch. For that session only (without
+changing saved settings), Pax loads no plugins (no built-in Coder/ask_user,
+user, or project plugins) and /plugins reports them off. The agent keeps its
+model unless -m or PAX_MODEL/CLAI_MODEL overrides it (saved/project models do
+not). Code mode starts off until /set run.code_mode true. -p, --resume, and
+--worktree work as usual; --agent cannot combine with the config or plugins
+subcommands. Use a launcher to pass plugins or builtin_plugins.
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
