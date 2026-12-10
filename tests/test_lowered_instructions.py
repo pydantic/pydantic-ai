@@ -924,3 +924,32 @@ async def test_a_deferred_groups_lowered_container_states_its_guidance_only_once
     assert [(s.content, s.authority) for s in statements(result.all_messages()) if s.content == 'Group guidance.'] == [
         ('Group guidance.', 'none')
     ]
+
+
+async def test_holding_a_deferred_groups_sources_back_reads_the_active_capabilities_once(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Which capabilities are active is read once per request, not once per held-back source, as it walks the registry."""
+    original = RunContext.active_capability_ids
+    assert original.fget is not None
+    fget = original.fget
+    reads: list[None] = []
+
+    def counting(self: RunContext[Any]) -> set[str]:
+        reads.append(None)
+        return fget(self)
+
+    monkeypatch.setattr(RunContext, 'active_capability_ids', property(counting))
+
+    async def reads_with(members: int) -> int:
+        children = [Capability[None](id=f'member_{i}', instructions=f'Note {i}.') for i in range(members)]
+        group = CombinedCapability(children, id='group', description='A group.', defer_loading=True)
+        agent = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')])),
+            capabilities=[group.with_authority('none')],
+        )
+        reads.clear()
+        await agent.run('Hi')
+        return len(reads)
+
+    assert await reads_with(1) == await reads_with(8)
