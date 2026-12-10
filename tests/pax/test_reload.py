@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+
 
 @pytest.mark.parametrize(
     'mode',
@@ -29,7 +31,7 @@ def run_script(tmp_path: Path, script: str, mode: str) -> None:
         capture_output=True,
         text=True,
         check=False,
-        timeout=30,
+        timeout=READINESS_WAIT_TIMEOUT,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
