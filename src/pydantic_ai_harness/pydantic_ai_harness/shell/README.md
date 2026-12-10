@@ -335,10 +335,9 @@ saved under it still loads.
 `ShellToolset.shell` returns a `ToolReturn[str]` whose `metadata` is `{'exit_code': ...}`: the command's exit code, as
 `CommandFinishedEvent` reports it, or `None` while it is still running. It is kept on the saved
 `ToolReturnPart.metadata` and not sent to the model, so a UI can show a reloaded command's outcome without parsing its
-text. Direct callers of `ShellToolset.shell`, capability hooks (`after_tool_execute`, `wrap_tool_execute`), and result
-guards (`ToolGuardrail.result_guard` via `ToolResultInfo.result`) that previously expected a `str` now receive
-`ToolReturn[str]` and should read `.return_value` (with the exit code in `.metadata`); for text result guards, wrap a
-text detector with [`for_tool_result_text`](../guardrails/#tool-calls) so `metadata` survives redaction.
+text. Hooks (`after_tool_execute`, `wrap_tool_execute`) and result guards see the `ToolReturn[str]`; read the text from
+`.return_value`. For text result guards, wrap a text detector with
+[`for_tool_result_text`](../guardrails/#tool-calls) so `metadata` survives redaction.
 
 ## Working directory
 
