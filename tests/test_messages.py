@@ -2345,12 +2345,14 @@ def test_tool_return_saved_before_records_ignores_the_deprecated_rebuild_context
     dumped = stored[0]['parts'][0]['content']
     context = {'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}
 
-    with pytest.warns(PydanticAIDeprecationWarning, match='rebuild_unrecorded_tool_files.*no longer changes'):
+    with pytest.warns(PydanticAIDeprecationWarning, match='rebuild_unrecorded_tool_files.*no longer changes') as warned:
         if mode == 'json':
             loaded = ModelMessagesTypeAdapter.validate_json(json.dumps(stored), context=context)
         else:
             loaded = ModelMessagesTypeAdapter.validate_python(stored, context=context)
 
+    assert [warning.filename for warning in warned] == [__file__]
+    assert loaded == ModelMessagesTypeAdapter.validate_python(stored)
     content = message_part(loaded, ToolReturnPart).content
     assert content == [
         DocumentUrl(url='https://example.com/report.txt', _media_type='text/plain', _identifier='ae60bb'),
@@ -2380,16 +2382,18 @@ def test_tool_return_saved_before_records_loads_the_same_under_any_other_context
 
 
 def test_tool_return_with_a_record_ignores_the_deprecated_rebuild_context():
-    """The deprecated flag warns only where a record is missing; a recorded result loads its files without a warning."""
+    """The deprecated flag warns on any tool result, and a recorded result still loads its files and its data."""
     uploaded = UploadedFile('file-1', 'openai')
     lookalike = _dumped_file(UploadedFile('file-2', 'openai'))
     messages: list[ModelMessage] = [
         ModelRequest(parts=[ToolReturnPart(tool_name='t', content=[uploaded, lookalike], tool_call_id='c')])
     ]
 
-    loaded = ModelMessagesTypeAdapter.validate_json(
-        ModelMessagesTypeAdapter.dump_json(messages), context={'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}
-    )
+    with pytest.warns(PydanticAIDeprecationWarning, match='rebuild_unrecorded_tool_files.*no longer changes'):
+        loaded = ModelMessagesTypeAdapter.validate_json(
+            ModelMessagesTypeAdapter.dump_json(messages),
+            context={'pydantic_ai': {'rebuild_unrecorded_tool_files': True}},
+        )
 
     assert message_part(loaded, ToolReturnPart).content == [uploaded, lookalike]
     assert type(message_part(loaded, ToolReturnPart).content[1]) is dict

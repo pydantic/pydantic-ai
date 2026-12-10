@@ -704,9 +704,9 @@ class TestFileStepStore:
         assert len(snap.messages) == 2
 
     async def test_snapshot_saved_before_file_records_loads_like_any_other_history(self, tmp_path: Path) -> None:
-        """A snapshot saved without file records keeps its file-shaped data as data.
+        """A snapshot saved without file records loads like any other history saved before records.
 
-        Only a public HTTP(S) URL is rebuilt, with `force_download` reset; a provider file URL or an
+        Only a public HTTP(S) URL is rebuilt as a file, with `force_download` reset; a provider file URL or an
         uploaded file comes back as the mapping it was saved as, at the top level, in a list or nested.
         """
         local = ImageUrl('https://example.com/chart.png', force_download='allow-local', media_type='image/png')

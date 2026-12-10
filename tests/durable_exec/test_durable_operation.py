@@ -3318,8 +3318,8 @@ def test_tool_call_result_nested_return_cannot_widen_the_record(nested_record: s
 def test_journal_written_before_records_loads_like_any_other_history(shape: str):
     """A journal entry an earlier worker wrote has no record, and decodes as history saved before records does.
 
-    File-shaped data stays data: only a public HTTP(S) URL is rebuilt, with `force_download` reset, and a
-    provider file URL or an uploaded file comes back as the mapping it was journaled as.
+    Only a public HTTP(S) URL is rebuilt as a file, with `force_download` reset. A provider file URL or an
+    uploaded file comes back as the mapping it was journaled as.
     """
     local = ImageUrl('https://example.com/chart.png', force_download='allow-local', media_type='image/png')
     others: list[FileUrl | UploadedFile] = [
