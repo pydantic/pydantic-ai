@@ -38,12 +38,12 @@ def parent_instrumentation(ctx: RunContext[Any]) -> list[AbstractCapability[Any]
 
     if isinstance(ctx, DurableRunContext):
         return _worker_instrumentation(ctx)
-    if (settings := _run_instrumentation(ctx)) is not None:
+    if (settings := run_instrumentation(ctx)) is not None:
         return [Instrumentation(settings=_narrowed(settings, settings.include_content))]
     return [Instrumentation(settings=_uninstrumented())]
 
 
-def _run_instrumentation(ctx: RunContext[Any]) -> InstrumentationSettings | None:
+def run_instrumentation(ctx: RunContext[Any]) -> InstrumentationSettings | None:
     """The settings of the `Instrumentation` that instruments the run: the last one in application order.
 
     Walks the run's resolved capabilities, so one a capability function returned or a `WrapperCapability` holds counts.
