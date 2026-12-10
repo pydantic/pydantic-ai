@@ -44,8 +44,8 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     keys as plugin_keys,
     load_plugin,
-    load_plugin_async,
     menus as plugin_menus,
+    prepare_plugin,
 )
 from pydantic_ai_pax.plugins.loader import plugin_handles, plugin_summary
 from pydantic_ai_pax.runtime.session import WorkspacelessCapability
@@ -273,10 +273,10 @@ class Prepared(Plugin):
         self.prepared = True
 
 
-async def test_load_plugin_async_awaits_prepare() -> None:
-    with pytest.raises(TypeError, match='use `await load_plugin_async'):
+async def test_prepare_plugin_awaits_prepare() -> None:
+    with pytest.raises(TypeError, match='use `await prepare_plugin'):
         load_plugin(Prepared, host())
-    loaded = await load_plugin_async(Prepared, host())
+    loaded = await prepare_plugin(Prepared, host())
     assert isinstance(loaded.plugin, Prepared)
     assert loaded.plugin.prepared
 

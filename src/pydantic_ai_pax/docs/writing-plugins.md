@@ -1809,10 +1809,10 @@ declared. A plugin that reads the history gets a `Transcript` by default; pass
 `conversation=Transcript(messages=[...], model=TestModel())` to seed it.
 
 `load_plugin` cannot await `prepare`, so it raises `TypeError` for a plugin that
-has one. Load that plugin with `load_plugin_async`, which awaits it:
+has one. Load that plugin with `prepare_plugin`, which awaits it:
 
 ```python
-from pydantic_ai_pax.plugins import load_plugin_async
+from pydantic_ai_pax.plugins import prepare_plugin
 
-loaded = await load_plugin_async(PluginClass, host)
+loaded = await prepare_plugin(PluginClass, host)
 ```

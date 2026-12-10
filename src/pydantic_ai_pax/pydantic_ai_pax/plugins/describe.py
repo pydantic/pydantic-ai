@@ -45,7 +45,10 @@ def _docstring(source: Path, mtime_ns: int, size: int, attr: str) -> str:
 
 
 def _plugin_classes(tree: ast.Module) -> list[ast.ClassDef]:
-    """The classes `tree` defines that subclass `Plugin`, directly, under an alias, or through one of its own."""
+    """The classes `tree` defines that subclass `Plugin`, directly, under an alias, or through one of its own.
+
+    A subclass of an imported `Plugin` subclass isn't recognised, so such a module-only plugin shows no description.
+    """
     names = {'Plugin'} | {
         alias.asname
         for node in tree.body

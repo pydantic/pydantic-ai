@@ -153,7 +153,7 @@ __all__ = (
     'collect',
     'is_signed_in',
     'load_plugin',
-    'load_plugin_async',
+    'prepare_plugin',
     'read_line',
     'resolve_key',
     'run_subcommand',
@@ -1810,19 +1810,17 @@ def collect(plugin: Plugin[BaseModel, DepsT]) -> LoadedPlugin[DepsT]:
 def load_plugin(plugin_type: type[Plugin[BaseModel, DepsT]], host: PluginHost[DepsT]) -> LoadedPlugin[DepsT]:
     """Build `plugin_type` from `host`'s settings and collect what it contributes, as the loader does.
 
-    Synchronous, so a plugin that overrides `prepare` raises `TypeError`; use `load_plugin_async` for it.
+    Synchronous, so a plugin that overrides `prepare` raises `TypeError`; use `prepare_plugin` for it.
     """
     if plugin_type.prepare is not Plugin.prepare:
         raise TypeError(
             f'{plugin_type.__name__} overrides `prepare`, which `load_plugin` cannot await;'
-            ' use `await load_plugin_async(...)`.'
+            ' use `await prepare_plugin(...)`.'
         )
     return collect(plugin_type.from_host(host))
 
 
-async def load_plugin_async(
-    plugin_type: type[Plugin[BaseModel, DepsT]], host: PluginHost[DepsT]
-) -> LoadedPlugin[DepsT]:
+async def prepare_plugin(plugin_type: type[Plugin[BaseModel, DepsT]], host: PluginHost[DepsT]) -> LoadedPlugin[DepsT]:
     """Build `plugin_type` from `host`'s settings, await its `prepare`, and collect what it contributes.
 
     This is how a plugin's tests load it without a shell, as the loader does; fire host events with `dispatch`.
