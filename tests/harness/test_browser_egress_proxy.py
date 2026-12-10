@@ -15,7 +15,7 @@ import importlib.util
 import ipaddress
 import ssl
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager, nullcontext, suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import get_args
 
@@ -23,7 +23,6 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent, ModelRetry, RunContext
-from pydantic_ai._egress import set_current_egress_proxy
 from pydantic_ai.capabilities import Egress, EgressProxy
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
@@ -847,16 +846,17 @@ class TestPlaywrightBrowser:
 
         async with SharedPlaywrightSession() as session:
 
-            async def use(proxy: EgressProxy | None) -> None:
-                with set_current_egress_proxy(proxy) if proxy is not None else nullcontext():
-                    try:
-                        await session.ensure_page()
-                    except UserError as e:
-                        refused.append(str(e))
+            async def open_page() -> None:
+                try:
+                    await session.ensure_page()
+                except UserError as e:
+                    refused.append(str(e))
 
+            proxied = Agent(TestModel(), tools=[open_page], capabilities=[Egress('http://127.0.0.1:4750')])
+            direct = Agent(TestModel(), tools=[open_page])
             async with anyio.create_task_group() as tg:
-                tg.start_soon(use, EgressProxy('http://127.0.0.1:4750'))
-                tg.start_soon(use, None)
+                tg.start_soon(proxied.run, 'go')
+                tg.start_soon(direct.run, 'go')
 
         assert len(attempts) == 1
         assert len(refused) == 1 and 'already bound to a different egress proxy' in refused[0]

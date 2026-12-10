@@ -18,7 +18,7 @@ import shutil
 import socket
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 
@@ -28,8 +28,7 @@ from inline_snapshot import snapshot
 from pydantic import JsonValue
 
 from pydantic_ai import Agent, AgentRunResult
-from pydantic_ai._egress import set_current_egress_proxy
-from pydantic_ai.capabilities import AbstractCapability, Egress, EgressProxy
+from pydantic_ai.capabilities import AbstractCapability, Egress
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -222,17 +221,18 @@ class TestCDPBrowser:
         toolset = CDPBrowser(session_scope='agent', defer_loading=True).get_toolset()
         refused: list[str] = []
 
-        async def use(proxy: EgressProxy | None) -> None:
-            with set_current_egress_proxy(proxy) if proxy is not None else nullcontext():
-                try:
-                    await toolset.browser_cdp('Page.captureScreenshot')
-                except UserError as e:
-                    refused.append(str(e))
+        async def screenshot() -> None:
+            try:
+                await toolset.browser_cdp('Page.captureScreenshot')
+            except UserError as e:
+                refused.append(str(e))
 
+        proxied = Agent(TestModel(), tools=[screenshot], capabilities=[Egress('http://127.0.0.1:4750')])
+        direct = Agent(TestModel(), tools=[screenshot])
         async with toolset:
             async with anyio.create_task_group() as tg:
-                tg.start_soon(use, EgressProxy('http://127.0.0.1:4750'))
-                tg.start_soon(use, None)
+                tg.start_soon(proxied.run, 'go')
+                tg.start_soon(direct.run, 'go')
         await toolset.aclose()
 
         assert len(chrome.launches) == 1
