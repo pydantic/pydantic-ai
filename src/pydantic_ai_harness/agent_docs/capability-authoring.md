@@ -348,11 +348,12 @@ would grow the trace without recording a decision. Write the reason down. An
 undocumented silence is indistinguishable from an oversight.
 
 The house pattern uses three methods of `ctx.instrumentation`, the same ones a user writing their own
-capability uses. They do nothing when the run isn't traced, so an uninstrumented run pays nothing.
-Every span carries `pydantic_ai.capability.id`, the id of the capability whose hook or tool called
-them, and `pydantic_ai.capability.namespace`, its `telemetry_namespace`, so don't add either yourself.
-Declare `telemetry_namespace` on the capability class (a `ClassVar`, snake_case, shared by all its instances). Application code isn't a capability and gets a `UserError`: it uses
-`logfire.span` or its own tracer. Attribute keys are recorded as passed, never prefixed, and every key must start with
+capability uses. They do nothing when the run isn't traced, so an uninstrumented run pays nothing. Every span
+carries `pydantic_ai.capability.id`, the id of the capability whose hook or tool called them, and
+`pydantic_ai.capability.namespace`, its `telemetry_namespace`, so don't add either yourself. Declare
+`telemetry_namespace` on the capability class (a `ClassVar`, snake_case, shared by all its instances).
+Application code isn't a capability and gets a `UserError`: it uses `logfire.span` or its own tracer.
+Attribute keys are recorded as passed, never prefixed, and every key must start with
 `pydantic_ai.<namespace>.` or a standard OpenTelemetry namespace (`gen_ai.`, `error.`, `exception.`, `http.`,
 `url.`, `server.`, `file.`, `process.`): a key outside them raises a `UserError` at runtime.
 
