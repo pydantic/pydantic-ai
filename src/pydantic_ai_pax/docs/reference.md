@@ -4893,8 +4893,9 @@ changes, so plain `pax` loads plugins as before. The agent keeps its own model
 unless `-m` or `PAX_MODEL` selects another, and code mode starts off, whatever
 is saved; `/set run.code_mode true` turns it on. `-p`, `--resume`, and `--web`
 still apply, though `--resume` doesn't move the agent's own workspace (see
-below); `--worktree` and the `config` and `plugins` subcommands reject `--agent`. With `--web`, every
-session of the [web UI](#several-sessions-in-the-web-ui-alpha) runs the agent,
+below); `--worktree` and the `config` and `plugins` subcommands reject
+`--agent`. With `--web`, every session of the
+[web UI](#several-sessions-in-the-web-ui-alpha) runs the agent,
 including the ones the sidebar opens, and the model picker switches its model as
 `/model` does. The `web` plugin is the one plugin that loads unless `-x` names
 others, with its saved settings. It adds no tool or instructions of its own, so
@@ -4914,6 +4915,7 @@ agent, so `--resume` moves the session but not the agent's tools, which stay in
 the launch directory, also when a resumed conversation last worked in another
 folder. Pax refuses `--worktree` with `--agent`; to work in a worktree, start Pax
 inside it.
+
 `/sandbox bubblewrap` wraps a `LocalWorkspace` rooted in the launch directory,
 as it wrapped Pax's own folder; the footer says `(no sandbox)` for one elsewhere.
 
