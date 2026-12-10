@@ -19,7 +19,7 @@ from anyio.to_thread import run_sync
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import CommandResult, FileEntry, LocalWorkspaceBackend, WorkspaceCommand, WorkspaceError
@@ -35,7 +35,7 @@ from pydantic_ai_harness.shell import (
 from pydantic_ai_harness.shell._jobs import Job
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from .._tool_calls import call_tool, call_tools
+from .._tool_calls import call_tool, call_tools, scripted_model
 
 pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')]
 
@@ -334,6 +334,90 @@ class TestShellTool:
         )
         assert 'readydone' in result
         assert recorder.finished.exit_code == 0
+
+    async def test_exit_code_persisted_in_return_metadata(self, tmp_path: Path) -> None:
+        release = tmp_path / 'release.pipe'
+        os.mkfifo(release)
+        recorder = Recorder()
+        secret = 'sk-live-secret-token'
+        overwrite = (
+            'for job in .pydantic-ai-harness/shell/*; do '
+            'printf \'bad\\n{"exit_code": 2}\\n\' > "$job/status.json"; done; '
+            'read _ < release.pipe'
+        )
+        agent = Agent(
+            scripted_model(
+                [
+                    ('shell', {'command': 'exit 3'}),
+                    ('shell', {'command': 'yes | head -c 1000; printf "%s\\n" "$TMP_TOKEN"'}),
+                    ('shell', {'command': overwrite, 'timeout': 0.05}),
+                ]
+            ),
+            deps_type=type(None),
+            capabilities=[
+                Shell[None](
+                    denied_commands=[],
+                    allow_interactive=True,
+                    tools=['shell'],
+                    max_output_chars=500,
+                    secret_env={'TMP_TOKEN': secret},
+                ),
+                recorder,
+            ],
+        )
+        run = await agent.run('Run commands', workspace=LocalWorkspaceBackend(tmp_path))
+        finished = [event for event in recorder.events if isinstance(event, CommandFinishedEvent)]
+        try:
+            returns = [
+                part for message in run.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
+            ]
+            assert [event.exit_code for event in finished] == [3, 0, None]
+            assert [part.metadata for part in returns] == [{'exit_code': 3}, {'exit_code': 0}, {'exit_code': None}]
+            assert isinstance(returns[1].content, str)
+            assert returns[1].content.startswith('[... output truncated')
+            assert len(returns[1].content) <= 500
+            assert '[REDACTED:TMP_TOKEN]' in returns[1].content
+            assert secret not in returns[1].content
+            assert secret not in repr(returns[1].metadata)
+        finally:
+            await run_sync(release.write_text, 'go\n')
+            await wait_for_exit(finished[2].pid)
+
+    async def test_event_result_and_metadata_share_one_status_read(self, tmp_path: Path) -> None:
+        """A command exiting after the final status read keeps the event, result, and metadata in agreement."""
+        release = tmp_path / 'release.pipe'
+        os.mkfifo(release)
+        recorder = Recorder()
+
+        class ReleaseAfterFirstStatusRead(LocalWorkspaceBackend):
+            def __init__(self, working_dir: Path) -> None:
+                super().__init__(working_dir)
+                self.status_reads = 0
+
+            async def read_bytes(self, path: str) -> bytes:
+                assert Path(path).name == 'status.json'
+                data = await super().read_bytes(path)
+                self.status_reads += 1
+                if self.status_reads == 1:
+                    pid = int(json.loads(data)['pid'])
+                    await run_sync(release.write_text, 'go\n')
+                    await wait_for_exit(pid)
+                return data
+
+        workspace = ReleaseAfterFirstStatusRead(tmp_path)
+        agent = Agent(
+            scripted_model([('shell', {'command': 'read _ < release.pipe; exit 4', 'mode': 'background'})]),
+            deps_type=type(None),
+            capabilities=[Shell[None](denied_commands=[], allow_interactive=True, tools=['shell']), recorder],
+        )
+        run = await agent.run('Run command', workspace=workspace)
+        [part] = [part for message in run.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
+        assert workspace.status_reads == 1
+        assert recorder.finished.exit_code is None
+        assert isinstance(part.content, str) and '"exit_code": null' in part.content
+        assert part.metadata == {'exit_code': None}
+        # Confirm the command really exited with 4 right after read 1, so a second read would have disagreed.
+        assert json.loads(await workspace.read_bytes(recorder.finished.status_path))['exit_code'] == 4
 
     @pytest.mark.parametrize('timeout', [0, 271])
     async def test_timeout_validation(self, tmp_path: Path, timeout: int) -> None:
