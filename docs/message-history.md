@@ -800,8 +800,9 @@ _(This example is complete, it can be run "as is")_
 
     Pydantic AI's own loaders don't pass that context: a [durable execution](durable_execution/overview.md)
     journal Pydantic AI decodes (Temporal's, or one an engine writes with the JSON codec), the harness's
-    step persistence stores and saved conversations load record-less tool results by the default rules
-    above.
+    step persistence stores, saved conversations and sub-agent task records, and [Pax](harness/pax.md)'s
+    web sessions load record-less tool results by the default rules above. Let a durable run started
+    before v2.66.0 finish before you upgrade, or run it again, so its tool results keep their files.
 
     A URL whose media type Pydantic AI can't infer from the URL is serialized with `media_type: null`,
     which validates back into the URL part's default (no media type) and dumps `null` again, in a tool

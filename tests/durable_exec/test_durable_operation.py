@@ -3327,7 +3327,7 @@ def test_journal_written_before_records_loads_like_any_other_history(shape: str)
         DocumentUrl('gs://bucket/report.pdf'),
         UploadedFile('file-1', 'openai'),
     ]
-    content: Any = {
+    content = {
         'top-level': local,
         'list': [local, *others],
         'nested': {'outer': {'files': [local, *others]}},
