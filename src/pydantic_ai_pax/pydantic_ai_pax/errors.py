@@ -25,8 +25,36 @@ def _chain(error: BaseException) -> Iterator[BaseException]:
 
 
 def _connection_message(error: 'ModelConnectionError', message: str, chain: list[BaseException]) -> str:
+    import httpcore
+    import httpcore2
+    import httpx
+    import httpx2
+    from websockets.exceptions import WebSocketException
+
+    transport_errors: tuple[type[BaseException], ...] = (
+        OSError,
+        httpx.TransportError,
+        httpx2.TransportError,
+        httpcore.ConnectionNotAvailable,
+        httpcore.NetworkError,
+        httpcore.ProtocolError,
+        httpcore.ProxyError,
+        httpcore.TimeoutException,
+        httpcore.UnsupportedProtocol,
+        httpcore2.ConnectionNotAvailable,
+        httpcore2.NetworkError,
+        httpcore2.ProtocolError,
+        httpcore2.ProxyError,
+        httpcore2.TimeoutException,
+        httpcore2.UnsupportedProtocol,
+        WebSocketException,
+    )
     normalized = ' '.join(message.split())
-    causes = [text for current in chain[1:] if (text := ' '.join(str(current).split())) and text not in normalized]
+    causes = [
+        text
+        for current in chain[1:]
+        if isinstance(current, transport_errors) and (text := ' '.join(str(current).split())) and text not in normalized
+    ]
     detail = ', '.join(part for part in (f'model {error.model_name}', error.phase) if part)
     if causes:
         detail += f': {_shorten(causes[-1])}'
@@ -37,7 +65,7 @@ def error_message(error: BaseException) -> str:
     """Explain Codex refresh failures and Pax's rate-limit veto, including wrapped errors.
 
     A fallback chain or `PROVIDER@*` that failed on every model lists why each one failed, in order. A connection
-    error names its model, transport phase and innermost cause.
+    error names its model, transport phase and innermost transport cause.
     """
     from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError, ModelRateLimitError
     from pydantic_ai.providers.openai_codex import CredentialsRefreshError

@@ -8,12 +8,14 @@ be recorded on demand.
 import io
 from pathlib import Path
 
+import httpcore2
 import httpx2
 import pytest
 from anthropic import RateLimitError
 from httpx2 import Request, Response
 from openai import APIConnectionError
 from rich.console import Console
+from websockets.exceptions import ProtocolError as WebSocketProtocolError
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import AbstractCapability
@@ -160,6 +162,17 @@ def http_timeout_error() -> ModelHTTPError:
             f'Connection error. (model gpt-x, connect: line 1 {"x" * 190}...)',
         ),
         (
+            connection_error(
+                httpcore2.RemoteProtocolError('Server disconnected without sending a response.'),
+                phase='read',
+            ),
+            'Connection error. (model gpt-x, read: Server disconnected without sending a response.)',
+        ),
+        (
+            connection_error(WebSocketProtocolError('invalid status line'), phase='connect'),
+            'Connection error. (model gpt-x, connect: invalid status line)',
+        ),
+        (
             connection_error(OSError(), message='Request timed out.', phase='read', cls=ModelTimeoutError),
             'Request timed out. (model gpt-x, read)',
         ),
@@ -171,6 +184,25 @@ def http_timeout_error() -> ModelHTTPError:
 )
 def test_connection_error_names_model_and_root_cause(error: ModelAPIError, expected: str) -> None:
     assert error_message(error) == expected
+
+
+def test_connection_error_omits_non_transport_causes() -> None:
+    credential_error = RuntimeError('credential-process-stderr: AWS_SECRET_ACCESS_KEY=private-aws-secret')
+    aws_failure = connection_error(
+        credential_error,
+        message='Failed to retrieve AWS credentials (`CredentialRetrievalError`)',
+        phase=None,
+    )
+    rendered_aws = error_message(aws_failure)
+    assert rendered_aws == 'Failed to retrieve AWS credentials (`CredentialRetrievalError`) (model gpt-x)'
+    assert 'private-aws-secret' not in rendered_aws
+
+    context_failure = connection_error(APIConnectionError(request=Request('POST', 'https://example.test')))
+    assert context_failure.__cause__ is not None
+    context_failure.__cause__.__context__ = ValueError('handler-state: private-context-payload')
+    rendered_context = error_message(context_failure)
+    assert rendered_context == 'Connection error. (model gpt-x, connect)'
+    assert 'private-context-payload' not in rendered_context
 
 
 async def test_connection_error_precedence_and_group() -> None:
