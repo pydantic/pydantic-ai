@@ -56,7 +56,6 @@ from pydantic_ai_pax.runtime.permissions import (
     ask_call_approvals,
     call_approval_question,
     decision,
-    held_text,
     proposed_diff,
     protected_paths,
     require_tool_approval,
@@ -765,7 +764,12 @@ async def test_a_rule_file_question_diffs_against_the_current_file(tmp_path: Pat
     whole, edit = person.asked
     assert proposed_diff(whole) == '--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n'
     assert proposed_diff(edit) == '--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-old+newer'
-    assert held_text(whole) == approval_question(whole).questions[0].question
+    output = io.StringIO()
+    answerer = TerminalAnswerer(
+        full_screen=bare_screen, console=Console(file=output, width=1000), runner=lambda menu: (DENY,)
+    )
+    await terminal_approver(answerer)(whole)
+    assert ' keep\n-old\n+new' in output.getvalue()
     assert (tmp_path / 'AGENTS.md').read_text() == 'keep\nold\n'
 
 
@@ -775,10 +779,9 @@ async def test_a_rule_file_question_shows_the_path_when_the_file_is_large_or_unr
     (tmp_path / 'AGENTS.md').write_text('x' * 100_000)
     (tmp_path / 'CLAUDE.md').write_bytes(b'\xff')
     person = await run(tmp_path, write('AGENTS.md'), write('CLAUDE.md'))
-    large, unreadable = person.asked
-    assert proposed_diff(large) is None
-    assert approval_question(large).questions[0].question.endswith('\n```\nAGENTS.md\n```')
-    assert proposed_diff(unreadable) == '--- a/CLAUDE.md\n+++ b/CLAUDE.md\n@@ -0,0 +1 @@\n+{}'
+    for asked in person.asked:
+        assert proposed_diff(asked) is None
+        assert approval_question(asked).questions[0].question.endswith(f'\n```\n{asked.subject}\n```')
 
 
 async def test_a_write_through_a_link_to_a_rule_file_asks_as_one(tmp_path: Path, config_home: Path) -> None:
@@ -802,6 +805,8 @@ async def test_a_write_through_a_link_to_a_rule_file_asks_as_one(tmp_path: Path,
         ('mv notes.md AGENTS.md', '`AGENTS.md`'),
         ('cp notes.md AGENTS.md .claude/agents/reviewer.md', '`AGENTS.md`, `.claude/agents/reviewer.md`'),
         ('echo "x > AGENTS.md', '`AGENTS.md`'),
+        ('echo x > AGENT?.md', '`AGENT?.md`'),
+        ('rm .claude/skills/*/SKILL.md', '`.claude/skills/*/SKILL.md`'),
     ],
 )
 async def test_auto_asks_before_a_command_that_changes_a_rule_file(
@@ -833,6 +838,12 @@ async def test_a_rule_file_asks_on_every_edit_even_when_approved_for_the_session
     person = await run(tmp_path, write('AGENTS.md'), write('AGENTS.md'), person=Person(approve=True))
     assert [asked.subject for asked in person.asked] == ['AGENTS.md', 'AGENTS.md']
     assert (tmp_path / 'AGENTS.md').read_text() == '{}'
+
+
+async def test_a_custom_rule_file_glob_matches_as_protected_paths_do(tmp_path: Path, config_home: Path) -> None:
+    (tmp_path / 'rules' / 'team').mkdir(parents=True)
+    [asked] = (await run(tmp_path, write('rules/team/guide.md'), rule_files=['rules/*.md'])).asked
+    assert approval_question(asked).questions[0].header == RULE_FILE_HEADER
 
 
 @pytest.mark.parametrize(('mode', 'rule_files'), [('full', DEFAULT_RULE_FILES), ('auto', ['.agents/skills'])])

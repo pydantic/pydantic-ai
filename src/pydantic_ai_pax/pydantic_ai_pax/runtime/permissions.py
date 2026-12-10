@@ -15,6 +15,7 @@ import shlex
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, TypeGuard
 
@@ -278,16 +279,24 @@ async def _note(ctx: RunContext[Any], request: PermissionRequest, globs: Sequenc
     kind = _kind(path, globs) or (_kind(real, globs) if real else None)
     if kind is None:
         return None
-    small = len(current) + len(request.call.args_as_json_str()) <= _PREVIEW_LIMIT
-    return _RuleFileNote(kind=kind, paths=[path], diff=_diff(request, current) if small else None)
+    if current is None or len(current) + len(request.call.args_as_json_str()) > _PREVIEW_LIMIT:
+        return _RuleFileNote(kind=kind, paths=[path])
+    return _RuleFileNote(kind=kind, paths=[path], diff=_diff(request, current))
 
 
 def _kind(path: str, globs: Sequence[str]) -> RuleFileKind | None:
-    """The kind of rule file `path` is, by the first of `globs` matching its end or a folder it is in."""
-    location = PurePosixPath(path.replace('\\', '/').lower())
+    """The kind of rule file `path` is, by the first of `globs` matching it, its end, or a folder it is in.
+
+    Matched as `Permissions.protected_paths` is, case-insensitively with `*` crossing `/`; a `path` with wildcards,
+    as a command's word may be, also matches a glob it could expand to, by its last name.
+    """
+    location = path.replace('\\', '/').lower()
+    names = (location, location.rpartition('/')[2]) if any(char in location for char in '*?[') else ()
     for pattern in globs:
-        if any(folder.match(pattern.lower()) for folder in (location, *location.parents)):
-            parts = PurePosixPath(pattern.lower()).parts
+        folded = pattern.lower().rstrip('/')
+        forms = (folded, f'{folded}/*', f'*/{folded}', f'*/{folded}/*')
+        if any(fnmatchcase(location, form) for form in forms) or any(fnmatchcase(folded, name) for name in names):
+            parts = PurePosixPath(folded).parts
             return 'skill' if 'skills' in parts else 'agent' if 'agents' in parts else 'instruction'
     return None
 
@@ -302,16 +311,22 @@ def _words(command: str, *, posix: bool) -> list[str]:
         return command.split()
 
 
-async def _current(ctx: RunContext[Any], path: str) -> tuple[str | None, str]:
-    """Where `path` leads, and its text: `''` for a new file, or one outside the working directory."""
+async def _current(ctx: RunContext[Any], path: str) -> tuple[str | None, str | None]:
+    """Where `path` leads, and its text to diff against: `''` for a new file or one outside the working directory.
+
+    The text is `None` when it can't be read, or is too large to show, which is checked before reading it.
+    """
     workspace = ctx.workspace
     try:
         root = await workspace.realpath(await workspace.working_dir())
         real = await workspace.realpath(await workspace.resolve(path, base=root))
         inside = real == root or real.startswith(workspace.paths.join(root, ''))
-        return real, await workspace.read_text(real) if inside and await workspace.exists(real) else ''
+        if not (inside and await workspace.exists(real)):
+            return real, ''
+        size = (await workspace.stat(real)).size
+        return real, None if size is None or size > _PREVIEW_LIMIT else await workspace.read_text(real)
     except (OSError, UnicodeDecodeError, WorkspaceError):
-        return None, ''
+        return None, None
 
 
 def _rule_file_note(requests: DeferredToolRequests, request: PermissionRequest) -> _RuleFileNote | None:
@@ -629,8 +644,12 @@ async def ask_call_approvals(
 
 
 def shown_in_full(request: PermissionRequest) -> bool:
-    """Whether `approval_question` shows all of `request`'s command or path, rather than cutting it."""
-    return len(_question_text(request)) <= _QUESTION_LENGTH
+    """Whether `approval_question` shows all of `request`'s command or path, rather than cutting it.
+
+    A rule file's diff never is: the picker cuts its question to a few rows.
+    """
+    diff = isinstance(request, _RuleFileRequest) and request.note.diff
+    return not diff and len(_question_text(request)) <= _QUESTION_LENGTH
 
 
 def approval_reason(request: PermissionRequest) -> str:
