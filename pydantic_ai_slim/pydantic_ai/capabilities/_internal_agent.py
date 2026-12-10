@@ -6,7 +6,6 @@ from copy import copy
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 
 from .abstract import AbstractCapability
@@ -92,11 +91,8 @@ def _worker_instrumentation(ctx: DurableRunContext[Any]) -> list[AbstractCapabil
         worker = InstrumentationSettings() if default is True else default or None
     if worker is None:
         return [Instrumentation(settings=_uninstrumented())]
-    try:
-        run_include_content = ctx.trace_include_content
-    except UserError:  # a custom serializer that doesn't carry the field
-        run_include_content = False
-    return [Instrumentation(settings=_narrowed(worker, worker.include_content and run_include_content))]
+    # A durable context that doesn't carry `trace_include_content` reads it as `False`.
+    return [Instrumentation(settings=_narrowed(worker, worker.include_content and ctx.trace_include_content))]
 
 
 def _narrowed(settings: InstrumentationSettings, include_content: bool) -> InstrumentationSettings:

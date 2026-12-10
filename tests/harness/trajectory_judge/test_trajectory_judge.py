@@ -62,7 +62,7 @@ from pydantic_ai_harness.trajectory_judge import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import legacy_retry_prompt_part, try_import
 from tests.harness._recording_durability import RecordingDurability
-from tests.harness.conftest import agent_run_names
+from tests.harness.conftest import agent_run_names, enclosing_agent_run
 
 with try_import() as anthropic_imports:
     from anthropic.types.beta import BetaTextBlock, BetaToolUseBlock, BetaUsage
@@ -983,6 +983,7 @@ ok</judge_feedback></system>
         await agent.run('do the thing')
 
         assert agent_run_names(capfire) == ['trajectory_judge', 'outer']
+        assert enclosing_agent_run(capfire, 'trajectory_judge') == 'outer'
 
     async def test_a_judge_agent_keeps_its_own_instrumentation(self, capfire: CaptureLogfire) -> None:
         """A caller-supplied judge `Agent` is traced by its own instrumentation, not the judged run's."""
