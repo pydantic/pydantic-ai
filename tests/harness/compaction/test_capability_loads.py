@@ -582,20 +582,19 @@ async def test_a_capability_from_a_per_step_factory_stays_loaded_across_compacti
 
     first = await _agent(FunctionModel(_first_turn), per_step()).run('Weather in Athens?')
     second_turn = _LaterTurn()
-    compaction = SummarizingCompaction[None](max_messages=6, keep_messages=1, model=FunctionModel(_summarize))
+    compaction = SummarizingCompaction[None](keep_messages=1, model=FunctionModel(_summarize))
     second = await _agent(FunctionModel(second_turn), per_step(), compaction).run(
-        'And in Oslo?', message_history=first.all_messages()
+        'And in Oslo?', message_history=first.all_messages(), compact=True
     )
 
     assert second.output == 'Sunny in Oslo'
     assert _shape(second.all_messages()) == snapshot(
         [
-            "request: user 'Weather in Athens?', baseline",
             'request: compaction',
-            "request: load ['weather'], reveal ['get_forecast']",
-            "request: user 'And in Oslo?', baseline, instructions capability:weather",
+            "request: load ['weather'], reveal ['get_forecast'], instructions capability:weather",
+            "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return',
+            'request: get_forecast return, baseline',
             "response: text 'Sunny in Oslo'",
         ]
     )
