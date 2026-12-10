@@ -320,7 +320,11 @@ async def test_a_result_claude_code_reports_while_the_next_call_is_streaming():
     assert result.output == 'Both read.'
     response = result.all_messages()[1]
     assert isinstance(response, ModelResponse)
-    assert [(part.part_kind, part.tool_call_id) for part in response.parts if not isinstance(part, TextPart)] == (
+    assert [
+        (part.part_kind, part.tool_call_id)
+        for part in response.parts
+        if isinstance(part, NativeToolCallPart | NativeToolReturnPart)
+    ] == (
         snapshot(
             [
                 ('builtin-tool-call', 'toolu_1'),
