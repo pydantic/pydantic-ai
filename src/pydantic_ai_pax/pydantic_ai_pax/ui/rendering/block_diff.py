@@ -2,7 +2,7 @@
 
 from termflow.ansi.codes import RESET
 from termflow.ansi.color import bg_color
-from termflow.ansi.utils import visible_length
+from termflow.ansi.utils import visible, visible_length
 from termflow.diff import DiffLine, DiffRenderer, DiffTheme
 from termflow.syntax import Highlighter
 
@@ -19,4 +19,6 @@ class BlockDiffRenderer(DiffRenderer):
         if not rendered or line.kind not in ('add', 'remove'):
             return rendered
         fill = self.theme.addition if line.kind == 'add' else self.theme.deletion
-        return f'{rendered}{bg_color(fill)}{" " * (-visible_length(rendered) % self.width)}{RESET}'
+        # The terminal moves a tab to the next 8-column stop; `visible_length` counts it as zero cells.
+        width = visible_length(visible(rendered).expandtabs())
+        return f'{rendered}{bg_color(fill)}{" " * (-width % self.width)}{RESET}'

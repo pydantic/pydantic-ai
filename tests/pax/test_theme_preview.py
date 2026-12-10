@@ -10,7 +10,7 @@ from rich.color import Color
 from rich.console import Console
 from rich.syntax import ANSI_LIGHT
 from rich.text import Text
-from termflow.ansi.utils import visible_length
+from termflow.ansi.utils import visible, visible_length
 from termflow.themes import PALETTES
 
 from pydantic_ai import PartStartEvent, TextPart
@@ -390,6 +390,12 @@ def test_diff_blocks_fill_added_and_removed_rows(name: str) -> None:
         context,
     ]
     assert [visible_length(line) for line in blocks] == [20, 40, 6]
+
+    # A tab moves to the next 8-column stop in the terminal, so the fill measures the expanded row.
+    with theme.use(lambda: name, diff_blocks=lambda: True):
+        tabbed = theme.diff_renderer(width=20).render('+\tfoo')
+    assert visible(tabbed).startswith('+ \tfoo')
+    assert visible_length(visible(tabbed).expandtabs()) == 20
 
 
 def _rgb(colour: str) -> str:
