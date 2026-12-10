@@ -42,8 +42,10 @@ LLM_API_KEY_ENV_PATTERNS: tuple[str, ...] = (
     'GATEWAY_*',
     'GEMINI_*',
     'GOOGLE_*',
+    'LOGFIRE_API_KEY',
     'OPENAI_*',
     'OPENROUTER_*',
+    'PAIG_API_KEY',
     'PYDANTIC_AI_GATEWAY_API_KEY',
 )
 """Glob patterns for common LLM provider credentials, for `denied_env_patterns`.

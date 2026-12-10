@@ -262,7 +262,7 @@ def takes_key(provider: str) -> bool:
 def key_variables(provider: str) -> tuple[str, ...]:
     """The environment variables core reads `provider`'s API key from, in the order it reads them."""
     if provider.startswith('gateway/'):
-        return ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY')
+        return ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY', 'LOGFIRE_API_KEY')
     return KEY_VARIABLES.get(provider, (f'{provider.upper().replace("-", "_")}_API_KEY',))
 
 

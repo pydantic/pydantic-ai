@@ -119,7 +119,7 @@ def test_each_provider_names_its_key_variable(monkeypatch: pytest.MonkeyPatch) -
     assert [key_profiles.key_variables(provider) for provider in ('openai', 'cohere', 'gateway/openai')] == [
         ('OPENAI_API_KEY',),
         ('CO_API_KEY',),
-        ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY'),
+        ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY', 'LOGFIRE_API_KEY'),
     ]
     assert key_profiles.key_variables('google-decisions') == ('GOOGLE_API_KEY', 'GEMINI_API_KEY')
     assert key_profiles.key_variables('google-interactions') == ('GOOGLE_API_KEY', 'GEMINI_API_KEY')
