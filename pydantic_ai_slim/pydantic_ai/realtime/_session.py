@@ -77,6 +77,8 @@ from ..messages import (
     CapabilityEvent,
     CapabilityPart,
     CustomEvent,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     EnqueuedMessagesEvent,
@@ -216,6 +218,8 @@ RealtimeEvent = TypeAliasType(
     | FunctionToolResultEvent
     | DeferredToolRequestsEvent
     | DeferredToolResultsEvent
+    | DeferredToolCallsWaitStartEvent
+    | DeferredToolCallsWaitEndEvent
     | EnqueuedMessagesEvent
     | CustomEvent
     | CapabilityEvent
@@ -242,7 +246,9 @@ other shared message parts, including [`TextPart`][pydantic_ai.messages.TextPart
 [`FunctionToolCallEvent`][pydantic_ai.messages.FunctionToolCallEvent] /
 [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent], deferred calls and their resolution
 as [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] /
-[`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent], enqueued-message delivery
+[`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent], a wait for a token handler's answer as
+[`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] /
+[`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent], enqueued-message delivery
 as [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent], events emitted with
 [`RunContext.emit`][pydantic_ai.tools.RunContext.emit] as the
 [`CustomEvent`][pydantic_ai.messages.CustomEvent] or

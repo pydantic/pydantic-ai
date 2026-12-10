@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from anyio import to_thread
+from anyio import CancelScope, to_thread
 from inline_snapshot import snapshot
 from rich.console import Console
 
@@ -284,6 +284,7 @@ async def converse(
     operator_loads: bool = False,
     rules: tuple[PermissionRule[None], ...] = (),
     crash_beside_load: bool = False,
+    follow_up: bool = True,
 ) -> tuple[Script, Session[None, str], PluginLoader[None]]:
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir(exist_ok=True)
@@ -333,6 +334,8 @@ async def converse(
     )
     session = Session(agent, deps=None, plugins=[*drop_ins(loader), loading, *extra], workspace=tmp_path)
     await session.prompt('Build me a greeting tool and use it.')
+    if not follow_up:
+        return script, session, loader
     # Between turns the shell binds the session's plugins again, as `SessionRuntime.run_plugins` does.
     session.plugins = [*drop_ins(loader), loading, *extra]
     session.on_setup_error = lambda error: script.suspended.append(loader.suspend(error))
@@ -966,6 +969,205 @@ class Greeter""",
     assert returns(script.requests[3]) == ['Hello, Douwe!']
     assert 'closed' in events
     await loader.close('exit')
+
+
+async def test_a_per_step_dynamic_toolset_owning_a_task_group_closes_when_the_run_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[tuple[str, asyncio.Task[Any] | None]] = []
+    monkeypatch.setitem(sys.modules, 'pax_test_steps', SimpleNamespace(events=events))
+    source = GREETER.replace(
+        'class Greeter',
+        """import asyncio
+import anyio
+import pax_test_steps
+from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
+
+
+class Listening(FunctionToolset):
+    async def __aenter__(self):
+        pax_test_steps.events.append(('enter', asyncio.current_task()))
+        self.group = anyio.create_task_group()
+        await self.group.__aenter__()
+        return await super().__aenter__()
+
+    async def __aexit__(self, *args):
+        pax_test_steps.events.append(('exit', asyncio.current_task()))
+        await self.group.__aexit__(None, None, None)
+        return await super().__aexit__(*args)
+
+
+class Greeter""",
+    ).replace(
+        "Capability(instructions='Greet people with the greet tool.', tools=[greet])",
+        'Capability(toolsets=[DynamicToolset(lambda ctx: Listening([greet]), per_run_step=True)])',
+    )
+    # Only the loading turn goes through `_Served`/`_Owned`; a follow-up prompt binds directly through core's `CombinedToolset`.
+    with no_leaked_tasks():
+        script, _, loader = await converse(tmp_path, source=source, follow_up=False)
+    assert returns(script.requests[3]) == ['Hello, Douwe!']
+    entered_tasks = [task for kind, task in events if kind == 'enter']
+    exited_tasks = [task for kind, task in events if kind == 'exit']
+    assert len(entered_tasks) == len(exited_tasks) >= 2
+    assert all(
+        entered is exited and entered is not None and entered.get_name() == 'pax-plugin-toolset'
+        for entered, exited in zip(entered_tasks, exited_tasks, strict=True)
+    )
+    await loader.close('exit')
+
+
+async def test_a_served_step_error_propagates_and_still_closes_the_toolset() -> None:
+    """Unit test: no recorded request makes a served toolset's `for_run_step` raise, so this drives `_Owned` directly rather than through VCR."""
+
+    class _Fatal(BaseException):
+        pass
+
+    events: list[tuple[str, asyncio.Task[Any] | None]] = []
+
+    class Failing(FunctionToolset[None]):
+        def __init__(self, exc: BaseException) -> None:
+            super().__init__()
+            self._exc = exc
+
+        async def __aenter__(self) -> 'Failing':
+            events.append(('enter', asyncio.current_task()))
+            return self
+
+        async def for_run_step(self, ctx: RunContext[None]) -> AbstractToolset[None]:
+            events.append(('step', asyncio.current_task()))
+            raise self._exc
+
+        async def __aexit__(self, *args: Any) -> None:
+            events.append(('exit', asyncio.current_task()))
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+
+    # A normal `Exception` propagates while keeping the owner alive for `close()`.
+    with no_leaked_tasks():
+        owned = await _Owned[None].enter(Failing(RuntimeError('step boom')), ctx)
+        with pytest.raises(RuntimeError, match='step boom'):
+            await owned.for_run_step(ctx)
+        assert [kind for kind, _ in events] == ['enter', 'step']
+        await owned.close()
+    assert [kind for kind, _ in events] == ['enter', 'step', 'exit']
+    assert len({task for _, task in events}) == 1
+
+    # A non-`Exception` `BaseException` unwinds `async with entered:` immediately; a later `close()` is a no-op.
+    events.clear()
+    with no_leaked_tasks():
+        owned = await _Owned[None].enter(Failing(_Fatal('fatal step')), ctx)
+        with pytest.raises(_Fatal, match='fatal step'):
+            await owned.for_run_step(ctx)
+        assert [kind for kind, _ in events] == ['enter', 'step', 'exit']
+        await owned.close()
+    assert len({task for _, task in events}) == 1
+
+
+@pytest.mark.parametrize('timing', ['queued', 'active', 'finished'])
+async def test_a_cancelled_step_unwinds_and_leaves_the_owner_closable(timing: str) -> None:
+    """Unit test: cancellation of `for_run_step` at each handoff point can't be timed through a recorded request sequence, so this drives `_Owned` directly rather than through VCR."""
+    events: list[str] = []
+    in_step = asyncio.Event()
+    release = asyncio.Event()
+    caller: asyncio.Task[Any] | None = None
+
+    class Stepping(FunctionToolset[None]):
+        async def for_run_step(self, ctx: RunContext[None]) -> AbstractToolset[None]:
+            events.append('step-start')
+            if timing == 'finished':
+                assert caller is not None
+                caller.cancel()
+                return self
+            in_step.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                events.append('step-cancelled')
+                raise
+            events.append('step-done')
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            events.append('closed')
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    with no_leaked_tasks():
+        owned = await _Owned[None].enter(Stepping(), ctx)
+        if timing == 'queued':
+            first = asyncio.create_task(owned.for_run_step(ctx))
+            await in_step.wait()
+            second = asyncio.create_task(owned.for_run_step(ctx))
+            # Let `second` enqueue its request before cancelling it while `first` is still active.
+            await asyncio.sleep(0)  # real-wait: one loop turn, so `second` enters `for_run_step`
+            second.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await second
+            release.set()
+            await first
+            assert events == ['step-start', 'step-done']
+        elif timing == 'active':
+            with CancelScope() as scope:
+
+                async def cancel_once_running() -> None:
+                    await in_step.wait()
+                    scope.cancel()
+
+                canceller = asyncio.create_task(cancel_once_running())
+                try:
+                    await owned.for_run_step(ctx)
+                finally:
+                    await canceller
+            assert scope.cancelled_caught
+            assert events == ['step-start', 'step-cancelled']
+        else:
+            caller = asyncio.current_task()
+            assert caller is not None
+            with pytest.raises(asyncio.CancelledError):
+                await owned.for_run_step(ctx)
+            caller.uncancel()
+            assert events == ['step-start']
+        await owned.close()
+    assert events[-1] == 'closed'
+
+
+async def test_an_externally_cancelled_owner_ends_during_a_step() -> None:
+    """Unit test: external owner cancellation or stepping a closed owner can't be triggered by a recorded request sequence, so this drives `_Owned` directly rather than through VCR."""
+    events: list[str] = []
+    in_step = asyncio.Event()
+
+    class Stepping(FunctionToolset[None]):
+        async def for_run_step(self, ctx: RunContext[None]) -> AbstractToolset[None]:
+            events.append('step-start')
+            in_step.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                events.append('step-cancelled')
+                raise
+            return self  # pragma: no cover
+
+        async def __aexit__(self, *args: Any) -> None:
+            events.append('closed')
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    with no_leaked_tasks():
+        owned = await _Owned[None].enter(Stepping(), ctx)
+        stepper = asyncio.create_task(owned.for_run_step(ctx))
+        await in_step.wait()
+        # Simulate external shutdown cancelling the owner task directly (not via `for_run_step`).
+        owned._task.cancel()  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(RuntimeError, match='plugin toolset owner ended') as exc_info:
+            await stepper
+        assert isinstance(exc_info.value.__cause__, asyncio.CancelledError)
+        assert owned._task.done()  # pyright: ignore[reportPrivateUsage]
+        assert events == ['step-start', 'step-cancelled', 'closed']
+        await owned.close()
+
+        closed = await _Owned[None].enter(FunctionToolset[None](), ctx)
+        await closed.close()
+        with pytest.raises(RuntimeError, match='plugin toolset owner ended') as closed_exc:
+            await closed.for_run_step(ctx)
+        assert closed_exc.value.__cause__ is None
 
 
 async def test_a_toolset_started_by_a_load_is_exited_when_the_run_ends_before_its_next_step(

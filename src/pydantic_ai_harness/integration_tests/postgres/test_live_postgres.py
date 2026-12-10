@@ -792,11 +792,17 @@ async def test_step_persistence_a_role_without_create_uses_existing_tables() -> 
     """A role granted only reads and writes on the tables can register runs and save snapshots."""
     async with live_tables() as (pool, prefix):
         await PostgresStepStore(pool, table=prefix, media_store=None).register_run(RunRecord(run_id='by-owner'))
-        suffixes = ('runs', 'events', 'snapshots', 'messages', 'snapshot_keys', 'tool_effects')
+        suffixes = ('runs', 'events', 'snapshots', 'messages', 'instructions', 'snapshot_keys', 'tool_effects')
         async with _writer_pool(pool, prefix, *(f'{prefix}_{suffix}' for suffix in suffixes)) as writer_pool:
             store = PostgresStepStore(writer_pool, table=prefix, media_store=None)
             await store.register_run(RunRecord(run_id='by-writer'))
-            await store.save_snapshot(ContinuableSnapshot(run_id='by-writer', step_index=0, messages=_user_messages()))
+            long_instructions = 'Long instructions. ' * 100
+            messages: list[ModelMessage] = [
+                ModelRequest(parts=[UserPromptPart(content='q')], instructions=long_instructions)
+            ]
+            await store.save_snapshot(ContinuableSnapshot(run_id='by-writer', step_index=0, messages=messages))
+            latest = await store.latest_snapshot(run_id='by-writer')
+            assert latest is not None and latest.messages == messages
             assert {run.run_id for run in await store.list_runs()} == {'by-owner', 'by-writer'}
 
 

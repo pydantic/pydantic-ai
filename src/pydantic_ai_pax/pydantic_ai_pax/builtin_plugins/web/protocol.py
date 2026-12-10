@@ -149,7 +149,8 @@ class ApprovalInfo:
     """A tool call `/permissions` holds until the user approves it, which the browser shows as an approval card."""
 
     tool: str
-    action: PermissionAction | Literal['tool']
+    action: PermissionAction | Literal['tool'] | str
+    """Known actions are `'command'`, `'write'`, and `'tool'`; open on the wire so older clients degrade cleanly."""
     subject: str
     """The command, the path the call writes, or the tool call and its arguments."""
     reason: str

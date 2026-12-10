@@ -491,7 +491,7 @@ When a capability needs machinery of that weight:
 - Keep its runtime dependency behind the capability's own extra, so importing the
   root package never pulls it in (see "Capability Submodules And Exports").
 - Scope its expensive CI job to the capability. The `detect` step of the
-  `harness-integration-changes` job runs `git diff` over each heavy job's paths,
+  `harness-integration-changes` job runs `git diff-tree` over each heavy job's paths,
   between the commit a change was built on and the commit CI runs (for a PR, its
   merge commit's first parent and the merge commit), and the heavy job runs only
   when a PR, merge group or branch push touched them. Run the heavy job
