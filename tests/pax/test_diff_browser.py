@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Iterator, Sequence
+import threading
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
@@ -42,6 +43,7 @@ from pydantic_ai_pax.runtime.diff_review import (
 )
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus.diff_browser import (
+    _MAX_CACHE_ENTRIES,  # pyright: ignore[reportPrivateUsage]
     CloseReview,
     DiffBrowser,
     OpenInEditor,
@@ -1389,8 +1391,8 @@ async def test_open_diff_browser_and_session_runtime_integration(
         await shell.close('exit')
 
 
-def test_long_diff_lines_wrap_in_diff_pane(tmp_path: Path) -> None:
-    """Long diff lines wrap inside the diff pane so changes past the visible width can be read without Ctrl+E."""
+def test_long_diff_lines_wrap_in_diff_pane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Long diff lines wrap lazily at draw time, keep the cursor visible, preserve position on resize, and bound caches."""
     tail_old = 'OLD_TAIL_MARKER'
     tail_new = 'NEW_TAIL_MARKER'
     pad = 'x' * 90
@@ -1405,17 +1407,52 @@ def test_long_diff_lines_wrap_in_diff_pane(tmp_path: Path) -> None:
         since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
     )
     browser, _ = make_browser(tmp_path, bundle=bundle)
+    # Construction never eagerly lexes or wraps any diff rows.
+    assert len(browser._render_cache) == 0 and len(browser._wrap_cache) == 0  # pyright: ignore[reportPrivateUsage]
+
     frame = browser.frame(width=80, height=24)
     text = plain_frame(frame)
     assert tail_old in text
     assert tail_new in text
     assert all(visible_length(line) <= 79 for line in frame)
-    # Moving onto a wrapped continuation row and widening the terminal restores the cursor onto the unwrapped row.
+
+    # Move onto the removed long line (row 2), attach a note so resize rebuilds rows, and verify cursor stays pinned.
     browser.handle_key(Key.DOWN)
     browser.handle_key(Key.DOWN)
-    browser.handle_key(Key.DOWN)
+    assert browser.diff_cursor == 2
+    browser.handle_key('ctrl-n')
+    for ch in 'check wrap':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ENTER)
     wider = browser.frame(width=200, height=24)
-    assert tail_old in plain_frame(wider) and tail_new in plain_frame(wider)
+    assert browser.diff_cursor == 2
+    old_rows = [line for line in plain_frame(wider).splitlines() if tail_old in line]
+    assert len(old_rows) == 1 and '❯' in old_rows[0]
+    assert tail_new in plain_frame(wider)
+
+    # When wrapped lines above the cursor exceed viewport height, draw-time scrolling advances `diff_scroll` so the cursor stays visible.
+    tall_lines = '\n'.join(f'+{"y" * 120}_{i}' for i in range(25))
+    tall_diff, _ = parse_unified_diff(f'--- /dev/null\n+++ b/tall.py\n@@ -0,0 +1,25 @@\n{tall_lines}\n')
+    tall_file = ReviewedFile(path='tall.py', status='A', added=25, removed=0, lines=tall_diff)
+    tall_bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(scope='all', files=(tall_file,), base='main'),
+        uncommitted=DiffSnapshot(scope='uncommitted', files=(tall_file,), base='HEAD'),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+    )
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser._MAX_CACHE_ENTRIES', 2)
+    tall_browser, _ = make_browser(tmp_path, bundle=tall_bundle)
+    assert len(tall_browser._render_cache) == 0  # pyright: ignore[reportPrivateUsage]
+    # Advance to row 5 (4th added line) in a short 10-row terminal: wrapped rows above push `diff_scroll` forward.
+    for _ in range(5):
+        tall_browser.handle_key(Key.DOWN)
+    short_frame = tall_browser.frame(width=60, height=10)
+    assert tall_browser.diff_scroll > 0
+    assert '❯' in plain_frame(short_frame)
+    # Rendering touches only visible entries and LRU eviction bounds both caches.
+    assert len(tall_browser._render_cache) == 2  # pyright: ignore[reportPrivateUsage]
+    assert len(tall_browser._wrap_cache) == 2  # pyright: ignore[reportPrivateUsage]
+    assert _MAX_CACHE_ENTRIES == 512
 
 
 def test_bracketed_paste_inserts_in_inputs_and_drops_in_browse(tmp_path: Path) -> None:
@@ -1554,9 +1591,16 @@ async def test_open_diff_browser_detaches_question_input_around_editor(
     (repo / 'app.py').write_text('x = 2\n')
 
     events: list[str] = []
+    loop_thread = threading.current_thread()
+    init_threads: list[threading.Thread] = []
+    real_init = DiffBrowser.__init__
+
+    def track_init(self: DiffBrowser, *args: object, **kwargs: object) -> None:
+        init_threads.append(threading.current_thread())
+        real_init(self, *args, **kwargs)
 
     @contextmanager
-    def fake_question_input() -> Iterator[object]:
+    def fake_question_input() -> Generator[object]:
         events.append('attach')
         try:
             yield lambda: 'q'
@@ -1572,9 +1616,11 @@ async def test_open_diff_browser_detaches_question_input_around_editor(
         events.append(f'edit:{request.path.name}')
 
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser.question_input', fake_question_input)
+    monkeypatch.setattr(DiffBrowser, '__init__', track_init)
     monkeypatch.setattr(DiffBrowser, 'run_once', fake_run_once)
     monkeypatch.setattr(DiffBrowser, 'launch_editor', fake_launch)
 
     notes = await open_diff_browser(repo, conversation_id='ed-1', persistent=lambda: True, memory_checkpoints={})
     assert notes == ()
     assert events == ['attach', 'detach', 'edit:app.py', 'attach', 'detach']
+    assert len(init_threads) == 1 and init_threads[0] is not loop_thread
