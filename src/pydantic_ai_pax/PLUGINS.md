@@ -1701,6 +1701,49 @@ for the next turn. A declaration under the same name changes them too:
 /plugins add compaction pydantic_ai_pax.builtin_plugins.compaction '{"threshold": 0.7, "context_window": 200000}'
 ```
 
+#### Custom tool guardrails
+
+To apply a custom Python policy to Pax's stock `Coder` agent alongside
+[`/permissions`](docs/reference.md#permissions), return a harness
+`ToolGuardrail` from a small plugin module and target the stock shell tool name
+`shell` (not `run_command` or `run_shell`):
+
+```python
+from collections.abc import Sequence
+
+from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai_harness.guardrails import GuardrailResult, ToolCallInfo, ToolGuardrail
+
+from pydantic_ai_pax.plugins import Plugin
+
+
+def block_prod_kubectl(call: ToolCallInfo) -> GuardrailResult:
+    # Illustrative check only; parse flags/context properly for real enforcement.
+    command = str(call.args.get('command', ''))
+    if 'kubectl' in command and 'prod' in command:
+        return GuardrailResult.block('Production kubectl commands are blocked by shell_gate.')
+    return GuardrailResult.allow()
+
+
+class ShellGate(Plugin):
+    def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        return (ToolGuardrail(guard=block_prod_kubectl, tools=['shell']),)
+```
+
+Register an importable module with `/plugins add` (or drop the file into
+`~/.config/pydantic-ai-pax/plugins/`):
+
+```text
+/plugins add shell_gate my_package.shell_gate:ShellGate
+```
+
+Loaded plugin capabilities bind onto the stock agent on the next prompt,
+including `self` delegations, and `ToolGuardrail` still runs even after a
+`/permissions` prompt is approved. When your policy is already an external CLI
+program, use a [`before_tool` hook](#lifecycle-hooks-commands-from-settings) in
+settings instead of wrapping a subprocess in Python: exit code `2` blocks the
+call and sends stderr back to the model.
+
 ### `ask_user`: questions answered from the terminal
 
 The second built-in, `ask_user` (`pydantic_ai_pax.builtin_plugins.ask_user_menu`), gives
@@ -2343,7 +2386,7 @@ and the products checklist open as dialogs in the page.
 | Read-only tools | `read_only` | `true` | keep only the tools Google marks as read-only |
 | Server instructions | `include_instructions` | `true` | pass the Google servers' own instructions to the agent |
 
-Pax runs tools without asking first, so `read_only` defaults to `true`. Set it to
+Pax runs MCP tools without asking first, so `read_only` defaults to `true`. Set it to
 `false` to also get the tools that send, change, and delete.
 
 **The token.** It lives in the [saved API keys](#saved-api-keys) store, never in
