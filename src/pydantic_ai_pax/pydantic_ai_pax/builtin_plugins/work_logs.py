@@ -48,11 +48,13 @@ class SessionWorkLogStore:
         return self._store(log_id).locate(log_id)
 
     async def inherit(self, conversation_id: str, messages: Sequence[ModelMessage]) -> None:
-        """Start a fork's empty log with the entries its source logged in the runs the fork's history kept.
+        """Start a fork's empty log with the entries its source logged up to the fork.
 
         A fork keeps its source's messages, the reset notices that point the model at the log among them, under a
-        new conversation ID, so the newest message another conversation wrote names the source. Runs the source made
-        after the fork are not the fork's, so their entries are left out.
+        new conversation ID, so the newest message another conversation wrote names the source. The fork ends with
+        the last of the source's entries whose run is still in its history. Earlier entries are copied whether or not
+        their run is: a reset keeps the user's later prompts in one message stamped with the newest of their runs.
+        Runs the source made after the fork are not the fork's, so their entries are left out.
         """
         if conversation_id in self._checked:
             return
@@ -62,8 +64,10 @@ class SessionWorkLogStore:
         if source is None or await self.read(conversation_id, stop=2):
             return
         runs = {message.run_id for message in messages}
-        for entry in await self.files.read(source) or await self._task_logs.read(source):
-            if entry['run_id'] in runs:
+        entries = await self.files.read(source) or await self._task_logs.read(source)
+        end = max((entry['seq'] for entry in entries if entry['run_id'] in runs), default=0)
+        for entry in entries:
+            if entry['seq'] <= end:
                 await self.append(conversation_id, _RECORD.validate_python(entry))
 
     def discard(self, log_id: str) -> None:

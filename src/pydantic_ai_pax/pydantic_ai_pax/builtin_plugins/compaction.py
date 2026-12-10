@@ -63,6 +63,7 @@ from pydantic_ai_pax.plugins import (
     Plugin,
     PluginHost,
     SessionEnd,
+    TaskProgress,
     TurnEnd,
 )
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
@@ -612,6 +613,11 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             self._work_logs.forget(event.conversation_id)
         if self._logs is not None:
             self._logs.discard(event.conversation_id)
+
+    async def on_task_progress(self, event: TaskProgress) -> None:
+        """Forget a finished task's work log once no resume can read it, as for `Explore` and `Plan`."""
+        if self._logs is not None and event.task.status == 'finished' and not event.task.resumable:
+            self._logs.discard(event.task.id)
 
     async def on_turn_end(self, event: TurnEnd) -> None:
         await self._discard_left_behind()

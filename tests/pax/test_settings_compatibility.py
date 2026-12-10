@@ -1470,7 +1470,7 @@ async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
             'INSERT INTO plugins VALUES (?, ?)',
             (
                 'compaction',
-                '{"id": "compaction", "factory": "pydantic_ai_pax.builtin_plugins.compaction", "enabled": true, '
+                '{"id": "compaction", "factory": "pydantic_clai2.builtin_plugins.compaction", "enabled": true, '
                 '"settings": {}}',
             ),
         )
@@ -1497,6 +1497,7 @@ async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
         {'strategy': frozenset({'compaction-reset'})} if chosen == 'reset' else {}
     )
     await this_build.close('exit')
+    saved = store.plugins()
 
     monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-reset'})
     older_build = build()
@@ -1508,6 +1509,7 @@ async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
     assert entry.ignored == (
         'compaction: ignored saved strategy (needs compaction-reset); using defaults.' if chosen == 'reset' else None
     )
+    assert store.plugins() == saved
     await older_build.close('exit')
 
 
