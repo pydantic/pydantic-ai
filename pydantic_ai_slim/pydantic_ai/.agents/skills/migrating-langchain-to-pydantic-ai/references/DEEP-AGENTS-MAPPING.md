@@ -1,6 +1,6 @@
 # Deep Agents Mapping
 
-Use this reference when the slice calls `create_deep_agent`, or a vendored equivalent, or depends on Deep Agents middleware, backends, profiles, skills, memory, subagents, permissions, sandboxes, or hosts. Deep Agents is an opinionated harness over the LangChain agent loop and the LangGraph runtime; Pydantic AI Harness is the matching capability library over the Pydantic AI agent loop. Map behavior to behavior, then confirm every candidate against the locked source and target versions. Rows that concern the plain agent loop, tools, structured output, state, or streaming are in [Concept Mapping](CONCEPT-MAPPING.md); this file covers what the harness adds on top.
+Use this reference when the slice calls `create_deep_agent`, or a vendored equivalent, or depends on Deep Agents middleware, backends, profiles, skills, memory, subagents, permissions, sandboxes, or hosts. Deep Agents is an opinionated harness over the LangChain agent loop and the LangGraph runtime; Pydantic AI Harness is the matching capability SDK over the Pydantic AI agent loop. Map behavior to behavior, then confirm every candidate against the locked source and target versions. Rows that concern the plain agent loop, tools, structured output, state, or streaming are in [Concept Mapping](CONCEPT-MAPPING.md); this file covers what the harness adds on top.
 
 ## Contents
 
