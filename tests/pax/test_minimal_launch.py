@@ -28,6 +28,7 @@ from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, MINIMAL_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin
+from pydantic_ai_pax.plugins.loader import plugin_tool_names
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -96,13 +97,13 @@ class _FunctionTools(Plugin):
 
 def test_tool_names_are_the_function_tools_known_before_a_run() -> None:
     host: PluginHost[None] = PluginHost(name='tools', console=Console(file=io.StringIO()), settings={})
-    assert load_plugin(_FunctionTools, host).tool_names() == ['port_scan', 'whois']
+    assert plugin_tool_names(load_plugin(_FunctionTools, host)) == ['port_scan', 'whois']
 
 
 def test_tool_names_are_unknown_when_a_function_builds_tools_per_run() -> None:
     # Listing the known ones would look like the full list, without the ones built per run.
     host: PluginHost[None] = PluginHost(name='mixed', console=Console(file=io.StringIO()), settings={})
-    assert load_plugin(_Mixed, host).tool_names() is None
+    assert plugin_tool_names(load_plugin(_Mixed, host)) is None
 
 
 @pytest.mark.parametrize(
@@ -124,7 +125,7 @@ def test_tool_names_are_unknown_when_a_capability_cannot_tell_them_before_a_run(
             return [unknown, Capability(tools=[port_scan])]
 
     host: PluginHost[None] = PluginHost(name='unknown', console=Console(file=io.StringIO()), settings={})
-    assert load_plugin(_Unknown, host).tool_names() is None
+    assert plugin_tool_names(load_plugin(_Unknown, host)) is None
 
 
 class TestOwnPlugins:

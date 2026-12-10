@@ -123,7 +123,7 @@ The SDK expects a response to take up to an hour per 128,000 tokens, and require
 _LEGACY_DEFAULT_MAX_TOKENS = 4096
 """The default `max_tokens` for models that reject input plus `max_tokens` beyond the context window."""
 
-_MIN_TOKENS_AFTER_THINKING_BUDGET = 4096
+MIN_TOKENS_AFTER_THINKING_BUDGET = 4096
 """The room the default `max_tokens` leaves beyond an extended thinking `budget_tokens`."""
 
 
@@ -221,7 +221,7 @@ def default_max_tokens(thinking: dict[str, object] | Omit, profile: AnthropicMod
         default = profile.get('anthropic_max_output_tokens') or _DEFAULT_MAX_TOKENS
     wire_thinking: dict[str, object] = {} if isinstance(thinking, Omit) else thinking
     budget = wire_thinking.get('budget_tokens') if wire_thinking.get('type') == 'enabled' else None
-    return max(default, (budget if isinstance(budget, int) else 0) + _MIN_TOKENS_AFTER_THINKING_BUDGET)
+    return max(default, (budget if isinstance(budget, int) else 0) + MIN_TOKENS_AFTER_THINKING_BUDGET)
 
 
 def resolve_anthropic_service_tier(
