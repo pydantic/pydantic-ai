@@ -195,9 +195,9 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
         )
 
     async def _replay_stable_token(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        # Only a `DurableWorkspace` asks, and it exists only inside a flow.
         context = FlowRunContext.get()
-        if context is None:
-            return None
+        assert context is not None
         # A cached task keyed by the run's ID and the flow run, like the run start time, so a flow retry hands
         # its `ensure` the token the first attempt drew, and another flow run with the same `run_id` draws its own.
         # The counter assumes runs in one flow that reuse an ID reach `ensure` in the same order on retry.

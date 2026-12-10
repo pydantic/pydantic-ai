@@ -450,7 +450,7 @@ workspace calls it makes are still recorded as activities, steps or tasks.
 - If a worker dies after creating a sandbox but before that is recorded, the retry on Temporal, DBOS or
   Prefect finds that sandbox when its backend names what it creates, as `ModalSandbox` and `DaytonaSandbox`
   do. On the other engines, and for a Temporal or DBOS run that started on an earlier release, the retry can
-  create a second one ([#16942](https://github.com/pydantic/pydantic-ai/issues/16942)). Delete the first with
+  create a second one ([#16980](https://github.com/pydantic/pydantic-ai/issues/16980)). Delete the first with
   the provider's tools.
 - Without an explicit `run_id`, a durable run takes its ID from the Temporal run ID, DBOS workflow ID or
   Prefect flow run ID, so workspace state such as a sticky `cd` or a background job survives a worker
