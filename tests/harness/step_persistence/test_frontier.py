@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -169,22 +169,23 @@ async def test_frontier_saves_each_history_once(backend: str, tmp_path: Path) ->
     assert snapshots[-1].messages == result.all_messages()
 
 
+def _redact_tool_returns(messages: list[ModelMessage]) -> list[ModelMessage]:
+    rewritten: list[ModelMessage] = []
+    for message in messages:
+        if isinstance(message, ModelRequest):
+            parts = [
+                replace(part, content='[redacted]') if isinstance(part, ToolReturnPart) else part
+                for part in message.parts
+            ]
+            rewritten.append(replace(message, parts=parts))
+        else:
+            rewritten.append(message)
+    return rewritten
+
+
 async def test_frontier_saves_when_process_history_rewrites_tool_return() -> None:
     store = InMemoryStepStore()
     in_flight_returns: list[object] = []
-
-    def redact(messages: list[ModelMessage]) -> list[ModelMessage]:
-        rewritten: list[ModelMessage] = []
-        for message in messages:
-            if isinstance(message, ModelRequest):
-                parts = [
-                    replace(part, content='[redacted]') if isinstance(part, ToolReturnPart) else part
-                    for part in message.parts
-                ]
-                rewritten.append(replace(message, parts=parts))
-            else:
-                rewritten.append(message)
-        return rewritten
 
     async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if not any(isinstance(m, ModelResponse) for m in messages):
@@ -199,7 +200,7 @@ async def test_frontier_saves_when_process_history_rewrites_tool_return() -> Non
 
     agent = Agent(
         FunctionModel(model),
-        capabilities=[ProcessHistory(redact), StepPersistence(store=store, capture_frontier=True)],
+        capabilities=[ProcessHistory(_redact_tool_returns), StepPersistence(store=store, capture_frontier=True)],
     )
 
     @agent.tool_plain
@@ -237,10 +238,15 @@ async def test_on_run_error_skips_identical_snapshot() -> None:
         FunctionModel(stream_function=fail_stream),
         capabilities=[StepPersistence(store=store, capture_frontier=True), hooks],
     )
+    frontier_buffer: Sequence[object] = ()
     with pytest.raises(RuntimeError, match='provider failed'):
-        await agent.run('prompt', run_id='err-frontier')
+        async with agent.iter('prompt', run_id='err-frontier') as frontier_run:
+            frontier_buffer = frontier_run.ctx.state.event_stream_buffer
+            async for _ in frontier_run:
+                pass
     assert len(await store.list_snapshots(run_id='err-frontier', include_interrupted=True)) == 1
     assert len(notices) == 1
+    assert not any(isinstance(e, SnapshotSavedEvent) for e in frontier_buffer)
     assert any(e.kind == 'run_failed' for e in await store.list_events(run_id='err-frontier'))
 
     # With capture_frontier=False, an error after a settled save with unchanged history must not repeat it either.
@@ -259,7 +265,46 @@ async def test_on_run_error_skips_identical_snapshot() -> None:
         TestModel(custom_output_text='ok'),
         capabilities=[fail_hooks, StepPersistence(store=store)],
     )
+    default_buffer: Sequence[object] = ()
     with pytest.raises(RuntimeError, match='post-boundary failed'):
-        await agent_default.run('prompt', run_id='err-default')
+        async with agent_default.iter('prompt', run_id='err-default') as default_run:
+            default_buffer = default_run.ctx.state.event_stream_buffer
+            async for _ in default_run:
+                pass
     assert len(await store.list_snapshots(run_id='err-default', include_interrupted=True)) == 1
+    assert sum(isinstance(e, SnapshotSavedEvent) for e in default_buffer) == 1
     assert any(e.kind == 'run_failed' for e in await store.list_events(run_id='err-default'))
+
+
+async def test_on_run_error_saves_changed_history() -> None:
+    store = InMemoryStepStore()
+
+    async def fail_on_second(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(m, ModelResponse) for m in messages):
+            return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='fetch-1')])
+        raise RuntimeError('second request failed')
+
+    agent = Agent(
+        FunctionModel(fail_on_second),
+        capabilities=[ProcessHistory(_redact_tool_returns), StepPersistence(store=store)],
+    )
+
+    @agent.tool_plain
+    def fetch() -> str:
+        return 'raw-secret'
+
+    event_buffer: Sequence[object] = ()
+    with pytest.raises(RuntimeError, match='second request failed'):
+        async with agent.iter('go', run_id='err-changed') as run:
+            event_buffer = run.ctx.state.event_stream_buffer
+            async for _ in run:
+                pass
+    snapshots = await store.list_snapshots(run_id='err-changed', include_interrupted=True)
+    assert len(snapshots) == 2
+    assert sum(isinstance(e, SnapshotSavedEvent) for e in event_buffer) == 2
+    last_request = snapshots[-1].messages[-1]
+    assert isinstance(last_request, ModelRequest)
+    last_part = last_request.parts[-1]
+    assert isinstance(last_part, ToolReturnPart)
+    assert last_part.content == '[redacted]'
+    assert any(e.kind == 'run_failed' for e in await store.list_events(run_id='err-changed'))
