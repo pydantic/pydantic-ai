@@ -87,21 +87,15 @@ def _enqueue_while_open(
 def _active_tool_guardrails(ctx: RunContext[object]) -> list[ToolGuardrail[object]]:
     """Active `ToolGuardrail` leaves with a `result_guard`, in `after_tool_execute` order."""
     active = ctx.active_capability_ids
-    leaves: list[AbstractCapability[object]] = []
-    for cap_id, capability in ctx.capabilities.items():
-        if cap_id in active:
-            capability.apply(leaves.append)
     guards: list[ToolGuardrail[object]] = []
-    seen: set[int] = set()
-    for leaf in reversed(leaves):
-        if leaf.id is not None and leaf.id not in active:
+    for cap_id, capability in reversed(ctx.capabilities.items()):
+        if cap_id not in active:
             continue
-        inner = leaf
-        while isinstance(inner, WrapperCapability):
-            inner = inner.wrapped
-        if isinstance(inner, ToolGuardrail) and inner.result_guard is not None and id(inner) not in seen:
-            seen.add(id(inner))
-            guards.append(inner)
+        # `apply()` registers a single-leaf wrapper (e.g. `PluginGuard`, `prefix_tools()`) in the leaf's place.
+        while isinstance(capability, WrapperCapability):
+            capability = capability.wrapped
+        if isinstance(capability, ToolGuardrail) and capability.result_guard is not None:
+            guards.append(capability)
     return guards
 
 

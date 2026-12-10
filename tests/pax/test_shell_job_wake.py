@@ -7,6 +7,7 @@ import os
 import shlex
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import suppress
 from io import StringIO
 from pathlib import Path
 from typing import Literal
@@ -80,12 +81,9 @@ async def _wait_until_waiting(watcher: ShellJobWatcher, conversation_id: str) ->
         await anyio.sleep(0.01)
 
 
-def _release_fifo(path: Path) -> None:  # pragma: lax no cover
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
-    except OSError:
-        return
-    os.close(fd)
+def _release_fifo(path: Path) -> None:
+    with suppress(OSError):
+        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
 
 
 async def _open_gate(path: Path) -> None:

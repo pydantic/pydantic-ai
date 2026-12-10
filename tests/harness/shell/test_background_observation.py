@@ -6,6 +6,7 @@ import os
 import shlex
 import sys
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -48,12 +49,9 @@ class _RecordingObserver:
         self.stopped.append((job_id, conversation_id))
 
 
-def _release_fifo(path: Path) -> None:  # pragma: lax no cover
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
-    except OSError:
-        return
-    os.close(fd)
+def _release_fifo(path: Path) -> None:
+    with suppress(OSError):
+        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
 
 
 async def _open_gate(path: Path) -> None:
