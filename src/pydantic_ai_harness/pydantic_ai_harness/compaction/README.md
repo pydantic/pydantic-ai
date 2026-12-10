@@ -67,13 +67,16 @@ them so they apply to the compacted request.
 `ClampOversizedMessages`, `SlidingWindowCompaction`, `ClearToolResults`, and `DeduplicateFileReads`
 edit the history in the `process_history` hook, which runs once per request step right before the
 capability's own `before_model_request`. What they return is both what the model is sent and what the
-run keeps, so `all_messages()`, durable replay and conversation stores see the history the model
-saw. Because a `process_history` hook gets the request as the capabilities ahead of it left it,
-a request-only injector listed *before* one of these four, such as `SystemReminders`, has its message
-written to the history too, on every request, whether or not the strategy triggered. An injector that
-adds its message on each request leaves one more copy in the history per request until a trigger trims
-it, which also moves the prompt-cache prefix each step: list injectors after them. Two things differ from running in `before_model_request`: a `max_fraction` window resolves
-against the run's model, not a model a capability swapped in for the request, and a token trigger
+run keeps, so `all_messages()` and durable replay see the history the model saw. Compaction is not
+redaction: a `ConversationStore` saves `result.conversation`, which can still hold output that
+compaction trimmed from the history before the run ended, so don't rely on compaction to delete
+sensitive tool output from stored transcripts. Because a `process_history` hook gets the request as
+the capabilities ahead of it left it, a request-only injector listed *before* one of these four, such
+as `SystemReminders`, has its message written to the history too, on every request, whether or not
+the strategy triggered. An injector that adds its message on each request leaves one more copy in the
+history per request until a trigger trims it, which also moves the prompt-cache prefix each step: list
+injectors after them. Two things differ from running in `before_model_request`: a `max_fraction`
+window resolves against the run's model, not a model a capability swapped in for the request, and a token trigger
 doesn't count tool definitions a capability revealed for the request about to go out (the provider's
 usage counts them from the next request on).
 
