@@ -574,7 +574,7 @@ diagnostic on stderr.
 
 A folder counts as trusted when you saved that decision (see `/trust`), or when you answer
 **Yes** at the question Pax asks the first time you start it there. The question names the
-variables the `.env` sets (names only, never values), and the `.env` loads right after your Yes. A headless run (`pax -p`) or `pax --web` has nobody to ask, so it loads the
+variables the `.env` sets (names only, never values, and none from a `.env` that is a link), and the `.env` loads right after your Yes. A headless run (`pax -p`) or `pax --web` has nobody to ask, so it loads the
 `.env` only for a folder already saved as trusted. For any other folder Pax skips the `.env`
 and prints a one-line notice saying how to trust the folder. A value that only the `.env` sets,
 such as `CLAI_MODEL`, applies from the next start after you first trust the folder.

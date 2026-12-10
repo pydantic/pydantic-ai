@@ -423,6 +423,19 @@ def test_the_warning_stays_when_the_names_cannot_be_read_reliably(
     )
 
 
+def test_the_preview_does_not_follow_a_linked_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A link can point at any file you can read, so the preview, shown before you answer, names nothing from it."""
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.write_text('standalone-secret-token\n')
+    checkout = tmp_path / 'checkout'
+    (checkout / '.git').mkdir(parents=True)
+    (checkout / '.env').symlink_to(elsewhere)
+    monkeypatch.chdir(checkout)
+    assert pending_variables() == (
+        "Answering Yes loads the folder's `.env` into this session. Which variables it sets could not be read reliably."
+    )
+
+
 def test_a_file_of_many_short_lines_is_read_to_a_line_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr('pydantic_ai_pax.dotenv_loading.PREVIEW_LINES', 2)
     (tmp_path / '.git').mkdir()

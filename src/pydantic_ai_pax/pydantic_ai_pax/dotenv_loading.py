@@ -137,8 +137,11 @@ def _preview_names(path: str) -> tuple[list[str], bool]:
 
     Only names are read, never values: the lines a quoted multi-line value runs over are skipped, so what a value
     holds is not listed as a name. The list is incomplete when the file goes on past those limits, or when a quoted
-    value never closes, since then the names after it are unsure.
+    value never closes, since then the names after it are unsure. A `.env` that is a link is not read at all, as it can
+    point at any file you can read, and this runs before you answer: its names are unsure too.
     """
+    if os.path.islink(path):
+        return [], True
     with open(path, 'rb') as file:
         data = file.read(PREVIEW_BYTES + 1)
     truncated = len(data) > PREVIEW_BYTES
