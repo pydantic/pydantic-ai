@@ -30,12 +30,12 @@ from .._retry_after import (
 )
 from ._context import current_async_task_context
 
-# A tool-call checkpoint holds the raw return value; a `ToolReturn`, a result carrying `side_effects`, or one holding
-# file items, whose record of them a raw value has no room for, has no raw form, so it goes under this key.
+# A tool-call checkpoint holds the raw return value. A `ToolReturn`, a result carrying `side_effects`, or a result
+# holding file items (whose record a raw value can't carry) has no raw form, so it goes under this key.
 _ENVELOPE_KEY = '__pydantic_ai_harness_absurd_tool_result__'
 _RAW_RESULT_KINDS = frozenset({'tool_return', 'tool_content_result'})
-# The record of the file items a tool result's content held, which loading it needs to tell them from data shaped like
-# them. A raw checkpoint has none, so it loads with an empty one: file-shaped data in it stays data.
+# The record of the file items in a tool result, which tells them apart from data shaped like them when it loads.
+# A raw checkpoint holds no file items, so it loads with an empty record and file-shaped data in it stays data.
 _FILE_DIGESTS_KEY = 'content_file_digests'
 # Control flow (`ModelRetry`, `CallDeferred`, ...) is checkpointed whole, under a key of its own, so a replay serves
 # the recorded outcome instead of running the call, and its I/O, again. A tool's own return value shaped like this is
@@ -72,7 +72,7 @@ def _is_control_flow(stored: object) -> TypeGuard[dict[str, object]]:
 
 
 def _to_checkpoint(payload: dict[str, object]) -> object:
-    """Reduce an encoded `CallToolResult` to the stored checkpoint: the raw return value, or control flow whole."""
+    """Reduce an encoded `CallToolResult` to its checkpoint: the raw return value, or the result under a reserved key."""
     if payload['kind'] in _CONTROL_FLOW_KINDS:
         return {_CONTROL_FLOW_KEY: payload}
     result = payload['result']

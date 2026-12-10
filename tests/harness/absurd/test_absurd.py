@@ -31,7 +31,7 @@ from fastmcp import FastMCP
 from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent, ToolReturn
+from pydantic_ai import Agent, ImageUrl, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
@@ -71,6 +71,10 @@ from ._task import checkpoints, reenter_running_task, running_task_context, wake
 @dataclass(kw_only=True)
 class _ToolProgress(CustomEvent, name='absurd_test_tool_progress'):
     label: str
+
+
+_FILE_SHAPED = {'kind': 'image-url', 'url': 'https://example.com/chart.png', 'media_type': 'image/png'}
+"""Tool output that is data shaped like a serialized `ImageUrl`, not a file item."""
 
 
 def _make_model(counter: dict[str, int] | None = None, text: str = 'ok') -> FunctionModel:
@@ -849,6 +853,122 @@ class TestToolResults:
 
         assert first == replayed == ['event:tool', 'enqueued:note from the tool', 'message:note from the tool']
         assert calls['calls'] == 1
+
+    async def test_file_items_and_file_shaped_data_round_trip_through_replay(self, absurd: AsyncAbsurd) -> None:
+        calls = {'calls': 0}
+        toolset = FunctionToolset(id='tools')
+
+        @toolset.tool_plain
+        def lookup() -> list[object]:
+            calls['calls'] += 1
+            return [ImageUrl('https://example.com/cat.png'), dict(_FILE_SHAPED)]
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('lookup')),
+            name='files',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        def returned(messages: list[ModelMessage]) -> list[Any]:
+            return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+
+        async with running_task_context(absurd) as ctx:
+            first = await agent.run('go')
+        [content] = returned(first.all_messages())
+        assert content == [ImageUrl('https://example.com/cat.png'), _FILE_SHAPED]
+        assert [type(item) for item in content] == [ImageUrl, dict]
+        # The record of the file items goes with the result, so it is stored under the reserved key.
+        stored = await checkpoints(absurd, ctx.task_id)
+        assert stored['files__function_toolset__tools.call_tool:lookup'] == snapshot(
+            {
+                '__pydantic_ai_harness_absurd_tool_result__': {
+                    'result': [
+                        {
+                            'url': 'https://example.com/cat.png',
+                            'force_download': False,
+                            'vendor_metadata': None,
+                            'kind': 'image-url',
+                            'media_type': 'image/png',
+                            'identifier': '750ff4',
+                        },
+                        {'kind': 'image-url', 'url': 'https://example.com/chart.png', 'media_type': 'image/png'},
+                    ],
+                    'kind': 'tool_return',
+                    'content_file_digests': ['099f7312342c54fb6b8188c9bd203d651565113cbca9327543667cfb6f7f5672'],
+                }
+            }
+        )
+        async with reenter_running_task(absurd, ctx.task_id):
+            second = await agent.run('go')
+
+        [replayed] = returned(second.all_messages())
+        assert replayed == content
+        assert [type(item) for item in replayed] == [ImageUrl, dict]
+        assert calls['calls'] == 1
+
+    async def test_file_item_in_dict_with_tool_return_kind_round_trips_through_replay(
+        self, absurd: AsyncAbsurd
+    ) -> None:
+        calls = {'calls': 0}
+        toolset = FunctionToolset(id='tools')
+
+        @toolset.tool_plain
+        def lookup() -> dict[str, object]:
+            calls['calls'] += 1
+            return {'kind': 'tool-return', 'rows': [ImageUrl('https://example.com/cat.png')]}
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('lookup')),
+            name='files',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        def returned(messages: list[ModelMessage]) -> list[Any]:
+            return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+
+        async with running_task_context(absurd) as ctx:
+            first = await agent.run('go')
+        async with reenter_running_task(absurd, ctx.task_id):
+            second = await agent.run('go')
+
+        expected = {'kind': 'tool-return', 'rows': [ImageUrl('https://example.com/cat.png')]}
+        assert returned(second.all_messages()) == returned(first.all_messages()) == [expected]
+        [replayed] = returned(second.all_messages())
+        assert [type(row) for row in replayed['rows']] == [ImageUrl]
+        assert calls['calls'] == 1
+
+    async def test_raw_checkpoint_without_file_record_loads_file_shaped_data_as_data(self, absurd: AsyncAbsurd) -> None:
+        calls = {'calls': 0}
+        toolset = FunctionToolset(id='tools')
+
+        @toolset.tool_plain
+        def lookup() -> list[object]:  # pragma: no cover - served from the checkpoint
+            calls['calls'] += 1
+            return []
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('lookup')),
+            name='files',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        async def raw_checkpoint() -> JsonValue:
+            # As an earlier version stored a tool result holding a file item: raw, without the record of its files,
+            # so it can't be told apart from data shaped like a file item.
+            return [_FILE_SHAPED]
+
+        async with running_task_context(absurd) as ctx:
+            await ctx.step('files__function_toolset__tools.call_tool:lookup', raw_checkpoint)
+        async with reenter_running_task(absurd, ctx.task_id):
+            result = await agent.run('go')
+
+        [content] = [p.content for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+        assert content == [_FILE_SHAPED]
+        assert [type(item) for item in content] == [dict]
+        assert calls['calls'] == 0
 
 
 class TestCrashMidRun:
