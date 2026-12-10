@@ -177,7 +177,9 @@ async def test_rejected_output_tool_forcing_is_sent_again_with_auto(allow_model_
         output = (await agent.run('Weather?')).output
 
     assert output == Fruit(name='apple')
-    # The forced first request is rejected and sent again; the second step of the run isn't forced to begin with.
+    # The forced first request is rejected and sent again with `'auto'`. The second step would force the output tool
+    # again, as every step of a `ToolOutput` run does, but the run carries the downgrade forward, so it is sent as
+    # `'auto'` too instead of being rejected a second time.
     assert api.tool_choices == ['required', 'auto', 'auto']
 
 
