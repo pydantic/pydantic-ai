@@ -67,6 +67,7 @@ _HARNESS_DOCS = (
     'label_cross_model_history',
     'linear',
     'logfire_mcp',
+    'macroscope',
     'modal_sandbox',
     'notion',
     'opensandbox_sandbox',
