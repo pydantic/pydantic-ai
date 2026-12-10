@@ -14,6 +14,7 @@ import json
 import re
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Coroutine, Generator, Sequence
 from contextlib import asynccontextmanager
+from contextvars import Context
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
@@ -1337,10 +1338,15 @@ class TestSpeculationInFlight:
         forced: list[str] = []
 
         def cancel_dispatch(
-            loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, T] | Generator[Any, None, T], **kwargs: Any
+            loop: asyncio.AbstractEventLoop,
+            coro: Coroutine[object, object, T] | Generator[object, None, T],
+            **kwargs: object,
         ) -> asyncio.Task[T]:
             assert isinstance(coro, Coroutine)
-            task = asyncio.Task(coro, loop=loop, **kwargs)
+            name, context = kwargs.get('name'), kwargs.get('context')
+            assert name is None or isinstance(name, str)
+            assert context is None or isinstance(context, Context)
+            task = asyncio.Task(coro, loop=loop, name=name, context=context)
             if coro.__qualname__ == 'SpeculationCoordinator.adopt':
                 task.cancel()
                 forced.append(coro.__qualname__)
