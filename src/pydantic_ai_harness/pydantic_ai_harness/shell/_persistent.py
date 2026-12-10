@@ -23,7 +23,15 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._events import event_ctx
 from pydantic_ai_harness.shell._events import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
-from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, POLL_MAX, POLL_MIN, Job, past_secrets, secret_spans
+from pydantic_ai_harness.shell._jobs import (
+    CONTROL_TIMEOUT,
+    EXIT_CODE_METADATA_KEY,
+    POLL_MAX,
+    POLL_MIN,
+    Job,
+    past_secrets,
+    secret_spans,
+)
 from pydantic_ai_harness.shell._temporal import unit_abandoned, unit_time_left
 
 MAX_FOREGROUND_WAIT: float = 270.0
@@ -263,7 +271,7 @@ async def run_persistent_command(
         if not unit_abandoned(ctx):
             await _stop_failed_call(job, error)
         raise
-    return ToolReturn(result, metadata={'exit_code': exit_code})
+    return ToolReturn(result, metadata={EXIT_CODE_METADATA_KEY: exit_code})
 
 
 async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> None:

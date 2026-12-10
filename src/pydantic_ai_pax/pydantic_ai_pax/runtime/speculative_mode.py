@@ -33,7 +33,6 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, TypeAlias, TypeGuard
 
 from pydantic_monty import MountDir, OSAccess
-from typing_extensions import TypeIs
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import (
@@ -44,7 +43,7 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WrapToolExecuteHandler,
 )
-from pydantic_ai.messages import AgentStreamEvent, ToolCallPart, ToolReturn, ToolReturnPart
+from pydantic_ai.messages import AgentStreamEvent, ToolCallPart, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition, ToolSelector
 from pydantic_ai.toolsets import (
     AbstractToolset,
@@ -54,6 +53,7 @@ from pydantic_ai.toolsets import (
     WrapperToolset,
 )
 from pydantic_ai.workspaces import Workspace
+from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness.code_mode import (
     FOLD_INTO_CODE_MODE,
     CodeMode,
@@ -561,10 +561,6 @@ class SpeculativeExecution(AbstractCapability[AgentDepsT]):
             counters.wasted += 1
 
 
-def _is_tool_return(value: object) -> TypeIs[ToolReturn[object]]:
-    return isinstance(value, ToolReturn)
-
-
 @dataclass
 class ShowSandboxCalls(AbstractCapability[AgentDepsT]):
     """Report tools called from inside `run_code` so they render like direct calls.
@@ -621,7 +617,7 @@ class ShowSandboxCalls(AbstractCapability[AgentDepsT]):
             )
             await self._finish(ctx, call, failure, speculative=speculative)
             raise
-        if _is_tool_return(value):
+        if is_tool_return(value):
             returned = ToolReturnPart(
                 tool_name=call.tool_name,
                 content=value.return_value,

@@ -26,6 +26,7 @@ import anyio
 
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.workspaces import Workspace, WorkspaceCommand, WorkspaceError
+from pydantic_ai_harness._typeguards import is_mapping
 from pydantic_ai_harness.shell import _powershell
 from pydantic_ai_harness.shell._limits import LIMIT_FUNCTION
 from pydantic_ai_harness.shell._policy import run_model_command
@@ -571,17 +572,26 @@ class Job:
             pass
 
 
+EXIT_CODE_METADATA_KEY = 'exit_code'
+
+
+def metadata_exit_code(metadata: object) -> int | None:
+    """The integer `exit_code` in `metadata`, or `None` when absent, running, or malformed."""
+    if not is_mapping(metadata):
+        return None
+    exit_code = metadata.get(EXIT_CODE_METADATA_KEY)
+    return exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+
+
 def _parse_exit_code(text: str | None) -> int | None:
     """The integer `exit_code` in a published `status.json`, or `None` while running or malformed."""
     if text is None:
         return None
     try:
-        exit_code = json.loads(text)['exit_code']
-    except (ValueError, KeyError, TypeError):
+        payload: object = json.loads(text)
+    except ValueError:
         return None
-    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
-        return None
-    return exit_code
+    return metadata_exit_code(payload)
 
 
 def secret_spans(data: AnyStr, secrets: Sequence[AnyStr], start: int = 0) -> Iterator[tuple[int, int, int]]:

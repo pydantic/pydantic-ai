@@ -8,7 +8,7 @@ import difflib
 import hashlib
 import json
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Literal, assert_never
@@ -52,6 +52,7 @@ from pydantic_ai_harness.file_system import (
 )
 from pydantic_ai_harness.permissions import PermissionAction
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent
+from pydantic_ai_harness.shell._jobs import metadata_exit_code
 from pydantic_ai_harness.sub_agents import DelegationOutcome
 from pydantic_ai_pax.config import PermissionMode
 from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, ForkStatus, PanelIcon, PluginOrigin, PluginStatus, QueuedInput
@@ -1264,24 +1265,13 @@ def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest,
                 pass
 
 
-def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:
-    return isinstance(value, Mapping)
-
-
-def _metadata_exit_code(part: ToolReturnPart) -> int | None:
-    """The integer `exit_code` carried in `part.metadata`, or `None` when absent or not an `int`."""
-    metadata: object = part.metadata
-    exit_code = metadata.get('exit_code') if _is_mapping(metadata) else None
-    return exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
-
-
 def _join_tool_result(history: _HistoryEntriesContext, part: ToolReturnPart) -> None:
     """Give `part`'s result to its call's item, when the history holds the call."""
     if tool := history.tools.get(part.tool_call_id):
         tool.text = tool_result_text(part)
         tool.state = tool_result_state(part)
         tool.diffs = _edit_diffs(history.edits.get(part.tool_call_id), part)
-        tool.exit_code = _metadata_exit_code(part)
+        tool.exit_code = metadata_exit_code(part.metadata)
 
 
 def _add_response_entries(history: _HistoryEntriesContext, response: ModelResponse) -> None:
@@ -1400,7 +1390,7 @@ class EventTranslator:
             result = event.part
             state = tool_result_state(result)
             messages: list[ItemMessage] = [ToolDone(id=result.tool_call_id, text=tool_result_text(result), state=state)]
-            if (exit_code := _metadata_exit_code(result)) is not None:
+            if (exit_code := metadata_exit_code(result.metadata)) is not None:
                 messages.append(ShellDone(id=result.tool_call_id, exit_code=exit_code))
             return messages
         return self._harness(event)

@@ -380,13 +380,11 @@ telemetry spans; core already traces the tool call. `total_lines` is the
 deprecated name of `line_count`; it still reads, with a warning, and a payload
 saved under it still loads.
 
-`ShellToolset.shell` returns a [`ToolReturn[str]`][pydantic_ai.messages.ToolReturn] whose `metadata` carries
-`{'exit_code': exit_code}` from the same status read `CommandFinishedEvent`
-reports (`None` while the command is still running). Core copies it to
-[`ToolReturnPart.metadata`][pydantic_ai.messages.ToolReturnPart] without sending it to the model, so callers and UIs
-can read the outcome from saved history without parsing the result text.
-Direct callers of `ShellToolset.shell` that previously expected a `str` should
-read `result.return_value` for the text.
+`ShellToolset.shell` returns a [`ToolReturn[str]`][pydantic_ai.messages.ToolReturn] whose `metadata` is
+`{'exit_code': ...}`: the command's exit code, as `CommandFinishedEvent` reports it, or `None` while it is still
+running. It is kept on the saved [`ToolReturnPart.metadata`][pydantic_ai.messages.BaseToolReturnPart.metadata] and not
+sent to the model, so a UI can show a reloaded command's outcome without parsing its text. Direct callers of
+`ShellToolset.shell` that previously expected a `str` should read `result.return_value` for the text.
 
 ## Working directory
 

@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 import anyio
-from typing_extensions import TypeIs
 
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ModelRetry, ToolFailed
@@ -26,6 +25,7 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspaceTimeoutError
 from pydantic_ai_harness._output import truncate_tail
+from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans
@@ -296,13 +296,13 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             if (masked := self._redact(exc.message)) == exc.message:
                 raise
             raise type(exc)(masked) from None
-        text = result.return_value if _is_tool_return(result) else result
+        text = result.return_value if is_tool_return(result) else result
         if not isinstance(text, str):
             return result
         if self._secret_values:
             text = self._redact_tail(text)
         text = truncate_tail(text, self._max_output_chars)
-        return replace(result, return_value=text) if _is_tool_return(result) else text
+        return replace(result, return_value=text) if is_tool_return(result) else text
 
     def _redact_tail(self, text: str) -> str:
         """`text` masked, or as much of its end as the output cap needs, so masking a large output costs little.
@@ -700,10 +700,6 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             # The wrapper makes only the job directory writable again, not a jobs directory the command made read-only.
             parts.append(JOB_DIR_CLEANUP_DENIED)
         return '\n'.join(parts)
-
-
-def _is_tool_return(value: object) -> TypeIs[ToolReturn[object]]:
-    return isinstance(value, ToolReturn)
 
 
 def _job_id(ctx: RunContext[AgentDepsT]) -> str | None:

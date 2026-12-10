@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch
 from typing import Any
-
-from typing_extensions import TypeIs
 
 from pydantic_ai import CallToolsNode, DeferredToolRequests, PendingModelResponse, RunContext
 from pydantic_ai._capability_parts import check_operator_text
@@ -23,14 +21,15 @@ from pydantic_ai.messages import (
     OperatorSource,
     OperatorText,
     ToolCallPart,
-    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
+from pydantic_ai_harness._typeguards import is_mapping, is_tool_return
 from pydantic_ai_harness.file_system._tool_kinds import EDIT_FILE_KIND, WRITE_FILE_KIND
 from pydantic_ai_harness.require_verification._events import CompletionUnverifiedEvent
+from pydantic_ai_harness.shell._jobs import EXIT_CODE_METADATA_KEY, metadata_exit_code
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpPart
 from pydantic_graph import End
@@ -351,24 +350,17 @@ def _wrapped_up(messages: Sequence[ModelMessage]) -> bool:
     return any(isinstance(part, WrapUpPart) for message in messages[start:end] for part in message.parts)
 
 
-def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:
-    return isinstance(value, Mapping)
-
-
 def _passed_from_text(result: str) -> bool | None:
     """Whether plain shell output reports a command that passed; `None` while it is still running."""
     # The last four lines, each one whole: the command's own output comes before the `shell` tool's handles.
     lines = result.rstrip().rsplit('\n', 4)[-4:]
     if len(lines) == 4 and _SUPERVISOR.match(lines[0]):
         try:
-            status = json.loads(lines[3])
+            status: object = json.loads(lines[3])
         except ValueError:
             return None
-        match status:
-            case {'exit_code': int(exit_code)}:
-                return exit_code == 0
-            case _:
-                return None
+        exit_code = metadata_exit_code(status)
+        return exit_code == 0 if exit_code is not None else None
     if len(lines) >= 3 and _SUPERVISOR.match(lines[-3]) or result.startswith('Started background command:'):
         return None
     return not lines[-1].startswith(_FAILED)
@@ -381,10 +373,10 @@ def _passed(result: object) -> bool | None:
     decided from that value without parsing text. Otherwise a `ToolReturn` unwraps to its
     `return_value` and falls back to `_passed_from_text`.
     """
-    if isinstance(result, ToolReturn):
+    if is_tool_return(result):
         metadata: object = result.metadata
-        if _is_mapping(metadata) and 'exit_code' in metadata:
-            exit_code = metadata['exit_code']
-            return exit_code == 0 if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+        if is_mapping(metadata) and EXIT_CODE_METADATA_KEY in metadata:
+            exit_code = metadata_exit_code(metadata)
+            return exit_code == 0 if exit_code is not None else None
         result = result.return_value
     return _passed_from_text(result) if isinstance(result, str) else None
