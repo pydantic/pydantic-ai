@@ -874,8 +874,12 @@ class TestToolResults:
             capabilities=[AbsurdDurability()],
         )
 
-        def returned(messages: list[ModelMessage]) -> list[Any]:
-            return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+        def returned(messages: list[ModelMessage]) -> list[list[object]]:
+            contents: list[list[object]] = []
+            for part in (p for m in messages for p in m.parts if isinstance(p, ToolReturnPart)):
+                assert isinstance(part.content, list)
+                contents.append(list[object](part.content))
+            return contents
 
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
@@ -929,8 +933,12 @@ class TestToolResults:
             capabilities=[AbsurdDurability()],
         )
 
-        def returned(messages: list[ModelMessage]) -> list[Any]:
-            return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+        def returned(messages: list[ModelMessage]) -> list[dict[str, object]]:
+            contents: list[dict[str, object]] = []
+            for part in (p for m in messages for p in m.parts if isinstance(p, ToolReturnPart)):
+                assert isinstance(part.content, dict)
+                contents.append(dict[str, object](part.content))
+            return contents
 
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
@@ -939,16 +947,16 @@ class TestToolResults:
 
         expected = {'kind': 'tool-return', 'rows': [ImageUrl('https://example.com/cat.png')]}
         assert returned(second.all_messages()) == returned(first.all_messages()) == [expected]
-        [replayed] = returned(second.all_messages())
-        assert [type(row) for row in replayed['rows']] == [ImageUrl]
+        # A dataclass never equals a dict, so the equality above also shows the rows are still `ImageUrl`s.
         assert calls['calls'] == 1
 
     async def test_raw_checkpoint_without_file_record_loads_file_shaped_data_as_data(self, absurd: AsyncAbsurd) -> None:
         calls = {'calls': 0}
         toolset = FunctionToolset(id='tools')
 
+        # Served from the checkpoint, so the tool never runs.
         @toolset.tool_plain
-        def lookup() -> list[object]:  # pragma: no cover - served from the checkpoint
+        def lookup() -> list[object]:  # pragma: no cover
             calls['calls'] += 1
             return []
 
@@ -969,8 +977,12 @@ class TestToolResults:
         async with reenter_running_task(absurd, ctx.task_id):
             result = await agent.run('go')
 
-        def returned(messages: list[ModelMessage]) -> list[Any]:
-            return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+        def returned(messages: list[ModelMessage]) -> list[list[object]]:
+            contents: list[list[object]] = []
+            for part in (p for m in messages for p in m.parts if isinstance(p, ToolReturnPart)):
+                assert isinstance(part.content, list)
+                contents.append(list[object](part.content))
+            return contents
 
         [content] = returned(result.all_messages())
         assert content == [_FILE_SHAPED]
