@@ -21,7 +21,6 @@ _LOCK_MODIFIERS = 64 | 128  # Caps Lock, Num Lock.
 _SUPER = 8  # Cmd on macOS; terminals report it only through CSI-u or modifyOtherKeys.
 _SUPPORTED_MODIFIERS = 1 | 2 | 4 | _SUPER  # Shift, Alt, Ctrl, Super.
 _KEY_ALIASES = {
-    's-tab': 'backtab',
     'shift-tab': 'backtab',
     'shift-backspace': 'backspace',
     'ctrl-backspace': 'backspace',

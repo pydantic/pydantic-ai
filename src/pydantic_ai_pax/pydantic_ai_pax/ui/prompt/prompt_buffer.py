@@ -1,4 +1,4 @@
-"""Pure draft editing, undo, and history navigation for the pinned prompt."""
+"""Draft editing, undo, history navigation, and wrapped cell layout for the pinned prompt."""
 
 from collections import deque
 from contextlib import suppress
@@ -33,7 +33,7 @@ def _steps() -> deque[_Snapshot]:
 
 @dataclass(kw_only=True)
 class PromptBuffer:
-    """Text state independent of terminal input and painting."""
+    """Draft edits, history, undo, and source offsets for the latest wrapped layout."""
 
     text: str = ''
     cursor: int = 0
@@ -352,7 +352,7 @@ class PromptBuffer:
         text, cursor = self.display()
         positions = self._display_positions()
         selection = self.selection
-        layout = _DraftLayout(width=max(1, width))
+        layout = _DraftLayout(width=max(1, width), show_cursor=selection is None)
         for index, char in enumerate(text + ' '):
             if index == len(text) and index != cursor:
                 break
@@ -382,7 +382,8 @@ class PromptBuffer:
         """Map a painted draft cell to its original character, word, or logical line.
 
         Tabs, wide characters and paste labels map every cell to the complete source range.
-        Blank space after a row maps to its end; drags outside the viewport clamp to its edges.
+        Use the layout from the latest `rows` call. Blank space after a row maps to its end;
+        drags outside the viewport clamp to its edges.
         """
         if not self._cells:
             return self.cursor, self.cursor
@@ -391,7 +392,7 @@ class PromptBuffer:
         start, end = cells[max(0, column)] if cells and column < len(cells) else (self._ends[row], self._ends[row])
         if unit == 'line':
             start = self.text.rfind('\n', 0, start) + 1
-            newline = self.text.find('\n', end)
+            newline = self.text.find('\n', max(start, end - 1))
             end = len(self.text) if newline < 0 else newline + 1
         elif (
             unit == 'word'
@@ -412,6 +413,7 @@ class _DraftLayout:
     """Parallel painted rows and source ranges for each terminal cell."""
 
     width: int
+    show_cursor: bool
     rows: list[str] = field(default_factory=lambda: [''])
     cells: list[list[tuple[int, int]]] = field(default_factory=lambda: [[]])
     ends: list[int] = field(default_factory=lambda: [0])
@@ -426,7 +428,7 @@ class _DraftLayout:
             self.wrap(char, size=size, start=span[0])
         if is_cursor:
             self.cursor_pos = len(self.rows) - 1, len(self.rows[-1])
-        if is_cursor or selected:
+        if selected or (is_cursor and self.show_cursor):
             display = f'\x1b[7m{display}\x1b[27m'
         self.rows[-1] += display
         self.cells[-1].extend([span] * size)

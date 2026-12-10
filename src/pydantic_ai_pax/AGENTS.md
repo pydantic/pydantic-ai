@@ -645,7 +645,7 @@ The rules below about scrolling, the mouse, and resizes are the alternate screen
 On the alternate screen it composes a termflow.live `ScreenBuffer`,
 `TranscriptView` draws its transcript region, and `render_diff` paints changed
 cells. Do not invent a parallel canvas. The hardware cursor stays hidden;
-the input cursor is a painted reverse-video cell. Keep terminal mutations in
+the input cursor is a painted reverse-video cell, hidden while draft text is selected. Keep terminal mutations in
 `PromptSurface`, and detach the key reader before a menu owns the screen.
 The prompt-toolkit decoder preserves paste, modified keys, and SGR mouse reports.
 PageUp/PageDown and wheel input scroll the transcript, not the draft.

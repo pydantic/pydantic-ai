@@ -525,6 +525,7 @@ class LivePrompt:
         ended = self._draft_mouse.feed(report, now=self.clock())
         if not report.released:
             self._select_draft_mouse(report, row=row, column=column)
+            self.refresh_completions()
         if ended:
             self.copy_draft_selection()
         if not self._draft_paint_scheduled:
@@ -539,10 +540,11 @@ class LivePrompt:
         if report.button == LEFT:
             self.output.selection.clear()
             self._draft_origin = span
-            self.buffer.select(*span) if self._draft_mouse.clicks > 1 else self.buffer.select(span[0], span[0])
-        elif self._draft_mouse.held:
+            self.buffer.select(*(span if self._draft_mouse.clicks > 1 else (span[0], span[0])))
+        else:
             start, end = self._draft_origin
-            self.buffer.select(start, span[1]) if span[0] >= start else self.buffer.select(end, span[0])
+            anchor, cursor = (start, span[1]) if span[0] >= start else (end, span[0])
+            self.buffer.select(anchor, cursor)
 
     def effective_key(self, key: str) -> str:
         """Fold Ctrl+Enter into Enter, or into the steer binding where Ctrl+Enter steers.

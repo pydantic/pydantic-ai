@@ -306,3 +306,31 @@ def test_selection_highlight_excludes_the_cursor_character() -> None:
     row = buffer.rows(width=20, limit=1)[0]
     assert row.startswith('\x1b[7mo\x1b[27m\x1b[7mn\x1b[27m')
     assert '\x1b[7me' not in row
+
+
+@pytest.mark.parametrize(
+    ('cursor', 'key', 'selected'),
+    [
+        (7, 'shift-home', 'two'),
+        (7, 'ctrl-shift-home', 'one\ntwo'),
+        (0, 'shift-end', 'one'),
+        (0, 'ctrl-shift-end', 'one\ntwo'),
+    ],
+)
+def test_shift_line_boundaries_differ_from_draft_boundaries(cursor: int, key: str, selected: str) -> None:
+    buffer = PromptBuffer(text='one\ntwo', cursor=cursor)
+    buffer.edit(key)
+    assert buffer.selected_text == selected
+
+
+@pytest.mark.parametrize(('key', 'data'), [('pageup', ''), ('pagedown', ''), ('mouse', '\x1b[<68;10;5M')])
+async def test_transcript_scrolling_keeps_draft_selection(key: str, data: str) -> None:
+    terminal = SurfaceTerminal(width=80, height=24)
+    async with editor(output=terminal) as (live, _, _):
+        live.output.write('line\n' * 40)
+        live.buffer.replace('draft')
+        live.buffer.select(1, 4)
+        live.paint()
+        live.feed(key, data)
+        await anyio.sleep(0)
+        assert live.buffer.selected_text == 'raf'

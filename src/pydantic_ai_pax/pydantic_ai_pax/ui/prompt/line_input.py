@@ -77,6 +77,7 @@ class LineInput:
         if self.hidden:
             # The count's cursor is always at the end, so a hidden answer is only ever edited there.
             self.answer.cursor = len(self.answer.text)
+            self.answer.anchor = None
         return None
 
     def run(self, *, surface: PromptSurface, keys: Callable[[], QuestionKey]) -> str | None:

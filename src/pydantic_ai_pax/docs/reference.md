@@ -1860,14 +1860,16 @@ this shortcut; legacy and modified-key encodings are supported.
 
 Hold Shift with Left, Right, Up, Down, Home, or End to select draft text.
 Ctrl+Shift+Left/Right selects by word; Ctrl+Shift+Home/End selects to the start or
-end of the draft. Ctrl+Shift+A selects the whole draft. Cmd+A does too when the
-terminal reports it. Ctrl+A keeps its move-to-line-start behavior.
+end of the draft. Ctrl+Shift+A selects the whole draft when the terminal reports modified keys.
+Cmd+A does too when reported. Use `/input test` to check a shortcut; see
+[Option keys on macOS](#option-keys-on-macos) for terminal setup. Ctrl+A keeps its move-to-line-start behavior.
 
 On the alternate screen, drag inside the draft to select text, double-click a
 word, or triple-click a line. Releasing the mouse copies the selection. While
 Pax is still inline, the terminal owns mouse selection; keyboard draft selection
 works in either mode.
 
+The selection replaces the block cursor while text is selected.
 Ctrl+C copies selected draft text and leaves it selected. Copying a folded paste
 copies its original contents. Typing or pasting replaces the selection;
 Backspace or Delete removes it. Undo restores the text and selection. Left or

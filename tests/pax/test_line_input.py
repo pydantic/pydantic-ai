@@ -170,3 +170,12 @@ def test_hidden_answer_keeps_end_only_editing_after_selection_key(key: str) -> N
     line.feed(key)
     line.feed('x')
     assert line.answer.text == 'secretx'
+
+
+def test_hidden_typing_keeps_word_undo_grouping() -> None:
+    line = LineInput(prompt='Code: ', hidden=True)
+    line.feed(Paste(text='secret'))
+    line.feed('x')
+    line.feed('y')
+    line.feed('ctrl-z')
+    assert line.answer.text == 'secret'
