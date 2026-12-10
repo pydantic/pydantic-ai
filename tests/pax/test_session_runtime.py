@@ -6,7 +6,7 @@ import signal
 import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import anyio
 import pytest
@@ -449,7 +449,7 @@ async def test_every_run_binds_the_same_terminal_plan_approval(tmp_path: Path) -
     runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
     runtime.console = Console(file=io.StringIO(), force_terminal=True)
     runtime.plan_mode.set_active(True)
-    handlers: list[HandleDeferredToolCalls[Any]] = [
+    handlers: list[HandleDeferredToolCalls[None]] = [
         capability for capability in runtime.run_plugins() if isinstance(capability, HandleDeferredToolCalls)
     ]
     assert len(handlers) == 1
@@ -460,7 +460,7 @@ async def test_every_run_binds_the_same_terminal_plan_approval(tmp_path: Path) -
     requests = DeferredToolRequests(approvals=[ToolCallPart('other', {}, tool_call_id='x')])
     results = await handler.handle_deferred_tool_calls(ctx, requests=requests)
     assert results is not None and results.approvals == {} and results.calls == {}
-    second_handlers: list[HandleDeferredToolCalls[Any]] = [
+    second_handlers: list[HandleDeferredToolCalls[None]] = [
         capability for capability in runtime.run_plugins() if isinstance(capability, HandleDeferredToolCalls)
     ]
     assert len(second_handlers) == 1

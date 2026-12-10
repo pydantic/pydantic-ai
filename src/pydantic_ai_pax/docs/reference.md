@@ -5276,7 +5276,11 @@ plugin.
 
 ### CI coverage
 
-The `Pax coverage` check requires 100% branch coverage for `src/pydantic_ai_pax`.
-It is separate from Harness coverage;
-passing Pax test jobs alone does not mean either coverage gate has passed.
-Tracked under [#875](https://github.com/pydantic/pydantic-ai-harness/issues/875).
+There is no separate Pax coverage check. The Pax source (`src/pydantic_ai_pax`) is in
+`[tool.coverage.run] include` alongside slim, evals, graph and harness source, and the shared
+`coverage` job holds it to 100% branch coverage (`fail_under`); `runtime/reloading.py` is omitted
+because it runs only in `tests/pax/test_reload.py`'s subprocesses on a copy of the package, where
+coverage cannot attribute it. A Pax-only change reports `src/pydantic_ai_pax/*` alongside
+`tests/pax/*` in the coverage report, and a harness-only change does too, since both run the Pax
+suite — so a change can pass its fast tier and still fail coverage in the merge queue. Passing Pax
+test jobs alone does not mean the coverage gate has passed.
