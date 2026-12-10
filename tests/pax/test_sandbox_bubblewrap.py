@@ -1,4 +1,4 @@
-"""`/sandbox bubblewrap` wraps the folder Pax works in with harness `BubblewrappedWorkspace`, keeping conversations in place.
+"""`/workspace bubblewrap` wraps the folder Pax works in with harness `BubblewrappedWorkspace`, keeping conversations in place.
 
 This container cannot create user namespaces, so no test runs the real `bwrap`. A fake `bwrap` on `PATH`
 records its arguments and runs the command after `--`, so the harness's own launcher, which picks `bwrap`
@@ -281,7 +281,7 @@ async def test_a_run_on_another_system_fails_rather_than_run_unwrapped(
     with pytest.raises(
         UserError,
         match=r"^Bubblewrap is on for this folder's commands, but cannot run here\. Bubblewrap runs on Linux only\. "
-        r'/sandbox bubblewrap off runs them without it\.$',
+        r'/workspace bubblewrap off runs them without it\.$',
     ):
         await session.prompt('go')
     assert probe.layers == []
@@ -382,7 +382,7 @@ async def test_a_shell_line_bubblewrap_cannot_wrap_runs_nowhere(
         monkeypatch.setattr(bubblewrap, 'bubblewrap_unsupported', lambda: 'Bubblewrap runs on Linux only.')
         error = (
             "Bubblewrap is on for this folder's commands, but cannot run here. Bubblewrap runs on Linux only. "
-            '/sandbox bubblewrap off runs them without it.'
+            '/workspace bubblewrap off runs them without it.'
         )
     else:
         # An `--agent` that brings no workspace of its own: there's no wrapped folder for the line to run in.
@@ -413,7 +413,7 @@ async def test_a_shell_line_bubblewrap_cannot_wrap_runs_nowhere(
         (
             'darwin',
             '/usr/bin/bwrap',
-            'Bubblewrap runs on Linux only. /sandbox local runs a new conversation in a VM on this machine instead.',
+            'Bubblewrap runs on Linux only. /workspace local runs a new conversation in a VM on this machine instead.',
         ),
     ],
 )
@@ -455,7 +455,7 @@ def loaded_plugin(plugins: PluginLoader[None]) -> SandboxPlugin:
 async def test_the_command_saves_the_setting_for_every_conversation(
     folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`/sandbox bubblewrap` saves the tagged setting without reloading the plugin; `off` saves it back."""
+    """`/workspace bubblewrap` saves the tagged setting without reloading the plugin; `off` saves it back."""
     monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
     store = SettingsStore(tmp_path / 'settings.db')
     commands = Commands()
@@ -467,12 +467,12 @@ async def test_the_command_saves_the_setting_for_every_conversation(
         monkeypatch.setattr(plugin, '_needs_full', lambda: '')  # This loader has no Pax settings to read.
         await commands.execute_async('/computer-use on')
         open_sandbox = plugin.sandbox(WorkspaceRef(provider='e2b', id='sbx-1'))
-        message = await commands.execute_async('/sandbox bubblewrap')
+        message = await commands.execute_async('/workspace bubblewrap')
         assert message == (
             "Bubblewrap is on: from the next turn, the agent's commands and file tools run in a bubblewrap wrapper "
             'around the folder of each conversation on this machine. They can write only inside that folder and '
             "share this machine's network. It is best effort, not a security boundary: they still run as you, "
-            'and can read your files. ! lines run in it too. /sandbox bubblewrap off turns it off.'
+            'and can read your files. ! lines run in it too. /workspace bubblewrap off turns it off.'
         )
         # Not reloaded: an armed `/computer-use` and the sandboxes it holds stay.
         assert loaded_plugin(plugins) is plugin
@@ -484,19 +484,20 @@ async def test_the_command_saves_the_setting_for_every_conversation(
         assert [segment() for segment in loaded_entry(plugins).status_segments] == ['computer-use', '']
         await commands.execute_async('/computer-use off')
         assert [segment() for segment in loaded_entry(plugins).status_segments] == ['bubblewrap', '']
-        assert await commands.execute_async('/sandbox bubblewrap on') == 'Bubblewrap is already on.'
-        assert await commands.execute_async('/sandbox') == (
-            'This conversation runs on this machine. /sandbox local smol or /sandbox local boxlite or /sandbox e2b '
-            'or /sandbox boxd or /sandbox daytona or /sandbox opensandbox or /sandbox modal or /sandbox render or '
-            '/sandbox sprites or /sandbox kubernetes moves a new conversation into a sandbox. Its commands run in a '
-            'bubblewrap wrapper around this folder; /sandbox bubblewrap off turns it off.'
+        assert await commands.execute_async('/workspace bubblewrap on') == 'Bubblewrap is already on.'
+        assert await commands.execute_async('/workspace') == (
+            'This conversation runs on this machine. /workspace local smol or /workspace local boxlite or '
+            '/workspace e2b or /workspace boxd or /workspace daytona or /workspace opensandbox or /workspace modal '
+            'or /workspace render or /workspace sprites or /workspace kubernetes moves a new conversation into a '
+            'sandbox. Its commands run in a bubblewrap wrapper around this folder; /workspace bubblewrap off turns '
+            'it off.'
         )
-        assert await commands.execute_async('/sandbox bubblewrap off') == (
+        assert await commands.execute_async('/workspace bubblewrap off') == (
             "Bubblewrap is off: from the next turn, the agent's commands run on this machine as you."
         )
         assert plugin.bubblewrap() is False
         assert store.plugins()[0].settings == {'bubblewrap': False}
-        assert await commands.execute_async('/sandbox bubblewrap off') == 'Bubblewrap is already off.'
+        assert await commands.execute_async('/workspace bubblewrap off') == 'Bubblewrap is already off.'
     finally:
         await plugins.close('exit')
 
@@ -511,7 +512,7 @@ async def test_another_session_follows_the_setting_from_its_next_turn(
     try:
         await plugins.load_all()
         await others.load_all()
-        await here.execute_async('/sandbox bubblewrap')
+        await here.execute_async('/workspace bubblewrap')
         assert loaded_plugin(others).bubblewrap() is False
         await loaded_entry(others).dispatch(TurnStart(text='go'))
         assert loaded_plugin(others).bubblewrap() is True
@@ -528,8 +529,8 @@ async def test_a_stale_session_still_saves_off(folder: Path, tmp_path: Path, mon
     try:
         await plugins.load_all()
         await others.load_all()
-        await here.execute_async('/sandbox bubblewrap')
-        assert await other.execute_async('/sandbox bubblewrap off') == (
+        await here.execute_async('/workspace bubblewrap')
+        assert await other.execute_async('/workspace bubblewrap off') == (
             "Bubblewrap is off: from the next turn, the agent's commands run on this machine as you."
         )
         assert store.plugins()[0].settings == {'bubblewrap': False}
@@ -594,12 +595,12 @@ async def test_the_command_refuses_a_machine_that_cannot_run_it(
 
 async def test_the_command_needs_a_session(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
-    with pytest.raises(ValueError, match=r'^/sandbox bubblewrap needs a Pax session\.$'):
+    with pytest.raises(ValueError, match=r'^/workspace bubblewrap needs a Pax session\.$'):
         await plugin_of(load(folder)).command(['bubblewrap', 'on'])
 
 
 def test_the_footer_says_when_auto_runs_without_a_sandbox(folder: Path, tmp_path: Path) -> None:
-    """`auto mode (no sandbox)` while commands run straight in the folder; bubblewrap or a `/sandbox` drops it."""
+    """`auto mode (no sandbox)` while commands run straight in the folder; bubblewrap or a `/workspace` drops it."""
 
     def footer(loaded: LoadedPlugin[None], messages: list[ModelRequest | ModelResponse] | None = None) -> str:
         shell = create_shell(
@@ -674,7 +675,7 @@ def test_a_wrapper_that_does_not_wrap_shell_lines_refuses_them(folder: Path) -> 
 async def test_the_footer_of_a_session_with_the_shipped_plugins(
     folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Pax's own agent with every shipped plugin loaded runs commands unwrapped until `/sandbox bubblewrap`."""
+    """Pax's own agent with every shipped plugin loaded runs commands unwrapped until `/workspace bubblewrap`."""
     monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
     shell = create_shell(
         create_stock_agent(TestModel()),
@@ -694,9 +695,9 @@ async def test_the_footer_of_a_session_with_the_shipped_plugins(
         # The footer repaints many times a second, so it never builds a run's capabilities.
         monkeypatch.setattr(shell, 'run_plugins', lambda: pytest.fail('the footer built the run capabilities'))
         assert shell.status.text() == 'auto mode (no sandbox)'
-        await shell.commands.execute_async('/sandbox bubblewrap')
+        await shell.commands.execute_async('/workspace bubblewrap')
         assert shell.status.text() == 'auto mode'
-        await shell.commands.execute_async('/sandbox bubblewrap off')
+        await shell.commands.execute_async('/workspace bubblewrap off')
         assert shell.status.text() == 'auto mode (no sandbox)'
     finally:
         await shell.loader.close('exit')

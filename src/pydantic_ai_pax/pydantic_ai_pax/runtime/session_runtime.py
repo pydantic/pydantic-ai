@@ -346,7 +346,7 @@ def _attach_trust(
 
 PINNED_TRUST_NOTE = (
     "Your agent's own workspace keeps the authority it declares; "
-    'this decision applies to what Pax copies from this folder, such as `/sandbox` and `!` lines.'
+    'this decision applies to what Pax copies from this folder, such as `/workspace` and `!` lines.'
 )
 
 
