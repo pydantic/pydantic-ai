@@ -19,7 +19,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import AsyncExitStack
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from time import time_ns
@@ -1959,12 +1959,23 @@ class RealtimeSession:
             return
         # A copy of the run's context, with its own `messages`: the session's is shared with the tools under way and the
         # instruction refresh, which set it to the history they run on.
-        run_context = replace(ctx, messages=list(run.messages), run_step=max(ctx.run_step, self._tool_run_step))
+        #
+        # The processors get copies: a processor that edits a message in place mustn't edit the core's records, or
+        # leave the message looking passed through, so that a late update to it (a cut) brings back what it edited
+        # out. A copy that comes back unchanged is put back as the message it copies, so it's still passed through.
+        # (Copying shares the immutable content, such as retained audio's bytes.)
+        copies = deepcopy(run.messages)
+        originals = {id(message_copy): message for message_copy, message in zip(copies, run.messages)}
+        run_context = replace(ctx, messages=list(copies), run_step=max(ctx.run_step, self._tool_run_step))
         try:
-            messages = await process_history(run_context, list(run.messages))
+            output = await process_history(run_context, list(copies))
         except BaseException:
             processed.abandon_run()
             raise
+        messages = [
+            original if (original := originals.get(id(message))) is not None and message == original else message
+            for message in output
+        ]
         # What the model has loaded and had revealed isn't refreshed from the result, as it is from the processed
         # seed: the provider's conversation keeps the turns that loaded and revealed them, so the model keeps their
         # tools, and the session can't take a tool back from it mid-session anyway (see `_advertised_tools`).

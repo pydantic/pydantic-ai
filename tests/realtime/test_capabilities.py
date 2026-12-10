@@ -1017,8 +1017,9 @@ async def test_process_history_gets_its_previous_output() -> None:
     """Each run gets what the processors made of the history before, followed by what was recorded since.
 
     As a standard run feeds its processed history into the next request, rather than processing the raw history
-    again. Processors get a copy of the run context, whose `messages` is what they process. With nothing new
-    recorded, they don't run again as the session closes.
+    again. Processors get a copy of the run context, whose `messages` is what they process, and copies of the messages,
+    so editing one in place doesn't edit the session's records. With nothing new recorded, they don't run again as the
+    session closes.
     """
     inputs: list[list[ModelMessage]] = []
     outputs: list[list[ModelMessage]] = []
@@ -1027,7 +1028,12 @@ async def test_process_history_gets_its_previous_output() -> None:
         assert ctx.messages == messages
         assert ctx.messages is not messages
         inputs.append(messages)
-        outputs.append([replace(message) if isinstance(message, ModelResponse) else message for message in messages])
+        outputs.append(
+            [
+                replace(message, provider_name='processed') if isinstance(message, ModelResponse) else message
+                for message in messages
+            ]
+        )
         return outputs[-1]
 
     conn = _Exchanges(_said('One.'), _said('Two.'))
@@ -1042,8 +1048,17 @@ async def test_process_history_gets_its_previous_output() -> None:
 
     assert len(inputs) == 2
     assert len(inputs[1]) == len(outputs[0]) + 1
-    assert all(seen is made for seen, made in zip(inputs[1], outputs[0]))
-    assert all(message is made for message, made in zip(session.all_messages(), outputs[1], strict=True))
+    assert inputs[1][: len(outputs[0])] == outputs[0]
+    assert not any(seen is made for seen, made in zip(inputs[1], outputs[0]))
+    assert session.all_messages() == outputs[1]
+    assert [message.provider_name for message in session.all_messages() if isinstance(message, ModelResponse)] == [
+        'processed',
+        'processed',
+    ]
+    assert not any(
+        isinstance(message, ModelResponse) and message.provider_name == 'processed'
+        for message in session._core.all_messages()  # pyright: ignore[reportPrivateUsage]
+    )
 
 
 async def test_new_messages_follow_processors_that_trim_the_history() -> None:
@@ -1182,25 +1197,31 @@ def _cuts(messages: Sequence[ModelMessage]) -> list[tuple[str, list[int | None]]
     ]
 
 
-@pytest.mark.parametrize('rebuilds', [False, True], ids=['passed-through', 'rebuilt'])
+@pytest.mark.parametrize('change', ['passed-through', 'rebuilt', 'edited-in-place'])
 @pytest.mark.parametrize('during_a_run', [False, True], ids=['after-the-run', 'during-a-run'])
 async def test_barge_in_cut_after_the_exchange_reaches_the_processed_history(
-    rebuilds: bool, during_a_run: bool
+    change: Literal['passed-through', 'rebuilt', 'edited-in-place'], during_a_run: bool
 ) -> None:
     """A barge-in cuts off a reply that already finished, often once its exchange is over and being processed.
 
     A reply the processors passed through is swapped for its cut copy, as the session's own history swaps it. One they
-    rebuilt is processed again, from the history before it. A cut made while they run reaches what they return.
+    rebuilt, or edited in place, is processed again, from the history before it: the cut copy doesn't bring back what
+    they changed. A cut made while they run reaches what they return.
     """
     release = asyncio.Event()
     inputs: list[list[ModelMessage]] = []
+    rebuilds = change != 'passed-through'
 
     async def process(messages: list[ModelMessage]) -> list[ModelMessage]:
         inputs.append(messages)
         if during_a_run and len(inputs) == 1:
             await release.wait()
+        for message in messages:
+            if change == 'edited-in-place' and isinstance(message, ModelResponse):
+                message.provider_name = 'edited'
         return [
-            replace(message) if rebuilds and isinstance(message, ModelResponse) else message for message in messages
+            replace(message) if change == 'rebuilt' and isinstance(message, ModelResponse) else message
+            for message in messages
         ]
 
     conn = _GatedRealtimeConnection([*_speech('item-a', 2), ResponseDone()], [])
@@ -1216,6 +1237,15 @@ async def test_barge_in_cut_after_the_exchange_reaches_the_processed_history(
         release.set()
         await _until(lambda: len(inputs) == runs and _processed(session))
         assert _cuts(session.all_messages()) == [('interrupted', [100])]
+        edited = [
+            message.provider_name for message in session.all_messages() if isinstance(message, ModelResponse)
+        ] == ['edited']
+        assert edited == (change == 'edited-in-place')
+        # The session's own records are left as recorded.
+        assert not any(
+            isinstance(message, ModelResponse) and message.provider_name == 'edited'
+            for message in session._core.all_messages()  # pyright: ignore[reportPrivateUsage]
+        )
         conn.release.set()
         _ = [event async for event in events]
 
