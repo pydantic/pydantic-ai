@@ -34,7 +34,7 @@ export CLOUDFLARE_ACCOUNT_ID='your-account-id'
 
 ## Chat and vision
 
-```python {test="skip" gateway_toggle="skip"}
+```python {test="skip - needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN" gateway_toggle="skip"}
 from pydantic_ai import Agent
 
 agent = Agent('cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct')
@@ -53,7 +53,7 @@ require `Embedder` and `ImageGenerator` respectively.
 
 ## Embeddings
 
-```python {test="skip" gateway_toggle="skip"}
+```python {test="skip - needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN" gateway_toggle="skip"}
 from pydantic_ai import Embedder
 
 embedder = Embedder('cloudflare:@cf/baai/bge-small-en-v1.5')
@@ -66,7 +66,7 @@ Model-specific dimension limits are enforced by Workers AI.
 
 ## Image generation
 
-```python {test="skip" gateway_toggle="skip"}
+```python {test="skip - needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN" gateway_toggle="skip"}
 from pydantic_ai import ImageGenerator
 
 generator = ImageGenerator('cloudflare:@cf/black-forest-labs/flux-2-klein-4b')
@@ -106,7 +106,7 @@ Use an agent's `output_type` to define those questions.
 
 Select either model with the `cloudflare-decisions:` prefix:
 
-```python {test="skip" gateway_toggle="skip"}
+```python {test="skip - needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN" gateway_toggle="skip"}
 from pydantic_ai import Agent
 
 agent = Agent(
@@ -161,7 +161,7 @@ Both models accept up to four PNG, JPEG, or WebP images. Pass
 in the prompt; image URLs are downloaded and sent inline. Cloudflare's
 [image limits](https://developers.cloudflare.com/workers-ai/models/clef/) apply to the decoded images.
 
-```python {test="skip" gateway_toggle="skip"}
+```python {test="skip - needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN" gateway_toggle="skip"}
 from pathlib import Path
 from typing import Literal
 
