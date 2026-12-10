@@ -1149,6 +1149,9 @@ again. Services with Dynamic Client Registration need none of this: add them as
 unpriced models from the `ModelResponse`s in `messages` (such as `(response,)` or
 `result.all_messages()`) into `/cost`, `/usage`, and the footer cost without
 modifying `messages`, `await commit_messages(...)` persists and swaps history between turns,
+`await compact_history(*, focus=None, reason='manual', capabilities=())` compacts retained
+history through the conversation's agent (`AbstractAgent.compact_history`) and commits only
+when a capability compacts (`result.compactions` is non-empty),
 `model` is the model chosen for this conversation or `None` for Pax's unchosen default (the value
 recorded as `ConversationSummary.model`, for comparing against saved summaries), and `resolved_model()`
 is what the next prompt actually runs on. A capability that selects a model, such as
