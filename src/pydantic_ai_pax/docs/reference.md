@@ -132,6 +132,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
 | `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network, always asks before changes to Pax's own settings, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system_prompt edits them. |
+| `run.rule_files` | `["AGENTS.md", "CLAUDE.md", ".agents/skills", ".claude/skills", ".agents/agents", ".claude/agents", ".codex/agents"]` | User-only JSON list of globs for rule files (instruction files, skills, sub-agents), matched at any depth, a folder with everything in it. Outside full, every edit of one asks, and the approval is never remembered. Applies at next start. See [Rule files](#rule-files). |
 | `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
 | `accounts.list` | `[]` | JSON list of accounts, each `{"account": "PROVIDER[@PROFILE]"}` with an optional `label` and `settings`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
 | `models.chains` | `{}` | JSON object of fallback chains, each `NAME` to its models in order, run as `chain:NAME`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
@@ -2827,6 +2828,18 @@ mounts the workspace read-only, so `pathlib` can't make such a change unasked. A
 can be asked in denies them. Commands are matched by their words, so one that builds the path as it runs, such as
 `cd .pax && ...` or a script the agent wrote, or a relative path after an approved `cd` into such a folder, is not caught: like the command patterns, this is a convenience, not
 a sandbox. `full` lets these run too.
+
+#### Rule files
+
+Rule files steer later sessions: by default `AGENTS.md` and `CLAUDE.md` at any depth, skills under
+`.agents/skills/` and `.claude/skills/`, and sub-agents under `.agents/agents/`, `.claude/agents/` and
+`.codex/agents/`, as `run.rule_files` lists them. Outside `full`, a change to one is held like a change to Pax's own
+settings, by the same file-write and command matching, and asks **Edit a rule file?** with **Approve** and
+**Deny** only, so each edit asks again. The question shows the change as a diff, against the current file for a
+whole-file write (the path alone past 100,000 characters), or the command and the rule files it names. A session
+no one can be asked in denies the edit and tells the model to say what it would change instead.
+`run.rule_files` is user-only, so a project file can't shrink it; leaving a glob out lets edits of those files
+run.
 
 The commands `auto` runs without asking reach the whole machine unless something wraps them, so the status row
 says `auto mode (no sandbox)` until a [`/workspace`](#sandboxes-workspace) conversation or, on Linux,

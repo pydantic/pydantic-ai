@@ -37,7 +37,7 @@ from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import QuestionAsked, QuestionClosed
 from pydantic_ai_pax.cli.headless import run_headless
-from pydantic_ai_pax.config import PERMISSIONS_SETTING, PermissionMode, Settings
+from pydantic_ai_pax.config import DEFAULT_RULE_FILES, PERMISSIONS_SETTING, PermissionMode, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, bare_screen
@@ -48,12 +48,15 @@ from pydantic_ai_pax.runtime.permissions import (
     DENY,
     HEADER,
     PROTECTED,
+    RULE_FILE_HEADER,
+    RULE_FILE_UNANSWERED,
     UNANSWERED,
     approval_handler,
     approval_question,
     ask_call_approvals,
     call_approval_question,
     decision,
+    held_text,
     proposed_diff,
     protected_paths,
     require_tool_approval,
@@ -533,14 +536,15 @@ def calling(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
 
 
 class Person:
-    """Denies every call, keeping what it was asked."""
+    """Denies every call, or with `approve` approves it for the session, keeping what it was asked."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, approve: bool = False) -> None:
+        self.approve = approve
         self.asked: list[PermissionRequest] = []
 
     async def __call__(self, request: PermissionRequest) -> PermissionDecision:
         self.asked.append(request)
-        return PermissionDecision(approved=False)
+        return PermissionDecision(approved=self.approve, remember=self.approve)
 
 
 RAN: list[str] = []
@@ -558,13 +562,15 @@ async def run(
     mode: PermissionMode = 'auto',
     store: SettingsStore | None = None,
     extra: Sequence[AbstractCapability[None]] = (),
+    person: Person | None = None,
+    rule_files: Sequence[str] = DEFAULT_RULE_FILES,
 ) -> Person:
     RAN.clear()
-    person = Person()
+    person = person or Person()
     capabilities = [
         LocalWorkspace(workspace),
         FileSystem[None](),
-        *session_permissions(lambda: mode, store=store),
+        *session_permissions(lambda: mode, store=store, rule_files=rule_files),
         *extra,
         approval_handler(person),
     ]
@@ -722,6 +728,133 @@ async def test_a_change_to_paxs_settings_offers_no_approval_for_the_session(
         assert questions.approval is not None
         assert (questions.approval.reason == PROTECTED) is held.person_only
         answerer.reply(questions.id, None)
+
+
+@pytest.mark.parametrize(
+    ('path', 'kind'),
+    [
+        pytest.param('AGENTS.md', 'instructs every future session in this project', id='agents'),
+        pytest.param('sub/CLAUDE.md', 'instructs every future session in this project', id='nested-claude'),
+        pytest.param('agents.md', 'instructs every future session in this project', id='other-case'),
+        pytest.param('.agents/skills/x/SKILL.md', 'is a skill the agent can load', id='skill'),
+        pytest.param('.claude/skills/x/run.py', 'is a skill the agent can load', id='skill-script'),
+        pytest.param('.claude/agents/reviewer.md', 'defines a sub-agent the agent can delegate to', id='sub-agent'),
+        pytest.param('.codex/agents/reviewer.toml', 'defines a sub-agent the agent can delegate to', id='codex-agent'),
+    ],
+)
+async def test_auto_asks_once_before_a_write_to_a_rule_file(
+    tmp_path: Path, config_home: Path, path: str, kind: str
+) -> None:
+    (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+    [asked] = (await run(tmp_path, write(path))).asked
+    [question] = approval_question(asked).questions
+    assert question.header == RULE_FILE_HEADER
+    assert question.question.startswith(f'The agent wants to change `{path}`, which {kind}. Approve only if')
+    assert '+{}' in question.question
+    assert [option.label for option in question.options] == [APPROVE, DENY]
+    assert not (tmp_path / path).exists()
+
+
+async def test_a_rule_file_question_diffs_against_the_current_file(tmp_path: Path, config_home: Path) -> None:
+    (tmp_path / 'AGENTS.md').write_text('keep\nold\n')
+    person = await run(
+        tmp_path,
+        ('write_file', {'path': 'AGENTS.md', 'content': 'keep\nnew\n'}),
+        ('edit_file', {'path': 'AGENTS.md', 'old_text': 'old', 'new_text': 'newer'}),
+    )
+    whole, edit = person.asked
+    assert proposed_diff(whole) == '--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n'
+    assert proposed_diff(edit) == '--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-old+newer'
+    assert held_text(whole) == approval_question(whole).questions[0].question
+    assert (tmp_path / 'AGENTS.md').read_text() == 'keep\nold\n'
+
+
+async def test_a_rule_file_question_shows_the_path_when_the_file_is_large_or_unreadable(
+    tmp_path: Path, config_home: Path
+) -> None:
+    (tmp_path / 'AGENTS.md').write_text('x' * 100_000)
+    (tmp_path / 'CLAUDE.md').write_bytes(b'\xff')
+    person = await run(tmp_path, write('AGENTS.md'), write('CLAUDE.md'))
+    large, unreadable = person.asked
+    assert proposed_diff(large) is None
+    assert approval_question(large).questions[0].question.endswith('\n```\nAGENTS.md\n```')
+    assert proposed_diff(unreadable) == '--- a/CLAUDE.md\n+++ b/CLAUDE.md\n@@ -0,0 +1 @@\n+{}'
+
+
+async def test_a_write_through_a_link_to_a_rule_file_asks_as_one(tmp_path: Path, config_home: Path) -> None:
+    (tmp_path / 'AGENTS.md').write_text('old\n')
+    (tmp_path / 'notes.md').symlink_to(tmp_path / 'AGENTS.md')
+    [asked] = (await run(tmp_path, write('notes.md'))).asked
+    assert approval_question(asked).questions[0].header == RULE_FILE_HEADER
+    assert '-old' in (proposed_diff(asked) or '')
+
+
+@pytest.mark.parametrize(
+    ('command', 'paths'),
+    [
+        ('echo x > AGENTS.md', '`AGENTS.md`'),
+        ('echo x >>sub/CLAUDE.md', '`sub/CLAUDE.md`'),
+        ('echo x | tee -a CLAUDE.md', '`CLAUDE.md`'),
+        ("sed -i 's/a/b/' AGENTS.md", '`AGENTS.md`'),
+        ('perl -pi -e s/a/b/ AGENTS.md', '`AGENTS.md`'),
+        ('truncate -s 0 AGENTS.md', '`AGENTS.md`'),
+        ('rm .agents/skills/x/SKILL.md', '`.agents/skills/x/SKILL.md`'),
+        ('mv notes.md AGENTS.md', '`AGENTS.md`'),
+        ('cp notes.md AGENTS.md .claude/agents/reviewer.md', '`AGENTS.md`, `.claude/agents/reviewer.md`'),
+        ('echo "x > AGENTS.md', '`AGENTS.md`'),
+    ],
+)
+async def test_auto_asks_before_a_command_that_changes_a_rule_file(
+    tmp_path: Path, config_home: Path, command: str, paths: str
+) -> None:
+    [asked] = (await run(tmp_path, ('run_command', {'command': command}))).asked
+    [question] = approval_question(asked).questions
+    assert question.header == RULE_FILE_HEADER
+    assert question.question.startswith(f'The agent wants to change {paths}, which ')
+    assert question.question.endswith(f'\n```\n{command}\n```')
+    assert RAN == []
+
+
+async def test_reads_of_a_rule_file_run(tmp_path: Path, config_home: Path) -> None:
+    (tmp_path / 'AGENTS.md').write_text('rules')
+    person = await run(
+        tmp_path,
+        ('read_file', {'path': 'AGENTS.md'}),
+        ('run_command', {'command': 'cat AGENTS.md'}),
+        ('run_command', {'command': 'grep x .agents/skills/x/SKILL.md'}),
+    )
+    assert person.asked == []
+    assert RAN == ['cat AGENTS.md', 'grep x .agents/skills/x/SKILL.md']
+
+
+async def test_a_rule_file_asks_on_every_edit_even_when_approved_for_the_session(
+    tmp_path: Path, config_home: Path
+) -> None:
+    person = await run(tmp_path, write('AGENTS.md'), write('AGENTS.md'), person=Person(approve=True))
+    assert [asked.subject for asked in person.asked] == ['AGENTS.md', 'AGENTS.md']
+    assert (tmp_path / 'AGENTS.md').read_text() == '{}'
+
+
+@pytest.mark.parametrize(('mode', 'rule_files'), [('full', DEFAULT_RULE_FILES), ('auto', ['.agents/skills'])])
+async def test_full_or_a_glob_left_out_of_rule_files_lets_an_edit_run(
+    tmp_path: Path, config_home: Path, mode: PermissionMode, rule_files: Sequence[str]
+) -> None:
+    person = await run(tmp_path, write('AGENTS.md'), mode=mode, rule_files=rule_files)
+    assert person.asked == []
+    assert (tmp_path / 'AGENTS.md').read_text() == '{}'
+
+
+async def test_a_session_no_one_can_be_asked_in_denies_a_rule_file_edit(tmp_path: Path, config_home: Path) -> None:
+    agent = Agent(calling(write('AGENTS.md')), deps_type=type(None), capabilities=[FileSystem[None]()])
+    shell, output = runtime(tmp_path, agent)
+    shell.send_input('/permissions auto')
+    shell.send_input('add a rule')
+    shell.send_input('/exit')
+    assert await shell.run() == 'exit'
+    # The terminal renders the reply as Markdown, which styles the path's code span.
+    said = re.sub(r'\x1b\[[0-9;]*m', '', output.getvalue())
+    assert f'Tool said: {RULE_FILE_UNANSWERED.format(paths="AGENTS.md")}' in said
+    assert not (tmp_path / 'AGENTS.md').exists()
 
 
 @pytest.mark.parametrize(

@@ -5,15 +5,17 @@ the browser's question card both answer it; a typed answer denies the call with 
 plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` that asks it through
 harness `ask_permissions`. A call no handler answered, as in a session no one can be asked in, is denied by
 `DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
-`full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings always asks: see `protected_paths`.
+`full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings or a rule file (`run.rule_files`)
+always asks: see `protected_paths`.
 """
 
 import difflib
 import glob
+import shlex
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, TypeGuard
 
 from pydantic import BaseModel, ValidationError
@@ -37,6 +39,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
+from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
@@ -53,7 +56,7 @@ from pydantic_ai_harness.permissions import (
 from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests, plan_mode_guards
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
+from pydantic_ai_pax.config import DEFAULT_RULE_FILES, PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir
@@ -69,10 +72,24 @@ MODES: dict[PermissionMode, str] = {
 }
 
 HEADER = 'Approve?'
+RULE_FILE_HEADER = 'Edit a rule file?'
 APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
+RULE_FILE_UNANSWERED = (
+    "{paths} is a rule file, and editing one needs a person's approval, which no one could give in this session. "
+    'Say what you would change instead.'
+)
+RuleFileKind = Literal['instruction', 'skill', 'agent']
+_RULE_FILE_KINDS: dict[RuleFileKind, str] = {
+    'instruction': 'instructs every future session in this project',
+    'skill': 'is a skill the agent can load',
+    'agent': 'defines a sub-agent the agent can delegate to',
+}
+_RULE_FILE_KEY = 'pax_rule_file'
+_PREVIEW_LIMIT = 100_000
+"""Characters of file and arguments past which a rule-file question shows the path instead of a diff."""
 PROTECTED = "This may change Pax's own settings, which only you can approve."
 """The reason a call `Permissions` holds for `protected_paths` or `PROTECTED_COMMANDS` gives in its question."""
 
@@ -131,8 +148,8 @@ ASK_COMMANDS = (*DEFAULT_ASK_COMMANDS, r'\bplaywright\s+install\b')
 """The harness's `'auto'` asks, plus the Chromium installer the `browser` plugin suggests."""
 
 
-def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
-    """Globs for Pax's own settings, which the agent may not change without asking outside `full`.
+def protected_paths(store: SettingsStore | None = None, rule_files: Sequence[str] = ()) -> tuple[str, ...]:
+    """Globs for Pax's own settings and `rule_files`, which the agent may not change without asking outside `full`.
 
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
     name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
@@ -153,7 +170,7 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']
     # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
     # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.
-    patterns += ['.git/config', '.git/config.worktree', '.git/worktrees/*/config.worktree']
+    patterns += ['.git/config', '.git/config.worktree', '.git/worktrees/*/config.worktree', *rule_files]
     return tuple(dict.fromkeys(patterns))
 
 
@@ -163,20 +180,24 @@ def _spellings(path: Path) -> list[str]:
 
 
 def session_permissions(
-    mode: Callable[[], PermissionMode], *, store: SettingsStore | None = None
+    mode: Callable[[], PermissionMode],
+    *,
+    store: SettingsStore | None = None,
+    rule_files: Sequence[str] = DEFAULT_RULE_FILES,
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
     """What a session binds: `Permissions` reading `mode` on each call, and its two backstops.
 
-    Outside `full`, `Permissions` asks before every change to `protected_paths(store)` and every
+    Outside `full`, `Permissions` asks before every change to `protected_paths(store, rule_files)` and every
     `PROTECTED_COMMANDS` command. The runtime keeps them for the session, so approvals remembered for its
     conversations end with it. It binds the `DenyUnanswered` backstop only to runs no one can be asked in: see
     `unattended_only`.
     """
-    permissions = Permissions[AgentDepsT](
+    permissions = RuleFilePermissions[AgentDepsT](
         lambda ctx: mode(),
         ask_commands=ASK_COMMANDS,
-        protected_paths=protected_paths(store),
+        protected_paths=protected_paths(store, rule_files),
         protected_commands=PROTECTED_COMMANDS,
+        rule_files=rule_files,
     )
     return (
         permissions,
@@ -198,12 +219,110 @@ class DenyUnansweredInSession(DenyUnanswered[AgentDepsT]):
         results = await super().handle_deferred_tool_calls(ctx, requests=requests)
         if results is not None:
             for held in permission_requests(requests):
-                results.approvals[held.call.tool_call_id] = ToolDenied(UNANSWERED)
+                note = _rule_file_note(requests, held)
+                results.approvals[held.call.tool_call_id] = ToolDenied(
+                    UNANSWERED if note is None else RULE_FILE_UNANSWERED.format(paths=_listed(note.paths))
+                )
             for tool_call in _tool_call_requests(requests):
                 results.approvals[tool_call.call.tool_call_id] = ToolDenied(TOOL_UNANSWERED)
             for plan in plan_approval_requests(requests):
                 results.approvals[plan.call.tool_call_id] = ToolDenied(PLAN_UNANSWERED)
         return results
+
+
+class _RuleFileNote(BaseModel):
+    kind: RuleFileKind
+    paths: list[str]
+    """The rule files the call changes, as written in it."""
+    diff: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class _RuleFileRequest(PermissionRequest):
+    """A held edit of a rule file, with what its question shows."""
+
+    note: _RuleFileNote
+
+
+@dataclass(kw_only=True)
+class RuleFilePermissions(Permissions[AgentDepsT]):
+    """`Permissions` that notes, on a held edit of a rule file, which files it changes and the diff to show."""
+
+    rule_files: Sequence[str] = ()
+    """Globs for the rule files, matched at any depth, a folder with everything in it."""
+
+    async def after_tool_validate(
+        self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        try:
+            return await super().after_tool_validate(ctx, call=call, tool_def=tool_def, args=args)
+        except ApprovalRequired as held:
+            metadata = held.metadata or {}
+            [request] = permission_requests(
+                DeferredToolRequests(approvals=[call], metadata={call.tool_call_id: metadata})
+            )
+            note = await _note(ctx, request, self.rule_files)
+            if note is None:
+                raise
+            raise ApprovalRequired(metadata={**metadata, _RULE_FILE_KEY: note.model_dump()}) from None
+
+
+async def _note(ctx: RunContext[Any], request: PermissionRequest, globs: Sequence[str]) -> _RuleFileNote | None:
+    """What the question about a held call shows, when it changes a rule file; the diff only when small enough."""
+    if request.action == 'command':
+        words = _words(request.subject, posix=ctx.workspace.platform != 'windows')
+        matched: list[tuple[str, RuleFileKind]] = [(word, kind) for word in words if (kind := _kind(word, globs))]
+        return _RuleFileNote(kind=matched[0][1], paths=[word for word, _ in matched]) if matched else None
+    path = request.subject
+    real, current = await _current(ctx, path)
+    kind = _kind(path, globs) or (_kind(real, globs) if real else None)
+    if kind is None:
+        return None
+    small = len(current) + len(request.call.args_as_json_str()) <= _PREVIEW_LIMIT
+    return _RuleFileNote(kind=kind, paths=[path], diff=_diff(request, current) if small else None)
+
+
+def _kind(path: str, globs: Sequence[str]) -> RuleFileKind | None:
+    """The kind of rule file `path` is, by the first of `globs` matching its end or a folder it is in."""
+    location = PurePosixPath(path.replace('\\', '/').lower())
+    for pattern in globs:
+        if any(folder.match(pattern.lower()) for folder in (location, *location.parents)):
+            parts = PurePosixPath(pattern.lower()).parts
+            return 'skill' if 'skills' in parts else 'agent' if 'agents' in parts else 'instruction'
+    return None
+
+
+def _words(command: str, *, posix: bool) -> list[str]:
+    """`command`'s words, split at whitespace and shell operators as the shell would, best effort."""
+    lexer = shlex.shlex(command, posix=posix, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        return [word.strip('\'"') for word in lexer]
+    except ValueError:
+        return command.split()
+
+
+async def _current(ctx: RunContext[Any], path: str) -> tuple[str | None, str]:
+    """Where `path` leads, and its text: `''` for a new file, or one outside the working directory."""
+    workspace = ctx.workspace
+    try:
+        root = await workspace.realpath(await workspace.working_dir())
+        real = await workspace.realpath(await workspace.resolve(path, base=root))
+        inside = real == root or real.startswith(workspace.paths.join(root, ''))
+        return real, await workspace.read_text(real) if inside and await workspace.exists(real) else ''
+    except (OSError, UnicodeDecodeError, WorkspaceError):
+        return None, ''
+
+
+def _rule_file_note(requests: DeferredToolRequests, request: PermissionRequest) -> _RuleFileNote | None:
+    try:
+        return _RuleFileNote.model_validate(requests.metadata.get(request.call.tool_call_id, {})[_RULE_FILE_KEY])
+    except (KeyError, ValidationError):
+        return None
+
+
+def _listed(paths: Sequence[str]) -> str:
+    return ', '.join(f'`{path}`' for path in paths)
 
 
 @dataclass
@@ -373,7 +492,12 @@ def approval_handler(approve: Approver, *, approve_plan: PlanApprover | None = N
 
     async def ask(ctx: RunContext[AgentDepsT], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
         del ctx, token
-        answered = [await ask_permissions(requests, approve), await _ask_tool_calls(requests, approve)]
+
+        async def approve_noted(request: PermissionRequest) -> PermissionDecision:
+            note = _rule_file_note(requests, request)
+            return await approve(request if note is None else _RuleFileRequest(**vars(request), note=note))
+
+        answered = [await ask_permissions(requests, approve_noted), await _ask_tool_calls(requests, approve)]
         if approve_plan is not None:
             answered.append(await ask_plan_approval(requests, approve_plan))
         results = [result for result in answered if result is not None]
@@ -442,7 +566,7 @@ def approval_question(request: PermissionRequest) -> AskUserRequest:
         id=request.call.tool_call_id,
         questions=(
             Question(
-                header=HEADER,
+                header=RULE_FILE_HEADER if isinstance(request, _RuleFileRequest) else HEADER,
                 question=text,
                 options=tuple(options),
             ),
@@ -514,7 +638,19 @@ def approval_reason(request: PermissionRequest) -> str:
     return PROTECTED if request.person_only else request.reason
 
 
+def held_text(request: PermissionRequest) -> str:
+    """What the terminal prints in full before a question that cuts it: a rule file's whole question, else the subject."""
+    return _question_text(request) if isinstance(request, _RuleFileRequest) else request.subject
+
+
 def _question_text(request: PermissionRequest) -> str:
+    if isinstance(request, _RuleFileRequest):
+        note = request.note
+        shown = f'```diff\n{note.diff}```' if note.diff else f'```\n{request.subject}\n```'
+        return printable(
+            f'The agent wants to change {_listed(note.paths)}, which {_RULE_FILE_KINDS[note.kind]}. '
+            f'Approve only if you want this as a standing instruction:\n{shown}'
+        )
     if isinstance(request, _ToolCallRequest):
         return printable(f'{request.reason} Allow this tool call?\n{request.subject}')
     reason = approval_reason(request)
@@ -549,14 +685,21 @@ class _Write(BaseModel):
 
 
 def proposed_diff(request: PermissionRequest) -> str | None:
-    """The change a held file write would make, as a unified diff of its arguments; `None` for anything else."""
-    if request.action != 'write':
-        return None
+    """The change a held file write would make, as a unified diff; `None` for anything else.
+
+    A rule file's whole-file write is diffed against the current file, any other against an empty one.
+    """
+    if isinstance(request, _RuleFileRequest):
+        return request.note.diff
+    return _diff(request) if request.action == 'write' else None
+
+
+def _diff(request: PermissionRequest, current: str = '') -> str | None:
     try:
         write = _Write.model_validate(request.call.args_as_dict())
     except ValidationError:
         return None
-    pairs = [('', write.content)] if write.content is not None else []
+    pairs = [(current, write.content)] if write.content is not None else []
     if write.old_text is not None and write.new_text is not None:
         pairs.append((write.old_text, write.new_text))
     pairs += [(edit.old_text, edit.new_text) for edit in write.replacements or ()]

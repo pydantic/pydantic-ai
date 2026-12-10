@@ -27,7 +27,13 @@ from pydantic_ai_harness.plan_mode import PlanApprovalDecision, PlanApprovalRequ
 from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_pax.plugins import ComposerAnswerer, FullScreen, Plugin
 from pydantic_ai_pax.plugins.process_plugins import handled_session
-from pydantic_ai_pax.runtime.permissions import approval_handler, approval_question, decision, shown_in_full
+from pydantic_ai_pax.runtime.permissions import (
+    approval_handler,
+    approval_question,
+    decision,
+    held_text,
+    shown_in_full,
+)
 from pydantic_ai_pax.runtime.plan_mode import (
     plan_approval_decision,
     plan_approval_question,
@@ -97,7 +103,7 @@ class TerminalAnswerer:
             else Text(f'{terminal_text(request.call.tool_name)} waits for approval to run:\n')
         )
         if held is not None:
-            held.append(terminal_text(request.subject, keep='\t\n'))
+            held.append(terminal_text(held_text(request), keep='\t\n'))
         return await self._answer(approval_question(request), approval=True, held=held)
 
     async def ask_plan_approval(self, request: PlanApprovalRequest) -> AskUserResponse:
