@@ -760,8 +760,8 @@ agent = Agent(
 ## RestateChangedInstructions
 
 `RestateChangedInstructions(names=None)` (a separate opt-in capability, from `pydantic_ai_harness.system_reminders`)
-repeats the current text of changed `on_change='append'` agent/run instructions at the tail of each request, as
-one request-scoped part, for smaller models that keep following an instruction's first value; frontier models
+repeats the current text of changed `on_change='append'` agent/run instructions (or a note that a withdrawn one no
+longer applies) at the tail of each request, as one request-scoped part, for smaller models that keep following an instruction's first value; frontier models
 don't need it, and it can't override static instructions that contradict the change.
 
 ## TrajectoryJudge
