@@ -342,3 +342,34 @@ async def test_command_subcommands_dispatch_completion_and_validation() -> None:
     assert await registry.execute_async('/toggle') == 'toggled'
     with pytest.raises(ValueError, match='Custom usage'):
         await registry.execute_async('/toggle nope')
+
+
+@pytest.mark.parametrize('key', ['run.decision_model', 'sessions.naming_model'])
+@pytest.mark.parametrize(
+    ['typed', 'saved'],
+    [
+        ('system-one:nimble', 'system-one:nimble'),
+        ('\'"system-one:nimble"\'', 'system-one:nimble'),
+        ('null', None),
+        ("' null '", None),
+    ],
+)
+def test_config_set_reads_a_nullable_model_setting(tmp_path: Path, key: str, typed: str, saved: str | None) -> None:
+    """`/config set` takes a bare model name, as `/set` does, and still reads a JSON string or `null`."""
+    store = SettingsStore(tmp_path / 'config.db')
+    commands = Commands()
+    commands.register(Command(name='config', description='Settings', handler=lambda args: config_command(store, args)))
+    commands.execute(f'/config set {key} {typed}')
+    assert store.overrides() == {key: saved}
+
+
+@pytest.mark.parametrize('key', ['run.decision_model', 'sessions.naming_model'])
+def test_pax_config_set_of_a_bare_model_name_from_a_shell_points_to_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], key: str
+) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    with pytest.raises(SystemExit) as error:
+        _clai2(monkeypatch, store, 'config', 'set', key, 'system-one:nimble')
+    assert error.value.code == 2
+    assert f'/config set {key} system-one:nimble' in capsys.readouterr().err
+    assert store.overrides() == {}

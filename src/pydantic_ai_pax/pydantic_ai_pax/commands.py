@@ -21,6 +21,7 @@ from typing_extensions import TypedDict
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.config import (
+    NULLABLE_STRING_SETTINGS,
     SETTING_FIELDS,
     STRING_SETTINGS,
     TOOL_CALL_DISPLAYS,
@@ -397,7 +398,10 @@ def config_command(store: SettingsStore, args: list[str]) -> str:
 
 def _typed(key: str, raw: str) -> JsonValue:
     adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
-    return raw if key in STRING_SETTINGS else adapter.validate_json(raw)
+    # A nullable model name is text, except JSON `null` and the JSON string form.
+    json_form = raw.strip() == 'null' or raw.lstrip().startswith('"')
+    text = key in STRING_SETTINGS or (key in NULLABLE_STRING_SETTINGS and not json_form)
+    return raw if text else adapter.validate_json(raw)
 
 
 def refuse_widening(store: SettingsStore, args: list[str]) -> None:
