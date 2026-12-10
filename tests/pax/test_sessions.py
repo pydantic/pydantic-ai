@@ -7,13 +7,14 @@ from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
-from typing import Any, Literal
+from types import SimpleNamespace
+from typing import Any, Literal, cast
 
 import anyio
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent, AgentStreamEvent, FunctionToolCallEvent, ModelRetry, RunContext
+from pydantic_ai import Agent, AgentStreamEvent, FunctionToolCallEvent, ModelRequestContext, ModelRetry, RunContext
 from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -36,6 +37,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness import Coder
@@ -58,7 +60,9 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, PluginHost, load_plugin
-from pydantic_ai_pax.runtime.session import Session, SessionStepStore
+from pydantic_ai_pax.runtime import session as session_module
+from pydantic_ai_pax.runtime.session import ConversationWorkspace, SelectionFallback, Session, SessionStepStore
+from pydantic_ai_pax.runtime.session_runtime import _prompt_with_steering  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
 from tests.pax.test_session_browser import repository
@@ -1209,3 +1213,38 @@ async def test_session_fork_at_earlier_point_keeps_original_and_diverges_indepen
     assert quiet_fork.id != explicit_id
     assert len(session.messages) == 2
     assert replayed == 1
+
+
+async def test_a_session_without_saved_conversations_runs_plainly() -> None:
+    """No `run_code` REPL to copy, the profile's context window, and a prompt without steering."""
+    session = Session(Agent(TestModel()), deps=None)
+    assert session.repl_states is None
+    await session._copy_repl('source', 'target')  # pyright: ignore[reportPrivateUsage]
+    ctx = cast(RunContext[None], SimpleNamespace(model=SimpleNamespace(context_window=1234)))
+    assert await session._context_window(ctx) == 1234  # pyright: ignore[reportPrivateUsage]
+
+    async def echo(text: str) -> None:
+        raise AssertionError(text)
+
+    result = await _prompt_with_steering(session, 'hi', (), None, echo)
+    assert result.output == 'success (no tool calls)'
+
+
+async def test_the_selection_fallback_leaves_models_off_the_selection_alone() -> None:
+    fallback = SelectionFallback[None]('test')
+    assert fallback.get_model() is None
+    model = TestModel()
+    assert session_module._unwrapped(WrapperModel(model)) is model  # pyright: ignore[reportPrivateUsage]
+    response = ModelResponse(parts=[])
+    after = await fallback.after_model_request(
+        cast(RunContext[None], None), request_context=cast(ModelRequestContext, None), response=response
+    )
+    assert after is response
+
+
+def test_a_conversation_workspace_runs_shell_lines_locally_by_default() -> None:
+    class Sometimes(ConversationWorkspace[None]):
+        def supplies(self, messages: Sequence[ModelMessage]) -> bool:
+            return False
+
+    assert Sometimes().shell_line_workspace([]) is None

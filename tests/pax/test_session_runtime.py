@@ -6,7 +6,8 @@ import signal
 import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import ClassVar
+from types import SimpleNamespace
+from typing import ClassVar, cast
 
 import anyio
 import pytest
@@ -34,6 +35,7 @@ from pydantic_ai_pax.runtime.session import resolve_model_name
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
+from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.rendering import theme
 from tests.pax.test_tasks import task
 
@@ -418,3 +420,22 @@ async def test_close_still_closes_plugins_when_saving_an_unsaved_turn_raises(
     assert process.live.runtime(runtime.session.summary.id) is None
     assert runtime.sessions.named not in process.namer.listeners
     assert runtime.tasks not in process.tasks.views
+
+
+async def test_reload_takes_no_arguments_and_plan_approvals_are_built_once(tmp_path: Path) -> None:
+    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    runtime, _ = runtime_over(process, tmp_path / 'project')
+    with pytest.raises(ValueError, match='Usage: /reload'):
+        runtime.request_reload(['now'])
+    handler = runtime._plan_approval_handler()  # pyright: ignore[reportPrivateUsage]
+    assert runtime._plan_approval_handler() is handler  # pyright: ignore[reportPrivateUsage]
+    woken: list[bool] = []
+    runtime.editor = cast(LivePrompt, SimpleNamespace(wake=lambda: woken.append(True)))
+    assert runtime.wake() and woken == [True]
+    runtime.editor = None
+    # A session saved nowhere forks without a `run_code` REPL to copy.
+    runtime.session.conversations = None
+    assert (await runtime.fork_session(None, [])).repl_states is None
+    runtime.session.conversations = process.conversations
+    runtime.send_input('/exit')
+    assert await runtime.run() == 'exit'
