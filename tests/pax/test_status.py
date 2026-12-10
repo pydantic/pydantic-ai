@@ -517,6 +517,10 @@ def test_native_tool_status_transitions() -> None:
     replaced_final = NativeToolSearchCallPart(
         args={'queries': ['weather']}, tool_call_id='ts1', provider_name='anthropic'
     )
+    replaced_status.observe(PartEndEvent(index=0, part=replaced_final))
+    assert replaced_status.activity == 'running: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
     replaced_status.observe(PartStartEvent(index=0, part=replaced_final))
     assert replaced_status.activity == 'tool: tool_search (anthropic)'
     assert replaced_status.streamed_chars == len(replaced_delta)
@@ -524,6 +528,16 @@ def test_native_tool_status_transitions() -> None:
     replaced_status.observe(PartEndEvent(index=0, part=replaced_final))
     assert replaced_status.activity == 'running: tool_search (anthropic)'
     assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_status.observe(
+        PartStartEvent(index=1, part=NativeToolReturnPart('tool_search', [], 'ts1', provider_name='anthropic'))
+    )
+    assert replaced_status.activity == 'working'
+
+    reused = NativeToolSearchCallPart(args={'queries': ['time']}, tool_call_id='ts1', provider_name='anthropic')
+    replaced_status.observe(PartStartEvent(index=0, part=reused))
+    assert replaced_status.activity == 'tool: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta) + len(reused.args_as_json_str())
 
     code = NativeToolCallPart('code_execution', {'code': 'print(1)'}, 'c1')
     status.observe(PartStartEvent(index=4, part=code))
