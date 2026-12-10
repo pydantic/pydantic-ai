@@ -1054,7 +1054,8 @@ Scenario = Literal[
 """A scenario a capability, or `RunContext`, must handle under every engine, named `<owner>.<scenario>`.
 
 A cell of `ENGINE_SUPPORT` is D1's bar on a case's `calls`, run one per response; a scenario is a run of its own,
-such as a background call kept running across a mid-run approval, which its capability's tests script.
+such as a background call kept running across a mid-run approval, which its capability's tests script, or
+`SCENARIO_RUNS` for one the D1 suites run.
 """
 
 SCENARIOS: tuple[Scenario, ...] = get_args(Scenario)
