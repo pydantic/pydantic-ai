@@ -54,9 +54,13 @@ from pydantic_ai_harness.step_persistence.conversations import (
 )
 from pydantic_ai_pax import DEFAULT_PLUGINS, create_agent
 from pydantic_ai_pax.app import STOCK_PLUGINS, create_stock_agent
+from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, PluginHost, load_plugin
 from pydantic_ai_pax.runtime.session import Session, SessionStepStore
-from pydantic_ai_pax.runtime.sessions import PersistencePlugin
+from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
+from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
 from tests.pax.test_session_browser import repository
 
 
@@ -540,6 +544,60 @@ async def test_step_store_still_raises_errors_other_than_a_lock(tmp_path: Path) 
         await store.append_event(StepEvent(run_id='r1', kind='run_started', step_index=0))
 
 
+async def test_session_step_store_serializes_only_new_messages_per_step(tmp_path: Path) -> None:
+    """Unit test, not VCR: local SQLite snapshot bookkeeping that sends no model request."""
+    media = CountingMediaStore(database=tmp_path / 'media.db')
+    store = SessionStepStore(database=tmp_path / 'sessions.db', media_store=media, media_threshold_bytes=1)
+    agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=store)])
+
+    @agent.tool
+    def lookup(ctx: RunContext[None], q: str) -> str:
+        return q
+
+    result = await agent.run('start')
+    assert media.puts == 6  # full snapshots across 3 boundaries would serialize 9 parts (2 + 3 + 4)
+    runs = await store.list_runs()
+    latest = await store.latest_snapshot(run_id=runs[0].run_id)
+    assert latest is not None
+    assert latest.messages == result.all_messages()
+
+    # A subclass overriding only `save_snapshot` on top of `SessionStepStore` still runs its override.
+    class RedactingSessionStore(SessionStepStore):
+        async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
+            messages = [
+                replace(m, parts=[UserPromptPart(content='redacted')]) if isinstance(m, ModelRequest) else m
+                for m in snapshot.messages
+            ]
+            await super().save_snapshot(replace(snapshot, messages=messages))
+
+    redacting = RedactingSessionStore(database=tmp_path / 'redacting.db', media_store=None)
+    redacting_agent = Agent(
+        FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=redacting)]
+    )
+
+    @redacting_agent.tool_plain
+    def lookup_redacting(q: str) -> str:
+        return q
+
+    await redacting_agent.run(
+        'start',
+        model=FunctionModel(
+            lambda m, _i: (
+                ModelResponse(parts=[ToolCallPart('lookup_redacting', {'q': 'x'}, tool_call_id='call-1')])
+                if len(m) == 1
+                else ModelResponse(parts=[TextPart('done')])
+            )
+        ),
+    )
+    redacting_runs = await redacting.list_runs()
+    redacting_latest = await redacting.latest_snapshot(run_id=redacting_runs[0].run_id)
+    assert redacting_latest is not None
+    first = redacting_latest.messages[0]
+    assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
+    assert first.parts[0].content == 'redacted'
+    assert len(await redacting.list_snapshots(run_id=redacting_runs[0].run_id)) == 2
+
+
 async def test_step_store_still_raises_an_operational_error_sqlite_did_not_raise(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -949,7 +1007,7 @@ async def test_stock_agent_rebuilds_only_when_plugin_snapshot_changes(tmp_path: 
     bound = session.agent
     assert bound is not agent
     # Logfire Agent Control addresses an agent by its name, so a rebuild keeps it.
-    assert agent.name == bound.name == 'clai2'
+    assert agent.name == bound.name == 'pax'
     assert model.last_model_request_parameters is not None
     assert 'delegate_task' in {tool.name for tool in model.last_model_request_parameters.function_tools}
     session.plugins = [coder]
@@ -1024,6 +1082,44 @@ async def test_running_stock_sessions_keep_independent_plugin_snapshots(tmp_path
 def test_stock_coder_enables_delegation() -> None:
     assert next(plugin for plugin in STOCK_PLUGINS if plugin.id == 'coder').settings['sub_agents'] is True
     assert next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder').settings['sub_agents'] is False
+
+
+async def test_sessions_listing_backfill_names_parameter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`Sessions.listing()` queues untitled entries for naming by default and skips backfill with `backfill_names=False`."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    await store.save(
+        summary=ConversationSummary(id='conv-untitled', workspace=str(tmp_path), title_source='fallback'),
+        messages=[ModelRequest.user_text_prompt('hi'), ModelResponse(parts=[TextPart('hello')])],
+    )
+    session = Session[None, str](
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        conversations=store,
+        workspace=tmp_path,
+    )
+    sessions = Sessions(
+        session=session,
+        store=store,
+        context=CommandContext(
+            settings=Settings(session_namer=True),
+            store=SettingsStore(tmp_path / 'config.db'),
+            apply_setting=lambda _key, _settings: None,
+        ),
+    )
+    try:
+        backfill_calls: list[int] = []
+
+        def spy_backfill(entries: Sequence[ConversationSummary], *, client: object) -> None:
+            backfill_calls.append(len(entries))
+
+        monkeypatch.setattr(sessions.namer, 'backfill', spy_backfill)
+
+        assert len(await sessions.listing(archived=None, backfill_names=False)) == 1
+        assert backfill_calls == []
+        assert len(await sessions.listing(archived=None)) == 1
+        assert backfill_calls == [1]
+    finally:
+        sessions.close()
 
 
 async def test_session_fork_at_earlier_point_keeps_original_and_diverges_independently(tmp_path: Path) -> None:

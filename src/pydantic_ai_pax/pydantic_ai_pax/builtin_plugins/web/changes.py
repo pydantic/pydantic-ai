@@ -11,38 +11,39 @@ does. The payloads are mirrored by `web-ui/src/protocol.ts`.
 """
 
 import difflib
-import os
 import posixpath
-import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from anyio import fail_after, run_process, to_thread
+from anyio import to_thread
 
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai_harness.file_system import EditFileCallPart, ReplacementArgs, WriteFileCallPart
 from pydantic_ai_pax.builtin_plugins.web.protocol import Diff
-from pydantic_ai_pax.runtime.git_command import git_command
+from pydantic_ai_pax.runtime.git_command import GitError
+from pydantic_ai_pax.runtime.git_diff import (
+    GIT_TIMEOUT as GIT_TIMEOUT,
+    MAX_DIFF_CHARS as MAX_DIFF_CHARS,
+    MAX_FILES as MAX_FILES,
+    FileStatus,
+    GitDiffFile,
+    base_branch,
+    clip_diff_chars,
+    diff_against,
+    git,
+    run_git,
+    temp_index,
+)
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
 from pydantic_ai_pax.runtime.session import STEERING
-from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
 
 ChangeScope = Literal['turn', 'session', 'uncommitted', 'branch']
-FileStatus = Literal['A', 'M', 'D']
 
-MAX_DIFF_CHARS = 100_000
-"""Characters of one file's diff the page receives; the rest is cut, on a line boundary."""
 MAX_FILE_BYTES = 2_000_000
 """Files larger than this are listed without a diff."""
-GIT_TIMEOUT = 30
-"""Seconds one Git command may take before the panel gives up on it."""
-MAX_FILES = 300
-"""Files listed in one scope; the rest are counted in `Changes.omitted`, so a huge diff cannot stall the page."""
-_BASES = ('main', 'master', 'origin/main', 'origin/master')
-"""Branches tried, in order, as the base when `origin/HEAD` names none."""
 
 
 @dataclass(kw_only=True)
@@ -211,12 +212,14 @@ async def _other_changes(workspace: Path, since: datetime, called: set[str]) -> 
     Their earlier content is not known, so they have no diff; a file deleted this way is not seen.
     """
     try:
-        untracked = await _git(workspace, 'ls-files', '-z', '--others', '--exclude-standard')
-    except (_GitError, OSError):
+        untracked = await git(workspace, 'ls-files', '-z', '--others', '--exclude-standard', timeout=GIT_TIMEOUT)
+    except (GitError, OSError):
         return []
     try:
-        listing = await _git(workspace, 'diff', '--name-status', '-z', '--no-renames', '--relative', 'HEAD')
-    except _GitError:
+        listing = await git(
+            workspace, 'diff', '--name-status', '-z', '--no-renames', '--relative', 'HEAD', timeout=GIT_TIMEOUT
+        )
+    except GitError:
         # No commits yet.
         listing = ''
     fields = listing.split('\0')
@@ -323,11 +326,15 @@ async def _committed(workspace: Path, paths: list[str]) -> dict[str, str]:
     relative = [path for path in paths if not posixpath.isabs(path) and '\n' not in path and '\r' not in path]
     try:
         # Outside a repository `cat-file` would quit before reading its input, breaking the pipe.
-        await _run_git(workspace, 'rev-parse', '--verify', '--quiet', 'HEAD')
-        output = await _run_git(
-            workspace, 'cat-file', '--batch', input=''.join(f'HEAD:./{path}\n' for path in relative).encode()
+        await run_git(workspace, 'rev-parse', '--verify', '--quiet', 'HEAD', timeout=GIT_TIMEOUT)
+        output = await run_git(
+            workspace,
+            'cat-file',
+            '--batch',
+            input=''.join(f'HEAD:./{path}\n' for path in relative).encode(),
+            timeout=GIT_TIMEOUT,
         )
-    except (_GitError, OSError):
+    except (GitError, OSError):
         return {}
     found: dict[str, str] = {}
     at = 0
@@ -405,146 +412,58 @@ def _counts(diff: str) -> tuple[int, int]:
 
 def _cut(path: str, diff: str) -> Diff:
     """`diff` as the page receives it: cut on a line boundary past `MAX_DIFF_CHARS`."""
-    if len(diff) <= MAX_DIFF_CHARS:
-        return Diff(path=path, diff=diff)
-    cut = diff.rfind('\n', 0, MAX_DIFF_CHARS + 1)
-    return Diff(path=path, diff=diff[: cut if cut >= 0 else MAX_DIFF_CHARS], truncated=True)
+    clipped, truncated = clip_diff_chars(diff, max_chars=MAX_DIFF_CHARS)
+    return Diff(path=path, diff=clipped, truncated=truncated)
 
 
 # Git.
 
 
-class _GitError(Exception):
-    """A Git command failed; its message is what Git printed."""
-
-
-async def _git(workspace: Path, *args: str, index: Path | None = None) -> str:
-    return (await _run_git(workspace, *args, index=index)).decode(errors='replace')
-
-
-async def _run_git(workspace: Path, *args: str, input: bytes | None = None, index: Path | None = None) -> bytes:
-    """What Git printed for `args` in `workspace`; `_GitError` with its message when it fails or takes too long.
-
-    With `index`, Git uses that index file instead of the repository's own.
-    """
-    command = git_command('--no-optional-locks', '-c', 'core.quotepath=off', *args)
-    # In English, so a missing repository can be told by its message.
-    env = {**os.environ, 'LC_ALL': 'C'}
-    if index is not None:
-        env['GIT_INDEX_FILE'] = str(index)
-    try:
-        with fail_after(GIT_TIMEOUT):
-            result = await run_process(command, input=input, cwd=workspace, env=env, check=False)
-    except TimeoutError:
-        raise _GitError(f'git {args[0]} took longer than {GIT_TIMEOUT} seconds') from None
-    if result.returncode != 0:
-        raise _GitError(result.stderr.decode(errors='replace').strip() or f'git {args[0]} failed')
-    return result.stdout
-
-
 async def _git_changes(workspace: Path, *, scope: Literal['uncommitted', 'branch'], diffs: bool) -> Changes:
     try:
-        await _git(workspace, 'rev-parse', '--show-toplevel')
+        await git(workspace, 'rev-parse', '--show-toplevel', timeout=GIT_TIMEOUT)
     except OSError:
         return Changes(scope=scope, note='Git is not installed.')
-    except _GitError as exc:
+    except GitError as exc:
         if 'not a git repository' in str(exc):
             return Changes(scope=scope, note='This workspace is not in a Git repository.')
         return Changes(scope=scope, note=f'Git could not compare: {exc}')
     try:
-        await _git(workspace, 'rev-parse', '--verify', '--quiet', 'HEAD')
-    except _GitError:
+        await git(workspace, 'rev-parse', '--verify', '--quiet', 'HEAD', timeout=GIT_TIMEOUT)
+    except GitError:
         return Changes(scope=scope, note='This repository has no commits yet.')
     base: str | None = None
-    against = 'HEAD'
-    options = ('--no-color', '--no-ext-diff', '--no-textconv', '--no-renames')
     try:
         if scope == 'branch':
-            base = await _base(workspace)
+            base = await base_branch(workspace, timeout=GIT_TIMEOUT)
             if base is None:
                 return Changes(scope=scope, note='No base branch found: neither origin/HEAD nor main or master.')
-            against = (await _git(workspace, 'merge-base', 'HEAD', base)).strip()
-            listing = await _git(workspace, 'diff', '--raw', '--numstat', '-z', *options, against)
-            patch = await _git(workspace, 'diff', *options, against) if diffs else None
+            against = (await git(workspace, 'merge-base', 'HEAD', base, timeout=GIT_TIMEOUT)).strip()
+            result = await diff_against(workspace, against, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT)
         else:
-            listing, patch = await _uncommitted(workspace, options, diffs=diffs)
-    except _GitError as exc:
+            async with temp_index(workspace, intent_to_add=True, timeout=GIT_TIMEOUT) as index:
+                result = await diff_against(
+                    workspace, 'HEAD', index=index, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT
+                )
+    except GitError as exc:
         return Changes(scope=scope, base=base, note=f'Git could not compare: {exc}')
-    return _listed(Changes(scope=scope, base=base), _git_files(listing, patch))
+    return Changes(
+        scope=scope, base=base, files=[_git_file_change(entry) for entry in result.files], omitted=result.omitted
+    )
 
 
-async def _uncommitted(workspace: Path, options: tuple[str, ...], *, diffs: bool) -> tuple[str, str | None]:
-    """`git diff HEAD`'s listing and patch, with each untracked file that is not ignored as added.
-
-    Git diffs those only once the index has them, so a copy of the index marks them to be added
-    (`git add --intent-to-add`), leaving the repository's own index untouched.
-    """
-    own = workspace / (await _git(workspace, 'rev-parse', '--git-path', 'index')).strip()
-    async with temporary_directory() as folder:
-        index = folder / 'index'
-        if await to_thread.run_sync(own.exists):
-            await to_thread.run_sync(shutil.copyfile, own, index)
-        await _git(workspace, 'add', '--intent-to-add', '--', ':/', index=index)
-        listing = await _git(workspace, 'diff', '--raw', '--numstat', '-z', *options, 'HEAD', index=index)
-        patch = await _git(workspace, 'diff', *options, 'HEAD', index=index) if diffs else None
-    return listing, patch
-
-
-async def _base(workspace: Path) -> str | None:
-    """The branch this one is compared with: `origin/HEAD`'s, else the first of `_BASES` that exists."""
-    try:
-        names = [(await _git(workspace, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD')).strip()]
-    except _GitError:
-        names = []
-    for name in [*names, *_BASES]:
-        try:
-            await _git(workspace, 'rev-parse', '--verify', '--quiet', f'{name}^{{commit}}')
-        except _GitError:
-            continue
-        return name
-    return None
-
-
-def _git_files(listing: str, patch: str | None) -> list[FileChange]:
-    """The files `git diff --raw --numstat -z` lists, one snapshot of statuses and counts, with their patch.
-
-    The counts are Git's own, so the list matches `git diff --stat`. Each diff is found in `patch`, unless `None`,
-    by its file's name, so a file that changed between the two Git runs loses its diff rather than taking another's.
-    """
-    fields = listing.split('\0')
-    statuses: dict[str, str] = {}
-    counts: list[tuple[str, str, str]] = []
-    at = 0
-    while at < len(fields) - 1:
-        if fields[at].startswith(':'):
-            statuses[fields[at + 1]] = fields[at].split()[-1]
-            at += 2
-        else:
-            added, removed, path = fields[at].split('\t', 2)
-            counts.append((added, removed, path))
-            at += 1
-    bodies = {} if patch is None else _patches(patch)
-    files: list[FileChange] = []
-    for added, removed, path in counts:
-        letter = statuses.get(path)
-        status: FileStatus = 'A' if letter == 'A' else 'D' if letter == 'D' else 'M'
-        if added == '-':
-            files.append(FileChange(path=path, status=status, diff=Diff(path=path, diff=''), note='Binary file.'))
-        else:
-            diff = _cut(path, bodies.get(path, ''))
-            files.append(FileChange(path=path, status=status, added=int(added), removed=int(removed), diff=diff))
-    return files
-
-
-def _patches(patch: str) -> dict[str, str]:
-    """Each file's part of a `git diff` patch, from its `---` line on, by the name its `+++` (or `---`) line gives."""
-    found: dict[str, str] = {}
-    for block in patch.split('\ndiff --git '):
-        body = block.partition('\n--- ')[2]
-        if not body:
-            continue
-        old, _, rest = body.partition('\n+++ ')
-        new = rest.partition('\n')[0]
-        name = old if new == '/dev/null' else new
-        found[name.removeprefix('a/').removeprefix('b/')] = f'--- {body}'
-    return found
+def _git_file_change(entry: GitDiffFile) -> FileChange:
+    if entry.binary:
+        return FileChange(
+            path=entry.path, status=entry.status, diff=Diff(path=entry.path, diff=''), note='Binary file.'
+        )
+    clipped, char_truncated = clip_diff_chars(entry.diff, max_chars=MAX_DIFF_CHARS)
+    note = 'Diff output exceeded size limit.' if entry.truncated and not clipped else None
+    return FileChange(
+        path=entry.path,
+        status=entry.status,
+        added=entry.added,
+        removed=entry.removed,
+        diff=Diff(path=entry.path, diff=clipped, truncated=entry.truncated or char_truncated),
+        note=note,
+    )

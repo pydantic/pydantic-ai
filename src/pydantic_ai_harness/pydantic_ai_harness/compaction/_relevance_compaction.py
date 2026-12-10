@@ -38,6 +38,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness._inherited_settings import inherit_run_model_settings
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, tool_return_text, user_prompt_text
 from pydantic_ai_harness._usage import reserved_usage_limits
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
@@ -72,12 +73,10 @@ from pydantic_ai_harness.compaction._summarizing_compaction import (
     bridge_summary,
     extract_previous_summary,
     format_transcript,
-    inherit_run_model_settings,
-    is_legacy_summary,
     record_summary_calls,
     write_summary,
 )
-from pydantic_ai_harness.compaction._summary import WrittenSummary, is_summary_part, summary_request
+from pydantic_ai_harness.compaction._summary import WrittenSummary, is_legacy_summary, is_summary_part, summary_request
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -188,6 +187,8 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         )
         ```
     """
+
+    strategy_id = 'relevance'
 
     model: Model | KnownModelName | str
     """The judge: the model that judges each step, a decision model or any model that supports structured output."""
@@ -340,7 +341,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             return request_context
         compacted = await compact_with_span(
             request_ctx,
-            strategy='RelevanceCompaction',
+            strategy=self.strategy_id,
             messages=messages,
             compact=lambda: self.compact(messages, request_ctx),
             tokenizer=self.tokenizer,
@@ -556,7 +557,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         handle = discover_transcript_handle(ctx)
         record_receipt(
             ReceiptInfo(
-                strategy='RelevanceCompaction',
+                strategy=self.strategy_id,
                 dropped_messages=len(removed),
                 dropped_tokens=dropped_tokens,
                 by='RelevanceCompaction',

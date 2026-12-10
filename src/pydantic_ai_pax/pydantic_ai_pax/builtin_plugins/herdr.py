@@ -20,11 +20,10 @@ from pydantic_ai.capabilities import (
     on_event,
 )
 from pydantic_ai.messages import ToolCallPart
-from pydantic_ai_harness.ask_user import AskUserAnsweredEvent, AskUserRequestedEvent
 from pydantic_ai_harness.compaction import ContextUsageMeasuredEvent
 from pydantic_ai_pax.builtin_plugins.herdr_client import SOURCE, HerdrClient
-from pydantic_ai_pax.cli.install import command_name
-from pydantic_ai_pax.paths import config_dir
+from pydantic_ai_pax.builtin_plugins.run_waits import RunWaits, RunWaitsCapability
+from pydantic_ai_pax.cli.install import resume_argv
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     NoSettings,
@@ -50,9 +49,7 @@ def _resume_argv(conversation_id: str, settings_database: Path | None, *, saved:
     """
     if settings_database is None:
         return None
-    argv = [command_name(), '--resume' if saved else '--session-id', conversation_id]
-    if settings_database.resolve() != (config_dir() / 'config.db').resolve():
-        argv += ['--database', str(settings_database.resolve())]
+    argv = resume_argv(conversation_id, database=settings_database, saved=saved)
     if any(_UNSAFE_ARGUMENT.search(argument) for argument in argv):
         return None
     return list[JsonValue](argv)
@@ -63,7 +60,7 @@ class _Reporter:
         self.host = host
         self.client = client
         self.depth = 0
-        self.waiting: set[str] = set()
+        self.waits = RunWaits(on_change=self.report)
         self.last_state: tuple[str, str] | None = None
         self.last_session: tuple[str, Path, bool] | None = None
         self.last_metadata: dict[str, JsonValue] | None = None
@@ -71,13 +68,19 @@ class _Reporter:
         self.context: str | None = None
 
     def report(self, message: str = 'thinking') -> None:
-        state = 'blocked' if self.waiting else 'working' if self.depth else 'idle'
-        message = 'awaiting input' if self.waiting else message if self.depth else 'ready'
-        current = (state, message)
+        if self.waits.has_approvals:
+            current = ('blocked', 'awaiting approval')
+        elif self.waits.has_questions:
+            current = ('blocked', 'awaiting input')
+        elif self.depth:
+            current = ('working', message)
+        else:
+            current = ('idle', 'ready')
         if current == self.last_state:
             return
+        state, text = current
         lane = 'state' if self.last_state is None or state != self.last_state[0] else 'activity'
-        self.client.submit(lane, 'pane.report_agent', {'state': state, 'message': message})
+        self.client.submit(lane, 'pane.report_agent', {'state': state, 'message': text})
         self.last_state = current
 
     def title(self) -> str | None:
@@ -147,8 +150,6 @@ class _Reporter:
             return await handler()
         finally:
             self.depth -= 1
-            if not self.depth:
-                self.waiting.clear()
             self.report()
 
     async def tool(
@@ -166,28 +167,20 @@ class _Reporter:
         finally:
             self.report()
 
-    async def question(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
-        self.waiting.add(event.request.id)
-        self.report()
-
-    async def answered(self, ctx: RunContext[None], event: AskUserAnsweredEvent) -> None:
-        self.waiting.discard(event.request_id)
-        self.report()
-
     async def usage(self, ctx: RunContext[None], event: ContextUsageMeasuredEvent) -> None:
         self.context = f'{event.fraction:.0%}' if event.resolved else None
         # Mid-turn, so the sidebar's context figure keeps up during a long run.
         self.refresh()
 
     async def finished(self, event: TurnEnd) -> None:
-        self.waiting.clear()
+        self.waits.clear()
         self.report()
         self.refresh()
 
 
 @dataclass
 class _Reporting(AbstractCapability[None]):
-    """Report the run, its tool calls, open questions, and context usage as they happen."""
+    """Report the run, its tool calls, and context usage as they happen."""
 
     reporter: _Reporter
 
@@ -204,14 +197,6 @@ class _Reporting(AbstractCapability[None]):
         handler: WrapToolExecuteHandler,
     ) -> object:
         return await self.reporter.tool(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
-
-    @on_event(AskUserRequestedEvent)
-    async def _question(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
-        await self.reporter.question(ctx, event)
-
-    @on_event(AskUserAnsweredEvent)
-    async def _answered(self, ctx: RunContext[None], event: AskUserAnsweredEvent) -> None:
-        await self.reporter.answered(ctx, event)
 
     @on_event(ContextUsageMeasuredEvent)
     async def _usage(self, ctx: RunContext[None], event: ContextUsageMeasuredEvent) -> None:
@@ -241,7 +226,7 @@ class HerdrPlugin(Plugin):
         )
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        return () if self.reporter is None else (_Reporting(self.reporter),)
+        return () if self.reporter is None else (RunWaitsCapability(self.reporter.waits), _Reporting(self.reporter))
 
     async def on_session_start(self, event: SessionStart) -> None:
         if self.reporter is not None:
