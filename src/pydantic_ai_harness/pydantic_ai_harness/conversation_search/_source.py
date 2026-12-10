@@ -224,8 +224,8 @@ def _kept_tail(record: list[str], snapshot: list[str]) -> tuple[int, int, int]:
 def _part_hashes(messages: Sequence[ModelMessage]) -> Counter[str]:
     """Count the parts of `messages` by hash.
 
-    A response's part is hashed with the response it is from, such as its provider's response ID, which tells two
-    replies with the same text apart. Compaction keeps that. It can move a request's part to another request.
+    A response's part is hashed with the rest of its response, such as the response ID, which tells two replies with
+    the same text apart. A request's part is hashed alone, since compaction can move it to another request.
     """
     hashes: Counter[str] = Counter()
     for message in messages:
