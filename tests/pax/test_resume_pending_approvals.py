@@ -239,6 +239,7 @@ async def test_resume_after_crash_reasks_pending_approval(tmp_path: Path, approv
     await resumed.close('exit')
 
     assert [req.subject for req in asked_after] == [COMMAND]
+    assert 'Pending approval will be re-asked.' in output.getvalue()
     if approved:
         assert ran == [COMMAND]
         assert f'Tool said: ran {COMMAND}' in output.getvalue()
@@ -321,6 +322,8 @@ async def test_startup_resume_reasks_pending_approval(tmp_path: Path, monkeypatc
 
     assert [req.subject for req in asked_after] == [COMMAND]
     assert ran == [COMMAND]
+    # The welcome banner wraps the notice at console width, so match its tail rather than the full sentence.
+    assert 'be re-asked.' in output.getvalue()
     assert f'Tool said: ran {COMMAND}' in output.getvalue()
 
 
@@ -1014,6 +1017,13 @@ async def test_cancelled_resume_before_deferred_event_keeps_pending_checkpoint(t
         early_cancel.interrupts.cancel(exit_on_repeat=False)
         early_cancel.send_input('/exit')
     await early_cancel.close('exit')
+
+    # The early cancel settles (keeps) the row as cancelled rather than deleting it: a delete here would
+    # be indistinguishable from a settle on the restart below, which falls back to interrupted either way.
+    early_store = early_cancel.session.pending_deferred_store
+    assert early_store is not None
+    settled = await early_store.get(conversation_id)
+    assert settled is not None and settled.cancelled
 
     asked: list[PermissionRequest] = []
 

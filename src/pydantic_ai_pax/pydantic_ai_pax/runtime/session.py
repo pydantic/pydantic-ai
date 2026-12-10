@@ -334,6 +334,7 @@ class _GateAroundGroup(WrapperCapability[DepsT]):
         return await self._gate.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=gated)
 
 
+@dataclass
 class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
     """Pax's run-level `WrapUpAtLimits`: stands aside when another capability owns its `id`."""
 
