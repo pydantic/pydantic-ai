@@ -1414,7 +1414,11 @@ def is_provider_file_url(url: str) -> bool:
 
 
 _YOUTUBE_HOSTS = ('youtube.com', 'youtu.be')
-"""Hosts whose videos `GoogleModel` sends to Google as a `file_uri` for Google to fetch (see `VideoUrl.is_youtube`)."""
+"""Hosts whose videos `GoogleModel` sends to Google as a `file_uri` for Google to fetch.
+
+Broader than `VideoUrl.is_youtube`, which matches four exact hosts: on Google Cloud every `FileUrl` without
+`force_download` is sent as a `file_uri`, so any subdomain or spelling of these hosts is matched here.
+"""
 
 
 def is_youtube_url(url: str) -> bool:

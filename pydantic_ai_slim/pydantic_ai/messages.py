@@ -7171,8 +7171,8 @@ def sanitize_messages(
     - [`FileUrl`][pydantic_ai.messages.FileUrl] parts that name a file some model passes on for its provider to
       resolve with the application's credentials, unless `allow_uploaded_files=True`, just like an `UploadedFile`:
       Gemini Files API URLs in any form, including a bare `files/<id>` name, Cloud Storage URLs on
-      `storage.googleapis.com`, and any URL without a scheme. Ordinary public `http(s)` URLs are kept. A non-HTTP
-      scheme you add to `allowed_file_url_schemes` stays your opt-in for those references.
+      `storage.googleapis.com`, YouTube URLs, and any URL without a scheme. Other public `http(s)` URLs are kept.
+      A non-HTTP scheme you add to `allowed_file_url_schemes` stays your opt-in for those references.
     - [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref], resetting it
       to `None` (disable with `strip_workspace_refs=False`). The most recent reference in history is
       otherwise offered to a capability's `get_workspace`, so a client that can set it could point a
