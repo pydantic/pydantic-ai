@@ -567,6 +567,8 @@ An [on-demand capability loaded from code](capabilities/on-demand.md#loading-fro
 
 Changes to recorded model settings, today the thinking effort, are stored the same way, as [`ModelSettingsDeltaPart`][pydantic_ai.messages.ModelSettingsDeltaPart] request parts at the end of the request they apply to; see [Changing effort mid-conversation](capabilities/thinking.md#changing-effort-mid-conversation).
 
+In [traces](logfire.md), each of these three parts is recorded as a text part with a `"kind"` naming it (such as `"model-settings-delta"`), so a trace viewer can show it as an event rather than a message. All three are in the agent run span's `pydantic_ai.all_messages`. A model request span's `gen_ai.input.messages` has only what the model was sent: a `ToolAvailabilityDeltaPart` or `ModelSettingsDeltaPart` when the model takes that change natively, and never a `CapabilityLoadDeltaPart`. The announcement a model without native tool addition reads in place of a `ToolAvailabilityDeltaPart` is a system prompt, and has no `"kind"`.
+
 The guiding rule is to adapt the history to what the provider accepts without ever discarding something you meant to send. Repairs only **add** synthesized parts or **remove** parts that are fundamentally unsendable (no provider could accept them); nothing meaningful is silently dropped. Concretely, before each request Pydantic AI:
 
 - **Adds** a synthesized [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] for a tool call that has no result, telling the model the call was interrupted before a result was produced. It has [`outcome='interrupted'`][pydantic_ai.messages.BaseToolReturnPart.outcome] — a neutral outcome that (unlike `'failed'` and `'retried'`) is not surfaced as a provider error — and carries `{'pydantic_ai_synthesized_tool_return': True}` in its [`metadata`][pydantic_ai.messages.BaseToolReturnPart.metadata] so your code can tell it apart from real tool results. This also covers a call whose arguments were cut off mid-stream: the call is kept as-is and closed out the same way. Its arguments stay verbatim in the history, but the request serializers send them as `{"INVALID_JSON": "<raw args>"}` (see [`args_as_json_str`][pydantic_ai.messages.BaseToolCallPart.args_as_json_str]) so that a provider requiring an object still accepts the request.
@@ -1221,6 +1223,8 @@ A `priority` controls when the enqueued content is delivered:
 
 - `'asap'` (default): delivered at the earliest opportunity — added to the next [`ModelRequest`][pydantic_ai.messages.ModelRequest], or, if the agent would otherwise terminate before another request, used to redirect the run into one more request. Use when the new context should reach the model as soon as possible; this is what other frameworks often call **steering** an in-flight agent.
 - `'when_idle'`: delivered only when the agent would otherwise terminate, after any `'asap'` messages. Use when the agent shouldn't be interrupted but should pick up the new work — a follow-up task — once it's done with what it's doing.
+
+An [output tool](output.md#tool-output) call made while content is queued doesn't end the run: it's refused, and the content goes into the next request, whatever its priority, since the run would otherwise have ended there. See [Output while work or messages are pending](output.md#output-while-work-is-pending).
 
 A pause is never redirected, so queued content can't skip an approval or abandon a provider's job.
 
