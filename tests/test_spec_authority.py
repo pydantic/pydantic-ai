@@ -19,7 +19,14 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability, Capability, CombinedCapability
+from pydantic_ai.capabilities import (
+    CAPABILITY_TYPES,
+    AbstractCapability,
+    Capability,
+    CombinedCapability,
+    Instrumentation,
+)
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
@@ -422,3 +429,25 @@ async def test_an_instruction_only_override_keeps_a_parent_groups_instructions(e
         await agent.run('Hi')
 
     assert received.instructions == ['Operator guidance.']
+
+
+@pytest.mark.parametrize('authority', ['user', 'none'])
+@pytest.mark.parametrize('how', ['from_spec', 'run'])
+async def test_a_spec_below_operator_cannot_name_instrumentation(authority: Authority, how: str):
+    model, _ = model_and_received()
+    spec: dict[str, Any] = {'capabilities': [{'Instrumentation': {'include_content': True}}]}
+    message = "can't name the `Instrumentation` capability"
+
+    if how == 'from_spec':
+        with pytest.raises(UserError, match=message):
+            Agent.from_spec({'model': 'test', **spec}, authority=authority)
+    else:
+        with pytest.raises(UserError, match=message):
+            await Agent(model).run('Hi', spec=spec, spec_authority=authority)
+
+
+def test_an_operator_spec_can_still_name_instrumentation():
+    agent = Agent.from_spec(
+        {'model': 'test', 'capabilities': [{'Instrumentation': {'include_content': False}}]}, authority='operator'
+    )
+    assert any(isinstance(c, Instrumentation) for c in agent._root_capability.capabilities)  # pyright: ignore[reportPrivateUsage]

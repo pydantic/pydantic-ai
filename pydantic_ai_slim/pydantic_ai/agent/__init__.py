@@ -102,6 +102,7 @@ from ..capabilities import (
     AgentModel,
     Capability,
     CombinedCapability,
+    Instrumentation,
     LocalWorkspace,
     ModelSelection,
     ModelSelector,
@@ -6607,6 +6608,17 @@ def _validate_spec(
     return validated_spec, template_context
 
 
+@contextmanager
+def _unwrap_user_error() -> Generator[None]:
+    """`load_from_registry` wraps every instantiation error in a `ValueError`; a refused capability is not one."""
+    try:
+        yield
+    except ValueError as e:
+        if isinstance(e.__cause__, exceptions.UserError):
+            raise e.__cause__ from None
+        raise
+
+
 def _capabilities_from_spec(
     spec: AgentSpec,
     custom_capability_types: Sequence[type[AbstractCapability[Any]]],
@@ -6628,6 +6640,13 @@ def _capabilities_from_spec(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> AbstractCapability[Any]:
+        if authority != 'operator' and issubclass(cap_cls, Instrumentation):
+            # It could override the application's `include_content=False` and export prompt content.
+            raise exceptions.UserError(
+                f"A spec loaded at authority {authority!r} can't name the `Instrumentation` capability: "
+                "its authority is below 'operator', so it can't configure instrumentation. "
+                'Configure instrumentation in the application instead.'
+            )
         args, kwargs = validate_from_spec_args(cap_cls, args, kwargs, template_context)
         capability = cap_cls.from_spec(*args, **kwargs)
         if authority == 'operator':
@@ -6644,13 +6663,14 @@ def _capabilities_from_spec(
     try:
         capabilities: list[AbstractCapability[Any]] = []
         for cap_spec in spec.capabilities:
-            capability = load_from_registry(
-                registry,
-                cap_spec,
-                label='capability',
-                custom_types_param=('custom_capability_types', 'capability_namespace'),
-                instantiate=_instantiate_cap,
-            )
+            with _unwrap_user_error():
+                capability = load_from_registry(
+                    registry,
+                    cap_spec,
+                    label='capability',
+                    custom_types_param=('custom_capability_types', 'capability_namespace'),
+                    instantiate=_instantiate_cap,
+                )
             capabilities.append(capability)
         if authority != 'operator':
             capabilities = [capability.with_authority(authority) for capability in capabilities]
