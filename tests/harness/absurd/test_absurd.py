@@ -73,7 +73,11 @@ class _ToolProgress(CustomEvent, name='absurd_test_tool_progress'):
     label: str
 
 
-_FILE_SHAPED = {'kind': 'image-url', 'url': 'https://example.com/chart.png', 'media_type': 'image/png'}
+_FILE_SHAPED: dict[str, JsonValue] = {
+    'kind': 'image-url',
+    'url': 'https://example.com/chart.png',
+    'media_type': 'image/png',
+}
 """Tool output that is data shaped like a serialized `ImageUrl`, not a file item."""
 
 
@@ -965,7 +969,10 @@ class TestToolResults:
         async with reenter_running_task(absurd, ctx.task_id):
             result = await agent.run('go')
 
-        [content] = [p.content for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+        def returned(messages: list[ModelMessage]) -> list[Any]:
+            return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+
+        [content] = returned(result.all_messages())
         assert content == [_FILE_SHAPED]
         assert [type(item) for item in content] == [dict]
         assert calls['calls'] == 0
