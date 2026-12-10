@@ -1792,14 +1792,39 @@ class Session(Generic[DepsT, OutputT]):
         selected: str | None,
         override_models: Sequence[str],
     ) -> tuple[str, list[AgentCapability[DepsT]]]:
-        """Swap run-level model resolution and fallback for a one-turn override without rebinding `self.agent`."""
+        """Swap run-level model resolution and fallback for a one-turn override without rebinding `self.agent`.
+
+        When the run's only capability is a group subclass that supplies the workspace itself, the
+        additions are nested inside it (via `_rebound`), so core's composition keeps the group object
+        and its `get_workspace` override instead of flattening it (#16708).
+        """
+        additions: list[AgentCapability[DepsT]] = []
         if not isinstance(self._base_agent, StockAgent):
-            capabilities = [*self.plugins, SessionModels[DepsT](self._resolve_model_id)]
+            additions.append(SessionModels[DepsT](self._resolve_model_id))
         elif selected is None:
-            capabilities.append(SessionModels[DepsT](self._resolve_model_id))
+            additions.append(SessionModels[DepsT](self._resolve_model_id))
         if len(override_models) > 1:
-            capabilities.append(SelectionFallback[DepsT](*override_models))
-        return override_models[0], capabilities
+            additions.append(SelectionFallback[DepsT](*override_models))
+        if not additions:
+            return override_models[0], capabilities
+        base = [*self.plugins] if not isinstance(self._base_agent, StockAgent) else capabilities
+        if len(base) == 1 and isinstance(candidate := base[0], AbstractCapability):
+            sole = candidate
+        else:
+            sole = None
+        if (
+            sole is not None
+            and isinstance(sole, CombinedCapability)
+            and type(sole) is not CombinedCapability
+            and not sole.defer_loading
+            and _group_supplies(sole)
+        ):
+            rebound_children: list[AbstractCapability[DepsT]] = [
+                *sole.capabilities,
+                *(cast('AbstractCapability[DepsT]', addition) for addition in additions),
+            ]
+            return override_models[0], [sole._rebound(rebound_children)]
+        return override_models[0], [*base, *additions]
 
     def _per_run_capabilities(self, *, model_defaults: FamilyDefaults | None = None) -> list[AgentCapability[DepsT]]:
         """What each run adds whether or not the agent is rebound: model defaults and windows, project instructions."""
@@ -2212,16 +2237,18 @@ class Session(Generic[DepsT, OutputT]):
                 # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
                 release_freed_memory_soon()
 
-    def _reselect_for_override(self, model: str | None) -> object | None:
-        """Resolve the bound fallback's reselect token for an override run naming part of its selection.
+    def _reselect_for_override(self, active_models: Sequence[str]) -> object | None:
+        """The bound fallback's reselect token when an override run names part of its selection.
 
-        Only an override naming a session-selection model needs the token: the check in
-        `SelectionFallback.prepare_model_request` keys on it, so the bound fallback stays off even when
-        the override run's own fallback walks the rest of the selection. Other overrides need none.
+        Decided from the override's expanded members, not the raw override word: `$chain:other` expands
+        to members that may share the session selection even though the word itself never appears in it.
+        The bound fallback then stays off for the parent run (see `_SUPPRESSED_FALLBACK`), so a chain
+        override whose members all fail never falls back onto a session model the prompt never named.
+        Delegated tasks keep it: they run under a child id, where the suppression does not apply.
         """
-        if model is None or self._bound_fallback is None:
+        if self._bound_fallback is None or not any(m in self._bound_fallback.selection for m in active_models):
             return None
-        return self._bound_fallback._reselect if model in self._bound_fallback.selection else None
+        return self._bound_fallback._reselect
 
     async def _run_prompt_turn(
         self,
@@ -2237,7 +2264,11 @@ class Session(Generic[DepsT, OutputT]):
         workspace: Literal['new'] | None,
     ) -> AgentRunResult[OutputT]:
         """Run one turn, suppressing the bound session fallback while an override runs."""
-        suppressed = frozenset({token}) if (token := self._reselect_for_override(model)) is not None else frozenset()
+        suppressed = (
+            frozenset({token})
+            if model is not None and (token := self._reselect_for_override(active_models)) is not None
+            else frozenset()
+        )
         with _override_models(
             active_models if model is not None and len(active_models) == 1 else (), suppressed=suppressed
         ):

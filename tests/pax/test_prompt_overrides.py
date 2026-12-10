@@ -10,13 +10,15 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import Capability
+from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import BinaryImage, ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import RunContext
+from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.sub_agents import DelegationTasks, SubAgents, TaskControl
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.cli import headless
@@ -1039,9 +1041,12 @@ async def test_stock_single_model_override_does_not_fall_back_to_session(tmp_pat
     store.save_chain(name='pair', models=['openai:gpt-5', 'anthropic:claude-opus-4-6'])
     attempts: list[str] = []
     fail_b = {'on': True}
+    fail_a = {'on': False}
 
     async def stream_a(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         attempts.append('openai:gpt-5')
+        if fail_a['on']:
+            raise ModelHTTPError(status_code=429, model_name='openai:gpt-5', body='rate limited')
         yield 'A'
 
     async def stream_b(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -1077,12 +1082,14 @@ async def test_stock_single_model_override_does_not_fall_back_to_session(tmp_pat
         assert ended.outcome == 'failed', ended
         assert attempts == ['anthropic:claude-opus-4-6']
         assert shell.session.model == 'chain:pair'
-        # The bound fallback still serves plain turns: B failing falls back to A now that it may.
+        # The bound fallback still serves plain turns: with A failing, a plain turn falls back to B.
+        fail_a['on'] = True
         fail_b['on'] = False
         attempts.clear()
         later = await shell.run_turn(TurnStart(text='after'))
         assert later.outcome == 'completed', later.error
-        assert attempts == ['openai:gpt-5']
+        assert attempts == ['openai:gpt-5', 'anthropic:claude-opus-4-6']
+        fail_a['on'] = False
         # A single-model override to B succeeds on B alone once B recovers.
         attempts.clear()
         override_ok = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 recovered'))
@@ -1101,6 +1108,7 @@ async def test_stock_override_chain_sharing_a_member_does_not_fall_back_to_sessi
     store.save_chain(name='other', models=['openai:gpt-5', 'anthropic:claude-sonnet-4-6'])
     attempts: list[str] = []
     fail_a = {'on': True}
+    fail_c = {'on': False}
 
     async def stream_a(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         attempts.append('openai:gpt-5')
@@ -1114,6 +1122,8 @@ async def test_stock_override_chain_sharing_a_member_does_not_fall_back_to_sessi
 
     async def stream_c(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         attempts.append('anthropic:claude-sonnet-4-6')
+        if fail_c['on']:
+            raise ModelHTTPError(status_code=429, model_name='anthropic:claude-sonnet-4-6', body='rate limited')
         yield 'C'
 
     handlers = {
@@ -1148,6 +1158,13 @@ async def test_stock_override_chain_sharing_a_member_does_not_fall_back_to_sessi
         assert ended.outcome == 'completed', ended.error
         assert attempts == ['openai:gpt-5', 'anthropic:claude-sonnet-4-6']
         assert shell.session.model == 'chain:pair'
+        # Every override member failing ends the turn: the bound session fallback must not leak B in,
+        # even though its step verdict was cached when the run walked A.
+        fail_c['on'] = True
+        attempts.clear()
+        exhausted = await shell.run_turn(TurnStart(text='$chain:other all fail'))
+        assert exhausted.outcome == 'failed', exhausted
+        assert attempts == ['openai:gpt-5', 'anthropic:claude-sonnet-4-6']
         # Plain turns still use the bound session fallback (A failing falls back to B).
         attempts.clear()
         plain = await shell.run_turn(TurnStart(text='plain turn'))
@@ -1201,3 +1218,30 @@ async def test_delegated_task_in_override_turn_keeps_session_selection_fallback(
     (record,) = session.delegations.records.values()
     assert record.outcome == 'ok' and record.output == 'first done'
     await session.close_models()
+
+
+async def test_override_turn_keeps_sandbox_group_workspace(tmp_path: Path) -> None:
+    # A bare (non-stock) session with no selection model: the override's `SessionModels` must not
+    # flatten a sole group plugin that supplies the workspace itself (#16708), or its file tools
+    # would read the host folder instead of the sandbox.
+    sandbox = tmp_path / 'sandbox'
+    sandbox.mkdir()
+    working_dirs: list[str] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            working_dirs.append(await ctx.workspace.working_dir())
+
+    class SandboxGroup(CombinedCapability[None]):
+        def get_workspace(self, ctx: RunContext[None], *, ref: object) -> LocalWorkspaceBackend:
+            return LocalWorkspaceBackend(sandbox)
+
+    session = Session(
+        Agent(TestModel(custom_output_text='answer'), deps_type=type(None)),
+        deps=None,
+        workspace=tmp_path,
+        plugins=[SandboxGroup([Probe()])],
+    )
+    session.resolve_model = lambda name: TestModel(custom_output_text='answer')
+    await session.prompt('go', model='openai:gpt-5')
+    assert working_dirs == [str(sandbox.resolve())]
