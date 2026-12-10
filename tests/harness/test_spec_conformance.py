@@ -51,7 +51,7 @@ OPT_OUT: dict[str, dict[str, str]] = {
         'prose output.',
     ),
     'DaytonaSandbox': {'client': _RUNTIME_ONLY},
-    'E2BSandbox': {'client': _RUNTIME_ONLY},
+    'E2BSandbox': {'client': _RUNTIME_ONLY, 'network': 'The deprecated name of `network_options`.'},
     'KubernetesSandbox': {'defer_loading': _NO_DEFERRED_WORKSPACE},
     'ManagedPrompt': {'logfire_instance': 'A `Logfire` instance, which a spec has no form for.'},
     'ModalSandbox': {
@@ -69,7 +69,7 @@ _DISAGREEMENT = 'https://github.com/pydantic/pydantic-ai/issues/13979'
 KNOWN: dict[str, dict[str, str]] = {
     'CDPBrowser': {'policy': _DISAGREEMENT},
     'CodeMode': dict.fromkeys(('os_policy', 'monty_sandbox_url'), _DISAGREEMENT),
-    'E2BSandbox': {'network': _DISAGREEMENT},
+    'E2BSandbox': {'network_options': _DISAGREEMENT},
     'Memory': {'write_metadata': _DISAGREEMENT},
     'OpenSandbox': {'network_policy': _DISAGREEMENT},
     'Planning': {'descriptions': _DISAGREEMENT},
