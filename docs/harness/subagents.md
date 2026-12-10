@@ -359,7 +359,7 @@ orchestrator = Agent(
 | `answer_task(task_id, answer)` | Answer the question a task is waiting on. |
 | `cancel_task(task_id, force=False)` | Stop a task, and the tasks it started, before its next model request, or right away with `force=True`. |
 
-- **Reports and questions arrive as messages.** A background task's report is `<task_output>` data, and its question `<task_question>` data, on the user channel; the task-control instructions tell the model both are untrusted task data. Each task is `kind='delegation'` work in the delegating run's [`ctx.in_flight`](../capabilities/custom.md#in-flight-work): a run whose model ends while its tasks still run waits for them, and makes its next request as soon as a report or question arrives. While a task waits for an answer, the run only lists it, as `'detach'` work under the ID `<task_id>:question`, so it doesn't wait for a question its model left unanswered; the run that answers it waits for it again. The task's first work handle then settles as `succeeded`, which doesn't say how the task ends. A run that pauses with `DeferredToolRequests` waits for its tasks first.
+- **Reports and questions arrive as messages.** A background task's report is `<task_output>` data, and its question `<task_question>` data, on the user channel; the task-control instructions tell the model both are untrusted task data. Each task is `kind='delegation'` work in the delegating run's [`ctx.in_flight`](../capabilities/custom.md#in-flight-work): a run whose model ends while its tasks still run waits for them, and makes its next request as soon as a report or question arrives. An output tool call made while they run doesn't end the run: it's [refused](../output.md#output-while-work-is-pending), and the model gives its output once their reports have arrived. While a task waits for an answer, the run only lists it, as `'detach'` work under the ID `<task_id>:question`, so it doesn't wait for a question its model left unanswered; the run that answers it waits for it again. The task's first work handle then settles as `succeeded`, which doesn't say how the task ends. A run that pauses with `DeferredToolRequests` waits for its tasks first.
 - **Questions.** Each sub-agent gets an `ask_parent(question)` tool. A question moves its task to the background, since the delegating model can answer only once `delegate_task` returns, and reaches that model as a message. Turn it off per delegate with `SubAgent(can_ask_questions=False)`. A task that can't run in the background (a run-owned workspace that isn't local) gets no `ask_parent`.
 - **Limits.** `TaskControl(auto_background_after=...)` moves a task still running after that many seconds to the background. `TaskControl(max_running_tasks=...)` caps how many tasks a conversation runs at once, across its whole delegation tree. `SubAgent(resumable=False)` makes a delegate one-shot (see [Managed delegation sessions](#managed-delegation-sessions) for `one_shot`). All are off by default.
 - **Who controls a task.** Only the run that started a task can message, answer, or resume it. Any run above it can cancel it.
@@ -432,7 +432,7 @@ class DelegationPolicy(AbstractCapability):
 
 A `SubAgentWorker` serves agents to delegating agents in other processes. The delegating side lists them as `RemoteSubAgent`s, by name, and reaches them through a `SubAgentTransport`:
 
-```python {test="skip"}
+```python {test="skip - fragment: transport stands for your own SubAgentTransport"}
 from pydantic_ai import Agent
 from pydantic_ai_harness.sub_agents import RemoteSubAgent, SubAgents, SubAgentWorker, TaskControl
 
@@ -493,7 +493,7 @@ Reports default to `priority='when_idle'`, so active parents finish their curren
 
 A task's question arrives the same way, as a `TaskQuestionPart` framed as `<task_question task_id="..." agent_name="...">`. Find reports and questions in history by these types, or with `is_task_report(part)`, which also recognizes the user text earlier versions delivered them as, for example to keep them out of a transcript of what the user typed. The Vercel AI and AG-UI message conversions leave capability parts out, so reports and questions stay in server-side history.
 
-```python {test="skip"}
+```python
 from pathlib import Path
 
 from pydantic_ai import Agent
@@ -575,7 +575,7 @@ With `include_self=True`, `delegate_task` runs outside a durable unit on every e
 
 Without `include_self`, `dynamic_agents`, or `task_control`, a delegation runs in a tool activity on Temporal and inline in the parent workflow on DBOS, so a delegate's own durability does nothing. To keep it, run the delegate tool as a child workflow ([Temporal](../durable_execution/temporal.md#child-workflows), [DBOS](../durable_execution/dbos.md#child-workflows)) with [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata]:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.durable_exec.temporal import TemporalDurability
@@ -599,7 +599,7 @@ On DBOS, use `DBOSDurability()` and `SetToolMetadata(tools=['delegate_task'], db
 - Every delegate must be durable on the parent's engine: the tool body runs as workflow code.
 - On Temporal, register each delegate with the worker too, for example with an [`AgentPlugin`][pydantic_ai.durable_exec.temporal.AgentPlugin].
 - `include_self`, `inherit_tools`, `models`, `shared_capabilities`, `event_stream_handler`, `dynamic_agents`, `task_control`, and a delegate's `max_calls` rely on parent-run state the child workflow doesn't receive, so a delegation with any of them raises a `UserError`.
-- The delegate's usage isn't reliably counted in the parent run's usage, and the parent's usage limits don't bound it.
+- With `forward_usage=True`, the default, the delegate's usage is added to the parent run's usage when the child workflow returns ([Temporal](../durable_execution/temporal.md#usage-and-usage-limits), [DBOS](../durable_execution/dbos.md#usage-and-usage-limits)). Inside the child, limits see the usage as of its start.
 - The delegation depth isn't carried into the child workflow, so if a delegate's own `SubAgents` also opts in, `max_depth` counts again from each child workflow and no longer bounds the tree.
 
 ## Loading sub-agents from disk

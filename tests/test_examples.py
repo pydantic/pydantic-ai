@@ -157,17 +157,28 @@ class ExamplesConfig(BaseExamplesConfig):
 
 RUNNABLE_HARNESS_PAGES = frozenset(
     {
+        'adaptive-reasoning.md',
         'artifact-scanning.md',
         'aws-lambda.md',
         'azure-durable-task.md',
+        'bubblewrap-sandbox.md',
         'cdp-browser.md',
+        'compaction.md',
+        'computer-use.md',
         'deny-unanswered.md',
         'detect-loops.md',
+        'firecrawl-search.md',
+        'keenable-search.md',
         'memory.md',
         'pax.md',
+        'peers.md',
         'permissions.md',
+        'plan-mode.md',
         'report-remaining-budget.md',
         'report-tool-errors.md',
+        'skills.md',
+        'smart-search.md',
+        'timers.md',
         'tool-budgets.md',
         'wrap-up-at-limits.md',
     }
@@ -745,8 +756,8 @@ def test_docs_examples(
                 raise KeyError(f'Example {req} not found, check the `requires` header of this example.')
 
     known_first_party = ['pydantic_ai', 'pydantic_evals', 'pydantic_graph']
-    if _is_harness_page(example.path):
-        # Harness pages group harness imports with Pydantic AI's, like their package READMEs.
+    if _is_harness_page(example.path) or example.path.name == 'build-coding-agent.md':
+        # Harness pages and the coding-agent guide group harness imports with Pydantic AI's, like their package READMEs.
         known_first_party.append('pydantic_ai_harness')
 
     ruff_ignore: list[str] = ['D', 'Q001']
@@ -904,6 +915,9 @@ class MockMCPServer(AbstractToolset[Any]):
 text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'Write to me at [email].': 'I will.',
     # docs/models/openai.md
+    'Where is order 1234?': 'Order 1234 shipped yesterday and arrives on Friday.',
+    'What did we discuss last time?': 'We planned the Q3 launch and agreed to ship the beta first.',
+    'Summarize the next step.': 'Ship the beta to the first ten customers.',
     'Triage the open tickets.': 'The open tickets are triaged.',
     'Draft the replies.': 'The replies are drafted.',
     # docs/capabilities/thinking.md
@@ -1282,6 +1296,10 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     ),
     'Summarize the key points from this text.': 'Pydantic AI is a Python agent framework that accepts multimodal input.',
     'Why did the total jump?': 'The cart total is now $949.00 because product 42 was added.',
+    # docs/models/anthropic.md
+    'Your question': 'Here is the answer to your question.',
+    'Follow-up question': 'Here is more on that.',
+    'What is your return policy?': 'Alice, you can return any item within 30 days for a full refund.',
     # docs/models/bedrock.md
     'Search for Python best practices': 'Follow PEP 8, write tests and use type hints.',
     'First question': 'The documentation answers it in its first section.',
@@ -1298,6 +1316,15 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     # docs/models/openrouter.md
     'Answer using the reference material.': 'The reference material covers this in its overview.',
     'rm -rf /var/lib/postgresql/data': ToolCallPart(tool_name='final_result', args={'irreversible': True}),
+    # docs/harness/keenable-search.md
+    'What changed in the EU AI Act this year? Cite your sources.': 'General-purpose AI obligations took effect in August (artificialintelligenceact.eu).',
+    # docs/harness/peers.md
+    'Use list_peers to find bob, then send_message with your findings about the migration.': 'Sent bob my findings.',
+    'Review the migration findings sent by alice.': 'The migration findings look sound.',
+    # docs/harness/smart-search.md
+    'Where do we retry failed webhook deliveries?': 'In the webhook delivery worker.',
+    # docs/harness/timers.md
+    'Check the deployment status in 5 minutes and report back.': 'The deployment finished and all health checks pass.',
     # docs/native-tools.md
     'Design a caching strategy for our API. Consult your advisor first.': 'Cache reads at the edge and invalidate on write.',
     'What does the collection say about pydantic?': 'Based on the collection, Pydantic is ...',
@@ -1318,6 +1345,8 @@ model_routes: dict[str, str] = {
 }
 
 tool_responses: dict[tuple[str, str], str] = {
+    # docs/capabilities/handle-deferred-tool-calls.md: the approved refund ran, in a streamed run
+    ('issue_refund', 'Refunded $50 for order 1234'): "I've refunded $50 for order 1234.",
     (
         'weather_forecast',
         'The forecast in Paris on 2030-01-01 is 24°C and sunny.',

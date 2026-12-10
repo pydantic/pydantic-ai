@@ -52,7 +52,7 @@ pip/uv-add "pydantic-ai-harness[pgtask]" "pydantic-ai-slim[openai]"
 
 pgtask keeps its state in tables in your database. Create them once per database:
 
-```python {test="skip"}
+```python {test="skip - fragment: awaits at the top level; needs a Postgres database for pgtask"}
 from pgtask import Client
 
 client = await Client.connect('postgresql://localhost/agents')
@@ -64,7 +64,7 @@ await client.migrate()
 Give the agent a `name` and write a pgtask task that runs it. Then add tasks to the queue, and run a
 worker to process them:
 
-```python {test="skip"}
+```python {test="skip - needs a Postgres database for pgtask"}
 from pgtask import Client, Task, TaskRegistry, Worker
 from pydantic_ai import Agent
 from pydantic_ai_harness.pgtask import PGTaskDurability
@@ -187,6 +187,10 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   left after the current one; after that, the model error fails the attempt and pgtask's own retry
   applies. The suspension leaves `agent.run` as pgtask's own signal, so an `on_model_request_error`
   hook that handles every exception has to re-raise it.
+- A model request that streams again after pgtask retries the task, or after a `retry_after` wait, reports a higher
+  [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on the
+  [`origin`](../agent.md#replaced-responses) of its events, so an `event_stream_handler` can drop the earlier run's
+  events. It adds the task's attempt to the waits the request already made, so it can skip numbers.
 
 ## Waiting for approvals and answers
 
@@ -225,6 +229,12 @@ protect the database as you would the tasks themselves, and authorize the approv
 The suspension leaves `agent.run` as pgtask's own signal, as a durable sleep does; let it
 propagate to the worker. Changing a wait's `name`, or adding or removing a wait, changes the task's
 step names, so let in-flight tasks finish on the previous version before deploying it.
+
+Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
+requires approval or is external to a capability that resolves deferred tool calls, such as
+`HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
+on the call before, so tasks already in flight that call `run_stream()` with such a capability resume
+with a different step sequence: let them finish on the previous version before upgrading.
 
 ## Running tools at the same time
 

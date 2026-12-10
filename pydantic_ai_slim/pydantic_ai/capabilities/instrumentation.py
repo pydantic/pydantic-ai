@@ -5,6 +5,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Awaitable, Callable
 from dataclasses import KW_ONLY, dataclass, field, replace
+from types import MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
@@ -40,6 +41,7 @@ from pydantic_ai._instrumentation import (
     track_top_level_conversation,
 )
 from pydantic_ai._output import build_retried_tool_return
+from pydantic_ai._telemetry import bind_tool_call_span
 from pydantic_ai._utils import UNSET, Unset
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -125,6 +127,31 @@ def _default_settings() -> InstrumentationSettings:
     from pydantic_ai.models.instrumented import InstrumentationSettings
 
     return InstrumentationSettings()
+
+
+def _run_otel_messages(
+    settings: InstrumentationSettings,
+    message_history: list[ModelMessage],
+    new_messages: list[ModelMessage],
+    mcp_url_ids: frozenset[str],
+) -> tuple[str, int]:
+    """The run's history as OTel messages JSON, and the index of the first entry from `new_messages`, which end it.
+
+    The index counts OTel entries, not `ModelMessage`s: a request makes one entry per role.
+    """
+    from pydantic_ai.models.instrumented import (
+        _DEFAULT_MESSAGES_TO_OTEL_MESSAGES,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    convert = settings.messages_to_otel_messages
+    if isinstance(convert, MethodType) and convert.__func__ is _DEFAULT_MESSAGES_TO_OTEL_MESSAGES:
+        # The built-in conversion converts each message on its own, so the history can be converted in two
+        # pieces, converting each message once.
+        old = convert(message_history[: len(message_history) - len(new_messages)], mcp_url_ids=mcp_url_ids)
+        return safe_to_json([*old, *convert(list(new_messages), mcp_url_ids=mcp_url_ids)]).decode(), len(old)
+    otel_messages = convert(list(message_history), mcp_url_ids=mcp_url_ids)
+    all_messages = safe_to_json(otel_messages).decode()
+    return all_messages, len(otel_messages) - len(convert(list(new_messages), mcp_url_ids=mcp_url_ids))
 
 
 @dataclass
@@ -234,6 +261,7 @@ class Instrumentation(AbstractCapability[Any]):
         include_binary_content: bool = True,
         include_content: bool = True,
         include_model_request_parameters: bool = True,
+        include_message_history: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
     ) -> Instrumentation:
@@ -263,6 +291,7 @@ class Instrumentation(AbstractCapability[Any]):
                 include_binary_content=include_binary_content,
                 include_content=include_content,
                 include_model_request_parameters=include_model_request_parameters,
+                include_message_history=include_message_history,
                 version=version,
                 use_aggregated_usage_attribute_names=use_aggregated_usage_attribute_names,
             ),
@@ -422,11 +451,6 @@ class Instrumentation(AbstractCapability[Any]):
             )
         )
         history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids)
-        otel_messages = settings.messages_to_otel_messages(list(message_history), mcp_url_ids=history_ids)
-        attrs: dict[str, Any] = {
-            'pydantic_ai.all_messages': safe_to_json(otel_messages).decode(),
-            **settings.system_instructions_attributes(last_instructions),
-        }
 
         if new_messages is None:
             # A failed run records the last request it sent, which ends with the run's own messages. They start at the
@@ -446,11 +470,11 @@ class Instrumentation(AbstractCapability[Any]):
                 len(message_history),
             )
             new_messages = message_history[max(min(first, self._run_start), len(message_history) - len(added)) :]
-        # Counted in `pydantic_ai.all_messages` entries, not `ModelMessage`s: a request makes one entry
-        # per role, so a system prompt and a user prompt make two.
-        new_message_index = len(otel_messages) - len(
-            settings.messages_to_otel_messages(list(new_messages), mcp_url_ids=history_ids)
-        )
+        all_messages, new_message_index = _run_otel_messages(settings, message_history, new_messages, history_ids)
+        attrs: dict[str, Any] = {
+            'pydantic_ai.all_messages': all_messages,
+            **settings.system_instructions_attributes(last_instructions),
+        }
         if new_message_index > 0:
             attrs['pydantic_ai.new_message_index'] = new_message_index
 
@@ -702,7 +726,7 @@ class Instrumentation(AbstractCapability[Any]):
         *,
         span_name: str,
         attributes: dict[str, Any],
-        action: Callable[[], Awaitable[Any]],
+        action: Callable[[Span], Awaitable[Any]],
         serialize_result: Callable[[Any], str],
         run_context: RunContext[Any],
         handle_tool_control_flow: bool = False,
@@ -735,7 +759,7 @@ class Instrumentation(AbstractCapability[Any]):
             set_status_on_exception=False,
         ) as span:
             try:
-                result = await action()
+                result = await action(span)
             except (CallDeferred, ApprovalRequired) as exc:
                 self._record_deferral(span, exc, handle_tool_control_flow=handle_tool_control_flow)
                 raise
@@ -822,10 +846,20 @@ class Instrumentation(AbstractCapability[Any]):
             # backends can recognize the session tree; the tool span is shared with classic runs,
             # which stay unmarked.
             attributes['pydantic_ai.realtime'] = True
+        if (answered_by := ctx._answered_by) is not None:  # pyright: ignore[reportPrivateUsage]
+            # Identity, not content, so it's recorded whatever `include_content` says.
+            attributes['pydantic_ai.approval.answered_by'] = answered_by
+
+        async def call_with_bound_span(span: Span) -> Any:
+            # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
+            # `opentelemetry-api` versions leaves an enclosing run's span current.
+            with bind_tool_call_span(span, run_id=ctx.run_id):
+                return await handler(args)
+
         return await self._run_tool_span(
             span_name=self._instrumentation_names.get_tool_span_name(call.tool_name),
             attributes=attributes,
-            action=lambda: handler(args),
+            action=call_with_bound_span,
             serialize_result=lambda value: tool_return_ta.dump_json(
                 tool_result_otel_value(value, self.settings)
             ).decode(),
@@ -896,7 +930,7 @@ class Instrumentation(AbstractCapability[Any]):
         return await self._run_tool_span(
             span_name=names.get_output_tool_span_name(span_target),
             attributes=attributes,
-            action=lambda: handler(output),
+            action=lambda _span: handler(output),
             serialize_result=lambda value: safe_to_json(
                 serialize_any(tool_result_otel_value(value, self.settings))
             ).decode(),
