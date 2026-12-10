@@ -851,6 +851,21 @@ async def test_a_served_toolset_is_prepared_once_however_the_others_change() -> 
     assert events == snapshot(['run a', 'run b', 'run c', 'exit a', 'exit c', 'exit b'])
 
 
+async def test_a_served_toolset_stamps_no_toolset_id_on_its_tools() -> None:
+    """`_Served.id` is `None`, so core stamps no id-derived `toolset_id` when it merges the served tools."""
+
+    def greet() -> str:
+        return 'hi'
+
+    served = _Served[None](lambda: [])
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    await served.enter(FunctionToolset([greet]), ctx)
+    tools = await served.get_tools(ctx)
+    assert [tool.tool_def.toolset_id for tool in tools.values()] == [None]
+    assert served.label == '_Served'
+    await served.__aexit__(None, None, None)
+
+
 @pytest.mark.moves_cache_prefix(reason='a plugin whose tools failed to start mid-run binds them from the next prompt')
 async def test_a_toolset_that_fails_to_start_is_reported_to_the_model(tmp_path: Path) -> None:
     source = GREETER.replace(

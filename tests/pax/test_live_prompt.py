@@ -1417,24 +1417,28 @@ async def test_ctrl_o_shows_output_already_printed_to_scrollback_on_the_alternat
 
 async def test_idle_descriptions_and_queue_actions_without_a_turn() -> None:
     async with editor() as (live, _, _):
-        assert [live.input_action(key) for key in ('ctrl-l', 'ctrl-v', 'ctrl-r')] == [
+        assert [live.calibration.input_action(key) for key in ('ctrl-l', 'ctrl-v', 'ctrl-r')] == [
             'clear transcript',
             'paste image',
             'search history',
         ]
-        assert live.binding_action('steer') == 'no active steering target'
-        live.unrecognized_key('\x1b[99~')  # No key test open: nothing to report.
+        assert live.calibration.input_action(live.bindings().key('steer')) == 'no active steering target'
+        live.calibration.unrecognized('\x1b[99~')  # No key test open: nothing to report.
         live.busy_delivery = lambda: 'next-checkpoint'
-        assert not live.checkpoint_delivery('steer me')  # Nothing runs, is queued or is edited.
+        # Idle (not editing, nothing queued): checkpoint delivery must not consume the draft.
+        assert not live.delivery.checkpoint(
+            'steer me', draft=live.buffer, active_turn=False, editing=False, has_queued=False
+        )
+        assert live.buffer.text == '' and live.queued_prompts() == []
         live.submit('first')
         live.submit('second')
         live.buffer.replace('steer me')
-        assert live.binding_action('send') == 'choose delivery'
+        assert live.send_route() == 'choose'
         first, second = live.queued_prompts()
         live.edit_queue_entry(first)
-        assert live.binding_action('send') == 'choose save delivery'
+        assert live.send_route() == 'choose-save'
         live.busy_delivery = lambda: 'after-turn'
-        assert live.binding_action('send') == 'save queued edit'
+        assert live.send_route() == 'save'
         live.edit_queue_entry(second)  # Editing another ends the first edit.
         live.stop_editing()
         # Keys typed before the queue panel arms go to the composer, not to its actions.
@@ -1448,7 +1452,7 @@ async def test_idle_descriptions_and_queue_actions_without_a_turn() -> None:
         live.feed('s')  # No turn runs, so nothing steers.
         assert live.notice == 'Cannot steer this input now. Commands and shell lines never steer.'
         # A delivery choice ignores keys that are not its own, and holds the draft through a wakeup.
-        live.choose_delivery()
+        live.delivery.choose()
         await anyio.lowlevel.checkpoint()
         live.feed('x')
         live.take_queued()
@@ -1467,12 +1471,12 @@ async def test_send_describes_answering_a_question_and_a_checkpoint_delivery() -
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(live.questions.ask, AskUserRequest(id='request', questions=(question,)))
             await anyio.wait_all_tasks_blocked()
-            assert 'answer' in live.binding_action('send').lower()
+            assert live.send_route() == 'question'
             live.questions.submit(None)
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(live.interrupts.run, release.wait())
             await anyio.wait_all_tasks_blocked()
             live.busy_delivery = lambda: 'next-checkpoint'
             live.buffer.replace('steer me')
-            assert live.binding_action('send') == 'next checkpoint'
+            assert live.send_route() == 'next-checkpoint'
             release.set()

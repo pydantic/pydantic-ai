@@ -709,13 +709,37 @@ async def test_git_email_gives_up_while_git_is_looked_up(monkeypatch: pytest.Mon
     assert await logfire_session.git_email(cwd=Path()) is None
 
 
-async def test_a_tracing_started_twice_is_tracked_once_and_matches_only_its_own_errors() -> None:
+async def test_a_tracing_started_twice_records_a_run_error_once() -> None:
     tracing = SessionTracing(instance=logfire.Logfire(), session_id=lambda: None)
     tracing.start(None)
     tracing.start(None)
-    assert logfire_session._live_tracings().count(tracing) == 1  # pyright: ignore[reportPrivateUsage]
+    error = ValueError('boom')
+
+    async def handler() -> None:
+        raise error
+
+    with pytest.raises(ValueError, match='boom'):
+        await tracing.wrap_run(SimpleNamespace(), handler=handler)  # pyright: ignore[reportArgumentType]
+    # A duplicate registration would record the error twice, so a second match would still succeed.
+    assert tracing.raised_in_run(error)
+    assert not tracing.raised_in_run(error)
+    tracing.end('exit')
+
+
+async def test_raised_in_run_matches_only_errors_that_left_a_run() -> None:
+    tracing = SessionTracing(instance=logfire.Logfire(), session_id=lambda: None)
+    tracing.start(None)
     first, second = ValueError('first'), ValueError('second')
-    tracing._run_errors.extend([first, second])  # pyright: ignore[reportPrivateUsage]
+
+    async def failing(error: Exception) -> None:
+        async def handler() -> None:
+            raise error
+
+        with pytest.raises(type(error)):
+            await tracing.wrap_run(SimpleNamespace(), handler=handler)  # pyright: ignore[reportArgumentType]
+
+    await failing(first)
+    await failing(second)
     assert tracing.raised_in_run(second)
     assert not tracing.raised_in_run(second)
     assert tracing.raised_in_run(first)

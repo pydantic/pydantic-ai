@@ -6,7 +6,7 @@ import signal
 import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import ClassVar, cast
+from typing import Any, ClassVar
 
 import anyio
 import pytest
@@ -20,9 +20,10 @@ from rich.style import Style
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import HandleDeferredToolCalls
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import ModelMessage, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import DeferredToolRequests
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import (
     AskUserAnsweredEvent,
@@ -448,15 +449,22 @@ async def test_every_run_binds_the_same_terminal_plan_approval(tmp_path: Path) -
     runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
     runtime.console = Console(file=io.StringIO(), force_terminal=True)
     runtime.plan_mode.set_active(True)
-    [first], [second] = (
-        [
-            cast(object, capability)
-            for capability in runtime.run_plugins()
-            if isinstance(capability, HandleDeferredToolCalls)
-        ]
-        for _ in range(2)
-    )
-    assert first is second
+    handlers: list[HandleDeferredToolCalls[Any]] = [
+        capability for capability in runtime.run_plugins() if isinstance(capability, HandleDeferredToolCalls)
+    ]
+    assert len(handlers) == 1
+    [handler] = handlers
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run')
+    # An unrelated approval is left for later handlers without asking, which pins this handler
+    # without reaching for its identity.
+    requests = DeferredToolRequests(approvals=[ToolCallPart('other', {}, tool_call_id='x')])
+    results = await handler.handle_deferred_tool_calls(ctx, requests=requests)
+    assert results is not None and results.approvals == {} and results.calls == {}
+    second_handlers: list[HandleDeferredToolCalls[Any]] = [
+        capability for capability in runtime.run_plugins() if isinstance(capability, HandleDeferredToolCalls)
+    ]
+    assert len(second_handlers) == 1
+    assert id(second_handlers[0]) == id(handler)
 
 
 async def test_wake_reaches_the_editor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -189,7 +189,7 @@ class _Served(AbstractToolset[DepsT]):
     )
 
     @property
-    def id(self) -> str | None:  # pragma: no cover -- required by `AbstractToolset`; nothing reads a step toolset's id.
+    def id(self) -> str | None:
         return None
 
     async def for_run(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT]:
@@ -236,7 +236,11 @@ class _Served(AbstractToolset[DepsT]):
 
 @dataclass
 class _ToolsOnly(WrapperToolset[DepsT]):
-    """The tools alone, while their plugin stays loaded: instructions arrive with its binding on the next prompt."""
+    """The tools alone, while their plugin stays loaded: instructions arrive with its binding on the next prompt.
+
+    `_Served` never asks it for instructions; anyone exposing a `_ToolsOnly` elsewhere must keep that, or the
+    plugin's instructions would be sent twice.
+    """
 
     loaded: Callable[[], bool]
 
