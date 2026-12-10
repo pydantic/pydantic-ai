@@ -78,6 +78,13 @@ use OpenTelemetry traces in your evals, or send evaluation results to [logfire](
 pip/uv-add 'pydantic-evals[logfire]'
 ```
 
+The opt-in [pytest plugin](evals/how-to/pytest.md#use-the-eval-marker), which runs a dataset from a `pytest.mark.eval`
+test, has its own extra:
+
+```bash
+pip/uv-add 'pydantic-evals[pytest]'
+```
+
 ## Pydantic Evals Data Model
 
 Pydantic Evals is built around a simple data model:

@@ -1,3 +1,7 @@
+---
+description: "Run a Pydantic Evals dataset from pytest: assert on the report in an ordinary test with your fixtures, or run it from a pytest.mark.eval test."
+---
+
 # Pytest Integration
 
 Run a [`Dataset`][pydantic_evals.dataset.Dataset] as part of your pytest suite, with the fixtures you already have.

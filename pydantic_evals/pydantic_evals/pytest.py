@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 import pytest
 from typing_extensions import TypedDict
 
-from ._utils import check_min_assertion_pass_rate, get_event_loop
+from ._utils import check_min_assertion_pass_rate, run_until_complete
 from .dataset import Dataset
 from .reporting import EvaluationReport
 
@@ -242,7 +242,8 @@ def _evaluate(
     except AssertionError as e:
         # The terminal summary shows a failed eval test's report unless it's turned off, so the message needn't.
         in_summary = pyfuncitem.config.getoption(_EVAL_REPORT_OPTION) != 'none'
-        pytest.fail(str(e) if in_summary else f'{e}\n\n{rendered}', pytrace=False)
+        # Raised `from None`: `pytest.fail` would chain it to this error and print the message twice.
+        raise pytest.fail.Exception(str(e) if in_summary else f'{e}\n\n{rendered}', pytrace=False) from None
     if test_config.report_check is not None:
         test_config.report_check(report)
 
@@ -309,7 +310,7 @@ def _logfire_eval_url(report: EvaluationReport[Any, Any, Any]) -> str | None:
 def _call_task_factory(factory: Callable[..., Any], fixtures: dict[str, Any]) -> Callable[[Any], Any]:
     task = factory(**fixtures)
     if inspect.isawaitable(task):
-        task = get_event_loop().run_until_complete(task)
+        task = run_until_complete(task)
     if not callable(task):
         raise TypeError('A `pytest.mark.eval(..., task_factory=True)` test must return the task callable.')
     return task

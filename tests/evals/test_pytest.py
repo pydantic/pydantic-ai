@@ -29,8 +29,8 @@ pytestmark = pytest.mark.skipif(not imports_successful(), reason='pydantic-evals
 
 
 def test_eval_mark_accepts_every_dataset_evaluate_argument() -> None:
-    """The marker passes `Dataset.evaluate`'s keyword arguments through, so a new one must be added here too."""
-    parameters = set(inspect.signature(Dataset.evaluate).parameters) - {'self', 'task'}
+    """The marker passes `Dataset.evaluate_sync`'s keyword arguments through, so a new one must be added here too."""
+    parameters = set(inspect.signature(Dataset.evaluate_sync).parameters) - {'self', 'task'}
     assert _EVALUATE_KWARGS == parameters
 
 
@@ -700,6 +700,7 @@ def test_eval_mark_failure_leaves_the_report_to_the_terminal_summary(pytester: p
     result.assert_outcomes(failed=1)
     # The report table is shown once, in the summary, rather than in the failure message as well.
     assert result.stdout.str().count('Evaluation Summary') == 1
+    assert 'During handling of the above exception' not in result.stdout.str()
 
 
 def test_eval_mark_failure_shows_the_report_when_the_summary_is_off(pytester: pytest.Pytester) -> None:
@@ -719,6 +720,46 @@ def test_eval_mark_failure_shows_the_report_when_the_summary_is_off(pytester: py
     result.assert_outcomes(failed=1)
     assert 'Pydantic Evals' not in result.stdout.str()
     assert result.stdout.str().count('Evaluation Summary') == 1
+
+
+@pytest.mark.parametrize(
+    'flag, shown',
+    [
+        ('include_input', 'the-input'),
+        ('include_metadata', 'the-metadata'),
+        ('include_output', 'the-output'),
+        ('include_expected_output', 'the-expected'),
+        ('include_error_stacktrace', 'Traceback'),
+    ],
+)
+@pytest.mark.parametrize('enabled', [True, False])
+def test_eval_mark_report_flags(pytester: pytest.Pytester, flag: str, shown: str, enabled: bool) -> None:
+    marker_arguments = f'flagged, {flag}={enabled}, fail_on_task_failures=False, require_assertions=False'
+    pytester.makepyfile(
+        _with_dataset(
+            f"""
+            flagged = Dataset(
+                name='flagged',
+                cases=[
+                    Case(name='ok', inputs='the-input', expected_output='the-expected', metadata='the-metadata'),
+                    Case(name='boom', inputs='boom'),
+                ],
+            )
+
+
+            @pytest.mark.eval({marker_arguments})
+            def test_task(text: str) -> str:
+                if text == 'boom':
+                    raise ValueError
+                return 'the-output'
+            """
+        )
+    )
+
+    result = _run(pytester)
+
+    result.assert_outcomes(passed=1)
+    assert (shown in result.stdout.str()) is enabled
 
 
 def test_eval_mark_rejects_multiple_markers(pytester: pytest.Pytester) -> None:
