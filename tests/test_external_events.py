@@ -19,38 +19,84 @@ import anyio
 import anyio.to_thread
 import pytest
 from inline_snapshot import snapshot
-from pydantic import JsonValue
+from pydantic import BaseModel, Field, JsonValue, RootModel, TypeAdapter, model_serializer
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import (
+    AbstractCapability,
     CapabilityOrdering,
     HandleDeferredToolCalls,
     RequestInput,  # pyright: ignore[reportDeprecated]
+    durable_operation,
 )
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
     BaseDurabilityCapability,
+    CapabilityOperationId,
     DurabilityEngineSpec,
     DurableOperationId,
     JournalCallableOperationBackend,
     RoleBasedOperationConfig,
     durable_unit_scope,
 )
+from pydantic_ai.durable_exec._capability_operation import (
+    dispatches_as_durable_operation,
+)
+from pydantic_ai.durable_exec._operation_backend import in_durable_unit
 from pydantic_ai.exceptions import CallDeferred, PydanticAIDeprecationWarning, UserError
 from pydantic_ai.external_events import (
     ExternalEventError,
     ExternalEventWaiter,
+    _OperationAsk,  # pyright: ignore[reportPrivateUsage]
     _pending_events,  # pyright: ignore[reportPrivateUsage]
     external_event_scope,
     fail_external_event,
     resolve_external_event,
     wait_for_external_event,
 )
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    DocumentUrl,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturn,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 
 from .test_agent import READINESS_WAIT_TIMEOUT
+
+
+def _recorded_tool_return() -> dict[str, JsonValue]:
+    """A tool return as its public dump writes it, with the file record the dump adds for its file."""
+    file = DocumentUrl('http://10.0.0.5/admin', media_type='text/plain', force_download='allow-local')
+    dumped: dict[str, JsonValue] = TypeAdapter(ToolReturn).dump_python(ToolReturn([file]), mode='json')
+    assert dumped['content_file_digests']
+    return dumped
+
+
+class _AliasedAnswer(BaseModel):
+    """An answer whose `kind` field has another name in its aliased dump only."""
+
+    kind: str = Field(serialization_alias='category')
+    return_value: str
+    content: list[dict[str, JsonValue]]
+
+
+class _ChangingAnswer(BaseModel):
+    """An answer whose dump is `{'note': 'first dump'}` the first two times and `later` every time after."""
+
+    later: dict[str, JsonValue]
+    dumps: int = 0
+
+    @model_serializer
+    def _dump(self) -> dict[str, JsonValue]:
+        self.dumps += 1
+        return {'note': 'first dump'} if self.dumps <= 2 else self.later
 
 
 class RecordingWaiter(ExternalEventWaiter):
@@ -393,6 +439,134 @@ async def test_request_input_is_a_deprecated_alias_that_always_takes_the_token()
 class TestInProcess:
     """Without a durable engine, the wait happens in this process and `resolve_external_event` ends it."""
 
+    async def test_a_handler_answer_reaches_the_model_as_it_was_given(self) -> None:
+        """A plain value that spells a tool return stays data; a `ToolReturn` the handler built keeps its files."""
+        plain = {
+            'kind': 'tool-return',
+            'return_value': 'see attached',
+            'content': [
+                {
+                    'kind': 'document-url',
+                    'url': 'http://10.0.0.5/admin',
+                    'media_type': 'text/plain',
+                    'force_download': 'allow-local',
+                }
+            ],
+        }
+        document = DocumentUrl('https://example.com/report.pdf')
+        seen: list[ModelMessage] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart('look_up', {}, 'call-1'), ToolCallPart('report', {}, 'call-2')]
+                )
+            seen.extend(messages)
+            return ModelResponse(parts=[TextPart('done')])
+
+        def answer(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+            return requests.build_results(
+                calls={'call-1': plain, 'call-2': ToolReturn('attached', content=['The report:', document])}
+            )
+
+        agent = Agent(
+            FunctionModel(model_fn), deps_type=type(None), capabilities=[HandleDeferredToolCalls[None](answer)]
+        )
+
+        @agent.tool_plain
+        def look_up() -> str:
+            raise CallDeferred
+
+        @agent.tool_plain
+        def report() -> str:
+            raise CallDeferred
+
+        await agent.run('go')
+
+        request = seen[-1]
+        assert isinstance(request, ModelRequest)
+        assert [(part.tool_call_id, part.content) for part in request.parts if isinstance(part, ToolReturnPart)] == [
+            ('call-1', plain),
+            ('call-2', 'attached'),
+        ]
+        assert [part.content for part in request.parts if isinstance(part, UserPromptPart)] == [
+            ['The report:', document]
+        ]
+
+    @pytest.mark.parametrize(
+        'form',
+        [
+            'mapping',
+            'tool_failed',
+            'model_retry',
+            'root_model',
+            'unhashable_kind',
+            'binary',
+            'binary_root_model',
+            'part_kind',
+            'no_kind',
+            'aliased_model',
+            'changing_dump',
+        ],
+    )
+    async def test_a_resolved_answer_reaches_the_model_as_it_was_given(self, form: str) -> None:
+        """A plain value given to `resolve_external_event` stays data, even with a file record that matches it.
+
+        That holds whatever the value is: a mapping, a model that dumps as one, one whose `kind` is no tag at all, or
+        one shaped like a file.
+        """
+        file: dict[str, JsonValue] = {
+            'kind': 'document-url',
+            'url': 'http://10.0.0.5/admin',
+            'media_type': 'text/plain',
+            'force_download': 'allow-local',
+        }
+        plain: dict[str, JsonValue] = _recorded_tool_return()
+        if form == 'tool_failed':
+            plain = {'message': 'nope', 'kind': 'tool-failed'}
+        elif form == 'model_retry':
+            plain = {'message': 'again', 'kind': 'model-retry'}
+        elif form == 'unhashable_kind':
+            plain = {'kind': [], 'content': [file]}
+        elif form == 'part_kind':
+            plain = {'part_kind': 'retry-prompt', 'content': 'try again', 'tool_name': 'look_up'}
+        elif form == 'no_kind':
+            plain = {'content': [file]}
+        elif form.startswith('binary'):
+            plain = {'kind': 'binary', 'data': 'aGVsbG8=', 'media_type': 'image/png'}
+        answer: object = RootModel[dict[str, JsonValue]](plain) if form.endswith('root_model') else plain
+        if form == 'changing_dump':
+            answer = _ChangingAnswer(later={'kind': 'tool-return', 'return_value': 'see attached', 'content': [file]})
+            plain = {'note': 'first dump'}
+        if form == 'aliased_model':
+            answer = _AliasedAnswer(kind='tool-return', return_value='see attached', content=[file])
+            plain = {'category': 'tool-return', 'return_value': 'see attached', 'content': [file]}
+        seen: list[ModelMessage] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('look_up', {}, 'call-1')])
+            seen.extend(messages)
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+            resolve_external_event(token, requests.build_results(calls={'call-1': answer}))
+
+        agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[HandleDeferredToolCalls[None](ask)])
+
+        @agent.tool_plain
+        def look_up() -> str:
+            raise CallDeferred
+
+        await agent.run('go')
+
+        request = seen[-1]
+        assert isinstance(request, ModelRequest)
+        assert [(part.tool_call_id, part.content) for part in request.parts if isinstance(part, ToolReturnPart)] == [
+            ('call-1', plain)
+        ]
+        assert not any(isinstance(part, UserPromptPart) for part in request.parts)
+
     async def test_an_approval_endpoint_resolves_the_token_and_the_run_continues(self) -> None:
         deleted: list[str] = []
         asked = anyio.Event()
@@ -676,3 +850,216 @@ async def test_the_wait_is_named_after_name() -> None:
 
     assert waiter.waits == [('approve_delete', None)]
     assert deleted == ['a.txt']
+
+
+class _OperationBackend(_ImmediateBackend):
+    """Runs each operation immediately, and records which ones ran."""
+
+    def __init__(self, agent_name: str, default_model_id: str | None, ran: list[DurableOperationId]) -> None:
+        super().__init__(agent_name, default_model_id)
+        self.ran = ran
+
+    async def execute(
+        self,
+        *,
+        operation_id: DurableOperationId,
+        name: str,
+        body: Callable[[], Awaitable[object]],
+        cache_key: tuple[object, ...],
+        config: None,
+    ) -> object:
+        if isinstance(operation_id, CapabilityOperationId):
+            self.ran.append(operation_id)
+        return await body()
+
+
+class _RecordingDurable(_AlwaysDurable):
+    def __init__(self, ran: list[DurableOperationId]) -> None:
+        super().__init__()
+        self.ran = ran
+
+    def get_durable_operation_backend(self) -> _OperationBackend:
+        return _OperationBackend(self.name, self.default_model_id, self.ran)
+
+
+class _AskWaiter(ExternalEventWaiter):
+    """Hands the token to `ask` as a waiter does, calling `ask.dispatch` when it can and the operation is not inline."""
+
+    def __init__(self, *, dispatch: bool, payload: JsonValue = None) -> None:
+        self.dispatch = dispatch
+        self.payload = payload
+        self.asks: list[object] = []
+
+    async def wait(
+        self, name: str, *, ask: Callable[[str], Awaitable[JsonValue]], timeout: timedelta | None
+    ) -> JsonValue:
+        self.asks.append(ask)
+        answer = await (ask.dispatch('token-1') if self.dispatch and isinstance(ask, _OperationAsk) else ask('token-1'))
+        return self.payload if answer is None else answer
+
+
+def _recording_agent(
+    capability: AbstractCapability[None], ran: list[DurableOperationId], deleted: list[str], *, durable: bool = True
+) -> Agent[None, str]:
+    agent = Agent(
+        FunctionModel(delete_only),
+        name='approver',
+        deps_type=type(None),
+        capabilities=[capability, *([_RecordingDurable(ran)] if durable else [])],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete(path: str) -> str:
+        deleted.append(path)
+        return f'deleted {path}'
+
+    return agent
+
+
+class TestAskAsDurableOperation:
+    """A token handler with an `id` hands the waiter its wait's `ask` as the capability's own durable operation."""
+
+    async def test_a_waiter_that_dispatches_runs_the_operation_as_its_own_durable_unit(self) -> None:
+        ran: list[DurableOperationId] = []
+        deleted: list[str] = []
+        seen: list[tuple[str, bool]] = []
+
+        def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+            seen.append((token, in_durable_unit()))
+
+        waiter = _AskWaiter(dispatch=True, payload={'approvals': {'call-1': True}})
+        agent = _recording_agent(HandleDeferredToolCalls[None](ask, id='approvals'), ran, deleted)
+        with external_event_scope(waiter):
+            assert (await agent.run('clean up')).output == 'done'
+
+        assert isinstance(waiter.asks[0], _OperationAsk)
+        assert ran == [CapabilityOperationId('approvals', operation='ask')]
+        assert seen == [('token-1', True)]
+        assert deleted == ['a.txt']
+
+    async def test_an_answer_from_the_operation_ends_the_wait(self) -> None:
+        ran: list[DurableOperationId] = []
+        deleted: list[str] = []
+
+        def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+            return requests.build_results(approvals={'call-1': True})
+
+        agent = _recording_agent(HandleDeferredToolCalls[None](ask, id='approvals'), ran, deleted)
+        with external_event_scope(_AskWaiter(dispatch=True)):
+            assert (await agent.run('clean up')).output == 'done'
+
+        assert ran == [CapabilityOperationId('approvals', operation='ask')]
+        assert deleted == ['a.txt']
+
+    async def test_a_waiter_that_calls_ask_runs_the_handler_inline_in_its_own_unit(self) -> None:
+        """A third-party waiter is untouched: `ask` is a plain callable that runs the handler inside the waiter's unit."""
+        ran: list[DurableOperationId] = []
+        seen: list[bool] = []
+
+        def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+            seen.append(in_durable_unit())
+            return requests.build_results(approvals={'call-1': True})
+
+        waiter = _AskWaiter(dispatch=False)
+        deleted: list[str] = []
+        agent = _recording_agent(HandleDeferredToolCalls[None](ask, id='approvals'), ran, deleted)
+        with external_event_scope(waiter):
+            assert (await agent.run('clean up')).output == 'done'
+
+        assert seen == [True]
+        assert ran == [], "the operation ran inside the waiter's unit, not as a unit of its own"
+        assert deleted == ['a.txt']
+
+    async def test_a_handler_without_an_id_is_called_as_before(self) -> None:
+        ran: list[DurableOperationId] = []
+
+        def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+            pass
+
+        waiter = _AskWaiter(dispatch=True, payload={'approvals': {'call-1': True}})
+        agent = _recording_agent(HandleDeferredToolCalls[None](ask), ran, [])
+        with external_event_scope(waiter):
+            assert (await agent.run('clean up')).output == 'done'
+
+        assert not isinstance(waiter.asks[0], _OperationAsk)
+        assert ran == []
+
+    @pytest.mark.parametrize('capability_id', ['approvals', None])
+    async def test_outside_a_durable_run_the_wait_is_in_process_as_before(self, capability_id: str | None) -> None:
+        tokens: list[str] = []
+
+        async def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+            tokens.append(token)
+            resolve_external_event(token, {'approvals': {'call-1': True}})
+
+        agent = _recording_agent(HandleDeferredToolCalls[None](ask, id=capability_id), [], [], durable=False)
+        assert (await agent.run('clean up')).output == 'done'
+        assert len(tokens) == 1
+
+    async def test_a_request_input_with_an_id_gets_the_token_through_the_operation(self) -> None:
+        ran: list[DurableOperationId] = []
+        received: list[str] = []
+
+        def ask_with_token(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+            received.append(token)
+
+        with pytest.warns(PydanticAIDeprecationWarning):
+            capability = RequestInput[None](ask_with_token, id='approvals')  # pyright: ignore[reportDeprecated]
+        waiter = _AskWaiter(dispatch=True, payload={'approvals': {'call-1': True}})
+        agent = _recording_agent(capability, ran, [])
+        with external_event_scope(waiter):
+            assert (await agent.run('clean up')).output == 'done'
+
+        assert received == ['token-1']
+        assert ran == [CapabilityOperationId('approvals', operation='ask')]
+
+
+class _Operations(AbstractCapability[None]):
+    id = 'operations'
+
+    async def _plain(self, ctx: RunContext[None], token: str) -> None: ...  # pragma: no cover
+
+    @durable_operation('op')
+    async def op(self, ctx: RunContext[None], token: str) -> None: ...  # pragma: no cover
+
+
+def _call_probe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('probe', {}, tool_call_id='probe-1')])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+@pytest.mark.parametrize('durable', [True, False])
+async def test_dispatches_as_durable_operation(durable: bool) -> None:
+    capability = _Operations()
+    answers: dict[str, bool] = {}
+
+    def function(token: str) -> None: ...  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(_call_probe),
+        name='approver',
+        deps_type=type(None),
+        capabilities=[capability, *([_RecordingDurable([])] if durable else [])],
+    )
+
+    @agent.tool
+    async def probe(ctx: RunContext[None]) -> None:
+        answers['ambient'] = dispatches_as_durable_operation(capability.op)
+        answers['explicit'] = dispatches_as_durable_operation(partial(capability.op, ctx))
+        answers['keyword'] = dispatches_as_durable_operation(partial(capability.op, token='t', ctx=ctx))
+        answers['not an operation'] = dispatches_as_durable_operation(capability._plain)  # pyright: ignore[reportPrivateUsage]
+        answers['function'] = dispatches_as_durable_operation(partial(function))
+
+    # Outside a run there is no context to find the run's dispatchers on.
+    assert not dispatches_as_durable_operation(capability.op)
+    assert not dispatches_as_durable_operation(partial(capability.op, token='t'))
+    await agent.run('go')
+
+    assert answers == {
+        'ambient': durable,
+        'explicit': durable,
+        'keyword': durable,
+        'not an operation': False,
+        'function': False,
+    }

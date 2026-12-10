@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 
 try:
     import json_repair
@@ -18,6 +19,7 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 
 
+@dataclass
 class RepairToolArguments(AbstractCapability[AgentDepsT]):
     """Repair malformed JSON tool arguments with `json-repair`.
 
@@ -44,7 +46,7 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
             return args
         try:
             json.loads(args)
-        except (json.JSONDecodeError, RecursionError):
+        except (ValueError, RecursionError):  # also integers past the digit limit
             attributes = {'gen_ai.tool.name': call.tool_name, 'gen_ai.tool.call.id': call.tool_call_id}
             with open_span(ctx, 'repair_tool_arguments', attributes=attributes) as span:
                 try:

@@ -7,13 +7,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, ClassVar, overload
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
 
 from pydantic_ai._run_context import set_current_run_context
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, HandleDeferredToolCalls
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, HandleDeferredToolCalls, durable_operation
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.external_events import ExternalEventError, wait_for_external_event
 from pydantic_ai.messages import ToolCallPart
@@ -68,7 +68,8 @@ class AskUser(AbstractCapability[AgentDepsT]):
     `handle_deferred_tool_calls` through `wait_for_external_event`, as `HandleDeferredToolCalls` calls a
     handler that takes a resume token.
     So the wait is in process in a plain run, and recorded by the engine in a durable run on an
-    engine that supports it, such as AWS Lambda durable functions; other durable engines refuse it.
+    engine that supports it, such as Temporal, DBOS, AWS Lambda durable functions or Absurd; other durable
+    engines refuse it.
 
     ```python
     from pydantic_ai import Agent
@@ -84,6 +85,10 @@ class AskUser(AbstractCapability[AgentDepsT]):
     agent = Agent('anthropic:claude-fable-5-2', capabilities=[AskUser(answerer=pick_first)])
     ```
     """
+
+    # An id-less instance binds no operation, and its `ask` runs inside the wait's durable unit as before, so it
+    # stays durable. With an `id`, the answerer runs as this capability's own durable operation instead.
+    _durable_operations_need_id: ClassVar[bool] = False
 
     answerer: AnyAnswerer[AgentDepsT] | None
     """Presents each `AskUserRequest` to the user and returns their `AskUserResponse`.
@@ -211,10 +216,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
         return requests.build_results(
             calls={
                 call.tool_call_id: await self._answer(
-                    answerer,
-                    ctx,
-                    call,
-                    _request_for(call, requests.metadata[call.tool_call_id]),
+                    ctx, call, _request_for(call, requests.metadata[call.tool_call_id])
                 )
                 for call in questions
             }
@@ -230,11 +232,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
         )
 
     async def _answer(
-        self,
-        answerer: AnyAnswerer[AgentDepsT],
-        run_ctx: RunContext[AgentDepsT],
-        call: ToolCallPart,
-        request: AskUserRequest,
+        self, run_ctx: RunContext[AgentDepsT], call: ToolCallPart, request: AskUserRequest
     ) -> AskUserResult | ModelRetry:
         # The context the tool call had, so the answerer and the events see which call asked.
         ctx = replace(run_ctx, tool_name=call.tool_name, tool_call_id=call.tool_call_id)
@@ -243,7 +241,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
             with set_current_run_context(ctx):
                 payload = await wait_for_external_event(
                     TOOL_NAME,
-                    ask=partial(_ask, answerer, ctx, request),
+                    ask=partial(self._ask_with_token, ctx, request),
                     timeout=None if self.timeout is None else timedelta(seconds=self.timeout),
                 )
             response = _RESPONSE_ADAPTER.validate_python(payload)
@@ -267,6 +265,13 @@ class AskUser(AbstractCapability[AgentDepsT]):
             raise
         await ctx.emit(AskUserAnsweredEvent(request_id=request.id, response=response))
         return ask_user_result(request, response)
+
+    @durable_operation('ask')
+    async def _ask_with_token(self, ctx: RunContext[AgentDepsT], request: AskUserRequest, token: str) -> JsonValue:
+        """Call the answerer with the token: the step a wait journals, which Temporal runs on the worker's copy of this capability."""
+        answerer = self.answerer
+        assert answerer is not None
+        return await _ask(answerer, ctx, request, token)
 
 
 async def _ask(

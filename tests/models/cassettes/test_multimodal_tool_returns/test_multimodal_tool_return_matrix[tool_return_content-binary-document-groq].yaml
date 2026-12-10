@@ -1,38 +1,44 @@
+version: 1
 interactions:
 - request:
+    method: POST
+    uri: https://api.groq.com/openai/v1/chat/completions
     headers:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br, zstd
+      - gzip, deflate, br
       connection:
       - keep-alive
       content-length:
-      - '409'
+      - "353"
       content-type:
       - application/json
       host:
       - api.groq.com
-    method: POST
-    parsed_body:
-      messages:
-      - content: Use the get_file tool now to retrieve a document file, then describe what you received.
-        role: user
-      model: meta-llama/llama-4-maverick-17b-128e-instruct
-      n: 1
-      stream: false
-      tool_choice: auto
-      tools:
-      - function:
-          description: ''
-          name: get_file
-          parameters:
-            additionalProperties: false
-            properties: {}
-            type: object
-        type: function
-    uri: https://api.groq.com/openai/v1/chat/completions
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content: >-
+            Use the get_file tool now to retrieve a document file, then describe what you
+            received.
+        model: qwen/qwen3.8-27b
+        "n": 1
+        stream: false
+        tool_choice: auto
+        tools:
+        - type: function
+          function:
+            name: get_file
+            description: ""
+            parameters:
+              additionalProperties: false
+              properties: {}
+              type: object
   response:
+    status: 200
     headers:
       alt-svc:
       - h3=":443"; ma=86400
@@ -40,8 +46,6 @@ interactions:
       - private, max-age=0, no-store, no-cache, must-revalidate
       connection:
       - keep-alive
-      content-length:
-      - '742'
       content-type:
       - application/json
       strict-transport-security:
@@ -50,38 +54,37 @@ interactions:
       - chunked
       vary:
       - Origin
-    parsed_body:
-      choices:
-      - finish_reason: tool_calls
-        index: 0
-        logprobs: null
-        message:
-          role: assistant
-          tool_calls:
-          - function:
-              arguments: '{}'
-              name: get_file
-            id: 1n1s7kx4r
-            type: function
-      created: 1769756057
-      id: chatcmpl-f181630f-c3e1-4019-b66f-02a560898f8f
-      model: meta-llama/llama-4-maverick-17b-128e-instruct
-      object: chat.completion
-      service_tier: on_demand
-      system_fingerprint: fp_992318f10a
-      usage:
-        completion_time: 0.264058374
-        completion_tokens: 81
-        prompt_time: 0.02272476
-        prompt_tokens: 711
-        queue_time: 0.286127609
-        total_time: 0.286783134
-        total_tokens: 792
-      usage_breakdown: null
-      x_groq:
-        id: req_01kg6twqa3f74sen5gwwjt7hxr
-        seed: 1990190566
-    status:
-      code: 200
-      message: OK
-version: 1
+    body:
+      type: json
+      content:
+        id: chatcmpl-2942d20b-0359-45c0-94ee-a2b87f44f806
+        object: chat.completion
+        created: 1796070295
+        model: qwen/qwen3.8-27b
+        choices:
+        - index: 0
+          message:
+            role: assistant
+            tool_calls:
+            - id: 78qbm3nkz
+              type: function
+              function:
+                name: get_file
+                arguments: "{}"
+          logprobs: null
+          finish_reason: tool_calls
+        usage:
+          queue_time: 0.076649613
+          prompt_tokens: 272
+          prompt_time: 0.0192787
+          completion_tokens: 14
+          completion_time: 0.03129395
+          total_tokens: 286
+          total_time: 0.05057265
+        usage_breakdown: null
+        system_fingerprint: fp_fea14bdc83
+        x_groq:
+          id: req_01m8q23j0yegpa6hh112g9d50x
+          seed: 2069516310
+        service_tier: on_demand
+  recorded_at: 2026-11-30T20:24:55.782382+00:00
