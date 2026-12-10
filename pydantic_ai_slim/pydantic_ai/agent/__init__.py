@@ -102,6 +102,7 @@ from ..capabilities import (
     AgentModel,
     Capability,
     CombinedCapability,
+    LocalWorkspace,
     ModelSelection,
     ModelSelector,
     ToolSearch as ToolSearchCap,
@@ -6629,8 +6630,13 @@ def _capabilities_from_spec(
     ) -> AbstractCapability[Any]:
         args, kwargs = validate_from_spec_args(cap_cls, args, kwargs, template_context)
         capability = cap_cls.from_spec(*args, **kwargs)
+        if authority == 'operator':
+            return capability
+        if isinstance(capability, LocalWorkspace):
+            # A workspace the spec names is no more trusted than the spec: its files are capped too.
+            capability = capability._with_files_capped(authority)  # pyright: ignore[reportPrivateUsage]
         # Every capability the spec builds is capped, a nested one too: its hooks run before the outer's cap reaches it.
-        return capability if authority == 'operator' else capability.with_authority(authority)
+        return capability.with_authority(authority)
 
     # Set context so nested from_spec calls (e.g. PrefixTools) can reuse the registry
     ctx = _agent_spec.CapabilitySpecContext(registry=registry, instantiate=_instantiate_cap)

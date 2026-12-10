@@ -81,7 +81,6 @@ from .capability_cases import (
     HOSTED_MCP_CONNECTION,
     hosted_server,
 )
-from .capability_runs import lowered
 
 DepsT = TypeVar('DepsT')
 
@@ -135,7 +134,7 @@ async def _run_calls(
     if prefixed:
         capabilities = [capability.prefix_tools('p') for capability in capabilities]
     if authority is not None:
-        capabilities = [lowered(capability, authority) for capability in capabilities]
+        capabilities = [capability.with_authority(authority) for capability in capabilities]
     model = OneCallPerResponse(case.calls.made, prefix='p_' if prefixed else '').model
     # Streamed, so a tool that emits a capability event has a handler to deliver it to.
     return await Agent(model, capabilities=capabilities).run(

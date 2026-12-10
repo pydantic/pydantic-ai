@@ -4,8 +4,10 @@ import os
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass
 from pathlib import Path
+from typing import Self
 
 from pydantic_ai._run_context import AgentDepsT, RunContext
+from pydantic_ai._utils import replace_no_init
 from pydantic_ai.messages import Authority
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
@@ -88,6 +90,19 @@ class LocalWorkspace(AbstractCapability[AgentDepsT]):
         # `authority` or `path_authority` stated only on the replaced one never carries over.
         return capabilities[-1]
 
+    def _with_files_capped(self, ceiling: Authority) -> Self:
+        """A copy whose files, and every path it names, carry no more than `ceiling`.
+
+        For a spec loaded below `'operator'` authority, whose workspace is no more trusted than the spec: `with_authority`
+        caps only what the capability itself enqueues and its instructions, never the files.
+        """
+        path_authority = {
+            path: lowest_authority((level, ceiling)) for path, level in (self.path_authority or {}).items()
+        }
+        return replace_no_init(
+            self, authority=lowest_authority((self.authority, ceiling)), path_authority=path_authority or None
+        )
+
     def _backend(self) -> HostWorkspaceBackend:
         return LocalWorkspaceBackend(self.working_dir, env=self.env)
 
@@ -99,14 +114,8 @@ class LocalWorkspace(AbstractCapability[AgentDepsT]):
         workspace: WorkspaceBackend = backend
         if self.read_only:
             workspace = ReadOnlyWorkspace(Workspace(workspace))
-        # Lowered with the capability, such as by a spec loaded below `'operator'` authority: its files, and any path it
-        # names, carry no more than that ceiling. A `path_authority` above the default `authority` is the operator's
-        # own doing, and stays unless the ceiling is below it.
-        ceiling = self._authority_ceiling or 'operator'
-        authority = lowest_authority((self.authority, ceiling))
-        path_authority: dict[str, Authority] = {
-            path: lowest_authority((level, ceiling)) for path, level in (self.path_authority or {}).items()
-        }
-        if authority != 'operator' or path_authority:
-            workspace = AuthorityWorkspace(Workspace(workspace), authority=authority, path_authority=path_authority)
+        if self.authority != 'operator' or self.path_authority:
+            workspace = AuthorityWorkspace(
+                Workspace(workspace), authority=self.authority, path_authority=self.path_authority
+            )
         return workspace

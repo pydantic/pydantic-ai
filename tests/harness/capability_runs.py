@@ -16,9 +16,8 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent, AgentRunResult, RunContext, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, Capability, LocalWorkspace, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Capability, ValidatedToolArgs
 from pydantic_ai.messages import (
-    Authority,
     CapabilityPart,
     InstructionCapabilityPart,
     ModelMessage,
@@ -29,7 +28,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
-from pydantic_ai.tools import AgentDepsT, ToolDefinition
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 
 from .. import capability_cases as core
@@ -175,15 +174,9 @@ class RouteRun:
     """The parameters of the run's last model request, such as the tools it offered."""
 
 
-def lowered(capability: AbstractCapability[AgentDepsT], authority: Authority) -> AbstractCapability[AgentDepsT]:
-    """`capability` lowered to `authority`, except a workspace: it holds where the calls' files live and is no content
-    source, and lowering it would lower the authority of every file in it, which `CapabilityCreation` refuses to run in."""
-    return capability if isinstance(capability, LocalWorkspace) else capability.with_authority(authority)
-
-
 async def build_lowered(calls: Calls, directory: Path) -> tuple[list[AbstractCapability[None]], Observer]:
     capabilities = await build_calls(calls.build, directory)
-    return [lowered(capability, 'none') for capability in capabilities], Observer()
+    return [capability.with_authority('none') for capability in capabilities], Observer()
 
 
 def tools_ran(calls: Calls, observer: Observer) -> list[str]:
