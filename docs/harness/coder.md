@@ -67,7 +67,7 @@ print(result.output)
 or set the workspace's `env`, `read_only` or `authority`, attach the workspace capability instead: a run that has
 another workspace as well as `working_dir` fails at its start.
 
-File tools stay inside the workspace's working directory (unless you pass `unrestricted_filesystem=True`), while `shell` commands only start there and run unrestricted on the host. To isolate the agent instead, swap `LocalWorkspace` for a [sandbox workspace](../workspace.md#supported-workspaces) (such as Modal, E2B, Render, Sprites, Daytona, boxd, or Bedrock AgentCore); the rest of the code stays the same.
+File tools stay inside the workspace's working directory (unless you pass `unrestricted_filesystem=True`), while `shell` commands only start there and run unrestricted on the host. To isolate the agent instead, swap `LocalWorkspace` for a [sandbox workspace](../workspace.md#supported-workspaces) (such as Modal, E2B, Render, Sprites, Daytona, boxd, Vercel, or Bedrock AgentCore); the rest of the code stays the same.
 
 With [Modal](modal-sandbox.md), for example:
 

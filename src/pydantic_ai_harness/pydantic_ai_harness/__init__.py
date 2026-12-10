@@ -145,6 +145,7 @@ if TYPE_CHECKING:
     from .tool_call_judge import ToolCallJudge
     from .tool_output_limits import ToolOutputLimits
     from .trajectory_judge import TrajectoryJudge
+    from .vercel_sandbox import VercelSandbox, VercelSandboxBackend
     from .warn_on_cache_busts import WarnOnCacheBusts
     from .work_log import WorkLog
     from .wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, WrapUpAtLimits, wrapped_up_by
@@ -317,6 +318,8 @@ __all__ = [
     'ToolResultGuardrailFunc',
     'ToolResultInfo',
     'TrajectoryJudge',
+    'VercelSandbox',
+    'VercelSandboxBackend',
     'WarnNearLimits',
     'WarnOnCacheBusts',
     'WorkLog',
@@ -491,6 +494,8 @@ _LAZY_EXPORTS = {
     'ToolResultGuardrailFunc': 'guardrails',
     'ToolResultInfo': 'guardrails',
     'TrajectoryJudge': 'trajectory_judge',
+    'VercelSandbox': 'vercel_sandbox',
+    'VercelSandboxBackend': 'vercel_sandbox',
     'WarnNearLimits': 'compaction',
     'WarnOnCacheBusts': 'warn_on_cache_busts',
     'WorkLog': 'work_log',
