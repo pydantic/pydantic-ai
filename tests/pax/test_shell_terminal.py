@@ -14,7 +14,8 @@ import anyio
 import pytest
 from rich.console import Console
 
-from pydantic_ai_pax.cli.shell_passthrough import run_shell_command
+from pydantic_ai.messages import ModelRequestPart, ToolResultSource, UserPromptPart
+from pydantic_ai_pax.cli.shell_passthrough import ShellOutputPart, run_shell_command
 from pydantic_ai_pax.cli.shell_terminal import PtyRun, Terminal, TerminalText, attached_terminal
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
@@ -64,18 +65,27 @@ async def _console_shows(console: io.StringIO, needle: str) -> None:
             await anyio.sleep(0.01)
 
 
-def _captured(command: str, status: str, stdout: str, stderr: str) -> str:
-    return (
-        f'The user ran a local shell command (not an agent tool call):\n'
-        f'$ {command}\n{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}'
-    )
+def _assert_captured(parts: list[ModelRequestPart], command: str, status: str, stdout: str, stderr: str) -> None:
+    assert len(parts) == 2
+    assert isinstance(parts[0], UserPromptPart)
+    assert parts[0].content == f'The user ran a local shell command (not an agent tool call):\n$ {command}'
+    assert isinstance(parts[1], ShellOutputPart)
+    assert parts[1].source == ToolResultSource(tool_name='user_shell')
+    assert parts[1].content == f'{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}'
 
 
-def _interactive(command: str, status: str) -> str:
-    return (
+def _assert_interactive(parts: list[ModelRequestPart], command: str, status: str) -> None:
+    assert len(parts) == 1
+    assert isinstance(parts[0], UserPromptPart)
+    assert parts[0].content == (
         'The user ran an interactive local shell command in the terminal (not an agent tool call); '
         f'its output was not captured:\n$ {command}\n{status}'
     )
+
+
+def _output_text(parts: list[ModelRequestPart]) -> str:
+    assert len(parts) == 2 and isinstance(parts[1], ShellOutputPart)
+    return parts[1].content
 
 
 @contextmanager
@@ -104,9 +114,9 @@ async def test_output_is_captured_from_a_terminal(terminal: tuple[int, int], mon
         "printf '\\033[31mred\\033[0m\\r\\nline\\n'; printf to-stderr >&2"
     )
     console = io.StringIO()
-    context = await run_shell_command(command, console=Console(file=console), interrupts=Interrupts(), cwd=Path.cwd())
+    parts = await run_shell_command(command, console=Console(file=console), interrupts=Interrupts(), cwd=Path.cwd())
     stdout = 'tty\ncontrolling\npager=cat\nred\nline\n'
-    assert context == _captured(command, 'Exit code 0', stdout, 'to-stderr')
+    _assert_captured(parts, command, 'Exit code 0', stdout, 'to-stderr')
     # stderr comes through a pipe of its own, not the terminal, so it is shown as it arrives: anywhere in stdout.
     assert stdout in console.getvalue().replace('to-stderr', '')
     assert '\x1b' not in console.getvalue()
@@ -122,9 +132,9 @@ async def test_keys_reach_the_command(user: int) -> None:
     )
     await _console_shows(console, 'prompt\nname? ')
     os.write(user, b'bob\r')
-    context = await task
+    parts = await task
     # The pseudo-terminal echoes what was typed, as a terminal does.
-    assert context == _captured(command, 'Exit code 0', 'name? bob\nhi bob\n', '')
+    _assert_captured(parts, command, 'Exit code 0', 'name? bob\nhi bob\n', '')
 
 
 async def test_ctrl_c_interrupts_the_command(
@@ -146,8 +156,8 @@ async def test_ctrl_c_interrupts_the_command(
             await anyio.sleep(0.01)  # pragma: lax no cover -- the shell may already be ready.
     os.write(user, b'\x03')
     with anyio.fail_after(5):
-        context = await task
-    assert '\nInterrupted\n' in context
+        parts = await task
+    assert _output_text(parts).startswith('Interrupted\n')
     assert 'Interrupted (' in console.getvalue()
     assert not interrupts.exit_requested
 
@@ -169,7 +179,7 @@ async def test_full_screen_program_gets_the_terminal(user: int) -> None:
         assert events == ['hold leave_screen=True']
         os.write(user, b'typed\x03\n')  # Ctrl+C is the program's own key now.
         await _screen_shows(user, b'\x1b[?1049l', screen)
-        context = await task
+        parts = await task
     # The command's errors reach the screen through their own pipe, in no fixed order with its other
     # output, so they can follow `\x1b[?1049l`. Pax has written them all once the command is done.
     with suppress(BlockingIOError):
@@ -178,7 +188,7 @@ async def test_full_screen_program_gets_the_terminal(user: int) -> None:
     assert events == ['hold leave_screen=True', 'release']
     assert b'oops' in screen
     assert b'got:typed\x03' in screen
-    assert context == _interactive(command, 'Exit code 3')
+    _assert_interactive(parts, command, 'Exit code 3')
     shown = console.getvalue().split('saved for the next prompt\n', 1)[1]
     assert shown.startswith('before\n')
     assert 'Full-screen command: only its exit status is saved' in shown
@@ -223,8 +233,8 @@ async def test_resizing_reaches_the_command(user: int, tmp_path: Path) -> None:
     _set_size(user, 40, 120)
     os.kill(os.getpid(), signal.SIGWINCH)
     with anyio.fail_after(5):
-        context = await task
-    assert '\nExit code 0\n' in context
+        parts = await task
+    assert _output_text(parts).startswith('Exit code 0\n')
     assert (tmp_path / 'resized').read_text() == '40 120\n'
 
 
@@ -250,25 +260,25 @@ async def test_a_resize_while_the_command_starts_reaches_it(
     await asyncio.wait({reached, task}, return_when=asyncio.FIRST_COMPLETED)
     assert started.is_set(), task
     (tmp_path / 'go').touch()
-    assert '\nExit code 0\n' in await task
+    assert _output_text(await task).startswith('Exit code 0\n')
     assert (tmp_path / 'seen').read_text() == '40 120\n'
 
 
 async def test_background_job_cannot_hold_the_command_open(user: int) -> None:
     """A job left running keeps the pseudo-terminal open; Pax stops waiting for its output shortly after."""
     with anyio.fail_after(1.5):
-        context = await run_shell_command(
+        parts = await run_shell_command(
             'sleep 2 & echo started', console=Console(file=io.StringIO()), interrupts=Interrupts(), cwd=Path.cwd()
         )
-    assert context.endswith('stdout:\nstarted\n\n\nstderr:\n')
+    assert _output_text(parts).endswith('stdout:\nstarted\n\n\nstderr:\n')
 
 
 async def test_spawn_failure_releases_the_pseudo_terminal(user: int) -> None:
     console = io.StringIO()
-    context = await run_shell_command(
+    parts = await run_shell_command(
         'echo a\x00b', console=Console(file=console), interrupts=Interrupts(), cwd=Path.cwd()
     )
-    assert '\nShell error: embedded null byte\n' in context
+    assert _output_text(parts).startswith('Shell error: embedded null byte\n')
 
 
 def test_terminal_text_holds_split_sequences() -> None:
