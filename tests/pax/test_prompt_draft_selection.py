@@ -258,3 +258,11 @@ async def test_transcript_mouse_owns_a_gesture_that_moves_into_the_draft() -> No
         await anyio.sleep(0)
         assert live.buffer.selection is None
         assert make_clipboard_copy('transcript') in terminal.getvalue()
+
+
+@pytest.mark.parametrize('key', ['ctrl-shift-a', 'super-a'])
+@pytest.mark.parametrize('cursor', [0, 5, 13])
+def test_select_all_from_any_line(key: str, cursor: int) -> None:
+    buffer = PromptBuffer(text='one\ntwo\nthree', cursor=cursor)
+    buffer.edit(key)
+    assert buffer.selected_text == 'one\ntwo\nthree'

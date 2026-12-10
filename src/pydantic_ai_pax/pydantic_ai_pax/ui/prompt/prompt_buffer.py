@@ -290,14 +290,14 @@ class PromptBuffer:
     def _select_key(self, key: str) -> bool:
         """Selection movement is an editing action, separate from ordinary navigation."""
         move = key.replace('shift-', '')
-        if 'shift-' in key and move in (*_MOVES, 'ctrl-home', 'ctrl-end'):
+        if key in ('ctrl-shift-a', 'super-a'):
+            self.select(0, len(self.text))
+        elif 'shift-' in key and move in (*_MOVES, 'ctrl-home', 'ctrl-end'):
             if self.anchor is None:
                 self.anchor = self.cursor
             self._move(move)
         elif key in ('shift-up', 'shift-down'):
             self.vertical(backwards=key == 'shift-up', selecting=True)
-        elif key in ('ctrl-shift-a', 'super-a'):
-            self.select(0, len(self.text))
         else:
             return False
         return True
