@@ -338,6 +338,8 @@ async def test_stock_agent_closes_codex_providers_on_exit(tmp_path: Path, monkey
         with override_allow_model_requests(True), pytest.raises(UserError, match='Codex is not connected'):
             await agent.run('hello', model='openai-codex:gpt-5')
         assert len(captured) == 1 and not captured[0].client.is_closed()
+        # Resolve the default (non-Codex) model too, covering the non-Codex branch.
+        await agent.run('hello', model='test')
     assert captured[0].client.is_closed()
 
 
