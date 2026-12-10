@@ -5962,6 +5962,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace._ensure"
       ]
     },
+    "_FILE_DIGESTS_KEY": {
+      "engines": [
+        "absurd"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_operation_backend.py::<module>"
+      ]
+    },
     "_JOURNAL_CONTEXT": {
       "engines": [
         "durable_exec",
