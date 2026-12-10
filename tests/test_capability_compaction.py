@@ -2999,3 +2999,26 @@ async def test_an_unserved_compaction_requested_again_later_in_the_run_doesnt_wa
     assert events.events == []
     assert result.compactions == []
     assert len([warning for warning in caught if 'compact_history' in str(warning.message)]) == 1
+
+
+@pytest.mark.parametrize('provider_name', ['anthropic', 'openai'])
+async def test_capability_loads_survive_an_in_request_provider_compaction(provider_name: str):
+    """A provider that compacts inside a model request keeps loaded capabilities loaded (#11494)."""
+    offered: list[list[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.append([tool.name for tool in info.function_tools])
+        if len(offered) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'weather'})])
+        if len(offered) == 2:
+            part = CompactionPart(content='summary', provider_name=provider_name)
+            return ModelResponse(parts=[part, ToolCallPart('get_forecast', {'city': 'Paris'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def get_forecast(city: str) -> str:
+        return f'Sunny in {city}'
+
+    weather = Capability[None](id='weather', description='Weather.', tools=[get_forecast], defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[weather]).run('hi')
+
+    assert 'get_forecast' in offered[-1]
