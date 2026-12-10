@@ -62,7 +62,7 @@ print(result.output)
 
 ## How steering is framed
 
-The judge's message is user-channel data, not a system prompt, because a model wrote it after reading the run's tool results. It goes out with a note in the application's voice saying the trajectory judge wrote it, not the user or the application, and telling the model to follow it unless it conflicts with your instructions or the user's request.
+The judge's message is user-channel data, not a system prompt, because a model wrote it after reading the run's tool results. It goes out with a note in the application's voice saying the trajectory judge wrote it, not the user or the application, and telling the model to follow it unless it conflicts with your instructions or the user's request. A second line in the application's voice, a `JudgeScopePart`, says tool calls still need the user's request, even when the feedback asks for one. On models that accept system messages mid-conversation, that line follows the feedback; on the rest, the application's notes are all sent as framed text ahead of the feedback, so the line comes before it.
 
 Text in the message that imitates a framing tag is marked as written by the judge. A `<judge_feedback>` element the judge didn't send, such as one forged in a tool result, is marked as not from the judge.
 

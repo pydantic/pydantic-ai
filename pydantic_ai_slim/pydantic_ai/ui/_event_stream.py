@@ -23,6 +23,8 @@ from ..messages import (
     CapabilityLoadDeltaEvent,
     CompactionPart,
     CustomEvent,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     EnqueuedMessagesEvent,
@@ -678,6 +680,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         - [`OutputToolResultEvent`][pydantic_ai.messages.OutputToolResultEvent] -> `handle_output_tool_result`
         - [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] -> `handle_deferred_tool_requests`
         - [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] -> `handle_deferred_tool_results`
+        - [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] -> `handle_deferred_tool_calls_wait_start`
+        - [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] -> `handle_deferred_tool_calls_wait_end`
         - [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] -> `handle_model_response_rejected`
         - [`CustomEvent`][pydantic_ai.messages.CustomEvent] -> `handle_custom_event`
         - [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent] -> `handle_capability_event`
@@ -794,6 +798,10 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 return self.handle_deferred_tool_requests(event)
             case DeferredToolResultsEvent():
                 return self.handle_deferred_tool_results(event)
+            case DeferredToolCallsWaitStartEvent():
+                return self.handle_deferred_tool_calls_wait_start(event)
+            case DeferredToolCallsWaitEndEvent():
+                return self.handle_deferred_tool_calls_wait_end(event)
             case ModelResponseRejectedEvent():
                 return self.handle_model_response_rejected(event)
             case CustomEvent():
@@ -1267,7 +1275,10 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         via its [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] output instead.
         Override this to notify the frontend mid-stream, e.g. when a
         [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler
-        resolves the calls without ending the run.
+        resolves the calls without ending the run. This event fires before any handler runs, so it doesn't
+        say the calls are actually waiting: override
+        [`handle_deferred_tool_calls_wait_start`][pydantic_ai.ui.UIEventStream.handle_deferred_tool_calls_wait_start]
+        to show the calls that are.
 
         Args:
             event: The deferred tool requests event.
@@ -1283,6 +1294,34 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
         Args:
             event: The deferred tool results event.
+        """
+        return
+        yield  # Make this an async generator
+
+    async def handle_deferred_tool_calls_wait_start(
+        self, event: DeferredToolCallsWaitStartEvent
+    ) -> AsyncIterator[EventT]:
+        """Handle a `DeferredToolCallsWaitStartEvent` (deferred tool calls are waiting inside the run for an answer).
+
+        By default no protocol events are emitted. Override this to show the waiting calls to the frontend.
+        The event carries no resume token: the handler receives it, so keep it on the server under an ID of your
+        own for the pending request (tool call IDs can repeat across runs), and have the client answer by that ID.
+
+        Args:
+            event: The wait start event.
+        """
+        return
+        yield  # Make this an async generator
+
+    async def handle_deferred_tool_calls_wait_end(self, event: DeferredToolCallsWaitEndEvent) -> AsyncIterator[EventT]:
+        """Handle a `DeferredToolCallsWaitEndEvent` (a wait that was announced has ended).
+
+        By default no protocol events are emitted. Override this to clear the calls
+        [`handle_deferred_tool_calls_wait_start`][pydantic_ai.ui.UIEventStream.handle_deferred_tool_calls_wait_start]
+        showed, by `event.name` and `event.tool_call_ids`.
+
+        Args:
+            event: The wait end event.
         """
         return
         yield  # Make this an async generator
