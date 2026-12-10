@@ -539,6 +539,50 @@ async def test_a_capability_its_replacement_keeps_as_a_copy_is_recorded_once(
     )
 
 
+@dataclass
+class BundlingKeeper(AbstractCapability[Any]):
+    """A user capability whose `for_run` keeps a copy of it inside a bundle of its own."""
+
+    async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+        return SupportBundle([replace(self), Capability(id='other', instructions='Other.')])
+
+
+async def test_a_capability_its_replacement_keeps_inside_a_bundle_is_recorded_once() -> None:
+    """The copy is the configured capability even inside the replacement's bundle, which it then holds.
+
+    In-process composition of the capability tree, so no model request matters and there's nothing to record.
+    """
+    capability, exporter = instrumentation()
+    agent = Agent(TestModel(), capabilities=[capability, BundlingKeeper(id='keeper')])
+
+    await agent.run('Hello')
+
+    assert run_span_composition(exporter)['capabilities']['pydantic_ai.capabilities.AbstractCapability'] == snapshot(
+        [
+            {
+                'id': 'keeper',
+                'user_class': 'tests.test_instrumentation_composition.BundlingKeeper',
+                'defer_loading': False,
+                'active': True,
+                'members': {
+                    'pydantic_ai.capabilities.CombinedCapability': [
+                        {
+                            'user_class': 'tests.test_instrumentation_composition.SupportBundle',
+                            'defer_loading': False,
+                            'active': True,
+                            'members': {
+                                'pydantic_ai.capabilities.Capability': [
+                                    {'id': 'other', 'defer_loading': False, 'active': True}
+                                ]
+                            },
+                        }
+                    ]
+                },
+            }
+        ]
+    )
+
+
 async def test_a_lowered_bundle_is_recorded_as_configured() -> None:
     """`with_authority` lowers a bundle's pieces, nested bundles included, and the record still holds them."""
     capability, exporter = instrumentation()

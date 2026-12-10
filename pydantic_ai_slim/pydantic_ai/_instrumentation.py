@@ -890,9 +890,10 @@ class _CapabilityRecorder:
         """
         from pydantic_ai.capabilities._resolutions import resolution_chain
 
-        if not owners or id(owners[-1]) not in self.resolving:
+        # The nearest owner being resolved: a replacement can hold the capability inside a bundle of its own.
+        configured = next((owner for owner in reversed(owners) if id(owner) in self.resolving), None)
+        if configured is None:
             return
-        configured = owners[-1]
         if (
             any(link is capability for link in resolution_chain(configured, self.resolutions))
             or type(capability) is type(configured)
@@ -941,15 +942,28 @@ class _CapabilityRecorder:
             target = members
         return target
 
+    def stood_in_owners(
+        self, capability: AbstractCapability[Any], owners: Sequence[AbstractCapability[Any]]
+    ) -> Sequence[AbstractCapability[Any]] | None:
+        """`owners` up to the one `capability` is registered in place of, or `None` if it isn't one's.
+
+        Not only the innermost: a replacement can hold the capability inside a bundle of its own.
+        """
+        for index in reversed(range(len(owners))):
+            if self.stand_ins.get(id(owners[index]), owners[index]) is capability:
+                return owners[: index + 1]
+        return None
+
     def records(self) -> dict[str, list[CapabilityRecord]]:
         records: dict[str, list[CapabilityRecord]] = {}
         for capability_id, capability in self.capabilities.items():
             owners = self.owners.get(id(capability), ())
-            target = self.members_of(owners, capability_id, records)
             # One that holds others, such as a deferred group, is registered itself: its record is the owner's.
-            if (not owners or self.stand_ins.get(id(owners[-1]), owners[-1]) is not capability) and (
-                cls := self.classes.get(capability_id)
-            ) is not None:
+            if (stood_in := self.stood_in_owners(capability, owners)) is not None:
+                self.members_of(stood_in, capability_id, records)
+                continue
+            target = self.members_of(owners, capability_id, records)
+            if (cls := self.classes.get(capability_id)) is not None:
                 target.setdefault(public_class_path(cls), []).append(self.leaf(capability_id, cls))
         # One whose pieces all rolled up, or merged into another's, holds nothing worth listing.
         for owner_key, members in self.owner_members.items():
