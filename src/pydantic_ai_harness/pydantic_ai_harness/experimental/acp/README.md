@@ -45,11 +45,11 @@ flowchart TB
 
 ## What the adapter handles
 
-`run_acp_stdio` serves any Pydantic AI `Agent` over stdin/stdout with dual-stack ACP v1/v2 negotiation (`AgentProtocolRouter`), so you do not have to implement the ACP server side yourself. Clients requesting protocol version 2 get the ACP v2 runtime (receipt-based turns, patch-based `tool_call_update`, first-class `terminal_update` / `terminal_output_chunk` streaming, and `session/resume` replay); v1 clients keep the ACP v1 runtime on the same endpoint:
+`run_acp_stdio` serves any Pydantic AI `Agent` over stdin/stdout with dual-stack ACP v1/v2 negotiation (`ACPRouter`, a subclass of `AgentProtocolRouter`), so you do not have to implement the ACP server side yourself. Clients requesting protocol version 2 get the ACP v2 runtime (receipt-based turns, patch-based `tool_call_update`, first-class `terminal_update` / `terminal_output_chunk` streaming, and `session/resume` replay); v1 clients keep the ACP v1 runtime on the same endpoint:
 
 | ACP needs | The adapter provides |
 |---|---|
-| Dual-stack protocol negotiation | Serves ACP v1 and ACP v2 on one stdio endpoint via `create_acp_router` / `AgentProtocolRouter` |
+| Dual-stack protocol negotiation | Serves ACP v1 and ACP v2 on one stdio endpoint via `create_acp_router` / `ACPRouter` |
 | Streamed assistant text and reasoning | Agent text/thinking deltas, chunked under the wire limit |
 | Rich tool calls (`kind`, file `locations`, diffs) | A presenter that recognizes `FileSystem`/`Shell` tool calls (with git patches and live terminal streaming on v2) |
 | Human-in-the-loop tool approval | Maps ACP permission requests to Pydantic AI's deferred-approval tools |
@@ -186,13 +186,13 @@ The lifecycle the client sees is `pending` (awaiting approval) -> `in_progress` 
 
 ## Rich tool rendering
 
-By default the adapter recognizes the harness `FileSystem` and `Shell` tool calls by name and annotates them with a descriptive `title` (such as the command text for shell calls, `Read <path>`, `Edit <path>`, or `Search '<pattern>'`), an ACP `kind` (`read`/`edit`/`search`/`execute`), the file `locations` they touch, and an inline diff for edits, so the editor renders readable labels, click-to-file links, and diff views instead of bare tool names and opaque JSON. Tool completions include bounded text `content` alongside `raw_output` without overwriting start-time diffs. When the client advertises `_meta.terminal_output`, `execute` tool calls register a display-only terminal (`terminal_info`), stream live `Shell` output (`CommandOutputEvent`) via `terminal_output`, and close with `terminal_exit`. Pass `tool_presenter` to add rendering for your own tools (optionally with `chain_presenters` ahead of the default), or `lambda _call: None` to disable it.
+By default the adapter recognizes the harness `FileSystem` and `Shell` tool calls by name and annotates them with a descriptive `title` (such as the command text for shell calls, `Read <path>`, `Edit <path>`, or `Search '<pattern>'`), an ACP `kind` (`read`/`edit`/`search`/`execute`), the file `locations` they touch, and an inline diff for edits (unified `git_patch` on ACP v2), so the editor renders readable labels, click-to-file links, and diff views instead of bare tool names and opaque JSON. Tool completions include bounded text `content` alongside `raw_output` without overwriting start-time diffs. On ACP v1, when the client advertises `_meta.terminal_output`, `execute` tool calls register a display-only terminal (`terminal_info`), stream live `Shell` output (`CommandOutputEvent`) via `terminal_output`, and close with `terminal_exit`; on ACP v2, `execute` calls stream unconditionally via first-class `terminal_update` and `terminal_output_chunk` updates. Pass `tool_presenter` to add rendering for your own tools (optionally with `chain_presenters` ahead of the default), or `lambda _call: None` to disable it.
 
 ## MCP servers
 
 An ACP client may offer MCP servers during session setup. This adapter does not connect them itself; a `session_config` is the place to turn `session.mcp_servers` into Pydantic AI toolsets. If a client sends MCP servers and no `session_config` is installed to consume them, the session request is rejected (rather than ignoring them) so the mismatch is visible. The spec expects every agent to accept stdio MCP servers, so an agent meant for arbitrary editors should install a `session_config` that connects them (for example with `pydantic_ai.mcp.MCPToolset`).
 
-A spec-following client only sends HTTP/SSE MCP servers when the agent advertises support for those transports during `initialize` (stdio servers are not capability-gated). When your `session_config` connects them, say so:
+A spec-following client only sends HTTP/SSE MCP servers when the agent advertises support for those transports during `initialize` (on ACP v1, stdio servers are not capability-gated; on ACP v2, `session.mcp.stdio` is advertised automatically whenever `session_config` is set, and `sse` is v1-only). When your `session_config` connects them, say so (on `PydanticAIACPv2Agent`, `acp.experimental.v2.schema.McpCapabilities` is also accepted):
 
 ```python
 PydanticAIACPAgent(
@@ -214,7 +214,7 @@ run_acp_stdio_sync(agent, prompt_capabilities=schema.PromptCapabilities(image=Tr
 
 ## Session persistence
 
-Pass a `session_store` to let a client reopen a past conversation (`session/load` on ACP v1; `session/resume` with optional `replay_from` on ACP v2). Each committed turn is persisted as the model's message history plus the client-visible transcript (v1 `updates` and v2 `v2_updates`, containing the user's messages plus everything streamed back), preserving the other protocol's transcript across cross-protocol reopens. Reopening restores the history into the agent and replays the transcript to the client so its UI is rebuilt as the user last saw it. Without a store, v1 `session/load` is rejected as unsupported, while v2 `session/resume` can still reattach resident sessions on the same connection (without transcript replay) and rejects unknown session ids as not found.
+Pass a `session_store` to let a client reopen a past conversation (`session/load` on ACP v1; `session/resume` with optional `replay_from` on ACP v2). Each committed turn is persisted as the model's message history plus the client-visible transcript (v1 `updates` and v2 `v2_updates`, containing the user's messages plus everything streamed back), preserving the other protocol's transcript across cross-protocol reopens. Reopening restores the history into the agent and replays the transcript to the client so its UI is rebuilt as the user last saw it. Without a store, v1 `session/load` is rejected as unsupported, while v2 `session/resume` can still reattach resident sessions on the same connection (without prior-turn transcript replay; an in-flight turn's updates are still replayed) and rejects unknown session ids as not found.
 
 ```python
 from pydantic_ai_harness.experimental.acp import InMemorySessionStore
@@ -255,7 +255,7 @@ Each completed turn reports its token counts (input/output/total, plus cached to
 
 ## API
 
-```python {test="skip"}
+```python {test="skip - signature listing, not a complete call"}
 run_acp_stdio(            # async; serve dual-stack v1/v2 until the client disconnects
     agent,
     *,
@@ -263,7 +263,7 @@ run_acp_stdio(            # async; serve dual-stack v1/v2 until the client disco
     name=None,            # advertised name; defaults to the agent's name
     version='0.1.0',
     session_config=None,  # per-session deps/capabilities/toolsets/workspace (shared across v1 and v2)
-    v2_session_config=None, # optional native ACPv2Session override for v2 connections (requires session_config)
+    v2_session_config=None, # dual-stack entry points only: native ACPv2Session override for v2 (requires session_config)
     permission_policy=None,   # scope of remembered "always" approval decisions
     prompt_capabilities=None, # defaults to text-only
     mcp_capabilities=None,    # MCP transports to advertise; needs a session_config to connect them
@@ -279,8 +279,8 @@ run_acp_stdio_sync(...)   # synchronous wrapper, same arguments
 create_acp_router(        # dual-stack v1/v2 ACPRouter (also accepts v1_agent_cls / v2_agent_cls)
     agent, *, ..., v1_agent_cls=None, v2_agent_cls=None
 )
-PydanticAIACPAgent(agent, *, ...)    # ACP v1 agent object, to embed in a custom server
-PydanticAIACPv2Agent(agent, *, ...)  # ACP v2 agent object, to embed in a custom server
+PydanticAIACPAgent(agent, *, ...)    # ACP v1 agent object (no v2_session_config), to embed in a custom server
+PydanticAIACPv2Agent(agent, *, ...)  # ACP v2 agent object (session_config receives ACPv2Session; no v2_session_config)
 ```
 
 ## Further reading

@@ -689,7 +689,7 @@ agent is built. In tests, pass `defer_model_check=True` and run under `agent.ove
 ## ACP server (experimental)
 
 Serves any `Agent` over the Agent Client Protocol on stdio with dual-stack ACP v1/v2 negotiation
-(`AgentProtocolRouter` via `create_acp_router`), so Zed and other ACP clients can drive it with
+(`ACPRouter` via `create_acp_router`), so Zed and other ACP clients can drive it with
 streamed text, diffs, live terminal streaming (on v2), tool approval, and sessions. It lives under
 `pydantic_ai_harness.experimental` and may change or be removed in any release, without deprecation.
 Importing it emits `HarnessExperimentalWarning`.
@@ -741,7 +741,8 @@ use `acp_filesystem(session) or FileSystem[None]()`. If a client sends MCP serve
 `session_config` to connect them, the session is rejected. Prompt content is text-only unless you pass
 `prompt_capabilities`. `models=[...]` exposes a model picker. `session_store` enables `session/load`
 on v1 and durable `session/resume` replay on v2 (without a store, v2 `session/resume` still reattaches
-resident sessions without replay). Use async `run_acp_stdio` inside a running
+resident sessions without prior-turn transcript replay, while still replaying an in-flight turn's
+updates). Use async `run_acp_stdio` inside a running
 loop. Silence the warning with `warnings.filterwarnings('ignore', category=HarnessExperimentalWarning)`
 (importing `pydantic_ai_harness.experimental` itself does not warn).
 
