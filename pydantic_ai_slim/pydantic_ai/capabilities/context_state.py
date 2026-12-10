@@ -10,7 +10,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority, StructuredContent
 from pydantic_ai.tools import AgentDepsT, RunContext
 
-from .abstract import AbstractCapability, _StateSource  # pyright: ignore[reportPrivateUsage]
+from .abstract import AbstractCapability, _state_context, _StateSource  # pyright: ignore[reportPrivateUsage]
 
 StateFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], Any] | Callable[[], Any]
 """A function `@agent.state` registers: it may or may not take [`RunContext`][pydantic_ai.tools.RunContext], may or may
@@ -108,7 +108,7 @@ class ContextState(AbstractCapability[AgentDepsT]):
     async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
         if not self._states_now(ctx):
             return []
-        state = await self._resolve(ctx._attributed_to(self))  # pyright: ignore[reportPrivateUsage]
+        state = await self._resolve(_state_context(ctx, self))
         return [_StateSource(self, state or {}, self._effective_authority)]
 
     async def _resolve(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:

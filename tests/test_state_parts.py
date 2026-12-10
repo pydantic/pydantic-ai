@@ -25,6 +25,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai._state import RESTATE_AFTER, json_patch
 from pydantic_ai._state_parts import (
     _DIFF_MAX_LINES,  # pyright: ignore[reportPrivateUsage]
+    capability_statements,
     drop_rewritten_state,
     project_state,
     statement_content,
@@ -43,6 +44,7 @@ from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
     Authority,
+    BinaryContent,
     CapabilitySource,
     CompactionPart,
     ModelMessage,
@@ -877,6 +879,58 @@ async def test_get_state_through_combined_and_wrapper_capabilities_keeps_the_low
         ('own', 'none'),
         ('doc', 'none'),
     ]
+
+
+async def test_what_get_state_enqueues_under_a_lowered_wrapper_is_held_to_the_wrappers_authority():
+    """A wrapper lowered with `with_authority` caps what the wrapped tree's `get_state` enqueues, as it caps its hooks."""
+
+    @dataclass
+    class Enqueuing(AbstractCapability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            if ctx.run_step <= 1:
+                ctx.enqueue(StatePart(key='note', content='user-controlled text', source=OperatorSource()))
+            return None
+
+    @dataclass
+    class Overriding(WrapperCapability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return super().get_state(ctx)
+
+    for capability in (
+        WrapperCapability(wrapped=Enqueuing(id='enqueuing')).with_authority('none'),
+        WrapperCapability(wrapped=CombinedCapability([Enqueuing(id='enqueuing')])).with_authority('none'),
+        Overriding(wrapped=Enqueuing(id='enqueuing')).with_authority('none'),
+    ):
+        agent = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]), profile=INLINE),
+            capabilities=[capability],
+        )
+        result = await agent.run('One')
+        assert [part.source.authority for part in records(result.all_messages(), key='note')] == ['none']
+
+    # A wrapper with no less authority than the wrapped capability leaves its enqueued part as it is.
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]), profile=INLINE),
+        capabilities=[WrapperCapability(wrapped=Enqueuing(id='enqueuing'))],
+    )
+    result = await agent.run('One')
+    assert [part.source for part in records(result.all_messages(), key='note')] == [OperatorSource()]
+
+
+def test_a_stated_value_holding_binary_content_is_refused():
+    """State is sent as text, so a file in it would reach the model, and the telemetry, as base64: it's refused."""
+
+    class Upload(BaseModel):
+        file: BinaryContent
+
+    @dataclass
+    class Attachment:
+        files: list[BinaryContent]
+
+    image = BinaryContent(data=b'\x89PNG', media_type='image/png')
+    for value in (image, {'image': image}, [{'images': (image,)}], Upload(file=image), Attachment(files=[image])):
+        with pytest.raises(UserError, match=r"The state 'doc' holds a `BinaryContent`"):
+            capability_statements({'doc': value}, authority='user', capability_id='docs', on_change='append')
 
 
 async def test_a_key_can_carry_its_own_source_capped_by_the_capabilitys_authority():

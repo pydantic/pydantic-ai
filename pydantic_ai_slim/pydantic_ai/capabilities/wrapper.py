@@ -48,6 +48,7 @@ from .abstract import (
     WrapToolValidateHandler,
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
+    _state_context,  # pyright: ignore[reportPrivateUsage]
     _StateSource,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -310,12 +311,12 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         return self.wrapped.get_instructions()
 
     def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
-        return self.wrapped.get_state(ctx._attributed_to(self.wrapped))  # pyright: ignore[reportPrivateUsage]
+        return self.wrapped.get_state(_state_context(ctx, self.wrapped))
 
     async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
         # A subclass that overrides `get_state` decides what the wrapper says. Otherwise the wrapped tree's state passes
-        # through, at no more authority than the wrapper has. A wrapper that defers loading keeps the wrapped tree's state
-        # back until it's loaded.
+        # through, at no more authority than the wrapper has, as does what its `get_state` enqueues. A wrapper that
+        # defers loading keeps the wrapped tree's state back until it's loaded.
         if not self._states_now(ctx):
             return []
         if type(self).get_state is not WrapperCapability.get_state:
@@ -324,10 +325,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             authority = self._effective_authority
             for leaf in collect_leaves(self.wrapped):
                 authority = _lower_authority(authority, leaf._effective_authority)
-            return [_StateSource(self, self.get_state(ctx._attributed_to(self)) or {}, authority)]  # pyright: ignore[reportPrivateUsage]
+            return [_StateSource(self, self.get_state(_state_context(ctx, self)) or {}, authority)]
         return [
             replace(source, authority=_lower_authority(source.authority, self._effective_authority))
-            for source in await self.wrapped._collect_state(ctx)
+            for source in await self.wrapped._collect_state(_state_context(ctx, self))
         ]
 
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:

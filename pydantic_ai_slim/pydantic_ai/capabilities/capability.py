@@ -18,6 +18,7 @@ from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     CapabilityDescription,
+    _state_context,  # pyright: ignore[reportPrivateUsage]
     _StateSource,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.capabilities.context_state import ContextState, StateFunc, add_state_function
@@ -557,7 +558,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         if not self._states_now(ctx):
             return sources
         # Stated as this capability's, so the history names it as their producer, at no more than its authority.
-        attributed = ctx._attributed_to(self)  # pyright: ignore[reportPrivateUsage]
+        attributed = _state_context(ctx, self)
         for state in self._state.values():
             sources.append(
                 _StateSource(

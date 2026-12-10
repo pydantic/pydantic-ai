@@ -37,6 +37,7 @@ from ._uuid import uuid7
 from .exceptions import UserError
 from .messages import (
     Authority,
+    BinaryContent,
     CapabilitySource,
     ModelMessage,
     ModelRequest,
@@ -100,6 +101,26 @@ def statement_content(value: Any) -> str | StructuredContent | None:
 _ANY_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
 
 
+def _holds_binary(value: Any, seen: set[int]) -> bool:
+    """Whether `value` is or holds a `BinaryContent`, in a dict, list, tuple, set, model or dataclass at any depth."""
+    if isinstance(value, BinaryContent):
+        return True
+    if isinstance(value, dict):
+        items: Iterable[Any] = cast('dict[Any, Any]', value).values()
+    elif isinstance(value, list | tuple | set | frozenset):
+        items = cast('Collection[Any]', value)
+    elif isinstance(value, BaseModel):
+        items = value.__dict__.values()
+    elif is_dataclass(value) and not isinstance(value, type):
+        items = (getattr(value, f.name) for f in fields(value))
+    else:
+        return False
+    if id(value) in seen:
+        return False
+    seen.add(id(value))
+    return any(_holds_binary(item, seen) for item in items)
+
+
 def _sorted_sets(value: Any) -> Any:
     """`value` with each set in it, at any depth of dicts, lists and tuples, as a list sorted by its elements' JSON.
 
@@ -156,6 +177,11 @@ def capability_statements(
         template = value if isinstance(value, StatePart) else None
         if template is not None and template.key != key:
             raise UserError(f'The `StatePart` returned for {key!r} by `get_state()` has the key {template.key!r}.')
+        if template is None and _holds_binary(value, set()):
+            raise UserError(
+                f'The state {key!r} holds a `BinaryContent`, which state would send as base64 text. Send the file '
+                'to the model as user content, and state its name or URL instead.'
+            )
         statements.append(
             StateStatement(
                 key=key,

@@ -243,6 +243,19 @@ class _StateSource(Generic[AgentDepsT]):
     authority: Authority
 
 
+def _state_context(ctx: RunContext[AgentDepsT], capability: AbstractCapability[AgentDepsT]) -> RunContext[AgentDepsT]:
+    """`ctx` for `capability`'s `get_state`: attributed to it, unless `ctx` is a capability's with less authority.
+
+    A wrapper hands its context to the tree it wraps, so what that tree's `get_state` enqueues is held to the wrapper's
+    authority, as what its hooks enqueue is: attributing the context to a capability inside never raises it.
+    """
+    owner = ctx._capability  # pyright: ignore[reportPrivateUsage]
+    authority = capability._effective_authority
+    if owner is not None and _lower_authority(owner._effective_authority, authority) != authority:
+        return ctx
+    return ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
+
+
 _warned_replaced_instructions: set[str] = set()
 """The overriding capabilities and lowered capabilities whose replaced instructions were warned about, as their ids."""
 
@@ -823,7 +836,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         if type(self).get_state is AbstractCapability.get_state or not self._states_now(ctx):
             return []
-        return [_StateSource(self, self.get_state(ctx._attributed_to(self)) or {}, self._effective_authority)]  # pyright: ignore[reportPrivateUsage]
+        return [_StateSource(self, self.get_state(_state_context(ctx, self)) or {}, self._effective_authority)]
 
     def _states_now(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether this capability's tree may state its state this request: it doesn't defer loading, or it's loaded.

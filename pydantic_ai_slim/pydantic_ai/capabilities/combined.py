@@ -51,6 +51,7 @@ from .abstract import (
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
+    _state_context,  # pyright: ignore[reportPrivateUsage]
     _StateSource,  # pyright: ignore[reportPrivateUsage]
 )
 from .wrapper import WrapperCapability
@@ -369,7 +370,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         # The composition view, as `_collect_state` walks, so a nested container that took `get_state` over is asked.
         for capability in self._ordered_instruction_sources():
             if capability._states_now(ctx):
-                merged.update(capability.get_state(ctx._attributed_to(capability)) or {})  # pyright: ignore[reportPrivateUsage]
+                merged.update(capability.get_state(_state_context(ctx, capability)) or {})
         return merged or None
 
     async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
@@ -382,7 +383,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             authority = self._effective_authority
             for capability in self._dispatch:
                 authority = _lower_authority(authority, capability._effective_authority)
-            return [_StateSource(self, self.get_state(ctx._attributed_to(self)) or {}, authority)]  # pyright: ignore[reportPrivateUsage]
+            return [_StateSource(self, self.get_state(_state_context(ctx, self)) or {}, authority)]
         # The composition view, which keeps a nested container that took `get_state` over.
         return [
             source
