@@ -116,6 +116,10 @@ def test_describe_reads_source_without_importing_it(tmp_path: Path, monkeypatch:
         'class Bell(Plugin[None]):\n    """Ring the bell."""\n'
     )
     assert text('clai_bell') == 'Ring the bell.', 'a module-only factory reads its one plugin class'
+    (tmp_path / 'clai_bell_doc.py').write_text(
+        '"""The module."""\nfrom pydantic_ai_pax.plugins import Plugin\nclass Bell(Plugin):\n    """Ring."""\n'
+    )
+    assert text('clai_bell_doc') == 'The module.', "a module's own docstring wins over its plugin class's"
     assert text('bell', path=tmp_path / 'clai_bell.py') == 'Ring the bell.'
     (tmp_path / 'clai_pair.py').write_text(
         'from pydantic_ai_pax import plugins\nclass A(plugins.Plugin):\n    """A."""\nclass B(plugins.Plugin):\n    """B."""\n'

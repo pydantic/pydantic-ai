@@ -232,6 +232,9 @@ def progress_events() -> tuple[TaskProgress, InstallProgress]:
     return TaskProgress(task=task), InstallProgress(stage='installing', target='1.2.3')
 
 
+MENU_INTERNAL = r'` is a `/plugins` menu internal and will be removed in 1\.0'
+
+
 async def test_task_and_install_progress_dispatch_to_their_on_hooks() -> None:
     seen: list[str] = []
 
@@ -245,11 +248,11 @@ async def test_task_and_install_progress_dispatch_to_their_on_hooks() -> None:
     loaded = load_plugin(Progress, host())
     assert plugin_handles(loaded, TaskProgress)
     assert plugin_handles(loaded, InstallProgress)
-    with pytest.warns(PydanticAIDeprecationWarning, match=r'LoadedPlugin\.handles\(\)'):
+    with pytest.warns(PydanticAIDeprecationWarning, match=rf'LoadedPlugin\.handles\(\){MENU_INTERNAL}'):
         assert loaded.handles(TaskProgress)  # pyright: ignore[reportDeprecated]
-    with pytest.warns(PydanticAIDeprecationWarning, match=r'LoadedPlugin\.summary\(\)'):
+    with pytest.warns(PydanticAIDeprecationWarning, match=rf'LoadedPlugin\.summary\(\){MENU_INTERNAL}'):
         assert loaded.summary() == '2 hooks'  # pyright: ignore[reportDeprecated]
-    with pytest.warns(PydanticAIDeprecationWarning, match=r'LoadedPlugin\.tool_names\(\)'):
+    with pytest.warns(PydanticAIDeprecationWarning, match=rf'LoadedPlugin\.tool_names\(\){MENU_INTERNAL}'):
         assert loaded.tool_names() == []  # pyright: ignore[reportDeprecated]
     for event in progress_events():
         await loaded.dispatch(event)
@@ -265,6 +268,7 @@ def test_plugins_all_exports_curated_public_surface() -> None:
     for removed in ('TaskEvent', 'UpdateProgress'):
         assert not hasattr(plugins_module, removed)
     assert plugins_module.WorkspacelessCapability is WorkspacelessCapability
+    assert {'WorkspacelessCapability', 'prepare_plugin'} <= set(plugins_module.__all__)
 
 
 class Prepared(Plugin):
@@ -272,6 +276,10 @@ class Prepared(Plugin):
 
     async def prepare(self) -> None:
         self.prepared = True
+
+    def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        assert self.prepared, 'collected before prepare'
+        return ()
 
 
 async def test_prepare_plugin_awaits_prepare() -> None:
