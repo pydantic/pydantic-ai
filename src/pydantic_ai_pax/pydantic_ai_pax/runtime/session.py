@@ -12,7 +12,6 @@ from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, n
 from contextvars import ContextVar
 from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
-from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path
 from typing import Generic, Literal, TypeVar, cast
@@ -61,7 +60,6 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -90,6 +88,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     usage_from_messages,
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
+from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.processes import git_executable
@@ -726,11 +725,7 @@ def command_env() -> dict[str, str]:
     clai is a local coding CLI, so the model's commands see the user's shell environment the way
     the user's own commands would; only provider credentials are held back.
     """
-    return {
-        name: value
-        for name, value in os.environ.items()
-        if not any(fnmatchcase(name, pattern) for pattern in LLM_API_KEY_ENV_PATTERNS)
-    }
+    return without_api_keys(os.environ)
 
 
 def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> dict[str, Authority] | None:
