@@ -82,6 +82,7 @@ from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.speculation import SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_speculative_mode import streamed
 
 COMMAND = 'rm -rf doomed'
@@ -809,7 +810,7 @@ async def test_a_command_a_cell_runs_while_it_streams_is_reviewed_with_the_whole
             return
         yield {0: DeltaToolCall(name='run_code', json_args=deltas[0], tool_call_id='cell')}
         # The rest of the cell comes only once the pump is running the closed statement's command.
-        with anyio.fail_after(5):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await started.wait()
         yield {0: DeltaToolCall(json_args=deltas[1])}
 
