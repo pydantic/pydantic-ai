@@ -877,15 +877,16 @@ class TestIPythonCodeModeKernelLifecycle:
         # The wait for the lock bounds only the wait: stopping the kernel once the lock is held runs to the end,
         # even when it outlasts what's left of the wait, as when a cell finishes just before the deadline.
         monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._SHUTDOWN_WAIT_SECONDS', 0.2)
-        shutdown_kernel = IPythonKernel._shutdown_kernel
+        # jupyter-client leaves its methods untyped.
+        shutdown_kernel = AsyncKernelManager.shutdown_kernel  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
 
-        async def slow_shutdown_kernel(self: IPythonKernel, manager: Any) -> None:
+        async def slow_shutdown_kernel(manager: AsyncKernelManager, now: bool = False) -> None:
             await anyio.sleep(0.5)  # real-wait: stopping must outlast the shutdown wait to show it isn't cut short
-            await shutdown_kernel(self, manager)
+            await shutdown_kernel(manager, now=now)
 
         kernel = IPythonKernel()
         [pid] = await _run(IPythonCodeMode(kernel=kernel), 'import os\nos.getpid()')
-        monkeypatch.setattr(IPythonKernel, '_shutdown_kernel', slow_shutdown_kernel)
+        monkeypatch.setattr(AsyncKernelManager, 'shutdown_kernel', slow_shutdown_kernel)
         await kernel.shutdown()
         _assert_process_gone(pid)
 
