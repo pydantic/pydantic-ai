@@ -24,23 +24,23 @@ servers from a configuration file, running a custom agent, and reusing message h
 | `prompt` | `pax "..."` or `pax -p "..."`; `pax -p -` reads stdin |
 | `-m`, `--model` | `pax -m provider:model`, or `/model` in a session |
 | `-a`, `--agent` | `pax --agent module:variable`, or an [agent spec](agent-spec.md) file |
-| `-t`, `--code-theme` | `/theme` |
+| `-t`, `--code-theme` | `/theme` picks a Pax palette (no Pygments themes) |
 | `--no-stream` | Not supported: Pax streams every turn; for scripting, `pax -p` prints only the answer |
-| `--mcp-config` | Not supported: add servers with `/mcp`, or put them in a repository's `.mcp.json` or `.pax/mcp_servers.json` |
+| `--mcp-config` | Not supported: add servers with `/mcp`, or put them in a repository's `.mcp.json` or `.pax/mcp_servers.json` and run `/mcp trust accept` |
 | `-l`, `--list-models` | Not supported: `/model add` lists each provider's models |
 | `--version` | `pax --version` |
 | `/exit` | `/exit` |
 | `/markdown` | Not supported |
-| `/multiline` | <kbd>Ctrl</kbd>+<kbd>J</kbd> inserts a newline at any time |
+| `/multiline` | <kbd>Shift</kbd>+<kbd>Enter</kbd> or <kbd>Ctrl</kbd>+<kbd>J</kbd> (not on Windows) inserts a newline |
 | `/cp` | Not supported yet: select the text to copy it |
-| `/usage` | `/usage`, a table per turn |
+| `/usage` | `/usage`, a row per turn and a total |
 | `/usage --json` | Not supported |
-| `clai web --agent` | `pax --agent module:variable --web` |
-| `clai web --port` | `pax --web --port` |
+| `clai web -a`, `--agent` | `pax --agent module:variable --web` |
+| `clai web --port` | `pax --web --port PORT` |
 | `clai web -m` | `pax -m provider:model --web` (one model) |
 | `clai web --host` | The `web.host` setting (one address) |
 | `clai web -t`, `-i`, repeated `-m`, `--html-source`, `--allowed-host` | Not supported |
-| `Agent.to_cli()` `prog_name`, `message_history`, `model`, `model_settings` | Not supported: they keep running `clai`, and are removed with it in v3 |
+| `Agent.to_cli()` `prog_name`, `message_history`, `model`, `model_settings`, an active `override()` | Not supported: they keep running `clai`, and are removed with it in v3 |
 
 ## Installation
 
