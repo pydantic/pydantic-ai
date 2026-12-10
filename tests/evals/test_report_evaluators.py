@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -443,6 +444,19 @@ def test_precision_recall_evaluator_empty():
                 }
             ),
             id='infinities',
+        ),
+        pytest.param(
+            [(sys.float_info.max, True), (0.0, False)],
+            snapshot(
+                {
+                    'pr_thresholds': ['1.7976931348623157e+308', '1.7976931348623157e+308', '0.0'],
+                    'pr_points': [(1.0, 0.0), (1.0, 1.0), (0.5, 1.0)],
+                    'pr_auc': 1.0,
+                    'roc_points': [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0)],
+                    'roc_auc': 1.0,
+                }
+            ),
+            id='largest-float',
         ),
     ],
 )
