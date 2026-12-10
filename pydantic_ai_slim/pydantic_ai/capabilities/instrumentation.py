@@ -951,8 +951,9 @@ def _classify_validation_failure(error: ValidationError) -> tuple[_ValidationFai
     for `unknown_keys_only`, deduplicated in first-seen order.
     """
     errors = error.errors(include_url=False, include_context=False)
-    if any(err['type'] == 'json_invalid' for err in errors):
-        # The whole arguments string was unparsable; no field-level errors are meaningful.
+    if any(err['type'] == 'json_invalid' and not err['loc'] for err in errors):
+        # The whole arguments string was unparsable; no field-level errors are meaningful. A `Json` field whose own
+        # string doesn't parse names its field, and counts as a type mismatch below.
         return 'not_json', ()
 
     # Models and typed dicts report extra and missing keys as `extra_forbidden` and `missing`; dataclasses and

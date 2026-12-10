@@ -14,7 +14,7 @@ from dirty_equals import IsJson, IsList
 # `StatusCode` lives in `opentelemetry-api`, a core dependency, so it needs no guard.
 from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.trace import StatusCode
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, model_serializer
+from pydantic import BaseModel, ConfigDict, Json, TypeAdapter, ValidationError, model_serializer
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 from typing_extensions import TypedDict
 
@@ -2031,6 +2031,13 @@ _UNKNOWN_KEYS = 'pydantic_ai.tool.validation_failure.unknown_keys'
         pytest.param({'bogus': 1}, True, None, {_KIND: 'mixed'}, id='mixed-missing-and-unknown'),
         pytest.param({'x': 'not-an-int', 'bogus': 1}, True, None, {_KIND: 'mixed'}, id='mixed-type-and-unknown'),
         pytest.param('{not valid json', True, None, {_KIND: 'not_json'}, id='not-json'),
+        pytest.param(
+            '{"x": 1, "payload": "{not valid json"}',
+            True,
+            None,
+            {_KIND: 'type_mismatch_only'},
+            id='json-field-not-json-is-a-type-mismatch',
+        ),
     ],
 )
 def test_tool_argument_validation_failure_span_classifies_the_failure(
@@ -2065,6 +2072,7 @@ def test_tool_argument_validation_failure_span_classifies_the_failure(
         x: int,
         entries: dict[str, _ToolArgsEntry] | None = None,
         dataclass_entries: dict[str, _ToolArgsDataclassEntry] | None = None,
+        payload: Json[int] | None = None,
     ) -> int:
         return x * 2
 
