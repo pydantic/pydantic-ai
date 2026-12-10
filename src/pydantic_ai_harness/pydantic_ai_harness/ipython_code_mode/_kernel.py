@@ -300,7 +300,7 @@ class IPythonKernel:
     """Working directory of the kernel process; unset, it inherits the agent process's."""
 
     env: Mapping[str, str] | None = field(default=None, repr=False)
-    """Environment variables for the kernel process; unset, it inherits the agent process's."""
+    """The kernel process's complete environment, replacing the agent process's; start from `os.environ` to add or remove variables. Unset, it inherits the agent process's."""
 
     startup_timeout: float = 60.0
     """Seconds to wait for a new kernel to answer before giving up."""
