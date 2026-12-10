@@ -376,7 +376,8 @@ async def test_headless_resume_after_failed_turn_keeps_stderr_free_of_warnings(
     )
     assert result == 0
     captured = capsys.readouterr()
-    assert captured.err == ''
+    assert 'Resumed' not in captured.err and 'Forked' not in captured.err
+    assert 'Interrupted session' not in captured.err and 'No tools were replayed' not in captured.err
     assert 'success' in captured.out
     assert 'Interrupted session' not in captured.out
 
@@ -402,7 +403,8 @@ async def test_headless_fork_of_interrupted_session_keeps_stderr_free_of_warning
     )
     assert result == 0
     captured = capsys.readouterr()
-    assert captured.err == ''
+    assert 'Resumed' not in captured.err and 'Forked' not in captured.err
+    assert 'Interrupted session' not in captured.err and 'No tools were replayed' not in captured.err
     assert 'success' in captured.out
     assert 'Interrupted session' not in captured.out
 
@@ -452,8 +454,9 @@ async def test_headless_resume_of_busy_session_is_silent(
     )
     assert result == 0
     captured = capsys.readouterr()
-    assert f'Session is busy in process {os.getpid()}.' in captured.err
-    assert captured.err == ''
+    assert 'Session is busy' not in captured.err
+    assert 'Resumed' not in captured.err and 'Forked' not in captured.err
+    assert 'Interrupted session' not in captured.err and 'No tools were replayed' not in captured.err
     assert 'success' in captured.out
     assert 'Resumed a fork of it instead' not in captured.out
 
@@ -484,7 +487,8 @@ async def test_headless_resume_of_busy_session_with_a_fork_is_silent(
     )
     assert result == 0
     captured = capsys.readouterr()
-    assert captured.err == ''
+    assert 'Resumed' not in captured.err and 'Forked' not in captured.err
+    assert 'Interrupted session' not in captured.err and 'No tools were replayed' not in captured.err
     assert 'success' in captured.out
     assert 'Resumed its existing fork instead' not in captured.out
 

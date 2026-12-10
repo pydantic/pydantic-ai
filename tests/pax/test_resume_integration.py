@@ -86,8 +86,8 @@ async def test_resume_command_uses_browser_and_naming_model(tmp_path: Path, monk
         return browser.selected.id
 
     monkeypatch.setattr(SessionBrowser, 'run', select)
-    assert 'Manual name' in await service.command([])
-    assert session.summary.id == saved_id
+    assert await service.command([]) == ''
+    assert (session.summary.id, session.title) == (saved_id, 'Manual name')
     with pytest.raises(ValueError, match='Usage:'):
         await service.command(['one', 'two'])
     assert await service.command([saved_id]) == ''
