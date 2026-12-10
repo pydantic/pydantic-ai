@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, TypeGuard
 
@@ -11,7 +10,6 @@ from typing_extensions import TypeIs
 
 from pydantic_ai.messages import (
     CompactionPart,
-    ModelMessage,
     ModelRequest,
     ModelRequestPart,
     ModelResponsePart,
@@ -92,19 +90,6 @@ def is_summary_part(part: ModelRequestPart | ModelResponsePart) -> TypeIs[Compac
         and part.provider_details is None
         and bool(part.content)
     )
-
-
-def without_summaries(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """*messages* without the summaries `SummarizingCompaction` wrote, dropping a request left with nothing else."""
-    out: list[ModelMessage] = []
-    for message in messages:
-        if isinstance(message, ModelRequest) and any(is_summary_part(part) for part in message.parts):
-            parts = [part for part in message.parts if not is_summary_part(part)]
-            if not parts:
-                continue
-            message = replace(message, parts=parts)
-        out.append(message)
-    return out
 
 
 SUMMARY_PREFIX = 'Summary of previous conversation:\n\n'

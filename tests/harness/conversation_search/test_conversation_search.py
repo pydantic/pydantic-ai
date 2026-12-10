@@ -32,6 +32,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     OperatorSource,
     OperatorText,
@@ -270,7 +271,7 @@ class TestSnapshotHistorySource:
     async def test_parts_edited_in_place_do_not_duplicate_the_rest(self) -> None:
         """The record gains only the edited part, whether the edit is ahead of the newest message or in it."""
         store = InMemoryStepStore()
-        prompt = _user('look them up')
+        start = [_user('hello'), _reply('hi'), _user('look them up')]
         call = ToolCallPart('lookup', {'bird': 'kestrel'}, tool_call_id='c1')
         cleared_call = ToolCallPart('lookup', {}, tool_call_id='c1')
         text, other_call = TextPart('looking'), ToolCallPart('lookup', {'bird': 'osprey'}, tool_call_id='c2')
@@ -284,15 +285,16 @@ class TestSnapshotHistorySource:
         await _seed_run(
             store,
             'r1',
-            [prompt, calls, ModelRequest(parts=[result, other_result])],
-            [prompt, calls, ModelRequest(parts=[cleared_result, other_result])],
-            [prompt, calls, ModelRequest(parts=[cleared_result, other_result]), reply],
-            [prompt, edited_calls, ModelRequest(parts=[cleared_result, other_cleared_result]), reply, final],
+            [*start, calls, ModelRequest(parts=[result, other_result])],
+            [*start, calls, ModelRequest(parts=[cleared_result, other_result])],
+            [*start, calls, ModelRequest(parts=[cleared_result, other_result]), reply],
+            [*start, edited_calls, ModelRequest(parts=[cleared_result, other_cleared_result]), reply, final],
         )
 
         history = await SnapshotHistorySource(store).run_history(run_id='r1')
         assert [message.parts for message in history] == [
-            *([*prompt.parts], [text, call, other_call], [result, other_result], [cleared_result]),
+            *(message.parts for message in start),
+            *([text, call, other_call], [result, other_result], [cleared_result]),
             *([cleared_call], [other_cleared_result], [*reply.parts], [*final.parts]),
         ]
 
@@ -358,12 +360,17 @@ class TestSnapshotHistorySource:
         history = await SnapshotHistorySource(store).run_history(run_id='r1')
         assert history == [original, reply, follow_up]
 
-    async def test_a_legacy_summary_merged_with_a_user_turn_keeps_the_turn(self) -> None:
-        """Continuing a history merges the old summary's request with real turns; only the summary is dropped."""
+    @pytest.mark.parametrize(
+        'summary',
+        [
+            pytest.param(summary_request('older context').parts[0], id='summary'),
+            pytest.param(SystemPromptPart(content=f'{SUMMARY_PREFIX}older context'), id='legacy-summary'),
+        ],
+    )
+    async def test_a_summary_merged_with_a_user_turn_keeps_the_turn(self, summary: ModelRequestPart) -> None:
+        """Continuing a history merges the summary's request with real turns; only the summary is dropped."""
         store = InMemoryStepStore()
-        merged = ModelRequest(
-            parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}older context'), UserPromptPart('the HERON detail')]
-        )
+        merged = ModelRequest(parts=[summary, UserPromptPart('the HERON detail')])
         await _seed_run(store, 'r1', [merged, _reply('ok')])
 
         history = await SnapshotHistorySource(store).run_history(run_id='r1')
