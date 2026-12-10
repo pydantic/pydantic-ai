@@ -197,6 +197,8 @@ def _ctx() -> Any:
     ctx.usage_limits = None
     ctx.enqueue = MagicMock()
     ctx.capabilities = {}
+    # No durability capability: a mock's would report being in a durable container, making evaluations inline.
+    ctx.durability = None
     # A real value, so the judge's run doesn't carry a mock that would copy the history the judge reads.
     ctx.conversation_id = None
     ctx.run_step = 1
