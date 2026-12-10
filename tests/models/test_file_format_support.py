@@ -50,6 +50,8 @@ from .test_multimodal_tool_returns import (
 )
 
 with try_import():
+    from google.genai.types import HttpRetryOptions
+
     from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     from pydantic_ai.providers.xai import XaiProvider
@@ -246,6 +248,22 @@ def _updates_results(request: pytest.FixtureRequest) -> bool:
     )
 
 
+@pytest.fixture
+def probe_vertex_provider(vertex_provider: GoogleCloudProvider | None) -> GoogleCloudProvider | None:  # noqa: F811
+    """`vertex_provider` with the four attempts per request the recordings were made with.
+
+    `google-genai` 3 makes five attempts by default where 2 made four, so on a recorded 500 a replay would read past
+    it into the next file's recording. Pinning the attempts keeps replay independent of the SDK default.
+    """
+    if vertex_provider is None:
+        return None
+    return GoogleCloudProvider(
+        project=os.getenv('GOOGLE_CLOUD_PROJECT', os.getenv('GOOGLE_PROJECT')) or 'pydantic-ai',
+        location=os.getenv('GOOGLE_LOCATION', 'global'),
+        retry_options=HttpRetryOptions(attempts=4),
+    )
+
+
 @pytest.mark.moves_cache_prefix(reason='each request is its own one-off conversation, with a different file')
 @pytest.mark.parametrize('path', ['user_prompt', 'tool_return'])
 @pytest.mark.parametrize('provider', PROBED)
@@ -255,7 +273,7 @@ async def test_probe(
     api_keys: dict[str, str],  # noqa: F811
     bedrock_provider: BedrockProvider,
     xai_provider: XaiProvider | None,
-    vertex_provider: GoogleCloudProvider | None,  # noqa: F811
+    probe_vertex_provider: GoogleCloudProvider | None,
     allow_model_requests: None,
     request: pytest.FixtureRequest,
 ):
@@ -266,7 +284,7 @@ async def test_probe(
         api_keys,
         bedrock_provider,
         xai_provider,
-        vertex_provider,
+        probe_vertex_provider,
         profile=probe_profile,
         model_name=PROBE_MODELS[provider],
     )
