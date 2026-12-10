@@ -939,13 +939,20 @@ class TestToolResults:
         assert replayed == _tool_return_contents(first.all_messages()) == [expected]
         assert calls['calls'] == 1
 
-    async def test_raw_checkpoint_without_file_record_loads_file_shaped_data_as_data(self, absurd: AsyncAbsurd) -> None:
+    @pytest.mark.parametrize(
+        'stored',
+        [[_FILE_SHAPED], {'kind': 'tool-return', 'rows': [_FILE_SHAPED]}],
+        ids=['list', 'tool-return-kind'],
+    )
+    async def test_raw_checkpoint_without_file_record_loads_file_shaped_data_as_data(
+        self, absurd: AsyncAbsurd, stored: JsonValue
+    ) -> None:
         calls = {'calls': 0}
         toolset = FunctionToolset(id='tools')
 
         # Served from the checkpoint, so the tool never runs.
         @toolset.tool_plain
-        def lookup() -> list[object]:  # pragma: no cover
+        def lookup() -> object:  # pragma: no cover
             calls['calls'] += 1
             return []
 
@@ -958,8 +965,9 @@ class TestToolResults:
 
         async def raw_checkpoint() -> JsonValue:
             # As an earlier version stored a tool result holding a file item: raw, without the record of its files,
-            # so it can't be told apart from data shaped like a file item.
-            return [_FILE_SHAPED]
+            # so it can't be told apart from data shaped like a file item. A dict shaped like a serialized `ToolReturn`
+            # loads through its own branch, so both are covered.
+            return stored
 
         async with running_task_context(absurd) as ctx:
             await ctx.step('files__function_toolset__tools.call_tool:lookup', raw_checkpoint)
@@ -967,7 +975,7 @@ class TestToolResults:
             result = await agent.run('go')
 
         [content] = _tool_return_contents(result.all_messages())
-        assert content == [_FILE_SHAPED]
+        assert content == stored
         assert calls['calls'] == 0
 
 
