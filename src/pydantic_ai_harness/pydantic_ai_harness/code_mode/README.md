@@ -302,9 +302,12 @@ it removes the time, sleep, and memory caps, but Monty's default suspension budg
 `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a
 warning.
 
-In durable workflow code, such as a Temporal or DBOS workflow, `CodeMode` disables
-`max_duration_seconds`, even an explicit override, because measuring elapsed time could make replay
-diverge from the recorded workflow. Turns that run as Temporal activities keep it (see [Remote turns
+In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd
+or pgtask workflow, or a workflow of a
+[custom engine](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/) that doesn't
+declare `replays_orchestrator_code`, `CodeMode` disables `max_duration_seconds`, even an explicit
+override, because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render
+Workflows, which run their flow or workflow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns
 as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, and suspension caps still apply,
 but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's
 `request_timeout`. Put time-bounded work behind a durable step or activity.
@@ -682,7 +685,7 @@ agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CodeMode(monty_sandbo
 ```
 
 The pool's `request_timeout` (default 10 seconds) adds a per-turn transport deadline, on top of
-`max_duration_seconds` outside durable workflow code. In durable workflow code, Code Mode disables the execution
+`max_duration_seconds` outside durable workflow code. In durable workflow code the engine replays, Code Mode disables the execution
 timer for deterministic replay, and the transport deadline still applies. When turns run as
 activities (see [Remote turns as activities](#remote-turns-as-activities)), the timer applies again
 and the factory is called once per turn, so return a new pool from each call.
