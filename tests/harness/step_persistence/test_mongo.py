@@ -338,6 +338,9 @@ class TestMongoStepStoreProtocol:
         await client['t']['snapshots'].update_one({'run_id': 'r1'}, {'$set': {'timestamp': 123}})
         with pytest.raises(ValueError, match='snapshot document has wrong types'):
             await store.latest_snapshot(run_id='r1')
+        await client['t']['snapshots'].update_one({'run_id': 'r1'}, {'$set': {'messages': 123}})
+        with pytest.raises(ValueError, match='snapshot document has wrong types'):
+            await store.latest_snapshot(run_id='r1')
 
 
 class TestMongoStepStoreListSnapshots:
@@ -686,8 +689,9 @@ class TestMongoStepStoreStoresEachMessageOnce:
         history.append(ModelRequest(parts=[UserPromptPart(content='short')], instructions='Be brief.'))
         await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
 
-        # 41 messages + 1 shared instructions document; nothing written to `media`.
-        assert await client['t']['snapshot_messages'].count_documents({}) == len(history) + 1
+        # Messages and instructions live in separate collections; nothing written to `media`.
+        assert await client['t']['snapshot_messages'].count_documents({}) == len(history)
+        assert await client['t']['snapshot_instructions'].count_documents({}) == 1
         assert await client['t']['media'].count_documents({}) == 0
         snap = await store.latest_snapshot(run_id='r1')
         assert snap is not None
@@ -695,9 +699,9 @@ class TestMongoStepStoreStoresEachMessageOnce:
         assert [s.messages for s in await store.list_snapshots(run_id='r1')] == [history]
 
         # Tampering with the stored instructions document fails the SHA-256 digest check.
-        await client['t']['snapshot_messages'].update_one(
-            {'message': {'$regex': '^"Follow the rules\\.'}},
-            {'$set': {'message': json.dumps('Tampered instructions.')}},
+        await client['t']['snapshot_instructions'].update_many(
+            {},
+            {'$set': {'instructions': json.dumps('Tampered instructions.')}},
         )
         with pytest.raises(ValueError, match='digest mismatch'):
             await store.latest_snapshot(run_id='r1')
@@ -706,9 +710,6 @@ class TestMongoStepStoreStoresEachMessageOnce:
         assert any('unparsable' in record.message for record in caplog.records)
 
         # Non-string instruction document is treated as missing.
-        await client['t']['snapshot_messages'].update_one(
-            {'message': {'$regex': '^"Tampered instructions\\.'}},
-            {'$set': {'message': 42}},
-        )
+        await client['t']['snapshot_instructions'].update_many({}, {'$set': {'instructions': 42}})
         with pytest.raises(ValueError, match='missing stored instructions'):
             await store.latest_snapshot(run_id='r1')

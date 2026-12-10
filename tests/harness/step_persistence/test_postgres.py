@@ -610,17 +610,12 @@ class TestPostgresStepStoreStoresEachMessageOnce:
                 ModelRequest(parts=[UserPromptPart(content=f'question {turn}')], instructions=instructions),
                 ModelResponse(parts=[TextPart(content=f'answer {turn}')]),
             ]
-        # Include a literal marker string in user text so the scanner's non-reference path is exercised too.
-        history.append(
-            ModelRequest(
-                parts=[UserPromptPart(content='literal __harness_instructions_sha256__ mention')],
-                instructions='Be brief.',
-            )
-        )
+        history.append(ModelRequest(parts=[UserPromptPart(content='short')], instructions='Be brief.'))
         await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
 
-        # 41 messages + 1 shared instructions row; nothing written to `steps_media` (table not even created).
-        assert await pool.count_rows('steps_messages') == len(history) + 1
+        # Messages and instructions live in separate tables; nothing written to `steps_media`.
+        assert await pool.count_rows('steps_messages') == len(history)
+        assert await pool.count_rows('steps_instructions') == 1
         async with pool.acquire() as connection:
             assert await connection.fetchval('SELECT to_regclass($1)', 'steps_media') is None
         snap = await store.latest_snapshot(run_id='r1')
@@ -631,7 +626,7 @@ class TestPostgresStepStoreStoresEachMessageOnce:
         # Tampering with the stored instructions row fails the SHA-256 digest check.
         async with pool.acquire() as connection:
             await connection.execute(
-                "UPDATE steps_messages SET message = $1 WHERE message LIKE '\"Follow the rules.%'",
+                'UPDATE steps_instructions SET instructions = $1',
                 json.dumps('Tampered instructions.'),
             )
         with pytest.raises(ValueError, match='digest mismatch'):
@@ -640,17 +635,9 @@ class TestPostgresStepStoreStoresEachMessageOnce:
             assert await store.list_snapshots(run_id='r1') == []
         assert any('unparsable' in record.message for record in caplog.records)
 
-        # Malformed reference in a stored message JSON is skipped by the pre-loader and rejected on restore.
+        # Deleting the stored instructions row surfaces as missing on latest and is skipped by list.
         async with pool.acquire() as connection:
-            await connection.execute(
-                "UPDATE steps_messages SET message = $1 WHERE message LIKE '%question 0%'",
-                json.dumps(
-                    {
-                        'kind': 'request',
-                        'parts': [{'part_kind': 'user-prompt', 'content': 'question 0'}],
-                        'instructions': {'__harness_instructions_sha256__': 'not-a-sha'},
-                    }
-                ),
-            )
-        with pytest.raises(ValueError, match='invalid stored instructions reference'):
+            await connection.execute('DELETE FROM steps_instructions')
+        with pytest.raises(ValueError, match='missing stored instructions'):
             await store.latest_snapshot(run_id='r1')
+        assert await store.list_snapshots(run_id='r1') == []

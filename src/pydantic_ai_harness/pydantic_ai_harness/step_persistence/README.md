@@ -404,27 +404,28 @@ compacted history, and retention may delete older ones.
   with `check_same_thread=False` because hooks run on a worker thread; the store
   leaves its busy timeout and journal mode as you set them.
 - `MongoStepStore(client= or db_url=, database=...)`: collections `runs`,
-  `events`, `snapshots`, `snapshot_messages`, `snapshot_idempotency_keys`,
-  `tool_effects`, and `counters` (atomic `$inc` allocates `seq`). Registration
-  atomically inserts `runs._id = run_id`; a duplicate raises `ValueError`. Needs
-  the `mongodb` extra (`pymongo>=4.17.0`). Pass a shared `AsyncMongoClient` as
-  `client=`, or a connection string as `db_url=`, in which case the store owns the
-  client; release it with `await store.aclose()`. A store-owned client adds
-  `pydantic-ai-harness` and its version to the driver metadata of the MongoDB
-  connection handshake, which server logs show; a `client=` you pass is left as
-  you configured it. Parts at or above `media_threshold_bytes` go to a
-  `MongoMediaStore` on the same client by default. The threshold is per value, so
-  a message of many smaller parts can still exceed MongoDB's 16 MiB document limit
-  and fail on insert; lower it if that is a risk.
+  `events`, `snapshots`, `snapshot_messages`, `snapshot_instructions`,
+  `snapshot_idempotency_keys`, `tool_effects`, and `counters` (atomic `$inc`
+  allocates `seq`). Registration atomically inserts `runs._id = run_id`; a
+  duplicate raises `ValueError`. Needs the `mongodb` extra (`pymongo>=4.17.0`).
+  Pass a shared `AsyncMongoClient` as `client=`, or a connection string as
+  `db_url=`, in which case the store owns the client; release it with
+  `await store.aclose()`. A store-owned client adds `pydantic-ai-harness` and
+  its version to the driver metadata of the MongoDB connection handshake, which
+  server logs show; a `client=` you pass is left as you configured it. Parts at
+  or above `media_threshold_bytes` go to a `MongoMediaStore` on the same client
+  by default. The threshold is per value, so a message of many smaller parts can
+  still exceed MongoDB's 16 MiB document limit and fail on insert; lower it if
+  that is a risk.
 - `PostgresStepStore(pool, table='step_persistence')`: tables `{table}_runs`,
   `{table}_events`, `{table}_snapshots`, `{table}_snapshot_keys`,
-  `{table}_messages`, `{table}_tool_effects`, and `{table}_media` (see
-  [Persisting media](#persisting-media)); `table` is a prefix. `pool` is a
-  caller-owned asyncpg-compatible pool: the harness imports no driver, defines
-  no extra for one, and never closes the pool. Registration inserts on the
-  `run_id` primary key; a duplicate raises `ValueError`. Events and snapshots
-  are ordered by a `BIGINT GENERATED ALWAYS AS IDENTITY` `seq` that keeps
-  counting when `ctx.run_step` resets. `{table}_snapshot_keys` keeps
+  `{table}_messages`, `{table}_instructions`, `{table}_tool_effects`, and
+  `{table}_media` (see [Persisting media](#persisting-media)); `table` is a
+  prefix. `pool` is a caller-owned asyncpg-compatible pool: the harness imports
+  no driver, defines no extra for one, and never closes the pool. Registration
+  inserts on the `run_id` primary key; a duplicate raises `ValueError`. Events
+  and snapshots are ordered by a `BIGINT GENERATED ALWAYS AS IDENTITY` `seq`
+  that keeps counting when `ctx.run_step` resets. `{table}_snapshot_keys` keeps
   replay-suppression keys through snapshot pruning; `{table}_tool_effects`
   upserts per `(run_id, tool_call_id)`. Timestamps and JSON are `TEXT`.
 
@@ -571,9 +572,10 @@ inside the step store's own storage -- never in the `MediaStore` -- and verify
 the digest on read. `SqliteStepStore` keeps them in `snapshot_instructions`
 linked through `snapshot_message_instructions` and deletes unreferenced rows by
 trigger on pruning or `SqliteSessionStore.delete`. `FileStepStore` keeps them in
-`<run_id>/instructions/{sha256}.json` and deletes files no retained snapshot
-references when pruning. `PostgresStepStore` and `MongoStepStore` store them in
-`{table}_messages` / `snapshot_messages` alongside message rows.
+`<run_id>/instructions/{sha256}.json` (kept across pruning so concurrent saves
+cannot race on a shared file, and removed with the run directory).
+`PostgresStepStore` and `MongoStepStore` keep them in `{table}_instructions`
+and `snapshot_instructions`.
 
 Databases from earlier releases keep working: their rows hold history and
 instructions inline and still read, and new snapshots store messages and long
@@ -583,14 +585,16 @@ their conversation is deleted, and SQLite keeps freed space until you run
 `VACUUM`.
 
 `PostgresStepStore` and `MongoStepStore` also store each message once
-(`{table}_messages`, `snapshot_messages`), each snapshot holding its message
-keys in order. Unlike SQLite, they keep messages and stored instructions after
-their snapshots are pruned, as with media, because with concurrent writers
-deleting a row with its last snapshot could race a save about to reference it.
-So pruning neither bounds their size nor removes that content, such as messages
-compaction replaced. `FileStepStore` still writes each snapshot as a JSON file
-(with long instructions deduplicated under `<run_id>/instructions/`), so a run
-directory stays readable and greppable on its own.
+(`{table}_messages`, `snapshot_messages`) and each distinct long instructions
+string once (`{table}_instructions`, `snapshot_instructions`), each snapshot
+holding its message and instruction keys. Unlike SQLite, they keep messages and
+stored instructions after their snapshots are pruned, as with media, because
+with concurrent writers deleting a row with its last snapshot could race a save
+about to reference it. So pruning neither bounds their size nor removes that
+content, such as messages compaction replaced. `FileStepStore` still writes
+each snapshot as a JSON file (with long instructions deduplicated under
+`<run_id>/instructions/`), so a run directory stays readable and greppable on
+its own.
 
 ## Persisting media
 

@@ -13,12 +13,16 @@ import base64
 import hashlib
 import json
 import logging
+import shutil
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import anyio
+import anyio.to_thread
 import pytest
 from pydantic import ValidationError
 
@@ -44,6 +48,7 @@ from pydantic_ai_harness.step_persistence import (
     StepPersistence,
     ToolEffectRecord,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.step_persistence._histories import growing_histories, history_with_unordered_keys
 
 
@@ -1144,16 +1149,11 @@ class TestSqliteStoresEachMessageOnce:
         with pytest.raises(ValidationError):
             await file_store.latest_snapshot(run_id='r1')
 
-    @pytest.mark.parametrize('backend', ['sqlite', 'file'])
-    async def test_pruning_deletes_unreferenced_instructions(self, tmp_path: Path, backend: str) -> None:
+    async def test_pruning_deletes_unreferenced_instructions(self, tmp_path: Path) -> None:
         inst_a = 'Instruction set A. ' * 200
         inst_b = 'Instruction set B. ' * 200
         db = tmp_path / 'runs.db'
-        store = (
-            SqliteStepStore(database=db, media_store=None, max_snapshots_per_run=1)
-            if backend == 'sqlite'
-            else FileStepStore(tmp_path / 'runs', media_store=None, max_snapshots_per_run=1)
-        )
+        store = SqliteStepStore(database=db, media_store=None, max_snapshots_per_run=1)
         snap_a1: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q0')], instructions=inst_a)]
         snap_a2: list[ModelMessage] = [
             *snap_a1,
@@ -1170,20 +1170,68 @@ class TestSqliteStoresEachMessageOnce:
 
         # Replacing with inst_b prunes snap_a2 and deletes inst_a while keeping inst_b.
         await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=2, messages=snap_b))
-        if backend == 'sqlite':
-            assert _count(db, 'snapshot_instructions') == 1
-        else:
-            assert len(list((tmp_path / 'runs' / 'r1' / 'instructions').glob('*.json'))) == 1
+        assert _count(db, 'snapshot_instructions') == 1
         latest = await store.latest_snapshot(run_id='r1')
         assert latest is not None and latest.messages == snap_b
 
         # Replacing with no long instructions removes inst_b too.
         await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=3, messages=snap_none))
-        if backend == 'sqlite':
-            assert _count(db, 'snapshot_instructions') == 0
-            assert _count(db, 'snapshot_message_instructions') == 0
-        else:
-            assert list((tmp_path / 'runs' / 'r1' / 'instructions').glob('*.json')) == []
+        assert _count(db, 'snapshot_instructions') == 0
+        assert _count(db, 'snapshot_message_instructions') == 0
+
+    async def test_file_store_concurrent_prune_keeps_instructions_until_run_deleted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Pruning never unlinks instruction files, so a concurrent save reusing one stays restorable."""
+        inst_a = 'Instruction set A. ' * 200
+        inst_b = 'Instruction set B. ' * 200
+        store = FileStepStore(tmp_path / 'runs', media_store=None, max_snapshots_per_run=1)
+        snap_0: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q0')], instructions=inst_a)]
+        snap_a: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q1')], instructions=inst_a)]
+        snap_b: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q2')], instructions=inst_b)]
+
+        # Seed instructions/X.json on disk via snapshot 0.
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=snap_0))
+        inst_dir = tmp_path / 'runs' / 'r1' / 'instructions'
+        [inst_a_file] = list(inst_dir.glob('*.json'))
+
+        # Pause save A right after it sees instructions/X.json exists and before it writes its snapshot,
+        # while save B writes snap_b and prunes snapshot 0.
+        a_checked = threading.Event()
+        b_pruned = threading.Event()
+        orig_exists = Path.exists
+
+        def interleaved_exists(path: Path) -> bool:
+            present = orig_exists(path)
+            if path == inst_a_file and present and not a_checked.is_set():
+                a_checked.set()
+                assert b_pruned.wait(READINESS_WAIT_TIMEOUT)
+            return present
+
+        monkeypatch.setattr(Path, 'exists', interleaved_exists)
+
+        async def save_a() -> None:
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=snap_a))
+
+        async def save_b() -> None:
+            assert await anyio.to_thread.run_sync(a_checked.wait, READINESS_WAIT_TIMEOUT)
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=2, messages=snap_b))
+            b_pruned.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(save_a)
+            tg.start_soon(save_b)
+
+        monkeypatch.undo()
+        assert inst_a_file.exists()
+        assert len(list(inst_dir.glob('*.json'))) == 2
+        latest = await store.latest_snapshot(run_id='r1')
+        assert latest is not None and latest.messages == snap_a
+        assert [s.messages for s in await store.list_snapshots(run_id='r1')] == [snap_a]
+
+        # Instruction files live inside the run directory and disappear when the run is deleted.
+        shutil.rmtree(tmp_path / 'runs' / 'r1')
+        assert not inst_dir.exists()
 
     async def test_caller_owned_connection_round_trips(self, tmp_path: Path) -> None:
         conn = sqlite3.connect(tmp_path / 'runs.db', check_same_thread=False)

@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping
+from typing import NotRequired
 
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
@@ -38,21 +39,6 @@ def instruction_refs(messages: object) -> set[str]:
     refs: set[str] = set()
     for message in messages:
         if (sha256 := instruction_ref(message)) is not None:
-            refs.add(sha256)
-    return refs
-
-
-def instruction_refs_in_json(messages: Iterable[str]) -> set[str]:
-    """The distinct instructions SHA-256 keys referenced in serialized message JSON strings."""
-    refs: set[str] = set()
-    for text in messages:
-        if _INSTRUCTIONS_SHA256 not in text:
-            continue
-        try:
-            sha256 = instruction_ref(json.loads(text))
-        except ValueError:
-            continue
-        if sha256 is not None:
             refs.add(sha256)
     return refs
 
@@ -129,17 +115,41 @@ class MessageRefs(TypedDict):
     """What a `PostgresStepStore` or `MongoStepStore` snapshot holds in place of its history."""
 
     message_refs: list[str]
+    instruction_refs: NotRequired[list[str]]
 
 
 _MESSAGE_REFS_ADAPTER: TypeAdapter[MessageRefs] = TypeAdapter(MessageRefs)
 
 
-def message_refs(messages_text: str) -> list[str] | None:
-    """The message keys a snapshot references, or `None` for one written with its history inline."""
+def dump_message_refs(message_keys: list[str], instruction_keys: Iterable[str]) -> str:
+    """Serialize a snapshot's message and instruction SHA-256 references."""
+    refs: MessageRefs = {'message_refs': message_keys}
+    sorted_inst = sorted(instruction_keys)
+    if sorted_inst:
+        refs['instruction_refs'] = sorted_inst
+    return json.dumps(refs)
+
+
+def snapshot_refs(messages_text: str) -> MessageRefs | None:
+    """The message and instruction keys a snapshot references, or `None` for one written with its history inline."""
     # Inline histories are JSON lists, so only a referencing snapshot starts with `{`.
     if not messages_text.startswith('{'):
         return None
-    return _MESSAGE_REFS_ADAPTER.validate_json(messages_text)['message_refs']
+    return _MESSAGE_REFS_ADAPTER.validate_json(messages_text)
+
+
+def collect_snapshot_refs(messages_texts: Iterable[object]) -> tuple[set[str], set[str]]:
+    """Collect the distinct message and instruction SHA-256 keys referenced across serialized snapshots."""
+    msg_refs: set[str] = set()
+    inst_refs: set[str] = set()
+    for text in messages_texts:
+        if not isinstance(text, str):
+            continue
+        parsed = snapshot_refs(text)
+        if parsed is not None:
+            msg_refs.update(parsed['message_refs'])
+            inst_refs.update(parsed.get('instruction_refs', ()))
+    return msg_refs, inst_refs
 
 
 def referenced_history_json(refs: list[str], stored: dict[str, str]) -> str:

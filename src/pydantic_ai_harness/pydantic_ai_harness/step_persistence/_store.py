@@ -937,26 +937,15 @@ class FileStepStore:
                     return True
         return False
 
-    @staticmethod
-    def _read_prune_candidate(path: Path) -> tuple[int, SnapshotState, set[str]] | None:
-        try:
-            seq = int(path.stem)
-            data = _load_json_object(path.read_text(encoding='utf-8'))
-            state = _snapshot_state(data.get('state'))
-            if not _snapshot_fields_ok(data):
-                return None
-            refs = instruction_refs(data['messages'])
-        except (FileNotFoundError, ValueError, ValidationError):
-            return None
-        return seq, state, refs
-
     def _sync_prune_snapshots(self, snap_dir: Path) -> None:
         """Drop snapshot files outside the retain set when bounded.
 
-        No-op when `max_snapshots_per_run` is `None`. Externalized media is
-        content-addressed and may be shared across snapshots and runs, so a
-        dropped `{seq}.json` never triggers a media delete -- orphaned-blob GC
-        is a separate concern (see the capability README non-goals).
+        No-op when `max_snapshots_per_run` is `None`. Externalized media and
+        per-run `<run_id>/instructions/<sha256>.json` files are content-addressed
+        and may be shared with concurrent saves of the same run, so a dropped
+        `{seq}.json` never unlinks them; instruction files are removed with the
+        run directory (and orphaned media GC is a separate concern; see the
+        capability README non-goals).
 
         A sibling file that fails to parse, or that parses but lacks the fields
         a snapshot needs (`_snapshot_fields_ok`), is skipped: not retained and
@@ -976,29 +965,28 @@ class FileStepStore:
             return
         paths_by_seq: dict[int, Path] = {}
         entries: list[tuple[int, SnapshotState]] = []
-        refs_by_seq: dict[int, set[str]] = {}
         for path in snap_dir.glob('*.json'):
-            candidate = self._read_prune_candidate(path)
-            if candidate is None:
+            try:
+                seq = int(path.stem)
+            except ValueError:
                 continue
-            seq, state, refs = candidate
+            try:
+                data = _load_json_object(path.read_text(encoding='utf-8'))
+                state = _snapshot_state(data.get('state'))
+            except FileNotFoundError:
+                continue
+            except (ValueError, ValidationError):
+                continue
+            if not _snapshot_fields_ok(data):
+                continue
             entries.append((seq, state))
             paths_by_seq[seq] = path
-            refs_by_seq[seq] = refs
         if len(entries) <= self._max_snapshots_per_run:
             return
         retained = _retained_seqs(entries, self._max_snapshots_per_run)
-        retained_refs: set[str] = set()
-        pruned_refs: set[str] = set()
         for seq, path in paths_by_seq.items():
-            if seq in retained:
-                retained_refs |= refs_by_seq[seq]
-            else:
-                pruned_refs |= refs_by_seq[seq]
+            if seq not in retained:
                 path.unlink(missing_ok=True)
-        inst_dir = snap_dir.parent / 'instructions'
-        for sha256 in pruned_refs - retained_refs:
-            (inst_dir / f'{sha256}.json').unlink(missing_ok=True)
 
     @staticmethod
     def _next_snapshot_seq(snap_dir: Path) -> int:
