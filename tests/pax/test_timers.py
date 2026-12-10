@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from io import StringIO
 from pathlib import Path
@@ -464,3 +465,41 @@ async def test_user_prompt_clears_stale_wake_request(tmp_path: Path) -> None:
     assert len(received_wakeups) == 1
     assert received_wakeups[0].content == 'Background check'
     assert received_wakeups[0].source == ModelSource('timers')
+
+
+async def started_timers(wakes: list[None]) -> TimersPlugin[None]:
+    host = PluginHost[None](
+        name='timers', console=Console(file=StringIO()), settings={}, wake=lambda: wakes.append(None) is None
+    )
+    plugin = load_plugin(TimersPlugin, host).plugin
+    assert isinstance(plugin, TimersPlugin)
+    await plugin.on_session_start(SessionStart(agent=Agent('test')))
+    return plugin
+
+
+async def test_a_cancelled_session_end_still_closes_the_timers() -> None:
+    plugin = await started_timers([])
+    plugin._stop = anyio.Event()  # pyright: ignore[reportPrivateUsage]  # The runner's own stop is never set.
+    ending = asyncio.create_task(plugin.on_session_end(SessionEnd(reason='exit')))
+    await anyio.wait_all_tasks_blocked()
+    ending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await ending
+    assert not plugin.timers.is_open
+
+
+async def test_a_session_end_after_the_runner_was_cancelled_closes_quietly() -> None:
+    plugin = await started_timers([])
+    runner = plugin._runner  # pyright: ignore[reportPrivateUsage]
+    assert runner is not None
+    runner.cancel()
+    await plugin.on_session_end(SessionEnd(reason='exit'))
+    assert not plugin.timers.is_open
+
+
+async def test_a_timer_for_another_conversation_does_not_wake_this_one() -> None:
+    wakes: list[None] = []
+    plugin = await started_timers(wakes)
+    plugin._on_wakeup('another-conversation')  # pyright: ignore[reportPrivateUsage]
+    assert wakes == []
+    await plugin.on_session_end(SessionEnd(reason='exit'))
