@@ -18,7 +18,8 @@ import httpx
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, Tool, ToolApproved
+from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -331,6 +332,49 @@ async def test_question_status_follows_answer_and_turn_end(tmp_path: Path, cance
             home.send_input('go')
             await until(fleet.live, lambda: home.running)
             await started.wait()
+            assert fleet.live.registry.snapshot().sessions[0].status == 'waiting'
+            if cancel:
+                assert home.interrupt()
+            else:
+                release.set()
+            await until(fleet.live, lambda: not home.running)
+            assert home.waiting_for is None
+            assert fleet.live.registry.snapshot().sessions[0].status == 'idle'
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_approval_status_follows_decision_and_turn_end(tmp_path: Path, cancel: bool) -> None:
+    """The runtime tracks held tool approvals through `waiting_for` and clears them on decision or cancel."""
+    started = anyio.Event()
+    release = anyio.Event()
+
+    async def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        del ctx
+        started.set()
+        await release.wait()
+        return DeferredToolResults(approvals={call.tool_call_id: ToolApproved() for call in requests.approvals})
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'rm -rf doomed'}))}
+        else:
+            yield 'done'
+
+    fleet = Fleet(tmp_path)
+    tool = Tool[None](lambda command: command, name='run_command', requires_approval=True)
+    fleet.agents['home'] = Agent(
+        FunctionModel(stream_function=respond),
+        deps_type=type(None),
+        tools=[tool],
+        capabilities=[HandleDeferredToolCalls(approve)],
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home.send_input('go')
+            await until(fleet.live, lambda: home.running)
+            await started.wait()
+            assert home.waiting_for == 'a tool approval'
             assert fleet.live.registry.snapshot().sessions[0].status == 'waiting'
             if cancel:
                 assert home.interrupt()
