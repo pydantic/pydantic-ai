@@ -74,6 +74,8 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
 # in another process, so it enters its own toolset instead of reusing the one the run holds.
 # `_dispatched_tool_name` names a tool in `tool_manager`, so it has nothing to name inside a unit.
 # `_answered_by` is read only by the `Instrumentation` capability's workflow-side `wrap_tool_execute` span.
+# `_capability` names the capability a live context belongs to: a unit's restored context belongs to none until code in
+# the unit attributes it, as `recover_capability` does when it rebuilds a capability.
 _NONE_UNLESS_ATTACHED = (
     'agent',
     'root_capability',
@@ -86,6 +88,7 @@ _NONE_UNLESS_ATTACHED = (
     '_run_held_toolsets',
     '_dispatched_tool_name',
     '_answered_by',
+    '_capability',
 )
 
 # Reading any other omitted field raises instead of returning the `RunContext` dataclass default,

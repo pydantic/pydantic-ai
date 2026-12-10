@@ -4388,6 +4388,7 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
         [
             '_anchored_evidence',
             '_answered_by',
+            '_capability',
             '_compaction_requests',
             '_dispatched_tool_name',
             '_durable_operations',
