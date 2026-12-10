@@ -2,7 +2,7 @@
 
 Pax is a separately installable terminal client for Pydantic AI. This page covers
 everything it does, in detail. For an overview with screenshots, start with the
-[README](../README.md). For writing plugins, see [PLUGINS.md](../PLUGINS.md).
+[README](../README.md). For writing plugins, see [Writing Pax plugins](writing-plugins.md).
 
 - [Quick reference](#quick-reference): [commands](#commands), [command-line options](#command-line-options), [settings](#settings), [environment variables](#environment-variables-at-a-glance), [files](#files)
 - [Getting started](#getting-started): [Start chatting](#start-chatting), [File access and safety](#file-access-and-safety), [Startup](#startup), [Updating](#updating), [Environment variables](#environment-variables), [Settings and commands](#settings-and-commands), [Project settings](#project-settings)
@@ -2444,7 +2444,7 @@ and working.
 
 A plugin can contribute its own fragment from `get_status_segments`, such
 as a branch name, or a link that ends in `↗` and opens when clicked. Fragments are muted, grouped under the configurable `plugins`
-field, and dropped when the plugin unloads. See [PLUGINS.md](../PLUGINS.md) for the method and its cost
+field, and dropped when the plugin unloads. See [Writing Pax plugins](writing-plugins.md#add-to-the-status-row-get_status_segments) for the method and its cost
 rules.
 
 ### Themes
@@ -3411,7 +3411,7 @@ customization guide before advising on customizing Pax.
   the docs' own heading anchors.
 
 The docs are this reference, the [README](../README.md), the
-[plugin contract](../PLUGINS.md), the customization guide, the
+[plugin contract](../PLUGINS.md), the [plugin authoring guide](writing-plugins.md), the customization guide, the
 [declarative plugins](declarative-plugins.md) design note, and the README of each
 Pydantic AI Harness capability Pax uses, such as `harness/shell` and
 `harness/sub_agents`. They ship with the installed packages and are read only when a
@@ -4347,7 +4347,7 @@ search, every key you type filters, Enter keeps the matches so the keys act on
 them, and Esc clears the search. Esc or `q` closes the menu without printing the
 plugin list. Use `/plugins list` to print it. Plugins are trusted code running as you.
 
-[PLUGINS.md](../PLUGINS.md) has every method, event, and rule.
+[Writing Pax plugins](writing-plugins.md) has every method, event, and rule.
 
 Every Pax on your machine shares one settings database, so another worktree or
 branch may have saved a plugin setting this one cannot run. When a saved setting
@@ -5132,7 +5132,7 @@ The shell entry point lives in `app.py`. Related implementations live in
 `cli/`, `config/`, `runtime/`, `models/`, `plugins/`, and `ui/` (`prompt/`,
 `menus/`, and `rendering/`). Built-in plugins live in `builtin_plugins/`; MCP has its own
 `mcp/` package. Plugin authors can still import `pydantic_ai_pax.plugins` and
-`pydantic_ai_pax.commands` directly. See [the plugin guide](../PLUGINS.md) for
+`pydantic_ai_pax.commands` directly. See [the plugin guide](writing-plugins.md) for
 examples.
 
 ### Reload Pax during development

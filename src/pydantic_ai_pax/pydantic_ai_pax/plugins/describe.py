@@ -38,22 +38,36 @@ def _docstring(source: Path, mtime_ns: int, size: int, attr: str) -> str:
         owner = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == attr), None)
         doc = (ast.get_docstring(owner) if owner else None) or ast.get_docstring(tree)
     else:
-        plugins = [node for node in tree.body if isinstance(node, ast.ClassDef) and _declares_plugin(node)]
+        plugins = [node for node in _plugin_classes(tree) if not node.name.startswith('_')]
         doc = ast.get_docstring(tree) or (ast.get_docstring(plugins[0]) if len(plugins) == 1 else None)
     text = ' '.join((doc or '').split('\n\n')[0].split()).replace('`', '')
     return ''.join(char for char in text if char.isprintable())
 
 
-def _declares_plugin(node: ast.ClassDef) -> bool:
-    """Whether `node` is a public class with `Plugin` as a base."""
-    if node.name.startswith('_'):
-        return False
-    bases = (base.value if isinstance(base, ast.Subscript) else base for base in node.bases)
-    return any(
-        (isinstance(base, ast.Name) and base.id == 'Plugin')
-        or (isinstance(base, ast.Attribute) and base.attr == 'Plugin')
-        for base in bases
-    )
+def _plugin_classes(tree: ast.Module) -> list[ast.ClassDef]:
+    """The classes `tree` defines that subclass `Plugin`, directly, under an alias, or through one of its own."""
+    names = {'Plugin'} | {
+        alias.asname
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if alias.name == 'Plugin' and alias.asname
+    }
+    found: list[ast.ClassDef] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and any(_base_name(base) in names for base in node.bases):
+            names.add(node.name)
+            found.append(node)
+    return found
+
+
+def _base_name(base: ast.expr) -> str | None:
+    """The name a base class is spelled with: `Plugin` for `Plugin`, `Plugin[Settings]` and `plugins.Plugin`."""
+    if isinstance(base, ast.Subscript):
+        base = base.value
+    if isinstance(base, ast.Attribute):
+        return base.attr
+    return base.id if isinstance(base, ast.Name) else None
 
 
 def _source(module: str) -> Path | None:

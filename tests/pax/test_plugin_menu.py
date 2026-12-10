@@ -122,6 +122,15 @@ def test_describe_reads_source_without_importing_it(tmp_path: Path, monkeypatch:
     )
     assert text('clai_pair') == '', 'with several plugin classes, none is the description'
     assert text('clai_pair:B') == 'B.'
+    (tmp_path / 'clai_alias.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin as PaxPlugin\nclass Bell(PaxPlugin):\n    """Aliased."""\n'
+    )
+    assert text('clai_alias') == 'Aliased.'
+    (tmp_path / 'clai_inherited.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin\nclass _Base(Plugin):\n    pass\n'
+        'class Bell(_Base):\n    """Inherited."""\n'
+    )
+    assert text('clai_inherited') == 'Inherited.'
     assert text('x', path=tmp_path / 'clai_described.py') == 'The module.'
     assert text('x', path=tmp_path / 'clai_removed.py') == ''
     assert text('clai_late') == ''

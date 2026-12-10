@@ -244,6 +244,12 @@ async def test_task_and_install_progress_dispatch_to_their_on_hooks() -> None:
     loaded = load_plugin(Progress, host())
     assert plugin_handles(loaded, TaskProgress)
     assert plugin_handles(loaded, InstallProgress)
+    with pytest.warns(DeprecationWarning, match='plugin_handles'):
+        assert loaded.handles(TaskProgress)  # pyright: ignore[reportDeprecated]
+    with pytest.warns(DeprecationWarning, match='plugin_summary'):
+        assert loaded.summary() == '2 hooks'  # pyright: ignore[reportDeprecated]
+    with pytest.warns(DeprecationWarning, match='plugin_tool_names'):
+        assert loaded.tool_names() == []  # pyright: ignore[reportDeprecated]
     for event in progress_events():
         await loaded.dispatch(event)
     assert seen == ['task:t1', 'install:installing:1.2.3']
@@ -257,8 +263,6 @@ def test_plugins_all_exports_curated_public_surface() -> None:
         plugins_module.Missing
     for removed in ('TaskEvent', 'UpdateProgress'):
         assert not hasattr(plugins_module, removed)
-    for menu_internal in ('handles', 'summary', 'tool_names'):
-        assert not hasattr(plugins_module.LoadedPlugin, menu_internal)
     assert plugins_module.WorkspacelessCapability is WorkspacelessCapability
 
 

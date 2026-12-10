@@ -87,6 +87,8 @@ def build(module: ModuleType, declaration: PluginSettings, host: PluginHost[Deps
             inspect.signature(capability_type).bind(**declaration.settings)
         except TypeError as exc:
             raise CapabilitySettingsError(f'{declaration.factory} does not take these settings: {exc}') from None
+        except ValueError:  # No signature to check against, so the constructor decides.
+            pass
         capability = capability_type(**declaration.settings)
         return _CapabilityPlugin(host, capability)
     legacy: object = getattr(module, attr or 'activate', None)

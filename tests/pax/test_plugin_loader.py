@@ -326,8 +326,10 @@ async def test_declared_plugin_and_capability_classes(tmp_path: Path, monkeypatc
     package.mkdir(parents=True)
     (package / '__init__.py').write_text('')
     (package / 'caps.py').write_text(
-        'from pydantic_ai.capabilities import Capability\n'
+        'from pydantic_ai.capabilities import AbstractCapability, Capability\n'
         'from pydantic_ai_pax.plugins import Plugin\n'
+        'class Unsigned(dict, AbstractCapability[None]):\n'
+        '    pass\n'
         'class Greeter(Capability[None]):\n'
         "    def __init__(self, *, greeting: str = 'hi') -> None:\n"
         '        super().__init__(instructions=greeting)\n'
@@ -363,6 +365,10 @@ async def test_declared_plugin_and_capability_classes(tmp_path: Path, monkeypatc
     with pytest.raises(PluginSettingsError, match=r'clai_extras.caps:Greeter does not take these settings'):
         await harness.loader.command(['add', 'typo', 'clai_extras.caps:Greeter', '{"greting": "hello"}'])
     assert 'typo' not in {plugin.id for plugin in harness.store.plugins()}
+    assert (
+        await harness.loader.command(['add', 'unsigned', 'clai_extras.caps:Unsigned']) == 'Added and loaded unsigned.'
+    )
+    assert await harness.loader.command(['remove', 'unsigned']) == 'Removed unsigned.'
     with pytest.raises(PluginError, match='neither a `Plugin` nor a capability class'):
         await harness.loader.command(['add', 'number', 'clai_extras.caps:NOT_A_PLUGIN'])
     with pytest.raises(PluginError, match='neither a `Plugin` nor a capability class'):

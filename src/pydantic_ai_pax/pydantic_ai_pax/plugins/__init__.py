@@ -15,7 +15,7 @@ from anyio import to_thread
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 from rich.console import Console, RenderableType
 from termflow.tui.completion import CompleteEvent, Completion, Document
-from typing_extensions import TypeVar as DefaultTypeVar, get_original_bases
+from typing_extensions import TypeVar as DefaultTypeVar, deprecated, get_original_bases
 
 from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai.agent import AbstractAgent
@@ -1769,6 +1769,27 @@ class LoadedPlugin(Generic[DepsT]):
     async def dispatch(self, event: HostEvent) -> None:
         """Hand a host event to the plugin's matching `on_*` method."""
         await getattr(self.plugin, HANDLERS[type(event)])(event)
+
+    @deprecated('Use `pydantic_ai_pax.plugins.loader.plugin_handles(loaded, event)`; removed in 1.0.')
+    def handles(self, event: type[HostEvent]) -> bool:
+        """Deprecated: use `pydantic_ai_pax.plugins.loader.plugin_handles`."""
+        from pydantic_ai_pax.plugins.loader import plugin_handles
+
+        return plugin_handles(self, event)
+
+    @deprecated('Use `pydantic_ai_pax.plugins.loader.plugin_summary(loaded)`; removed in 1.0.')
+    def summary(self) -> str:
+        """Deprecated: use `pydantic_ai_pax.plugins.loader.plugin_summary`."""
+        from pydantic_ai_pax.plugins.loader import plugin_summary
+
+        return plugin_summary(self)
+
+    @deprecated('Use `pydantic_ai_pax.plugins.loader.plugin_tool_names(loaded)`; removed in 1.0.')
+    def tool_names(self) -> list[str] | None:
+        """Deprecated: use `pydantic_ai_pax.plugins.loader.plugin_tool_names`."""
+        from pydantic_ai_pax.plugins.loader import plugin_tool_names
+
+        return plugin_tool_names(self)
 
 
 def collect(plugin: Plugin[BaseModel, DepsT]) -> LoadedPlugin[DepsT]:
