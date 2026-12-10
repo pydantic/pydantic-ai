@@ -10,12 +10,13 @@ from typing import TYPE_CHECKING, Any, Generic, Literal
 
 import pydantic
 import pydantic_core
-from opentelemetry.trace import Tracer
+from opentelemetry.baggage import get_baggage
+from opentelemetry.trace import INVALID_SPAN, NoOpTracer, get_current_span
 from pydantic import ValidationError
 
 from . import _usage_attribution, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
-from ._instrumentation import InstrumentationNames
+from ._instrumentation import RUN_ID_BAGGAGE_KEY
 from ._output import (
     ObjectOutputProcessor,
     OutputSchema,
@@ -305,40 +306,39 @@ def _json_types(property_schema: dict[str, Any]) -> set[str]:
     return types
 
 
-def record_denied_tool_call(tracer: Tracer, call: ToolCallPart, instrumentation_version: int) -> None:
-    """Open an `execute_tool` span for a denied deferred tool call, recording the denial.
+def record_denied_tool_call(ctx: RunContext[Any], call: ToolCallPart) -> None:
+    """Record a denied deferred tool call's approval decision on the run's own current span.
 
-    A denied call never executes, so no tool span would otherwise exist for the attempt.
-    The span keeps the `execute_tool` operation name and the usual `gen_ai.tool.*`
-    attributes so backends group it with the tool's other spans, and it carries the
-    `pydantic_ai.tool.approval_decision` event with `approved=False`, so the trace shows
+    A denied call never executes, so it has no `execute_tool` span of its own to carry
+    the decision, and none is opened for it: the `pydantic_ai.tool.approval_decision`
+    event, with `approved=False`, goes on the span the run currently has open where the
+    denial is applied — the run span itself for a batch's supplied results, the calling
+    tool's span for a call resolved on its own through `handle_call` — so the trace shows
     that a decision was obtained for the call and what it was. Only the decision is
     recorded, never who made it: `DeferredToolResults.answered_by` is not read.
 
-    The span's name comes from the run's instrumentation version, as the tool spans the
-    `Instrumentation` capability opens do. The tracer is the run context's: a `NoOpTracer`
-    unless instrumentation is configured for the run, so this records nothing for runs
-    without telemetry.
+    Nothing is recorded unless that span is the run's own. The run must be traced (its
+    tracer is not a `NoOpTracer`), the current span must be recording with a valid
+    context, and the baggage `Instrumentation.wrap_run` attaches for the run's context
+    must name this run, so an uninstrumented run never writes the event onto an
+    enclosing span, such as a host application's, and a span that cannot be attributed
+    to the run gets nothing.
     """
-    span_name = InstrumentationNames.for_version(instrumentation_version).get_tool_span_name(call.tool_name)
-    with tracer.start_as_current_span(
-        span_name,
-        attributes={
-            'gen_ai.operation.name': 'execute_tool',
-            'gen_ai.tool.name': call.tool_name,
+    if isinstance(ctx.tracer, NoOpTracer):
+        return
+    if not ctx.run_id or get_baggage(RUN_ID_BAGGAGE_KEY) != ctx.run_id:
+        return
+    span = get_current_span()
+    if span is INVALID_SPAN or not span.is_recording() or not span.get_span_context().is_valid:
+        return
+    span.add_event(
+        'pydantic_ai.tool.approval_decision',
+        {
             'gen_ai.tool.call.id': call.tool_call_id,
-            'logfire.msg': f'denied tool call: {call.tool_name}',
+            'gen_ai.tool.name': call.tool_name,
+            'approved': False,
         },
-    ) as span:
-        if span.is_recording():
-            span.add_event(
-                'pydantic_ai.tool.approval_decision',
-                {
-                    'gen_ai.tool.call.id': call.tool_call_id,
-                    'gen_ai.tool.name': call.tool_name,
-                    'approved': False,
-                },
-            )
+    )
 
 
 def _copy_args(value: Any, *, memo: dict[int, Any] | None = None) -> Any:
@@ -1805,7 +1805,7 @@ class ToolManager(Generic[AgentDepsT]):
             await on_inline_deferred(requests, deferred_results)
 
         if isinstance(tool_call_result, ToolDenied):
-            record_denied_tool_call(executed.ctx.tracer, call, executed.ctx.instrumentation_version)
+            record_denied_tool_call(executed.ctx, call)
             # Surface the denial as a return value, not an exception. Callers must
             # `isinstance`-check the result of `handle_call` to distinguish a denial
             # from a successful tool return.

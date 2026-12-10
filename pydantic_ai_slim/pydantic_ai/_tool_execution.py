@@ -584,7 +584,7 @@ def _record_supplied_denials(
     if run_ctx := tool_manager.ctx:
         for call in tool_calls:
             if isinstance(tool_call_results.get(call.tool_call_id), ToolDenied):
-                record_denied_tool_call(run_ctx.tracer, call, run_ctx.instrumentation_version)
+                record_denied_tool_call(run_ctx, call)
 
 
 @dataclasses.dataclass
