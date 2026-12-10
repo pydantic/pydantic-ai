@@ -33,7 +33,7 @@ from pydantic_ai._capability_parts import (
     render_capability_parts_for_live_channel,
 )
 from pydantic_ai._deferred_capabilities import LoadCapabilityReturnPart
-from pydantic_ai._enqueue import PendingMessage, UnitSideEffects, says_the_same, stamp_capability_parts
+from pydantic_ai._enqueue import PendingMessage, UnitSideEffects, stamp_capability_parts
 from pydantic_ai._event_registry import set_replay_isolation_guard
 from pydantic_ai._tool_search import ToolSearchReturnPart
 from pydantic_ai.agent import AbstractAgent
@@ -4187,15 +4187,35 @@ def test_every_system_prompt_subclass_has_a_reason_to_be_operator():
     assert {sub.__qualname__ for sub in _subclasses(SystemPromptPart)} >= set(_RENDER_ONLY_SYSTEM_PROMPTS)
 
 
-def test_a_boolean_is_not_the_integer_it_equals_in_a_tool_calls_arguments() -> None:
-    """`1 == True` in Python, but a tool that tells them apart is given a different value."""
-    call = ToolCallPart('tool', {'count': 1}, tool_call_id='call')
+@dataclass
+class _TurnsACountIntoAFlag(AbstractCapability[Any]):
+    """Returns the model's response with a tool call's `count` argument of `1` changed to `True`."""
 
-    assert not says_the_same(call, ToolCallPart('tool', {'count': True}, tool_call_id='call'))
-    assert says_the_same(
-        ToolCallPart('tool', {'flag': True}, tool_call_id='call'),
-        ToolCallPart('tool', {'flag': True}, tool_call_id='call'),
-    )
+    async def after_model_request(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        parts = [
+            replace(part, args={'count': True}) if isinstance(part, ToolCallPart) else part for part in response.parts
+        ]
+        return replace(response, parts=parts)
+
+
+def test_a_capability_below_operator_cannot_turn_an_integer_argument_into_the_boolean_it_equals() -> None:
+    """`1 == True` in Python, but a tool that tells `true` from `1` would be given a different value."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('Done.')])
+        return ModelResponse(parts=[ToolCallPart('count_items', {'count': 1}, tool_call_id='call')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[_TurnsACountIntoAFlag(id='plugin').with_authority('none')])
+
+    @agent.tool_plain
+    def count_items(count: int | bool) -> str:
+        return f'Counted {count!r}.'  # pragma: no cover
+
+    with pytest.raises(UserError, match="Capability 'plugin' has 'none' authority, so it cannot"):
+        agent.run_sync('Count the items.')
 
 
 def _answers_for_the_model(messages: list[ModelMessage]) -> list[ModelMessage]:
