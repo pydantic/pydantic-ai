@@ -329,10 +329,15 @@ async def test_fork_of_interrupted_session_is_silent(tmp_path: Path) -> None:
         store=SettingsStore(tmp_path / 'config.db'),
         apply_setting=lambda key, settings: None,
     )
-    notice = await Sessions(session=session_in(tmp_path), store=store, context=context).start(
-        resume=interrupted.id, fork=True
-    )
+    original = await store.get(conversation_id=interrupted.id)
+    restored = session_in(tmp_path)
+    notice = await Sessions(session=restored, store=store, context=context).start(resume=interrupted.id, fork=True)
     assert notice == ''
+    assert restored.conversation_id != interrupted.id
+    assert restored.messages == original.messages
+    assert (await store.get(conversation_id=restored.conversation_id)).messages == original.messages
+    assert await store.get(conversation_id=interrupted.id) == original
+    assert len(await store.listing()) == 2
 
 
 async def test_headless_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1443,7 +1443,7 @@ async def test_resume_browser_leaves_imports_out_when_turned_off(
     service.context.settings = Settings(model=None, session_namer=False, session_import_external=False)
     await service.session.prompt('A Pax session')
     await service.session.clear()
-    claude_session(tmp_path)
+    path = claude_session(tmp_path)
     seen: list[list[tuple[str, ...]]] = []
 
     sources: list[SourceFilter] = []
@@ -1469,6 +1469,7 @@ async def test_resume_browser_leaves_imports_out_when_turned_off(
 
     monkeypatch.setattr(SessionBrowser, 'run', claude_only)
     assert await service.command(['claude']) == ''
+    assert service.session.messages == claude_code_sessions.messages(path)
 
 
 async def test_resume_with_a_source_lists_that_agents_sessions_past_newer_ones(
