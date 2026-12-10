@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from pydantic_ai import ToolsetTool
 from pydantic_ai._utils import TOOL_CALL_ID_PREFIX
+from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BaseToolCallPart,
@@ -289,6 +290,9 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
     elif isinstance(obj, CapabilityLoadDeltaPart) and not obj.unloaded:
         # Left out while empty, so a load's key stays what it was before the field was added.
         excluded_fields |= {'unloaded'}
+    elif isinstance(obj, WorkspaceCall) and not obj.destination:
+        # Only `move` and `copy` set it, so every other workspace call keeps the key it had before the field existed.
+        excluded_fields |= {'destination'}
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         # Left out while unset, for the same reason: keys stay what they were before the field was added.
         excluded_fields |= {'pricing_provider'}
