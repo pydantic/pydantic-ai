@@ -249,15 +249,46 @@ class _SkillsInWorkspace(WrapperCapability[AgentDepsT]):
         own: list[AbstractCapability[AgentDepsT]] = []
         self.wrapped.apply(own.append)
         own_ids = frozenset(id(capability) for capability in own)
+        # Inspect wrappers' wrapped trees too: `apply` on a wrapper visits the wrapper first and
+        # skips its `wrapped` subtree when the wrapper registers itself, so a `Skills` inside a
+        # `PrefixTools` is not yielded and would be missed here.
+        wrapped_trees: list[AbstractCapability[AgentDepsT]] = []
+        _collect_wrapped(self.wrapped, wrapped_trees)
+        own_ids |= frozenset(id(capability) for capability in wrapped_trees)
         if ctx.root_capability is not None:
             bound: list[AbstractCapability[AgentDepsT]] = []
             ctx.root_capability.apply(bound.append)
+            _collect_wrapped(ctx.root_capability, bound)
             return any(isinstance(capability, Skills) and id(capability) not in own_ids for capability in bound)
         # Core leaves `ctx.root_capability` unset when no static workspace was selected before `for_run`
         # (e.g. a capability function supplied it). Yield so sibling `Skills.for_run` tasks in the same
         # gather register before deciding whether to step aside.
         await anyio.lowlevel.checkpoint()
         return has_other_for_run_skills(ctx, own_ids)
+
+
+def _collect_wrapped(
+    capability: AbstractCapability[AgentDepsT], collected: list[AbstractCapability[AgentDepsT]]
+) -> None:
+    """Add, once each, the capabilities an `apply` walk skips because their wrapper registers itself.
+
+    A wrapper visits itself, then its `wrapped` subtree only when that subtree registers more than
+    itself; a wrapper over a single capability therefore hides it. Walk each skipped subtree once,
+    deduplicating by identity across the whole collection, so wrappers nested over a group stay linear
+    instead of revisiting descendants `apply` already yielded.
+    """
+    seen = {id(node) for node in collected}
+    queue: list[AbstractCapability[AgentDepsT]] = [capability]
+    while queue:
+        visited: list[AbstractCapability[AgentDepsT]] = []
+        queue.pop().apply(visited.append)
+        for node in visited:
+            if id(node) not in seen:
+                seen.add(id(node))
+                collected.append(node)
+            wrapped = getattr(node, 'wrapped', None)
+            if wrapped is not None:
+                queue.append(wrapped)
 
 
 _MAX_BUNDLED_SKILL_BYTES = 1024 * 1024

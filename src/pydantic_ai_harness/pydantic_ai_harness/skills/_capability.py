@@ -160,6 +160,11 @@ class Skills(AbstractCapability[AgentDepsT]):
     from `load_skill` do.
 
     Two `Skills` on one agent combine, so every library either names stays reachable.
+
+    Constructed directly, `Skills` reads every directory it names, with no confinement to the working directory
+    and no limit on a `SKILL.md`'s size. Those limits apply only to `Coder`'s bundled default discovery, which
+    confines libraries inside the working directory and skips a `SKILL.md` the workspace reports as over
+    1 MiB (a backend that reports no size is read uncapped).
     """
 
     directories: tuple[str | Path, ...]

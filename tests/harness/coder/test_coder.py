@@ -17,6 +17,7 @@ from pydantic_ai.capabilities import (
     AgentCapability,
     CombinedCapability,
     LocalWorkspace,
+    PrefixTools,
     WrapperCapability,
     local_workspace,
 )
@@ -261,6 +262,19 @@ async def test_coder_steps_aside_for_a_skills_the_run_binds_next_to_it(tmp_path:
     """An agent that already binds its own `Skills` next to `Coder` keeps working: the skills are offered once."""
     _write_skill(tmp_path / '.agents' / 'skills', 'review', 'Project review.')
     mine = Skills[None]('.agents/skills')
+
+    instructions, tools = await _first_request(LocalWorkspaceBackend(tmp_path), Coder[None](repo_context=False), mine)
+
+    assert instructions.count('- review: Project review.') == 1
+    assert 'load_capability' in tools
+
+
+async def test_coder_steps_aside_for_a_skills_wrapped_by_prefix_tools(tmp_path: Path) -> None:
+    """A run-bound `Skills` under a `PrefixTools` wrapper still steps the bundled default aside."""
+    _write_skill(tmp_path / '.agents' / 'skills', 'review', 'Project review.')
+    mine_skills = Skills[None]('.agents/skills')
+    mine_skills.id = 'my_skills'
+    mine = PrefixTools(mine_skills, prefix='mine')
 
     instructions, tools = await _first_request(LocalWorkspaceBackend(tmp_path), Coder[None](repo_context=False), mine)
 

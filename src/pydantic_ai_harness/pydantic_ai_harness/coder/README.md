@@ -168,11 +168,17 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    instruction files are not loaded twice.
 5. [`Skills`](https://pydantic.dev/docs/ai/harness/skills/)`('.agents/skills', '.claude/skills')`, offering the Agent Skills the project ships. Only the
    workspace's project folders in its working directory are read, so personal folders such as `~/.agents/skills` are
-   not; a missing folder is skipped, and when both define a name, `.agents` wins. Each skill's authority comes from
+   not; a missing folder is skipped, and when both define a name, `.agents` wins. Two bundled-discovery limits
+   apply, and neither applies to a `Skills` passed as
+   `skills=`, which reads what it names without them: a library or `SKILL.md` that
+   resolves outside the working directory is skipped (a `.claude/skills` symlinked
+   to a shared checkout elsewhere is skipped too; pass it as `skills=` instead), and
+   a `SKILL.md` the workspace reports as over 1 MiB is skipped before it is read (a backend
+   that reports no size is read uncapped). If you bind your own `Skills` next to `Coder`, the
+   bundled one steps aside rather than offer the same skills twice. Each skill's authority comes from
    its `SKILL.md` in the workspace, so a skill below `'operator'` is offered as data through `list_skills` and
    `load_skill` instead of the catalog the model reads as your instructions. Pass your own `Skills` as `skills=` to use it
-   in this one's place, such as to add personal folders, or `skills=False` to leave it out. When the run already binds
-   another `Skills`, such as one next to `Coder`, the bundled one steps aside rather than offer the same skills twice.
+   in this one's place, such as to add personal folders, or `skills=False` to leave it out.
 6. [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True)`, so the agent can hand a self-contained
    sub-task to a fresh run of itself (see below). Pass your own `SubAgents` as `sub_agents=` to use it in this
    one's place while keeping `Coder`'s delegation guidance and tool settings, or `sub_agents=False` to leave it out.
