@@ -28,7 +28,7 @@ CONNECTION_TYPES: list[ParameterSet] = []
 with try_import() as imports_successful:
     from pydantic_ai.realtime import RealtimeSession
     from pydantic_ai.realtime.azure import AzureRealtimeConnection
-    from pydantic_ai.realtime.codec import CreateResponse, TextContext, ToolResult
+    from pydantic_ai.realtime.codec import CommitAudio, CreateResponse, TextContext, ToolResult
     from pydantic_ai.realtime.elevenlabs import ElevenLabsRealtimeConnection
     from pydantic_ai.realtime.openai import OpenAIRealtimeConnection
     from pydantic_ai.realtime.xai import XaiRealtimeConnection
@@ -219,12 +219,12 @@ async def test_a_skipped_follow_up_settles_its_tool_round(connection_type: type[
 
 
 @pytest.mark.parametrize('connection_type', CONNECTION_TYPES)
-@pytest.mark.parametrize('new_input', [None, 'spoken_turn', 'text_context', 'create_response'])
+@pytest.mark.parametrize('new_input', [None, 'spoken_turn', 'committed_turn', 'text_context', 'create_response'])
 async def test_a_held_back_follow_up_is_sent_if_something_joined_the_conversation_since_the_last_create(
-    new_input: Literal['spoken_turn', 'text_context', 'create_response'] | None,
+    new_input: Literal['spoken_turn', 'committed_turn', 'text_context', 'create_response'] | None,
     connection_type: type[OpenAIRealtimeConnection],
 ) -> None:
-    """A message of ours or a turn server VAD committed, since the last `response.create`, is something new.
+    """A message of ours, a turn we committed, or one server VAD committed, since the last `response.create`, is new.
 
     A request the caller made (`create_response()`) is sent even when nothing is: it may ask for a greeting.
     """
@@ -260,6 +260,8 @@ async def test_a_held_back_follow_up_is_sent_if_something_joined_the_conversatio
     await settle()
     if new_input == 'spoken_turn':
         ws.push({'type': 'input_audio_buffer.committed', 'item_id': 'item_u1', 'previous_item_id': None})
+    elif new_input == 'committed_turn':
+        await conn.send(CommitAudio())
     elif new_input == 'text_context':
         await conn.send(TextContext('The user is at the store.'))
     elif new_input == 'create_response':
