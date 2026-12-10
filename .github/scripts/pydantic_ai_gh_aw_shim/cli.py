@@ -2,7 +2,7 @@ r"""Claude Code CLI compatibility and shared policy for gh-aw workflows.
 
 Production workflows load `agent.py` through the public `pydantic-ai` engine.
 This module provides the local/development runner and shared policy helpers
-(`run_request_limit`, `failure_details`, `zai_error_code`, `compact_history`) used by that agent.
+(`run_request_limit`, `failure_details`, `provider_error_code`, `compact_history`) used by that agent.
 
 The legacy runner accepts Claude Code CLI arguments:
 
@@ -106,9 +106,9 @@ from pydantic_ai.messages import (
     UserPromptPart,
     repair_messages,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import AbstractModel, Model
 from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
-from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
 from pydantic_ai.native_tools import WebFetchTool
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.deepseek import DeepSeekProvider
@@ -145,13 +145,13 @@ def _is_anthropic(base_url: str | None) -> bool:
     return not base_url or urlparse(base_url).hostname == 'api.anthropic.com'
 
 
-def _anthropic_native_capabilities(model: object | None = None) -> list[NativeTool]:
+def _anthropic_native_capabilities(model: AbstractModel) -> list[NativeTool]:
     """`NativeTool(WebFetchTool())` for real Anthropic only.
 
     Anthropic-compatible and OpenAI-compatible endpoints may not implement Anthropic's
     `web_fetch_20250910` server-side tool.
     """
-    if model is not None and not isinstance(model, AnthropicModel):
+    if not isinstance(model, AnthropicModel):
         return []
     if _is_anthropic(os.environ.get('ANTHROPIC_BASE_URL')):
         return [NativeTool(WebFetchTool())]
@@ -459,21 +459,21 @@ def require_safe_output(output: str) -> str:
 _LLM_TIMEOUT = httpx2.Timeout(timeout=120.0, connect=10.0)
 _LLM_MAX_RETRIES = 4
 
-# Transient rate limits can outlast the SDK's retry window. Retry 429 responses
-# below the SDK with jittered exponential backoff for up to this long. Jitter
-# spreads retries when parallel sub-agents hit the limit together.
-#
-# Z.ai `1302` bursts throttle rather than block, and can last hours. During the
-# 2026-11-04 burst, each retry passed about one time in five, however long its
-# request had waited. At that rate, an estimated one request in a million or fewer
-# exhausts this window.
+# Transient rate limits (e.g. HTTP 429 `rate_limit_exceeded`, `model_busy`, `model_warming`)
+# can outlast the SDK's retry window. Retry 429 responses below the SDK with jittered
+# exponential backoff for up to this long. Jitter spreads retries when parallel sub-agents
+# hit the limit together.
 RATE_LIMIT_RETRY_SECS = 10 * 60
 # Every request retries for at least this long, inside the run's time reserve too.
 RATE_LIMIT_MIN_RETRY_SECS = 60
 
-# Z.ai 429 codes for account and plan limits, which cannot clear inside the retry
-# window. Other 429s, such as `1302` request-rate limits and `1305` overload, are transient.
-# Keep these codes aligned with https://docs.z.ai/api-reference/api-code.
+# Refuseless HTTP 402 credit/budget limit codes (https://docs.refuseless.com/guides/errors).
+_REFUSELESS_BUDGET_LIMIT_CODES = frozenset(
+    {'insufficient_credits', 'insufficient_credits_for_hold', 'key_budget_exceeded', 'key_daily_budget_exceeded'}
+)
+
+# Legacy Anthropic-compatible (Z.AI) 429 codes for account and plan limits, which cannot clear
+# inside the retry window (https://docs.z.ai/api-reference/api-code). Kept for the legacy CLI path.
 _ZAI_PLAN_LIMIT_CODES = frozenset(
     {'1113', '1308', '1309', '1310', '1311', '1313', '1314', '1315', '1316', '1317', '1318', '1319', '1320', '1321'}
 )
@@ -490,8 +490,8 @@ def _error_field(body: object, name: str) -> str | None:
     return str(value) if isinstance(value, (str, int)) and not isinstance(value, bool) else None
 
 
-def zai_error_code(body: object) -> str | None:
-    """Return the `error.code` of a decoded Z.ai error body, or `None` when it has none."""
+def provider_error_code(body: object) -> str | None:
+    """Return the `error.code` of a decoded provider error body, or `None` when it has none."""
     return _error_field(body, 'code')
 
 
@@ -550,7 +550,7 @@ def rate_limit_retry_transport(wrapped: httpx2.AsyncBaseTransport | None = None)
             body = _ERROR_BODY_ADAPTER.validate_json(await response.aread())
         except ValidationError:
             return True
-        if zai_error_code(body) in _ZAI_PLAN_LIMIT_CODES:
+        if provider_error_code(body) in _ZAI_PLAN_LIMIT_CODES:
             response.headers['x-should-retry'] = 'false'
             return False
         return True
@@ -1118,13 +1118,29 @@ def build_model(args: Args) -> tuple[Model, str]:
             max_retries=_LLM_MAX_RETRIES,
             http_client=httpx2.AsyncClient(transport=rate_limit_retry_transport(), timeout=_LLM_TIMEOUT),
         )
-        # DeepSeekProvider applies the DeepSeek V4 thinking/reasoning_content profile on the pinned runtime.
+        # Refuseless's Chat Completions API returns and accepts `reasoning_content` for DeepSeek
+        # reasoning models and uses `max_tokens` rather than `max_completion_tokens`
+        # (https://docs.refuseless.com/api/chat-completions, https://docs.refuseless.com/guides/reasoning,
+        # https://github.com/anomalyco/models.dev/blob/dev/providers/refuseless/models/deepseek-v4.1-flash-fast.toml).
+        # `DeepSeekProvider.model_profile()` matches that wire contract on the pinned runtime.
+        # Refuseless documents `reasoning_efforts: ["off", "low", "high", "max"]` and
+        # `reasoning_default: "low"` for `deepseek-v4.1-flash-fast` (https://docs.refuseless.com/api/models),
+        # rejecting `minimal`, `medium`, and `xhigh` with HTTP 400; pin `'low'` explicitly to keep
+        # low reasoning effort and avoid accidental `'medium'` translation.
+        is_deepseek = model_name.lower().startswith('deepseek-')
         provider = (
             DeepSeekProvider(openai_client=client)
-            if model_name.lower().startswith('deepseek-')
+            if is_deepseek
             else OpenAICompatibleProvider('openai-compatible', openai_client=client)
         )
-        return OpenAIChatModel(model_name, provider=provider), f'openai-chat:{model_name}'
+        return (
+            OpenAIChatModel(
+                model_name,
+                provider=provider,
+                settings=OpenAIChatModelSettings(openai_reasoning_effort='low') if is_deepseek else None,
+            ),
+            f'openai-chat:{model_name}',
+        )
 
     if raw_model and raw_model.startswith('anthropic:'):
         raw_model = raw_model.removeprefix('anthropic:')
@@ -1141,11 +1157,10 @@ def build_model(args: Args) -> tuple[Model, str]:
         max_retries=_LLM_MAX_RETRIES,
         http_client=httpx2.AsyncClient(transport=rate_limit_retry_transport(), timeout=_LLM_TIMEOUT),
     )
-    # Z.AI's Anthropic-compatible endpoint, which the workflows reach through the AWF api-proxy, maps
-    # `output_config.effort` to its own effort levels, and any enabled `thinking`, a token budget included,
-    # to its default `max`: https://docs.z.ai/devpack/latest-model. Unified `thinking` sends a budget to a
-    # model its profile does not know, so the effort is set directly. A base URL that is unset or names
-    # `api.anthropic.com` keeps Anthropic's default; any other endpoint, the AWF api-proxy included, gets it.
+    # Legacy Anthropic-compatible endpoints (e.g. Z.AI via AWF api-proxy) map `output_config.effort`
+    # to provider effort levels and any enabled `thinking` budget to `max`:
+    # https://docs.z.ai/devpack/latest-model. A base URL that is unset or names `api.anthropic.com`
+    # keeps Anthropic's default; any other Anthropic-compatible endpoint gets `'low'`.
     return (
         AnthropicModel(
             model_name,
@@ -1368,13 +1383,15 @@ def failure_details(error: BaseException | None) -> dict[str, object]:
     elif isinstance(error, ModelHTTPError):
         http_status = error.status_code
         # AWF's API proxy refuses every request once the run's consecutive cache misses reach its cap.
-        # Its counter spans this run's root agent and sub-agents, so the refusal says nothing about Z.ai.
+        # Its counter spans this run's root agent and sub-agents, independent of the upstream provider.
         if error.status_code == 403 and _error_field(error.body, 'type') == 'max_cache_misses_exceeded':
             kind = 'cache_miss_limit'
         elif error.status_code in (401, 403):
             kind = 'authentication'
+        elif error.status_code == 402 and provider_error_code(error.body) in _REFUSELESS_BUDGET_LIMIT_CODES:
+            kind = 'plan_limit'
         elif error.status_code == 429:
-            kind = 'plan_limit' if zai_error_code(error.body) in _ZAI_PLAN_LIMIT_CODES else 'rate_limit'
+            kind = 'plan_limit' if provider_error_code(error.body) in _ZAI_PLAN_LIMIT_CODES else 'rate_limit'
     failure: dict[str, object] = {'kind': kind}
     if http_status is not None:
         failure['http_status'] = http_status

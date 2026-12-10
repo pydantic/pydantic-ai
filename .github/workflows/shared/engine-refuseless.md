@@ -34,7 +34,11 @@ network:
 # Keep existing configurable budgets. AWF also has a fixed 10,000-credit cap.
 max-ai-credits: -1
 models:
-  # USD per million tokens, from models.dev `refuseless` provider (`deepseek-v4.1-flash-fast`, 2026-12-10).
+  # USD per million tokens. Verified 2026-12-10 against models.dev
+  # (https://github.com/anomalyco/models.dev/blob/dev/providers/refuseless/models/deepseek-v4.1-flash-fast.toml
+  # and https://models.dev/api.json `refuseless.models["deepseek-v4.1-flash-fast"]`, sourced from
+  # https://refuseless.com/models/deepseek-v4.1-flash-fast and https://refuseless.com/pricing).
+  # Refuseless's promotional rates really are $0.01 input / $0.002 cache read / $0.08 output per 1M tokens.
   default-ai-credits-pricing:
     input: 0.01
     cache_read: 0.002
@@ -43,7 +47,8 @@ models:
     openai:
       models:
         deepseek-v4.1-flash-fast:
-          # Provider overlays use USD per token for actual AWF credit accounting.
+          # Provider overlays use USD per token (= per-1M rate / 1e6) for actual AWF credit accounting:
+          # 0.01 / 1e6 = 0.00000001, 0.002 / 1e6 = 0.000000002, 0.08 / 1e6 = 0.00000008.
           cost:
             input: 0.00000001
             cache_read: 0.000000002

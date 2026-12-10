@@ -116,7 +116,7 @@ class WorkflowPolicy(AbstractCapability[object]):
                 cache_write_tokens=ctx.usage.cache_write_tokens,
                 failure_kind=failure.get('kind'),
                 http_status=failure.get('http_status'),
-                zai_error_code=cli.zai_error_code(error.body) if isinstance(error, ModelHTTPError) else None,
+                provider_error_code=cli.provider_error_code(error.body) if isinstance(error, ModelHTTPError) else None,
             )
 
 

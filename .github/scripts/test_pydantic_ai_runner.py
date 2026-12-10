@@ -948,17 +948,18 @@ def test_multi_edit_replace_all(tmp_path: Path):
 def test_web_fetch_only_enabled_on_real_anthropic(monkeypatch: pytest.MonkeyPatch):
     """`web_fetch_20250910` is Anthropic-specific; compatible endpoints may not support it."""
     monkeypatch.delenv('ANTHROPIC_BASE_URL', raising=False)
-    caps = shim._anthropic_native_capabilities()  # pyright: ignore[reportPrivateUsage]
+    anthropic_model, _ = shim.build_model(shim.Args(model='claude-sonnet-4-6'))
+    caps = shim._anthropic_native_capabilities(anthropic_model)  # pyright: ignore[reportPrivateUsage]
     assert len(caps) == 1 and isinstance(caps[0], NativeTool)
 
     monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://api.anthropic.com')
-    assert len(shim._anthropic_native_capabilities()) == 1  # pyright: ignore[reportPrivateUsage]
+    assert len(shim._anthropic_native_capabilities(anthropic_model)) == 1  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://api.minimax.io/anthropic')
-    assert shim._anthropic_native_capabilities() == []  # pyright: ignore[reportPrivateUsage]
+    assert shim._anthropic_native_capabilities(anthropic_model) == []  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://proxy.example.com/api.anthropic.com')
-    assert shim._anthropic_native_capabilities() == []  # pyright: ignore[reportPrivateUsage]
+    assert shim._anthropic_native_capabilities(anthropic_model) == []  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.delenv('ANTHROPIC_BASE_URL', raising=False)
     monkeypatch.setenv('OPENAI_BASE_URL', 'http://host.docker.internal:10000/v1')
@@ -2695,12 +2696,14 @@ def test_build_model_supports_openai_chat_deepseek_and_compatible(monkeypatch: p
     assert deepseek_model.profile.get('supports_thinking') is True
     assert deepseek_model.profile.get('thinking_enabled_by_default') is True
     assert deepseek_model.profile.get('openai_chat_thinking_field') == 'reasoning_content'
+    assert deepseek_model.settings == {'openai_reasoning_effort': 'low'}
 
     other_model, other_label = shim.build_model(shim.Args(model='openai-chat:qwen/qwen3-coder'))
     assert other_label == 'openai-chat:qwen/qwen3-coder'
     assert isinstance(other_model, OpenAIChatModel)
     assert isinstance(other_model._provider, OpenAICompatibleProvider)  # pyright: ignore[reportPrivateUsage]
     assert other_model.base_url == 'http://host.docker.internal:10000/v1/'
+    assert other_model.settings is None
 
 
 def test_failure_details_recognizes_openai_timeout():
@@ -3762,6 +3765,20 @@ def _zai_429_body(code: str | int) -> dict[str, object]:
         (ModelHTTPError(429, 'glm-5.3-flash', _zai_429_body('1310')), 'plan_limit', 429),
         (ModelHTTPError(429, 'glm-5.3-flash', _zai_429_body(1311)), 'plan_limit', 429),
         (ModelHTTPError(429, 'glm-5.3-flash', _zai_429_body('9999')), 'rate_limit', 429),
+        (
+            ModelHTTPError(
+                402, 'deepseek-v4.1-flash-fast', {'error': {'code': 'key_budget_exceeded', 'type': 'api_error'}}
+            ),
+            'plan_limit',
+            402,
+        ),
+        (
+            ModelHTTPError(
+                402, 'deepseek-v4.1-flash-fast', {'error': {'code': 'insufficient_credits', 'type': 'api_error'}}
+            ),
+            'plan_limit',
+            402,
+        ),
         (ModelHTTPError(402, 'test-model', {'error': {'type': 'payment_required_error'}}), 'other', 402),
         (UsageLimitExceeded('request limit'), 'request_limit', None),
         (shim.RunTimeLimitExceeded(), 'time_limit', None),
