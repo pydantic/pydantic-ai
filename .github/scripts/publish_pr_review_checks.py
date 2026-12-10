@@ -6,11 +6,9 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
 import os
 import re
-import subprocess
 import sys
 from collections.abc import Mapping, Set
 from pathlib import Path
@@ -19,28 +17,13 @@ from typing import Literal, Protocol
 from pr_gates import Commit, GateError, GhCli, Label
 from pydantic import BaseModel, Field, TypeAdapter
 
-
-def materialize_sibling(name: str, scripts_dir: Path = Path(__file__).resolve().parent) -> None:
-    """Check out `.github/scripts/<name>.py` from the commit already checked out, when a sparse checkout left it out.
-
-    A pull request runs its own branch's copy of this workflow but this script from the default branch. A branch
-    older than a new sibling module lists only the scripts this file used to need, so the import fails until the
-    branch merges main. The checkout is the trusted default-branch commit, so adding the path to its sparse checkout
-    reads the matching file from that same commit.
-    """
-    root = subprocess.run(
-        ['git', '-C', str(scripts_dir), 'rev-parse', '--show-toplevel'], check=True, capture_output=True, text=True
-    ).stdout.strip()
-    rel = (scripts_dir / f'{name}.py').resolve().relative_to(Path(root).resolve()).as_posix()
-    subprocess.run(['git', '-C', root, 'sparse-checkout', 'add', rel], check=True, capture_output=True, text=True)
-    importlib.invalidate_caches()
-
-
+# Optional (ruling 1563): a pull request runs its own branch's copy of this workflow but this script from the default
+# branch, and a branch older than #16568 does not check `review_areas.py` out. Area labeling is then skipped until the
+# branch merges main; the status itself still publishes.
 try:
-    from review_areas import LABEL_PREFIX, floor_areas, label_for, valid_claims
-except ModuleNotFoundError:  # a branch from before #16568 runs a workflow whose sparse checkout lacks review_areas.py
-    materialize_sibling('review_areas')
-    from review_areas import LABEL_PREFIX, floor_areas, label_for, valid_claims
+    import review_areas
+except ImportError:
+    review_areas = None
 
 CONTEXT = 'PR Review Checks'
 RUN_LABEL = 'trusted:ci-run'
@@ -351,15 +334,18 @@ def area_labels(
     the gate recomputes the path floor itself. The labeler's ids come from model output, so only ids in the area table
     count, and a label failure never fails the publish.
     """
+    if review_areas is None:
+        print(f'{LABELER}: review_areas.py is not checked out (a branch older than #16568); area labels skipped.')
+        return {}
     wanted: dict[str, AreaEvidence] = {}
     if result is not None:
         claims = [(claim.area, claim.evidence) for claim in result.areas]
-        accepted = valid_claims(claims)
+        accepted = review_areas.valid_claims(claims)
         if len(claims) != len(accepted):
             print(f'{LABELER}: discarded {len(claims) - len(accepted)} claims that name no area or repeat one.')
-        wanted = {label_for(area): ('claim', evidence) for area, evidence in accepted.items()}
-    floor = floor_areas(path for file in files for path in (file.filename, file.previous_filename))
-    wanted |= {label_for(area): ('floor', path) for area, path in floor.items()}
+        wanted = {review_areas.label_for(area): ('claim', evidence) for area, evidence in accepted.items()}
+    floor = review_areas.floor_areas(path for file in files for path in (file.filename, file.previous_filename))
+    wanted |= {review_areas.label_for(area): ('floor', path) for area, path in floor.items()}
     wanted = {label: evidence for label, evidence in wanted.items() if label not in existing}
     if not wanted:
         return {}
@@ -527,6 +513,9 @@ class ReviewChecksGhCli(GhCli):
 
     def label_removals(self) -> list[tuple[Actor, str]]:
         """Each removal of an area label from this pull request, with the account that removed it."""
+        if review_areas is None:
+            return []
+        prefix = review_areas.LABEL_PREFIX
         pages = _EVENT_PAGES.validate_json(self._api('--paginate', '--slurp', f'{self._issue}/events?per_page=100'))
         return [
             (event.actor, event.label.name)
@@ -534,7 +523,7 @@ class ReviewChecksGhCli(GhCli):
             for event in page
             if event.event == 'unlabeled'
             and event.label is not None
-            and event.label.name.startswith(LABEL_PREFIX)
+            and event.label.name.startswith(prefix)
             and event.actor is not None
         ]
 

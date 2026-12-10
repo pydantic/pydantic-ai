@@ -2,19 +2,18 @@
 
 #16568 added `review_areas.py` as an import of `publish_pr_review_checks.py`. Pull requests whose branch predates it run
 their own copy of the workflow, whose sparse checkout of the default branch lacked the new module, and every one of them
-failed with `ModuleNotFoundError`. `publish_pr_review_checks.materialize_sibling` recovers at run time; this guard keeps
-the workflows on the default branch complete.
+failed with `ModuleNotFoundError`. The import is optional now (ruling 1563: area labeling is skipped on such branches
+until they merge main); this guard keeps the workflows on the default branch complete.
 """
 
 from __future__ import annotations
 
 import ast
-import subprocess
 from pathlib import Path
 
+import publish_pr_review_checks
 import pytest
 import yaml
-from publish_pr_review_checks import materialize_sibling
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / '.github' / 'scripts'
@@ -83,29 +82,10 @@ def test_publish_script_imports_are_covered_where_it_is_checked_out():
     assert all('.github/scripts/review_areas.py' in paths for paths in hits)
 
 
-def git(*args: str, cwd: Path) -> None:
-    """Run git quietly in `cwd`."""
-    subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True)
-
-
-def test_materialize_sibling_reads_the_file_from_the_checked_out_commit(tmp_path: Path):
-    """A sparse clone missing the sibling gets it from the checked-out commit."""
-    src = tmp_path / 'src'
-    scripts = src / '.github' / 'scripts'
-    scripts.mkdir(parents=True)
-    (scripts / 'main_script.py').write_text('print(1)\n')
-    (scripts / 'sibling.py').write_text('VALUE = 42\n')
-    git('init', '-q', '-b', 'main', cwd=src)
-    git('-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.', cwd=src)
-    git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init', cwd=src)
-    dst = tmp_path / 'dst'
-    git('clone', '-q', '--no-checkout', str(src), str(dst), cwd=tmp_path)
-    git('sparse-checkout', 'set', '--no-cone', '.github/scripts/main_script.py', cwd=dst)
-    git('checkout', '-q', 'main', cwd=dst)
-    dst_scripts = dst / '.github' / 'scripts'
-    assert not (dst_scripts / 'sibling.py').exists()
-
-    materialize_sibling('sibling', dst_scripts)
-
-    assert (dst_scripts / 'sibling.py').read_text() == 'VALUE = 42\n'
-    assert (dst_scripts / 'main_script.py').exists()
+def test_publish_skips_area_labels_without_review_areas(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """An older branch's sparse checkout lacks review_areas.py: labeling is skipped, nothing else is touched."""
+    monkeypatch.setattr(publish_pr_review_checks, 'review_areas', None)
+    assert publish_pr_review_checks.area_labels(None, [], None, set()) == {}  # type: ignore[arg-type]
+    assert 'area labels skipped' in capsys.readouterr().out
