@@ -205,9 +205,10 @@ async def main():
 
 Over the seed, the processors run in capability order, inside `wrap_run`, after `before_run` and after the history's
 dynamic system prompts are re-evaluated, so they see and can redact the current content. As in a standard run, what
-`for_run` and `before_run` hooks change in [`ctx.messages`][pydantic_ai.tools.RunContext.messages] is what the processors get, and
-a [deferred](#deferred-capability-loading) processor runs once the seeded history has loaded it. With no history to
-seed, they don't run. If one raises, the session doesn't connect, and the error goes through `on_run_error`.
+`for_run` and `before_run` hooks change in [`ctx.messages`][pydantic_ai.tools.RunContext.messages] is what the
+processors get, and a [deferred](#deferred-capability-loading) processor runs once the seeded history has loaded it.
+With no history to seed, they don't run. If one raises, the session doesn't connect, and the error goes through
+`on_run_error`.
 Each processor gets the previous one's result as its `messages` argument, but `ctx.messages` is only updated once
 they've all run. A processor that reads `ctx.messages` instead of its argument sees the seed before any processor
 changed it, where in a standard run it would see the processors' changes so far.
@@ -249,10 +250,11 @@ The provider's own conversation stays as the model heard it: the processors chan
 back, not what the model remembers. So a processor that drops the turn that loaded a
 [deferred capability](#deferred-capability-loading) doesn't take that capability's tools away mid-session.
 
-If a processor raises after an exchange, its error is raised from `async for`, as a
-[tool's failure](lifecycle.md#errors) is, and the session keeps what the processors returned before. They don't run
-again, as a standard run doesn't retry a processor that raised. If one raises as the session closes, the error goes through `on_run_error`, as one before connecting does. A session closed by
-cancellation stops them rather than running them again.
+If a processor raises after an exchange, its error is raised from `async for`, as a [tool's
+failure](lifecycle.md#errors) is, and the session keeps what the processors returned before. They don't run again, as a
+standard run doesn't retry a processor that raised. If one raises as the session closes, the error goes through
+`on_run_error`, as one before connecting does. A session closed by cancellation stops them rather than running them
+again.
 
 ### WebRTC signaling
 

@@ -1288,21 +1288,30 @@ async def test_history_processor_failing_mid_session_fails_the_session() -> None
 async def test_history_processor_failing_as_the_session_closes_goes_through_on_run_error() -> None:
     """A processor failing as the session closes fails the session's run, through `on_run_error`, as one at connect does."""
     errors: list[BaseException] = []
+    calls: list[int] = []
     hooks = Hooks[None]()
 
     @hooks.on.process_history
-    async def fail(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
-        raise RuntimeError('history rejected')
+    async def fail_last(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        calls.append(len(messages))
+        if len(calls) > 1:
+            raise RuntimeError('history rejected')
+        return messages
 
     @hooks.on.run_error
     async def record(ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[str]:
         errors.append(error)
         raise error
 
-    agent = Agent(system_prompt='Be brief.', capabilities=[hooks], deps_type=type(None))
+    conn = _Exchanges(_said('Hello.'))
+    agent = Agent(capabilities=[hooks], deps_type=type(None))
     with pytest.raises(RuntimeError, match='history rejected'):
-        async with agent.realtime(_RecordingModel(connection_events=())).session():
-            pass
+        async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            await _consume_until(aiter(session), _is_turn_complete)
+            await _until(lambda: len(calls) == 1 and _processed(session))
+            await session.send('Goodbye.', respond=False)
+    # The exchange's run went through; the last one, over what was recorded after it, raised from `close()`.
+    assert len(calls) == 2
     assert [str(error) for error in errors] == ['history rejected']
 
 
