@@ -107,6 +107,17 @@ def snapshot() -> ReplaySnapshot | None:
     return _snapshot_of(tally)
 
 
+def _is_replaying() -> bool:  # pyright: ignore[reportUnusedFunction]
+    """Whether the current scope's engine reports that it is replaying at this moment.
+
+    `False` outside a [`replay_scope()`][pydantic_ai.durable_exec.replay_scope], and for an engine
+    that reports each durable unit's result instead of a replaying state: it cannot say whether
+    it is replaying at a given moment.
+    """
+    scope = _scope.get()
+    return scope is not None and scope.is_replaying is not None and scope.is_replaying()
+
+
 @contextmanager
 def start_as_current_span(tracer: Tracer, name: str, **kwargs: Any) -> Generator[Span]:
     """`tracer.start_as_current_span(...)`, but a span that covered only replayed work is never ended, so never exported.

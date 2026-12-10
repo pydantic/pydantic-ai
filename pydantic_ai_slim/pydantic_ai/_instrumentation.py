@@ -30,7 +30,7 @@ from pydantic_core import PydanticSerializationError, to_json
 
 from pydantic_graph._utils import get_traceparent
 
-from ._durable_replay import ReplaySnapshot, snapshot as replay_snapshot_now, start_as_current_span
+from ._durable_replay import ReplaySnapshot, _is_replaying, snapshot as replay_snapshot_now, start_as_current_span  # pyright: ignore[reportPrivateUsage]
 from ._genai_prices import best_effort_price
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .exceptions import ModelHTTPError
@@ -1645,7 +1645,13 @@ def record_denied_tool_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> 
     the run's context must name this run, so an uninstrumented run never writes the event onto an
     enclosing span, such as a host application's, and a span that cannot be attributed
     to the run gets nothing.
+
+    Nothing is recorded while a durable engine is replaying the run either: the denial
+    was already recorded when the run first ran, and the replayed run's span can still
+    be exported once the engine catches up, so recording again would duplicate it.
     """
+    if _is_replaying():
+        return
     if isinstance(ctx.tracer, NoOpTracer):
         return
     if not ctx.run_id or get_baggage(RUN_ID_BAGGAGE_KEY) != ctx.run_id:
