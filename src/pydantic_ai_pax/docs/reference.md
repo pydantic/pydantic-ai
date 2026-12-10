@@ -117,6 +117,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `display.task_models` | `true` | Name the model each sub-agent runs on in its start row, which waits for the child to report it. Off, the row prints at once without it. |
 | `display.theme` | `default` | Keep Pax colours, readable on light and dark terminals, or select a bundled Termflow palette with /theme. |
 | `display.spinner` | `working` | Working animation; /spinner previews the choices. An unknown name shows working. |
+| `display.diff_blocks` | `false` | Fill added and removed transcript diff lines in their colour across the terminal width. Applies from the next diff onwards; the /diffs browser is unaffected. |
 | `display.footer_fields` | `["model", "workspace", "permissions", "context", "output", "cost", "activity", "plugins", "updates", "live", "queued"]` | Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. Use /set to configure the layout or reset it. assistant_age is off by default. |
 | `display.splash` | `true` | Animate the startup splash. Takes effect next start. |
 | `display.full_screen` | `false` | Take the whole terminal height from the start, instead of starting compact below the shell and growing as the session needs room. Takes effect next start. |
@@ -702,7 +703,7 @@ and the problem; a key Pax does not know is reported once at startup and
 ignored, so a newer file still works with an older Pax. Precedence, lowest
 first: defaults, your user settings, the project file, `PAX_MODEL`, CLI flags.
 
-Display settings (the `display.*` keys: `thinking`, `task_models`, `theme`, `spinner`,
+Display settings (the `display.*` keys: `thinking`, `task_models`, `theme`, `spinner`, `diff_blocks`,
 `footer_fields`, `splash`, `full_screen`, `transcript`, `tool_calls`, `tool_output`, `shell_lines`, `grep_lines`, `tool_arg_chars`,
 `smooth_seconds`) apply as soon as Pax finds the file. Every other key asks you
 first, as project plugins do: `model`, `request_limit`, `tool_retries`, `code_mode`,
@@ -2108,6 +2109,9 @@ input from you. Ctrl+C stops it. If the sandbox fails the command, or was delete
 never runs on this machine instead. `!!` needs this terminal, so in a sandbox Pax refuses it and saves
 nothing. The command, output, and status are saved for the next prompt as on this machine.
 
+With [bubblewrap](#bubblewrap-workspace-bubblewrap) on, a `!` line runs the same way in the bubblewrap wrapper,
+in the folder the agent's commands run in and with their environment, which holds back LLM API keys.
+
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
 run in order with other queued input. `/help` lists the syntax.
 
@@ -3375,6 +3379,13 @@ Pax reads `repo/src/.agents/skills` and `repo/src/.claude/skills`, then
 `repo/.agents/skills`. Outside a git repository, only the launch directory is
 searched.
 
+The model's catalog comes from the folder each run works in: a run whose
+workspace is another folder, such as an ACP session's or an `--agent` agent's own
+`LocalWorkspace`, reads that folder and its parents up to its own git root. The
+`/skill-name` commands and startup notices come from the launch directory. A
+non-local workspace, or a `Skills` you combine with `coder`'s, keeps the launch
+directory's folders.
+
 Folders that do not exist are skipped. Skills need a local workspace, so they
 are off on Windows. The model sees each skill's name and
 description and loads the instructions it needs, which tell it the skill's
@@ -4186,7 +4197,9 @@ its folder:
 - They still run as you: they can read every file you can, such as SSH keys and cloud credentials, and see
   and signal your other processes.
 - Files a command writes in the folder, such as Git hooks or a `Makefile`, run unwrapped when you run them later.
-- `!` lines are yours, and run without it.
+- `!` lines run in it too, as in a sandbox (see [In a sandbox](#in-a-sandbox)), with the agent's environment:
+  they can't write outside the folder either, and `!!` is refused. With an `--agent` whose commands bubblewrap
+  doesn't wrap, such as one that brings no workspace, `!` lines run on this machine, as before.
 
 Don't start Pax in your home directory, or a folder containing it, with bubblewrap on: files there, such as
 shell startup files, run later outside the wrapper. The
@@ -4195,7 +4208,7 @@ shell startup files, run later outside the wrapper. The
 It needs the `bwrap` command (the `bubblewrap` package) and user namespaces, which some containers turn off.
 `/workspace bubblewrap` refuses on other systems and without `bwrap`. If `bwrap` goes missing later, or cannot
 start, each command fails and says why, rather than running unwrapped; on a system other than Linux, the turn
-fails. The setting is the `sandbox` plugin's `bubblewrap`, saved for every session on this machine; a Pax
+fails, and so does a `!` line. The setting is the `sandbox` plugin's `bubblewrap`, saved for every session on this machine; a Pax
 build that predates it ignores it.
 
 ### Computer use: `/computer-use`
@@ -4318,7 +4331,8 @@ many sessions run at once.
   saving nothing. **Fork to continue here** continues it in a fork, as resuming a
   busy session does, so it reuses a fork made before.
 - **The terminal.** With `/web` from a terminal, the terminal shows one live session
-  at a time, and its toolbar shows `N live` while more than one is. `/resume ID` of a
+  at a time, and its toolbar shows `N live` while more than one is, plus `M waiting`
+  when other live sessions wait on you. `/resume ID` of a
   session live in the browser shows that session in the terminal, even mid-turn,
   instead of copying it; the session shown before keeps running.
 - **`/update now` and `/reload`** restart Pax, so `/update now` runs only in the session
@@ -4574,8 +4588,9 @@ the servers and runs the same form and subcommands in the page.
 ### Desktop notifications
 
 The built-in `notifications` plugin is enabled by default. Interactive sessions
-send a desktop notification when a turn finishes or fails, and when the model
-asks a question through `ask_user`. Cancelled turns do not notify. Messages use
+send a desktop notification when a turn finishes or fails, when `/permissions`
+holds a tool call for approval, and when the model asks a question through
+`ask_user`. Cancelled turns do not notify. Messages use
 the title `Pax` and generic status text, not prompts, answers, paths, or errors.
 
 macOS uses the system `osascript` notification service. Allow notifications for
@@ -5130,10 +5145,8 @@ What it serves:
   non-chain models through ACP's `model` config option; a saved model that depends on
   `/model settings`, a `/keys` entry, or a plugin's provider fails once picked.
 - **Each session works in the folder the client opens**: its file and shell tools, and the
-  instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. Agent
-  Skills in that folder are too, but those in the folders above it, up to the repository root, still
-  come from the folder `pax acp` started in
-  ([#15146](https://github.com/pydantic/pydantic-ai/issues/15146)).
+  instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. So are its
+  Agent Skills, read there and in each folder above it up to its own repository root.
 - **Every file write and shell command asks the client first**, as under `/permissions read-only`, and
   the client shows each one as a permission request. An "always allow" answer covers the same call for
   the rest of that session. Your saved `run.permissions` does not apply.

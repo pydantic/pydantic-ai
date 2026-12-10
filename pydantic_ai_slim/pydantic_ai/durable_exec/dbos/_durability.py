@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import uuid
 from collections import deque
 from collections.abc import Callable, Coroutine, Mapping
 from contextlib import nullcontext
@@ -58,6 +59,7 @@ from ._external_events import DBOSExternalEventWaiter
 from ._function_toolset import (
     ToolInstanceDefaultsGateToolset,
     patch_child_workflow_usage,
+    patched_replay_stable_workspace_token,
     refuses_output_while_pending,
     rolls_up_child_workflow_usage,
 )
@@ -317,6 +319,18 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             return now_utc()
 
         return await DBOS.run_step_async({'name': f'{self.name}.run_start_time'}, run_start_time)
+
+    async def _replay_stable_token(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        # A workflow recorded before the patch has its `ensure` step where the probe looks, so it recovers
+        # without the token step, as it was recorded.
+        if not self.in_durable_context or not await patched_replay_stable_workspace_token():
+            return None
+
+        # Recorded as a step, so a recovered workflow hands its `ensure` the token the first attempt had.
+        async def workspace_create_token() -> str:
+            return uuid.uuid4().hex
+
+        return await DBOS.run_step_async({'name': f'{self.name}.workspace_create_token'}, workspace_create_token)
 
     def _durable_run_context(self, ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
         # A DBOS step degrades to a plain inline call outside a workflow, where enqueueing is

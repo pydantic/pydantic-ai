@@ -296,7 +296,7 @@ jobs:
         env:
           UV_NO_SYNC: "1"
         run: >-
-          uv run pytest
+          uv run pytest -n logical
           .github/scripts/test_pydantic_ai_runner.py
           .github/scripts/test_workflow_agent.py
           .github/scripts/test_review_lifecycle.py
@@ -325,6 +325,7 @@ jobs:
           .github/scripts/test_pr_review_checks.py
           .github/scripts/test_run_pr_review_check.py
           .github/scripts/test_publish_pr_review_checks.py
+          .github/scripts/test_sparse_checkout_imports.py
           .github/scripts/test_review_areas.py
           .github/scripts/test_gh_aw_opencode_detect.py
           .github/scripts/test_size_label.py
@@ -2193,7 +2194,11 @@ jobs:
   # tags shortly before the usual release time.
   harness-integration-changes:
     name: classify harness integration changes
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref_type == 'branch'
+    needs: classify
+    if: >-
+      needs.classify.outputs.content_only != 'true'
+      && needs.classify.outputs.clai2_only != 'true'
+      && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref_type == 'branch')
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     outputs:
       localstack: ${{ steps.detect.outputs.localstack }}
@@ -2207,6 +2212,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          # `diff-tree` compares tree entries, so the history needs no file contents.
+          filter: blob:none
           persist-credentials: false
 
       - id: detect
@@ -2225,7 +2232,7 @@ jobs:
           shared=(pyproject.toml uv.lock Makefile "$H/pyproject.toml" .github/workflows/ci.yml .github/actions/setup-uv)
           detect() {
             local name=$1; shift
-            if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- "$@" "${shared[@]}"; then
+            if git diff-tree -r --quiet "$BASE_SHA" "$HEAD_SHA" -- "$@" "${shared[@]}"; then
               echo "$name=false" >> "$GITHUB_OUTPUT"
             else
               status=$?
