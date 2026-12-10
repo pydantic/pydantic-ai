@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path
-from typing import Generic, Literal, Self, TypeVar, cast
+from typing import Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
 from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
@@ -131,10 +131,8 @@ _TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', 
 _OVERRIDE_MODELS: ContextVar[frozenset[str]] = ContextVar('pax_override_models', default=frozenset())
 """The one-turn override models of the run in progress: a parent-run step on one never falls back to the session selection."""
 _SUPPRESSED_FALLBACK: ContextVar[frozenset[object]] = ContextVar('pax_suppressed_fallback', default=frozenset())
-"""`id()` of every override run-level `SelectionFallback` sharing the bound fallback's model list, suppressed
-for one override run: core runs a `replace_no_init` copy of the capability per run, so the bound instance's own id
-never matches; the shared models list does. Delegated tasks run under a child id, where the override mark does
-not apply, so they keep the session fallback.
+"""The `_reselect` tokens of session `SelectionFallback`s to keep off for one override run (core runs a per-run
+copy, which shares the token). Delegated tasks run under a child id and keep the session fallback.
 """
 
 
@@ -647,8 +645,8 @@ class SelectionFallback(ModelFallback[DepsT]):
 
     selection: frozenset[str]
     _reselect: object
-    """Fresh per `__init__` and shared with its `for_run` copies (`replace_no_init` shares subclass fields);
-    the session fallback's token keys suppression, which a per-run copy's `id()` cannot."""
+    """Fresh per `__init__`, shared with the per-run `for_run` copies core makes (`replace_no_init` copies
+    subclass fields). The session fallback's token keys its one-turn suppression."""
     _ran_as: list[tuple[weakref.ref[Model], str]] = field(repr=False)
     """The models the selection's steps ran on, with the name each ran as, shared by every run of the agent."""
     _judged_step: tuple[int, str | None] | None = field(repr=False)
@@ -662,16 +660,6 @@ class SelectionFallback(ModelFallback[DepsT]):
         self._ran_as = []
         self._judged_step = None
         self._on_selection = False
-
-    async def for_run(self, ctx: RunContext[DepsT]) -> Self:
-        """Copy sharing this run's `selection`, `_ran_as` and `_reselect` token with the bound instance."""
-        copied = await super().for_run(ctx)
-        assert isinstance(copied, SelectionFallback)
-        return cast(Self, copied)
-
-    def _reselect_token(self) -> object:
-        """The token core's per-run copy of this fallback carries, so suppression keys on it."""
-        return self._reselect
 
     def get_model(self) -> None:
         """None: the session passes or binds its selection as the model itself."""
@@ -2233,8 +2221,7 @@ class Session(Generic[DepsT, OutputT]):
         """
         if model is None or self._bound_fallback is None:
             return None
-        bound = self._bound_fallback._reselect_token()
-        return bound if bound is not None and model in self._bound_fallback.selection else None
+        return self._bound_fallback._reselect if model in self._bound_fallback.selection else None
 
     async def _run_prompt_turn(
         self,
