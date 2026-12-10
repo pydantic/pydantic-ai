@@ -812,7 +812,23 @@ class Fancy(Plugin[Options]):
 `Plugin.from_host` passes `cls.requires` to `host.settings(cls.settings_type, requires=...)`
 automatically, so subclasses do not need to override `from_host` just to tag
 settings. When tags depend on the saved values themselves (as in `MCPPlugin`),
-override `from_host` and call `host.settings(Options, requires=...)` directly.
+override `from_host` and pass `host.settings` a function that returns the tags
+for the settings it is given:
+
+```python
+def tags(options: Options) -> dict[str, list[str]]:
+    return {'mode': ['fancy-mode']} if options.mode == 'fancy' else {}
+
+
+class Fancy(Plugin[Options]):
+    @classmethod
+    def from_host(cls, host):
+        return cls(host, host.settings(Options, requires=tags))
+```
+
+Pax calls the function again for every later save, so a setting is tagged for the
+value being saved. A dict passed as `requires` is fixed until the plugin loads
+again, so never compute one from the settings.
 
 The contract:
 
