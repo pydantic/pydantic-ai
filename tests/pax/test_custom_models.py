@@ -219,10 +219,10 @@ def test_renaming_preserves_unknown_database_rows(tmp_path: Path) -> None:
 
 def test_edit_decision_model_id_follows_saved_setting(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
-    context.set_setting(['run.decision_model', 'typesafe:old'])
-    context.rename_model('typesafe:old', 'typesafe:new')
-    assert context.settings.decision_model == 'typesafe:new'
-    assert context.store.load().decision_model == 'typesafe:new'
+    context.set_setting(['run.decision_model', 'system-one:old'])
+    context.rename_model('system-one:old', 'system-one:new')
+    assert context.settings.decision_model == 'system-one:new'
+    assert context.store.load().decision_model == 'system-one:new'
 
 
 @pytest.mark.parametrize('running', [False, True])
@@ -279,7 +279,7 @@ def test_model_id_change_rolls_back_if_storage_rejects_the_move(tmp_path: Path) 
     context.store.save_model_settings('openai:old', {'thinking': 'high'})
     with closing(sqlite3.connect(context.store.path)) as connection, connection:
         connection.execute(
-            "CREATE TRIGGER reject_move BEFORE UPDATE ON model_settings BEGIN SELECT RAISE(ABORT, 'rejected'); END"
+            "CREATE TRIGGER reject_move BEFORE INSERT ON model_settings BEGIN SELECT RAISE(ABORT, 'rejected'); END"
         )
     with pytest.raises(sqlite3.IntegrityError, match='rejected'):
         context.rename_model('openai:old', 'openai:new')
@@ -578,3 +578,87 @@ async def test_custom_model_after_returning_from_settings(tmp_path: Path, cancel
     assert context.settings.model == ('openai:old' if cancel else 'openai:after-settings')
     assert ('openai:after-settings' in context.store.models()) is not cancel
     assert 'Saved model' in result if not cancel else result == 'No changes.'
+
+
+@pytest.mark.parametrize('field', ['api_key', 'base_url'])
+async def test_model_id_edit_preserves_inherited_connection_setting(tmp_path: Path, field: str) -> None:
+    context, _ = make_context(tmp_path)
+    old, new = 'deepseek@default:old', 'deepseek@default:new'
+    inherited = 'WORK_KEY' if field == 'api_key' else 'https://example.com/v1'
+    inherited_settings: dict[str, JsonValue] = {field: inherited}
+    exact_settings: dict[str, JsonValue] = (
+        {'base_url': 'https://example.com/v1'} if field == 'api_key' else {'api_key': 'WORK_KEY'}
+    )
+    context.store.save_model_settings('deepseek:old', inherited_settings)
+    context.store.save_model_settings(old, exact_settings)
+    resolver = ModelResolver(console=QUIET, store=context.store)
+    before = await resolver._api_key(old) if field == 'api_key' else await resolver._base_url(old)  # pyright: ignore[reportPrivateUsage]
+    assert before == inherited
+    context.rename_model(old, new)
+    after = await resolver._api_key(new) if field == 'api_key' else await resolver._base_url(new)  # pyright: ignore[reportPrivateUsage]
+    assert after == before
+
+
+@pytest.mark.parametrize('project', [False, True])
+def test_plugin_pin_messages_escape_terminal_controls(tmp_path: Path, project: bool) -> None:
+    context, _ = make_context(tmp_path)
+    old = 'openai:old'
+    context.set_setting(['model', old])
+    declaration = PluginSettings(
+        id='custom\x1b[2J',
+        factory='example:Plugin',
+        enabled=False,
+        settings={'summarization_model': old, 'delegate_models': {'worker\x1b[0m': {'model': old}}},
+    )
+    if project:
+        context.project = ProjectSettings(path=tmp_path / '.pax' / 'settings.json', plugins=(declaration,))
+    else:
+        context.store.save_plugin(declaration)
+    with pytest.raises(ValueError) as caught:
+        context.rename_model(old, 'openai:new')
+    assert '\x1b' not in str(caught.value)
+    assert context.store.load().model == old
+    assert 'openai:new' not in context.store.models()
+
+
+@pytest.mark.parametrize(
+    ('model', 'inherited_model'),
+    [
+        ('deepseek@work:old', 'deepseek@*:old'),
+        ('deepseek@work:old', 'deepseek:old'),
+        ('deepseek:old', 'deepseek@*:old'),
+    ],
+)
+async def test_model_id_edit_carries_inherited_endpoint_without_exact_settings(
+    tmp_path: Path, model: str, inherited_model: str
+) -> None:
+    context, _ = make_context(tmp_path)
+    endpoint = 'https://example.com/v1'
+    context.store.save_model_settings(inherited_model, {'base_url': endpoint})
+    new = model.replace(':old', ':new')
+    resolver = ModelResolver(console=QUIET, store=context.store)
+    assert await resolver._base_url(model) == endpoint  # pyright: ignore[reportPrivateUsage]
+    context.rename_model(model, new)
+    assert await resolver._base_url(new) == endpoint  # pyright: ignore[reportPrivateUsage]
+    assert context.store.model_settings(inherited_model) == {'base_url': endpoint}
+
+
+@pytest.mark.parametrize('field', ['api_key', 'base_url'])
+def test_model_id_edit_rejects_new_inherited_connection_without_writes(tmp_path: Path, field: str) -> None:
+    context, _ = make_context(tmp_path)
+    old, new = 'deepseek@default:old', 'deepseek@default:new'
+    context.set_setting(['model', old])
+    context.store.save_model_settings(old, {'display_name': 'Work', 'temperature': 0.5})
+    inherited: dict[str, JsonValue] = {field: 'WORK_KEY' if field == 'api_key' else 'https://example.com/v1'}
+    context.store.save_model_settings('deepseek:new', inherited)
+    context.store.save_chain(name='team', models=[old, 'test'])
+    before = context.store.load()
+    with pytest.raises(ValueError, match=f'inherits a different {field}'):
+        context.rename_model(old, new)
+    assert context.store.load() == before
+    assert context.settings.model == old
+    assert context.store.model_settings(old) == {'display_name': 'Work', 'temperature': 0.5}
+    assert context.store.model_settings('deepseek:new') == inherited
+    assert new not in context.store.models()
+    assert context.store.model_settings(new) == {}
+    assert context.store.chains() == {'team': [old, 'test']}

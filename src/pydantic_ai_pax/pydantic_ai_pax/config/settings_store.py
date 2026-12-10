@@ -330,9 +330,12 @@ class SettingsStore:
             if connection.execute(taken, (new, new)).fetchone():
                 raise ValueError(f'{new} already has a saved entry or settings. Nothing was changed.')
             _check_model_plugin_pins(connection, model=old)
+            settings = _carried_model_settings(connection, old=old, new=new)
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (new,))
             connection.execute('DELETE FROM models WHERE name = ?', (old,))
-            connection.execute('UPDATE model_settings SET model = ? WHERE model = ?', (new, old))
+            connection.execute('DELETE FROM model_settings WHERE model = ?', (old,))
+            if settings:
+                connection.execute('INSERT INTO model_settings VALUES (?, ?)', (new, setting_json(settings)))
             _rename_stored_model_references(connection, old=old, new=new)
             before_commit()
 
@@ -700,3 +703,46 @@ def _check_model_plugin_pins(connection: sqlite3.Connection, *, model: str) -> N
         raise ValueError(
             f'Cannot change {model}: {", ".join(pins)} still pins it. Update those plugin settings first. Nothing was changed.'
         )
+
+
+def _stored_model_settings(connection: sqlite3.Connection, model: str) -> dict[str, JsonValue]:
+    """A model's raw overrides under the rename transaction."""
+    row = connection.execute('SELECT settings_json FROM model_settings WHERE model = ?', (model,)).fetchone()
+    return _JSON_OBJECT.validate_json(row[0]) if row else {}
+
+
+def _model_connection_settings(
+    connection: sqlite3.Connection, model: str, exact: dict[str, JsonValue]
+) -> dict[str, str]:
+    """Resolve saved connection fields with ModelResolver's model, pool and default-account precedence."""
+    from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, parse_model, with_profile
+
+    plain = base_model(model)
+    candidates: dict[str, tuple[str, ...]] = {
+        'base_url': (model, with_profile(plain, ALL), plain),
+        'api_key': (model, plain) if parse_model(model).profile == DEFAULT else (model,),
+    }
+    settings: dict[str, str] = {}
+    for key, names in candidates.items():
+        for name in dict.fromkeys(names):
+            saved = exact if name == model else _stored_model_settings(connection, name)
+            if isinstance(value := saved.get(key), str):
+                settings[key] = value
+                break
+    return settings
+
+
+def _carried_model_settings(connection: sqlite3.Connection, *, old: str, new: str) -> dict[str, JsonValue]:
+    """Carry inherited saved connection bindings while moving a model's own overrides."""
+    settings = _stored_model_settings(connection, old)
+    before = _model_connection_settings(connection, old, settings)
+    after = _model_connection_settings(connection, new, settings)
+    for key in ('base_url', 'api_key'):
+        if before.get(key) == after.get(key):
+            continue
+        if key not in before:
+            raise ValueError(
+                f'Cannot change {old}: {new} inherits a different {key}. Set explicit connection settings first. Nothing was changed.'
+            )
+        settings[key] = before[key]
+    return settings

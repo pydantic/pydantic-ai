@@ -3,6 +3,7 @@
 from pydantic import JsonValue
 
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 MODEL_REFERENCES = ('model', 'run.decision_model', 'sessions.naming_model', 'models.chains')
 """Preferences that refer to saved model IDs."""
@@ -51,14 +52,18 @@ def plugin_model_pins(plugin_id: str, settings: JsonValue, *, model: str) -> lis
     """Explicit summary and delegate model selections to repair before an ID moves."""
     if not isinstance(settings, dict):
         return []
-    pins = [f'{plugin_id}.summarization_model'] if settings.get('summarization_model') == model else []
+    pins = (
+        [terminal_text(f'{plugin_id}.summarization_model', keep='')]
+        if settings.get('summarization_model') == model
+        else []
+    )
     delegates = settings.get('delegate_models')
     if not isinstance(delegates, dict):
         return pins
     return [
         *pins,
         *[
-            f'{plugin_id}.delegate_models[{name}].model'
+            terminal_text(f'{plugin_id}.delegate_models[{name}].model', keep='')
             for name, option in delegates.items()
             if isinstance(option, dict) and option.get('model') == model
         ],
