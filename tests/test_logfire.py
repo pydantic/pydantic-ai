@@ -2008,7 +2008,11 @@ def test_tool_argument_validation_failure_span_classifies_the_failure(
     args_validator: Callable[..., None] | None,
     expected: dict[str, Any],
 ) -> None:
-    """The span of a call whose arguments raised a `ValidationError` records the failure's shape; key names need content capture."""
+    """The span of a call whose arguments raised a `ValidationError` records the failure's shape; key names need content capture.
+
+    A scripted `FunctionModel` rather than a cassette: no provider can be made to return each of these argument shapes
+    on demand, and the assertion is on span attributes, which a recording doesn't capture.
+    """
     model_calls = 0
 
     def call_tool(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
@@ -2040,7 +2044,11 @@ def test_tool_argument_validation_failure_span_classifies_the_failure(
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 def test_tool_argument_validator_rejection_is_not_classified(capfire: CaptureLogfire) -> None:
-    """A `ModelRetry` from an args validator has no schema shape, so its span carries no classification."""
+    """A `ModelRetry` from an args validator has no schema shape, so its span carries no classification.
+
+    A scripted `FunctionModel` rather than a cassette: the call only has to reach the validator, and the assertion is on
+    span attributes, which a recording doesn't capture.
+    """
     model_calls = 0
 
     def call_tool(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
