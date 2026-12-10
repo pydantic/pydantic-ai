@@ -146,7 +146,7 @@ A conversation's record also has a [`title`][pydantic_ai.conversation_store.Conv
 
 An agent that titles a conversation after its first turn passes `expected_title=None`, so the title is written only while the conversation has none, and a title the user set is never replaced:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: awaits at the top level, inside your own handler" lint="skip"}
 try:
     await store.update(conversation_id, title=title, expected_title=None)
 except ConversationConflict:
