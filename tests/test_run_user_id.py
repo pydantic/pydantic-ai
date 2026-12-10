@@ -415,14 +415,16 @@ async def test_a_tool_step_stream_closed_after_a_consumer_error_cleans_up_as_the
 
     @agent.tool_plain
     def noop() -> str:
-        return 'ok'  # pragma: no cover - the consumer fails on the call event, before the tool runs
+        # The consumer fails on the call event, before the tool runs.
+        return 'ok'  # pragma: no cover
 
     with pytest.raises(RuntimeError, match='consumer failed'):
         async with agent.iter('hi', user_id='u-error') as run:
-            async for node in run:  # pragma: no branch - left by the raise below
+            # Both loops are left by the raise below, never by running out.
+            async for node in run:  # pragma: no branch
                 if Agent.is_call_tools_node(node):
                     async with node.stream(run.ctx) as events:
-                        async for _ in events:  # pragma: no branch - left by the raise below
+                        async for _ in events:  # pragma: no branch
                             raise RuntimeError('consumer failed')
 
     assert seen and set(seen) == {'u-error'}
