@@ -137,16 +137,16 @@ class Sessions(Generic[DepsT, OutputT]):
         # Held from before moving directory, so no other session resumes it meanwhile.
         with self.session.claim(target):
             moved = await self._move_to(target, allow_other_workspace=allow_other_workspace)
-            notice = await self.session.resume(
+            await self.session.resume(
                 conversation_id,
                 allow_other_workspace=allow_other_workspace,
                 unarchive=unarchive,
                 continuation=continuation,
             )
-        return (notice + moved).lstrip()
+        return moved
 
     async def _move_to(self, conversation_id: str, *, allow_other_workspace: bool) -> str:
-        """Move into the directory `conversation_id` was saved in, when `resume` says to; what to add to its notice."""
+        """Move into the directory `conversation_id` was saved in, when `resume` says to, and return its notice."""
         if (self.relocate is None or allow_other_workspace) and self.follow_imports is None:
             return ''
         summary = (await self.store.get(conversation_id=conversation_id)).summary
@@ -163,9 +163,9 @@ class Sessions(Generic[DepsT, OutputT]):
             if not allow_other_workspace:
                 raise
             # The browser confirmed continuing it here; `move` changed nothing.
-            return f' Continuing here: {exc}'
+            return f'Continuing here: {exc}'
         untrusted = self.session.trust is not None and not self.session.trust.trusted
-        return f' Continuing in {self.session.workspace}' + (
+        return f'Continuing in {self.session.workspace}' + (
             ', an untrusted folder: /trust shows why.' if untrusted else '.'
         )
 

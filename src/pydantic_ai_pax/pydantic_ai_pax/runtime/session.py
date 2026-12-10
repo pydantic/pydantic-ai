@@ -1282,7 +1282,7 @@ class Session(Generic[DepsT, OutputT]):
         unarchive: bool = True,
         continuation: Continuation | None = None,
     ) -> str:
-        """Restore a saved head without invoking the model or replaying tools.
+        """Restore a saved head without invoking the model or replaying tools, and return `''`.
 
         A session another live process is running is not taken over: this one continues the newest listed
         fork of it that no other process runs, else a new saved fork of its newest saved state, while the
