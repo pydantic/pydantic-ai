@@ -156,7 +156,7 @@ tests/test_app.py:2:import os
 
 When a search stops early, at `max_search_results` lines or because its output or walk was cut, the
 counts are lower bounds, as in `[at least 1000 matching lines in at least 41 files, showing the first
-1000]`. A search that finds nothing still returns `No matches found.`.
+1000 lines]`. A search that finds nothing still returns `No matches found.`.
 
 These options bound each line and the number of lines. A whole tool result that is still too large
 is left to [`ToolOutputLimits`](../tool_output_limits/), which can spill it to the run's workspace and give the model a preview and the

@@ -204,7 +204,7 @@ class TestCountHeader:
         (tmp_path / 'b.txt').write_text('needle\n')
         result = await toolset(max_search_results=2).search_files('needle', workspace=search_workspace)
         assert result.splitlines()[:3] == [
-            '[at least 2 matching lines in at least 1 file, showing the first 2]',
+            '[at least 2 matching lines in at least 1 file, showing the first 2 lines]',
             'a.txt:1:needle',
             'a.txt:2:needle',
         ]

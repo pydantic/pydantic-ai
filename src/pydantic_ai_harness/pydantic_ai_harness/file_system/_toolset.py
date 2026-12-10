@@ -222,7 +222,7 @@ def _count_header(hits: Sequence[_Hit], *, partial: bool, cap: int) -> str:
     matches = sum(hit.match for hit in hits)
     files = len({hit.path for hit in hits if hit.match})
     bound = 'at least ' if partial else ''
-    shown = f', showing the first {len(hits)}' if partial and len(hits) >= cap else ''
+    shown = f', showing the first {len(hits)} lines' if partial and len(hits) >= cap else ''
     lines = f'{matches} matching line{"" if matches == 1 else "s"}'
     return f'[{bound}{lines} in {bound}{files} file{"" if files == 1 else "s"}{shown}]'
 

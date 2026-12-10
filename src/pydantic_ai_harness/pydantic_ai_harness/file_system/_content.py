@@ -52,9 +52,8 @@ def format_lines(
     numbered: list[str] = []
     budget = max_chars
     for number, line in enumerate(window, start=offset):
-        if max_line_chars is not None:
-            line = cut_read_line(line, number, max_line_chars, line_hint)
-        rendered = f'{number:>6}\t{line}'
+        shown = line if max_line_chars is None else cut_read_line(line, number, max_line_chars, line_hint)
+        rendered = f'{number:>6}\t{shown}'
         if budget is not None and len(rendered) > budget:
             if not numbered:
                 return (

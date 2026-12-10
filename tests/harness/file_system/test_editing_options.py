@@ -151,6 +151,16 @@ class TestMaxReadChars:
         skipped = await call(tmp_path, 'read_file', {'path': 'minified.js', 'offset': 3}, max_read_chars=400)
         assert skipped.splitlines()[1:] == ['     3\tafter']
 
+    async def test_oversized_cut_line_is_named_with_its_real_length(self, tmp_path: Path) -> None:
+        (tmp_path / 'minified.js').write_text('short\n' + 'y' * 5000 + '\nafter\n')
+        output = await call(
+            tmp_path, 'read_file', {'path': 'minified.js', 'offset': 2}, max_read_chars=400, max_line_chars=1000
+        )
+        assert output.splitlines()[1:] == [
+            '... (Line 2 is 5,001 characters and does not fit the read window. '
+            'Use offset=3 to skip it, or a shell byte range to inspect it.)'
+        ]
+
     async def test_bounds_the_whole_result(self, tmp_path: Path) -> None:
         (tmp_path / 'wide.txt').write_text(''.join(f'line {i} ' + 'x' * 40 + '\n' for i in range(100)))
         for offset in (1, 2, 3, 4):

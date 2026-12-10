@@ -331,7 +331,7 @@ async def test_posix_grep_context_drops_group_separator(tmp_path: Path, no_rg_pa
     tools = FileSystem[None](root_dir=tmp_path, max_search_results=3, tools=['grep']).get_toolset()
     assert isinstance(tools, FileSystemToolset)
     assert await tools.grep('needle', context=1, workspace=backend) == (
-        '[at least 1 matching line in at least 1 file, showing the first 3]\n'
+        '[at least 1 matching line in at least 1 file, showing the first 3 lines]\n'
         'file.txt:1:needle\nfile.txt-2-b\nfile.txt-5-e\n[... truncated at 3 lines]'
     )
 

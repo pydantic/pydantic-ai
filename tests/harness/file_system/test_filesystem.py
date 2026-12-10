@@ -2102,7 +2102,7 @@ class TestSearchFiles:
         )
         result = await ts.search_files('findme', workspace=FilesystemOnlyWorkspace(fs_root))
         lines = result.splitlines()
-        assert lines[0] == '[at least 5 matching lines in at least 1 file, showing the first 5]'
+        assert lines[0] == '[at least 5 matching lines in at least 1 file, showing the first 5 lines]'
         assert lines[6] == '[... truncated at 5 matches]'
 
     async def test_search_at_cap_is_not_marked_truncated(self, fs_root: Path, ws: LocalWorkspaceBackend) -> None:

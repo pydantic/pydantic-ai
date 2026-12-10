@@ -243,7 +243,7 @@ class TestGrep:
         assert (
             await toolset(workspace, max_search_results=2).grep('os', workspace=LocalWorkspaceBackend(workspace))
         ).splitlines() == [
-            '[at least 2 matching lines in at least 2 files, showing the first 2]',
+            '[at least 2 matching lines in at least 2 files, showing the first 2 lines]',
             'notes.txt:2:os is a module',
             'src/app.py:1:import os',
             '[... truncated at 2 lines]',
