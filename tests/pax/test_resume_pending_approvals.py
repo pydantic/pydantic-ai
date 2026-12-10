@@ -627,7 +627,9 @@ async def test_cancelled_turn_start_dismisses_pending_without_looping(tmp_path: 
 
 
 async def test_pending_deferred_store_and_notice_edges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Cover resume notices, fail-closed `unanswered_deferred_results`, lock resilience, and lone surrogates."""
+    """Store-level edges no shell path reaches: a locked SQLite handle (`delete` must fail loud, `save`/`settle`
+    degrade), a missing or table-less `sessions.db`, and a lone surrogate that only `_dump_json`'s escaped-ASCII
+    fallback survives all need a directly constructed `PendingDeferredStore`."""
     call_a = ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='a1')
     call_a2 = ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='a2')
     call_q = ToolCallPart(
@@ -651,7 +653,7 @@ async def test_pending_deferred_store_and_notice_edges(tmp_path: Path, monkeypat
 
     unanswered = unanswered_deferred_results(DeferredToolRequests(approvals=[call_a], calls=[call_q]))
     assert unanswered.approvals == {'a1': ToolDenied(UNANSWERED)}
-    assert isinstance(unanswered.calls['q1'], ToolFailed)
+    assert unanswered.calls == {'q1': ToolFailed('No one could be asked to answer this call here.')}
 
     # Missing database returns None and delete is a no-op.
     store = PendingDeferredStore(database=tmp_path / 'missing.db')
@@ -675,7 +677,9 @@ async def test_pending_deferred_store_and_notice_edges(tmp_path: Path, monkeypat
         messages=[ModelRequest(parts=[UserPromptPart('hi')])],
     )
     loaded = await store.get('surrogate')
-    assert loaded is not None and loaded.requests.approvals[0].tool_call_id == 's1'
+    assert loaded is not None
+    assert loaded.requests.approvals[0].tool_call_id == 's1'
+    assert loaded.requests.approvals[0].args == {'command': 'echo \ud800'}
 
     # Lock errors are skipped gracefully; non-lock OperationalErrors still propagate.
     lock_err = sqlite3.OperationalError('database is locked')
@@ -695,7 +699,7 @@ async def test_pending_deferred_store_and_notice_edges(tmp_path: Path, monkeypat
         # Deletes fail loud on locks (a surviving row could re-run an answered call); saves and settles degrade.
         with pytest.raises(sqlite3.OperationalError, match='database is locked'):
             await store.delete('x')
-        await store.settle('x')
+        assert await store.settle('x') is False
     with monkeypatch.context() as mp:
         mp.setattr(sqlite3, 'connect', raise_other)
         with pytest.raises(sqlite3.OperationalError, match='disk I/O'):
@@ -1025,6 +1029,45 @@ async def test_cancelled_resume_before_deferred_event_keeps_pending_checkpoint(t
     assert asked == []
     assert ran == []
     assert f'Tool said: ran {COMMAND}' not in output.getvalue()
+
+
+async def test_locked_delete_at_deferred_results_blocks_executing_approved_call(tmp_path: Path) -> None:
+    """A lock error deleting the checkpoint at `DeferredToolResultsEvent` stops the approved call from running.
+
+    Core executes approved deferred calls right after that event, so the delete is fail-closed here:
+    the lock error propagates out of the event stream before any execution.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'lock_before', tmp_path / 'lock_after', _removing_agent(ran)
+    )
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        return PermissionDecision(approved=True)
+
+    resumed, _ = _shell(workspace, tmp_path / 'lock_after', _removing_agent(ran), plugins=(approval_handler(approve),))
+    await resumed.sessions.resume(conversation_id)
+    assert resumed.session.pending_deferred is not None
+    store = resumed.session.pending_deferred_store
+    assert store is not None
+    real_delete = store.delete
+    attempts = 0
+
+    async def locked_delete(target: str) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise sqlite3.OperationalError('database is locked')
+        await real_delete(target)
+
+    store.delete = locked_delete  # type: ignore[method-assign]
+    with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+        await resumed.session.prompt(None)
+    assert ran == []
+    await real_delete(conversation_id)
+    await resumed.close('exit')
 
 
 async def test_cancel_after_tool_executes_clears_checkpoint_via_deferred_results(tmp_path: Path) -> None:

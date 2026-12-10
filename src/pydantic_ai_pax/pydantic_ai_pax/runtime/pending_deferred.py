@@ -163,21 +163,23 @@ class PendingDeferredStore:
                 return
             conn.execute('DELETE FROM pending_deferred WHERE conversation_id = ?', (conversation_id,))
 
-    async def settle(self, conversation_id: str) -> None:
-        """Mark the pending pause `cancelled` after a user cancel, so restart never re-asks it."""
-        await run_sync(self._settle, conversation_id)
+    async def settle(self, conversation_id: str) -> bool:
+        """Mark the pending pause `cancelled` after a user cancel; `False` when a lock kept it pending."""
+        return await run_sync(self._settle, conversation_id)
 
-    def _settle(self, conversation_id: str) -> None:
+    def _settle(self, conversation_id: str) -> bool:
         # Like `_save`, a locked settle only degrades: the row stays re-askable rather than blocking the cancel.
         try:
             with self._connection(create=False) as conn:
                 if conn is None or not SessionsDb.has_table(conn, 'pending_deferred'):
-                    return
+                    return True
                 self._ensure_state(conn)
                 conn.execute(
                     "UPDATE pending_deferred SET state = 'cancelled' WHERE conversation_id = ?", (conversation_id,)
                 )
+            return True
         except sqlite3.OperationalError as exc:
             if not is_lock_error(exc):
                 raise
             logging.getLogger(__name__).info('Skipped settling cancelled pending deferred requests: %s', exc)
+            return False
