@@ -2083,6 +2083,9 @@ input from you. Ctrl+C stops it. If the sandbox fails the command, or was delete
 never runs on this machine instead. `!!` needs this terminal, so in a sandbox Pax refuses it and saves
 nothing. The command, output, and status are saved for the next prompt as on this machine.
 
+With [bubblewrap](#bubblewrap-sandbox-bubblewrap) on, a `!` line runs the same way in the bubblewrap wrapper,
+in the folder the agent's commands run in and with their environment, which holds back LLM API keys.
+
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
 run in order with other queued input. `/help` lists the syntax.
 
@@ -4154,7 +4157,7 @@ its folder:
 - They still run as you: they can read every file you can, such as SSH keys and cloud credentials, and see
   and signal your other processes.
 - Files a command writes in the folder, such as Git hooks or a `Makefile`, run unwrapped when you run them later.
-- `!` lines are yours, and run without it.
+- `!` lines run in it too, as in a sandbox (see [In a sandbox](#in-a-sandbox)), with the agent's environment.
 
 Don't start Pax in your home directory, or a folder containing it, with bubblewrap on: files there, such as
 shell startup files, run later outside the wrapper. The
@@ -4163,7 +4166,7 @@ shell startup files, run later outside the wrapper. The
 It needs the `bwrap` command (the `bubblewrap` package) and user namespaces, which some containers turn off.
 `/sandbox bubblewrap` refuses on other systems and without `bwrap`. If `bwrap` goes missing later, or cannot
 start, each command fails and says why, rather than running unwrapped; on a system other than Linux, the turn
-fails. The setting is the `sandbox` plugin's `bubblewrap`, saved for every session on this machine; a Pax
+fails, and so does a `!` line. The setting is the `sandbox` plugin's `bubblewrap`, saved for every session on this machine; a Pax
 build that predates it ignores it.
 
 ### Computer use: `/computer-use`

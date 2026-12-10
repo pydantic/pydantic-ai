@@ -70,7 +70,8 @@ they agree in the same PR.
   `shell_line_workspace` from that history too, so `!` lines run where the runs do.
   To change how commands run in the session's own folder while keeping each
   conversation there, as `/sandbox bubblewrap` does, return a wrapper from
-  `local_wrapper` instead of supplying the workspace. It wraps the agent's own
+  `local_wrapper` instead of supplying the workspace, and wrap `!` lines alike in
+  `local_shell_line_workspace`. It wraps the agent's own
   `LocalWorkspace` in the folder Pax picked too, with that workspace's `id`,
   `env` and root (the agent's folder under `--agent`); the footer's
   `auto mode (no sandbox)` reads both (`runs_unwrapped`).
