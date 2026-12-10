@@ -204,22 +204,23 @@ async def test_persistent_shell_lists_a_job_until_it_exits(
 async def test_a_foreground_command_that_exits_during_the_last_wait_is_settled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    status = Job.status
+    read_status = Job.read_status
     polls: list[bool] = []
 
-    async def exits_during_the_first_sleep(job: Job) -> tuple[bool, int | None]:
-        # The first poll reports the job running, but it has exited by the end of the sleep that follows.
+    async def exits_during_the_first_sleep(job: Job) -> tuple[str | None, int | None]:
+        # The first read reports the job running, but it has exited by the end of the sleep that follows.
         if not polls:
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 # real-wait: a real subprocess exits without setting an event
-                while (await status(job))[0]:
+                while (await read_status(job))[1] is None:
                     await anyio.sleep(0.01)
             polls.append(True)
-            return True, None
-        polls.append((polled := await status(job))[0])
+            return None, None
+        polled = await read_status(job)
+        polls.append(polled[1] is None)
         return polled
 
-    monkeypatch.setattr(Job, 'status', exits_during_the_first_sleep)
+    monkeypatch.setattr(Job, 'read_status', exits_during_the_first_sleep)
     seen = Seen()
     agent = Agent(
         scripted_model([('shell', {'command': 'true', 'timeout': 0.01})]),
@@ -227,7 +228,7 @@ async def test_a_foreground_command_that_exits_during_the_last_wait_is_settled(
         capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell']), seen],
     )
     await agent.run('go')
-    # The wait's one poll and the finished event's status read: settling adds no poll of its own.
+    # The wait's one poll and the result's status read: settling adds no read of its own.
     assert polls == [True, False]
     assert seen.events == [('started', 'shell_job', 'detach'), ('settled', 'shell_job', 'detach')]
 

@@ -24,14 +24,14 @@ from pydantic_core import to_json
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks, ValidatedToolArgs
 from pydantic_ai.exceptions import SkipToolExecution
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import ToolCallPart, ToolReturn
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_pax.config.hooks import PROJECT_HOOKS, HookCommand, HookEvent, HooksSettings, project_program
 from pydantic_ai_pax.config.project_settings import load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, file_sha256
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime import agent_instrumentation
-from pydantic_ai_pax.runtime.processes import kill_process_tree
+from pydantic_ai_pax.runtime.processes import kill_process_tree, program_executable
 
 BLOCK = 2
 """The exit code with which a `before_tool` command stops the call; the model gets its stderr as the result."""
@@ -66,6 +66,8 @@ def fill(part: str, args: Mapping[str, object]) -> str:
 
 def summary(result: object) -> str:
     """A tool result as text, cut to `RESULT_CHARS`."""
+    if isinstance(result, ToolReturn):
+        result = result.return_value
     return _cut(result if isinstance(result, str) else to_json(result, fallback=str).decode(), RESULT_CHARS)
 
 
@@ -105,8 +107,10 @@ async def _run(command: str | list[str], *, cwd: Path, stdin: IO[bytes], stderr:
             command, cwd=cwd, start_new_session=True, stdin=stdin, stdout=DEVNULL, stderr=stderr
         )
     else:
+        program, *args = command
+        executable = await anyio.to_thread.run_sync(program_executable, program)
         spawning = asyncio.create_subprocess_exec(
-            *command, cwd=cwd, start_new_session=True, stdin=stdin, stdout=DEVNULL, stderr=stderr
+            executable, *args, cwd=cwd, start_new_session=True, stdin=stdin, stdout=DEVNULL, stderr=stderr
         )
     spawn = asyncio.ensure_future(spawning)
     try:

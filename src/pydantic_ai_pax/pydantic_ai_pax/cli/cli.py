@@ -9,6 +9,7 @@ import re
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
@@ -19,6 +20,7 @@ from pydantic_ai_pax.ui.stderr_relay import relay_stderr
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
 
+    from pydantic_ai.agent import AbstractAgent
     from pydantic_ai_pax.cli.self_update import Relaunch, WebHandoff
     from pydantic_ai_pax.config import Settings, UpdateChannel
     from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -145,9 +147,9 @@ def run(*, splash: Splash | None = None) -> None:
         '--agent',
         metavar='MODULE:ATTR|FILE',
         help=(
-            'Chat with an existing Pydantic AI Agent instance, e.g. pydantic_ai.main:my_cool_agent, or with a YAML '
-            'or JSON agent spec file such as agent.yml; '
-            'loads no plugins unless -x names them (with --web, also web), '
+            'Chat with an existing Pydantic AI Agent instance, e.g. pydantic_ai.main:my_cool_agent, with the '
+            'agent and deps a zero-argument function returns as (agent, deps), or with a YAML or JSON agent spec '
+            'file such as agent.yml; loads no plugins unless -x names them (with --web, also web), '
             "and keeps the agent's model unless -m is given"
         ),
     )
@@ -262,8 +264,18 @@ def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> froze
 
 
 def _agent_folder(args: argparse.Namespace) -> Path | None:
-    """Where `--agent` is imported: a `LocalWorkspace('.')` it builds stays there when `--worktree` or `--resume` moves Pax."""
+    """Where `--agent` is imported: a `LocalWorkspace('.')` it builds stays there when `--resume` moves Pax."""
     return None if args.agent is None else Path.cwd().resolve()
+
+
+def _import_agent(args: argparse.Namespace) -> 'tuple[AbstractAgent[object, object] | None, object, str | None]':
+    """The `--agent` agent, its deps and its spec file's model name."""
+    if args.agent is None:
+        return None, None, None
+    from pydantic_ai_pax.cli.agent_import import import_agent
+
+    imported = import_agent(args.agent)
+    return imported.agent, imported.deps, imported.spec_model
 
 
 def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: Splash | None) -> None:
@@ -271,9 +283,9 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
     try:
         with _frozen_imports(enabled=splash is not None):
             from pydantic_ai.usage import UsageLimits
-            from pydantic_ai_pax.app import DEFAULT_PLUGINS, STOCK_PLUGINS, chat, create_stock_agent as create_agent
-            from pydantic_ai_pax.cli.agent_import import import_agent
+            from pydantic_ai_pax.app import chat, create_stock_agent as create_agent
             from pydantic_ai_pax.cli.self_update import Relaunch, hold_environment
+            from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
             from pydantic_ai_pax.config.project_settings import load_project_settings
             from pydantic_ai_pax.config.settings_store import SettingsStore
             from pydantic_ai_pax.runtime.worktrees import offer_worktree_cleanup
@@ -303,9 +315,9 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
             )
             raise SystemExit(asyncio.run(_update(settings.update_channel)))
         agent_folder = _agent_folder(args)
-        agent, spec_model = import_agent(args.agent) if args.agent is not None else (None, None)
         # Where the shell that runs the resume command is, also after `/update` restarted Pax elsewhere.
         launch_folder = os.environ.pop(_RELAUNCH_LAUNCH_FOLDER, str(Path.cwd().resolve()))
+        agent, deps, spec_model = _import_agent(args)
         worktree = _enter_launch_directory(args, store=store, moved_to=moved_to)
         project = load_project_settings(Path.cwd(), store=store)
         _continue_session(args, store)
@@ -334,6 +346,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                         resume=args.resume,
                         resume_from=args.resume_from,
                         agent=agent,
+                        deps=deps,
                         session_id=args.session_id,
                         fork_session=args.fork_session,
                         only_plugins=only_plugins,
@@ -354,6 +367,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                     project=project,
                     console=Console(force_terminal=False, highlight=False),
                     agent=agent,
+                    deps=deps,
                     resume=args.resume,
                     resume_from=args.resume_from,
                     session_id=args.session_id,
@@ -372,29 +386,28 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
             # Before the session, so commits made during it count as changes on exit.
             launched = worktree or _launched_worktree(relaunched=relaunched)
             try:
-                asyncio.run(
-                    chat(
-                        create_agent() if agent is None else agent,
-                        deps=None,
-                        usage_limits=UsageLimits(request_limit=settings.request_limit),
-                        settings=settings,
-                        store=store,
-                        builtin_plugins=DEFAULT_PLUGINS if args.agent else STOCK_PLUGINS,
-                        project=project,
-                        resume=args.resume,
-                        resume_from=args.resume_from,
-                        load_plugins=agent is None or only_plugins is not None,
-                        session_id=args.session_id,
-                        fork_session=args.fork_session,
-                        worktree=worktree,
-                        web=served,
-                        settings_for=settings_for,
-                        only_plugins=only_plugins,
-                        launch_plugins=args.plugin,
-                        agent_folder=agent_folder,
-                        on_resumable_exit=lambda session_id, folder: resumable.append((session_id, folder)),
-                    )
+                launch = partial(
+                    chat,
+                    usage_limits=UsageLimits(request_limit=settings.request_limit),
+                    settings=settings,
+                    store=store,
+                    builtin_plugins=DEFAULT_PLUGINS if args.agent else STOCK_PLUGINS,
+                    project=project,
+                    resume=args.resume,
+                    resume_from=args.resume_from,
+                    load_plugins=agent is None or only_plugins is not None,
+                    session_id=args.session_id,
+                    fork_session=args.fork_session,
+                    worktree=worktree,
+                    web=served,
+                    settings_for=settings_for,
+                    only_plugins=only_plugins,
+                    launch_plugins=args.plugin,
+                    agent_folder=agent_folder,
+                    on_resumable_exit=lambda session_id, folder: resumable.append((session_id, folder)),
                 )
+                # Two calls, so each agent is typed with the deps it gets: the stock agent takes none.
+                asyncio.run(launch(create_agent(), deps=None) if agent is None else launch(agent, deps=deps))
                 offer_worktree_cleanup(
                     worktree=launched, read_remove_commands=store.worktree_remove_commands, store=store
                 )
@@ -1085,6 +1098,9 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         parser.error(
             '--worktree cannot be combined with --resume or --continue; resume from an existing worktree directory'
         )
+    if args.worktree is not None and args.agent is not None:
+        # The agent's `LocalWorkspace('.')` stays where Pax was launched, out of the worktree.
+        parser.error('--worktree cannot be combined with --agent; start Pax inside the worktree instead')
     _validate_web_args(args, parser)
     _validate_prompt_args(args, parser)
 

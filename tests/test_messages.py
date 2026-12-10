@@ -4,6 +4,7 @@ import inspect
 import json
 import mimetypes
 import os
+import pickle
 import re
 import subprocess
 import sys
@@ -90,12 +91,14 @@ from pydantic_ai.messages import (
     BaseToolReturnPart,
     CachePoint,
     CapabilityLoadDeltaPart,
+    CompactionKind,
     CompactionPart,
     FileUrl,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     RealtimeSessionErrorEvent,
     ToolReturnContent,
+    _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
     _file_digest,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
     narrow_message_parts,
@@ -4299,7 +4302,13 @@ def test_tool_availability_delta_otel_message_uses_system_role():
         [
             {
                 'role': 'system',
-                'parts': [{'type': 'text', 'content': 'Tool availability changed: +new_tool'}],
+                'parts': [
+                    {
+                        'type': 'text',
+                        'content': 'Tool availability changed: +new_tool',
+                        'kind': 'tool-availability-delta',
+                    }
+                ],
             }
         ]
     )
@@ -4312,7 +4321,18 @@ def test_capability_load_delta_otel_message_names_the_capability():
     ]
 
     assert InstrumentationSettings().messages_to_otel_messages(messages) == snapshot(
-        [{'role': 'system', 'parts': [{'type': 'text', 'content': 'Loaded capabilities changed: +refunds'}]}]
+        [
+            {
+                'role': 'system',
+                'parts': [
+                    {
+                        'type': 'text',
+                        'content': 'Loaded capabilities changed: +refunds',
+                        'kind': 'capability-load-delta',
+                    }
+                ],
+            }
+        ]
     )
 
 
@@ -4346,6 +4366,164 @@ def test_post_compaction_window_returns_history_unchanged_without_compaction():
 
     assert window == messages
     assert window is not messages
+
+
+def test_compaction_part_loads_a_legacy_encrypted_payload_into_its_field():
+    """Unit test: a history stored with the payload in `provider_details` loads into `encrypted_content`, keeping
+    the rest; local deserialization, no request is involved.
+    """
+    stored = [
+        {
+            'kind': 'response',
+            'parts': [
+                {
+                    'part_kind': 'compaction',
+                    'content': None,
+                    'id': 'cmp_1',
+                    'provider_name': 'openai',
+                    'provider_details': {
+                        'id': 'cmp_1',
+                        'type': 'compaction',
+                        'encrypted_content': 'encrypted',
+                        'pydantic_ai_standing_prompt_planted': True,
+                    },
+                }
+            ],
+            'provider_name': 'openai',
+        }
+    ]
+
+    messages = ModelMessagesTypeAdapter.validate_json(json.dumps(stored))
+
+    response = messages[0]
+    assert isinstance(response, ModelResponse)
+    assert response.parts == snapshot(
+        [
+            CompactionPart(
+                id='cmp_1',
+                encrypted_content='encrypted',
+                kind='opaque',
+                provider_name='openai',
+                provider_details={
+                    'id': 'cmp_1',
+                    'type': 'compaction',
+                    'encrypted_content': 'encrypted',
+                    'pydantic_ai_standing_prompt_planted': True,
+                },
+            )
+        ]
+    )
+    dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
+    assert dumped[0]['parts'][0] == snapshot(
+        {
+            'content': None,
+            'id': 'cmp_1',
+            'encrypted_content': 'encrypted',
+            'kind': 'opaque',
+            'provider_name': 'openai',
+            'provider_details': {
+                'id': 'cmp_1',
+                'type': 'compaction',
+                'encrypted_content': 'encrypted',
+                'pydantic_ai_standing_prompt_planted': True,
+            },
+            'metadata': None,
+            'part_kind': 'compaction',
+        }
+    )
+    assert ModelMessagesTypeAdapter.validate_python(dumped) == messages
+
+
+def test_compaction_part_encrypted_content_field_wins_over_the_legacy_key():
+    """Unit test: the field is authoritative and the deprecated `provider_details` copy follows it, whichever way
+    it was set; part construction only, no request is involved.
+    """
+    legacy = CompactionPart(None, provider_name='openai', provider_details={'encrypted_content': 'old', 'k': 1})
+    assert (legacy.encrypted_content, legacy.kind) == ('old', 'opaque')
+
+    both = CompactionPart(
+        None, encrypted_content='new', provider_name='openai', provider_details={'encrypted_content': 'old', 'k': 1}
+    )
+    assert both.encrypted_content == 'new'
+    assert both.provider_details == {'encrypted_content': 'new', 'k': 1}
+
+    field_only = CompactionPart('summary', encrypted_content='blob', provider_name='anthropic')
+    assert field_only.provider_details == {'encrypted_content': 'blob'}
+    assert field_only.kind == 'summary'
+    assert replace(field_only, encrypted_content='other').provider_details == {'encrypted_content': 'other'}
+
+
+@pytest.mark.parametrize(
+    ('content', 'kind'),
+    [pytest.param(None, 'opaque', id='openai-opaque'), pytest.param('summary', 'summary', id='anthropic-summary')],
+)
+def test_compaction_part_pickled_before_encrypted_content_existed_loads_into_the_field(
+    content: str | None, kind: CompactionKind
+):
+    """Unit test: a part pickled with the payload only in `provider_details`, as DBOS and Prefect record it,
+    migrates on load; unpickling only, no request is involved.
+    """
+    old = CompactionPart.__new__(CompactionPart)
+    old.__dict__.update(
+        content=content,
+        id='cmp_1',
+        provider_name='openai',
+        provider_details={'encrypted_content': 'blob'},
+        metadata=None,
+        part_kind='compaction',
+    )
+
+    loaded = pickle.loads(pickle.dumps(old))
+
+    assert (loaded.encrypted_content, loaded.kind) == ('blob', kind)
+    response = ModelResponse(parts=[loaded], provider_name='openai')
+    assert _compaction_part_is_wire_boundary(response, loaded, lambda _response, _part: True)
+    assert pickle.loads(pickle.dumps(loaded)) == loaded
+
+
+def test_compaction_part_replace_clears_the_payload_only_with_its_mirror():
+    """Unit test: `replace(encrypted_content=None)` alone reads the payload back from the deprecated mirror and
+    `kind` stays; part construction only, no request is involved.
+    """
+    opaque = CompactionPart(None, encrypted_content='blob', provider_name='openai', provider_details={'k': 1})
+
+    assert replace(opaque, encrypted_content=None).encrypted_content == 'blob'
+    cleared = replace(opaque, encrypted_content=None, provider_details={'k': 1})
+    assert (cleared.encrypted_content, cleared.provider_details) == (None, {'k': 1})
+
+    # `'opaque'` is never derived back to `'summary'`: a part given a summary says so itself.
+    assert replace(opaque, content='summary').kind == 'opaque'
+    assert replace(opaque, content='summary', kind='summary').kind == 'summary'
+
+
+@pytest.mark.parametrize(
+    'part,kind',
+    [
+        pytest.param(CompactionPart('summary'), 'summary', id='summary'),
+        pytest.param(CompactionPart(None, encrypted_content='blob', provider_name='openai'), 'opaque', id='opaque'),
+        pytest.param(
+            CompactionPart('summary', encrypted_content='blob', provider_name='anthropic'), 'summary', id='both'
+        ),
+        pytest.param(CompactionPart(None, provider_name='anthropic'), 'summary', id='failed-summary'),
+        pytest.param(CompactionPart(None, kind='truncation'), 'truncation', id='truncation'),
+        pytest.param(CompactionPart('note', kind='truncation'), 'truncation', id='truncation-note'),
+    ],
+)
+def test_compaction_part_kind(part: CompactionPart, kind: CompactionKind):
+    """Unit test: without an explicit `kind`, a part is `'opaque'` when it only has encrypted content and a
+    truncation is explicit; part construction only, no request is involved.
+    """
+    assert part.kind == kind
+    messages: list[ModelMessage] = [ModelResponse(parts=[part])]
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
+
+
+def test_request_side_truncation_round_trips():
+    """Unit test: a request-side truncation part survives serialization; no request is involved."""
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart('3 messages were left out.', kind='truncation')])
+    ]
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
 
 
 def test_post_compaction_window_slices_at_the_latest_compaction_part():
