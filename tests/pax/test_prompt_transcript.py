@@ -688,7 +688,6 @@ def test_expanded_markdown_row_caches_stay_within_line_budget() -> None:
         assert [Text.from_ansi(row).plain for row in rows] == [f'b{index}-line-{line}' for line in range(5)]
         assert flags == (False,) * 5
         assert _cached_rows(buffer) <= buffer.max_lines
-        assert _cached_rows(buffer) <= buffer.max_lines
 
     # Most recently used blocks hit cache without re-rendering; evicted older blocks re-render identically.
     calls_before = len(calls)
@@ -709,7 +708,6 @@ def test_expanded_markdown_row_caches_stay_within_line_budget() -> None:
     assert top == ['b0-line-0', 'b0-line-1', 'b0-line-2', 'b0-line-3', 'b0-line-4']
     assert view.joins() == (False,) * 6
     assert _cached_rows(buffer) <= buffer.max_lines
-    assert _cached_rows(buffer) <= buffer.max_lines
 
 
 def test_frame_only_caches_blocks_needed_for_painted_height() -> None:
@@ -726,7 +724,6 @@ def test_frame_only_caches_blocks_needed_for_painted_height() -> None:
 
     # height=1 only needs the trailing pending line; no Markdown block should render or cache rows.
     assert plain(buffer, width=40, height=1) == ['']
-    assert calls == []
     assert calls == []
 
     # height=3 only needs a tail slice of the last block plus the trailing pending line.
@@ -785,6 +782,7 @@ def test_row_cache_drops_expandable_blocks_when_details_toggle_off() -> None:
 
     assert buffer.toggle_details() is False
     # The non-expandable block keeps its cache; the expandable one renders again and equally.
+    assert _cached_rows(buffer) == 1
     assert [Text.from_ansi(row).plain for row in buffer.rows(1, width=40)] == ['note']
     seen = len(calls)
     assert [Text.from_ansi(row).plain for row in buffer.rows(0, width=40)] == ['s']
