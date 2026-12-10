@@ -621,10 +621,10 @@ Gotchas:
 - A run that executes tools sequentially (AWS Lambda in every durable run, Absurd and pgtask by default,
   DBOS with a workspace attached and no child-workflow toolsets) runs background tools in the foreground,
   gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.
-- DBOS runs refuse `ctx.in_flight` until #14500, so background tools run in the foreground there with the same
-  warning and no instructions.
   With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
   no warning.
+- DBOS runs refuse `ctx.in_flight` until https://github.com/pydantic/pydantic-ai/issues/14500, so background tools
+  run in the foreground there with the same warning and no instructions.
 - Inside an Absurd or pgtask task with `parallel_execution_mode='parallel_ordered_events'`, a run raises `UserError`
   as soon as it prepares a tool that would run in the background (usually before the first model request, later if
   the tool appears mid-run): suspending ends the run, which would cancel background tasks and lose their results.
