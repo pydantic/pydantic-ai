@@ -15,7 +15,7 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.macroscope import Macroscope
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin
-from pydantic_ai_pax.runtime.permissions import BrowserGuard, host_permission_mode
+from pydantic_ai_pax.runtime.permissions import ToolHoldGuard, host_permission_mode
 
 DESCRIPTION = (
     'Run a local Macroscope code review (`run_macroscope_review`) on the current branch; '
@@ -31,10 +31,6 @@ REVIEW_PROMPT = (
 """Prompt submitted by `/review`."""
 
 
-async def _always_available() -> None:
-    """No load-time check: a missing or unsigned-in CLI surfaces at tool time."""
-
-
 class MacroscopePlugin(Plugin[NoSettings, DepsT]):
     """Harness `Macroscope`, deferred until loaded, with a `/review` command."""
 
@@ -44,10 +40,10 @@ class MacroscopePlugin(Plugin[NoSettings, DepsT]):
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (
             Macroscope[DepsT](defer_loading=True, description=DESCRIPTION),
-            BrowserGuard[DepsT](
+            ToolHoldGuard[DepsT](
                 capability_id='macroscope',
                 permission_mode=self._permission_mode,
-                check_available=_always_available,
+                reason='Uploads the current branch diff to Macroscope for review.',
             ),
         )
 

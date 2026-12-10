@@ -127,11 +127,7 @@ async def test_disabled_by_default_it_adds_nothing_and_no_review_command(tmp_pat
         await plugins.close('exit')
 
 
-async def test_enabling_exposes_deferred_macroscope_and_review_command(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    if sys.platform != 'win32':  # pragma: no branch
-        monkeypatch.setenv('PATH', _path_without_macroscope(tmp_path / 'empty_bin'))
+async def test_enabling_exposes_deferred_macroscope_and_review_command(tmp_path: Path) -> None:
     plugins, commands = _loader(tmp_path)
     try:
         await plugins.load_all()
@@ -372,6 +368,7 @@ async def test_approval_handler_prompts_for_review_in_auto(tmp_path: Path) -> No
     assert result.output == 'done'
     assert len(seen) == 1
     assert 'run_macroscope_review' in seen[0].subject
+    assert seen[0].reason == 'Uploads the current branch diff to Macroscope for review.'
     assert Path(f'{script}.args').exists()
 
 
