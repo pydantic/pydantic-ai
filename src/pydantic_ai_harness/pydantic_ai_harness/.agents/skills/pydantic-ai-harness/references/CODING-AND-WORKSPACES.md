@@ -356,14 +356,18 @@ model reads with file tools; short values are masked everywhere).
   Clean up with `stop_command` or your own code. They need `mv` and `base64` in the workspace, and
   `setsid` for process-group stops.
 - `persist_cwd` does not apply to `shell`. A read-only workspace gets no Shell tools.
-- Host observation (`pydantic_ai_harness.shell`): wrap a run in `observe_shell_jobs(observer)` to watch detached jobs launched by `start_command` or `shell` (background or foreground timeout).
+- Host background-job watching (`pydantic_ai_harness.shell`): `Shell` emits `CommandBackgroundedEvent` (with an in-process `BackgroundShellJob` handle) and `CommandCollectedEvent`. Attach `ShellJobWatcher` (opened around session turns) and `ShellJobReports(watcher, conversation_id=...)` to deliver `ShellJobFinishedPart` notices and wake an idle host.
 
 | Export (`pydantic_ai_harness.shell`) | Role |
 | --- | --- |
-| `observe_shell_jobs` | Context manager binding a `ShellJobObserver` for the current execution context. |
-| `ShellJobObserver` | Protocol with `on_job_started(job)` and `on_job_collected(job_id, *, conversation_id)`. |
-| `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `tool_name`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`). |
+| `CommandBackgroundedEvent` | Stream event emitted when `shell` or `start_command` leaves a job running (carries in-process `job`). |
+| `CommandCollectedEvent` | Stream event emitted when `check_command` collects a finished job or `stop_command` stops one. |
+| `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `tool_name`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, `is_alive()`). |
+| `ShellJobWatcher` | Host-owned watcher polling `status()` and throttled `is_alive()`, queuing notices per conversation and calling `wake()`. |
+| `ShellJobReports` | Capability observing shell job events, stating cache-safe notification guidance, and enqueueing `ShellJobFinishedPart` notices. |
+| `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) naming the finished job and where to read its output. |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming the launching tool. |
+| `LIVENESS_CHECK_INTERVAL` | Default seconds (30.0) between `is_alive()` checks while `status.json` still reports running. |
 
 ## AnnounceWorkingDirectory
 

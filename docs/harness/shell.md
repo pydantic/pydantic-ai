@@ -319,18 +319,22 @@ file: there is no tool to write to a running command's input.
 
 Background commands and the `shell` tool keep their status and output in files, which needs `mv` and `base64` on the workspace's `PATH`. Without them the call fails at once and names the missing tool.
 
-### Observing background jobs from a host
+### Watching background jobs from a host
 
-`Shell` does not wake an agent on its own when a background command exits. A host (such as a CLI or session runner) can observe jobs launched by `start_command` or `shell` (in background mode or after a foreground timeout) by wrapping the run in `observe_shell_jobs()` from `pydantic_ai_harness.shell`:
+`Shell` does not wake an agent on its own when a background command exits. Instead, `Shell` emits `CommandBackgroundedEvent` (carrying an in-process `BackgroundShellJob` handle, excluded from serialization) whenever `start_command` or `shell` (in background mode or after a foreground timeout) leaves a job running, and `CommandCollectedEvent` when `check_command` collects a finished job or `stop_command` stops one.
+
+A host (such as a CLI or session runner) can attach `ShellJobWatcher` and `ShellJobReports` from `pydantic_ai_harness.shell` (`ShellJobReports` is also exported from `pydantic_ai_harness`):
 
 | Export | Role |
 |---|---|
-| `observe_shell_jobs` | Context manager binding a `ShellJobObserver` for the current execution context. |
-| `ShellJobObserver` | Protocol with `on_job_started(job)` and `on_job_collected(job_id, *, conversation_id)` callbacks. |
-| `BackgroundShellJob` | Protocol for an observed job (`job_id`, `command`, `pid`, `tool_name`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, and `status()`). |
+| `CommandBackgroundedEvent` | Stream event emitted when `shell` or `start_command` leaves a job running (`job_id`, `command`, `pid`, `launch_tool`, `output_path`, `status_path`, and in-process `job`). |
+| `CommandCollectedEvent` | Stream event emitted when `check_command` collects a finished job or `stop_command` stops one (`job_id`). |
+| `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `tool_name`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, and `is_alive()`). |
+| `ShellJobWatcher` | Host-owned watcher polling `status()` (with throttled `is_alive()` checks via `liveness_check_interval`), queuing notices per conversation, and calling an injected `wake()` when idle. |
+| `ShellJobReports` | Capability that observes `CommandBackgroundedEvent`/`CommandCollectedEvent`, states automatic notification guidance via an append-only instruction block while active, settles finished `shell` jobs when later tool calls complete, and delivers `ShellJobFinishedPart` notices via `ctx.enqueue()`. |
+| `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) telling the model a job exited so it reads output through its normal tools (`check_command` or reading the log), keeping all `after_tool_execute` hooks and guardrails in the path. |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming which tool launched the job. |
-
-`on_job_collected` fires when `check_command` collects a finished job or `stop_command` stops one, so a host does not notify the model about a job it already handled. Hosts that wake a session on completion should tell the model which job finished so it reads the output through its normal tools (`check_command` or reading the log), keeping all `after_tool_execute` hooks and guardrails in the path.
+| `LIVENESS_CHECK_INTERVAL` | Default seconds (30.0) between `is_alive()` checks while a watched job's `status.json` still reports running. |
 
 ## Persistent commands
 
@@ -363,7 +367,7 @@ polls the status file.
 The command outlives the agent run and the event loop, so a server the model
 starts keeps serving for as long as the workspace does. `Shell` does not wake the agent
 when the command finishes on its own; the model polls, uses `run_command` with
-`BackgroundTools`, or relies on a host using `observe_shell_jobs` (all above). Cancelling a foreground call kills the command. Logs
+`BackgroundTools`, or relies on a host using `ShellJobWatcher` and `ShellJobReports` (all above). Cancelling a foreground call kills the command. Logs
 that were handed back are never deleted: clean them up yourself, and keep
 verbose commands' output bounded.
 
@@ -381,6 +385,8 @@ show output as it arrives without parsing the tool result:
 | `CommandStartedEvent` | stream | `command`, `pid` |
 | `CommandOutputEvent` | stream | `text`: a chunk of the combined log, decoded incrementally |
 | `CommandFinishedEvent` | stream | `pid`, `output_path`, `status_path`, `exit_code`, `truncated`, `line_count` |
+| `CommandBackgroundedEvent` | stream | `job_id`, `command`, `pid`, `launch_tool`, `output_path`, `status_path` (plus in-process `job` handle) |
+| `CommandCollectedEvent` | stream | `job_id` |
 
 Output events are emitted only while a foreground call waits, and cover the
 start of the log; a background call emits only the started and finished events.

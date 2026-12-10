@@ -4,9 +4,9 @@ A command runs as a detached job inside the run's workspace (see `_jobs.py`): a 
 its own session appends the command's combined stdout and stderr to an output log and publishes
 the exit status as JSON. The tool call returns the PID and the log and status paths, which name
 files inside the same workspace the model's other tools act on; the process is not tied to the
-run or the event loop. `Shell` does not push completion notifications to the model on its own;
-a host can observe launched jobs via `observe_shell_jobs()` to wake a session when a command exits,
-while the agent inspects the status and output files itself.
+the run or the event loop. `Shell` does not push completion notifications to the model on its own;
+a host can watch `CommandBackgroundedEvent` (or use `ShellJobWatcher` with `ShellJobReports`) to wake
+a session when a command exits, while the agent inspects the status and output files itself.
 """
 
 from __future__ import annotations
@@ -23,7 +23,13 @@ from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._events import event_ctx
-from pydantic_ai_harness.shell._events import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
+from pydantic_ai_harness.shell._events import (
+    CommandBackgroundedEvent,
+    CommandFinishedEvent,
+    CommandOutputEvent,
+    CommandStartedEvent,
+    make_background_shell_job,
+)
 from pydantic_ai_harness.shell._jobs import (
     CONTROL_TIMEOUT,
     EXIT_CODE_METADATA_KEY,
@@ -214,7 +220,6 @@ async def run_persistent_command(
     log_limit: int | None = None,
     secrets: Sequence[bytes] = (),
     redact: Callable[[str], str] = str,
-    on_background: Callable[[Job], None] | None = None,
 ) -> ToolReturn[str]:
     """Start `command` as a detached job and return its PID, output log, and status file.
 
@@ -260,8 +265,31 @@ async def run_persistent_command(
         if not unit_abandoned(ctx):
             await _stop_failed_call(job, error)
         raise
-    if on_background is not None and (mode == 'background' or exit_code is None):
-        on_background(job)
+    if output.ctx is not None and (mode == 'background' or exit_code is None):
+        job_name = job.workspace.paths.basename(job.directory)
+        await output.ctx.emit(
+            CommandBackgroundedEvent(
+                tool_call_id=ctx.tool_call_id,
+                job_id=job_name,
+                command=command,
+                pid=job.pid,
+                launch_tool='shell',
+                output_path=job.output_path,
+                status_path=job.status_path,
+                job=make_background_shell_job(
+                    job_id=job_name,
+                    command=command,
+                    pid=job.pid,
+                    tool_name='shell',
+                    tool_call_id=ctx.tool_call_id,
+                    conversation_id=ctx.conversation_id,
+                    output_path=job.output_path,
+                    status_path=job.status_path,
+                    status=job.status,
+                    is_alive=job.is_alive,
+                ),
+            )
+        )
     return ToolReturn(result, metadata={EXIT_CODE_METADATA_KEY: exit_code})
 
 

@@ -61,7 +61,7 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS, observe_shell_jobs
+from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS, ShellJobReports, ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -96,7 +96,6 @@ from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
-from pydantic_ai_pax.runtime.shell_jobs import ShellJobReports, ShellJobWatcher
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
 from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
@@ -2091,13 +2090,6 @@ class Session(Generic[DepsT, OutputT]):
                 capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace
 
-    def _shell_job_scope(self, capabilities: Sequence[AgentCapability[DepsT]]) -> AbstractContextManager[None]:
-        """Bind the background shell job observer only when this run also carries `ShellJobReports`."""
-        if self.shell_jobs is None:
-            return nullcontext()
-        observer = self.shell_jobs.observer if any(isinstance(cap, ShellJobReports) for cap in capabilities) else None
-        return observe_shell_jobs(observer)
-
     async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:
         """Execute the complete native agent loop, including tool calls."""
         if self._running:
@@ -2131,24 +2123,23 @@ class Session(Generic[DepsT, OutputT]):
                         await self._publish()
                         models = await self._models()
                         run_model, capabilities, workspace = await self._bind_prompt(text, previous, models)
-                        with self._shell_job_scope(capabilities):
-                            result = await self.agent.run(
-                                content,
-                                deps=self.deps,
-                                model=run_model,
-                                model_settings=self._run_settings(models),
-                                # Run-level, not a capability: composing one more would split a plugin group that
-                                # supplies the workspace into its members. A rebuilt stock agent has them bound already.
-                                instructions=self._user_instructions if self.agent is self._base_agent else None,
-                                retries={'tools': self.tool_retries} if self.tool_retries is not None else None,
-                                message_history=previous,
-                                conversation_id=self.summary.id,
-                                run_id=run_id,
-                                capabilities=capabilities,
-                                workspace=workspace,
-                                usage_limits=self.usage_limits,
-                                event_stream_handler=self._stream,
-                            )
+                        result = await self.agent.run(
+                            content,
+                            deps=self.deps,
+                            model=run_model,
+                            model_settings=self._run_settings(models),
+                            # Run-level, not a capability: composing one more would split a plugin group that
+                            # supplies the workspace into its members. A rebuilt stock agent has them bound already.
+                            instructions=self._user_instructions if self.agent is self._base_agent else None,
+                            retries={'tools': self.tool_retries} if self.tool_retries is not None else None,
+                            message_history=previous,
+                            conversation_id=self.summary.id,
+                            run_id=run_id,
+                            capabilities=capabilities,
+                            workspace=workspace,
+                            usage_limits=self.usage_limits,
+                            event_stream_handler=self._stream,
+                        )
                         self._accepting_steering = False
                         self._messages = result.all_messages()
                         await self._save_completed_turn()

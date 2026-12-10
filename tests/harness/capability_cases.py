@@ -137,6 +137,7 @@ from pydantic_ai_harness.plan_mode import (
 from pydantic_ai_harness.planning import SqlitePlanStore
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
+from pydantic_ai_harness.shell import ShellJobReports, ShellJobWatcher
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
@@ -1011,6 +1012,13 @@ CASES: dict[str, CapabilityCase] = {
     'DelegationReports': CapabilityCase(
         Anonymous('one per task owner and conversation; each delivers only its own reports, so several coexist'),
         build=lambda tmp_path: DelegationReports(DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'),
+    ),
+    'ShellJobReports': CapabilityCase(
+        Anonymous('one per watcher and conversation; each delivers only its own notices, so several coexist'),
+        build=lambda _: ShellJobReports(
+            ShellJobWatcher(conversation_id=lambda: 'c', can_wake=lambda: True, wake=lambda: True),
+            conversation_id='c',
+        ),
     ),
     'TaskLink': CapabilityCase(Anonymous('the abstract base of the links below; never attached itself')),
     'LocalTaskLink': CapabilityCase(

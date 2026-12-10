@@ -13,26 +13,26 @@ import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import timedelta
-from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
 
 import anyio
-from anyio import current_time
 
 from pydantic_ai import RunContext
+from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import ModelRetry, ToolFailed
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspaceTimeoutError
+from pydantic_ai_harness._events import event_ctx
 from pydantic_ai_harness._output import truncate_tail
 from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
-from pydantic_ai_harness.shell._background import (
-    ShellLaunchTool,
-    current_shell_job_observer,
+from pydantic_ai_harness.shell._events import (
+    CommandBackgroundedEvent,
+    CommandCollectedEvent,
     make_background_shell_job,
 )
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans
@@ -135,14 +135,6 @@ _WINDOWS_JOB_HINT = (
     'stop command the result names. Commands run in PowerShell, not `sh`.'
 )
 """`_POSIX_JOB_HINT` for a `'windows'` workspace."""
-
-_NO_NOTIFICATION_HINT = 'No notification arrives when a background job finishes.'
-"""Ending sentence of the `shell` description when no host observer is bound."""
-
-_OBSERVED_NOTIFICATION_HINT = (
-    'You are notified automatically when a background job finishes; do not poll in a loop waiting for it.'
-)
-"""`_NO_NOTIFICATION_HINT` replacement when `observe_shell_jobs()` binds a host observer."""
 
 
 class ShellToolset(FunctionToolset[AgentDepsT]):
@@ -284,14 +276,13 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         if ctx.workspace.platform == 'windows':
             # `run_command` and `persist_cwd` wrap a command in `sh` (`cd ... || exit`, the saved-directory script).
             tools.pop('run_command', None)
-        if (shell := tools.get(PERSISTENT_TOOL_NAME)) is not None and shell.tool_def.description is not None:
-            description = shell.tool_def.description
-            if ctx.workspace.platform == 'windows':
-                description = description.replace(_POSIX_JOB_HINT, _WINDOWS_JOB_HINT)
-            if current_shell_job_observer() is not None:
-                description = description.replace(_NO_NOTIFICATION_HINT, _OBSERVED_NOTIFICATION_HINT)
-            if description != shell.tool_def.description:
-                tools[PERSISTENT_TOOL_NAME] = replace(shell, tool_def=replace(shell.tool_def, description=description))
+        if (
+            ctx.workspace.platform == 'windows'
+            and (shell := tools.get(PERSISTENT_TOOL_NAME)) is not None
+            and shell.tool_def.description is not None
+        ):
+            description = shell.tool_def.description.replace(_POSIX_JOB_HINT, _WINDOWS_JOB_HINT)
+            tools[PERSISTENT_TOOL_NAME] = replace(shell, tool_def=replace(shell.tool_def, description=description))
         return tools
 
     async def call_tool(
@@ -607,11 +598,6 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             timeout: Seconds to wait in foreground mode (default: the configured timeout).
         """
         self._check_command(command)
-        on_background = (
-            partial(self._notify_started, ctx=ctx, command=command, tool_name='shell')
-            if current_shell_job_observer() is not None
-            else None
-        )
         return await run_persistent_command(
             ctx,
             command,
@@ -624,7 +610,6 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             log_limit=self._max_log_bytes,
             secrets=self._secret_bytes,
             redact=self._redact,
-            on_background=on_background,
         )
 
     @recoverable
@@ -643,6 +628,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             A message containing the unique command ID for later check/stop calls.
         """
         self._check_command(command)
+        events = _emit_ctx(ctx)
         job = await Job.launch(
             ctx.workspace,
             command,
@@ -654,33 +640,32 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             log_limit=self._max_log_bytes,
             job_id=_job_id(ctx),
         )
-        self._notify_started(job, ctx=ctx, command=command, tool_name='start_command')
-        return f'Started background command: {command!r}\nID: {ctx.workspace.paths.basename(job.directory)}'
-
-    def _notify_started(
-        self,
-        job: Job,
-        *,
-        ctx: RunContext[AgentDepsT],
-        command: str,
-        tool_name: ShellLaunchTool,
-    ) -> None:
-        observer = current_shell_job_observer()
-        if observer is None:
-            return
-        observer.on_job_started(
-            make_background_shell_job(
-                job_id=job.workspace.paths.basename(job.directory),
-                command=command,
-                pid=job.pid,
-                tool_name=tool_name,
-                tool_call_id=ctx.tool_call_id,
-                conversation_id=ctx.conversation_id,
-                output_path=job.output_path,
-                status_path=job.status_path,
-                status=_ObservedJobStatus(job),
+        job_name = ctx.workspace.paths.basename(job.directory)
+        if events is not None:
+            await events.emit(
+                CommandBackgroundedEvent(
+                    tool_call_id=ctx.tool_call_id,
+                    job_id=job_name,
+                    command=command,
+                    pid=job.pid,
+                    launch_tool='start_command',
+                    output_path=job.output_path,
+                    status_path=job.status_path,
+                    job=make_background_shell_job(
+                        job_id=job_name,
+                        command=command,
+                        pid=job.pid,
+                        tool_name='start_command',
+                        tool_call_id=ctx.tool_call_id,
+                        conversation_id=ctx.conversation_id,
+                        output_path=job.output_path,
+                        status_path=job.status_path,
+                        status=job.status,
+                        is_alive=job.is_alive,
+                    ),
+                )
             )
-        )
+        return f'Started background command: {command!r}\nID: {job_name}'
 
     async def _read_bg_output(self, job: Job) -> tuple[str, str]:
         """The retained tail of a background command's stdout and stderr logs."""
@@ -713,8 +698,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         ]
         if exit_code is not None:
             parts.append(format_exit_code(exit_code, self._max_file_bytes))
-        if not running and (observer := current_shell_job_observer()) is not None:
-            observer.on_job_collected(command_id, conversation_id=ctx.conversation_id)
+        if not running and (events := _emit_ctx(ctx)) is not None:
+            await events.emit(CommandCollectedEvent(tool_call_id=ctx.tool_call_id, job_id=command_id))
         return '\n'.join(parts)
 
     @recoverable
@@ -753,40 +738,19 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         except PermissionError:
             # The wrapper makes only the job directory writable again, not a jobs directory the command made read-only.
             parts.append(JOB_DIR_CLEANUP_DENIED)
-        if (observer := current_shell_job_observer()) is not None:
-            observer.on_job_collected(command_id, conversation_id=ctx.conversation_id)
+        if (events := _emit_ctx(ctx)) is not None:
+            await events.emit(CommandCollectedEvent(tool_call_id=ctx.tool_call_id, job_id=command_id))
         return '\n'.join(parts)
 
 
-LIVENESS_CHECK_INTERVAL = 30.0
-"""Seconds between `Job.is_alive()` checks while an observed background job's `status.json` still reports running.
-
-Reading `status.json` is cheap, whereas `is_alive()` spawns a process in the workspace (PowerShell on Windows, a
-network round trip on remote workspaces). Throttling liveness checks bounds steady-state cost for long-running
-jobs while still dropping a watch whose supervisor was SIGKILLed without publishing a status.
-"""
-
-
-class _ObservedJobStatus:
-    """Poll `job.status()`, checking `job.is_alive()` at most once per `LIVENESS_CHECK_INTERVAL` seconds."""
-
-    def __init__(self, job: Job) -> None:
-        self._job = job
-        self._last_liveness_check = current_time()
-
-    async def __call__(self) -> tuple[bool, int | None]:
-        running, exit_code = await self._job.status()
-        if not running:
-            return False, exit_code
-        now = current_time()
-        if now - self._last_liveness_check < LIVENESS_CHECK_INTERVAL:
-            return True, None
-        self._last_liveness_check = now
-        if await self._job.is_alive():
-            return True, None
-        # Re-read once in case the supervisor published `status.json` and exited before `is_alive()` ran.
-        _, exit_code = await self._job.status()
-        return False, exit_code
+def _emit_ctx(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT] | None:
+    """`ctx` when shell lifecycle events can reach the run's event stream, or `None` outside a run."""
+    events = event_ctx(ctx, 'Shell')
+    if events is None or (
+        not isinstance(events, DurableRunContext) and events._event_stream_buffer is None  # pyright: ignore[reportPrivateUsage]
+    ):
+        return None
+    return events
 
 
 def _job_id(ctx: RunContext[AgentDepsT]) -> str | None:

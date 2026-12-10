@@ -11,6 +11,7 @@ between requests.
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -46,6 +47,7 @@ from pydantic_ai_harness import (
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, read_peer_message
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.report_stale_files import StaleFilesPart
+from pydantic_ai_harness.shell import Shell, ShellJobFinishedPart, ShellJobReports, ShellJobWatcher
 from pydantic_ai_harness.sub_agents import (
     DelegationReports,
     DelegationTaskEvent,
@@ -56,6 +58,7 @@ from pydantic_ai_harness.sub_agents import (
 )
 from pydantic_ai_harness.system_reminders import LLMReminder, Reminder
 
+from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..append_only import (
     PROVIDERS,
     Allowed,
@@ -647,10 +650,72 @@ def _stale_files(
     return [ReportStaleFiles(), FileSystem(), LocalWorkspace(tmp_path)], scenario, notified
 
 
+def _shell_job_reports(
+    tmp_path: Path,
+) -> tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]:
+    """A background shell job that finishes between runs enters the second run's history once as `ShellJobFinishedPart`."""
+    gate = tmp_path / 'gate'
+    woken = anyio.Event()
+
+    def wake() -> bool:
+        woken.set()
+        return True
+
+    watcher = ShellJobWatcher(
+        conversation_id=lambda: 'parent',
+        can_wake=lambda: True,
+        wake=wake,
+        poll_min=0.01,
+    )
+    script = f'import os, time; exec("while not os.path.exists({str(gate)!r}): time.sleep(0.01)")'
+    cmd = f'"{sys.executable}" -c \'{script}\''
+
+    @asynccontextmanager
+    async def watching() -> AsyncGenerator[None]:
+        async with watcher.opened():
+            yield
+
+    async def settle() -> None:
+        gate.write_text('go')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await woken.wait()
+
+    def delivered_once(result: ConversationResult) -> None:
+        parts = [
+            part
+            for message in result.history
+            for part in getattr(message, 'parts', ())
+            if isinstance(part, ShellJobFinishedPart)
+        ]
+        assert len(parts) == 1, f'expected one shell job notice in history, found {len(parts)}'
+        assert parts[0].tool_name == 'start_command'
+        assert parts[0].exit_code == 0
+
+    scenario = Scenario(
+        turns=(
+            Turn(calls=(('start_command', {'command': cmd}),)),
+            Turn(text='Started the background command.'),
+            Turn(calls=(('look_up', {'topic': 'sports'}),)),
+            Turn(text='Noted the finished job.'),
+        ),
+        serialize_history=True,
+        run_kwargs={'conversation_id': 'parent'},
+        around=watching,
+        between_runs=settle,
+    )
+    capabilities: list[AbstractCapability[Any]] = [
+        LocalWorkspace(tmp_path),
+        Shell(denied_commands=[]),
+        ShellJobReports(watcher, conversation_id='parent'),
+    ]
+    return capabilities, scenario, delivered_once
+
+
 CONVERSATIONS = {
     'Peers': _peer_message,
     'ReportStaleFiles': _stale_files,
     'DelegationReports': _delegation_reports,
+    'ShellJobReports': _shell_job_reports,
     'SummarizingCompaction+Capability(defer_loading=True)': _summarized_load(
         ('load_capability', {'id': 'forecasting'})
     ),
