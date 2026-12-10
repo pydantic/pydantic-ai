@@ -127,6 +127,20 @@ fi
     return dict(line.split('=', maxsplit=1) for line in output.read_text(encoding='utf-8').splitlines())
 
 
+def _reuse_step() -> dict[str, object]:
+    steps = JOB_STEPS_ADAPTER.validate_python(_workflow()['jobs']['classify'])['steps']
+    (step,) = [step for step in steps if step.get('id') == 'reuse']
+    return step
+
+
+def test_reuse_runs_only_on_a_push_to_main():
+    """On a merge group, `reuse` would let `check` skip every test job in the merge queue."""
+    assert _reuse_step()['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+    job = JOB_ADAPTER.validate_python(_workflow()['jobs']['classify'])
+    # The merge-group run lookup needs it; without it every push runs in full.
+    assert job['permissions'] == {'actions': 'read', 'contents': 'read', 'pull-requests': 'read'}
+
+
 def _reuse(
     tmp_path: Path,
     *,
@@ -137,7 +151,7 @@ def _reuse(
     file_count: int | None = None,
     failing: str = '',
 ) -> bool:
-    steps = CLASSIFIER_JOB_ADAPTER.validate_python(_workflow()['jobs']['classify'])['steps']
+    run = STRING_ADAPTER.validate_python(_reuse_step()['run'])
     gh = tmp_path / 'gh'
     gh.write_text(
         """#!/usr/bin/env bash
@@ -168,9 +182,7 @@ fi
         'GH_COMPARE': '\n'.join([before, head, str(count), *changed_files]),
         'GH_FAILING': failing,
     }
-    process = subprocess.run(
-        ['bash', '-e', '-c', steps[1]['run']], env=env, text=True, capture_output=True, check=False
-    )
+    process = subprocess.run(['bash', '-e', '-c', run], env=env, text=True, capture_output=True, check=False)
     assert process.returncode == 0, process.stderr
     return output.read_text(encoding='utf-8') == 'reuse=true\n'
 
@@ -185,7 +197,12 @@ def test_main_push_reuses_a_green_merge_group(tmp_path: Path):
         'uv.lock',
         'pyproject.toml',
         'pydantic_ai_slim/pyproject.toml',
+        'uv.toml',
+        'pydantic_graph/uv.toml',
         '.github/scripts/requirements.txt',
+        'requirements.in',
+        'constraints.txt',
+        'constraints.in',
         '.github/workflows/ci.yml',
         '.github/actions/setup-uv/action.yml',
         'src/pydantic_ai_pax/web-ui/package-lock.json',

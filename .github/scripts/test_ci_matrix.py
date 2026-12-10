@@ -490,3 +490,5 @@ def test_check_allows_the_reuse_skips_only_when_reusing():
         assert "needs.classify.outputs.reuse != 'true'" in str(_job(job_name)['if'])
     assert not {'quality', 'coverage', 'test', 'test-all-extras'} & allowed_skips('')
     assert 'quality' not in allowed_skips('true')
+    # These feed later runs, so they run on every `main` push.
+    assert not {'warm-douwebot-tools', 'classify', 'quality', 'test-durations-baseline'} & gated
