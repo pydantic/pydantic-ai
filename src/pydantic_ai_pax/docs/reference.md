@@ -360,10 +360,10 @@ With your own agent (`pax -a`), Pax asks only about a folder it picked:
   still follow your saved decision for the launch directory.
 - When the agent's `LocalWorkspace` works in the launch directory (`LocalWorkspace('.')`), or its root goes
   through a link that leads into the launch directory, and it leaves its `authority` alone, Pax asks. When
-  `LocalWorkspace('.')` is the agent's first workspace, Pax gives it what it gave its own workspace: your answer
-  sets its authority, untrusted paths stay lowered, and commands get Pax's environment minus API keys unless it
-  sets `env=`. Otherwise, and for a root through a link, the workspace keeps its authority; set `authority=` on
-  it to lower what its files may say.
+  `LocalWorkspace('.')` is the agent's first workspace, your answer sets its authority and untrusted paths stay
+  lowered, as for Pax's own workspace. Its commands keep `LocalWorkspace`'s minimal environment (`PATH`, `HOME`
+  and the locale); pass `env=` for more. Otherwise, and for a root through a link, the workspace keeps its
+  authority; set `authority=` on it to lower what its files may say.
 - A `LocalWorkspace` with any other root named directly, such as `LocalWorkspace(ROOT)`, is a folder your
   agent's code chose. Pax does not ask and shows no `trusted` or `untrusted` marker. The workspace keeps the
   `authority` it declares, `'operator'` by default, exactly as it does outside Pax, and your saved decision for the
@@ -4913,8 +4913,10 @@ workspace the agent supplies, such as `capabilities=[LocalWorkspace('.')]` for
 the folder you start Pax in, and an agent without one runs with none. Earlier
 versions gave every agent the session's folder when it had no workspace; to keep
 that, add `LocalWorkspace('.')` to the agent (or `LocalWorkspace: '.'` under a
-spec's `capabilities`): Pax gives it the folder's trust, untrusted paths, and
-command environment, as it gave its own. `LocalWorkspace('.')` pins its root
+spec's `capabilities`): Pax gives it the folder's trust and untrusted paths, as
+it gave its own. Its commands get only `PATH`, `HOME` and the locale, where Pax
+gave its own workspace your environment minus API keys; pass `env=` to the
+workspace for the variables your tools need. `LocalWorkspace('.')` pins its root
 when Pax imports the agent, so `--resume` moves the session but not the agent's
 tools, which stay in the launch directory, also when a resumed conversation
 last worked in another folder. Pax refuses `--worktree` with `--agent`; to work

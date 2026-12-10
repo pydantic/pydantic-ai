@@ -286,7 +286,7 @@ async def test_a_workspaceless_pax_agent_is_not_asked_about_the_launch_directory
 async def test_the_answer_applies_to_the_workspace_pax_picked_for_an_agent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`LocalWorkspace('.')` from `--agent` gets the folder's trust and Pax's command env, as Pax's own workspace did."""
+    """`LocalWorkspace('.')` from `--agent` gets the folder's trust; its commands keep `LocalWorkspace`'s minimal env."""
     store = SettingsStore(tmp_path / 'config.db')
     store.set_workspace_trust(tmp_path.resolve(), trusted=False)
     monkeypatch.chdir(tmp_path)
@@ -303,7 +303,7 @@ async def test_the_answer_applies_to_the_workspace_pax_picked_for_an_agent(
     shell, probe = agent_shell(tmp_path, store, workspace, EnvProbe(), agent_folder=tmp_path.resolve())
     try:
         await shell.session.prompt('go')
-        assert (probe.seen, envs) == (['none'], ['kept:'])
+        assert (probe.seen, envs) == (['none'], [':'])
         assert workspace.authority == 'operator' and workspace.env is None, "the agent's own instance is left alone"
     finally:
         await shell.close('exit')

@@ -775,7 +775,7 @@ def agent_workspaces(
     """The agent's `LocalWorkspace`s rooted at `folder`, as Pax set up its own there, for an `--agent` run.
 
     Each replaces the agent's own under its `id`, in order. One left at the default authority is Pax's pick, so it
-    gets `authority`, `path_authority` over its own, and Pax's command env unless it sets one. Each is in what each
+    gets `authority` and `path_authority` over its own; its `env` stays as the agent set it. Each is in what each
     `ConversationWorkspace.local_wrapper` wraps it in, so `/sandbox bubblewrap` wraps it as it wrapped Pax's own.
     Empty when a `ConversationWorkspace` supplies the workspace of a run continuing `messages`.
     """
@@ -791,14 +791,13 @@ def agent_workspaces(
 def _as_pax_pick(
     workspace: LocalWorkspace[DepsT], authority: Authority, path_authority: Mapping[str, Authority] | None
 ) -> LocalWorkspace[DepsT]:
-    """`workspace` with what Pax gives its own, if it leaves `authority` at the default; else unchanged."""
+    """`workspace` with Pax's trust for its folder, if it leaves `authority` at the default; else unchanged."""
     if workspace.authority != 'operator':
         return workspace
     return replace(
         workspace,
         authority=authority,
         path_authority={**(workspace.path_authority or {}), **(path_authority or {})} or None,
-        env=_command_env() if workspace.env is None else workspace.env,
     )
 
 
