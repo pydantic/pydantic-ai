@@ -11,6 +11,7 @@ from rich.color import Color
 from rich.console import Console
 from rich.style import Style
 from rich.text import Text
+from termflow.ansi.utils import visible_length
 from termflow.themes import PALETTES
 
 from pydantic_ai import Agent, AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent, RunContext
@@ -28,6 +29,7 @@ from pydantic_ai.models.function import AgentInfo
 from pydantic_ai_harness.file_system import FileEditedEvent
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent, Shell
 from pydantic_ai_pax import StreamRenderer
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
@@ -236,6 +238,26 @@ async def test_edit_uses_termflow_diff_renderer() -> None:
     assert 'old' in text and 'new' in text
     assert '\x1b[48;2;34;92;43m' in text  # addition rows: green
     assert '\x1b[48;2;122;41;54m' in text  # deletion rows: red
+
+
+@pytest.mark.parametrize(('saved', 'widths'), [({}, [5, 5]), ({'diff_blocks': True}, [20, 20])])
+async def test_saved_diff_blocks_fill_edit_rows_to_the_console_width(saved: dict[str, bool], widths: list[int]) -> None:
+    settings = Settings.model_validate(saved)
+    output = io.StringIO()
+    console = Console(file=output, force_terminal=True, color_system='truecolor', width=20)
+    with theme.use(lambda: 'default', diff_blocks=lambda: settings.diff_blocks):
+        renderer = StreamRenderer(console, stop_loading=lambda: None, show_tool_output=True)
+        await renderer.on_stream_event(
+            FileEditedEvent(
+                path='demo.py',
+                root_dir='/tmp',
+                content_hash='hash',
+                diff='--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-old\n+new\n',
+                truncated=False,
+            )
+        )
+    rows = [row for row in output.getvalue().splitlines() if Text.from_ansi(row).plain.startswith(('+ ', '- '))]
+    assert [visible_length(row) for row in rows] == widths
 
 
 async def test_a_truncated_diff_of_headers_only_keeps_one_blank_row() -> None:
