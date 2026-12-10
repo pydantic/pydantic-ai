@@ -103,7 +103,7 @@ jobs:
                   images/result.py|images/settings.py|images/test.py|images/wrapper.py) return 0 ;;
                   # Model instances bypass string dispatch; the remaining adapters/integrations stay unloaded.
                   workspaces/conformance.py) return 1 ;;
-                  __main__.py|_mcp.py|_mcp_apps.py|_mcp_compat.py|_model_errors.py|_ssrf.py|_thinking_part.py) return 1 ;;
+                  __main__.py|_mcp.py|_mcp_apps.py|_mcp_compat.py|_model_errors.py|_thinking_part.py) return 1 ;;
                   direct.py|mcp.py|prices.py|retries.py) return 1 ;;
                   _cli/*|common_tools/*|ext/*|durable_exec/*|embeddings/*|images/*) return 1 ;;
                   models/*|profiles/*|providers/*|realtime/*|ui/*) return 1 ;;
