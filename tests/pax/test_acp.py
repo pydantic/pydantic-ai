@@ -2079,12 +2079,29 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
     assert 'Untrusted repo rule.' not in re_enabled_instructions
 
 
-async def test_acp_prompt_binds_the_live_session_while_a_permission_is_open(tmp_path: Path) -> None:
+async def test_acp_prompt_on_a_closed_session_returns_resource_not_found(tmp_path: Path) -> None:
+    """Prompting a session after `session/close` fails with ACP's `-32002 Resource not found`."""
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(
+        workspace=tmp_path, model=TestModel(), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            await conn.close_session(session_id=session.session_id)
+            with pytest.raises(acp.RequestError) as excinfo:
+                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+    assert excinfo.value.code == -32002
+    assert excinfo.value.data == {'sessionId': session.session_id}
+
+
+async def test_acp_prompt_binds_the_live_session(tmp_path: Path) -> None:
     """An ACP prompt runs under `handling(live_session)`, so the handled session is that live runtime.
 
     `_ManagedPaxACPAgent.prompt` wraps each prompt in `handling(live_session)`; the model stream
-    (server-side, inside the prompt) observes that session as handled (the wait-reason publication
-    itself is pinned by `test_wait_for_approval` in test_permissions).
+    (server-side, inside the prompt) observes that session as handled, and the prompt goes on to
+    open a permission (`client.asked == ['pwd']`). The wait-reason publication while an approval is
+    open is pinned separately by `test_wait_for_approval` in test_permissions.
     """
     from pydantic_ai_pax.plugins.process_plugins import handled_session
 

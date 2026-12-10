@@ -79,7 +79,7 @@ from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.speculation import SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
-from tests.pax.test_speculative_mode import streamed
+from tests.pax.function_models import streamed
 
 COMMAND = 'rm -rf doomed'
 

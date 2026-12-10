@@ -466,7 +466,8 @@ def _lookup_session(
 ) -> tuple[AbstractAgent[None, str], LiveRuntime, _PreviewTarget | None]:
     entry = sessions.get(session_id)
     if entry is None:
-        raise acp.RequestError.invalid_params({'session_id': f'Unknown session: {session_id}'})
+        # Same -32002 harness's adapter raises for an unknown session; its helper is private.
+        raise acp.RequestError(-32002, 'Resource not found', {'sessionId': session_id})
     return entry[0], entry[1].live_session, entry[3]
 
 
