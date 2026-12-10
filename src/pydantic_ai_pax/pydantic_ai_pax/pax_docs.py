@@ -23,7 +23,11 @@ _PAX_DOCS: dict[str, tuple[str, str]] = {
     'plugins': (
         'PLUGINS.md',
         'The plugin contract: MCP servers, credentials, the built-in plugins and integrations, and '
-        'writing, installing, and testing plugins.',
+        'installing and managing plugins.',
+    ),
+    'writing-plugins': (
+        'docs/writing-plugins.md',
+        'Writing plugins: everything a `Plugin` declares, what its `PluginHost` reaches, and testing it.',
     ),
     'customization': (
         'pydantic_ai_pax/customization.md',
@@ -60,6 +64,7 @@ _HARNESS_DOCS = (
     'guardrails',
     'keenable',
     'kubernetes_sandbox',
+    'label_cross_model_history',
     'linear',
     'logfire_mcp',
     'modal_sandbox',
@@ -69,12 +74,15 @@ _HARNESS_DOCS = (
     'permissions',
     'plan_mode',
     'planning',
+    'playwright',
     'posthog',
     'pylon',
     'refine_output',
     'repair_tool_arguments',
     'render_sandbox',
     'repo_context',
+    'report_stale_files',
+    'report_tool_errors',
     'require_verification',
     'shell',
     'skills',

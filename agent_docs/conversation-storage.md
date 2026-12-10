@@ -61,7 +61,8 @@ The parts, from the run outward:
 
 ### Search and memory
 
-- **`ConversationSearch` reads history that `StepPersistence` stored, through a `HistorySource`** (`SnapshotHistorySource`). It writes nothing. It indexes inherited history under the run that first persisted it, and bounds each search (`max_scanned_messages`, query length and term limits) because ranking runs on the event loop (#10749, #14882). It has no `ConversationStore` source yet.
+- **`ConversationSearch` reads history that `StepPersistence` stored, through a `HistorySource`** (`SnapshotHistorySource`). Over that source it writes nothing. It indexes inherited history under the run that first persisted it, and bounds each search (`max_scanned_messages`, query length and term limits) because ranking runs on the event loop (#10749, #14882). It has no `ConversationStore` source yet.
+- **`SqliteIndexedHistorySource` is the opt-in indexed source for `SqliteStepStore`.** A search writes `conversation_search_*` tables and triggers into the step store's database, one trigger on `runs`, so deleting a run then needs FTS5. It ranks on a worker thread.
 - **`Memory` is a separate store, keyed by a namespace that application code resolves**, never the model (`memory/README.md`). Its snapshot is recorded in history once per run in which it changed, and sent unchanged after that (#10903). Run-start context goes before the prompt with `enqueue(placement='before_prompt')` (#14269). Workspace content below `'operator'` authority never reaches instructions (#11837). Store I/O inside capability tools runs as a `durable_operation` (#9832, #12415).
 
 ## Relationship to capability state and step persistence

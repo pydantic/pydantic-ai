@@ -39,7 +39,8 @@ from douwebot_opencode_run import (
     Provider,
     run_with_fallback,
 )
-from pr_review_checks import CHECKS, GENERAL, ReviewCheck, changed_files, select
+from pr_review_checks import AREA_LABELER, CHECKS, GENERAL, ReviewCheck, changed_files, select
+from review_areas import AREAS
 from run_pr_review_check import (
     Usage,
     build_prompt,
@@ -466,7 +467,7 @@ def exported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, 
     (tmp_path / 'workspace' / 'pr-head').mkdir(parents=True)
     stubs: dict[str, object] = {
         'changed_files': [],
-        'select': {'general': ['a.py']},
+        'select_checks': {'general': ['a.py']},
         'write_context': tmp_path,
         'build_prompt': '',
     }
@@ -1365,6 +1366,59 @@ def test_review_runs_on_the_chain_its_repository_variable_names(
     assert _span_attributes(span)['pr_review_checks.model'] == 'opencode/hy4-flash-free'
 
 
+@pytest.mark.parametrize(
+    ('run_number', 'first', 'second'),
+    [('3188', 'go-key', 'go-key-2'), ('3189', 'go-key-2', 'go-key')],
+)
+def test_spent_go_subscription_hands_the_review_to_the_other(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exported: list[dict[str, object]],
+    run_number: str,
+    first: str,
+    second: str,
+) -> None:
+    """Two Go links on one model take turns, and a spent usage window on either hands the review to the other."""
+    refused = f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1'
+    answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
+    go = f'if [ "$OPENCODE_API_KEY" = {first} ]; then {refused}; else {answer}; fi'
+    launches = _fake_opencode(tmp_path, monkeypatch, go)
+    monkeypatch.setenv('OPENCODE_API_KEY_2', 'go-key-2')
+    monkeypatch.setenv('GITHUB_RUN_NUMBER', run_number)
+    chain = [{'model': OPENCODE_GO.model, 'secret': name} for name in ('OPENCODE_API_KEY', 'OPENCODE_API_KEY_2')]
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', json.dumps(chain))
+    run_pr_review_check.main()
+    assert launches.read_text().splitlines() == [f'{OPENCODE_GO.model} {key} ' for key in (first, second)]
+
+
+@pytest.mark.parametrize(
+    ('run_number', 'first', 'second'),
+    [('3188', 'mistral-key', 'mistral-key-2'), ('3189', 'mistral-key-2', 'mistral-key')],
+)
+def test_spent_mistral_subscription_hands_the_review_to_the_other(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exported: list[dict[str, object]],
+    run_number: str,
+    first: str,
+    second: str,
+) -> None:
+    """Two Mistral links on one model take turns, and a spent Vibe allowance on either hands the review to the other."""
+    _fake_opencode(tmp_path, monkeypatch, 'exit 1')
+    refused = _vibe_output([], vibe_export(0, 'infrastructure_failure'), vibe_failure(402, '2304'), 2)
+    answer = _vibe_output([VIBE_READ, _vibe_answer(_result('a.py'))], vibe_export(2))
+    keys = tmp_path / 'vibe-keys'
+    vibe = f'echo "$MISTRAL_API_KEY" >> {shlex.quote(str(keys))}; '
+    vibe += f'if [ "$MISTRAL_API_KEY" = {first} ]; then {refused}; else {answer}; fi'
+    _fake_vibe(tmp_path, monkeypatch, vibe)
+    monkeypatch.setenv('MISTRAL_API_KEY_2', 'mistral-key-2')
+    monkeypatch.setenv('GITHUB_RUN_NUMBER', run_number)
+    chain = [{'model': MISTRAL.model, 'secret': name} for name in ('MISTRAL_API_KEY', 'MISTRAL_API_KEY_2')]
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', json.dumps(chain))
+    run_pr_review_check.main()
+    assert keys.read_text().splitlines() == [first, second]
+
+
 def test_only_a_repository_variable_picks_the_reviews_secrets() -> None:
     """The review step passes each provider secret by a fixed name, and the chain only by a repository variable.
 
@@ -1376,7 +1430,7 @@ def test_only_a_repository_variable_picks_the_reviews_secrets() -> None:
     [env] = [step['env'] for step in steps if step.get('name') == 'Review with OpenCode']
     assert env['PR_REVIEW_MODEL_CHAIN'] == '${{ vars.PR_REVIEW_MODEL_CHAIN }}'
     linked = {secret for _, secret in CHAIN_LINKS if secret}
-    assert linked == {'OPENCODE_API_KEY', 'ZAI_API_KEY', 'MISTRAL_API_KEY'}
+    assert linked == {'OPENCODE_API_KEY', 'OPENCODE_API_KEY_2', 'ZAI_API_KEY', 'MISTRAL_API_KEY', 'MISTRAL_API_KEY_2'}
     assert {name: env[name] for name in linked} == {name: f'${{{{ secrets.{name} }}}}' for name in linked}
 
 
@@ -1572,3 +1626,48 @@ def test_private_report_reaches_slack_escaped(monkeypatch: pytest.MonkeyPatch) -
     assert "&lt;https://x|y&gt; &lt;!channel&gt; &amp; '''done'''" in text
     assert '<' not in text and text.count('```') == 2
     assert len(text) < 3200
+
+
+def test_labeler_result_keeps_areas_and_no_findings_or_private_report(tmp_path: Path) -> None:
+    """The labeler reports areas only: a finding or a private report it adds goes nowhere."""
+    answer = json.loads(_result('a.py'))
+    answer |= {'areas': [{'area': 'pax', 'evidence': 'Edits Pax.'}], 'private_report': 'pre-existing issue'}
+    result, private_report = check_result(
+        AREA_LABELER, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED
+    )
+    assert (result.findings, result.dropped, private_report) == ([], {}, '')
+    assert [(claim.area, claim.evidence) for claim in result.areas] == [('pax', 'Edits Pax.')]
+
+
+def test_other_checks_drop_areas(tmp_path: Path) -> None:
+    """Only the labeler's areas leave the job."""
+    answer = json.loads(_result()) | {'areas': [{'area': 'pax', 'evidence': 'x'}]}
+    result, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED)
+    assert result.areas == []
+
+
+def test_odd_areas_never_invalidate_an_answer(tmp_path: Path) -> None:
+    """Every check's answer carries `areas`, so a made-up id or a long list must not reject a security check's answer."""
+    junk = [{'area': 'x' * 500, 'evidence': 'y'}] * 100
+    answer = json.loads(_result()) | {'areas': junk}
+    result, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED)
+    assert (result.outcome, result.areas) == ('COMPLETE', [])
+
+
+def test_labeler_keeps_only_known_areas(tmp_path: Path) -> None:
+    """The labeler drops ids outside the table rather than failing its answer."""
+    claims = [{'area': 'x' * 500, 'evidence': 'y'}, {'area': 'pax', 'evidence': 'Edits Pax.'}]
+    answer = json.loads(_result('a.py')) | {'areas': claims}
+    result, _ = check_result(
+        AREA_LABELER, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED
+    )
+    assert [claim.area for claim in result.areas] == ['pax']
+
+
+def test_labeler_prompt_lists_every_area() -> None:
+    """The prompt carries the area table, so the model can only pick ids the publisher accepts."""
+    workspace = Path(__file__).parents[2]
+    context = workspace / '.github' / '.pr-review-checks' / 'area-labeler'
+    prompt = build_prompt(AREA_LABELER, context, workspace, pr_number=1, repository='o/r', cli='opencode')
+    assert all(f'`{area.id}`' in prompt for area in AREAS)
+    assert '{areas}' not in prompt

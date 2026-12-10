@@ -161,13 +161,13 @@ def first_instructions(messages: Sequence[ModelMessage]) -> str:
 
 
 class TestSkillFolders:
-    def test_default_folders_are_project_then_home_agents_then_claude(self) -> None:
+    def test_default_folders_are_home_then_project_agents_then_claude(self) -> None:
         assert CoderSettings().skill_folders == list(DEFAULT_SKILL_FOLDERS)
         assert CoderSettings().skill_libraries(home=Path('/home/tester')) == [
-            '.agents/skills',
-            '.claude/skills',
             '/home/tester/.agents/skills',
             '/home/tester/.claude/skills',
+            '.agents/skills',
+            '.claude/skills',
         ]
 
     def test_folders_expand_home_and_keep_order_once(self) -> None:
@@ -183,7 +183,7 @@ class TestSkillFolders:
         host = PluginHost[object](name='coder', console=Console(file=io.StringIO()), settings={})
         source = CoderSource(host)
         row = next(row for row in source.rows() if row.key == 'skill_folders')
-        assert source.current(row) == '[".agents/skills", ".claude/skills", "~/.agents/skills", "~/.claude/skills"]'
+        assert source.current(row) == '["~/.agents/skills", "~/.claude/skills", ".agents/skills", ".claude/skills"]'
         assert source.apply(row, '[]') == 'Saved Skill folders.'
         assert host.settings(CoderSettings).skill_folders == []
         assert source.reset(row) == 'Reset Skill folders.'
@@ -392,14 +392,14 @@ class TestSkillFoldersAboveTheLaunchDirectory:
         settings = CoderSettings()
 
         assert settings.skill_libraries(home=Path('/home/tester'), parents=[Path('/repo/pkg'), Path('/repo')]) == [
+            '/home/tester/.agents/skills',
+            '/home/tester/.claude/skills',
             '.agents/skills',
             '.claude/skills',
             '/repo/pkg/.agents/skills',
             '/repo/pkg/.claude/skills',
             '/repo/.agents/skills',
             '/repo/.claude/skills',
-            '/home/tester/.agents/skills',
-            '/home/tester/.claude/skills',
         ]
 
     def test_relative_folders_expand_across_parents_in_place(self) -> None:
@@ -471,9 +471,9 @@ class TestSkillCatalog:
 
         seen = await run_once(loaded, project)
 
-        assert '- review: Project review.\n- release: Personal release.' in seen.instructions
+        assert '- release: Personal release.\n- review: Project review.' in seen.instructions
         assert 'load_capability' in seen.tools
-        assert [command.name for command in loaded.commands] == ['review', 'release']
+        assert [command.name for command in loaded.commands] == ['release', 'review']
         assert output.getvalue() == ''
 
     @pytest.mark.parametrize('settings', [{}, {'skill_folders': []}], ids=['no-skills-found', 'skills-off'])
@@ -500,13 +500,14 @@ class TestSkillCatalog:
         loaded, output = await load_coder()
 
         assert has_skills(loaded)
-        assert [command.name for command in loaded.commands] == ['review']
+        (command,) = loaded.commands
+        assert (command.name, command.description) == ('review', 'Skill: Personal review.')
         resolved_home = home.resolve()
         assert output.getvalue() == (
-            f'Skipping {resolved_home}/.agents/skills/review/SKILL.md: skill name '
-            f"'review' is already taken by {project.resolve()}/.agents/skills/review/SKILL.md.\n"
             f'Skipping {resolved_home}/.claude/skills/broken/SKILL.md: {resolved_home}/.claude/skills/broken/SKILL.md '
             'must start with YAML frontmatter delimited by `---`.\n'
+            f'Skipping {project.resolve()}/.agents/skills/review/SKILL.md: skill name '
+            f"'review' is already taken by {resolved_home}/.agents/skills/review/SKILL.md.\n"
         )
 
     async def test_control_characters_from_skill_files_are_made_inert(self, project: Path) -> None:
@@ -899,7 +900,7 @@ class TestSkillCommands:
 
     def test_load_plugin_refuses_a_plugin_it_cannot_prepare(self) -> None:
         host = PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings={})
-        with pytest.raises(TypeError, match=r'CoderPlugin overrides `prepare`.*await plugin.prepare\(\)'):
+        with pytest.raises(TypeError, match=r'CoderPlugin overrides `prepare`.*await prepare_plugin'):
             load_plugin(CoderPlugin, host)
 
     def test_submit_prompt_needs_a_shell(self) -> None:

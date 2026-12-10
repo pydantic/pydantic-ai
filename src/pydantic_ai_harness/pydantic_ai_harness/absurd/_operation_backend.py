@@ -21,20 +21,30 @@ from .._non_retryable import (
     recorded_failure,
     step_recording_non_retryable,
 )
-from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS, Step, step_waiting_retry_after
+from .._retry_after import (
+    MINIMUM_RETRY_AFTER_CAP,
+    MODEL_OPERATION_IDS,
+    Step,
+    step_waiting_retry_after,
+    waits_before_attempt,
+)
 from ._context import current_async_task_context
 
 # A tool-call checkpoint holds the raw return value; a `ToolReturn` or a result carrying `side_effects` has no raw
 # form, so it goes under this key.
 _ENVELOPE_KEY = '__pydantic_ai_harness_absurd_tool_result__'
 _RAW_RESULT_KINDS = frozenset({'tool_return', 'tool_content_result'})
-# Control flow (`ModelRetry`, `CallDeferred`, ...) is not checkpointed, so the call runs again on replay.
+# Control flow (`ModelRetry`, `CallDeferred`, ...) is checkpointed whole, under a key of its own, so a replay serves
+# the recorded outcome instead of running the call, and its I/O, again. A tool's own return value shaped like this is
+# enveloped, so it reads back as itself. One case reads back as control flow: a task in flight across this change whose
+# tool returned exactly a dict under this key, stored raw before the key existed.
+_CONTROL_FLOW_KEY = '__pydantic_ai_harness_absurd_control_flow__'
 _CONTROL_FLOW_KINDS = frozenset(
     {'approval_required', 'call_deferred', 'model_retry', 'validation_error', 'tool_failed', 'run_cancelled'}
 )
-# Nor is a `ToolReturn` whose `content` holds items that aren't `UserContent`, so the call runs again on replay.
+# A `ToolReturn` whose `content` holds items that aren't `UserContent` is not checkpointed, so the call runs again on replay.
 # Stored under the reserved key, it could not be told apart from a raw value an earlier version stored there.
-_UNCHECKPOINTED_KINDS = _CONTROL_FLOW_KINDS | {'tool_return_with_raw_content'}
+_UNCHECKPOINTED_KINDS = frozenset({'tool_return_with_raw_content'})
 
 # Absurd steps take no per-operation options.
 _NO_CONFIG = RoleBasedOperationConfig[None](model=None, event=None, capability=None, tool=None)
@@ -51,12 +61,23 @@ def _is_envelope(stored: object) -> TypeGuard[dict[str, object]]:
     return is_str_dict(payload) and payload.get('kind') in _RAW_RESULT_KINDS and 'result' in payload
 
 
+def _is_control_flow(stored: object) -> TypeGuard[dict[str, object]]:
+    if not (is_str_dict(stored) and stored.keys() == {_CONTROL_FLOW_KEY}):
+        return False
+    payload = stored[_CONTROL_FLOW_KEY]
+    return is_str_dict(payload) and payload.get('kind') in _CONTROL_FLOW_KINDS
+
+
 def _to_checkpoint(payload: dict[str, object]) -> object:
-    """Reduce an encoded `CallToolResult` to the stored checkpoint: the raw return value."""
+    """Reduce an encoded `CallToolResult` to the stored checkpoint: the raw return value, or control flow whole."""
+    if payload['kind'] in _CONTROL_FLOW_KINDS:
+        return {_CONTROL_FLOW_KEY: payload}
     result = payload['result']
-    # A raw value shaped like the envelope or a recorded failure is enveloped too, so it reads back as itself.
+    # A raw value shaped like an envelope, recorded control flow or a recorded failure is enveloped too, so it reads
+    # back as itself.
     if (
         _is_envelope(result)
+        or _is_control_flow(result)
         or is_recorded_failure(result)
         or payload.get('side_effects') is not None
         or (payload['kind'] == 'tool_return' and _is_tool_return_object(result))
@@ -68,6 +89,8 @@ def _to_checkpoint(payload: dict[str, object]) -> object:
 def _from_checkpoint(stored: object) -> object:
     """Rebuild the encoded `CallToolResult` for a stored checkpoint, raw or enveloped, or raise its recorded failure."""
     raise_recorded_failure(stored)
+    if _is_control_flow(stored):
+        return stored[_CONTROL_FLOW_KEY]
     if _is_envelope(stored):
         return stored[_ENVELOPE_KEY]
     if _is_tool_return_object(stored):
@@ -117,6 +140,16 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
     def __init__(self, *, agent_name: str, default_model_id: str | None) -> None:
         super().__init__(agent_name=agent_name, default_model_id=default_model_id, config=_NO_CONFIG)
 
+    def execution_attempt(self) -> int:
+        task_ctx = current_async_task_context()
+        # Durable capabilities only wrap model requests inside a task.
+        if task_ctx is None:  # pragma: no cover
+            return 1
+        # Absurd has no public accessor for the claimed task's attempt. It counts attempts of the whole task (a durable
+        # sleep keeps the attempt), so a model step may skip numbers, and a `retry_after` wait adds to it.
+        attempt = task_ctx._task['attempt']  # pyright: ignore[reportPrivateUsage]
+        return attempt + waits_before_attempt()
+
     async def execute(
         self,
         *,
@@ -158,5 +191,5 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
         if kind in _UNCHECKPOINTED_KINDS:
             return payload
         # Fail on a result kind this backend doesn't know, rather than silently not checkpointing it.
-        assert kind in _RAW_RESULT_KINDS, kind
+        assert kind in _RAW_RESULT_KINDS | _CONTROL_FLOW_KINDS, kind
         return _from_checkpoint(await task_ctx.complete_step(handle, _to_checkpoint(payload)))
