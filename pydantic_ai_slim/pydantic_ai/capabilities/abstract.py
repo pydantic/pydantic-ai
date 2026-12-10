@@ -257,7 +257,7 @@ def _history_processing(*, done: bool) -> Generator[None]:
 
 
 def _inner_context(ctx: RunContext[AgentDepsT], capability: AbstractCapability[AgentDepsT]) -> RunContext[AgentDepsT]:
-    """`ctx` attributed to `capability`, unless `ctx` is a capability's with less authority.
+    """`ctx` attributed to `capability`, unless `ctx` is a lower-authority caller's, typically a wrapper's.
 
     A wrapper hands its context to the capability it wraps, so what that capability enqueues is held to the wrapper's
     authority: attributing the context to a capability inside never raises it.

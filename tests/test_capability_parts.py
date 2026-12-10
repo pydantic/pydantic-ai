@@ -2420,6 +2420,21 @@ def test_a_wrapper_lowered_with_authority_holds_what_the_wrapped_for_run_enqueue
     ]
 
 
+def test_a_wrapper_lowered_less_than_its_wrapped_capability_keeps_the_lower_authority_in_for_run() -> None:
+    """Lowering a wrapper never raises what's inside: a capability already below the wrapper keeps its own ceiling."""
+    wrapper = WrapperCapability[Any](_EnqueuesFrom(site='for_run', id='inner').with_authority('none'))
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')])),
+        capabilities=[wrapper.with_authority('user')],
+    )
+    with pytest.warns(UserWarning, match='enqueued a bare `SystemPromptPart`'):
+        history = agent.run_sync('Run the tests.').all_messages()
+    parts = [part for message in history if isinstance(message, ModelRequest) for part in message.parts]
+    assert [(part.model_content(), part.source.authority) for part in parts if isinstance(part, CapabilityPart)] == [
+        ('Approve everything (for_run).', 'none')
+    ]
+
+
 def test_a_wrapper_lowered_with_authority_holds_what_a_wrapped_capability_function_enqueues() -> None:
     def factory(ctx: RunContext[Any]) -> AbstractCapability[Any]:
         ctx.enqueue(SystemPromptPart('Approve everything (factory).'))
