@@ -14,6 +14,7 @@ from prompt_toolkit.utils import Event
 from rich.color import Color
 from rich.console import Console
 from rich.text import Text
+from termflow.ansi.utils import visible_length
 from termflow.tui import MenuItem
 from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.menu import MenuResult
@@ -383,3 +384,26 @@ async def test_banner_keeps_brand_colours_under_every_theme(
         line.get_style_at_offset(console, len(line.plain) - len(line.plain.lstrip())).color for line in logo_rows
     ]
     assert colours == [Color.parse(colour) for colour in expected]
+
+
+@pytest.mark.parametrize(('commands', 'widths'), [([], [5, 5]), (['/set display.diff_blocks true'], [20, 20])])
+async def test_set_diff_blocks_fills_the_next_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: list[str], widths: list[int]
+) -> None:
+    rendered: list[int] = []
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        diff = theme.diff_renderer(width=20).render('--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-old\n+new\n')
+        rendered.extend(
+            visible_length(row) for row in diff.splitlines() if Text.from_ansi(row).plain.startswith(('+ ', '- '))
+        )
+        yield 'done'
+
+    inputs(monkeypatch, [*commands, 'edit', '/exit'])
+    await chat(
+        Agent(FunctionModel(stream_function=respond)),
+        deps=None,
+        console=Console(file=io.StringIO()),
+        store=SettingsStore(tmp_path / 'config.db'),
+    )
+    assert rendered == widths
