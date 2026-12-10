@@ -30,10 +30,10 @@ from pydantic_ai_pax.models.model_settings import (
     with_codex_speed,
 )
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, parse_model, provider_of
-from pydantic_ai_pax.plugins.menus import Dialogs, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.custom_params import edit_custom_params
-from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
-from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldRow, Runners, first_error, shown
+from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
+from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
@@ -514,7 +514,17 @@ async def model_settings_command(context: CommandContext, args: list[str], *, ru
         return '\n'.join(messages) or 'No changes.'
     name = args[0]
     if name not in configurable_models(context):
-        raise ValueError(f'Model not added: {name}. Use /model add {name} first.')
+        if (chain := chain_name(name)) is not None:
+            raise ValueError(f'No chain named `{chain}`. Create one with `/model chains`.')
+        await to_thread.run_sync(context.validate, 'model', name)
+        if not await TerminalDialogs(runners).confirm(
+            title=f'Create {name}?',
+            yes='Create model',
+            no='Cancel',
+            description='Add this model and open its settings.',
+        ):
+            return 'No changes.'
+        await to_thread.run_sync(partial(context.store.add_model, name=name))
     messages = await run_settings_menu(
         model_settings_menu(context.store, name, settings_as=context.settings_model(name)), runners
     )

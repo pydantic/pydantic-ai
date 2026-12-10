@@ -50,8 +50,11 @@ def raise_retry(result: T | RetryRequest) -> T:
     return result
 
 
-# `_monty_exec.in_temporal_workflow` asks Temporal directly, because only Temporal needs Monty
-# called through a portal. This one covers every engine.
+# `_monty_exec.in_temporal_workflow` and `in_durable_task_orchestration` ask one engine directly. `CodeMode`
+# reads its portal choice from the engine spec, and still asks Temporal for its `workflow.patched` guard and
+# its fallback for the deprecated `TemporalAgent`, and Azure Durable Task for its turns' ASCII-escaped wire
+# budget. `DynamicWorkflow` asks Temporal for its portal choice, and both ask Azure Durable Task, through
+# `unbounded_replay_engine`, whether to refuse snippets that nothing bounds. This one covers every engine.
 def in_durable_context(ctx: RunContext[Any]) -> bool:
     """Whether this code runs inside the durable workflow or flow of the run's durability capability.
 

@@ -13,6 +13,7 @@ from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias
 
+import anyio
 from pydantic import TypeAdapter
 from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict, TypeIs
@@ -104,7 +105,7 @@ from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
 if TYPE_CHECKING:
     from anyio.from_thread import BlockingPortal
 
-    from pydantic_ai_harness.code_mode._speculation import SpeculationCoordinator
+    from pydantic_ai_harness.code_mode._speculation import SpeculationCoordinator, SpeculativeCall
 
 # Deprecated: a positional `(name, args, kwargs)` OS callback. Pass Monty's keyword-only `OsHandler`
 # instead; this form is still accepted and will be removed in the next breaking release.
@@ -227,6 +228,25 @@ def _in_replayed_durable_code(ctx: RunContext[object]) -> bool:
     Engines that run container code once, such as Prefect and Render Workflows, keep the limit.
     """
     return (spec := durable_engine_spec(ctx)) is not None and spec.replays_orchestrator_code
+
+
+def _in_temporal_agent_workflow(ctx: RunContext[object]) -> bool:
+    """Whether this runs in a Temporal workflow with no durability capability active, as under `TemporalAgent`.
+
+    TODO(v3): remove with the deprecated `TemporalAgent`, whose runs have no capability to declare an engine spec.
+    """
+    return durable_engine_spec(ctx) is None and in_temporal_workflow()
+
+
+def _blocks_thread_wakeups(ctx: RunContext[object]) -> bool:
+    """Whether the durable container's event loop can't be woken from another thread, as the engine spec declares.
+
+    Monty completes each call from a thread of its own, so there it's called through a blocking portal, which
+    holds orchestrator code until the sandbox suspends. A snippet's turns therefore run in their own durable
+    units where they can.
+    """
+    spec = durable_engine_spec(ctx)
+    return (spec is not None and not spec.thread_wakeable_loop) or _in_temporal_agent_workflow(ctx)
 
 
 def _durable_run_ending_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
@@ -869,6 +889,22 @@ class RunCodeExecution:
     # The digests of the typed file items tool results handed the sandbox: the session's record, which each
     # feed points this at, so a file kept in a variable can be returned by a later call.
     file_digests: set[str] = field(default_factory=set[str])
+    # Speculative launches dispatches took over, which the feed stops if it ends before they do.
+    claimed_launches: list[SpeculativeCall] = field(default_factory=list['SpeculativeCall'])
+
+    async def stop_claimed_launches(self) -> None:
+        """Cancel each claimed launch still running, for a dispatch that could not stop its own.
+
+        A cancelled dispatch stops its launch, but a task cancelled before its first step never runs its coroutine,
+        and the claim took the launch off every queue, so nothing else would before the run ends. The wait is
+        bounded: a launch gives up on its tool after `CANCEL_TIMEOUT_SECONDS`.
+        """
+        for launch in self.claimed_launches:
+            launch.work.cancel()
+        with anyio.CancelScope(shield=True):
+            for launch in self.claimed_launches:
+                await launch.work.wait()
+        self.claimed_launches.clear()
 
     @property
     def output_accepted(self) -> bool:
@@ -1609,11 +1645,11 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         *,
         type_check_stubs: str | None,
         limits: ResourceLimits,
-        replays: bool,
+        blocks_thread_wakeups: bool,
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
         """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
         read_only_mounts = requires_read_only_mounts(tuple(ctx.capabilities.values()), ctx)
-        if replays and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:
+        if blocks_thread_wakeups and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:
             # The configured limits: Monty's elapsed-time check is replay-safe in an activity, and it is
             # what stops a turn, since neither engine's timeout stops a running activity.
             feed = TurnFeed(
@@ -1627,7 +1663,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             return partial(feed.start, code, type_check_stubs), None
         type_check = type_check_stubs is not None
         session = await run_state.get_session(
-            type_check=type_check, type_check_stubs=type_check_stubs, limits=limits, use_portal=in_temporal_workflow()
+            type_check=type_check, type_check_stubs=type_check_stubs, limits=limits, use_portal=blocks_thread_wakeups
         )
         start = partial(
             session.feed_start,
@@ -1665,6 +1701,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             if retry is None:
                 raise
             raise retry from exc
+        finally:
+            await execution.stop_claimed_launches()
         run_state.has_executed_feed = True
         return completed
 
@@ -1757,13 +1795,16 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # behavior as a normal call while presenting one combined result to the model.
         capture = execution.capture
 
-        # Temporal workflow code and Durable Task orchestrator code both replay. Under Durable Task every turn
-        # runs as an activity (see `_refuse_unbounded_snippets`), so only Temporal calls Monty through a portal.
-        replays = in_temporal_workflow() or in_durable_task_orchestration()
+        # Where the engine's loop can't be woken from another thread, a snippet's turns run in durable units when
+        # they can. Under Azure Durable Task they always do (see `_refuse_unbounded_snippets`), so only Temporal
+        # calls a live session through the portal.
+        blocks_thread_wakeups = _blocks_thread_wakeups(ctx)
         configured = _resolve_resource_limits(self.resource_limits)
-        limits = replay_safe_limits(configured, replayed=replays or _in_replayed_durable_code(ctx))
+        limits = replay_safe_limits(
+            configured, replayed=_in_replayed_durable_code(ctx) or _in_temporal_agent_workflow(ctx)
+        )
         reraise = _durable_run_ending_error_types(ctx)
-        if repl is not None and await repl.restore(run_state, limits=limits, use_portal=in_temporal_workflow()):
+        if repl is not None and await repl.restore(run_state, limits=limits, use_portal=blocks_thread_wakeups):
             # The type checker would reject the names the restored state defines.
             fresh_repl = type_check = False
         # Set after any restore, which can reset the session and with it the record.
@@ -1792,7 +1833,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 capture,
                 type_check_stubs=type_check_stubs if type_check else None,
                 limits=limits,
-                replays=replays,
+                blocks_thread_wakeups=blocks_thread_wakeups,
             )
             return await self._feed(executor(portal=portal), start, run_state, execution, fresh_repl=fresh_repl)
 
@@ -1915,6 +1956,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         if speculation is not None:
             claimed = speculation.claim(execution.parent_tool_call_id, sandbox_name, kwargs)
             if claimed is not None:
+                execution.claimed_launches.append(claimed)
                 return speculation.adopt(ctx, execution, claimed, call_part)
         return self._run_tool_call(ctx, execution, tool_manager, sandbox_name, call_part)
 
