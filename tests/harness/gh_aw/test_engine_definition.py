@@ -32,7 +32,7 @@ from http.client import HTTPMessage
 from io import BytesIO
 from pathlib import Path
 from types import ModuleType
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 import yaml
@@ -41,6 +41,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai import Agent, ModelMessage, NativeToolCallPart, NativeToolReturnPart, RunContext, ToolReturnPart
+from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FunctionToolResultEvent,
@@ -54,6 +55,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaThinkingPart, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 if shutil.which('node') is None:  # pragma: no cover
     pytest.skip('the gh-aw harness script is JavaScript and needs node', allow_module_level=True)
@@ -1553,6 +1555,18 @@ async def test_imported_tools_and_gateway_mcp_tools_both_execute(
     )
     monkeypatch.setenv('GH_AW_MCP_CONFIG', invocation.env['GH_AW_MCP_CONFIG'])
     monkeypatch.delitem(sys.modules, 'custom_agent', raising=False)
+    # The wrapper builds its gateway toolsets with `load_mcp_toolsets`, which leaves
+    # `init_timeout` at the 5-second default. A cold `tests/mcp_server.py` start on a stalled
+    # runner can outlast that and fail the handshake -- the flake `tests/test_toolsets.py`
+    # avoids by passing `READINESS_WAIT_TIMEOUT`. The construction happens inside the generated
+    # module, so stretch the same budget here instead.
+    original_mcp_init = MCPToolset.__init__
+
+    def patient_mcp_init(toolset: MCPToolset, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault('init_timeout', READINESS_WAIT_TIMEOUT)
+        original_mcp_init(toolset, *args, **kwargs)
+
+    monkeypatch.setattr(MCPToolset, '__init__', patient_mcp_init)
     # Off the event loop, as the launcher imports it: a first import of `pydantic_ai.mcp` scans package files.
     module = await asyncio.to_thread(import_generated_agent, invocation, monkeypatch)
     agent: Agent[None, str] = module.agent
