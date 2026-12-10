@@ -25,6 +25,8 @@ from pydantic_ai import (
 )
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
+    BinaryContent,
+    FilePart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -439,7 +441,8 @@ async def test_the_shell_shows_the_model_window_without_compaction(
 
 def test_tool_status_transitions() -> None:
     status = Status()
-    status.observe(PartStartEvent(index=0, part=NativeToolCallPart('web_search', {})))
+    status.observe(PartStartEvent(index=0, part=FilePart(content=BinaryContent(data=b'x', media_type='text/plain'))))
+    assert status.activity == 'ready'
     call = ToolCallPart('shell', {})
     status.observe(PartStartEvent(index=0, part=call))
     assert status.activity == 'tool: shell'

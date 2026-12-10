@@ -18,6 +18,7 @@ from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolRes
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
+    ModelResponsePart,
     NativeToolCallPart,
     TextPart,
     TextPartDelta,
@@ -199,27 +200,31 @@ class Status:
             self.text_updates += 1
             self._streamed_text = True
 
+    def _observe_part_start(self, part: ModelResponsePart) -> None:
+        if isinstance(part, (TextPart, ThinkingPart)):
+            self.streamed_chars += len(part.content)
+            self.activity = 'thinking' if isinstance(part, ThinkingPart) else 'responding'
+        elif isinstance(part, (ToolCallPart, NativeToolCallPart)):
+            self.streamed_chars += len(part.args_as_json_str())
+            name = native_call(part).tool_name if isinstance(part, NativeToolCallPart) else part.tool_name
+            self.activity = f'tool: {name}'
+
     def observe(self, event: AgentStreamEvent) -> None:
         """Include text, thinking, and streamed tool arguments in the estimate."""
         self._observe_text(event)
-        match native_stream_event(event) or event:
-            case PartStartEvent(part=(TextPart() | ThinkingPart()) as part):
-                self.streamed_chars += len(part.content)
-                self.activity = 'thinking' if isinstance(part, ThinkingPart) else 'responding'
-            case PartStartEvent(part=(ToolCallPart() | NativeToolCallPart()) as part):
-                self.streamed_chars += len(part.args_as_json_str())
-                name = native_call(part).tool_name if isinstance(part, NativeToolCallPart) else part.tool_name
-                self.activity = f'tool: {name}'
-            case PartDeltaEvent(delta=TextPartDelta(content_delta=delta) | ThinkingPartDelta(content_delta=delta)):
-                self.streamed_chars += len(delta or '')
-            case PartDeltaEvent(delta=ToolCallPartDelta(args_delta=str() as delta)):
-                self.streamed_chars += len(delta)
-            case FunctionToolCallEvent(part=part):
-                self.activity = f'running: {part.tool_name}'
-            case FunctionToolResultEvent():
-                self.activity = 'working'
-            case _:
-                pass
+        event = native_stream_event(event) or event
+        if isinstance(event, PartStartEvent):
+            self._observe_part_start(event.part)
+        elif isinstance(event, PartDeltaEvent):
+            delta = event.delta
+            if isinstance(delta, (TextPartDelta, ThinkingPartDelta)):
+                self.streamed_chars += len(delta.content_delta or '')
+            elif isinstance(delta, ToolCallPartDelta) and isinstance(delta.args_delta, str):
+                self.streamed_chars += len(delta.args_delta)
+        elif isinstance(event, FunctionToolCallEvent):
+            self.activity = f'running: {event.part.tool_name}'
+        elif isinstance(event, FunctionToolResultEvent):
+            self.activity = 'working'
 
     def segments(self, frame: str = '') -> tuple[str, ...]:
         """The configured visible fields, sharing the toolbar's boundaries and conditional visibility."""
