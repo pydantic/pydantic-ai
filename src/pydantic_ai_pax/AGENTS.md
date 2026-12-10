@@ -49,8 +49,8 @@ they agree in the same PR.
   methods, which the loader calls once per load (`collect`), after awaiting
   `prepare()`. No registration calls, no module-level dicts, no import-time side
   effects. Tests call `load_plugin(PluginClass, host)`; it raises `TypeError` for
-  a plugin that overrides `prepare`, whose tests call `from_host`, then
-  `await plugin.prepare()`, then `collect`.
+  a plugin that overrides `prepare`, whose tests use
+  `await prepare_plugin(PluginClass, host)`.
 - **One method per moment, one typed event per method.** A handler never receives
   `*args`, `**kwargs`, `dict`, or `context: object = None`.
 - **No string sub-dispatch.** A handler does not receive `event_type: str` and
@@ -312,8 +312,9 @@ passes the same trigger to `RelevanceCompaction`. While `run.decision_model` is 
 (`models/decision_model.py`) and harness `RelevanceCompaction`, judged by that model, leads the automatic
 chain; a model with no endpoint prints a notice and leaves the plain chain. `/compact` builds its chain
 without the judge, since `RelevanceCompaction` keeps a history that already fits its target. Because the
-plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeError`; tests use
-`collect(CompactionPlugin.from_host(...))`, or await `prepare` first. Harness owns the trigger; do not add
+plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeError`; use
+`await prepare_plugin(CompactionPlugin, ...)` in tests, or `collect(CompactionPlugin.from_host(...))` when
+skipping `prepare`. Harness owns the trigger; do not add
 threshold math or an orchestrator in Pax. Register the usage gauge after the
 chain so yellow means the compacted request still exceeds the threshold.
 `/compact` drives the chain without the judge, regardless of threshold, keeps the result only
@@ -349,8 +350,8 @@ yet, such as a resumed one, reads its last response's `context_tokens`.
 1. Add the event dataclass and an `on_*` method (or a `get_*` method with a
    no-op default) to `Plugin`, and route it in `_HANDLERS` or `collect`.
 2. Fire it, or read the collected value, from exactly one place in the shell.
-3. Document it in `PLUGINS.md` in the table it belongs to, and in
-   `docs/declarative-plugins.md` if it changes the design.
+3. Document it in the "What a plugin declares" table in `docs/writing-plugins.md`,
+   and in `docs/declarative-plugins.md` if it changes the design.
 
 ## The `/plugins`, `/set`, `/theme`, `/model`, and `/model add` menus
 
