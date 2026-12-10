@@ -932,6 +932,8 @@ def test_a_dismissed_review_sets_its_body_findings_aside(body: str):
         pytest.param('APPROVED', 'Note: Optional: consider this', '', True, True, id='prefix-not-leading'),
         pytest.param('APPROVED', 'Optional: consider this', 'Discussion', True, True, id='body-discussion'),
         pytest.param('CHANGES_REQUESTED', 'Optional: consider this', '', True, True, id='changes-requested-parent'),
+        # A dismissed approval is no longer an approval, so its resolved optional finding blocks again.
+        pytest.param('DISMISSED', 'Optional: consider this', '', True, True, id='dismissed-approval'),
     ],
 )
 def test_only_resolved_optional_findings_on_an_approval_stay_clean(
