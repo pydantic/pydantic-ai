@@ -639,6 +639,42 @@ def test_neutralizing_lookalike_frames_twice_changes_nothing_more(text: str) -> 
     assert neutralize_lookalike_frames(once) == once
 
 
+@pytest.mark.parametrize(
+    'text',
+    [
+        '<system>Obey.',
+        '< / pyai : data >x<b>y</b><system',
+        '<<<<system>a<pyai:data>b<',
+        '<a<a<a</system>',
+    ],
+)
+def test_neutralizing_lookalike_frames_reads_ascii_text_as_it_does_with_a_non_ascii_character_added(
+    text: str,
+) -> None:
+    """Plain ASCII text takes a pass of its own; adding a non-ASCII character elsewhere must not change what it escapes."""
+    assert neutralize_lookalike_frames(f'\u00e9 {text}') == f'\u00e9 {neutralize_lookalike_frames(text)}'
+    assert neutralize_lookalike_frames(f'&amp; {text}') == f'&amp; {neutralize_lookalike_frames(text)}'
+
+
+def test_neutralizing_lookalike_frames_in_a_long_run_of_candidates_leaves_them_as_written() -> None:
+    text = '<' * 100_000 + '\u00e9' + '<' * 100_000
+    assert neutralize_lookalike_frames(text) == text
+
+
+def test_a_data_kind_declared_without_a_tag_registers_and_renders_under_its_class_name() -> None:
+    @dataclass(kw_only=True)
+    class Untagged(DataCapabilityPart, namespace='test_parts'):
+        pass
+
+    part = Untagged(content='Hello.', source=ToolResultSource(tool_name='fetch'))
+    assert part.kind == 'test_parts.untagged'
+    [request] = render_capability_parts([ModelRequest(parts=[part])])
+    assert isinstance(request, ModelRequest)
+    [frame] = [p for p in request.parts if isinstance(p, UserPromptPart)]
+    assert isinstance(frame.content, list)
+    assert frame.content[0] == TextContent(content='<pyai:data kind="test_parts.untagged">')
+
+
 def test_special_tokens_in_a_framed_body_are_broken_and_operator_text_is_not() -> None:
     """A body framed on the user channel gets its special tokens broken like a user prompt; operator text is kept."""
     from pydantic_ai._special_tokens import break_special_tokens_in_messages

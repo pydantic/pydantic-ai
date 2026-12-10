@@ -943,17 +943,33 @@ def neutralize_lookalike_frames(text: str) -> str:
 
     Each possible tag is read up to the next character that could start another, so the pass stays linear in the
     length of the text, and a tag cut off there counts, as one cut off at the end of the text does.
+
+    Plain ASCII text without an `&` is the common case, and `_comparable` leaves it as it is: one pattern pass over it
+    finds every tag, without a step per `<`.
     """
-    starts = [match.start() for match in _TAG_START.finditer(text)]
+    if text.isascii() and '&' not in text:
+        return neutralize_tags(_lookalike_frame.sub(_escape_opener, text))
     pieces: list[str] = []
     last = 0
-    for start, end in zip(starts, [*starts[1:], len(text)]):
-        if text[start] not in '&\uff06\ufe60' and _lookalike_frame.match(_comparable(text[start:end])) is not None:
+    starts = _TAG_START.finditer(text)
+    following = next(starts, None)
+    while following is not None:
+        start = following.start()
+        following = next(starts, None)
+        if text[start] in '&\uff06\ufe60':
+            continue
+        segment = text[start : following.start() if following else len(text)]
+        if _lookalike_frame.match(_comparable(segment)) is not None:
             pieces.append(text[last:start])
             pieces.append('&lt;')
             last = start + 1
     pieces.append(text[last:])
     return neutralize_tags(''.join(pieces))
+
+
+def _escape_opener(match: re.Match[str]) -> str:
+    """The lookalike tag `match` with its `<` escaped as `&lt;`."""
+    return '&lt;' + match.group()[1:]
 
 
 def resembles_frame(text: str) -> bool:
