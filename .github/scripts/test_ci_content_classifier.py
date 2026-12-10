@@ -659,6 +659,12 @@ def test_python_test_jobs_use_content_only_output():
         assert job['if'] == "needs.classify.outputs.content_only != 'true'"
 
 
+def test_harness_integration_changes_skips_where_no_live_job_can_run():
+    job = CONDITIONAL_JOB_ADAPTER.validate_python(_workflow()['jobs']['harness-integration-changes'])
+    for output in ('content_only', 'clai2_only'):
+        assert f"needs.classify.outputs.{output} != 'true'" in job['if']
+
+
 def test_docs_only_job_runs_docs_and_skill_example_tests():
     docs_job = JOB_STEPS_ADAPTER.validate_python(_workflow()['jobs']['docs-only'])
     snippet_steps = [step for step in docs_job['steps'] if step.get('name') == 'Test documentation snippets']
