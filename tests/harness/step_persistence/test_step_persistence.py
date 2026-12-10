@@ -1662,7 +1662,9 @@ class TestOnRunErrorSnapshot:
     These run-level tests assert the resume point a failed run ends up with,
     not which hook wrote it. Since `after_node_run` folds the pending request
     into its `CallToolsNode` snapshot (#373), a resolved tool cycle is already
-    durable before any error path runs.
+    durable before any error path runs. The dedup tests additionally pin that
+    an unchanged history is written and announced once per save site by
+    counting snapshots, `SnapshotSavedEvent`s, and idempotency keys.
     """
 
     async def test_rescues_provider_valid_history_when_next_model_request_raises(self) -> None:
