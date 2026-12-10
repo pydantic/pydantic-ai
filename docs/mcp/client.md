@@ -59,6 +59,8 @@ A stdio server's subprocess starts with the toolset's first connection. FastMCP'
 
 Note that a shared `MCPToolset` instance connects to the server as a single identity; if your users have their own credentials for the MCP server, see [per-user authentication](#per-user-authentication).
 
+If you set [`log_level`][pydantic_ai.mcp.MCPToolset.log_level] and the server doesn't handle `logging/setLevel` (it answers "method not found"), `MCPToolset` warns and connects without applying it.
+
 ### Streamable HTTP
 
 The [Streamable HTTP](https://modelcontextprotocol.io/introduction#streamable-http) transport is the recommended way to connect to a remote MCP server.
@@ -112,7 +114,7 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 
 To visualise this clearly and see the tool call, run `uvx logfire-cli wizard --task pydantic-ai` once from your project. It [sets up Logfire](../logfire.md#using-logfire) and has your coding agent add these three lines:
 
-```python {title="mcp_streamable_http_client_logfire.py" test="skip"}
+```python {title="mcp_streamable_http_client_logfire.py"}
 import logfire
 
 logfire.configure()
@@ -126,7 +128,7 @@ The [HTTP + Server-Sent Events](https://modelcontextprotocol.io/specification/20
 !!! note
     The SSE transport in MCP is deprecated. You should prefer Streamable HTTP for new deployments.
 
-```python {title="mcp_sse_client.py" test="skip"}
+```python {title="mcp_sse_client.py"}
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
 
@@ -138,7 +140,7 @@ agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 
 MCP also offers the [stdio transport](https://modelcontextprotocol.io/specification/2024-11-05/basic/transports#stdio), where the server is run as a subprocess and communicates with the client over `stdin` and `stdout`. Pass a path to a Python or Node.js script, or build a [`StdioTransport`](https://gofastmcp.com/clients/transports) for full control over the command, arguments, and environment.
 
-```python {title="mcp_stdio_client.py" test="skip"}
+```python {title="mcp_stdio_client.py"}
 from fastmcp.client.transports import StdioTransport
 
 from pydantic_ai import Agent
@@ -251,7 +253,7 @@ When loading this configuration with [`load_mcp_toolsets()`][pydantic_ai.mcp.loa
 
 ### Usage
 
-```python {title="mcp_config_loader.py" test="skip"}
+```python {title="mcp_config_loader.py" test="skip - loads mcp_config.json and starts the MCP servers it lists"}
 from pydantic_ai import Agent
 from pydantic_ai.mcp import load_mcp_toolsets
 
@@ -270,7 +272,7 @@ async def main():
 
 `MCPToolset` accepts a `process_tool_call` callback that lets you customize tool call requests and their responses. A common use case is to inject metadata that the server-side handler needs to read:
 
-```python {title="mcp_process_tool_call.py" requires="mcp_server.py" test="skip"}
+```python {title="mcp_process_tool_call.py" requires="mcp_server.py" test="skip - starts an MCP server over stdio"}
 from typing import Any
 
 from fastmcp.client.transports import StdioTransport
@@ -357,7 +359,7 @@ This is the MCP equivalent of the [tool retry](../tools-advanced.md#tool-retries
 
 When connecting to multiple MCP servers that might provide tools with the same name, wrap each `MCPToolset` with [`.prefixed(...)`][pydantic_ai.toolsets.AbstractToolset.prefixed] to prepend a prefix to its tool names:
 
-```python {title="mcp_tool_prefix.py" test="skip"}
+```python {title="mcp_tool_prefix.py"}
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
 
@@ -379,7 +381,7 @@ If you already know the server's tools, pass them as `tools=` to build the agent
 
 Get the list from [`list_tools()`][pydantic_ai.mcp.MCPToolset.list_tools], once and ahead of time, for example when you deploy, and keep it wherever suits your app. The tools are Pydantic models, so a [`TypeAdapter`][pydantic.TypeAdapter] can store them as JSON and load them back:
 
-```python {title="mcp_kept_tools.py" test="skip"}
+```python {title="mcp_kept_tools.py" test="skip - lists the tools of a running MCP server"}
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
 
@@ -395,7 +397,7 @@ async def main():
     print(result.output)
 ```
 
-```python {title="mcp_kept_tools_storage.py" test="skip"}
+```python {title="mcp_kept_tools_storage.py"}
 from pathlib import Path
 
 from mcp import types as mcp_types
@@ -429,7 +431,7 @@ The tools are built from the list exactly as from a live listing, and work with 
 
 MCP servers can provide instructions during initialization that give context about how to best interact with the server's tools. These are accessible via [`MCPToolset.instructions`][pydantic_ai.mcp.MCPToolset.instructions] after the connection is established, and can be added to the agent's instructions by setting `include_instructions=True`:
 
-```python {title="mcp_server_include_instructions.py" test="skip"}
+```python {title="mcp_server_include_instructions.py"}
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
 
@@ -532,7 +534,7 @@ if __name__ == '__main__':
 
 Then we can read them from the client:
 
-```python {title="mcp_resources.py" requires="mcp_resource_server.py" test="skip"}
+```python {title="mcp_resources.py" requires="mcp_resource_server.py" test="skip - reads the resources of a running MCP server"}
 import asyncio
 
 from fastmcp.client.transports import StdioTransport
@@ -566,7 +568,7 @@ _(This example is complete, it can be run "as is")_
 
 An [MCP App](https://modelcontextprotocol.io/extensions/apps/overview) is an HTML page a server attaches to a tool through the tool's `_meta.ui.resourceUri`. Pydantic AI doesn't render it; it gives your frontend what it needs to.
 
-When the agent calls such a tool, the [`ToolReturn`][pydantic_ai.messages.ToolReturn] carries an [`MCPAppToolResult`][pydantic_ai.mcp.MCPAppToolResult] in `metadata['mcp_app']`: the resource URI, the model's arguments, the full MCP result with `structuredContent` and `_meta`, and the toolset `id`. The model doesn't see it. The [AG-UI](../ui/ag-ui.md#mcp-apps) and [Vercel AI](../ui/vercel-ai.md#mcp-apps) adapters send it to the frontend. If a [`process_tool_call`](#tool-call-customization) hook changes the result or doesn't call the tool, it isn't attached. A [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] around the toolset that edits results gets this `ToolReturn` for app tools, so it should edit `return_value`, and drop `metadata` if the page mustn't see the original.
+When the agent calls such a tool, the [`ToolReturn`][pydantic_ai.messages.ToolReturn] carries an [`MCPAppToolResult`][pydantic_ai.mcp.MCPAppToolResult] in `metadata['mcp_app']`: the resource URI, the model's arguments, the full MCP result with `structuredContent` and `_meta`, and the toolset `id`. The model doesn't see it. The [AG-UI](../ui/ag-ui.md#mcp-apps) and [Vercel AI](../ui/vercel-ai.md#mcp-apps) adapters send it to the frontend. `tool_input` holds the model's arguments that reach the toolset unchanged, and is empty when the run's message history doesn't identify the model's call. Pass the credentials an MCP server needs in its transport headers or `http_client`, or add them in `process_tool_call`, not in the tool's arguments. If a [`process_tool_call`](#tool-call-customization) hook changes the result or doesn't call the tool, it isn't attached. A [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] around the toolset that edits results gets this `ToolReturn` for app tools, so it should edit `return_value`, and drop `metadata` if the page mustn't see the original.
 
 Your frontend needs three things from your backend:
 
@@ -611,7 +613,7 @@ Use one `MCPToolset` per server, and keep it entered (`async with weather:`) whi
 
 [`capabilities.extensions`][pydantic_ai.mcp.ServerCapabilities.extensions] lists the extensions a server supports; MCP Apps servers list `'io.modelcontextprotocol/ui'`. Some servers only offer app tools to clients that advertise the matching client extension. `MCPToolset` doesn't by default. On FastMCP 4, pass a client that does; FastMCP 3 clients can't:
 
-```python {title="mcp_apps_extension.py" test="skip"}
+```python {title="mcp_apps_extension.py"}
 from fastmcp import Client
 from mcp.client import advertise
 
@@ -679,7 +681,7 @@ If each user needs more than their own credentials, such as a server URL of thei
 
 In some environments you need to tweak how HTTPS connections are established — for example to trust an internal Certificate Authority, present a client certificate for **mTLS**, or (during local development only!) disable certificate verification altogether. `MCPToolset` exposes an `http_client` parameter so you can pass your own pre-configured [`httpx2.AsyncClient`](https://httpx2.pydantic.dev/async/):
 
-```python {title="mcp_custom_tls_client.py" test="skip"}
+```python {title="mcp_custom_tls_client.py"}
 import ssl
 
 import httpx2
@@ -710,7 +712,7 @@ When connecting to an MCP server, you can optionally specify an [Implementation]
 - Debugging and monitoring MCP connections
 - Version-specific feature negotiation
 
-```python {title="mcp_client_with_name.py" test="skip"}
+```python {title="mcp_client_with_name.py"}
 from mcp import types as mcp_types
 
 from pydantic_ai.mcp import MCPToolset
@@ -801,7 +803,7 @@ Let's say we have an MCP server that wants to use sampling (in this case to gene
 
 Using this server with an `Agent` will automatically allow sampling:
 
-```python {title="sampling_mcp_client.py" requires="generate_svg.py" test="skip"}
+```python {title="sampling_mcp_client.py" requires="generate_svg.py" test="skip - starts the generate_svg.py MCP server over stdio"}
 from fastmcp.client.transports import StdioTransport
 
 from pydantic_ai import Agent
@@ -827,7 +829,7 @@ Sampling and elicitation are requests a server makes while one of its tools is r
 - **By ending the tool call** with an `InputRequiredResult` that lists what it needs. This is how the 2026-07-28 MCP protocol does it: the FastMCP 4 client answers through `sampling_model` and `elicitation_handler`, then calls the tool again with the answers.
 - **In the middle of the tool call**, like `ctx.session.create_message()` and `ctx.elicit()` in this page's examples, or [`MCPSamplingModel`][pydantic_ai.models.mcp_sampling.MCPSamplingModel]. The 2026-07-28 protocol forbids this, so on FastMCP 4's default connection the server's call fails with `NoBackChannelError`. It works with FastMCP 3, or with a FastMCP 4 `Client` you build in legacy mode and pass to `MCPToolset`:
 
-```python {title="legacy_session.py" test="skip"}
+```python {title="legacy_session.py" test="skip - starts the generate_svg.py MCP server over stdio"}
 from fastmcp.client import Client
 from fastmcp.client.transports import StdioTransport
 
@@ -907,7 +909,7 @@ if __name__ == '__main__':
 
 This server demonstrates elicitation by requesting structured booking details from the client when the `book_table` tool is called. Here's how to wire up the matching client:
 
-```python {title="client_example.py" requires="restaurant_server.py" test="skip"}
+```python {title="client_example.py" requires="restaurant_server.py" test="skip - answers elicitation requests with input()"}
 import asyncio
 from typing import Any
 
