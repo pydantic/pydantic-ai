@@ -12,7 +12,7 @@ import inspect
 import json
 import re
 from functools import partial
-from typing import TYPE_CHECKING, Annotated, Protocol, TypeGuard
+from typing import Annotated, Protocol, TypeGuard
 from urllib.parse import urlsplit
 
 from anyio import to_thread
@@ -29,9 +29,6 @@ from pydantic_ai_pax.models import hosted
 from pydantic_ai_pax.models.profiles import account, parse_model
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs
-
-if TYPE_CHECKING:
-    from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 
 CONNECTIONS = ('openrouter', 'vllm')
 """Providers whose profile is a full connection, signed in the way `/model add` connects them."""
@@ -83,7 +80,7 @@ KEYED_ELSEWHERE = ('openrouter', 'vllm', 'github-copilot', 'openai-codex')
 class KeyedProvider(Protocol):
     """A provider class that can be built from string options, such as an API key alone."""
 
-    def __call__(self, **options: str) -> 'Provider[object] | OpenAICompatibleProvider':
+    def __call__(self, **options: str) -> hosted.InferenceProvider:
         """Build the provider."""
         ...
 
@@ -216,9 +213,7 @@ def model(name: str, *, base_url: str | None = None, api_key: str | None = None)
     return hosted.model(f'{ref.provider}:{ref.name}', provider_factory=lambda _: provider)
 
 
-def build_provider(
-    provider: str, *, key: str | None = None, base_url: str | None = None
-) -> 'Provider[object] | OpenAICompatibleProvider':
+def build_provider(provider: str, *, key: str | None = None, base_url: str | None = None) -> hosted.InferenceProvider:
     """The provider core would build for `provider:` models, with `key` and `base_url` instead of the environment's.
 
     A `gateway/` route goes through core's gateway provider, as `infer_provider` does. Other settings,

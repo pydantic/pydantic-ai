@@ -40,6 +40,8 @@ async def test_hosted_chat_completion(name: str, stream: bool, monkeypatch: pyte
     assert output.strip().rstrip('.') == 'OK'
 
 
+# The tests below make no request: they check which key and endpoint Pax selects, which no cassette records,
+# and there are no OrcaRouter or Synthetic credentials to record with.
 SERVICES = (
     ('orcarouter', 'https://api.orcarouter.ai/v1/'),
     ('refuseless', 'https://api.refuseless.com/v1/'),
@@ -76,7 +78,7 @@ async def test_missing_key_never_falls_back_to_openai(
     monkeypatch.delenv(f'{provider.upper()}_API_KEY', raising=False)
     monkeypatch.setenv('OPENAI_API_KEY', 'never-send-this')
     resolver = ModelResolver(console=Console(file=io.StringIO()))
-    with pytest.raises(UserError, match=f'Set {provider.upper()}_API_KEY or connect with /login {provider}'):
+    with pytest.raises(UserError, match=f'Set `{provider.upper()}_API_KEY` or connect with `/login {provider}`'):
         await resolver.resolve(f'{provider}:model')
 
 

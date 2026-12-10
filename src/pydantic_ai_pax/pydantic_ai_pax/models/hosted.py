@@ -2,7 +2,7 @@
 
 import os
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeAlias
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, infer_model
@@ -10,6 +10,9 @@ from pydantic_ai.providers import Provider
 
 if TYPE_CHECKING:
     from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+InferenceProvider: TypeAlias = 'Provider[object] | OpenAICompatibleProvider'
+"""A core provider class, or the named OpenAI-compatible provider these services use."""
 
 ENDPOINTS = {
     'orcarouter': 'https://api.orcarouter.ai/v1',
@@ -34,11 +37,11 @@ def provider(name: str, *, api_key: str | None = None, base_url: str | None = No
     variable = f'{name.upper()}_API_KEY'
     key = api_key if api_key is not None else os.environ.get(variable)
     if not key:
-        raise UserError(f'Set {variable} or connect with /login {name}.')
+        raise UserError(f'Set `{variable}` or connect with `/login {name}`.')
     return OpenAICompatibleProvider(name, base_url=base_url or ENDPOINTS[name], api_key=key)
 
 
-def model(name: str, *, provider_factory: Callable[[str], 'Provider[object] | OpenAICompatibleProvider']) -> Model:
+def model(name: str, *, provider_factory: Callable[[str], InferenceProvider]) -> Model:
     """Resolve hosted names locally and leave core's names on its own inference path."""
     prefix, _, model_name = name.partition(':')
     if prefix not in ENDPOINTS:
