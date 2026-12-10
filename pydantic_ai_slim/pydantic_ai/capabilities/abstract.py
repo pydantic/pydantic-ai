@@ -452,6 +452,13 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return merge_capability_fields(capabilities)
 
+    def _id_is_content(self) -> bool:
+        """Whether this capability's `id` comes from run content, such as a file in the workspace.
+
+        A trace then records the id only when the run includes content, like the rest of that content.
+        """
+        return False
+
     def _derived_id_source(self) -> str | None:
         """What this capability derived its `id` from, or `None` if it was given one or has none.
 

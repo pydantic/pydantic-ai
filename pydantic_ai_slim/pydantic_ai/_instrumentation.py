@@ -792,7 +792,10 @@ def _records_id(
     include_content: bool,
 ) -> bool:
     """Whether a trace may record the id a capability is registered under; see `recorded_capability_ids`."""
-    return capability_id not in url_ids and (include_content or capabilities[capability_id].id is not None)
+    capability = capabilities[capability_id]
+    return capability_id not in url_ids and (
+        include_content or (capability.id is not None and not capability._id_is_content())  # pyright: ignore[reportPrivateUsage]
+    )
 
 
 def _is_bundle(capability: AbstractCapability[Any]) -> bool:
@@ -910,7 +913,12 @@ class _CapabilityRecorder:
         """The record of a configured capability that holds others, before its members are added to it."""
         if (own_id := self.ids_by_capability.get(id(owner))) is not None:
             return self.leaf(own_id, type(owner))
-        owner_id = owner.id if owner.id is not None and owner.id not in self.url_ids else None
+        recorded = (
+            owner.id is not None
+            and owner.id not in self.url_ids
+            and (self.include_content or not owner._id_is_content())  # pyright: ignore[reportPrivateUsage]
+        )
+        owner_id = owner.id if recorded else None
         return {
             **_component_record(type(owner), owner_id, include_content=self.include_content),
             'defer_loading': owner.defer_loading is True,

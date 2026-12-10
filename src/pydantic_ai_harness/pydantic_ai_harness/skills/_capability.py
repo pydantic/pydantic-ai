@@ -87,6 +87,7 @@ class _Skill(AbstractCapability[AgentDepsT]):
     """
 
     def __init__(self, skill: SkillDefinition) -> None:
+        # The name comes from a directory in the workspace, so a trace records it only with content.
         self.id = skill.name
         # Continuation lines are indented so a multiline description doesn't read as separate catalog entries.
         self.description = catalog_description(skill).replace('\n', '\n  ')
@@ -95,6 +96,9 @@ class _Skill(AbstractCapability[AgentDepsT]):
 
     def get_instructions(self) -> str:
         return self.instructions
+
+    def _id_is_content(self) -> bool:
+        return True
 
 
 @dataclass(init=False, repr=False)
