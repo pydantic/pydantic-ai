@@ -9,18 +9,20 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import partial
+from typing import Literal
 
 import anyio
 import pytest
 from opentelemetry.trace import StatusCode
 from pydantic import JsonValue, TypeAdapter
 
-from pydantic_ai import Agent, RunCancelled, RunContext
+from pydantic_ai import Agent, EndStrategy, ModelRetry, RunCancelled, RunContext, ToolOutput
 from pydantic_ai._enqueue import EnqueueGuard
-from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, WrapperCapability
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.external_events import ExternalEventWaiter, external_event_scope, wait_for_external_event
@@ -39,9 +41,10 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import PendingModelResponse
@@ -264,6 +267,564 @@ async def test_work_settling_without_queuing_doesnt_end_the_wait(emitted: _Emitt
     assert seen == [['go'], ['go'], ['go', 'result']]
     assert handles['work'].state == 'succeeded'
     assert emitted.phases == ['started', 'started', 'draining', 'settled', 'drained', 'settled']
+
+
+# --- An output tool call while work or content is pending ---
+
+
+def _output_returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
+    return [
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'final_result'
+    ]
+
+
+def _answer(step: int) -> ModelResponse:
+    return ModelResponse(parts=[ToolCallPart(tool_name='final_result', args={'response': f'answer {step}'})])
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'early', 'exhaustive'])
+@pytest.mark.parametrize('text_allowed', [False, True])
+async def test_an_output_while_work_runs_is_refused_and_waits_for_the_work(
+    emitted: _Emitted, end_strategy: EndStrategy, text_allowed: bool
+):
+    """An output tool call made while `'drain'` work runs doesn't end the run, under every end strategy (#16679).
+
+    The model gets a free `'unavailable_tool'` retry naming the work at once, so it can do something else meanwhile.
+    When it calls the output tool again while the same work runs, its next request waits for the work's result,
+    so it doesn't spend more turns on the same refusal.
+    """
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(_user_texts(messages))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return _answer(len(seen))
+
+    output_type = [ToolOutput(str), str] if text_allowed else ToolOutput(str)
+    agent = Agent(FunctionModel(model_fn), output_type=output_type, end_strategy=end_strategy)
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def work() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(work, kind='test', name='work', id='work')
+        return 'started'
+
+    result = await agent.run('go')
+
+    assert result.output == 'answer 4'
+    # The first refusal goes back at once; the second, for the same work, waits for its result.
+    assert seen == [['go'], ['go'], ['go'], ['go', 'result']]
+    refused, _, accepted = _output_returns(result.all_messages())
+    assert (refused.outcome, refused.retry and refused.retry.cause, refused.retry and refused.retry.attempt) == (
+        'retried',
+        'unavailable_tool',
+        None,
+    )
+    assert refused.content == (
+        'Output not used as the final result - work this run started is still running. '
+        'Call `final_result` again with your final result once its result has arrived; '
+        'meanwhile you can work on something else.'
+    )
+    assert accepted.outcome == 'success'
+    assert emitted.phases == ['started', 'draining', 'drained', 'settled']
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+async def test_an_output_alongside_a_tool_that_starts_work_is_refused(emitted: _Emitted, end_strategy: EndStrategy):
+    """Work a sibling call in the same response starts blocks the output, as a sibling's retry does (retry-wins)."""
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(_user_texts(messages))
+        if len(seen) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='start', args={}), *_answer(1).parts],
+            )
+        return _answer(len(seen))
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str), end_strategy=end_strategy)
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def work() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(work, kind='test', name='work', id='work')
+        return 'started'
+
+    result = await agent.run('go')
+
+    assert result.output == 'answer 3'
+    assert seen == [['go'], ['go'], ['go', 'result']]
+
+
+async def test_early_skips_a_sibling_that_would_start_work_so_the_output_stands(emitted: _Emitted):
+    """Under `'early'` the sibling never runs, so nothing is pending and the output ends the run."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(tool_name='start', args={}), *_answer(1).parts])
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str), end_strategy='early')
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:  # pragma: no cover
+        ctx.in_flight.start(anyio.sleep_forever, kind='test', name='work', id='work')
+        return 'started'
+
+    result = await agent.run('go')
+
+    assert result.output == 'answer 1'
+    assert emitted.phases == []
+
+
+@pytest.mark.parametrize('priority', ['asap', 'when_idle'])
+async def test_an_output_with_queued_content_is_refused_and_the_content_follows(priority: Literal['asap', 'when_idle']):
+    """Content queued for the model blocks the output too, whatever its priority, and reaches the next request."""
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(_user_texts(messages))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='note', args={}), *_answer(1).parts])
+        return _answer(len(seen))
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+
+    @agent.tool
+    async def note(ctx: RunContext) -> str:
+        ctx.enqueue('please also check x', priority=priority)
+        return 'noted'
+
+    result = await agent.run('go')
+
+    assert result.output == 'answer 2'
+    assert seen == [['go'], ['go', 'please also check x']]
+    refused, _ = _output_returns(result.all_messages())
+    assert isinstance(refused.content, str) and 'new messages arrived for you' in refused.content
+
+
+@pytest.mark.parametrize('on_end', ['cancel', 'detach'])
+async def test_work_the_run_doesnt_wait_for_doesnt_block_the_output(on_end: Literal['cancel', 'detach']):
+    """`'cancel'` and `'detach'` work is how an application lets an output win over work it started."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return _answer(2)
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+    release = anyio.Event()
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        if on_end == 'cancel':
+            ctx.in_flight.start(release.wait, kind='test', name='work', id='work', on_end='cancel')
+        else:
+            ctx.in_flight.register(kind='test', name='work', id='work')
+        return 'started'
+
+    result = await agent.run('go')
+
+    assert result.output == 'answer 2'
+    release.set()
+
+
+async def test_an_output_function_doesnt_run_for_a_refused_output(emitted: _Emitted):
+    """An output refused for work an earlier step started is refused before its output function runs."""
+    saved: list[str] = []
+
+    def save(response: str) -> str:
+        saved.append(response)
+        return response
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return ModelResponse(parts=[ToolCallPart(tool_name='final_result', args={'response': f'answer {len(saved)}'})])
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(save))
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def work() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(work, kind='test', name='work', id='work')
+        return 'started'
+
+    result = await agent.run('go')
+
+    assert (result.output, saved) == ('answer 0', ['answer 0'])
+
+
+async def test_a_submission_while_work_runs_isnt_processed(emitted: _Emitted):
+    """A tool's `submit_output` while work runs is refused before the output function runs, and the tool's return stays."""
+    saved: list[str] = []
+
+    def save(response: str) -> str:
+        saved.append(response)
+        return response
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return ModelResponse(parts=[ToolCallPart(tool_name='finish', args={})])
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(save))
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def work() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(work, kind='test', name='work', id='work')
+        return 'started'
+
+    @agent.tool
+    async def finish(ctx: RunContext) -> str:
+        await ctx.submit_output('final_result', {'response': f'answer {len(saved)}'})
+        return 'submitted'
+
+    result = await agent.run('go')
+
+    assert (result.output, saved) == ('answer 0', ['answer 0'])
+    refused = next(
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'finish'
+    )
+    assert refused.content == (
+        'Output not used as the final result - work this run started is still running. '
+        'Give your final result again once its result has arrived; meanwhile you can work on something else.'
+    )
+
+
+async def test_a_submission_with_queued_content_isnt_processed():
+    """A tool's `submit_output` after a sibling queued content is refused before processing, and the content follows."""
+    saved: list[str] = []
+    seen: list[list[str]] = []
+
+    def save(response: str) -> str:
+        saved.append(response)
+        return response
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(_user_texts(messages))
+        if len(seen) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='note', args={}), ToolCallPart(tool_name='finish', args={})]
+            )
+        return ModelResponse(parts=[ToolCallPart(tool_name='finish', args={})])
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(save))
+
+    @agent.tool
+    async def note(ctx: RunContext) -> str:
+        ctx.enqueue('please also check x', priority='when_idle')
+        return 'noted'
+
+    @agent.tool
+    async def finish(ctx: RunContext) -> str:
+        await ctx.submit_output('final_result', {'response': f'answer {len(seen)}'})
+        return 'submitted'
+
+    result = await agent.run('go')
+
+    assert (result.output, saved) == ('answer 2', ['answer 2'])
+    assert seen == [['go'], ['go', 'please also check x']]
+
+
+async def test_a_refused_submission_from_a_tool_that_then_fails_is_dropped(emitted: _Emitted):
+    """A tool whose refused submission is followed by a retry gets that retry, not the refusal."""
+    attempts = 0
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return ModelResponse(parts=[ToolCallPart(tool_name='finish', args={})])
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def work() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(work, kind='test', name='work', id='work')
+        return 'started'
+
+    @agent.tool
+    async def finish(ctx: RunContext) -> str:
+        nonlocal attempts
+        attempts += 1
+        await ctx.submit_output('final_result', {'response': f'answer {attempts}'})
+        if attempts == 1:
+            raise ModelRetry('try again')
+        return 'submitted'
+
+    result = await agent.run('go')
+
+    assert result.output == 'answer 4'
+    first = next(
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'finish'
+    )
+    assert (first.outcome, first.content) == ('retried', 'try again')
+
+
+async def test_a_refused_output_leaves_a_call_needing_approval_pending(emitted: _Emitted):
+    """A call needing approval alongside a refused output isn't closed for the output: the run asks for it."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(tool_name='start', args={}),
+                ToolCallPart(tool_name='delete', args={}),
+                *_answer(1).parts,
+            ]
+        )
+
+    agent = Agent(FunctionModel(model_fn), output_type=[ToolOutput(str), DeferredToolRequests])
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def work() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(work, kind='test', name='work', id='work')
+        return 'started'
+
+    @agent.tool(requires_approval=True)
+    async def delete(ctx: RunContext) -> str:  # pragma: no cover
+        return 'deleted'
+
+    result = await agent.run('go')
+
+    assert isinstance(result.output, DeferredToolRequests)
+    assert [call.tool_name for call in result.output.approvals] == ['delete']
+
+
+async def test_a_when_idle_result_arrives_with_the_request_after_the_hold(emitted: _Emitted):
+    """`'when_idle'` content the work queues while the request is held goes out with that request."""
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(_user_texts(messages))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return _answer(len(seen))
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def work() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result', priority='when_idle')
+
+        ctx.in_flight.start(work, kind='test', name='work', id='work')
+        return 'started'
+
+    result = await agent.run('go')
+
+    assert result.output == 'answer 4'
+    assert seen == [['go'], ['go'], ['go'], ['go', 'result']]
+
+
+async def test_a_refusal_holds_the_request_while_work_from_the_last_refusal_runs(emitted: _Emitted):
+    """The hold applies while any work the previous refusal was for still runs, even if other work came and went.
+
+    The first refusal is for `a` and `b`. `b` then finishes and `c` starts, so the second refusal is for `a` and `c`:
+    `a` is still pending from the first, so the request after it waits for `a`'s result.
+    """
+    seen: list[list[str]] = []
+    b_done = asyncio.Event()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(_user_texts(messages))
+        if len(seen) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='start_a', args={}), ToolCallPart(tool_name='start_b', args={})]
+            )
+        if len(seen) == 2:
+            b_done.set()
+            return _answer(2)
+        if len(seen) == 3:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start_c', args={}), *_answer(3).parts])
+        return _answer(len(seen))
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+
+    @agent.tool
+    async def start_a(ctx: RunContext) -> str:
+        async def a() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(a, kind='test', name='a', id='a')
+        return 'started'
+
+    @agent.tool
+    async def start_b(ctx: RunContext) -> str:
+        ctx.in_flight.start(b_done.wait, kind='test', name='b', id='b')
+        return 'started'
+
+    @agent.tool
+    async def start_c(ctx: RunContext) -> str:
+        ctx.in_flight.start(partial(emitted.until, 'draining'), kind='test', name='c', id='c')
+        return 'started'
+
+    result = await agent.run('go')
+
+    assert result.output == 'answer 4'
+    # The request after the second refusal waited for `a`'s result instead of going out at once.
+    assert seen == [['go'], ['go'], ['go'], ['go', 'result']]
+
+
+async def test_a_refusal_for_only_new_work_sends_the_next_request_at_once(emitted: _Emitted):
+    """A second refusal in a row doesn't hold the next request when the work the first was for has settled.
+
+    The first refusal is for `a`, which settles before the second response. The second refusal is for `c`, started
+    since, so the request after it goes out at once. Only the third refusal, again for `c`, holds the request.
+    """
+    seen: list[list[str]] = []
+    drains_before_request: list[int] = []
+    a_done = asyncio.Event()
+
+    async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(_user_texts(messages))
+        drains_before_request.append(emitted.phases.count('draining'))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start_a', args={}), *_answer(1).parts])
+        if len(seen) == 2:
+            a_done.set()
+            await emitted.until('settled')
+            return ModelResponse(parts=[ToolCallPart(tool_name='start_c', args={}), *_answer(2).parts])
+        return _answer(len(seen))
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+
+    @agent.tool
+    async def start_a(ctx: RunContext) -> str:
+        ctx.in_flight.start(a_done.wait, kind='test', name='a', id='a')
+        return 'started'
+
+    @agent.tool
+    async def start_c(ctx: RunContext) -> str:
+        async def c() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(c, kind='test', name='c', id='c')
+        return 'started'
+
+    result = await agent.run('go')
+
+    assert result.output == 'answer 4'
+    # The third request went out without waiting; only the one after the third refusal waited for `c`'s result.
+    assert drains_before_request == [0, 0, 0, 1]
+    assert seen == [['go'], ['go'], ['go'], ['go', 'result']]
+
+
+async def test_a_capability_that_recorded_the_run_before_the_refusal_keeps_the_output():
+    """A durability capability can keep an output its engine recorded as accepted, even behind a wrapper."""
+
+    class RecordedBefore(AbstractCapability[object]):
+        async def _refuses_output_while_pending(self, ctx: RunContext[object]) -> bool:
+            return False
+
+    calls = 0
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='note', args={}), *_answer(1).parts])
+        return _answer(calls)
+
+    agent = Agent(
+        FunctionModel(model_fn), output_type=ToolOutput(str), capabilities=[WrapperCapability(RecordedBefore())]
+    )
+
+    @agent.tool
+    async def note(ctx: RunContext) -> str:
+        ctx.enqueue('please also check x')
+        return 'noted'
+
+    result = await agent.run('go')
+
+    # Accepted, then the end-of-run drain sends the content in another request, as before the refusal.
+    assert result.output == 'answer 2'
+    assert [part.outcome for part in _output_returns(result.all_messages())] == ['success', 'success']
+
+
+async def test_run_stream_doesnt_commit_an_output_while_work_runs(emitted: _Emitted):
+    """`run_stream()` checks before it commits a streamed output, so the output is refused as in `run()`."""
+    calls = 0
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {0: DeltaToolCall(name='start', json_args='{}')}
+        else:
+            yield {0: DeltaToolCall(name='final_result', json_args=f'{{"response": "answer {calls}"}}')}
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), output_type=ToolOutput(str))
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def work() -> None:
+            await emitted.until('draining')
+            ctx.enqueue('result')
+
+        ctx.in_flight.start(work, kind='test', name='work', id='work')
+        return 'started'
+
+    async with agent.run_stream('go') as result:
+        assert await result.get_output() == 'answer 4'
+
+    assert 'result' in _user_texts(result.all_messages())
+
+
+async def test_run_stream_doesnt_commit_an_output_while_content_is_queued():
+    """`run_stream()` doesn't commit a streamed output while content is queued for the model, `'when_idle'` included."""
+    seen: list[list[str]] = []
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        seen.append(_user_texts(messages))
+        if len(seen) == 1:
+            yield {0: DeltaToolCall(name='note', json_args='{}')}
+        else:
+            yield {0: DeltaToolCall(name='final_result', json_args=f'{{"response": "answer {len(seen)}"}}')}
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), output_type=ToolOutput(str))
+
+    @agent.tool
+    async def note(ctx: RunContext) -> str:
+        ctx.enqueue('please also check x', priority='when_idle')
+        return 'noted'
+
+    async with agent.run_stream('go') as result:
+        assert await result.get_output() == 'answer 3'
+
+    assert seen == [['go'], ['go'], ['go', 'please also check x']]
 
 
 async def test_run_stream_waits_for_work_but_doesnt_deliver_its_result(emitted: _Emitted):
@@ -980,6 +1541,66 @@ async def test_a_failing_cancel_callback_at_a_durable_wait_fails_the_run_without
     assert waiter.asked == 0
     assert handles['job'].state == 'cancelled'
     assert handles['task'].state == 'cancelled'
+
+
+@dataclass
+class _RefusingWaiter(ExternalEventWaiter):
+    """Stands in for an engine that refuses the wait: it asks, then raises."""
+
+    on_ask: Callable[[], None]
+
+    async def wait(
+        self, name: str, *, ask: Callable[[str], Awaitable[JsonValue]], timeout: timedelta | None
+    ) -> JsonValue:
+        self.on_ask()
+        await ask('token')
+        raise UserError('waits are not supported here')
+
+
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
+async def test_a_refused_durable_wait_raises_without_waiting_for_drain_work(emitted: _Emitted):
+    """The waiter's error ends the run once `'cancel'` work is cancelled, without waiting for `'drain'` work."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    handles: dict[str, InFlightWork[bool]] = {}
+    states_when_asked: dict[str, InFlightWorkState] = {}
+
+    agent = Agent(
+        _start_then_delete_then_report([]),
+        capabilities=[
+            HandleDeferredToolCalls(_approve_all, timeout=timedelta(minutes=1)),
+            Instrumentation(settings=InstrumentationSettings(tracer_provider=provider)),
+        ],
+    )
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        handles['cancel'] = ctx.in_flight.start(
+            asyncio.Event().wait, kind='test', name='cancel', id='cancel', on_end='cancel'
+        )
+        handles['drain'] = ctx.in_flight.start(asyncio.Event().wait, kind='test', name='drain', id='drain')
+        return 'started'
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        return 'deleted'  # pragma: no cover
+
+    def on_ask() -> None:
+        states_when_asked.update({name: work.state for name, work in handles.items()})
+
+    with (
+        no_leaked_tasks(),
+        external_event_scope(_RefusingWaiter(on_ask)),
+        pytest.raises(UserError, match='waits are not supported here'),
+    ):
+        # The drain work never finishes, so only a regression that waits for it reaches the timeout.
+        await asyncio.wait_for(agent.run('go'), READINESS_WAIT_TIMEOUT)
+
+    assert states_when_asked == {'cancel': 'cancelled', 'drain': 'running'}
+    assert handles['drain'].state == 'cancelled'
+    assert 'draining' not in emitted.phases and 'drained' not in emitted.phases
+    assert not [span for span in exporter.get_finished_spans() if span.name == 'in_flight drain']
 
 
 async def test_work_that_reaches_a_durable_wait_doesnt_wait_for_itself():

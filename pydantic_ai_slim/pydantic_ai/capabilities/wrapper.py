@@ -246,6 +246,16 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             return True
         return self.wrapped._handles_compact_history(ctx)
 
+    def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        overridden = type(self).handle_deferred_tool_calls is not WrapperCapability.handle_deferred_tool_calls
+        return overridden or self.wrapped._handles_deferred_tool_calls(ctx)
+
+    async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return await self.wrapped._hands_streamed_deferred_calls_to_handlers(ctx)
+
+    async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return await self.wrapped._refuses_output_while_pending(ctx)
+
     @property
     def has_wrap_run_event_stream(self) -> bool:
         return (
