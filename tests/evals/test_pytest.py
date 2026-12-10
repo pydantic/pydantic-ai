@@ -115,17 +115,11 @@ def test_assert_evaluation_passes_sync_requires_assertions() -> None:
         assert_evaluation_passes_sync(dataset, str.upper)
 
 
-def test_assert_evaluation_passes_sync_unavailable_assertion_pass_rate() -> None:
-    dataset = Dataset[str, str, None](name='no-evaluators', cases=[Case(inputs='hello')])
-
-    with pytest.raises(pytest.fail.Exception, match='assertion pass rate is unavailable'):
-        assert_evaluation_passes_sync(dataset, str.upper, require_assertions=False)
-
-
 def test_assert_evaluation_passes_sync_ignores_missing_assertions_when_disabled() -> None:
+    """With no assertions there's no pass rate to check, so `require_assertions=False` alone lets the run pass."""
     dataset = Dataset[str, str, None](name='no-evaluators', cases=[Case(inputs='hello')])
 
-    report = assert_evaluation_passes_sync(dataset, str.upper, require_assertions=False, min_assertion_pass_rate=None)
+    report = assert_evaluation_passes_sync(dataset, str.upper, require_assertions=False)
 
     assert report.name == 'upper'
 
@@ -800,6 +794,98 @@ def test_eval_mark_rejects_parametrize_for_direct_tasks(pytester: pytest.Pyteste
     assert (
         '`pytest.mark.eval` can only be combined with `pytest.mark.parametrize` when `task_factory=True`.'
     ) in _output(result)
+
+
+def test_eval_mark_rejects_class_parametrize_for_direct_tasks(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            """
+            @pytest.mark.parametrize('value', [1, 2])
+            class TestUppercase:
+                @pytest.mark.eval(dataset)
+                async def test_uppercase(self, text: str, value: int = 0) -> str:
+                    return text.upper()
+            """
+        )
+    )
+
+    result = _run(pytester)
+
+    assert result.ret != 0
+    assert (
+        '`pytest.mark.eval` can only be combined with `pytest.mark.parametrize` when `task_factory=True`.'
+    ) in _output(result)
+
+
+@pytest.mark.parametrize(
+    'tests',
+    [
+        pytest.param(
+            """
+            @pytest.mark.eval(dataset)
+            class TestUppercase:
+                async def test_uppercase(self, text: str) -> str:
+                    return text.upper()
+            """,
+            id='class',
+        ),
+        pytest.param(
+            """
+            pytestmark = pytest.mark.eval(dataset)
+
+
+            async def test_uppercase(text: str) -> str:
+                return text.upper()
+            """,
+            id='module',
+        ),
+    ],
+)
+def test_eval_mark_must_be_on_the_test_function(pytester: pytest.Pytester, tests: str) -> None:
+    pytester.makepyfile(_with_dataset(tests))
+
+    result = _run(pytester)
+
+    assert result.ret != 0
+    assert (
+        "`pytest.mark.eval` must be applied to each test function, not to the class or module of 'test_uppercase'."
+    ) in _output(result)
+
+
+def test_eval_mark_failure_leaves_the_report_to_the_terminal_summary(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            """
+            @pytest.mark.eval(dataset)
+            async def test_uppercase(text: str) -> str:
+                return text.lower()
+            """
+        )
+    )
+
+    result = _run(pytester)
+
+    result.assert_outcomes(failed=1)
+    # The report table is shown once, in the summary, rather than in the failure message as well.
+    assert result.stdout.str().count('Evaluation Summary') == 1
+
+
+def test_eval_mark_failure_shows_the_report_when_the_summary_is_off(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            """
+            @pytest.mark.eval(dataset)
+            async def test_uppercase(text: str) -> str:
+                return text.lower()
+            """
+        )
+    )
+
+    result = _run(pytester, '--pydantic-evals-report=none')
+
+    result.assert_outcomes(failed=1)
+    assert 'Pydantic Evals' not in result.stdout.str()
+    assert result.stdout.str().count('Evaluation Summary') == 1
 
 
 def test_eval_mark_rejects_multiple_markers(pytester: pytest.Pytester) -> None:

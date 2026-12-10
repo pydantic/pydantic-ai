@@ -166,7 +166,40 @@ async def assert_evaluation_passes(
     ) = None,
     task_timeout: float | None = None,
 ) -> EvaluationReport[InputsT, OutputT, MetadataT]:
-    """Run an evaluation and fail the current pytest test if the report does not satisfy the criteria."""
+    """Run an evaluation and fail the current pytest test if the report does not satisfy the criteria.
+
+    Args:
+        dataset: The dataset to evaluate.
+        task: The task to evaluate each case with, as for [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        min_assertion_pass_rate: The share of assertions, from 0 to 1, that must pass. Defaults to all of them.
+            `None` skips the check. A run without assertions has no pass rate to check, so `require_assertions`
+            alone decides whether it fails.
+        require_assertions: Whether the run fails when the evaluators produce no assertions.
+        fail_on_task_failures: Whether the run fails when the task raises on any case.
+        fail_on_evaluator_failures: Whether the run fails when a case evaluator raises.
+        fail_on_report_evaluator_failures: Whether the run fails when a report evaluator raises.
+        include_input: Whether the report in the failure message shows each case's inputs.
+        include_metadata: Whether the report in the failure message shows each case's metadata.
+        include_output: Whether the report in the failure message shows each case's output.
+        include_expected_output: Whether the report in the failure message shows each case's expected output.
+        include_reasons: Whether the failure message shows the reasons assertions give.
+        include_error_stacktrace: Whether the report in the failure message shows task failures' stack traces.
+        report_check: A function that's called with the report once the criteria above pass, for checks of your
+            own; it fails the test by raising, for example with `assert`.
+        name: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        max_concurrency: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        progress: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate]; off by default here.
+        retry_task: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        retry_evaluators: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        task_name: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        metadata: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        repeat: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        lifecycle: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        task_timeout: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+
+    Returns:
+        The evaluation report, when it meets the criteria.
+    """
     report = await dataset.evaluate(
         task,
         name=name,
@@ -231,7 +264,40 @@ def assert_evaluation_passes_sync(
     ) = None,
     task_timeout: float | None = None,
 ) -> EvaluationReport[InputsT, OutputT, MetadataT]:
-    """Run an evaluation and fail the current pytest test if the report does not satisfy the criteria."""
+    """Run an evaluation synchronously and fail the current pytest test if the report does not satisfy the criteria.
+
+    Args:
+        dataset: The dataset to evaluate.
+        task: The task to evaluate each case with, as for [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        min_assertion_pass_rate: The share of assertions, from 0 to 1, that must pass. Defaults to all of them.
+            `None` skips the check. A run without assertions has no pass rate to check, so `require_assertions`
+            alone decides whether it fails.
+        require_assertions: Whether the run fails when the evaluators produce no assertions.
+        fail_on_task_failures: Whether the run fails when the task raises on any case.
+        fail_on_evaluator_failures: Whether the run fails when a case evaluator raises.
+        fail_on_report_evaluator_failures: Whether the run fails when a report evaluator raises.
+        include_input: Whether the report in the failure message shows each case's inputs.
+        include_metadata: Whether the report in the failure message shows each case's metadata.
+        include_output: Whether the report in the failure message shows each case's output.
+        include_expected_output: Whether the report in the failure message shows each case's expected output.
+        include_reasons: Whether the failure message shows the reasons assertions give.
+        include_error_stacktrace: Whether the report in the failure message shows task failures' stack traces.
+        report_check: A function that's called with the report once the criteria above pass, for checks of your
+            own; it fails the test by raising, for example with `assert`.
+        name: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        max_concurrency: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        progress: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate]; off by default here.
+        retry_task: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        retry_evaluators: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        task_name: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        metadata: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        repeat: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        lifecycle: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+        task_timeout: Passed to [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate].
+
+    Returns:
+        The evaluation report, when it meets the criteria.
+    """
     report = dataset.evaluate_sync(
         task,
         name=name,
@@ -297,12 +363,16 @@ def pytest_pycollect_makeitem(
 
     eval_mark = _get_eval_mark(obj)
     if eval_mark is None:
+        if any(_is_plugin_eval_mark(mark) for mark in collector.iter_markers('eval')):
+            raise pytest.UsageError(
+                f'`pytest.mark.eval` must be applied to each test function, not to the class or module of {name!r}.'
+            )
         return None
 
     config = _parse_eval_mark(eval_mark)
     inputs_parameter: str | None = None
     if not config.task_factory:
-        if _has_parametrize_mark(obj):
+        if _has_parametrize_mark(obj) or any(collector.iter_markers('parametrize')):
             raise pytest.UsageError(
                 '`pytest.mark.eval` can only be combined with `pytest.mark.parametrize` when `task_factory=True`.'
             )
@@ -346,7 +416,9 @@ def _evaluate(
 
     report = config.dataset.evaluate_sync(task, **config.evaluate_kwargs)
     pyfuncitem.stash[_ITEM_SUMMARY_KEY] = _summarize(config.dataset.name, report, config.test_config)
-    _assert_report_passes(report, config.test_config)
+    # The terminal summary shows a failed eval test's report unless it's turned off, so the failure message needn't.
+    in_summary = pyfuncitem.config.getoption(_EVAL_REPORT_OPTION) != 'none'
+    _assert_report_passes(report, config.test_config, include_report=not in_summary)
 
 
 @pytest.hookimpl(wrapper=True)
@@ -441,10 +513,12 @@ def _call_task_factory(factory: Callable[..., Any], fixtures: dict[str, Any]) ->
     return task
 
 
-def _assert_report_passes(report: EvaluationReport[InputsT, OutputT, MetadataT], config: _EvaluationTestConfig) -> None:
+def _assert_report_passes(
+    report: EvaluationReport[InputsT, OutputT, MetadataT], config: _EvaluationTestConfig, *, include_report: bool = True
+) -> None:
     problems = _collect_report_problems(report, config)
     if problems:
-        pytest.fail(_format_failure_message(report, config, problems), pytrace=False)
+        pytest.fail(_format_failure_message(report, config, problems, include_report=include_report), pytrace=False)
     if config.report_check is not None:
         config.report_check(report)
 
@@ -476,11 +550,9 @@ def _assertion_problems(report: EvaluationReport[Any, Any, Any], config: _Evalua
         return problems
 
     averages = report.averages()
+    # Without assertions there's no pass rate to check: `require_assertions` alone decides that case.
     assertion_pass_rate = averages.assertions if averages is not None else None
-    if assertion_pass_rate is None:
-        if not config.require_assertions:
-            problems.append('assertion pass rate is unavailable')
-    elif assertion_pass_rate < config.min_assertion_pass_rate:
+    if assertion_pass_rate is not None and assertion_pass_rate < config.min_assertion_pass_rate:
         # A pass rate below the minimum means at least one assertion failed.
         problems.append(
             f'assertion pass rate {assertion_pass_rate:.2f} is below required {config.min_assertion_pass_rate:.2f}'
@@ -490,7 +562,7 @@ def _assertion_problems(report: EvaluationReport[Any, Any, Any], config: _Evalua
 
 
 def _format_failure_message(
-    report: EvaluationReport[Any, Any, Any], config: _EvaluationTestConfig, problems: list[str]
+    report: EvaluationReport[Any, Any, Any], config: _EvaluationTestConfig, problems: list[str], *, include_report: bool
 ) -> str:
     lines = [f'Evaluation {report.name!r} failed pytest criteria:', '']
     lines.extend(f'- {problem}' for problem in problems)
@@ -501,6 +573,8 @@ def _format_failure_message(
         lines.extend(f'- {line}' for line in failed_assertions[:10])
         if len(failed_assertions) > 10:
             lines.append(f'- ... {len(failed_assertions) - 10} more')
+    if not include_report:
+        return '\n'.join(lines)
     lines.append('')
     lines.append(
         report.render(
@@ -549,11 +623,7 @@ def _get_eval_mark(obj: object) -> pytest.Mark | None:
     left as it is: a project that enables the plugin can have an `eval` marker of its own.
     """
     marks = getattr(obj, 'pytestmark', ())
-    eval_marks = [
-        mark
-        for mark in marks
-        if isinstance(mark, pytest.Mark) and mark.name == 'eval' and mark.args and _is_dataset(mark.args[0])
-    ]
+    eval_marks = [mark for mark in marks if isinstance(mark, pytest.Mark) and _is_plugin_eval_mark(mark)]
     if len(eval_marks) > 1:
         raise pytest.UsageError('Only one `pytest.mark.eval` marker can be applied to a test.')
     return eval_marks[0] if eval_marks else None
@@ -586,6 +656,10 @@ def _parse_eval_mark(mark: pytest.Mark) -> _EvalMarkConfig:
         evaluate_kwargs=evaluate_kwargs,
         task_factory=task_factory,
     )
+
+
+def _is_plugin_eval_mark(mark: pytest.Mark) -> bool:
+    return mark.name == 'eval' and bool(mark.args) and _is_dataset(mark.args[0])
 
 
 def _has_parametrize_mark(obj: object) -> bool:

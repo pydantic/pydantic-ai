@@ -32,7 +32,8 @@ The plugin only acts on tests marked with `pytest.mark.eval(dataset, ...)` whose
 The recommended pattern is to mark the task function directly. The marked function receives each
 [`Case.inputs`][pydantic_evals.dataset.Case.inputs] value as its first positional parameter and returns the task
 output. Any other parameters need defaults, as the plugin passes only the inputs; to use pytest fixtures, use a
-[task factory](#use-pytest-fixtures). A marked method's `self` comes first, as usual.
+[task factory](#use-pytest-fixtures). A marked method's `self` comes first, as usual. Apply the marker to each test function: on a class or module, it's a
+collection error.
 
 ```python
 import pytest
@@ -96,6 +97,12 @@ dataset = Dataset(
 async def test_uppercase(text: str) -> str:
     return text.upper()
 ```
+
+By default every assertion must pass, and a run whose evaluators produce no assertions fails. Pass
+`require_assertions=False` to let such a run pass: without assertions there's no pass rate to check.
+The `fail_on_*` arguments control whether task, evaluator and report evaluator failures fail the test, and the
+`include_*` arguments control what the report shows. See
+[`assert_evaluation_passes`][pydantic_evals.pytest.assert_evaluation_passes] for each criterion.
 
 Most [`Dataset.evaluate()`][pydantic_evals.dataset.Dataset.evaluate] keyword arguments can be passed through the marker,
 including `name`, `max_concurrency`, `retry_task`, `retry_evaluators`, `metadata`, `repeat`, and `lifecycle`.
