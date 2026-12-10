@@ -216,6 +216,7 @@ async def test_label_cancel_keeps_the_entry(tmp_path: Path) -> None:
     )
     assert await model_command(context, [], console=QUIET, runners=script.runners) == 'No changes.'
     assert context.store.model_settings('openai:old') == {}
+    assert 'openai:old' in SettingsStore(context.store.path).models()
 
 
 def test_renaming_preserves_unknown_database_rows(tmp_path: Path) -> None:
