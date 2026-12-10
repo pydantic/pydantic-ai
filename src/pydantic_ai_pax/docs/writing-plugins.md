@@ -1389,7 +1389,8 @@ the model; the run fails with that message.
 
 The prefix starts with a lowercase letter, followed by lowercase letters, digits,
 and hyphens. It cannot be one Pydantic AI or Pax already runs, aliases included
-(`anthropic`, `openai-chat`, `azure`, `openai-codex`, `vllm`, ...): that raises
+(`anthropic`, `openai-chat`, `azure`, `openai-codex`, `vllm`, `deepinfra`,
+`orcarouter`, `refuseless`, `synthetic`, ...): that raises
 `ValueError` during activation. Only a name with a colon is looked up, so a bare
 `my-service` is never routed to the plugin. When two plugins register one prefix, the later one
 wins. Unloading the plugin removes the prefix; a saved model under it stays in

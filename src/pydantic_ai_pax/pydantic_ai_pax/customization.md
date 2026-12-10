@@ -767,7 +767,8 @@ model, so it may read the keyring; raise UserError with setup instructions
 when it cannot build the model. The prefix starts with a lowercase letter,
 followed by lowercase letters, digits, and hyphens. A prefix Pydantic AI or
 Pax already runs, aliases like openai-chat included, is rejected with
-ValueError.
+ValueError. That covers Pax's hosted providers: deepinfra, orcarouter,
+refuseless, and synthetic.
 
 `/effort` shows the active model's configured reasoning effort and supported values.
 `/effort high` (or another listed value) saves it for that model; `/effort reset`
