@@ -7377,12 +7377,12 @@ async def test_a_resumed_run_records_who_denied_or_failed_a_call() -> None:
         deferred_tool_results=DeferredToolResults(
             approvals={'approval': ToolDenied('No.')},
             calls={'external': ToolFailed('Gone.')},
-            answered_by={'approval': 'alice'},
+            answered_by={'approval': 'alice', 'external': 'bob'},
         ),
     )
 
     assert answered_by_of(result.all_messages()) == snapshot(
-        {'approval': ('denied', 'alice'), 'external': ('failed', None)}
+        {'approval': ('denied', 'alice'), 'external': ('failed', 'bob')}
     )
 
 
