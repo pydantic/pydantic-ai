@@ -71,19 +71,17 @@ class WriteDiffs(AbstractCapability[AgentDepsT]):
         ):
             self._writes[event.tool_call_id] = event
 
-    async def wrap_tool_execute(
+    async def after_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],
         *,
         call: ToolCallPart,
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
-        handler: WrapToolExecuteHandler,
+        result: object,
     ) -> object:
-        try:
-            result = await handler(args)
-        finally:
-            request = self._writes.pop(call.tool_call_id, None)
+        """Attach the recorded diff to a successful write's result, after every other `after_tool_execute` hook has seen the raw result."""
+        request = self._writes.pop(call.tool_call_id, None)
         if request is None or request.cancelled:
             return result
         saved: dict[str, str | bool] = {'path': request.path, 'diff': request.diff, 'truncated': request.truncated}
@@ -95,3 +93,30 @@ class WriteDiffs(AbstractCapability[AgentDepsT]):
                 return replace(result, metadata={**existing, WRITE_DIFF: saved})
             return result
         return ToolReturn(return_value=result, metadata={WRITE_DIFF: saved})
+
+    async def on_tool_execute_error(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> object:
+        self._writes.pop(call.tool_call_id, None)
+        raise error
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> object:
+        """Drop the recorded request if the call exits without `after_tool_execute` or `on_tool_execute_error` (retry, failure, deferral)."""
+        try:
+            return await handler(args)
+        finally:
+            self._writes.pop(call.tool_call_id, None)
