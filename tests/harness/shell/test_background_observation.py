@@ -15,6 +15,7 @@ import pytest
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import ToolResultSource
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import (
@@ -361,8 +362,6 @@ class TestShellBackgroundObservation:
 
     def test_shell_job_result_part_attributes(self) -> None:
         """Not a VCR test: pins `ShellJobResultPart` capability-part metadata with no model request."""
-        from pydantic_ai.messages import ToolResultSource
-
         part = ShellJobResultPart(
             content='done\n[exit code: 1]',
             source=ToolResultSource(tool_name='shell', tool_call_id='call_1'),

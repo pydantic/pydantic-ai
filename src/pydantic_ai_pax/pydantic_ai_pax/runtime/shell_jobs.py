@@ -28,6 +28,7 @@ from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness.guardrails import ToolGuardrail
 from pydantic_ai_harness.shell import BackgroundShellJob, ShellJobResultPart, ShellLaunchTool
+from pydantic_graph import End
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -308,15 +309,20 @@ class ShellJobWatcher:
                     receiver,
                     priority=priority,
                 )
+            except anyio.get_cancelled_exc_class():
+                self._restore_pending(conversation_id, queued[index:])
+                raise
             except BaseException:
-                if remaining := queued[index + 1 :]:
-                    self._pending.setdefault(conversation_id, []).extend(remaining)
+                self._restore_pending(conversation_id, queued[index + 1 :])
                 raise
             if not delivered:
-                if remaining := queued[index + 1 :]:
-                    self._pending.setdefault(conversation_id, []).extend(remaining)
+                self._restore_pending(conversation_id, queued[index:])
                 return False
         return True
+
+    def _restore_pending(self, conversation_id: str, items: list[_CompletedJob]) -> None:
+        if items:
+            self._pending[conversation_id] = [*items, *self._pending.get(conversation_id, [])]
 
     def acknowledge(self, enqueue_id: str) -> None:
         """Mark an enqueued `ShellJobResultPart` as delivered into message history."""
@@ -385,7 +391,6 @@ class ShellJobWatcher:
                 receiver=receiver,
             )
             return True
-        self._pending.setdefault(conversation_id, []).append(completion)
         return False
 
     def _repend_in_flight(self, receiver: _RunReceiver) -> None:
@@ -476,8 +481,6 @@ class ShellJobReports(AbstractCapability[object]):
         result: NodeResult[object],
     ) -> NodeResult[object]:
         """Screen and enqueue uncollected mid-turn finishes right before the run ends."""
-        from pydantic_graph import End
-
         if isinstance(result, End) and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
             await self.watcher.drain_when_idle(self.conversation_id)
         return result

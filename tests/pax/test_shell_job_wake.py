@@ -19,7 +19,7 @@ from rich.console import Console
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.capabilities import CombinedCapability
-from pydantic_ai.messages import ToolResultSource, ToolReturn, UserPromptPart
+from pydantic_ai.messages import ToolResultSource, ToolReturn, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import WorkspaceError
@@ -75,6 +75,21 @@ async def _wait_until_idle(shell: SessionRuntime[None, str]) -> None:
         unsubscribe()
 
 
+async def _wait_until_conversation_changes(shell: SessionRuntime[None, str], old_conv_id: str) -> None:
+    changed = anyio.Event()
+
+    def _check() -> None:
+        if shell.session.summary.id != old_conv_id and not shell.turning and not shell.handling:
+            changed.set()
+
+    unsubscribe = shell.process.live.subscribe(_check)
+    try:
+        _check()
+        await changed.wait()
+    finally:
+        unsubscribe()
+
+
 async def _wait_until_waiting(watcher: ShellJobWatcher, conversation_id: str) -> None:
     # real-wait: waiting for the OS background shell process to exit and the watcher to poll its status file
     while not watcher.waiting(conversation_id):
@@ -114,6 +129,20 @@ def _make_shell(
     )
     shell.shown_in(None)
     return shell
+
+
+def _watcher_tasks() -> list[asyncio.Task[object]]:
+    return [task for task in asyncio.all_tasks() if task.get_name().startswith('pax-shell-job-') and not task.done()]
+
+
+def _extract_command_id(messages: list[ModelMessage]) -> str:
+    return next(
+        part.content.split('ID: ', 1)[1].strip()
+        for msg in reversed(messages)
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart) and isinstance(part.content, str) and 'ID: ' in part.content
+    )
 
 
 def _job_results(messages: list[ModelMessage]) -> list[ShellJobResultPart]:
@@ -208,9 +237,7 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
     assert reason == 'exit'
     await shell.close(reason)
     assert turn_step == 3
-    assert not [
-        task for task in asyncio.all_tasks() if task.get_name().startswith('pax-shell-job-') and not task.done()
-    ]
+    assert not _watcher_tasks()
 
     user_prompts = _user_prompts(shell.session.messages)
     assert len(user_prompts) == 1
@@ -366,30 +393,46 @@ async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp
 
 
 async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
-    """Stopping a `start_command` job during a turn cancels its watch and starts no automated turn."""
-    gate = tmp_path / 'gate'
-    os.mkfifo(gate)
-    command = f'cat {shlex.quote(str(gate))}'
+    """Stopping a `start_command` job cancels a live watch or drops an already-polled completion without waking."""
+    gate1 = tmp_path / 'gate1'
+    gate2 = tmp_path / 'gate2'
+    os.mkfifo(gate1)
+    os.mkfifo(gate2)
+    cmd1 = f'cat {shlex.quote(str(gate1))}; printf "stopped-running\\n"'
+    cmd2 = f'cat {shlex.quote(str(gate2))}; printf "stopped-finished\\n"'
     turn_step = 0
-    done = anyio.Event()
-    started_id = ''
+    turn1_done = anyio.Event()
+    job2_started = anyio.Event()
+    proceed_stop2 = anyio.Event()
+    turn2_done = anyio.Event()
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal turn_step, started_id
+        nonlocal turn_step
         turn_step += 1
         if turn_step == 1:
-            return ModelResponse(parts=[ToolCallPart('start_command', {'command': command}, tool_call_id='s1')])
+            return ModelResponse(parts=[ToolCallPart('start_command', {'command': cmd1}, tool_call_id='s1')])
         if turn_step == 2:
-            for msg in reversed(messages):
-                if isinstance(msg, ModelRequest):
-                    for part in msg.parts:
-                        content = getattr(part, 'content', '')
-                        if isinstance(content, str) and 'ID: ' in content:
-                            started_id = content.split('ID: ', 1)[1].strip()
-                            break
-            return ModelResponse(parts=[ToolCallPart('stop_command', {'command_id': started_id}, tool_call_id='stop1')])
-        done.set()
-        return ModelResponse(parts=[TextPart('Stopped it.')])
+            assert len(_watcher_tasks()) == 1
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('stop_command', {'command_id': _extract_command_id(messages)}, tool_call_id='stop1')
+                ]
+            )
+        if turn_step == 3:
+            turn1_done.set()
+            return ModelResponse(parts=[TextPart('Stopped running job.')])
+        if turn_step == 4:
+            return ModelResponse(parts=[ToolCallPart('start_command', {'command': cmd2}, tool_call_id='s2')])
+        if turn_step == 5:
+            job2_started.set()
+            await proceed_stop2.wait()
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('stop_command', {'command_id': _extract_command_id(messages)}, tool_call_id='stop2')
+                ]
+            )
+        turn2_done.set()
+        return ModelResponse(parts=[TextPart('Stopped finished job.')])
 
     agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[])])
     shell = _make_shell(tmp_path, agent)
@@ -397,11 +440,29 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
 
     async def drive() -> None:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            shell.send_input('start and stop')
-            await done.wait()
+            # Case 1: `stop_command` cancels a live watch before the job finishes.
+            shell.send_input('start and stop running')
+            await turn1_done.wait()
             await _wait_until_idle(shell)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
+            assert _watcher_tasks() == []
+            assert not shell.shell_jobs.waiting(shell.session.summary.id)
+            assert turn_step == 3
+
+            # Case 2: job finishes and the watcher polls it BEFORE `stop_command` and BEFORE `close()`.
+            shell.send_input('start finish then stop')
+            await job2_started.wait()
+            await _open_gate(gate2)
+            await _wait_until_waiting(shell.shell_jobs, shell.session.summary.id)
+            proceed_stop2.set()
+            await turn2_done.wait()
+            await _wait_until_idle(shell)
+            for _ in range(5):
+                await anyio.lowlevel.checkpoint()
+            assert _watcher_tasks() == []
+            assert not shell.shell_jobs.waiting(shell.session.summary.id)
+            assert turn_step == 6
             shell.send_input('/exit')
 
     reason = None
@@ -410,11 +471,12 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
             tg.start_soon(drive)
             reason = await shell.loop()
     finally:
-        _release_fifo(gate)
+        _release_fifo(gate1)
+        _release_fifo(gate2)
 
     assert reason == 'exit'
     await shell.close(reason)
-    assert turn_step == 3
+    assert turn_step == 6
     assert _job_results(shell.session.messages) == []
 
 
@@ -581,11 +643,19 @@ async def test_conversation_switch_and_line_mode_do_not_wake(tmp_path: Path) -> 
             shell.send_input('start old job')
             await first_done.wait()
             await _wait_until_idle(shell)
+            old_conv_id = shell.session.summary.id
+            assert len(_watcher_tasks()) == 1
             shell.send_input('/new')
-            await _wait_until_idle(shell)
+            await _wait_until_conversation_changes(shell, old_conv_id)
+            for _ in range(5):
+                await anyio.lowlevel.checkpoint()
+            assert _watcher_tasks() == []
+            assert not shell.shell_jobs.waiting(old_conv_id)
             await _open_gate(gate)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
+            assert not shell.shell_jobs.waiting(old_conv_id)
+            assert not shell.shell_jobs.waiting(shell.session.summary.id)
             shell.send_input('/exit')
 
     reason = None
@@ -757,7 +827,7 @@ async def test_shell_job_watcher_edge_cases() -> None:
 
 
 async def test_shell_job_watcher_in_flight_and_guardrail_abort_edge_cases() -> None:
-    """Not a VCR test: pins in-flight drop/re-pend on error/cancel and live `GuardrailError` containment."""
+    """Not a VCR test: pins in-flight drop/re-pend on error/cancel and `ToolBlocked` drain propagation."""
     wakes = 0
 
     def wake() -> bool:
@@ -897,7 +967,7 @@ async def test_shell_job_watcher_in_flight_and_guardrail_abort_edge_cases() -> N
 
 
 async def test_opened_unwraps_single_body_exception() -> None:
-    """An exception raised inside `ShellJobWatcher.opened()` propagates directly, not inside an `ExceptionGroup`."""
+    """Not a VCR test: pins exception unwrapping in `ShellJobWatcher.opened()` with no model request."""
     watcher = ShellJobWatcher(
         conversation_id=lambda: 'conv-a',
         can_wake=lambda: True,
@@ -906,6 +976,77 @@ async def test_opened_unwraps_single_body_exception() -> None:
     with pytest.raises(RuntimeError, match='plain body error'):
         async with watcher.opened():
             raise RuntimeError('plain body error')
+
+
+async def test_cancel_during_deliver_restores_current_and_remaining_completions() -> None:
+    """Not a VCR test: pins cancellation during `deliver` restoring the full remaining batch without waking."""
+    wakes = 0
+
+    def wake() -> bool:
+        nonlocal wakes
+        wakes += 1
+        return True
+
+    async def status_done() -> tuple[bool, int | None]:
+        return False, 0
+
+    async def read_done() -> tuple[int | None, str]:
+        return 0, 'ok'
+
+    watcher = ShellJobWatcher(
+        conversation_id=lambda: 'conv-a',
+        can_wake=lambda: True,
+        wake=wake,
+    )
+    async with watcher.opened():
+        watcher.on_job_started(
+            _fake_job(
+                job_id='1' * 32, conversation_id='conv-a', tool_call_id='c1', status=status_done, read_result=read_done
+            )
+        )
+        watcher.on_job_started(
+            _fake_job(
+                job_id='2' * 32, conversation_id='conv-a', tool_call_id='c2', status=status_done, read_result=read_done
+            )
+        )
+        for _ in range(5):
+            await anyio.lowlevel.checkpoint()
+        assert watcher.waiting('conv-a')
+        wakes_before = wakes
+
+        with anyio.CancelScope() as scope:
+
+            async def cancel_mid_deliver(completion: object, priority: Literal['asap', 'when_idle']) -> str | None:
+                scope.cancel()
+                await anyio.lowlevel.checkpoint()
+                return 'never'  # pragma: no cover
+
+            async with watcher.receiving(
+                conversation_id='conv-a',
+                deliver=cancel_mid_deliver,
+                dequeue=lambda eid: True,
+            ):
+                pass  # pragma: no cover
+
+        # Failed/cancelled run does not wake, and neither the cancelled completion nor later ones are dropped.
+        assert wakes == wakes_before
+        assert watcher.waiting('conv-a')
+
+        delivered_ids: list[str] = []
+
+        async def record_deliver(completion: object, priority: Literal['asap', 'when_idle']) -> str:
+            delivered_ids.append(getattr(completion, 'job_id'))
+            return f'eq-{len(delivered_ids)}'
+
+        async with watcher.receiving(
+            conversation_id='conv-a',
+            deliver=record_deliver,
+            dequeue=lambda eid: True,
+        ):
+            watcher.acknowledge('eq-1')
+            watcher.acknowledge('eq-2')
+        assert delivered_ids == ['1' * 32, '2' * 32]
+        assert not watcher.waiting('conv-a')
 
 
 async def test_idle_wake_runs_tool_guardrail_result_guards(tmp_path: Path) -> None:
