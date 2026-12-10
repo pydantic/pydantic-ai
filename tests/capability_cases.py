@@ -1040,13 +1040,6 @@ ENGINE_SUPPORT: Mapping[str, Mapping[Engine, Support]] = {
             raises=r'`BrowserUse` does not support durable execution with',
         ),
     },
-    'CompactOnRequest': {
-        'temporal': Support(
-            'broken',
-            'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time',
-            issue=14403,
-        )
-    },
     'Timers': {
         engine: Support(
             'refused',

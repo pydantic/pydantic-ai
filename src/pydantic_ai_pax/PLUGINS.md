@@ -1367,6 +1367,7 @@ settings using the former import paths are redirected to the new modules.
 | `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
 | `web_search` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web_search` | `{}` | web search and page reading through [Keenable](https://keenable.ai), with no key; your queries go to Keenable; see [below](#web_search-keyless-web-search-through-keenable) |
+| `macroscope` (off until enabled) | `pydantic_ai_pax.builtin_plugins.macroscope` | `{}` | deferred harness `Macroscope` (`run_macroscope_review` tool, held outside `full` or in plan mode) and `/review`: runs the local `macroscope` CLI on the current branch, uploading its diff to Macroscope; see [below](#macroscope-local-code-review-through-macroscope) |
 
 [`day_ai`](#day_ai-day-ai-crm-tools) and [`grain`](#grain-meetings-with-a-saved-sign-in)
 are built in too, but start disabled because they need your Day AI or Grain
@@ -1379,9 +1380,10 @@ deferred-capability catalog instead of its tools and instructions. The model
 loads one with `load_capability` when a task needs it, and its tools and the
 server's instructions arrive then. Each still connects at the start of every
 run, so a missing key or sign-in is reported as before.
-[`web_search`](#web_search-keyless-web-search-through-keenable) and
-[`browser`](#browser-a-headless-chromium-the-model-drives) are deferred the same
-way.
+[`web_search`](#web_search-keyless-web-search-through-keenable),
+[`browser`](#browser-a-headless-chromium-the-model-drives), and
+[`macroscope`](#macroscope-local-code-review-through-macroscope) are deferred
+the same way.
 
 ### Other harness capabilities
 
@@ -1700,6 +1702,49 @@ for the next turn. A declaration under the same name changes them too:
 ```text
 /plugins add compaction pydantic_ai_pax.builtin_plugins.compaction '{"threshold": 0.7, "context_window": 200000}'
 ```
+
+#### Custom tool guardrails
+
+To apply a custom Python policy to Pax's stock `Coder` agent alongside
+[`/permissions`](docs/reference.md#permissions), return a harness
+`ToolGuardrail` from a small plugin module and target the stock shell tool name
+`shell` (not `run_command` or `run_shell`):
+
+```python
+from collections.abc import Sequence
+
+from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai_harness.guardrails import GuardrailResult, ToolCallInfo, ToolGuardrail
+
+from pydantic_ai_pax.plugins import Plugin
+
+
+def block_prod_kubectl(call: ToolCallInfo) -> GuardrailResult:
+    # Illustrative check only; parse flags/context properly for real enforcement.
+    command = str(call.args.get('command', ''))
+    if 'kubectl' in command and 'prod' in command:
+        return GuardrailResult.block('Production kubectl commands are blocked by shell_gate.')
+    return GuardrailResult.allow()
+
+
+class ShellGate(Plugin):
+    def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        return (ToolGuardrail(guard=block_prod_kubectl, tools=['shell']),)
+```
+
+Register an importable module with `/plugins add` (or drop the file into
+`~/.config/pydantic-ai-pax/plugins/`):
+
+```text
+/plugins add shell_gate my_package.shell_gate:ShellGate
+```
+
+Loaded plugin capabilities bind onto the stock agent on the next prompt,
+including `self` delegations, and `ToolGuardrail` still runs even after a
+`/permissions` prompt is approved. When your policy is already an external CLI
+program, use a [`before_tool` hook](#lifecycle-hooks-commands-from-settings) in
+settings instead of wrapping a subprocess in Python: exit code `2` blocks the
+call and sends stderr back to the model.
 
 ### `ask_user`: questions answered from the terminal
 
@@ -2343,7 +2388,7 @@ and the products checklist open as dialogs in the page.
 | Read-only tools | `read_only` | `true` | keep only the tools Google marks as read-only |
 | Server instructions | `include_instructions` | `true` | pass the Google servers' own instructions to the agent |
 
-Pax runs tools without asking first, so `read_only` defaults to `true`. Set it to
+Pax runs MCP tools without asking first, so `read_only` defaults to `true`. Set it to
 `false` to also get the tools that send, change, and delete.
 
 **The token.** It lives in the [saved API keys](#saved-api-keys) store, never in
@@ -2944,6 +2989,28 @@ the same id, which takes the built-in's place. Replacing the built-in bypasses
 Pax's approval hold and Chromium check, and puts its tools in every request unless
 you add `"defer_loading": true`. `/plugins remove browser` brings the built-in back.
 
+### `macroscope`: local code review through Macroscope
+
+`macroscope` (`pydantic_ai_pax.builtin_plugins.macroscope`) gives the agent harness's
+[`Macroscope`](../pydantic_ai_harness/pydantic_ai_harness/macroscope/README.md)
+capability (`run_macroscope_review` tool), deferred under the `macroscope` catalog
+entry, plus a `/review [base or focus]` command that asks the model to run a
+review on the current branch, validate each finding against the real code, and fix
+confirmed issues.
+
+It starts disabled; `/plugins enable macroscope` turns it on for the next prompt. Like the
+browser built-ins, the review tool is held for approval outside `full` permission mode or
+while plan mode is on. It needs the `macroscope` CLI installed and signed in, in the workspace
+(run `macroscope` once to finish setup). The harness runs it through a POSIX `sh`, so the
+workspace needs one. Loading never installs the CLI or opens a sign-in flow, and a missing or
+unsigned-in CLI surfaces harness `UserError` when the tool runs.
+Running a review uploads the current branch's diff to Macroscope's service.
+
+The plugin has no settings. To pass `Macroscope` options such as `base`, `command`,
+or `timeout`, declare `pydantic_ai_harness.macroscope:Macroscope` under the same id
+(which replaces the built-in and its `/review` command, and is eager unless you add
+`"defer_loading": true`); `/plugins remove macroscope` brings the built-in back.
+
 ## Managing plugins
 
 `/plugins` on its own opens a full-screen menu, the same kind Code Puppy uses
@@ -3353,8 +3420,17 @@ pairs. Do not put credentials here: values are stored as plaintext in SQLite.
 Use `await self.host.conversation.commit_messages(messages)` for between-turn history
 changes. It commits to storage before replacing the live history, and rejects
 changes while an operation is running. `replace_messages(...)` remains an
-in-memory compatibility API; it does not save by itself. `Transcript` implements
-`commit_messages` without disk IO for headless plugin tests.
+in-memory compatibility API; it does not save by itself.
+`await self.host.conversation.compact_history(focus=..., reason='manual', capabilities=())`
+runs core's `AbstractAgent.compact_history` with the session's agent, model, settings,
+and instructions, committing and persisting the result only when a capability compacts
+the history. `capabilities` is typed
+`AgentCapability[object]` (deps are contravariant), so pass a capability that does not
+depend on deps, such as an inline `NativeCompaction()`; a capability typed for the
+session's deps, such as one stored from `get_capabilities`, must be constructed so it
+infers as `object` here or it will not type-check. `Transcript` implements
+`commit_messages` and `compact_history` (against an isolated `Agent` on `model`)
+without disk IO for headless plugin tests.
 
 `host.conversation.step_store` is the configured Harness `StepStore`, or `None`
 for an in-memory host. The built-in `persistence` plugin binds
