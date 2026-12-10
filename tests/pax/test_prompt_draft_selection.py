@@ -8,10 +8,12 @@ import pytest
 from termflow.ansi import make_clipboard_copy
 from termflow.tui.completion import Completion
 
+from pydantic_ai_harness.ask_user import AskUserResponse
 from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
 from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.surface_terminal import SurfaceTerminal
+from tests.pax.test_input_ergonomics import question_request
 from tests.pax.test_live_prompt import editor
 from tests.pax.test_prompt_surface import highlighted
 
@@ -184,6 +186,50 @@ async def test_interrupt_exits_history_search_started_with_selection(query: str)
         assert make_clipboard_copy('raf') not in output.getvalue()
         with pytest.raises(KeyboardInterrupt):
             await live.read()
+
+
+@pytest.mark.parametrize('key', ['escape', 'ctrl-c'])
+async def test_focused_question_keeps_draft_selection(key: str) -> None:
+    async with editor() as (live, _, output):
+        live.buffer.replace('draft')
+        live.buffer.select(1, 4)
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            live.feed('f2')
+            await anyio.lowlevel.checkpoint()
+            assert live.questions.focused
+            live.feed(key)
+            await anyio.wait_all_tasks_blocked()
+            assert not live.questions.focused
+            assert live.buffer.selected_text == 'raf'
+            assert make_clipboard_copy('raf') not in output.getvalue()
+            if key == 'ctrl-c':
+                assert responses and responses[0].cancelled
+            else:
+                assert live.questions.menu is not None and responses == []
+                tasks.cancel_scope.cancel()
+
+
+@pytest.mark.parametrize('key', ['escape', 'ctrl-c'])
+async def test_queue_close_keeps_draft_selection(key: str) -> None:
+    async with editor() as (live, _, output):
+        live.submit('queued')
+        live.buffer.replace('draft')
+        live.buffer.select(1, 4)
+        live.feed('f4')
+        await anyio.lowlevel.checkpoint()
+        assert 'e Edit - d Remove - s Steer' in '\n'.join(live.frame())
+        live.feed(key)
+        assert 'e Edit - d Remove - s Steer' not in '\n'.join(live.frame())
+        assert live.queued_messages == ('queued',)
+        assert live.buffer.selected_text == 'raf'
+        assert make_clipboard_copy('raf') not in output.getvalue()
 
 
 async def test_draft_mouse_drag_copy_replace_and_undo_while_output_streams() -> None:
