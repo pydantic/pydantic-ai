@@ -33,6 +33,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, TypeAlias, TypeGuard
 
 from pydantic_monty import MountDir, OSAccess
+from typing_extensions import TypeIs
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import (
@@ -43,7 +44,7 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WrapToolExecuteHandler,
 )
-from pydantic_ai.messages import AgentStreamEvent, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import AgentStreamEvent, ToolCallPart, ToolReturn, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition, ToolSelector
 from pydantic_ai.toolsets import (
     AbstractToolset,
@@ -560,6 +561,10 @@ class SpeculativeExecution(AbstractCapability[AgentDepsT]):
             counters.wasted += 1
 
 
+def _is_tool_return(value: object) -> TypeIs[ToolReturn[object]]:
+    return isinstance(value, ToolReturn)
+
+
 @dataclass
 class ShowSandboxCalls(AbstractCapability[AgentDepsT]):
     """Report tools called from inside `run_code` so they render like direct calls.
@@ -609,14 +614,22 @@ class ShowSandboxCalls(AbstractCapability[AgentDepsT]):
             )
             await ctx.emit(event_type(tool_call_id=call.tool_call_id, call=call))
         try:
-            value = await handler(args)
+            value: object = await handler(args)
         except Exception as exc:
             failure = ToolReturnPart(
                 tool_name=call.tool_name, content=str(exc), tool_call_id=call.tool_call_id, outcome='retried'
             )
             await self._finish(ctx, call, failure, speculative=speculative)
             raise
-        returned = ToolReturnPart(tool_name=call.tool_name, content=value, tool_call_id=call.tool_call_id)
+        if _is_tool_return(value):
+            returned = ToolReturnPart(
+                tool_name=call.tool_name,
+                content=value.return_value,
+                tool_call_id=call.tool_call_id,
+                metadata=value.metadata,
+            )
+        else:
+            returned = ToolReturnPart(tool_name=call.tool_name, content=value, tool_call_id=call.tool_call_id)
         await self._finish(ctx, call, returned, speculative=speculative)
         return value
 
