@@ -48,7 +48,7 @@ class _RecordingObserver:
         self.stopped.append((job_id, conversation_id))
 
 
-def _release_fifo(path: Path) -> None:
+def _release_fifo(path: Path) -> None:  # pragma: lax no cover
     try:
         fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
     except OSError:

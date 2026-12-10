@@ -6,8 +6,7 @@ import asyncio
 import os
 import shlex
 import sys
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable
 from io import StringIO
 from pathlib import Path
 from typing import Literal
@@ -75,7 +74,13 @@ async def _wait_until_idle(shell: SessionRuntime[None, str]) -> None:
         unsubscribe()
 
 
-def _release_fifo(path: Path) -> None:
+async def _wait_until_waiting(watcher: ShellJobWatcher, conversation_id: str) -> None:
+    # real-wait: waiting for the OS background shell process to exit and the watcher to poll its status file
+    while not watcher.waiting(conversation_id):
+        await anyio.sleep(0.01)
+
+
+def _release_fifo(path: Path) -> None:  # pragma: lax no cover
     try:
         fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
     except OSError:
@@ -415,9 +420,7 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
     assert _job_results(shell.session.messages) == []
 
 
-async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_path: Path) -> None:
     """A background job that finishes before the launching turn ends is delivered `when_idle` in that same turn."""
     gate = tmp_path / 'gate'
     os.mkfifo(gate)
@@ -444,37 +447,13 @@ async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(
     agent = Agent(_streaming_model(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
-    enqueued = anyio.Event()
-    original_receiving = shell.shell_jobs.receiving
-
-    @asynccontextmanager
-    async def track_receiving(
-        *,
-        conversation_id: str,
-        deliver: Callable[[object, Literal['asap', 'when_idle']], Awaitable[str | None]],
-        dequeue: Callable[[str], bool],
-    ) -> AsyncGenerator[None]:
-        async def tracked_deliver(completion: object, priority: Literal['asap', 'when_idle']) -> str | None:
-            eid = await deliver(completion, priority)
-            if eid is not None:
-                enqueued.set()
-            return eid
-
-        async with original_receiving(
-            conversation_id=conversation_id,
-            deliver=tracked_deliver,
-            dequeue=dequeue,
-        ):
-            yield
-
-    monkeypatch.setattr(shell.shell_jobs, 'receiving', track_receiving)
 
     async def drive() -> None:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             shell.send_input('launch and finish mid-turn')
             await mid_turn_ready.wait()
             await _open_gate(gate)
-            await enqueued.wait()
+            await _wait_until_waiting(shell.shell_jobs, shell.session.summary.id)
             proceed_second_step.set()
             await turn_finished.wait()
             await _wait_until_idle(shell)
@@ -647,10 +626,10 @@ async def test_conversation_switch_and_line_mode_do_not_wake(tmp_path: Path) -> 
     assert line_shell.can_wake is False
     async with line_shell.shell_jobs.opened():
 
-        async def status_ok() -> tuple[bool, int | None]:
+        async def status_ok() -> tuple[bool, int | None]:  # pragma: no cover
             return False, 0
 
-        async def read_ok() -> tuple[int | None, str]:
+        async def read_ok() -> tuple[int | None, str]:  # pragma: no cover
             return 0, 'ok'
 
         line_shell.shell_jobs.on_job_started(
@@ -858,7 +837,7 @@ async def test_shell_job_watcher_in_flight_and_guardrail_abort_edge_cases() -> N
         watcher.clear(conversation_id='conv-a')
         assert not watcher.waiting('conv-a')
 
-        # Live mid-turn `GuardrailError` drops the blocked result without crashing the watcher loop.
+        # Mid-turn `drain_when_idle` with `ToolBlocked` propagates and preserves later pending completions.
         async def deliver_blocked(completion: object, priority: Literal['asap', 'when_idle']) -> str | None:
             raise ToolBlocked('blocked live')
 
@@ -870,9 +849,15 @@ async def test_shell_job_watcher_in_flight_and_guardrail_abort_edge_cases() -> N
             watcher.on_job_started(
                 _fake_job(job_id='9' * 32, conversation_id='conv-a', status=status_done, read_result=read_done)
             )
+            watcher.on_job_started(
+                _fake_job(job_id='6' * 32, conversation_id='conv-a', status=status_done, read_result=read_done)
+            )
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
-        assert not watcher.waiting('conv-a')
+            with pytest.raises(ToolBlocked, match='blocked live'):
+                await watcher.drain_when_idle('conv-a')
+        assert watcher.waiting('conv-a')
+        watcher.clear()
 
         # Pending drain with `ToolBlocked` propagates and preserves later pending completions.
         watcher.on_job_started(
@@ -892,6 +877,24 @@ async def test_shell_job_watcher_in_flight_and_guardrail_abort_edge_cases() -> N
                 pass  # pragma: no cover
         # The second queued completion remains pending after the first was blocked.
         assert watcher.waiting('conv-a')
+
+        # Stopping a job while its watch is reading prevents queuing and skips any later duplicate start.
+        read_gate = anyio.Event()
+
+        async def gated_read() -> tuple[int | None, str]:
+            await read_gate.wait()
+            return 0, 'late'  # pragma: no cover
+
+        watcher.clear()
+        late_job = _fake_job(job_id='5' * 32, conversation_id='conv-a', status=status_done, read_result=gated_read)
+        watcher.on_job_started(late_job)
+        await anyio.lowlevel.checkpoint()
+        watcher.on_job_stopped('5' * 32, conversation_id='conv-a')
+        read_gate.set()
+        watcher.on_job_started(late_job)
+        for _ in range(5):
+            await anyio.lowlevel.checkpoint()
+        assert not watcher.waiting('conv-a')
         watcher.clear()
 
 
@@ -920,7 +923,12 @@ async def test_idle_wake_runs_tool_guardrail_result_guards(tmp_path: Path) -> No
     def outer_guard(info: ToolResultInfo) -> GuardrailResult:
         guard_order.append(f'outer:{info.name}')
         text = str(info.result)
-        return GuardrailResult.replace(ToolReturn(return_value=f'{text}\n[outer-checked]'))
+        return GuardrailResult.replace(f'{text}\n[outer-checked]')
+
+    def middle_guard(info: ToolResultInfo) -> GuardrailResult:
+        guard_order.append(f'middle:{info.name}')
+        text = str(info.result)
+        return GuardrailResult.replace(ToolReturn(return_value=f'{text}\n[middle-checked]'))
 
     def inner_guard(info: ToolResultInfo) -> GuardrailResult:
         guard_order.append(f'inner:{info.name}')
@@ -929,9 +937,13 @@ async def test_idle_wake_runs_tool_guardrail_result_guards(tmp_path: Path) -> No
             return GuardrailResult.replace(text.replace('SUPER_SECRET', '[GUARD_REDACTED]'))
         return GuardrailResult.allow()
 
-    def unrelated_guard(info: ToolResultInfo) -> GuardrailResult:
+    def unrelated_guard(info: ToolResultInfo) -> GuardrailResult:  # pragma: no cover
         guard_order.append(f'unrelated:{info.name}')
         return GuardrailResult.block('should not run')
+
+    def deferred_guard(info: ToolResultInfo) -> GuardrailResult:  # pragma: no cover
+        guard_order.append(f'deferred:{info.name}')
+        return GuardrailResult.block('inactive guard should not run')
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal turn_step
@@ -946,7 +958,8 @@ async def test_idle_wake_runs_tool_guardrail_result_guards(tmp_path: Path) -> No
         woken_done.set()
         return ModelResponse(parts=[TextPart('Got screened result.')])
 
-    # Include wrapped (`PluginGuard` + `CombinedCapability`) and plain guardrails to verify unwrapping and order.
+    # Include `PluginGuard(CombinedCapability)`, single-leaf `PluginGuard(ToolGuardrail)`,
+    # deferred (inactive), and plain guardrails to verify `apply` traversal, filtering, and order.
     agent = Agent(
         _streaming_model(respond),
         capabilities=[
@@ -956,10 +969,17 @@ async def test_idle_wake_runs_tool_guardrail_result_guards(tmp_path: Path) -> No
                     [
                         ToolGuardrail(result_guard=outer_guard, tools=['shell']),
                         ToolGuardrail(result_guard=unrelated_guard, tools=['read_file']),
+                        ToolGuardrail(
+                            result_guard=deferred_guard,
+                            tools=['shell'],
+                            id='deferred_shell_guard',
+                            defer_loading=True,
+                        ),
                     ]
                 ),
                 plugin='test-guards',
             ),
+            PluginGuard(ToolGuardrail(result_guard=middle_guard, tools=['shell']), plugin='test-single'),
             ToolGuardrail(result_guard=inner_guard, tools=['shell']),
         ],
     )
@@ -990,10 +1010,13 @@ async def test_idle_wake_runs_tool_guardrail_result_guards(tmp_path: Path) -> No
     assert len(results) == 1
     assert '[GUARD_REDACTED]' in results[0].content
     assert 'SUPER_SECRET' not in results[0].content
+    assert '[middle-checked]' in results[0].content
     assert '[outer-checked]' in results[0].content
-    # Innermost runs before outer on both the initial return and the async completion; unrelated never runs.
-    assert guard_order[-2:] == ['inner:shell', 'outer:shell']
-    assert all(not entry.startswith('unrelated:') for entry in guard_order)
+    # Async completion runs the exact same active guards in the exact same order as core's real tool return.
+    assert len(guard_order) == 6
+    assert guard_order[3:] == guard_order[:3]
+    assert set(guard_order[3:]) == {'inner:shell', 'middle:shell', 'outer:shell'}
+    assert all(not entry.startswith(('unrelated:', 'deferred:')) for entry in guard_order)
 
 
 async def test_check_command_result_guard_screens_start_command_completion_and_handles_block_and_retry(
@@ -1013,9 +1036,8 @@ async def test_check_command_result_guard_screens_start_command_completion_and_h
         text = str(info.result)
         if 'BLOCK_ME' in text:
             return GuardrailResult.block('blocked by result guard')
-        if 'RETRY_ME' in text:
-            return GuardrailResult.retry('retry feedback from guard')
-        return GuardrailResult.allow()
+        assert 'RETRY_ME' in text
+        return GuardrailResult.retry('retry feedback from guard')
 
     turn_step = 0
     first_done = anyio.Event()
@@ -1088,3 +1110,108 @@ async def test_check_command_result_guard_screens_start_command_completion_and_h
     assert results[1].content == 'retry feedback from guard'
     assert results[1].outcome == 'failed'
     assert 'RETRY_ME' not in results[1].content
+
+
+async def test_check_command_collected_completion_is_not_guarded_twice(tmp_path: Path) -> None:
+    """A `check_command`-collected job is guarded once by core (not re-guarded), while an idle wake is guarded once."""
+    gate1 = tmp_path / 'gate1'
+    gate2 = tmp_path / 'gate2'
+    os.mkfifo(gate1)
+    os.mkfifo(gate2)
+    cmd1 = f'cat {shlex.quote(str(gate1))}; printf "first=SECRET_1\\n"'
+    cmd2 = f'cat {shlex.quote(str(gate2))}; printf "second=SECRET_2\\n"'
+
+    guard_calls: list[str] = []
+
+    def counting_guard(info: ToolResultInfo) -> GuardrailResult:
+        guard_calls.append(info.name)
+        text = str(info.result)
+        return GuardrailResult.replace(text.replace('SECRET_', '[REDACTED_]'))
+
+    turn_step = 0
+    started_first = anyio.Event()
+    proceed_check = anyio.Event()
+    turn1_done = anyio.Event()
+    turn2_done = anyio.Event()
+    woken_done = anyio.Event()
+    started_id = ''
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal turn_step, started_id
+        turn_step += 1
+        if turn_step == 1:
+            return ModelResponse(parts=[ToolCallPart('start_command', {'command': cmd1}, tool_call_id='st_1')])
+        if turn_step == 2:
+            for msg in reversed(messages):
+                if isinstance(msg, ModelRequest):
+                    for part in msg.parts:
+                        content = getattr(part, 'content', '')
+                        if isinstance(content, str) and 'ID: ' in content:
+                            started_id = content.split('ID: ', 1)[1].strip()
+                            break
+            started_first.set()
+            await proceed_check.wait()
+            return ModelResponse(
+                parts=[ToolCallPart('check_command', {'command_id': started_id}, tool_call_id='chk_1')]
+            )
+        if turn_step == 3:
+            turn1_done.set()
+            return ModelResponse(parts=[TextPart('Checked first job.')])
+        if turn_step == 4:
+            return ModelResponse(parts=[ToolCallPart('start_command', {'command': cmd2}, tool_call_id='st_2')])
+        if turn_step == 5:
+            turn2_done.set()
+            return ModelResponse(parts=[TextPart('Started second job.')])
+        woken_done.set()
+        return ModelResponse(parts=[TextPart('Handled second job.')])
+
+    agent = Agent(
+        _streaming_model(respond),
+        capabilities=[
+            Shell(denied_commands=[]),
+            ToolGuardrail(result_guard=counting_guard, tools=['check_command']),
+        ],
+    )
+    shell = _make_shell(tmp_path, agent)
+    await shell.loader.load_all()
+
+    async def drive() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            shell.send_input('run and check first')
+            await started_first.wait()
+            # Finish job 1 AND let the watcher observe it BEFORE `check_command` runs, proving no double-guard race.
+            await _open_gate(gate1)
+            await _wait_until_waiting(shell.shell_jobs, shell.session.summary.id)
+            proceed_check.set()
+            await turn1_done.wait()
+            await _wait_until_idle(shell)
+            assert guard_calls == ['check_command']
+            assert _job_results(shell.session.messages) == []
+
+            shell.send_input('run second while idle')
+            await turn2_done.wait()
+            await _wait_until_idle(shell)
+            await _open_gate(gate2)
+            await woken_done.wait()
+            await _wait_until_idle(shell)
+            shell.send_input('/exit')
+
+    reason = None
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drive)
+            reason = await shell.loop()
+    finally:
+        _release_fifo(gate1)
+        _release_fifo(gate2)
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert turn_step == 6
+    # Job 1 guarded once via core's `check_command` tool return; job 2 guarded once via idle async delivery.
+    assert guard_calls == ['check_command', 'check_command']
+    results = _job_results(shell.session.messages)
+    assert len(results) == 1
+    assert results[0].tool_call_id == 'st_2'
+    assert '[REDACTED_]2' in results[0].content
+    assert 'SECRET_2' not in results[0].content

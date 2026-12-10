@@ -14,17 +14,19 @@ from anyio.abc import TaskGroup
 
 from pydantic_ai.capabilities import (
     AbstractCapability,
-    CombinedCapability,
+    AgentNode,
+    NodeResult,
     WrapperCapability,
     WrapRunHandler,
     on_event,
 )
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import EnqueuedMessagesEvent, ToolCallPart, ToolResultSource, ToolReturn
+from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
 from pydantic_ai.workspaces import WorkspaceError
-from pydantic_ai_harness.guardrails import GuardrailError, ToolGuardrail
+from pydantic_ai_harness.guardrails import ToolGuardrail
 from pydantic_ai_harness.shell import BackgroundShellJob, ShellJobResultPart, ShellLaunchTool
 
 _LOGGER = logging.getLogger(__name__)
@@ -43,9 +45,9 @@ class _WatchedJob:
     scope: CancelScope
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(kw_only=True)
 class _CompletedJob:
-    """Raw finished job payload held until an active run screens and enqueues it."""
+    """Finished job payload held until an active run screens and enqueues it."""
 
     job_id: str
     command: str
@@ -53,6 +55,7 @@ class _CompletedJob:
     tool_call_id: str | None
     exit_code: int | None
     output: str
+    screened: ShellJobResultPart | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -81,33 +84,24 @@ def _enqueue_while_open(
         return None
 
 
-def _unwrap_guardrails(capability: AbstractCapability[object]) -> list[ToolGuardrail[object]]:
-    """Collect `ToolGuardrail` instances with a `result_guard` inside `capability`, innermost first."""
-    found: list[ToolGuardrail[object]] = []
-    stack: list[AbstractCapability[object]] = [capability]
-    while stack:
-        current = stack.pop()
-        while isinstance(current, WrapperCapability):
-            current = current.wrapped
-        if isinstance(current, CombinedCapability):
-            stack.extend(current.capabilities)
-        elif isinstance(current, ToolGuardrail) and current.result_guard is not None:
-            found.append(current)
-    return found
-
-
 def _active_tool_guardrails(ctx: RunContext[object]) -> list[ToolGuardrail[object]]:
-    """Active `ToolGuardrail` capabilities with a `result_guard`, in `after_tool_execute` order."""
+    """Active `ToolGuardrail` leaves with a `result_guard`, in `after_tool_execute` order."""
     active = ctx.active_capability_ids
+    leaves: list[AbstractCapability[object]] = []
+    for cap_id, capability in ctx.capabilities.items():
+        if cap_id in active:
+            capability.apply(leaves.append)
     guards: list[ToolGuardrail[object]] = []
     seen: set[int] = set()
-    for cap_id, capability in reversed(ctx.capabilities.items()):
-        if cap_id not in active:
+    for leaf in reversed(leaves):
+        if leaf.id is not None and leaf.id not in active:
             continue
-        for guard in _unwrap_guardrails(capability):
-            if id(guard) not in seen:
-                seen.add(id(guard))
-                guards.append(guard)
+        inner = leaf
+        while isinstance(inner, WrapperCapability):
+            inner = inner.wrapped
+        if isinstance(inner, ToolGuardrail) and inner.result_guard is not None and id(inner) not in seen:
+            seen.add(id(inner))
+            guards.append(inner)
     return guards
 
 
@@ -165,10 +159,11 @@ async def _screen_completion(
 class ShellJobWatcher:
     """Per-session watcher over background shell jobs launched by this conversation's agent runs.
 
-    Watches each job via `BackgroundShellJob.status()` inside `opened()`. When a job exits while a run
-    is active, its completion is screened by active tool result guards and enqueued as a
-    `ShellJobResultPart` with `'when_idle'` priority; when idle between turns, it is queued and
-    `wake()` triggers an automated turn that screens and drains it as `'asap'`.
+    Watches each job via `BackgroundShellJob.status()` inside `opened()`. Completions collected by a
+    real tool call (`check_command` or `stop_command`) are marked settled via `on_job_stopped()` and
+    never screened or delivered out-of-band. Uncollected completions finishing during a run wait until
+    the run's `after_node_run` end boundary to be screened once and enqueued as `'when_idle'`; jobs
+    finishing while idle trigger `wake()` for one automated turn that screens and drains them as `'asap'`.
     """
 
     def __init__(
@@ -192,6 +187,7 @@ class ShellJobWatcher:
         self._pending: dict[str, list[_CompletedJob]] = {}
         self._in_flight: dict[str, _InFlightResult] = {}
         self._receivers: dict[str, list[_RunReceiver]] = {}
+        self._settled_jobs: dict[str, set[str]] = {}
 
     @property
     def is_open(self) -> bool:
@@ -225,21 +221,26 @@ class ShellJobWatcher:
         """Start watching `job` when it belongs to the active conversation and this session can wake."""
         if self._group is None or not self._can_wake():
             return
-        if job.conversation_id != self._conversation_id():
+        conversation_id = job.conversation_id
+        if conversation_id is None or conversation_id != self._conversation_id():
             return
-        if job.job_id in self._watched:
+        if job.job_id in self._watched or self._is_settled(conversation_id, job.job_id):
             return
         watched = _WatchedJob(job=job, scope=CancelScope())
         self._watched[job.job_id] = watched
         self._group.start_soon(self._watch, watched, name=f'pax-shell-job-{job.job_id[:8]}')
 
     def on_job_stopped(self, job_id: str, *, conversation_id: str | None) -> None:
-        """Stop watching `job_id` and drop any undelivered result already collected by a tool call."""
+        """Stop watching `job_id`, mark it collected by a tool call, and drop any undelivered result."""
         watched = self._watched.get(job_id)
+        target_cid = conversation_id
         if watched is not None and (conversation_id is None or watched.job.conversation_id == conversation_id):
+            target_cid = watched.job.conversation_id
             watched.scope.cancel()
+        if target_cid is not None:
+            self._mark_settled(target_cid, job_id)
         self._drop_pending(job_id=job_id, conversation_id=conversation_id)
-        self._drop_in_flight(job_id=job_id, conversation_id=conversation_id)
+        self._drop_in_flight(job_id=job_id, conversation_id=conversation_id, mark_settled=True)
 
     def clear(self, *, conversation_id: str | None = None) -> None:
         """Cancel active watches and drop queued results, for one conversation or all."""
@@ -248,8 +249,10 @@ class ShellJobWatcher:
                 watched.scope.cancel()
         if conversation_id is None:
             self._pending.clear()
+            self._settled_jobs.clear()
         else:
             self._pending.pop(conversation_id, None)
+            self._settled_jobs.pop(conversation_id, None)
         self._drop_in_flight(job_id=None, conversation_id=conversation_id)
 
     def waiting(self, conversation_id: str) -> bool:
@@ -264,32 +267,53 @@ class ShellJobWatcher:
         deliver: _DeliverCompletion,
         dequeue: Callable[[str], bool],
     ) -> AsyncGenerator[None]:
-        """Attach an active run to drain pending job results as `'asap'` and live finishes as `'when_idle'`."""
+        """Attach an active run to drain pending job results as `'asap'` at start and `'when_idle'` at run end."""
         receiver = _RunReceiver(deliver=deliver, dequeue=dequeue)
         self._receivers.setdefault(conversation_id, []).append(receiver)
         failed = False
+        queue_closed_at_start = False
         try:
-            await self._drain_pending(conversation_id, receiver)
+            queue_closed_at_start = not await self._drain_pending(conversation_id, receiver, priority='asap')
             yield
         except BaseException:
             failed = True
             raise
         finally:
             self._unregister_receiver(conversation_id, receiver)
-            remaining = [
-                (enqueue_id, entry) for enqueue_id, entry in self._in_flight.items() if entry.receiver is receiver
-            ]
-            for enqueue_id, entry in remaining:
-                self._in_flight.pop(enqueue_id, None)
-                self._pending.setdefault(entry.conversation_id, []).append(entry.completion)
-            if remaining and not failed:
+            self._repend_in_flight(receiver)
+            if (
+                not failed
+                and not queue_closed_at_start
+                and not self._receivers.get(conversation_id)
+                and self._pending.get(conversation_id)
+            ):
                 self._wake_if_active(conversation_id)
 
-    async def _drain_pending(self, conversation_id: str, receiver: _RunReceiver) -> None:
+    async def drain_when_idle(self, conversation_id: str) -> None:
+        """Screen and enqueue uncollected completions for `conversation_id` as `'when_idle'` before a run ends."""
+        receivers = self._receivers.get(conversation_id)
+        if not receivers or not self._pending.get(conversation_id):
+            return
+        await self._drain_pending(conversation_id, receivers[-1], priority='when_idle')
+
+    async def _drain_pending(
+        self,
+        conversation_id: str,
+        receiver: _RunReceiver,
+        *,
+        priority: _Priority,
+    ) -> bool:
         queued = self._pending.pop(conversation_id, [])
         for index, completion in enumerate(queued):
+            if self._is_settled(conversation_id, completion.job_id):
+                continue
             try:
-                delivered = await self._deliver_to_receiver(conversation_id, completion, receiver, priority='asap')
+                delivered = await self._deliver_to_receiver(
+                    conversation_id,
+                    completion,
+                    receiver,
+                    priority=priority,
+                )
             except BaseException:
                 if remaining := queued[index + 1 :]:
                     self._pending.setdefault(conversation_id, []).extend(remaining)
@@ -297,11 +321,14 @@ class ShellJobWatcher:
             if not delivered:
                 if remaining := queued[index + 1 :]:
                     self._pending.setdefault(conversation_id, []).extend(remaining)
-                return
+                return False
+        return True
 
     def acknowledge(self, enqueue_id: str) -> None:
         """Mark an enqueued `ShellJobResultPart` as delivered into message history."""
-        self._in_flight.pop(enqueue_id, None)
+        entry = self._in_flight.pop(enqueue_id, None)
+        if entry is not None:
+            self._mark_settled(entry.conversation_id, entry.completion.job_id)
 
     async def _watch(self, watched: _WatchedJob) -> None:
         job = watched.job
@@ -328,6 +355,8 @@ class ShellJobWatcher:
                 conversation_id = job.conversation_id
                 if conversation_id is None or conversation_id != self._conversation_id():
                     return
+                if self._is_settled(conversation_id, job.job_id):
+                    return
                 completion = _CompletedJob(
                     job_id=job.job_id,
                     command=job.command,
@@ -336,23 +365,15 @@ class ShellJobWatcher:
                     exit_code=exit_code,
                     output=output,
                 )
-                await self._deliver(conversation_id, completion)
+                self._record_completion(conversation_id, completion)
         finally:
             if self._watched.get(job.job_id) is watched:
                 del self._watched[job.job_id]
 
-    async def _deliver(self, conversation_id: str, completion: _CompletedJob) -> None:
-        receivers = self._receivers.get(conversation_id)
-        if receivers:
-            try:
-                if await self._deliver_to_receiver(conversation_id, completion, receivers[-1], priority='when_idle'):
-                    return
-            except GuardrailError:
-                _LOGGER.warning('Blocked async shell job result %s via guardrail', completion.job_id)
-                return
-        else:
-            self._pending.setdefault(conversation_id, []).append(completion)
-        self._wake_if_active(conversation_id)
+    def _record_completion(self, conversation_id: str, completion: _CompletedJob) -> None:
+        self._pending.setdefault(conversation_id, []).append(completion)
+        if not self._receivers.get(conversation_id):
+            self._wake_if_active(conversation_id)
 
     async def _deliver_to_receiver(
         self,
@@ -373,6 +394,19 @@ class ShellJobWatcher:
         self._pending.setdefault(conversation_id, []).append(completion)
         return False
 
+    def _repend_in_flight(self, receiver: _RunReceiver) -> None:
+        remaining = [(enqueue_id, entry) for enqueue_id, entry in self._in_flight.items() if entry.receiver is receiver]
+        for enqueue_id, entry in remaining:
+            self._in_flight.pop(enqueue_id, None)
+            if not self._is_settled(entry.conversation_id, entry.completion.job_id):
+                self._pending.setdefault(entry.conversation_id, []).append(entry.completion)
+
+    def _mark_settled(self, conversation_id: str, job_id: str) -> None:
+        self._settled_jobs.setdefault(conversation_id, set()).add(job_id)
+
+    def _is_settled(self, conversation_id: str, job_id: str) -> bool:
+        return job_id in self._settled_jobs.get(conversation_id, ())
+
     def _wake_if_active(self, conversation_id: str) -> None:
         if conversation_id == self._conversation_id() and self._can_wake():
             self._wake()
@@ -392,12 +426,20 @@ class ShellJobWatcher:
             if not pending:
                 continue
             kept = [item for item in pending if item.job_id != job_id]
+            if len(kept) != len(pending):
+                self._mark_settled(cid, job_id)
             if kept:
                 self._pending[cid] = kept
             else:
                 del self._pending[cid]
 
-    def _drop_in_flight(self, *, job_id: str | None, conversation_id: str | None) -> None:
+    def _drop_in_flight(
+        self,
+        *,
+        job_id: str | None,
+        conversation_id: str | None,
+        mark_settled: bool = False,
+    ) -> None:
         matching = [
             (enqueue_id, entry)
             for enqueue_id, entry in self._in_flight.items()
@@ -406,6 +448,8 @@ class ShellJobWatcher:
         ]
         for enqueue_id, entry in matching:
             self._in_flight.pop(enqueue_id, None)
+            if mark_settled:
+                self._mark_settled(entry.conversation_id, entry.completion.job_id)
             entry.receiver.dequeue(enqueue_id)
 
 
@@ -419,8 +463,9 @@ class ShellJobReports(AbstractCapability[object]):
 
     async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         async def deliver(completion: _CompletedJob, priority: _Priority) -> str | None:
-            part = await _screen_completion(ctx, completion)
-            return _enqueue_while_open(ctx, part, priority=priority)
+            if completion.screened is None:
+                completion.screened = await _screen_completion(ctx, completion)
+            return _enqueue_while_open(ctx, completion.screened, priority=priority)
 
         async with self.watcher.receiving(
             conversation_id=self.conversation_id,
@@ -428,6 +473,20 @@ class ShellJobReports(AbstractCapability[object]):
             dequeue=ctx.dequeue,
         ):
             return await handler()
+
+    async def after_node_run(
+        self,
+        ctx: RunContext[object],
+        *,
+        node: AgentNode[object],
+        result: NodeResult[object],
+    ) -> NodeResult[object]:
+        """Screen and enqueue uncollected mid-turn finishes right before the run ends."""
+        from pydantic_graph import End
+
+        if isinstance(result, End) and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
+            await self.watcher.drain_when_idle(self.conversation_id)
+        return result
 
     @on_event(EnqueuedMessagesEvent)
     async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
