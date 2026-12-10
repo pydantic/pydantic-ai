@@ -70,6 +70,10 @@ class SessionWorkLogStore:
             if entry['seq'] <= end:
                 await self.append(conversation_id, _RECORD.validate_python(entry))
 
+    def task_started(self, task_id: str) -> None:
+        """Keep `task_id`'s log in memory, decided as the task starts, before the session can show another conversation."""
+        self._is_task[task_id] = True
+
     def discard(self, log_id: str) -> None:
         """Forget what this session keeps of `log_id`'s log, such as when its conversation was deleted."""
         self._task_logs.discard(log_id)

@@ -310,8 +310,9 @@ Compaction registers harness `FallbackCompaction` directly with `max_fraction`
 passes the same trigger to `RelevanceCompaction`. Tag a saved `reset` strategy with `requirements(settings)` in
 `from_host` and `CompactionSource.save`, not with a class-level `requires`: a class-level tag would also drop a
 saved `truncation` in builds without `reset`. `reset`'s `SessionWorkLogStore` keeps a delegated task's log (an ID
-`host.tasks` lists) in memory, since no `ConversationDeleted` names a task's ID, and every other conversation's in a
-file, and starts a fork's log from its source's in a `before_run` hook. While `run.decision_model` is set, `prepare` reads it
+`host.tasks` lists or `TaskProgress` reported running) in memory, since no `ConversationDeleted` names a task's ID,
+and every other conversation's in a file. It copies a fork's log from its source's when the session shows the fork,
+before the source can be deleted, and in a `before_run` hook for a fork that runs unshown. While `run.decision_model` is set, `prepare` reads it
 (`models/decision_model.py`) and harness `RelevanceCompaction`, judged by that model, leads the automatic
 chain; a model with no endpoint prints a notice and leaves the plain chain. `/compact` builds its chain
 without the judge, since `RelevanceCompaction` keeps a history that already fits its target. Because the

@@ -506,8 +506,9 @@ async def test_a_fork_reads_the_work_log_of_the_conversation_it_was_forked_from(
 
     The reset keeps the prompts of `middle` and `more` in one message stamped with the run of `more`, so no
     message of the fork names the run of `middle`; its entries are copied all the same. The source runs again
-    after the fork; that run is not in the fork's history, so its entries stay out of the fork's log. Loading the
-    plugin again doesn't copy the log a second time.
+    after the fork; that run is not in the fork's history, so its entries stay out of the fork's log. The log is
+    copied as the session shows the fork, so deleting the source before the fork's first run loses nothing.
+    Loading the plugin again doesn't copy the log a second time.
     """
     reads: list[str] = []
     agent = Agent(reads_then_recalls(reads))
@@ -537,6 +538,9 @@ async def test_a_fork_reads_the_work_log_of_the_conversation_it_was_forked_from(
     await source.prompt('after')
     loaded = make_plugin(fork, database, strategy='reset', threshold_tokens=100_000)
     logs = session_work_logs(loaded)
+    await loaded.dispatch(ConversationChanged(conversation_id=fork.conversation_id, title=None))
+    await loaded.dispatch(ConversationDeleted(conversation_id=source.conversation_id))
+    assert await tool_calls_logged(logs, source.conversation_id) == []
     fork.plugins = loaded.capabilities
     await fork.prompt('recall')
     await fork.prompt('thanks')
@@ -552,9 +556,10 @@ async def test_a_fork_reads_the_work_log_of_the_conversation_it_was_forked_from(
 async def test_only_a_delegated_task_keeps_its_work_log_in_memory(tmp_path: Path) -> None:
     """A task runs under its own conversation ID, which no `ConversationDeleted` names, so its log gets no file.
 
-    It lasts until the task finishes, when it can't be resumed, as for `Explore`, or else until Pax exits. Any other
-    conversation's log is a file, one run in the background while another is shown too, as a `/fork`
-    prompt's copy is: the plugin loaded again, as on Pax's next start, reads it.
+    It is known as a task's from its start, so a task that first logs once `/tasks` no longer lists it, as after
+    `/new`, keeps its log in memory too. It lasts until the task finishes, when it can't be resumed, as for
+    `Explore`, or else until Pax exits. Any other conversation's log is a file, one run in the background while
+    another is shown too, as a `/fork` prompt's copy is: the plugin loaded again, as on Pax's next start, reads it.
     """
     agent = Agent(reads_then_recalls([]), deps_type=type(None))
 
@@ -580,6 +585,8 @@ async def test_only_a_delegated_task_keeps_its_work_log_in_memory(tmp_path: Path
     loaded = load()
     session.plugins = loaded.capabilities
     await session.prompt('first')
+    await loaded.dispatch(TaskProgress(task=tasks.task))
+    tasks.task = replace(tasks.task, id='listed')
     for conversation_id in ('task', 'background'):
         await agent.run('first', conversation_id=conversation_id, capabilities=loaded.capabilities)
 
@@ -592,9 +599,10 @@ async def test_only_a_delegated_task_keeps_its_work_log_in_memory(tmp_path: Path
     assert await tool_calls_logged(again, 'background') == ['read-first']
     assert await tool_calls_logged(again, 'task') == [], "a task's log lasts as long as the Pax that ran it"
 
-    await loaded.dispatch(TaskProgress(task=replace(tasks.task, status='finished')))
+    task = replace(tasks.task, id='task', status='finished')
+    await loaded.dispatch(TaskProgress(task=task))
     assert await tool_calls_logged(logs, 'task') == ['read-first'], 'a resumed task reads it again'
-    await loaded.dispatch(TaskProgress(task=replace(tasks.task, status='finished', resumable=False)))
+    await loaded.dispatch(TaskProgress(task=replace(task, resumable=False)))
     assert await tool_calls_logged(logs, 'task') == []
 
 

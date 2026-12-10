@@ -63,6 +63,7 @@ from pydantic_ai_pax.plugins import (
     Plugin,
     PluginHost,
     SessionEnd,
+    SessionStart,
     TaskProgress,
     TurnEnd,
 )
@@ -603,7 +604,17 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         if self._work_logs is not None:
             # Another session or Pax may have appended to its log since this one did: read the log's keys again.
             self._work_logs.forget(event.conversation_id)
+        await self._inherit_work_log()
         await self._discard_left_behind()
+
+    async def on_session_start(self, event: SessionStart) -> None:
+        await self._inherit_work_log()
+
+    async def _inherit_work_log(self) -> None:
+        """With `reset`, start a fork's work log as soon as the session shows it, while its source is still saved."""
+        if self._logs is not None:
+            conversation = self.host.conversation
+            await self._logs.inherit(conversation.conversation_id, conversation.messages)
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         """Delete the conversation's work log with it: the log holds the full results of its tool calls."""
@@ -615,8 +626,12 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             self._logs.discard(event.conversation_id)
 
     async def on_task_progress(self, event: TaskProgress) -> None:
-        """Forget a finished task's work log once no resume can read it, as for `Explore` and `Plan`."""
-        if self._logs is not None and event.task.status == 'finished' and not event.task.resumable:
+        """Keep a task's work log in memory from its start, and forget it once no resume can read it, as for `Explore`."""
+        if self._logs is None:
+            return
+        if event.task.status == 'running':
+            self._logs.task_started(event.task.id)
+        elif not event.task.resumable:
             self._logs.discard(event.task.id)
 
     async def on_turn_end(self, event: TurnEnd) -> None:
