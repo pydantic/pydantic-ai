@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TypeGuard
+from typing import TYPE_CHECKING, TypeGuard
 
 from typing_extensions import TypeIs
 
-from pydantic_ai.messages import ToolReturn
+if TYPE_CHECKING:
+    from pydantic_ai.messages import ToolReturn
 
 
 def is_mapping(value: object) -> TypeGuard[Mapping[object, object]]:
@@ -43,4 +44,7 @@ def is_object_list_or_tuple(value: object) -> TypeGuard[list[object] | tuple[obj
 
 
 def is_tool_return(value: object) -> TypeIs[ToolReturn[object]]:
+    # Lazy import so light submodules (e.g. `pydantic_ai_harness.media`) don't pull in `pydantic_ai`.
+    from pydantic_ai.messages import ToolReturn
+
     return isinstance(value, ToolReturn)
