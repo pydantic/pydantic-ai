@@ -4,6 +4,7 @@ import re
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from json import dumps
 
 from anyio import move_on_after, to_thread
 from pydantic import JsonValue, ValidationError
@@ -210,7 +211,7 @@ def _check_effort_override(
         override = custom_effort_override(custom, settings_as=target, key=effort_key)
         if override is not None:
             path, value = override
-            rendered = f'{path}={_json_text(value)}'
+            rendered = f'{path}={dumps(value)}'
             raise InlineEffortError(
                 f'Custom {rendered} overrides effort for {target}. '
                 'Remove it with /model settings before using a `+EFFORT` word.'
@@ -231,12 +232,6 @@ def _check_effort_override(
         validate_model_options(model=target, form=form)
     except ValueError as exc:
         raise InlineEffortError(str(exc)) from exc
-
-
-def _json_text(value: JsonValue) -> str:
-    from json import dumps
-
-    return dumps(value)
 
 
 async def _match_model_word(

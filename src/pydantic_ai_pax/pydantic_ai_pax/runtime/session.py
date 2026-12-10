@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path
-from typing import Generic, Literal, TypeVar, cast
+from typing import Generic, Literal, Self, TypeVar, cast
 from uuid import uuid4
 
 from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
@@ -130,15 +130,16 @@ _TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', 
 """The models a task prompt resolves, closed once it and the tasks running when it ends have settled."""
 _OVERRIDE_MODELS: ContextVar[frozenset[str]] = ContextVar('pax_override_models', default=frozenset())
 """The one-turn override models of the run in progress: a parent-run step on one never falls back to the session selection."""
-_SUPPRESSED_FALLBACK: ContextVar[frozenset[int]] = ContextVar('pax_suppressed_fallback', default=frozenset())
-"""`id()` of every `SelectionFallback` bound for the session selection, suppressed for one override run.
-
-Delegated tasks run under a child id, where the override mark does not apply, so they keep the session fallback.
+_SUPPRESSED_FALLBACK: ContextVar[frozenset[object]] = ContextVar('pax_suppressed_fallback', default=frozenset())
+"""`id()` of every override run-level `SelectionFallback` sharing the bound fallback's model list, suppressed
+for one override run: core runs a `replace_no_init` copy of the capability per run, so the bound instance's own id
+never matches; the shared models list does. Delegated tasks run under a child id, where the override mark does
+not apply, so they keep the session fallback.
 """
 
 
 @contextmanager
-def _override_models(models: Sequence[str], *, suppressed: frozenset[int] = frozenset()) -> Generator[None]:
+def _override_models(models: Sequence[str], *, suppressed: frozenset[object] = frozenset()) -> Generator[None]:
     models_token = _OVERRIDE_MODELS.set(frozenset(models))
     suppressed_token = _SUPPRESSED_FALLBACK.set(_SUPPRESSED_FALLBACK.get() | suppressed)
     try:
@@ -645,6 +646,9 @@ class SelectionFallback(ModelFallback[DepsT]):
     """
 
     selection: frozenset[str]
+    _reselect: object
+    """Fresh per `__init__` and shared with its `for_run` copies (`replace_no_init` shares subclass fields);
+    the session fallback's token keys suppression, which a per-run copy's `id()` cannot."""
     _ran_as: list[tuple[weakref.ref[Model], str]] = field(repr=False)
     """The models the selection's steps ran on, with the name each ran as, shared by every run of the agent."""
     _judged_step: tuple[int, str | None] | None = field(repr=False)
@@ -654,9 +658,20 @@ class SelectionFallback(ModelFallback[DepsT]):
         # Every model, the first included: an inherited model may be any of them, and core skips the ones tried.
         super().__init__(*models)
         self.selection = frozenset(models)
+        self._reselect = object()  # token: unique per instance, shared with for_run copies
         self._ran_as = []
         self._judged_step = None
         self._on_selection = False
+
+    async def for_run(self, ctx: RunContext[DepsT]) -> Self:
+        """Copy sharing this run's `selection`, `_ran_as` and `_reselect` token with the bound instance."""
+        copied = await super().for_run(ctx)
+        assert isinstance(copied, SelectionFallback)
+        return cast(Self, copied)
+
+    def _reselect_token(self) -> object:
+        """The token core's per-run copy of this fallback carries, so suppression keys on it."""
+        return self._reselect
 
     def get_model(self) -> None:
         """None: the session passes or binds its selection as the model itself."""
@@ -685,7 +700,7 @@ class SelectionFallback(ModelFallback[DepsT]):
             self._on_selection = (
                 name in self.selection
                 and not self._parent_override(name)
-                and id(self) not in _SUPPRESSED_FALLBACK.get()
+                and (self._reselect not in _SUPPRESSED_FALLBACK.get() or DelegationTasks.child_id() is not None)
             )
         if known is None and name is not None:
             # Recorded even off-selection: a delegated task inherits this instance and is named by it.
@@ -2209,6 +2224,18 @@ class Session(Generic[DepsT, OutputT]):
                 # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
                 release_freed_memory_soon()
 
+    def _reselect_for_override(self, model: str | None) -> object | None:
+        """Resolve the bound fallback's reselect token for an override run naming part of its selection.
+
+        Only an override naming a session-selection model needs the token: the check in
+        `SelectionFallback.prepare_model_request` keys on it, so the bound fallback stays off even when
+        the override run's own fallback walks the rest of the selection. Other overrides need none.
+        """
+        if model is None or self._bound_fallback is None:
+            return None
+        bound = self._bound_fallback._reselect_token()
+        return bound if bound is not None and model in self._bound_fallback.selection else None
+
     async def _run_prompt_turn(
         self,
         content: str | Sequence[UserContent] | None,
@@ -2223,11 +2250,7 @@ class Session(Generic[DepsT, OutputT]):
         workspace: Literal['new'] | None,
     ) -> AgentRunResult[OutputT]:
         """Run one turn, suppressing the bound session fallback while an override runs."""
-        suppressed = (
-            frozenset({id(self._bound_fallback)})
-            if model is not None and self._bound_fallback is not None
-            else frozenset()
-        )
+        suppressed = frozenset({token}) if (token := self._reselect_for_override(model)) is not None else frozenset()
         with _override_models(
             active_models if model is not None and len(active_models) == 1 else (), suppressed=suppressed
         ):
