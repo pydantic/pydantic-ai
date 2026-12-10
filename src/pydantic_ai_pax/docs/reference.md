@@ -381,7 +381,7 @@ To be asked about the folder, use `LocalWorkspace('.')`; to lower what a workspa
 `pax -p`, `pax --web`, and sessions the web UI opens never ask: they use the decision you made
 before, and a folder you never decided about stays untrusted. `pax -p` says so on stderr and
 `pax --web` in its terminal. `/trust yes` in the web UI trusts the folder of that session. A
-session that moves to another folder (`/workspace`, or `/resume` of a session saved in another
+session that moves to another folder (`/cd`, or `/resume` of a session saved in another
 folder) takes that folder's decision.
 
 Which capabilities change their output for an untrusted folder depends on their support for

@@ -2379,7 +2379,7 @@ def test_a_terminal_session_stays_where_it_started(make_web: 'MakeWeb', tmp_path
     web_ = make_web(Agent(TestModel()))
     shell = web_.shell
     elsewhere = saved_in(web_, tmp_path, 'Elsewhere')
-    assert not shell.sessions.follows_workspace and 'workspace' not in shell.commands
+    assert not shell.sessions.follows_workspace and 'cd' not in shell.commands
     assert web_.get('/api/state').json()['follows_workspace'] is False
     assert web_.get(f'/api/sessions/{elsewhere}').json() | {'items': []} == {
         'id': elsewhere,
