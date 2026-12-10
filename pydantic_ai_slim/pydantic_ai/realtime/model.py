@@ -252,6 +252,12 @@ class RealtimeModel(AbstractModel):
     honors in part, like Gemini's `input_transcription_model`, whose `None` turns transcription off.
     """
 
+    _webrtc_attach_ignores_connect_instructions: ClassVar[bool] = False
+    """Whether `connect_webrtc` leaves the instructions it is given unapplied, because the provider can't reconfigure a call after its offer (GPT-Live).
+
+    A session attached to such a call can't open with the framing announcement in its instructions, so it sends it ahead of the first note.
+    """
+
     _profile: RealtimeModelProfileSpec | None = None
     """The user's `profile=` override, applied as the last layer of [`profile`][pydantic_ai.realtime.RealtimeModel.profile].
 

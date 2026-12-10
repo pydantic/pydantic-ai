@@ -2522,6 +2522,7 @@ class OpenAILiveModel(RealtimeModel):
     _: KW_ONLY
     settings: RealtimeModelSettings | None = None
     unsupported_settings = frozenset({'max_tokens', 'input_transcription_model'})
+    _webrtc_attach_ignores_connect_instructions = True
     _provider: Provider[AsyncOpenAI] = field(init=False, repr=False)
 
     def __init__(

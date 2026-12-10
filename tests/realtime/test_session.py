@@ -89,11 +89,13 @@ from pydantic_ai.realtime import (
     RealtimeModelProfile,
     RealtimeModelSettingName,
     RealtimeModelSettings,
+    RealtimeProviderSession,
     RealtimeResponseInterruptedEvent,
     RealtimeSession as _RealtimeSession,
     RealtimeSessionReconnectEvent,
     RealtimeTurnCompleteEvent,
     TranscriptUpdate,
+    WebRTCSession,
     _session as realtime_session_module,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.realtime._retained_audio import RetainedAudioBudget
@@ -9006,6 +9008,50 @@ async def test_framing_announcement_always_without_instructions_opens_with_none_
         NoteContext(f'<system>{_note(system_role=True)}</system>', system_prompt=_note(system_role=True)),
         LOOKALIKE,
     ]
+
+
+class _SidebandRealtimeModel(FakeRealtimeModel):
+    """A model whose WebRTC attach, like GPT-Live's, can't apply the instructions it's given."""
+
+    _webrtc_attach_ignores_connect_instructions = True
+
+    @asynccontextmanager
+    async def connect_webrtc(
+        self,
+        session: RealtimeProviderSession,
+        *,
+        messages: Sequence[ModelMessage],
+        model_settings: RealtimeModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> AsyncGenerator[RealtimeConnection]:
+        async with self.connect(
+            messages=messages, model_settings=model_settings, model_request_parameters=model_request_parameters
+        ) as connection:
+            yield connection
+
+
+@pytest.mark.parametrize('attached', [True, False], ids=['webrtc', 'websocket'])
+async def test_framing_announcement_always_on_a_webrtc_attach_that_ignores_instructions(attached: bool) -> None:
+    """The offer already set the instructions up, so the announcement goes ahead of the first note, once."""
+    conn = FakeRealtimeConnection([ResponseDone()])
+    agent: Agent[None, str] = Agent(instructions='Be brief.')
+    model = _SidebandRealtimeModel(conn, settings={'framing_announcement': 'always'})
+    announcement = lookalike_note_announcement(system_role=True)
+    provider_session = WebRTCSession('fake', session_id='call_1') if attached else None
+
+    async with agent.realtime(model).session(provider_session=provider_session) as session:
+        await session.send(LOOKALIKE)
+        await session.send(LOOKALIKE)
+        _ = [event async for event in session]
+
+    note = NoteContext(f'<system>{_note(system_role=True)}</system>', system_prompt=_note(system_role=True))
+    announced = NoteContext(f'<system>{announcement}</system>', system_prompt=announcement)
+    if attached:
+        assert model.last_instructions == 'Be brief.'
+        assert conn.sent == [announced, note, LOOKALIKE, note, LOOKALIKE]
+    else:
+        assert model.last_instructions == f'{announcement}\n\nBe brief.'
+        assert conn.sent == [note, LOOKALIKE, note, LOOKALIKE]
 
 
 async def test_framing_announcement_when_needed_leaves_the_instructions_alone() -> None:

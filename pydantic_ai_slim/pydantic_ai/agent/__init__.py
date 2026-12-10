@@ -5119,7 +5119,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 resolved.model_settings, resolved.model_request_parameters
             )
 
-            connect_parameters, announce_at_connect = _realtime_connect_parameters(resolved, session_settings)
+            connect_parameters, announce_at_connect = _realtime_connect_parameters(
+                resolved, session_settings, attached=provider_session is not None
+            )
             connection_manager = (
                 resolved.model.connect(
                     messages=resolved.request_messages,
@@ -5677,7 +5679,7 @@ def _carrying_conversation(build: Callable[[], Conversation]) -> Generator[None]
 
 
 def _realtime_connect_parameters(
-    resolved: _RealtimeSessionResolution[Any], session_settings: RealtimeModelSettings | None
+    resolved: _RealtimeSessionResolution[Any], session_settings: RealtimeModelSettings | None, *, attached: bool
 ) -> tuple[models.ModelRequestParameters, bool]:
     """The parameters a realtime session's connection opens with, and whether they carry the framing announcement.
 
@@ -5686,9 +5688,14 @@ def _realtime_connect_parameters(
     the instructions as resolved. A session with no instructions keeps opening with none, so a prompt the provider
     holds (an ElevenLabs agent's) isn't replaced by the announcement alone; the session sends it ahead of the first note
     instead.
+    So does a WebRTC `attached` session on a model whose attach doesn't apply the instructions it's given.
     """
     framing_announcement = (session_settings or {}).get('framing_announcement')
-    if framing_announcement != 'always' or resolved.session_instructions is None:
+    if (
+        framing_announcement != 'always'
+        or resolved.session_instructions is None
+        or (attached and resolved.model._webrtc_attach_ignores_connect_instructions)  # pyright: ignore[reportPrivateUsage]
+    ):
         return resolved.model_request_parameters, False
     parameters = models._with_announcement_instruction(  # pyright: ignore[reportPrivateUsage]
         resolved.model_request_parameters,
