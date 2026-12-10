@@ -359,8 +359,10 @@ With your own agent (`pax -a`), Pax asks only about a folder it picked:
 - When the agent brings no workspace, Pax gives it none and does not ask; `!` lines and `/sandbox` copies
   still follow your saved decision for the launch directory.
 - When the agent's `LocalWorkspace` works in the launch directory (`LocalWorkspace('.')`), or its root goes
-  through a link that leads into the launch directory, and it leaves its `authority` alone, Pax asks. Your
-  answer doesn't change that workspace's authority yet; set `authority=` on it to lower what its files may say.
+  through a link that leads into the launch directory, and it leaves its `authority` alone, Pax asks. Pax gives
+  `LocalWorkspace('.')` what it gave its own workspace: your answer sets its authority, untrusted paths stay
+  lowered, and commands get Pax's environment minus API keys unless it sets `env=`. A root through a link keeps
+  its authority; set `authority=` on it to lower what its files may say.
 - A `LocalWorkspace` with any other root named directly, such as `LocalWorkspace(ROOT)`, is a folder your
   agent's code chose. Pax does not ask and shows no `trusted` or `untrusted` marker. The workspace keeps the
   `authority` it declares, `'operator'` by default, exactly as it does outside Pax, and your saved decision for the
@@ -4910,7 +4912,8 @@ workspace the agent supplies, such as `capabilities=[LocalWorkspace('.')]` for
 the folder you start Pax in, and an agent without one runs with none. Earlier
 versions gave every agent the session's folder when it had no workspace; to keep
 that, add `LocalWorkspace('.')` to the agent (or `LocalWorkspace: '.'` under a
-spec's `capabilities`). `LocalWorkspace('.')` pins its root when Pax imports the
+spec's `capabilities`): Pax gives it the folder's trust, untrusted paths, and
+command environment, as it gave its own. `LocalWorkspace('.')` pins its root when Pax imports the
 agent, so `--resume` moves the session but not the agent's tools, which stay in
 the launch directory, also when a resumed conversation last worked in another
 folder. Pax refuses `--worktree` with `--agent`; to work in a worktree, start Pax

@@ -765,19 +765,41 @@ def local_workspace(
 
 
 def agent_workspaces(
-    configured: Sequence[AgentCapability[DepsT]], folder: Path, messages: Sequence[ModelMessage] = ()
+    configured: Sequence[AgentCapability[DepsT]],
+    folder: Path,
+    messages: Sequence[ModelMessage] = (),
+    *,
+    authority: Authority = 'operator',
+    path_authority: Mapping[str, Authority] | None = None,
 ) -> list[AbstractCapability[DepsT]]:
-    """The agent's `LocalWorkspace`s rooted at `folder`, in what each `ConversationWorkspace.local_wrapper` wraps them in.
+    """The agent's `LocalWorkspace`s rooted at `folder`, as Pax set up its own there, for an `--agent` run.
 
-    Added to an `--agent` run, each replaces the agent's own under its `id`, so `/sandbox bubblewrap` wraps the
-    workspace at the folder Pax imported the agent from, as Pax's own was. Empty when nothing wraps it, or when a
-    `ConversationWorkspace` supplies the workspace of a run continuing `messages`.
+    Each replaces the agent's own under its `id`, in order. One left at the default authority is Pax's pick, so it
+    gets `authority`, `path_authority` over its own, and Pax's command env unless it sets one. Each is in what each
+    `ConversationWorkspace.local_wrapper` wraps it in, so `/sandbox bubblewrap` wraps it as it wrapped Pax's own.
+    Empty when a `ConversationWorkspace` supplies the workspace of a run continuing `messages`.
     """
     if _conversation_supplies(configured, messages):
         return []
-    if not (wrappers := _local_wrappers(configured)):
-        return []
-    return [_wrapped(capability, wrappers) for capability in _workspaces_at(configured, folder)]
+    wrappers = _local_wrappers(configured)
+    return [
+        _wrapped(_as_pax_pick(workspace, authority, path_authority), wrappers)
+        for workspace in _workspaces_at(configured, folder)
+    ]
+
+
+def _as_pax_pick(
+    workspace: LocalWorkspace[DepsT], authority: Authority, path_authority: Mapping[str, Authority] | None
+) -> LocalWorkspace[DepsT]:
+    """`workspace` with what Pax gives its own, if it leaves `authority` at the default; else unchanged."""
+    if workspace.authority != 'operator':
+        return workspace
+    return replace(
+        workspace,
+        authority=authority,
+        path_authority={**(workspace.path_authority or {}), **(path_authority or {})} or None,
+        env=_command_env() if workspace.env is None else workspace.env,
+    )
 
 
 def _workspaces_at(configured: Sequence[AgentCapability[DepsT]], folder: Path) -> list[LocalWorkspace[DepsT]]:
@@ -1821,8 +1843,20 @@ class Session(Generic[DepsT, OutputT]):
             )
         )
         set_folder_authority(self.workspace, authority, path_authority)
-        if self.agent_folder is not None:
-            capabilities.extend(agent_workspaces(configured, self.agent_folder, self._messages))
+        if (folder := self.agent_folder) is not None:
+            if folder != Path(self.workspace):
+                path_authority = await to_thread.run_sync(
+                    partial(
+                        workspace_path_authority,
+                        self.global_instruction_files(),
+                        self.untrusted_paths(),
+                        working_dir=folder,
+                        authority=authority,
+                    )
+                )
+            capabilities.extend(
+                agent_workspaces(configured, folder, self._messages, authority=authority, path_authority=path_authority)
+            )
             return False
         local = local_workspace(
             configured, self.workspace, self._messages, authority=authority, path_authority=path_authority

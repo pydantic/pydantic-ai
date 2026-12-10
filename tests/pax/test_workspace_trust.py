@@ -24,7 +24,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.process import ClaiProcess
-from pydantic_ai_pax.runtime.session import Session, folder_authority, run_folder_authority
+from pydantic_ai_pax.runtime.session import Session, agent_workspaces, folder_authority, run_folder_authority
 from pydantic_ai_pax.runtime.session_runtime import PINNED_TRUST_NOTE, SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -281,6 +281,43 @@ async def test_a_workspaceless_pax_agent_is_not_asked_about_the_launch_directory
             assert run_folder_authority() == 'none'
     finally:
         await shell.close('exit')
+
+
+async def test_the_answer_applies_to_the_workspace_pax_picked_for_an_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`LocalWorkspace('.')` from `--agent` gets the folder's trust and Pax's command env, as Pax's own workspace did."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path.resolve(), trusted=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PAX_TEST_USER_VAR', 'kept')
+    monkeypatch.setenv('OPENAI_API_KEY', 'secret')
+    envs: list[str | None] = []
+
+    class EnvProbe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            result = await ctx.workspace.run('echo "$PAX_TEST_USER_VAR:$OPENAI_API_KEY"', shell=True)
+            envs.append(result.stdout.strip())
+
+    workspace = LocalWorkspace[None]('.')
+    shell, probe = agent_shell(tmp_path, store, workspace, EnvProbe(), agent_folder=tmp_path.resolve())
+    try:
+        await shell.session.prompt('go')
+        assert (probe.seen, envs) == (['none'], ['kept:'])
+        assert workspace.authority == 'operator' and workspace.env is None, "the agent's own instance is left alone"
+    finally:
+        await shell.close('exit')
+
+
+def test_a_workspace_the_agent_configured_keeps_its_authority_and_env(tmp_path: Path) -> None:
+    """Pax re-adds the agent's workspaces at the folder in order; only the default-authority one takes Pax's trust."""
+    chosen = LocalWorkspace[None](tmp_path, id='first', authority='user', env={'A': 'b'})
+    picked = LocalWorkspace[None](tmp_path, id='second', env={'C': 'd'}, path_authority={'vendor': 'user'})
+    workspaces = agent_workspaces([chosen, picked], tmp_path, authority='none', path_authority={'vendor': 'none'})
+    assert workspaces[0] is chosen
+    assert isinstance(second := workspaces[1], LocalWorkspace)
+    assert (second.authority, second.env) == ('none', {'C': 'd'})
+    assert set((second.path_authority or {}).values()) == {'none'}
 
 
 async def test_a_live_move_keeps_the_answer_about_the_folder_the_agent_is_pinned_to(

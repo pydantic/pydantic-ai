@@ -173,7 +173,7 @@ async def test_an_agent_from_pax_agent_has_its_own_folder_wrapped(folder: Path, 
     session.agent_folder = folder
     loaded.host.conversation = session
     result = await session.prompt('go')
-    assert probe.layers == [[BubblewrapWorkspace, LocalWorkspaceBackend]]
+    assert probe.layers == [[BubblewrapWorkspace, AuthorityWorkspace, LocalWorkspaceBackend]]
     assert probe.refs == [result.response.workspace_ref] == [WorkspaceRef(provider='local', id=str(folder))]
     assert bwrap_log.exists()
 
