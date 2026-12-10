@@ -823,12 +823,21 @@ jobs:
         if: steps.review.outcome == 'success'
         env:
           REVIEW_RESULT: ${{ steps.review.outputs.structured_output }}
+          # A job output holding a secret's value was blanked by GitHub; an artifact and a PR comment are not, so
+          # refuse to publish a result that contains the value of any secret this job can see.
+          GUARD_CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          GUARD_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GUARD_LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }}
         run: |
           set -euo pipefail
           if [ -z "$REVIEW_RESULT" ]; then
             echo '::error::Claude Code finished without a structured review result.'
             exit 1
           fi
+          python3 -I -c 'import os, sys
+          r = os.environ["REVIEW_RESULT"]
+          hit = [k[6:] for k, v in os.environ.items() if k.startswith("GUARD_") and len(v) >= 8 and v in r]
+          sys.exit("::error::The review result contains the value of " + " and ".join(hit) + "; not publishing it." if hit else 0)'
           mkdir -p "$RUNNER_TEMP/douwebot-result"
           printf '%s' "$REVIEW_RESULT" > "$RUNNER_TEMP/douwebot-result/result.json"
 
