@@ -178,8 +178,14 @@ class TestDurableSpill:
         agent.tool_plain(large_output)
         _local_agents['spill'] = agent
 
-        await _local_workflow()
+        workflow_id = str(uuid.uuid4())
+        with SetWorkflowID(workflow_id):
+            await _local_workflow()
 
+        steps = await dbos.list_workflow_steps_async(workflow_id)
+        assert 'local_workspace_spill__capability__tool_output_limits.spill' in {
+            step['function_name'] for step in steps
+        }
         directory = tmp_path / '.pydantic-ai-harness'
         [spilled] = [path for path in (directory / 'tool-output').rglob('*') if path.is_file()]
         assert directory.stat().st_mode & 0o777 == 0o700
