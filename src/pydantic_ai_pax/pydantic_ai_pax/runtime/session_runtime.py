@@ -17,7 +17,7 @@ from contextlib import (
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
-from typing import Generic, TypeVar, cast
+from typing import Any, Generic, TypeVar, cast
 
 from anyio import (
     CancelScope,
@@ -413,6 +413,7 @@ def create_shell(
     )
     _check_launch(launch_plugins, process=process, project=project, load_plugins=load_plugins, console=console)
     store, conversations = process.store, process.conversations
+    session_write_diffs = WriteDiffs()
     session = Session(
         agent,
         deps=deps,
@@ -424,6 +425,7 @@ def create_shell(
         workspace=workspace,
     )
     session.agent_folder = agent_folder
+    session.write_diffs = session_write_diffs
     session.model = settings.model
     session.model_chosen = 'model' in settings.model_fields_set
     session.tool_retries = settings.tool_retries
@@ -1054,7 +1056,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _identity_pending: bool = field(default=False, init=False)
     _question_status: QuestionStatus[DepsT] = field(init=False, repr=False)
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
-    _write_diffs: WriteDiffs[DepsT] = field(default_factory=WriteDiffs, init=False, repr=False)
+    _write_diffs: WriteDiffs[Any] = field(init=False, repr=False)
+    """The same instance the session stamps from; bound in `__post_init__`."""
     _measured_model: str | None = field(default=None, init=False, repr=False)
     """The model whose completed turn measured the status row's figures; `None` once the model changes."""
     _inbox: PromptInbox = field(default_factory=PromptInbox, init=False, repr=False)
@@ -1253,6 +1256,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._redrawn = Event()
         self._redrawn.set()
         self._question_status = QuestionStatus(self.live_session)
+        if self.session.write_diffs is None:
+            self.session.write_diffs = WriteDiffs()
+        self._write_diffs = self.session.write_diffs
         # Stable capability identity keeps the stock agent bound across turns and layout edits.
         self._footer_activity = FooterActivity(status=self.status, run_id=lambda: self.session.summary.run_id)
         self.tasks = Tasks(
@@ -1384,6 +1390,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.instructions = self.session.instructions
         child.trust = self.session.trust
         child.folder_trust = self.session.folder_trust
+        child.write_diffs = self.session.write_diffs
         child.agent_folder = self.session.agent_folder
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model

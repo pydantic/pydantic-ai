@@ -96,6 +96,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     registered_local_workspaces,
     works_in,
 )
+from pydantic_ai_pax.runtime.write_diffs import WriteDiffs
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -1201,6 +1202,8 @@ class Session(Generic[DepsT, OutputT]):
         self._stack_tasks: dict[AsyncExitStack, set[str]] = {}
         """The delegated tasks that resolved a model onto each stack, as on falling back: it stays open until they settle."""
         self._models_lock = Lock()
+        self.write_diffs: WriteDiffs[DepsT] | None = None
+        """Where `WriteDiffs` persists announced write diffs for the saved history, when bound."""
         self.saved_context_window: Callable[[str], int | None] | None = None
         """The context window `/model settings` saved for a model name, which each run's requests use as its window."""
         self.agent = agent
@@ -1621,6 +1624,8 @@ class Session(Generic[DepsT, OutputT]):
     async def _save_turn(self, *, outcome: Literal['running', 'completed', 'failed', 'cancelled']) -> None:
         if self.conversations is None:
             return
+        if self.write_diffs is not None:
+            self._messages = self.write_diffs.stamp(self._messages)
         self.summary = await self.conversations.save(
             summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None), messages=self._messages
         )

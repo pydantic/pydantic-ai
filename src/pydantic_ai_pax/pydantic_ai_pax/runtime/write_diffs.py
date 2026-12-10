@@ -1,19 +1,13 @@
-"""Persist each successful `write_file` call's unified diff in its return metadata for web reloads."""
+"""`WriteDiffs` keeps each announced write's diff keyed by call id and `Session` stamps it onto the saved history at turn-save time, so a reloaded web transcript shows the same diff as the live card without the diff ever travelling on the tool result other capabilities and instrumentation observe, and without sending it to the model."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 from typing_extensions import TypeIs
 
 from pydantic_ai import RunContext
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    CapabilityOrdering,
-    Instrumentation,
-    ValidatedToolArgs,
-    WrapToolExecuteHandler,
-)
-from pydantic_ai.messages import AgentStreamEvent, ToolCallPart, ToolReturn
-from pydantic_ai.tools import AgentDepsT, ToolDefinition
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
+from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelRequest, ToolReturnPart
+from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent
 
 WRITE_DIFF = 'pax_write_diff'
@@ -22,10 +16,6 @@ WRITE_DIFF = 'pax_write_diff'
 
 def _is_dict(value: object) -> TypeIs[dict[object, object]]:
     return isinstance(value, dict)
-
-
-def _is_tool_return(value: object) -> TypeIs[ToolReturn[object]]:
-    return isinstance(value, ToolReturn)
 
 
 def saved_write_diff(metadata: object) -> tuple[str, str, bool] | None:
@@ -45,78 +35,63 @@ def saved_write_diff(metadata: object) -> tuple[str, str, bool] | None:
 
 @dataclass
 class WriteDiffs(AbstractCapability[AgentDepsT]):
-    """Keep each successful file write's proposed diff on its `ToolReturn` metadata.
+    """Record each announced `write_file` diff by call id for `Session` to stamp on its saved history.
 
     `FileSystem` announces a write's diff in `FileChangeRequestedEvent` (size-bounded with `truncated`)
-    before writing, then discards the previous file content. Recording that diff on the return part's
-    metadata lets a reloaded web transcript show the same diff as the live card without sending it to
-    the model.
+    before writing, then discards the previous file content. Stamping that diff on the return part's
+    metadata when `Session` saves the turn lets a reloaded web transcript show the same diff as the
+    live card, without the diff ever travelling on the tool result that other capabilities and
+    instrumentation observe, and without sending it to the model.
     """
 
-    _writes: dict[str, FileChangeRequestedEvent] = field(
-        default_factory=dict[str, FileChangeRequestedEvent], init=False, repr=False
+    _writes: dict[str, dict[str, str | bool]] = field(
+        default_factory=dict[str, dict[str, str | bool]], init=False, repr=False
     )
+    """Calls not yet stamped when the turn is saved, keyed by `tool_call_id`."""
 
     def get_ordering(self) -> CapabilityOrdering:
-        return CapabilityOrdering(position='outermost', wraps=(Instrumentation,))
-
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> 'WriteDiffs[AgentDepsT]':
-        return WriteDiffs()
+        return CapabilityOrdering(position='outermost')
 
     async def on_event(self, ctx: RunContext[AgentDepsT], *, event: AgentStreamEvent) -> None:
         if (
             isinstance(event, FileChangeRequestedEvent)
             and event.operation == 'write'
             and event.tool_call_id is not None
+            and not event.cancelled
         ):
-            self._writes[event.tool_call_id] = event
+            self._writes[event.tool_call_id] = {
+                'path': event.path,
+                'diff': event.diff,
+                'truncated': event.truncated,
+            }
 
-    async def after_tool_execute(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: ValidatedToolArgs,
-        result: object,
-    ) -> object:
-        """Attach the recorded diff to a successful write's result, after every other `after_tool_execute` hook has seen the raw result."""
-        request = self._writes.pop(call.tool_call_id, None)
-        if request is None or request.cancelled:
-            return result
-        saved: dict[str, str | bool] = {'path': request.path, 'diff': request.diff, 'truncated': request.truncated}
-        if _is_tool_return(result):
-            existing: object = result.metadata
-            if existing is None:
-                return replace(result, metadata={WRITE_DIFF: saved})
-            if _is_dict(existing):
-                return replace(result, metadata={**existing, WRITE_DIFF: saved})
-            return result
-        return ToolReturn(return_value=result, metadata={WRITE_DIFF: saved})
+    def stamp(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+        """Persist each successful write's recorded diff in its return part's metadata, in place.
 
-    async def on_tool_execute_error(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: ValidatedToolArgs,
-        error: Exception,
-    ) -> object:
-        self._writes.pop(call.tool_call_id, None)
-        raise error
+        Successful calls the turn never saved (a failed save, then a resume from elsewhere) keep
+        their entry for a later save; anything else is dropped, so a cancelled or failed write
+        never gains a diff.
+        """
+        if not self._writes:
+            return messages
+        stamped: set[str] = set()
+        for message in messages:
+            if not isinstance(message, ModelRequest):
+                continue
+            for part in message.parts:
+                if not isinstance(part, ToolReturnPart) or part.tool_call_id not in self._writes:
+                    continue
+                stamped.add(part.tool_call_id)
+                self._stamp_part(part)
+        for tool_call_id in stamped:
+            self._writes.pop(tool_call_id, None)
+        return messages
 
-    async def wrap_tool_execute(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: ValidatedToolArgs,
-        handler: WrapToolExecuteHandler,
-    ) -> object:
-        """Drop the recorded request if the call exits without `after_tool_execute` or `on_tool_execute_error` (retry, failure, deferral)."""
-        try:
-            return await handler(args)
-        finally:
-            self._writes.pop(call.tool_call_id, None)
+    def _stamp_part(self, part: ToolReturnPart) -> None:
+        if part.outcome != 'success':
+            return
+        existing: object = part.metadata
+        if existing is None:
+            part.metadata = {WRITE_DIFF: self._writes[part.tool_call_id]}
+        elif _is_dict(existing):
+            part.metadata = {**existing, WRITE_DIFF: self._writes[part.tool_call_id]}

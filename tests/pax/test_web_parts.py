@@ -495,7 +495,7 @@ async def test_write_diffs_ignores_cancelled_failed_and_edited_writes(tmp_path: 
 
 
 async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Path) -> None:
-    """`WriteDiffs` merges into a `ToolReturn`'s dict metadata and leaves non-dict metadata untouched."""
+    """Pre-existing return metadata survives the save-time stamp; a successful write shows its persisted diff only after the stamp, and opaque metadata is left untouched."""
     call_metadata: dict[str, object] = {'none': None, 'dict': {'other': 1}, 'opaque': 'keep'}
     for kind in call_metadata:
         (tmp_path / f'{kind}.py').write_text('a\n', encoding='utf-8')
@@ -525,10 +525,11 @@ async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Pat
                 for index, kind in enumerate(call_metadata)
             }
 
+    write_diffs = WriteDiffs()
     agent = Agent(
         FunctionModel(stream_function=turns),
         deps_type=type(None),
-        capabilities=[FileSystem(root_dir=tmp_path), WrapReturn(), WriteDiffs()],
+        capabilities=[FileSystem(root_dir=tmp_path), WrapReturn(), write_diffs],
     )
     result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
     returns = {
@@ -537,6 +538,10 @@ async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Pat
         for part in message.parts
         if isinstance(part, ToolReturnPart)
     }
+    assert returns['none'].metadata is None
+    assert returns['dict'].metadata == {'other': 1}
+    assert returns['opaque'].metadata == 'keep'
+    write_diffs.stamp(list(result.all_messages()))
     assert returns['none'].metadata == {
         WRITE_DIFF: {'path': 'none.py', 'diff': '--- a/none.py\n+++ b/none.py\n@@ -1 +1 @@\n-a\n+b', 'truncated': False}
     }
@@ -549,60 +554,6 @@ async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Pat
         },
     }
     assert returns['opaque'].metadata == 'keep'
-
-
-async def test_write_diffs_after_tool_hook_sees_plain_string_result(tmp_path: Path) -> None:
-    """Another capability's `after_tool_execute` hook sees the raw `write_file` result string, not a `ToolReturn` carrying the persisted diff."""
-    (tmp_path / 'a.py').write_text('a' + chr(10), encoding='utf-8')
-    seen: list[
-        object
-    ] = []  # order: Probe last in the capabilities list so combined dispatch runs it FIRST in after_tool_execute
-
-    class Probe(AbstractCapability[None]):
-        async def after_tool_execute(
-            self,
-            ctx: RunContext[None],
-            *,
-            call: ToolCallPart,
-            tool_def: ToolDefinition,
-            args: ValidatedToolArgs,
-            result: object,
-        ) -> object:
-            seen.append(result)
-            return result
-
-    async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-            yield 'Done.'
-        else:
-            yield {
-                0: DeltaToolCall(
-                    name='write_file',
-                    json_args=json.dumps({'path': 'a.py', 'content': 'b' + chr(10)}),
-                    tool_call_id='w1',
-                )
-            }
-
-    agent = Agent(
-        FunctionModel(stream_function=turns),
-        deps_type=type(None),
-        capabilities=[FileSystem(root_dir=tmp_path), WriteDiffs(), Probe()],
-    )
-    result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
-    assert [type(item).__name__ for item in seen] == ['str']
-    returns = {
-        part.tool_call_id: part
-        for message in result.all_messages()
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    }
-    assert returns['w1'].metadata == {
-        WRITE_DIFF: {
-            'path': 'a.py',
-            'diff': '--- a/a.py' + chr(10) + '+++ b/a.py' + chr(10) + '@@ -1 +1 @@' + chr(10) + '-a' + chr(10) + '+b',
-            'truncated': False,
-        }
-    }
 
 
 def test_a_reloaded_write_ignores_invalid_diff_metadata() -> None:
