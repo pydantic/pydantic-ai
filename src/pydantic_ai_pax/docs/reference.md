@@ -118,7 +118,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `display.theme` | `default` | Keep Pax colours, readable on light and dark terminals, or select a bundled Termflow palette with /theme. |
 | `display.spinner` | `working` | Working animation; /spinner previews the choices. An unknown name shows working. |
 | `display.diff_blocks` | `false` | Fill added and removed transcript diff lines in their colour across the terminal width. Applies from the next diff onwards; the /diffs browser is unaffected. |
-| `display.footer_fields` | `["model", "workspace", "permissions", "context", "output", "cost", "activity", "background_commands", "plugins", "updates", "live", "queued"]` | Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. Use /set to configure the layout or reset it. assistant_age is off by default. |
+| `display.footer_fields` | `["model", "workspace", "permissions", "context", "output", "cost", "activity", "plugins", "updates", "live", "queued"]` | Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. Use /set to configure the layout or reset it. background_commands and assistant_age are off by default. |
 | `display.splash` | `true` | Animate the startup splash. Takes effect next start. |
 | `display.full_screen` | `false` | Take the whole terminal height from the start, instead of starting compact below the shell and growing as the session needs room. Takes effect next start. |
 | `display.transcript` | `full` | How each turn renders: full prints thinking, intermediate text, tool calls, and file diffs as they arrive; compact folds a turn into a bounded process summary between the prompt and final reply that Ctrl+O expands, overriding display.tool_calls, display.tool_output, and display.grep_lines while clipping expanded shell output to display.shell_lines. |
@@ -2333,7 +2333,7 @@ fields are hidden; `[]` hides the footer figures, not the prompt or task panel.
 The default order is:
 
 ```json
-["model", "workspace", "permissions", "context", "output", "cost", "activity", "background_commands", "plugins", "updates", "live", "queued"]
+["model", "workspace", "permissions", "context", "output", "cost", "activity", "plugins", "updates", "live", "queued"]
 ```
 
 Every field is independently selectable and reorderable:
@@ -2347,7 +2347,7 @@ Every field is independently selectable and reorderable:
 | `output` | Streamed output estimate, then reported output tokens |
 | `cost` | Retained-history cost; hidden until priced usage exists |
 | `activity` | Current activity, including the tool name while one runs and the sub-agent it belongs to |
-| `background_commands` | Live background shell commands started in this Pax process for this conversation and its native descendant tasks (`bg cmds: N`, with `?` for unverified or failed probes); hidden when zero |
+| `background_commands` | Live background shell commands started in this Pax process for this conversation and its native descendant tasks (`bg cmds: N`, with `?` for unverified or failed probes); hidden when zero, and off by default |
 | `plugins` | All plugin status fragments as one group, in registration order; hidden when empty |
 | `updates` | Available-update notice; hidden when none is available |
 | `live` | Live-session indicator; hidden with only one live session |
@@ -2400,7 +2400,7 @@ Disabling the field stops those metadata writes without erasing existing history
 Histories without that metadata fall back to the last nonempty textual response's timestamp. No textual response
 means no age figure. It uses the existing editor refresh cycle, not another timer.
 
-The `background_commands` field counts unique logical shell jobs surviving a
+The optional `background_commands` field counts unique logical shell jobs surviving a
 tool's wait (including foreground timeouts) started in this Pax process by the
 active conversation and its native descendant tasks, excluding unrelated
 sessions in the same directory. Tracking is held in process memory: switching

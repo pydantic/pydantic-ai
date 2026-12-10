@@ -1231,8 +1231,9 @@ Resume, rewind, and conversation switches restore it from the retained textual
 response; older history without that metadata falls back to that response's
 timestamp. No textual response means no age figure. This uses the existing editor
 refresh cycle, not a plugin timer. The shell also owns `background_commands`,
-counting unique live background shell jobs for the current conversation and its
-native descendant tasks through harness `CommandHandle` probes outside rendering.
+the optional count of unique live background shell jobs for the current
+conversation and its native descendant tasks through harness `CommandHandle`
+probes outside rendering.
 See the [status-line reference](reference.md#status-line) for layout controls
 and all built-in fields.
 

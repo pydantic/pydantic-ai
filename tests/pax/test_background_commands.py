@@ -543,20 +543,23 @@ async def test_footer_menu_visibility_ordering_and_layout_reset(tmp_path: Path) 
         load_plugins=False,
     )
     try:
-        assert 'background_commands' in DEFAULT_FOOTER_FIELDS
+        assert 'background_commands' not in DEFAULT_FOOTER_FIELDS
+        assert shell.background_commands.enabled() is False
         source = FooterSource(shell.context)
-        # Hide background_commands via footer menu.
-        await source.configure('background_commands', ScriptedDialogs([Pick(value='toggle')]))
-        assert 'background_commands' not in shell.context.settings.footer_fields
-        # Show it again and move it earlier before activity.
+        # Show background_commands via footer menu and move it earlier before queued.
         await source.configure('background_commands', ScriptedDialogs([Pick(value='toggle')]))
         assert 'background_commands' in shell.context.settings.footer_fields
+        assert shell.background_commands.enabled() is True
         await source.configure('background_commands', ScriptedDialogs([Pick(value='earlier')]))
         fields = shell.context.settings.footer_fields
-        assert fields.index('background_commands') < fields.index('activity')
-        # Reset layout restores default order.
+        assert fields.index('background_commands') < fields.index('queued')
+        # Hide it again via footer menu, then show and verify reset layout restores default (off).
+        await source.configure('background_commands', ScriptedDialogs([Pick(value='toggle')]))
+        assert 'background_commands' not in shell.context.settings.footer_fields
+        await source.configure('background_commands', ScriptedDialogs([Pick(value='toggle')]))
         await source.reset_layout(ScriptedDialogs([]))
         assert shell.context.settings.footer_fields == list(DEFAULT_FOOTER_FIELDS)
+        assert 'background_commands' not in shell.context.settings.footer_fields
         assert FOOTER_SETTING not in shell.context.store.overrides()
 
         # With a live editor bound, background command changes repaint the footer frame directly.

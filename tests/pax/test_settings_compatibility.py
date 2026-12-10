@@ -481,7 +481,6 @@ def test_footer_layout_survives_a_build_without_it(
         'output',
         'cost',
         'activity',
-        'background_commands',
         'plugins',
         'updates',
         'live',
