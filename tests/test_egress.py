@@ -339,6 +339,16 @@ class TestEgressProxyRouting:
         assert recorded.method == 'CONNECT'
         assert recorded.target == 'origin.internal:443'
 
+    async def test_an_unreachable_proxy_fails_closed(self) -> None:
+        """With the proxy down the request fails, though the origin is reachable directly."""
+        async with proxied_origin() as (_, origin):
+            with pytest.raises(httpx2.RequestError, match='All connection attempts failed'):
+                await pydantic_ai._ssrf.safe_download(
+                    f'http://127.0.0.1:{origin.port}/hello', proxy='http://127.0.0.1:1', allow_local=True
+                )
+
+        assert origin.hits == []
+
     async def test_a_refusing_proxy_fails_closed(self) -> None:
         """A refused `CONNECT` is an error, and nothing is fetched directly afterwards."""
         async with proxied_origin(connect_status=403) as (proxy, origin):
