@@ -4872,21 +4872,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     return
             await session_stack.enter_async_context(toolset)
             # As in a standard run (`UserPromptNode`), the agent's system prompts open a fresh conversation,
-            # while seeded history carries its own, with its dynamic system prompts re-evaluated. If processing
-            # empties the seed, the agent's system prompts open the resulting fresh conversation too.
+            # while seeded history is taken to carry its own, with its dynamic system prompts re-evaluated.
             # The model sends this standing prompt as instructions, and the session records it.
             # Seeded from the run's own history, as `iter` is, so what `for_run` and `before_run` hooks change in
             # `ctx.messages` is what the session is seeded with.
             seeded_history = list(run_context.messages)
-            had_seeded_history = bool(seeded_history)
-            system_prompt_parts: list[_messages.SystemPromptPart] = []
             if seeded_history:
                 await _system_prompt.reevaluate_dynamic_system_prompts(
                     seeded_history, self._system_prompt_dynamic_functions, run_context, append=False
-                )
-            else:
-                system_prompt_parts = await _system_prompt.resolve_system_prompts(
-                    self._system_prompts, self._system_prompt_functions, run_context
                 )
 
             # As before a standard run's request, the history processors (`process_history` hooks) run over the
@@ -4896,7 +4889,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # history's start, and what a reconnect replays. The state loaded above, from the raw seed, is what a
             # deferred processor the seed loaded runs on.
             seeded_history = await _process_realtime_seed(run_capability, run_context, seeded_history)
-            if had_seeded_history and not seeded_history and not system_prompt_parts:
+            # A seed the processors emptied opens a fresh conversation, like having none.
+            system_prompt_parts: list[_messages.SystemPromptPart] = []
+            if not seeded_history:
                 system_prompt_parts = await _system_prompt.resolve_system_prompts(
                     self._system_prompts, self._system_prompt_functions, run_context
                 )
