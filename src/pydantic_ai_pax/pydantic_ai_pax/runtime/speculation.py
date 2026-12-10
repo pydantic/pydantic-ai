@@ -11,7 +11,7 @@ counting for the running turn and says the change is pending. The wiring itself 
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import TYPE_CHECKING
 
 from rich.console import Console
 
@@ -22,12 +22,11 @@ from pydantic_ai_pax.cli.install import install_hint
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.ui.rendering import theme
 
+if TYPE_CHECKING:
+    from pydantic_ai_pax.runtime.ipython_mode import SessionIPythonKernel
+
 SETTING = 'run.speculative_code_mode'
 TOGGLE_KEYS = 'Ctrl+X Ctrl+S'
-
-
-class _Closable(Protocol):
-    async def close(self) -> None: ...
 
 
 @dataclass(kw_only=True)
@@ -81,7 +80,7 @@ class Speculation:
     """Where each session's `run_code` REPL is kept between prompts; `None` keeps it to one run."""
     session_id: Callable[[], str | None] = lambda: None
     """The live session's active conversation ID, used to scope a shared IPython kernel to its turns."""
-    _ipython_kernel: _Closable | None = field(default=None, init=False, repr=False)
+    _ipython_kernel: 'SessionIPythonKernel | None' = field(default=None, init=False, repr=False)
     """The session's shared `SessionIPythonKernel`, created lazily when `run.code_mode_backend == 'ipython'`."""
     _running: bool | None = field(default=None, init=False, repr=False)
     """The switch as the running turn bound it, or `None` between turns."""
@@ -110,6 +109,10 @@ class Speculation:
         enabled = not self.enabled
         self.context.set_setting([SETTING, 'true' if enabled else 'false'])
         state = 'on' if enabled else 'off'
+        if self.context.settings.code_mode_backend == 'ipython':
+            return (
+                f'Speculative execution {state}, but it only applies to the Monty backend (current backend: ipython).'
+            )
         if self._pending:
             return f'Speculative execution {state} from the next prompt; this turn keeps its tools.'
         return f'Speculative execution {state}. {TOGGLE_KEYS} toggles it.'
@@ -155,7 +158,6 @@ class Speculation:
                 return []
             if self._ipython_kernel is None:
                 self._ipython_kernel = SessionIPythonKernel(session_id=self.session_id)
-            assert isinstance(self._ipython_kernel, SessionIPythonKernel)
             return ipython_capabilities(
                 granted,
                 session_kernel=self._ipython_kernel,

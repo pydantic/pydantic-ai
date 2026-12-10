@@ -16,6 +16,7 @@ from typing import Any, TypeGuard
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.workspaces import UnavailableWorkspace, Workspace
@@ -51,11 +52,28 @@ _RUN_KERNEL_STATE = (
     'Kernel state (variables, imports, and functions) persists across `run_code` calls '
     'within this run; `restart: true` clears it.'
 )
+_RESTARTED_KERNEL_NOTE = (
+    ' The kernel was restarted; names defined by earlier `run_code` calls in this '
+    'conversation are gone, so re-run what you need.'
+)
 
 
-def ipython_guidance(*, keeps_state: bool = False) -> str:
-    """Guidance for the IPython backend, reflecting whether kernel state persists across prompts."""
-    return IPYTHON_GUIDANCE.format(state=_SESSION_KERNEL_STATE if keeps_state else _RUN_KERNEL_STATE)
+def ipython_guidance(*, keeps_state: bool = False, restarted: bool = False) -> str:
+    """Guidance for the IPython backend, reflecting kernel state lifetime and restarts."""
+    state = _SESSION_KERNEL_STATE if keeps_state else _RUN_KERNEL_STATE
+    if restarted:
+        state = f'{state}{_RESTARTED_KERNEL_NOTE}'
+    return IPYTHON_GUIDANCE.format(state=state)
+
+
+def _has_run_code(messages: Sequence[ModelMessage]) -> bool:
+    """Whether `messages` already contains an earlier `run_code` tool call."""
+    return any(
+        isinstance(part, ToolCallPart) and part.tool_name == 'run_code'
+        for message in messages
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+    )
 
 
 def _is_local_or_unconfigured(workspace: Workspace) -> bool:
@@ -122,11 +140,16 @@ class SessionIPythonKernel:
     _kernel: IPythonKernel | None = field(default=None, init=False, repr=False)
     _conversation_id: str | None = field(default=None, init=False, repr=False)
     _cwd: str | None = field(default=None, init=False, repr=False)
+    _restarted_for_turn: bool = field(default=False, init=False, repr=False)
 
     def keeps(self, ctx: RunContext[object]) -> bool:
         """Whether `ctx` is the session's own run, which shares this kernel across prompts."""
         active = self.session_id()
         return active is not None and ctx.conversation_id == active
+
+    def restarted(self, ctx: RunContext[object]) -> bool:
+        """Whether this turn started a fresh kernel after earlier `run_code` calls in the conversation."""
+        return self.keeps(ctx) and self._restarted_for_turn
 
     async def kernel_for(self, ctx: RunContext[object], *, cwd: str | None) -> IPythonKernel | None:
         """The shared session kernel for the session's own run, or `None` for sub-agents and forks."""
@@ -139,6 +162,9 @@ class SessionIPythonKernel:
             self._kernel = IPythonKernel(cwd=cwd)
             self._conversation_id = conversation_id
             self._cwd = cwd
+            self._restarted_for_turn = _has_run_code(ctx.messages)
+        else:
+            self._restarted_for_turn = False
         return self._kernel
 
     async def close(self) -> None:
@@ -146,6 +172,7 @@ class SessionIPythonKernel:
         kernel, self._kernel = self._kernel, None
         self._conversation_id = None
         self._cwd = None
+        self._restarted_for_turn = False
         if kernel is not None:
             await kernel.shutdown()
 
@@ -236,7 +263,8 @@ class IPythonExecution(AbstractCapability[AgentDepsT]):
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str]:
         def describe(ctx: RunContext[AgentDepsT]) -> str:
             keeps_state = self.session_kernel is not None and self.session_kernel.keeps(ctx)
-            return ipython_guidance(keeps_state=keeps_state)
+            restarted = self.session_kernel is not None and self.session_kernel.restarted(ctx)
+            return ipython_guidance(keeps_state=keeps_state, restarted=restarted)
 
         return describe
 

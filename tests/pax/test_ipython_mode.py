@@ -218,12 +218,15 @@ class TestCodeModeBackendSetting:
         context = CommandContext(settings=store.load(), store=store, apply_setting=lambda key, settings: None)
         assert Speculation(context=context, console=Console(file=io.StringIO())).capabilities([]) == []
 
-    def test_speculation_row_hidden_under_ipython_backend(self, tmp_path: Path) -> None:
+    def test_speculation_row_hidden_and_toggle_warns_under_ipython_backend(self, tmp_path: Path) -> None:
         store = SettingsStore(tmp_path / 'config.db')
-        store.set('run.speculative_code_mode', True)
         store.set('run.code_mode_backend', 'ipython')
         context = CommandContext(settings=store.load(), store=store, apply_setting=lambda key, settings: None)
         switch = Speculation(context=context, console=Console(file=io.StringIO()))
+        notice = switch.toggle()
+        assert 'only applies to the Monty backend' in notice
+        assert 'ipython' in notice
+        assert switch.enabled is True
         assert switch.row() == ''
 
     def test_missing_ipython_extra_warns_with_install_hint_and_runs_natively(
@@ -303,6 +306,42 @@ class TestIPythonCodeModeBehavior:
         finally:
             await shell.close('exit')
         _assert_process_gone(second_pid)
+
+    @pytest.mark.moves_cache_prefix(
+        reason='resuming a conversation on a fresh IPython kernel adds a one-turn restart notice to instructions'
+    )
+    @pytest.mark.subprocess(
+        reason='starts real IPython kernels across a resumed session to verify restart instructions'
+    )
+    async def test_resumed_session_with_prior_run_code_warns_model_kernel_was_restarted(self, tmp_path: Path) -> None:
+        first_script = _ScriptedRunner({'turn-1': ['x = 41', 'x + 1']})
+        first_shell = _make_shell(
+            tmp_path, Agent(first_script.model()), code_mode=True, backend='ipython', permissions='full'
+        )
+        try:
+            await first_shell.run_turn(TurnStart(text='turn-1'), headless=True)
+            conversation_id = first_shell.session.summary.id
+            assert first_script.results == [{}, 42]
+            assert 'The kernel was restarted' not in first_script.instructions[0]
+        finally:
+            await first_shell.close('exit')
+
+        resumed_script = _ScriptedRunner({'turn-2': ['y = 10\ny'], 'turn-3': ['y + 1']})
+        resumed_shell = _make_shell(
+            tmp_path, Agent(resumed_script.model()), code_mode=True, backend='ipython', permissions='full'
+        )
+        try:
+            await resumed_shell.sessions.start(resume=conversation_id)
+            await resumed_shell.run_turn(TurnStart(text='turn-2'), headless=True)
+            await resumed_shell.run_turn(TurnStart(text='turn-3'), headless=True)
+            assert resumed_script.results == [10, 11]
+            assert (
+                'The kernel was restarted; names defined by earlier `run_code` calls in this conversation '
+                'are gone, so re-run what you need.'
+            ) in resumed_script.instructions[0]
+            assert 'The kernel was restarted' not in resumed_script.instructions[1]
+        finally:
+            await resumed_shell.close('exit')
 
     @pytest.mark.subprocess(
         reason='starts a real per-run IPython kernel to verify workspace cwd and shutdown for sub-agents/forks'
