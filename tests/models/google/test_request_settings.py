@@ -6,16 +6,13 @@ canned response.
 
 from __future__ import annotations as _annotations
 
-import json
-from typing import Any
-
 import httpx2
 import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
 
-from ...conftest import try_import
+from ...conftest import RequestCapture, try_import
 
 with try_import() as imports_successful:
     from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
@@ -27,50 +24,49 @@ pytestmark = pytest.mark.skipif(not imports_successful(), reason='google-genai n
 _ROUTING_HEADERS = {'x-vertex-ai-llm-request-type': 'request', 'x-vertex-ai-llm-shared-request-type': 'shared'}
 
 
-async def _send(settings: GoogleModelSettings, *, cloud: bool = False) -> httpx2.Request:
-    sent: list[httpx2.Request] = []
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        sent.append(request)
-        return httpx2.Response(200, json={'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'ok'}]}}]})
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler), timeout=600) as client:
-        provider_class = GoogleCloudProvider if cloud else GoogleProvider
-        model = GoogleModel('gemini-3-flash-preview', provider=provider_class(api_key='key', http_client=client))
-        await Agent(model, model_settings=settings).run('Hello')
-    return sent[0]
+def _answer(request: httpx2.Request) -> httpx2.Response:
+    return httpx2.Response(200, json={'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'ok'}]}}]})
 
 
-async def test_google_request_settings(allow_model_requests: None):
+def _model(capture: RequestCapture, *, cloud: bool = False) -> GoogleModel:
+    client = capture.http_client(timeout=600, transport=httpx2.MockTransport(_answer))
+    provider_class = GoogleCloudProvider if cloud else GoogleProvider
+    return GoogleModel('gemini-3-flash-preview', provider=provider_class(api_key='key', http_client=client))
+
+
+async def test_google_request_settings(allow_model_requests: None, request_capture: RequestCapture):
     """Settings that don't depend on each other, sent in one request."""
-    request = await _send(
-        GoogleModelSettings(
-            top_k=40, timeout=10, extra_headers={'x-extra': 'value'}, google_labels={'team': 'analytics'}
-        )
+    settings = GoogleModelSettings(
+        top_k=40, timeout=10, extra_headers={'x-extra': 'value'}, google_labels={'team': 'analytics'}
     )
 
-    body: dict[str, Any] = json.loads(request.content)
+    await Agent(_model(request_capture), model_settings=settings).run('Hello')
+
+    body, headers = request_capture.body(), request_capture.headers[0]
     assert body['generationConfig'] == snapshot({'topK': 40.0, 'responseModalities': ['TEXT']})
     assert body['labels'] == snapshot({'team': 'analytics'})
     assert 'serviceTier' not in body
-    assert not _ROUTING_HEADERS.keys() & request.headers.keys()
-    assert request.extensions['timeout'] == snapshot({'connect': 10.0, 'read': 10.0, 'write': 10.0, 'pool': 10.0})
-    assert request.headers['x-extra'] == 'value'
-    assert request.headers['content-type'] == 'application/json'
+    assert not _ROUTING_HEADERS.keys() & headers.keys()
+    assert request_capture.extensions[0]['timeout'] == snapshot(
+        {'connect': 10.0, 'read': 10.0, 'write': 10.0, 'pool': 10.0}
+    )
+    assert headers['x-extra'] == 'value'
+    assert headers['content-type'] == 'application/json'
 
 
-async def test_google_gemini_api_service_tier(allow_model_requests: None):
+async def test_google_gemini_api_service_tier(allow_model_requests: None, request_capture: RequestCapture):
     """The Gemini API takes the tier in the body and never in a Google Cloud routing header."""
+    model = _model(request_capture)
     sent: dict[str, object] = {}
     for tier in ('default', 'flex', 'priority', 'auto'):
-        request = await _send(GoogleModelSettings(service_tier=tier))
-        assert not _ROUTING_HEADERS.keys() & request.headers.keys()
-        sent[tier] = json.loads(request.content).get('serviceTier')
+        await Agent(model, model_settings=GoogleModelSettings(service_tier=tier)).run('Hello')
+        assert not _ROUTING_HEADERS.keys() & request_capture.headers[-1].keys()
+        sent[tier] = request_capture.body(index=-1).get('serviceTier')
 
     assert sent == snapshot({'default': 'standard', 'flex': 'flex', 'priority': 'priority', 'auto': None})
 
 
-async def test_google_cloud_service_tier(allow_model_requests: None):
+async def test_google_cloud_service_tier(allow_model_requests: None, request_capture: RequestCapture):
     """Google Cloud takes the tier in routing headers and never in the body."""
     cases: dict[str, GoogleModelSettings] = {
         'unset': {},
@@ -87,13 +83,13 @@ async def test_google_cloud_service_tier(allow_model_requests: None):
         'priority_only': {'google_cloud_service_tier': 'priority_only'},
         'both': {'service_tier': 'flex', 'google_cloud_service_tier': 'pt_only'},
     }
+    model = _model(request_capture, cloud=True)
     sent: dict[str, dict[str, str]] = {}
     for name, settings in cases.items():
-        request = await _send(settings, cloud=True)
-        assert 'serviceTier' not in json.loads(request.content)
-        sent[name] = {
-            short: request.headers[header] for header, short in _ROUTING_HEADERS.items() if header in request.headers
-        }
+        await Agent(model, model_settings=settings).run('Hello')
+        assert 'serviceTier' not in request_capture.body(index=-1)
+        headers = request_capture.headers[-1]
+        sent[name] = {short: headers[header] for header, short in _ROUTING_HEADERS.items() if header in headers}
 
     assert sent == snapshot(
         {
