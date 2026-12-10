@@ -804,12 +804,22 @@ def create_shell(
         interrupts=Interrupts(signals=signals),
         screen=screen,
         sessions=sessions,
-        speculation=Speculation(context=context, console=console, repl_states=session.repl_states),
+        speculation=Speculation(
+            context=context,
+            console=console,
+            repl_states=session.repl_states,
+            session_id=lambda: session.summary.id,
+        ),
         session_settings=session_settings,
         spinners=spinners,
         updates=updates,
     )
-    footer.on_switch = shell.plan_mode.reset
+
+    async def on_conversation_switch() -> None:
+        shell.plan_mode.reset()
+        await shell.speculation.close()
+
+    footer.on_switch = on_conversation_switch
 
     async def on_delete(event: ConversationDeleted) -> None:
         await shell.plan_mode.clear_conversation(event.conversation_id)
@@ -963,13 +973,13 @@ class _ConversationFooter:
     shown: str
     history: Callable[[], Sequence[ModelMessage]]
     refresh_cost: Callable[[], None] = lambda: None
-    on_switch: Callable[[], None] = lambda: None
+    on_switch: Callable[[], Awaitable[None]] = field(init=False)
 
     async def changed(self, event: ConversationChanged) -> None:
         # The footer belongs to one conversation: any switch, by command or plugin, starts it afresh.
         if event.conversation_id != self.shown:
             self.shown = event.conversation_id
-            self.on_switch()
+            await self.on_switch()
             self.status.clear_conversation()
             self.status.restore_text_age(self.history(), keep_live=False)
             self.refresh_cost()
@@ -1183,9 +1193,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         try:
             try:
                 try:
-                    await self.session.save_unsaved_turn()
+                    try:
+                        await self.session.save_unsaved_turn()
+                    finally:
+                        await self.session.close_models()
                 finally:
-                    await self.session.close_models()
+                    await self.speculation.close()
             finally:
                 await self.loader.close(reason)
         finally:
@@ -1492,6 +1505,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             raise ValueError("Usage: /monty CODE runs your own cell in Monty, this session's run_code sandbox.")
         if not (self.speculation.enabled or self.context.settings.code_mode):
             raise ValueError('Code mode is off, so there is no Monty sandbox. Turn it on with /set run.code_mode true.')
+        if self.context.settings.code_mode_backend == 'ipython':
+            raise ValueError(
+                'Code mode is using the IPython backend, so there is no Monty sandbox. '
+                'Switch back with /set run.code_mode_backend monty.'
+            )
         if self.session.repl_states is None:
             raise ValueError('This Pax saves no sessions, so no Monty state outlives a run.')
         self.session.plugins = self.run_plugins()

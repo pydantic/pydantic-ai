@@ -479,7 +479,7 @@ class WorkspaceCodeMode(CodeMode[AgentDepsT]):
         return _MountWorkspace(code_mode, mode=self.mount_mode, permissions=self.permissions)
 
 
-def _sandboxed(ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
+def sandboxed_tool(ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
     """Every tool except `NATIVE_TOOLS` and, in a run that prompts a task, the delegate tool its script calls."""
     if tool_def.name in NATIVE_TOOLS:
         return False
@@ -715,7 +715,7 @@ def speculative_capabilities(
     permissions = tuple(leaf for leaf in leaves or () if isinstance(leaf, Permissions)) or None
     return [
         WorkspaceCodeMode(
-            tools=_sandboxed,
+            tools=sandboxed_tool,
             # `SpeculativeExecution.prepare_tools` writes the declarations from `SPECULATIVE_TOOLS`.
             speculate='declared' if speculate else None,
             # Eager runs each streamed statement as it closes; speculation launches the
