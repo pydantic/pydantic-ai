@@ -413,28 +413,24 @@ def test_eval_mark_passes_evaluate_kwargs(pytester: pytest.Pytester) -> None:
 
 
 @pytest.mark.parametrize(
-    'marker_arguments',
+    'marker_arguments, task_body',
     [
-        'no_evaluators, require_assertions=False',
-        'dataset, fail_on_task_failures=False, require_assertions=False, task_factory=True',
-        'raising, fail_on_evaluator_failures=False',
-        'raising_report, fail_on_report_evaluator_failures=False',
+        ('half, min_assertion_pass_rate=0.5', 'return text.upper()'),
+        ('no_evaluators, require_assertions=False', 'return text.upper()'),
+        ('dataset, fail_on_task_failures=False, require_assertions=False', 'raise ValueError'),
+        ('raising, fail_on_evaluator_failures=False', 'return text.upper()'),
+        ('raising_report, fail_on_report_evaluator_failures=False', 'return text.upper()'),
     ],
 )
-def test_eval_mark_allows_failures_when_flag_disabled(pytester: pytest.Pytester, marker_arguments: str) -> None:
-    task_factory = 'task_factory=True' in marker_arguments
-    test = (
-        'def test_uppercase():\n    def task(text: str) -> str:\n        raise ValueError\n\n    return task'
-        if task_factory
-        else 'def test_uppercase(text: str) -> str:\n    return text.upper()'
-    )
+def test_eval_mark_allows_failures_when_flag_disabled(
+    pytester: pytest.Pytester, marker_arguments: str, task_body: str
+) -> None:
     pytester.makepyfile(
         _with_dataset(
             """
             from dataclasses import dataclass
 
-            from pydantic_evals.evaluators import Evaluator
-            from pydantic_evals.evaluators.report_evaluator import ReportEvaluator
+            from pydantic_evals.evaluators import Evaluator, ReportEvaluator
 
 
             @dataclass
@@ -450,6 +446,11 @@ def test_eval_mark_allows_failures_when_flag_disabled(pytester: pytest.Pytester,
 
 
             cases = [Case(name='basic', inputs='hello', expected_output='HELLO')]
+            half = Dataset(
+                name='half',
+                cases=[*cases, Case(name='bad', inputs='hello', expected_output='NOPE')],
+                evaluators=[EqualsExpected()],
+            )
             no_evaluators = Dataset(name='no-evaluators', cases=cases)
             raising = Dataset(name='raising', cases=cases, evaluators=[EqualsExpected(), Raising()])
             raising_report = Dataset(
@@ -457,7 +458,7 @@ def test_eval_mark_allows_failures_when_flag_disabled(pytester: pytest.Pytester,
             )
             """
         )
-        + f'\n\n@pytest.mark.eval({marker_arguments})\n{test}\n'
+        + f'\n\n@pytest.mark.eval({marker_arguments})\ndef test_uppercase(text: str) -> str:\n    {task_body}\n'
     )
 
     result = _run(pytester)
