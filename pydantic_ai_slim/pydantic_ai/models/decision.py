@@ -2479,7 +2479,8 @@ def _option_question(
         # docstring could not be read) would otherwise turn it into a pick-one with nothing said.
         warnings.warn(
             f'Output field {name!r} has levels 0 to {len(options) - 1}, but not every level is described, so it '
-            'is asked as a pick-one rather than scored as a rubric. Describe every level to score it.',
+            'is asked as a pick-one rather than scored as a rubric. To score it, mix `UseAsRubric` into the '
+            '`IntEnum`, which requires every level to be described, or build it with `Rubric(...)`.',
             PartialRubricWarning,
         )
     if len(options) == 2 and all(isinstance(option, bool) for option in options):

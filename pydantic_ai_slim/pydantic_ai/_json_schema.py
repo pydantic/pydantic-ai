@@ -348,8 +348,9 @@ class UseAsRubric(UseEnumMemberDocstrings):
     highest, so a scale that starts at 1 keeps its numbers. The schema says it as plain JSON Schema: the enum's
     lowest and highest values are also its `minimum` and `maximum`.
 
-    A decision model refuses a rubric it cannot score, such as one with a level lacking a docstring, rather than
-    asking it as a pick-one.
+    Members that are not whole numbers, a gap, a single level, or a member without a docstring are a
+    [`UserError`][pydantic_ai.exceptions.UserError] when the schema is built, for any model. A decision model also
+    refuses a rubric with more levels than it scores, or one made optional, rather than asking it as a pick-one.
     """
 
 

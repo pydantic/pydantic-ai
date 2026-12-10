@@ -1217,7 +1217,8 @@ async def test_a_rubric_with_a_level_left_undescribed_warns_that_it_is_a_pick_on
     """
     model = InMemoryDecisionModel()
     with pytest.warns(
-        PartialRubricWarning, match="Output field 'urgency' has levels 0 to 2, but not every level is described"
+        PartialRubricWarning,
+        match=r"Output field 'urgency' has levels 0 to 2, but not every level is described.*mix `UseAsRubric`.*`Rubric\(\.\.\.\)`",
     ):
         result = await Agent(model, output_type=UrgencyReview).run('Triage this.')
 
