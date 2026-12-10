@@ -707,8 +707,6 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             return f'[Error: unknown command ID {command_id!r}]'
 
         running, exit_code = await job.status()
-        if not running and (observer := current_shell_job_observer()) is not None:
-            observer.on_job_stopped(command_id, conversation_id=ctx.conversation_id)
         stdout, stderr = await self._read_bg_output(job)
 
         parts = [
@@ -717,6 +715,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         ]
         if exit_code is not None:
             parts.append(format_exit_code(exit_code, self._max_file_bytes))
+        if not running and (observer := current_shell_job_observer()) is not None:
+            observer.on_job_stopped(command_id, conversation_id=ctx.conversation_id)
         return '\n'.join(parts)
 
     @recoverable
@@ -733,9 +733,6 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         job = await self._job(ctx, command_id)
         if job is None:
             return f'[Error: unknown command ID {command_id!r}]'
-
-        if (observer := current_shell_job_observer()) is not None:
-            observer.on_job_stopped(command_id, conversation_id=ctx.conversation_id)
 
         running, exit_code = await job.status()
         if running or job.pgid is not None:
@@ -758,6 +755,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         except PermissionError:
             # The wrapper makes only the job directory writable again, not a jobs directory the command made read-only.
             parts.append(JOB_DIR_CLEANUP_DENIED)
+        if (observer := current_shell_job_observer()) is not None:
+            observer.on_job_stopped(command_id, conversation_id=ctx.conversation_id)
         return '\n'.join(parts)
 
 

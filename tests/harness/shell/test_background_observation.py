@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -12,7 +13,17 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import RunContext
+from pydantic_ai.workspaces import (
+    CommandResult,
+    LocalWorkspaceBackend,
+    Workspace,
+    WorkspaceCommand,
+    WorkspaceError,
+    WorkspaceRef,
+)
 from pydantic_ai_harness.shell import (
     BackgroundShellJob,
     Shell,
@@ -264,6 +275,91 @@ class TestShellBackgroundObservation:
         finally:
             _release_fifo(gate1)
             _release_fifo(gate2)
+
+    async def test_failed_stop_or_check_does_not_call_on_job_stopped(self, tmp_path: Path) -> None:
+        """If `stop_command`'s kill or `check_command`'s read fails, `on_job_stopped` is not called."""
+        gate = tmp_path / 'gate'
+        os.mkfifo(gate)
+        cmd = f'cat {shlex.quote(str(gate))}; printf "ok\\n"'
+        fail_run = False
+
+        class _FlakyBackend(LocalWorkspaceBackend):
+            async def run(
+                self,
+                command: WorkspaceCommand,
+                *,
+                env: Mapping[str, str] | None = None,
+                timeout: float | None = None,
+                shell: bool = False,
+            ) -> CommandResult:
+                if fail_run:
+                    raise WorkspaceError('workspace command refused')
+                return await super().run(command, env=env, timeout=timeout, shell=shell)
+
+        workspace = Workspace(_FlakyBackend(tmp_path))
+
+        class _WorkspaceCap(AbstractCapability[object]):
+            def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None = None) -> Workspace:
+                return workspace
+
+        shell = Shell(denied_commands=[])
+        observer = _RecordingObserver()
+        started_id = ''
+
+        def start_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('start_command', {'command': cmd}, tool_call_id='s1')])
+            return ModelResponse(parts=[TextPart('started')])
+
+        try:
+            with observe_shell_jobs(observer):
+                await Agent(FunctionModel(start_respond), capabilities=[_WorkspaceCap(), shell]).run(
+                    'start', conversation_id='c-fail'
+                )
+            assert len(observer.started) == 1
+            started_job = observer.started[0]
+            started_id = started_job.job_id
+
+            # Make `job.kill()` fail during `stop_command`: observer must NOT receive `on_job_stopped`.
+            fail_run = True
+            stop_step = 0
+
+            def stop_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                nonlocal stop_step
+                stop_step += 1
+                if stop_step == 1:
+                    return ModelResponse(parts=[ToolCallPart('stop_command', {'command_id': started_id})])
+                return ModelResponse(parts=[TextPart('stop failed')])
+
+            with observe_shell_jobs(observer):
+                await Agent(FunctionModel(stop_respond), capabilities=[_WorkspaceCap(), shell]).run(
+                    'stop', conversation_id='c-fail'
+                )
+            assert observer.stopped == []
+
+            # Let the job finish, then fail the log read during `check_command`: `on_job_stopped` must not fire.
+            fail_run = False
+            await _open_gate(gate)
+            assert await _wait_finished(started_job) == 0
+
+            fail_run = True
+            check_step = 0
+
+            def check_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                nonlocal check_step
+                check_step += 1
+                if check_step == 1:
+                    return ModelResponse(parts=[ToolCallPart('check_command', {'command_id': started_id})])
+                return ModelResponse(parts=[TextPart('check failed')])
+
+            with observe_shell_jobs(observer):
+                await Agent(FunctionModel(check_respond), capabilities=[_WorkspaceCap(), shell]).run(
+                    'check', conversation_id='c-fail'
+                )
+            assert observer.stopped == []
+        finally:
+            fail_run = False
+            _release_fifo(gate)
 
     def test_shell_job_result_part_attributes(self) -> None:
         """Not a VCR test: pins `ShellJobResultPart` capability-part metadata with no model request."""
