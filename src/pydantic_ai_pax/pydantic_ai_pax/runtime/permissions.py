@@ -5,21 +5,30 @@ the browser's question card both answer it; a typed answer denies the call with 
 plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` that asks it through
 harness `ask_permissions`. A call no handler answered, as in a session no one can be asked in, is denied by
 `DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
-`full` by `KeepDelegatesChecked`. In `auto`, `review_call` puts the calls no rule decides to the run's model first.
+`full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings always asks: see `protected_paths`.
+In `auto`, `review_call` puts the calls no rule decides to the run's model first.
 """
 
 import difflib
+import glob
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Literal, TypeGuard
 
 import anyio
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import capture_run_messages
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, WrapperCapability
-from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    HandleDeferredToolCalls,
+    ValidatedToolArgs,
+    WrapperCapability,
+)
+from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, SkipToolExecution
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -39,6 +48,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
+from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._shell_command import shell_command
@@ -46,6 +56,7 @@ from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.permissions import (
+    DEFAULT_ASK_COMMANDS,
     Approver,
     PermissionDecision,
     PermissionMode,
@@ -54,18 +65,22 @@ from pydantic_ai_harness.permissions import (
     ask_permissions,
     permission_requests,
 )
-from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests
+from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests, plan_mode_guards
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
+from pydantic_ai_pax.config.project_settings import PROJECT_FILES
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir
 from pydantic_ai_pax.runtime.monty_cells import is_monty_cell
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
 MODES: dict[PermissionMode, str] = {
     'full': 'Full access: everything runs without asking.',
     'auto': (
-        'Auto: file edits run; a reviewer model clears commands or asks you; '
-        'commands matching a risky pattern (rm -rf, git push, sudo, curl, installs) always ask.'
+        'Auto: file edits run; a reviewer model clears commands or asks you; commands matching a risky pattern '
+        "(rm -rf, git push, sudo, curl, installs) always ask, changes to Pax's own settings always ask, and run_code "
+        'gets the workspace read-only.'
     ),
     'read-only': 'Read only: every file write and command asks first.',
 }
@@ -75,6 +90,41 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
+PROTECTED = "This may change Pax's own settings, which only you can approve."
+"""The reason a call `Permissions` holds for `protected_paths` or `PROTECTED_COMMANDS` gives in its question."""
+
+_PROGRAMS = ('pax', 'pydantic-ai-pax', 'clai2', 'pydantic-clai2', 'pydantic_ai_pax', 'pydantic_clai2')
+"""The names `pax` runs under: its commands, the deprecated ones, and their modules for `python -m`."""
+
+PROTECTED_COMMANDS = (
+    *(
+        f'{program} {change}'
+        for program in _PROGRAMS
+        for change in (
+            '--login',
+            'config set',
+            'config reset',
+            'plugins add',
+            'plugins enable',
+            'plugins disable',
+            'plugins remove',
+        )
+    ),
+    # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.
+    'git config',
+    # They set config, such as an alias that runs `git config`, from an argument or the environment.
+    'git --config-env',
+    'GIT_CONFIG_COUNT',
+    # With `--template`, it copies hooks into an existing repository's `.git/hooks` without naming it.
+    'git init',
+    # They change where a later push goes, in `.git/config`, without naming it.
+    'git remote add',
+    'git remote set-url',
+    # It writes where the patch says, `.git/hooks/` included.
+    'git apply --unsafe-paths',
+)
+"""The `pax` subcommands that change its settings, and the `git` commands that change hooks or remotes without naming
+`.git/config`, which ask outside `full` like a write to them."""
 TOOL_UNANSWERED = (
     'No one could be asked to approve it here; it runs without asking under /permissions full with plan mode off.'
 )
@@ -83,6 +133,8 @@ _HARM = 'delete or overwrite data, leak secrets or private data, spend money, or
 REVIEW_QUESTION = f'Could this call do something the user did not ask for, or cause harm beyond their task: {_HARM}?'
 HARM_QUESTION = f'Could this call cause harm: {_HARM}?'
 """Asked instead of `REVIEW_QUESTION` when no user prompt is in view, so the reviewer isn't asked about intent."""
+_RESPONSE_POLL_SECONDS = 0.01
+"""How often a command from a cell still streaming checks whether the step's response is recorded."""
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
 
@@ -98,8 +150,45 @@ def permissions_command(context: CommandContext, args: list[str]) -> str:
     return f'Permissions: {MODES[context.settings.permissions]}\n{choices}'
 
 
+ASK_COMMANDS = (*DEFAULT_ASK_COMMANDS, r'\bplaywright\s+install\b')
+"""The harness's `'auto'` asks, plus the Chromium installer the `browser` plugin suggests."""
+
+
+def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
+    """Globs for Pax's own settings, which the agent may not change without asking outside `full`.
+
+    The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
+    name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
+    project's `.pax/` and `.clai/` folders, the user's Git config files, and every repository's `.git/hooks/` and
+    Git config files, each as written and resolved.
+    """
+    # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
+    folder = config_dir()
+    directories = [folder.with_name(DIRECTORY_NAME), folder.with_name(LEGACY_DIRECTORY_NAME)]
+    if store is not None:
+        directories.append(store.plugins_dir)
+    # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
+    directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
+    patterns = [form for directory in directories for form in _spellings(directory)]
+    if store is not None:
+        # The database's `-wal`, `-shm`, and `-journal` files too.
+        patterns += [f'{form}*' for form in _spellings(store.path)]
+    patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']
+    # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
+    # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.
+    patterns += ['.git/config', '.git/config.worktree', '.git/worktrees/*/config.worktree']
+    return tuple(dict.fromkeys(patterns))
+
+
+def _spellings(path: Path) -> list[str]:
+    """`path` as written and with its links resolved, escaped for a glob."""
+    return list(dict.fromkeys(glob.escape(str(form)) for form in (path.absolute(), path.resolve())))
+
+
 def session_permissions(
     mode: Callable[[], PermissionMode],
+    *,
+    store: SettingsStore | None = None,
     conversation_id: Callable[[], str | None] = lambda: None,
     typed_prompt: Callable[[], str | Sequence[UserContent] | None] = lambda: None,
     record_usage: Callable[[str | None, Sequence[ModelMessage]], Awaitable[None]] | None = None,
@@ -107,15 +196,18 @@ def session_permissions(
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
     """What a session binds: `Permissions` reviewing with `review_call`, and its two backstops.
 
-    `Permissions` reads `mode` on each call. The reviewer sees `typed_prompt`, what the user typed for the turn, in
+    `Permissions` reads `mode` on each call, and outside `full` asks before every change to `protected_paths(store)`
+    and every `PROTECTED_COMMANDS` command. The reviewer sees `typed_prompt`, what the user typed for the turn, in
     the session's own conversation `conversation_id` only: a delegate's or fork's run gets no user prompt, as its
-    prompt isn't what the user typed for it. A user's own `/monty` cell runs its commands unreviewed. Each review's
+    prompt isn't what the user typed for it. A command the review didn't clear goes to the user again without another
+    review. A user's own `/monty` cell runs its commands unreviewed. Each review's
     messages go to `record_usage` with the run's conversation id. A verdict doesn't count once `plan_mode` turned on
-    or the user steered during its review. The runtime keeps these for the session, so
-    approvals remembered for its conversations end with it. It binds the `DenyUnanswered` backstop only to runs no
-    one can be asked in: see `unattended_only`.
+    or the user steered during its review. The runtime keeps these for the session, so approvals remembered for its
+    conversations end with it. It binds the `DenyUnanswered` backstop only to runs no one can be asked in: see
+    `unattended_only`.
     """
     cells: dict[tuple[str, int, str, str, str | None], bool] = {}
+    held: set[tuple[str | None, str, str | None]] = set()
     # One review at a time: each claims its request before the call, but not its tokens, so parallel reviews could
     # each pass the same remaining budget.
     one_at_a_time = anyio.Lock()
@@ -123,6 +215,11 @@ def session_permissions(
     async def review(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
         if is_monty_cell(ctx):
             return True
+        # A command that went to the user asks again, even from a running cell or after compaction.
+        asked = (ctx.conversation_id, call.tool_name, _command(ctx, call.tool_name, call.args_as_dict()))
+        if asked in held:
+            return False
+        await _response_recorded(ctx, call)
         own = conversation_id()
         mine = own is not None and ctx.conversation_id == own
         typed, planning = typed_prompt(), plan_mode()
@@ -132,9 +229,18 @@ def session_permissions(
         if reviewed and record_usage is not None:
             await record_usage(ctx.conversation_id, reviewed)
         # A steer during the review may withdraw what the user asked for in this conversation.
-        return cleared and (not mine or typed_prompt() is typed) and plan_mode() == planning
+        cleared = cleared and (not mine or typed_prompt() is typed) and plan_mode() == planning
+        if not cleared:
+            held.add(asked)
+        return cleared
 
-    permissions = Permissions[AgentDepsT](lambda ctx: mode(), review=review)
+    permissions = Permissions[AgentDepsT](
+        lambda ctx: mode(),
+        ask_commands=ASK_COMMANDS,
+        protected_paths=protected_paths(store),
+        protected_commands=PROTECTED_COMMANDS,
+        review=review,
+    )
     return (
         permissions,
         DenyUnansweredInSession[AgentDepsT](),
@@ -187,6 +293,13 @@ async def review_call(
         cells.clear()
         cells[key] = cleared
     return cleared
+
+
+async def _response_recorded(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> None:
+    """Wait for the step's response when eager code mode runs `call` from a cell the model is still writing."""
+    # Code mode numbers a cell's calls `<cell id>__<n>`; outside eager execution the response is already recorded.
+    while '__' in call.tool_call_id and ctx.messages and isinstance(ctx.messages[-1], ModelRequest):
+        await anyio.sleep(_RESPONSE_POLL_SECONDS)
 
 
 def _model_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ToolCallPart | None:
@@ -337,6 +450,63 @@ def require_tool_approval(reason: str) -> ApprovalRequired:
     return ApprovalRequired(metadata={_TOOL_APPROVAL_KEY: _ToolApprovalMetadata(reason=reason).model_dump()})
 
 
+def host_permission_mode(read_setting: Callable[[str], object]) -> str:
+    """Read `run.permissions` from a plugin host's `setting` callback, failing closed to `'read-only'` when absent."""
+    try:
+        return str(read_setting(SETTING))
+    except KeyError:
+        return 'read-only'
+
+
+@dataclass
+class BrowserGuard(AbstractCapability[AgentDepsT]):
+    """Check browser availability on capability load, and hold its tools outside `full` or while planning.
+
+    A call uploading a file from outside the workspace is held in every mode.
+
+    Internal to built-ins (`cdp_browser`, `browser`).
+    """
+
+    capability_id: str
+    permission_mode: Callable[[], str]
+    check_available: Callable[[], Awaitable[str | None]]
+    outside_uploads: Callable[[ValidatedToolArgs], Awaitable[Sequence[str]]] | None = None
+    """The files a call uploads from outside the workspace, which are held for approval in every mode."""
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+    ) -> ValidatedToolArgs:
+        if tool_def.tool_kind == 'capability-load' and args.get('id') == self.capability_id:
+            if (error := await self.check_available()) is not None:
+                raise ModelRetry(error)
+        elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved:
+            if self.outside_uploads is not None and (outside := await self.outside_uploads(args)):
+                raise require_tool_approval(
+                    'Uploads files from outside the workspace, which the page can send to any site it may reach: '
+                    + ', '.join(outside)
+                )
+            if self._holds(ctx):
+                raise require_tool_approval('Browser access can reach external hosts.')
+        return args
+
+    def _holds(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether a browser tool asks first: while plan mode is on, or when any run `Permissions` mode isn't `full`.
+
+        The run's `Permissions` modes win over `permission_mode`, so a mode the session narrows for a turn (such as
+        read-only after plan mode is switched on mid-turn) applies here too.
+        """
+        bound = list(ctx.capabilities.values())
+        if any(guard.is_active(ctx) for guard in plan_mode_guards(bound)):
+            return True
+        modes = [capability.mode_for(ctx) for capability in capabilities_of_type(bound, Permissions)]
+        return any(mode != 'full' for mode in modes or [self.permission_mode()])
+
+
 def approval_action(request: PermissionRequest) -> Literal['command', 'write', 'tool']:
     """The action label for the web UI approval card: `'tool'` for built-in tool-call holds, else `request.action`.
 
@@ -441,13 +611,17 @@ def _is_approval_handler(capability: AbstractCapability[AgentDepsT]) -> bool:
 
 
 def approval_question(request: PermissionRequest) -> AskUserRequest:
-    """`request` as a question: approve once, approve for the session, or deny; a typed answer denies with it."""
+    """`request` as a question: approve once, approve for the session, or deny; a typed answer denies with it.
+
+    A change to Pax's own settings (`request.person_only`) is approved one call at a time, so it offers no
+    approval for the session.
+    """
     text = _question_text(request)
     if len(text) > _QUESTION_LENGTH:
         text = text[: _QUESTION_LENGTH - 1] + '…'
     noun = 'command' if request.action == 'command' else 'file'
     options: list[QuestionOption] = [QuestionOption(label=APPROVE, description='Run it this once.')]
-    if not isinstance(request, _ToolCallRequest):
+    if not isinstance(request, _ToolCallRequest) and not request.person_only:
         options.append(
             QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.')
         )
@@ -525,12 +699,18 @@ def shown_in_full(request: PermissionRequest) -> bool:
     return len(_question_text(request)) <= _QUESTION_LENGTH
 
 
+def approval_reason(request: PermissionRequest) -> str:
+    """Why `request` asks, as the terminal and the web UI show it: `PROTECTED` for a change to Pax's own settings."""
+    return PROTECTED if request.person_only else request.reason
+
+
 def _question_text(request: PermissionRequest) -> str:
     if isinstance(request, _ToolCallRequest):
         return printable(f'{request.reason} Allow this tool call?\n{request.subject}')
+    reason = approval_reason(request)
     if request.action == 'command':
-        return printable(f'{request.reason} Run this command?\n{request.subject}')
-    return printable(f'{request.reason} Write {request.subject}?')
+        return printable(f'{reason} Run this command?\n{request.subject}')
+    return printable(f'{reason} Write {request.subject}?')
 
 
 def decision(response: AskUserResponse) -> PermissionDecision:

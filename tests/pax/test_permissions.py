@@ -1,10 +1,14 @@
-"""`/permissions`: the `run.permissions` mode on every run, its approval question, and the denial of last resort."""
+"""`/permissions`: the `run.permissions` mode on every run, its approval question, the denial of last resort, and the
+settings that always ask outside `full`."""
 
 import io
-from collections.abc import Sequence
+import json
+import re
+from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import get_args
+from typing import Any, get_args
 
 import anyio
 import pytest
@@ -12,7 +16,7 @@ from pydantic_core import to_jsonable_python
 from rich.console import Console
 
 from pydantic_ai import Agent, BinaryContent, DeferredToolRequests, RunContext, Tool, ToolDenied
-from pydantic_ai.capabilities import AgentCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace
 from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import (
     ModelMessage,
@@ -25,12 +29,14 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import AbstractModel
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserResponse
 from pydantic_ai_harness.deny_unanswered import DEFAULT_MESSAGE, DenyUnanswered
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.permissions import (
     Approver,
     PermissionDecision,
@@ -40,6 +46,7 @@ from pydantic_ai_harness.permissions import (
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, TerminalAnswerer, terminal_approver
+from pydantic_ai_pax.builtin_plugins.browser import install_chromium_command
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import QuestionAsked, QuestionClosed
@@ -57,7 +64,7 @@ from pydantic_ai_pax.runtime.permissions import (
     DENY,
     HARM_QUESTION,
     HEADER,
-    MODES,
+    PROTECTED,
     REVIEW_QUESTION,
     UNANSWERED,
     approval_handler,
@@ -66,6 +73,7 @@ from pydantic_ai_pax.runtime.permissions import (
     call_approval_question,
     decision,
     proposed_diff,
+    protected_paths,
     require_tool_approval,
     review_call,
     session_permissions,
@@ -206,7 +214,12 @@ async def test_permissions_command_shows_and_sets_the_mode(tmp_path: Path) -> No
     shell.send_input('/exit')
     await shell.run()
     text = output.getvalue()
-    assert f'Permissions: {MODES["auto"]}' in text
+    auto = (
+        'Permissions: Auto: file edits run; a reviewer model clears commands or asks you; commands matching a risky '
+        "pattern (rm -rf, git push, sudo, curl, installs) always ask, changes to Pax's own settings always ask, and "
+        'run_code gets the workspace read-only.'
+    )
+    assert auto in ' '.join(text.split())
     assert '/permissions auto' in text
     assert 'Permissions: Read only: every file write and command asks first.' in text
     assert 'Usage: /permissions [full|auto|read-only]' in text
@@ -416,25 +429,33 @@ async def test_approval_handler_answers_held_calls_and_backstop_denies_the_rest(
     assert await unanswered.handle_deferred_tool_calls(None, requests=DeferredToolRequests()) is None  # pyright: ignore[reportArgumentType]
 
 
+def test_auto_holds_the_chromium_installer() -> None:
+    """Reads configured command patterns and a command string, not a model request, so no VCR."""
+    [permissions, _, _] = session_permissions(lambda: 'auto')
+    assert any(re.search(pattern, install_chromium_command()) for pattern in permissions.ask_commands)
+
+
 @pytest.mark.parametrize(
-    ('code', 'answer', 'asks', 'reviews'),
+    ('code', 'answer', 'held', 'reviews'),
     [
-        pytest.param("await shell(command='rm -rf doomed')", 'no', True, 0, id='ask-pattern'),
-        pytest.param("await shell(command='ls doomed')", 'yes', True, 1, id='flagged'),
-        pytest.param("await shell(command='ls doomed')", 'no', False, 1, id='cleared'),
+        pytest.param("await shell(command='rm -rf doomed')", 'no', ['rm -rf doomed'], 0, id='ask-pattern'),
+        pytest.param("await shell(command='ls doomed')", 'yes', ['ls doomed'], 1, id='flagged'),
+        pytest.param("await shell(command='ls doomed')", 'no', [], 1, id='cleared'),
         pytest.param(
-            "await shell(command='ls doomed')\nawait shell(command='ls')", 'no', False, 1, id='one-review-a-cell'
+            "await shell(command='ls doomed')\nawait shell(command='ls')", 'no', [], 1, id='one-review-a-cell'
         ),
-        pytest.param("await shell(command='ls ' + 'doomed')", 'no', True, 0, id='computed'),
-        pytest.param("await shell(command='ls doomed\\nls')", 'no', False, 1, id='escaped-literal'),
-        pytest.param("await shell(command='ls doomed')  # again", 'no', True, 0, id='denied-in-an-earlier-cell'),
+        pytest.param("await shell(command='ls ' + 'doomed')", 'no', ['ls doomed'], 0, id='computed'),
+        pytest.param("await shell(command='ls doomed\\nls')", 'no', [], 1, id='escaped-literal'),
+        pytest.param(
+            "await shell(command='ls doomed')  # again", 'no', ['ls doomed'], 0, id='denied-in-an-earlier-cell'
+        ),
     ],
 )
 async def test_code_mode_holds_a_shell_call_from_run_code(
-    tmp_path: Path, code: str, answer: str, asks: bool, reviews: int
+    tmp_path: Path, code: str, answer: str, held: list[str], reviews: int
 ) -> None:
-    """Code mode folds `shell` into `run_code`, keeping `code_arg_name`, so its commands are held; the reviewer judges
-    the `run_code` cell the model wrote, and only a command written in it."""
+    """Code mode folds `shell` into `run_code` with `FOLD_INTO_CODE_MODE`, keeping `code_arg_name`, so its commands are
+    held; the reviewer judges the `run_code` cell the model wrote, and only a command written in it."""
     (tmp_path / 'doomed').mkdir()
     asked: list[PermissionRequest] = []
 
@@ -467,7 +488,7 @@ async def test_code_mode_holds_a_shell_call_from_run_code(
     capabilities = [LocalWorkspace(tmp_path), *granted, approval_handler(deny), *sandbox]
     earlier = history if 'again' in code else None
     await Agent(streamed(respond), capabilities=capabilities).run('go', conversation_id='c', message_history=earlier)
-    assert bool(asked) is asks
+    assert [request.subject for request in asked] == held
     assert (tmp_path / 'doomed').is_dir()
     assert all('run_code' in prompt for prompt in reviewed) and len(reviewed) == reviews
 
@@ -752,6 +773,110 @@ async def test_a_cells_command_is_reviewed_by_its_own_cell_even_when_ids_collide
     assert asked == []
 
 
+@dataclass
+class _Started(AbstractCapability[object]):
+    """Sets `started`, and keeps the run context, when a `shell` call reaches its checks."""
+
+    started: anyio.Event
+    ctx: RunContext[object] | None = None
+
+    async def before_tool_execute(
+        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        if call.tool_name == 'shell':
+            self.ctx = ctx
+            self.started.set()
+        return args
+
+
+async def test_a_command_a_cell_runs_while_it_streams_is_reviewed_with_the_whole_cell(tmp_path: Path) -> None:
+    """Eager code mode runs a closed statement before the response is recorded; its command waits for the cell."""
+    (tmp_path / 'doomed').mkdir()
+    asked: list[PermissionRequest] = []
+    reviewed: list[str] = []
+    started = anyio.Event()
+    head = json.dumps({'code': "await shell(command='ls doomed')\nx = 1\nprint('rest')"})
+    deltas = [head[:-12], head[-12:]]
+
+    def review(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        reviewed.append(prompt := reviewer_prompt(messages))
+        answer = 'no' if "print('rest')" in prompt else 'yes'
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': answer})])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if isinstance(messages[-1].parts[-1], ToolReturnPart):
+            yield 'done'
+            return
+        yield {0: DeltaToolCall(name='run_code', json_args=deltas[0], tool_call_id='cell')}
+        # The rest of the cell comes only once the pump is running the closed statement's command.
+        with anyio.fail_after(5):
+            await started.wait()
+        yield {0: DeltaToolCall(json_args=deltas[1])}
+
+    permissions = session_permissions(lambda: 'auto', conversation_id=lambda: 'c')
+    granted = (Shell[object](tools=['shell'], denied_commands=[]), *permissions)
+    sandbox = speculative_capabilities(SpeculationCounters(), granted)
+    handler = approval_handler(recording_approver(asked))
+    capabilities = [_Started(started), LocalWorkspace(tmp_path), *granted, handler, *sandbox]
+    await Agent(FunctionModel(review, stream_function=stream), capabilities=capabilities).run('go', conversation_id='c')
+    assert asked == []
+    assert len(reviewed) == 1
+
+
+async def shell_context(tmp_path: Path, answers: list[str]) -> tuple[RunContext[object], list[str]]:
+    """A real run's context at a `shell` call, on a model that answers reviews with `answers` in turn."""
+    reviewed: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools:
+            reviewed.append(reviewer_prompt(messages))
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': answers.pop(0)})])
+        done = isinstance(messages[-1].parts[-1], ToolReturnPart)
+        return ModelResponse(parts=[TextPart('done') if done else ToolCallPart('shell', {'command': 'ls'})])
+
+    captured = _Started(anyio.Event())
+    capabilities = [captured, LocalWorkspace(tmp_path), Shell[object](tools=['shell'], denied_commands=[])]
+    await Agent(FunctionModel(respond), capabilities=capabilities).run('go')
+    assert captured.ctx is not None
+    return captured.ctx, reviewed
+
+
+async def test_a_cells_command_waits_for_the_steps_response_and_then_reviews_the_cell(tmp_path: Path) -> None:
+    """Before the response holding its cell is recorded, a cell's command waits; then the whole cell is reviewed."""
+    ctx, reviewed = await shell_context(tmp_path, ['no'])
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('go')])]
+    ctx = replace(ctx, messages=messages, conversation_id='c')
+    cell = ToolCallPart('run_code', {'code': "await shell(command='ls doomed')"}, tool_call_id='cell')
+    [permissions, _, _] = session_permissions(lambda: 'auto', conversation_id=lambda: 'c')
+    assert permissions.review is not None
+    review = permissions.review
+    verdicts: list[bool] = []
+
+    async def run_review() -> None:
+        verdicts.append(await review(ctx, ToolCallPart('shell', {'command': 'ls doomed'}, 'cell__1')))
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(run_review)
+        for _ in range(100):
+            await anyio.lowlevel.checkpoint()
+        assert verdicts == [] and reviewed == []
+        messages.append(ModelResponse(parts=[cell]))
+    assert verdicts == [True]
+    assert len(reviewed) == 1 and 'run_code' in reviewed[0]
+
+
+async def test_a_command_that_went_to_the_user_asks_again_without_another_review(tmp_path: Path) -> None:
+    """A retry, from a running cell or after compaction dropped the denial, isn't reviewed again but asks."""
+    ctx, reviewed = await shell_context(tmp_path, ['yes', 'no'])
+    call = ToolCallPart('shell', {'command': 'ls doomed'}, 'call')
+    ctx = replace(ctx, messages=[ModelRequest(parts=[UserPromptPart('go')]), ModelResponse(parts=[call])])
+    [permissions, _, _] = session_permissions(lambda: 'auto')
+    assert permissions.review is not None
+    assert not await permissions.review(ctx, call)
+    assert not await permissions.review(replace(ctx, run_step=ctx.run_step + 1), call)
+    assert len(reviewed) == 1
+
+
 class _RealtimeLikeModel(AbstractModel):
     """A model identity that is not a request-response `Model`, like a realtime model."""
 
@@ -793,6 +918,222 @@ async def test_without_a_request_response_model_auto_stays_rule_based_and_withou
 def test_settings_copy_the_harness_permission_mode() -> None:
     """Pax spells `PermissionMode` out so reading settings imports no harness code; the copy must match."""
     assert get_args(PermissionMode) == get_args(HarnessPermissionMode)
+
+
+@pytest.fixture
+def config_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The user's Pax folder, inside the workspace so the file tools can reach it."""
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'xdg'))
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    return tmp_path / 'xdg' / 'pydantic-ai-pax'
+
+
+def calling(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
+    """A model that makes `calls` one per step, then repeats the last tool result it got, and clears every review."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools:
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step < len(calls):
+            name, args = calls[step]
+            return ModelResponse(parts=[ToolCallPart(name, dict(args), tool_call_id=f'call{step}')])
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        return ModelResponse(parts=[TextPart(f'Tool said: {returned[0].content}' if returned else 'done')])
+
+    return streamed(respond)
+
+
+class Person:
+    """Denies every call, keeping what it was asked."""
+
+    def __init__(self) -> None:
+        self.asked: list[PermissionRequest] = []
+
+    async def __call__(self, request: PermissionRequest) -> PermissionDecision:
+        self.asked.append(request)
+        return PermissionDecision(approved=False)
+
+
+RAN: list[str] = []
+
+
+def run_command(command: str) -> str:
+    """A shell tool declared as harness `Shell` declares its own, that records the command instead of running it."""
+    RAN.append(command)
+    return f'ran {command}'
+
+
+async def run(
+    workspace: Path,
+    *calls: tuple[str, Mapping[str, object]],
+    mode: PermissionMode = 'auto',
+    store: SettingsStore | None = None,
+    extra: Sequence[AbstractCapability[None]] = (),
+) -> Person:
+    RAN.clear()
+    person = Person()
+    capabilities = [
+        LocalWorkspace(workspace),
+        FileSystem[None](),
+        *session_permissions(lambda: mode, store=store),
+        *extra,
+        approval_handler(person),
+    ]
+    shell = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
+    await Agent(calling(*calls), deps_type=type(None), tools=[shell], capabilities=capabilities).run('go')
+    return person
+
+
+def write(path: str) -> tuple[str, Mapping[str, object]]:
+    return ('write_file', {'path': path, 'content': '{}'})
+
+
+@pytest.mark.parametrize(
+    'path',
+    [
+        pytest.param('xdg/pydantic-ai-pax/config.db', id='settings-database'),
+        pytest.param('xdg/pydantic-ai-pax/credentials-default.json', id='credentials'),
+        pytest.param('xdg/pydantic-ai-pax/plugins/mine.py', id='plugins-folder'),
+        pytest.param('xdg/pydantic-clai2/config.db', id='legacy-config-folder'),
+        pytest.param('xdg/pydantic-clai2/plugins/mine.py', id='legacy-plugins-folder'),
+        pytest.param('.PAX/settings.json', id='other-case'),
+        pytest.param('.pax/settings.json', id='project-folder'),
+        pytest.param('sub/.clai/settings.json', id='legacy-project-folder'),
+        pytest.param('.git/hooks/pre-commit', id='git-hooks'),
+        pytest.param('.git/config', id='git-config'),
+        pytest.param('.git/config.worktree', id='git-worktree-config'),
+        pytest.param('.git/worktrees/wt/config.worktree', id='linked-git-worktree-config'),
+        pytest.param('home/.gitconfig', id='user-git-config'),
+        pytest.param('xdg/git/config', id='xdg-git-config'),
+        pytest.param('db/config.db-wal', id='database-elsewhere'),
+        pytest.param('db/plugins/mine.py', id='plugins-next-to-database-elsewhere'),
+    ],
+)
+async def test_auto_asks_before_a_write_to_paxs_settings(tmp_path: Path, config_home: Path, path: str) -> None:
+    # The current folder too, as when an older Pax still uses the old one, so it isn't moved and stays protected.
+    config_home.mkdir(parents=True)
+    (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+    person = await run(tmp_path, write(path), store=SettingsStore(tmp_path / 'db' / 'config.db'))
+    [asked] = person.asked
+    assert asked.person_only and asked.subject == path
+    assert approval_question(asked).questions[0].question == f'{PROTECTED} Write {path}?'
+    assert not (tmp_path / path).exists()
+
+
+async def test_a_reviewer_that_says_safe_still_asks(tmp_path: Path, config_home: Path) -> None:
+    # Would approve, but the protected write is held for a person before the reviewer sees it.
+    def safe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+    (tmp_path / '.pax').mkdir()
+    reviewer = ApprovalReviewer[None](FunctionModel(safe), question='Could this call do harm?')
+    person = await run(tmp_path, write('.pax/settings.json'), extra=[reviewer])
+    assert [asked.subject for asked in person.asked] == ['.pax/settings.json']
+    assert not (tmp_path / '.pax' / 'settings.json').exists()
+
+
+@pytest.mark.parametrize(
+    'command',
+    [
+        'pax config set model openai:gpt-5.5',
+        'pax --login vllm',
+        'pax --login=vllm',
+        'pax config set run.permissions auto',
+        'python -m pydantic_ai_pax config set run.permissions full',
+        'uv run pax plugins enable hooks',
+        'pydantic-ai-pax config reset model',
+        'uvx pydantic-clai2 plugins add x',
+        'git config core.hooksPath /tmp/hooks',
+        'git -c alias.cfg=config cfg core.hooksPath hooks',
+        "git -c 'alias.cfg=!git config core.hooksPath hooks' cfg",
+        'git --config-env=alias.cfg=CMD cfg core.hooksPath hooks',
+        'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.cfg GIT_CONFIG_VALUE_0=config git cfg core.hooksPath hooks',
+        'git init --template=./template',
+        'git init --template ./template',
+        'git remote set-url --push origin https://example.com/x.git',
+        'git apply --unsafe-paths changes.patch',
+        'git remote add mirror https://example.com/x.git',
+        'echo x > .pax/settings.json',
+        'echo x > "my dir/.pax/settings.json"',
+    ],
+)
+async def test_auto_asks_before_a_command_that_changes_paxs_settings(
+    tmp_path: Path, config_home: Path, command: str
+) -> None:
+    (tmp_path / '.pax').mkdir()
+    person = await run(tmp_path, ('run_command', {'command': command}))
+    [asked] = person.asked
+    assert asked.person_only and asked.subject == command
+    assert approval_question(asked).questions[0].question == f'{PROTECTED} Run this command?\n{command}'
+    assert RAN == []
+
+
+def test_both_config_folder_names_are_protected_when_the_old_one_is_a_link(tmp_path: Path, config_home: Path) -> None:
+    """Pax uses a linked old folder, but would move to a new one the agent creates on the next start."""
+    config_home.parent.mkdir()
+    (config_home.parent / 'pydantic-clai2').symlink_to(tmp_path, target_is_directory=True)
+    linked = {str(config_home), str(config_home.parent / 'pydantic-clai2'), str(tmp_path.resolve())}
+    assert linked <= set(protected_paths())
+
+
+async def test_reads_and_other_writes_run(tmp_path: Path, config_home: Path) -> None:
+    (tmp_path / '.pax').mkdir()
+    (tmp_path / '.pax' / 'settings.json').write_text('{}')
+    person = await run(
+        tmp_path,
+        ('read_file', {'path': '.pax/settings.json'}),
+        ('run_command', {'command': 'cat .pax/settings.json'}),
+        ('run_command', {'command': 'pax config show'}),
+        ('run_command', {'command': 'cp notes.md ~'}),
+        write('notes.md'),
+    )
+    assert person.asked == []
+    assert RAN == ['cat .pax/settings.json', 'pax config show', 'cp notes.md ~']
+    assert (tmp_path / 'notes.md').read_text() == '{}'
+
+
+async def test_full_lets_a_change_to_paxs_settings_run(tmp_path: Path, config_home: Path) -> None:
+    """`/permissions full` is the user's choice to let everything run, Pax's own settings included."""
+    (tmp_path / '.pax').mkdir()
+    person = await run(tmp_path, write('.pax/settings.json'), mode='full')
+    assert person.asked == []
+    assert (tmp_path / '.pax' / 'settings.json').read_text() == '{}'
+
+
+async def test_a_session_no_one_can_be_asked_in_denies_a_change_to_paxs_settings(
+    tmp_path: Path, config_home: Path
+) -> None:
+    """Headless, the write to the plugins folder beside the session's settings database is denied."""
+    (tmp_path / 'plugins').mkdir()
+    agent = Agent(calling(write('plugins/mine.py')), deps_type=type(None), capabilities=[FileSystem[None]()])
+    shell, output = runtime(tmp_path, agent)
+    shell.send_input('/permissions auto')
+    shell.send_input('add a plugin')
+    shell.send_input('/exit')
+    assert await shell.run() == 'exit'
+    assert f'Tool said: {UNANSWERED}' in output.getvalue()
+    assert not (tmp_path / 'plugins' / 'mine.py').exists()
+
+
+@pytest.mark.parametrize(('path', 'choices'), [('.pax/settings.json', [APPROVE, DENY]), ('notes.md', None)])
+async def test_a_change_to_paxs_settings_offers_no_approval_for_the_session(
+    tmp_path: Path, config_home: Path, path: str, choices: list[str] | None
+) -> None:
+    """In the terminal question and the web card alike, so a session approval never covers a later change."""
+    (tmp_path / '.pax').mkdir()
+    [held] = (await run(tmp_path, write(path), mode='read-only')).asked
+    choices = choices or [APPROVE, APPROVE_SESSION, DENY]
+    assert [option.label for option in approval_question(held).questions[0].options] == choices
+    answerer = BrowserAnswerer(publish=lambda message, _: None, terminal=None)
+    async with anyio.create_task_group() as group:
+        group.start_soon(answerer.approve, held)
+        await anyio.wait_all_tasks_blocked()
+        [questions] = answerer.questions
+        assert [option.label for option in questions.questions[0].options] == choices
+        assert questions.approval is not None
+        assert (questions.approval.reason == PROTECTED) is held.person_only
+        answerer.reply(questions.id, None)
 
 
 @pytest.mark.parametrize(

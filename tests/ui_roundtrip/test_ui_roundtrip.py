@@ -163,6 +163,9 @@ def _project_part(part: ModelRequestPart | ModelResponsePart) -> dict[str, Any]:
     dumped: dict[str, Any] = to_jsonable_python(part, bytes_mode='base64')
     if isinstance(part, ToolCallPart):
         dumped['args'] = part.args_as_dict()
+    if isinstance(part, CompactionPart):
+        # Its own `kind` field would collide with the part kind this projection is keyed by.
+        dumped['compaction_kind'] = dumped.pop('kind')
     return {'kind': part.part_kind} | {
         key: value for key, value in dumped.items() if key not in _INVISIBLE_PART_FIELDS and value is not None
     }
@@ -1876,7 +1879,7 @@ async def test_vercel_skipped_tool_call_never_reaches_on_tool_call(js_driver: JS
             'state': 'output-error',
             'rawInput': {'query': 'hi'},
             'errorText': 'Tool not executed - a final result was already processed.',
-            'resultProviderMetadata': {'pydantic_ai': {'outcome': 'success'}},
+            'resultProviderMetadata': {'pydantic_ai': {'outcome': 'skipped'}},
         }
     )
 
