@@ -399,14 +399,17 @@ async def test_resume_after_crash_reasks_pending_question(tmp_path: Path) -> Non
     assert 'staging' in output.getvalue()
 
 
-async def test_pending_row_previews_pending_counts_and_paused_history(
+async def test_pending_row_previews_pending_counts_not_recovery_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A still-pending pause previews its pending counts and the paused prompt, not the running head.
+    """A still-pending pause previews its pending counts, not the running head's recovery text.
 
     Drives `/sessions` against the crash snapshot, where the saved conversation is still `running`
     and its pending row is live, so `_preview` takes the pending branch: the counts line shows and
-    the rendered history is the checkpoint's paused messages rather than the saved head.
+    the recovery branch's unknown-effects text does not. The paused history's own text cannot
+    separate the branches (the prompt is in the saved head, and `conversation_text` renders only
+    user/assistant text, so the pending tool call never appears), so the absence of the recovery
+    lines is what pins the pending substitution, which also suppresses that branch.
     """
     workspace = tmp_path / 'work'
     workspace.mkdir()
@@ -428,7 +431,7 @@ async def test_pending_row_previews_pending_counts_and_paused_history(
 
     assert len(previews) == 1
     assert 'Pending approvals: 1. Pending questions: 0.' in previews[0]
-    assert 'clean up' in previews[0]
+    assert 'Unknown effects:' not in previews[0]
 
 
 async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
