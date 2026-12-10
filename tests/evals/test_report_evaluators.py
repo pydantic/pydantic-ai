@@ -336,6 +336,8 @@ def test_precision_recall_evaluator_anchor_threshold_selects_no_case():
     pr, _ = PrecisionRecallEvaluator(score_key='s', positive_from='expected_output', n_thresholds=2).evaluate(ctx)
 
     assert isinstance(pr, PrecisionRecall)
+    anchor = pr.curves[0].points[0]
+    assert all(score < anchor.threshold for score, _ in rows)
     for point in pr.curves[0].points:
         selected = [positive for score, positive in rows if score >= point.threshold]
         # With nothing selected, the evaluator defines precision as 1

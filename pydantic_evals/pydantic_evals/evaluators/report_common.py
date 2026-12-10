@@ -241,7 +241,8 @@ class PrecisionRecallEvaluator(ReportEvaluator):
         # Compute precision/recall at every unique score for exact AUC
         unique_thresholds = sorted({s for s, _ in scored_cases}, reverse=True)
         # Start with anchor at (recall=0, precision=1) — the "no predictions" point.
-        # Its threshold sits just above the max score, so applying it selects no case.
+        # Its threshold sits just above a finite max score, so applying it selects no case.
+        # No float lies above `+inf`, so a `+inf` max keeps `inf`.
         no_predictions_threshold = nextafter(unique_thresholds[0], inf)
         all_points: list[PrecisionRecallPoint] = [
             PrecisionRecallPoint(threshold=no_predictions_threshold, precision=1.0, recall=0.0)
