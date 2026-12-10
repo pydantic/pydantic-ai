@@ -258,13 +258,15 @@ def _delegate_two_then_finish(first: str, second: str) -> FunctionModel:
 
 
 def _delegate_in_one_response(agent_name: str, tool_call_ids: list[str]) -> FunctionModel:
-    """A parent model that delegates to `agent_name` once per tool call ID in one response, then replies with text."""
+    """A parent model that delegates to `agent_name` once per tool call ID in one response.
+
+    The runs it's used in end with deferred calls, so it's only asked once.
+    """
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            args = {'agent_name': agent_name, 'task': 't'}
-            return ModelResponse(parts=[ToolCallPart('delegate_task', args, tool_call_id=i) for i in tool_call_ids])
-        return ModelResponse(parts=[TextPart('all done')])
+        assert len(messages) == 1
+        args = {'agent_name': agent_name, 'task': 't'}
+        return ModelResponse(parts=[ToolCallPart('delegate_task', args, tool_call_id=i) for i in tool_call_ids])
 
     return FunctionModel(model_fn)
 
