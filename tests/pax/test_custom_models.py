@@ -691,6 +691,7 @@ async def test_model_id_edit_preserves_dependent_connection_bindings(tmp_path: P
         'setting-chain',
         'plugin',
         'project-plugin',
+        'project',
         'live',
         'live-chain',
     ],
@@ -718,6 +719,11 @@ def test_connection_dependency_guard_checks_persisted_and_live_references(
             connection.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)', (key, setting_json(value)))
     elif source == 'chain':
         context.store.save_chain(name='team', models=[dependent, 'system-one:backup'])
+    elif source == 'project':
+        project_path = tmp_path / '.pax' / 'settings.json'
+        project_path.parent.mkdir(parents=True)
+        project_path.write_text(setting_json({'model': dependent}))
+        context.project = ProjectSettings(path=project_path, overrides={'model': dependent})
     elif source in ('plugin', 'project-plugin'):
         declaration = PluginSettings(
             id='custom',
@@ -747,6 +753,9 @@ def test_connection_dependency_guard_checks_persisted_and_live_references(
     assert context.store.model_settings(old) == {'api_key': 'PROXY_KEY'}
     assert context.store.model_settings(new) == {}
     assert new not in context.store.models()
+    if source == 'project':
+        assert context.project.path is not None
+        assert context.project.path.read_text() == setting_json({'model': dependent})
 
 
 @pytest.mark.parametrize('old', ['deepseek:old', 'deepseek@*:old'])

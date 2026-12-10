@@ -237,6 +237,7 @@ class CommandContext:
             for context in contexts:
                 changed, settings = _renamed_model_settings(context, old=old, new=new)
                 updates.append((context, changed, settings))
+                live_models.update(model_references(context.project.overrides))
                 live_models.update(
                     model_references(
                         {key: context.setting(key) for key in MODEL_REFERENCES},
