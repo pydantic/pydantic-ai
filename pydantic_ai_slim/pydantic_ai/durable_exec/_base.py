@@ -928,7 +928,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return
 
         async def handler(params: WorkspaceCallParams) -> WorkspaceCallResult:
-            return await execute_call(self._unit_workspace(params), params.call, create_token=params.create_token)
+            # So the backend, which takes no `ctx`, finds the run's context inside the unit, as it does in-process.
+            with self._tool_run_context_scope(params.run_context):
+                return await execute_call(self._unit_workspace(params), params.call, create_token=params.create_token)
 
         backend = self.get_durable_operation_backend()
         self._bound_workspace_operation = backend.bind(
