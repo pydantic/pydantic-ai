@@ -218,7 +218,7 @@ class CommandContext:
 
     def rename_model(self, old: str, new: str) -> str:
         """Move a provider ID with its settings, following saved and live references; warn about project pins."""
-        from pydantic_ai_pax.models.model_identity import renamed_references
+        from pydantic_ai_pax.models.model_identity import MODEL_REFERENCES, model_references, renamed_references
 
         self.validate('model', new)
         contexts = [self, *self.model_contexts()]
@@ -233,12 +233,19 @@ class CommandContext:
         with self.edits:
             check_activity()
             updates: list[tuple[CommandContext, dict[str, JsonValue], Settings]] = []
+            live_models: set[str] = set()
             for context in contexts:
                 changed, settings = _renamed_model_settings(context, old=old, new=new)
                 updates.append((context, changed, settings))
+                live_models.update(
+                    model_references(
+                        {key: context.setting(key) for key in MODEL_REFERENCES},
+                        plugins=(plugin.settings for plugin in context.project.plugins),
+                    )
+                )
                 if renamed_references(context.project.overrides, old=old, new=new):
                     projects.add(terminal_text(str(context.project.path or 'project settings'), keep=''))
-            self.store.rename_model(old=old, new=new, before_commit=check_activity)
+            self.store.rename_model(old=old, new=new, live_models=live_models, before_commit=check_activity)
             for context, changed, settings in updates:
                 for key in changed:
                     context._apply(key, settings, broadcast=False)

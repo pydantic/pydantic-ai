@@ -317,7 +317,9 @@ class SettingsStore:
             connection.execute('DELETE FROM model_chains WHERE name = ?', (name.removeprefix('chain:'),))
         return True
 
-    def rename_model(self, *, old: str, new: str, before_commit: Callable[[], None] = lambda: None) -> None:
+    def rename_model(
+        self, *, old: str, new: str, live_models: Iterable[str] = (), before_commit: Callable[[], None] = lambda: None
+    ) -> None:
         """Move a saved model and all overrides atomically, updating saved model references.
 
         An occupied destination, including settings for an unlisted model, is never overwritten.
@@ -331,12 +333,19 @@ class SettingsStore:
                 raise ValueError(f'{new} already has a saved entry or settings. Nothing was changed.')
             _check_model_plugin_pins(connection, model=old)
             settings = _carried_model_settings(connection, old=old, new=new)
+            dependents = _model_connections(connection, old=old, new=new, live_models=live_models)
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (new,))
             connection.execute('DELETE FROM models WHERE name = ?', (old,))
             connection.execute('DELETE FROM model_settings WHERE model = ?', (old,))
             if settings:
                 connection.execute('INSERT INTO model_settings VALUES (?, ?)', (new, setting_json(settings)))
             _rename_stored_model_references(connection, old=old, new=new)
+            for model, before in dependents.items():
+                if _model_connection_settings(connection, model, _stored_model_settings(connection, model)) != before:
+                    raise ValueError(
+                        f'Cannot change {old}: dependent model {model!r} would use different connection settings. '
+                        'Set explicit endpoint and API-key references for it first. Nothing was changed.'
+                    )
             before_commit()
 
     def chains(self) -> dict[str, list[str]]:
@@ -746,3 +755,51 @@ def _carried_model_settings(connection: sqlite3.Connection, *, old: str, new: st
             )
         settings[key] = before[key]
     return settings
+
+
+def _model_connections(
+    connection: sqlite3.Connection, *, old: str, new: str, live_models: Iterable[str]
+) -> dict[str, dict[str, str]]:
+    """Snapshot other saved or live models whose inherited connection bindings a move can affect."""
+    from pydantic_ai_pax.models.model_identity import MODEL_REFERENCES, model_references
+    from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, parse_model, with_profile
+
+    values = {
+        key: _JSON.validate_json(raw)
+        for key, raw in connection.execute(
+            'SELECT key, value_json FROM settings WHERE key IN (?, ?, ?, ?)', MODEL_REFERENCES
+        )
+    }
+    models = set(live_models)
+    models.update(
+        row[0] for row in connection.execute('SELECT name FROM models UNION SELECT model FROM model_settings')
+    )
+    models.update(
+        model_references(
+            values,
+            plugins=(
+                _saved_declaration(raw).get('settings')
+                for (raw,) in connection.execute('SELECT declaration FROM plugins')
+            ),
+        )
+    )
+    for (raw,) in connection.execute('SELECT models_json FROM model_chains'):
+        try:
+            models.update(_CHAIN.validate_json(raw))
+        except ValidationError:
+            continue
+    models.update(
+        with_profile(base_model(model), DEFAULT)
+        for model in models - {old, new}
+        if model.partition(':')[0].endswith(f'@{ALL}')
+    )
+    connections: dict[str, dict[str, str]] = {}
+    for model in models - {old, new}:
+        if base_model(model) not in (base_model(old), base_model(new)):
+            continue
+        try:
+            parse_model(model)
+        except ValueError:
+            continue
+        connections[model] = _model_connection_settings(connection, model, _stored_model_settings(connection, model))
+    return connections

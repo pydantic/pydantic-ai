@@ -977,6 +977,8 @@ and fallback-chain references. Other live sessions in
 the same process follow the changed ID. A conflicting saved entry or settings row
 is rejected without overwriting it. An edit that would introduce an inherited endpoint or
 API key where none was saved is refused; set explicit connection settings first.
+An edit that changes another saved or live model's inherited connection settings
+is also refused; give that dependent model explicit endpoint and API-key references first.
 Provider-ID edits wait until every live turn, fork and delegated task in this Pax
 finishes; request settings and labels remain editable. Project
 files and historical messages keep their original IDs. Pax names project files

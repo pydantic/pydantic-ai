@@ -1,5 +1,7 @@
 """Saved model labels and references; provider-qualified IDs remain the request identity."""
 
+from collections.abc import Iterable, Mapping
+
 from pydantic import JsonValue
 
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -50,21 +52,39 @@ def display_label_problem(text: str) -> str | None:
 
 def plugin_model_pins(plugin_id: str, settings: JsonValue, *, model: str) -> list[str]:
     """Explicit summary and delegate model selections to repair before an ID moves."""
-    if not isinstance(settings, dict):
-        return []
-    pins = (
-        [terminal_text(f'{plugin_id}.summarization_model', keep='')]
-        if settings.get('summarization_model') == model
-        else []
-    )
-    delegates = settings.get('delegate_models')
-    if not isinstance(delegates, dict):
-        return pins
     return [
-        *pins,
-        *[
-            terminal_text(f'{plugin_id}.delegate_models[{name}].model', keep='')
-            for name, option in delegates.items()
-            if isinstance(option, dict) and option.get('model') == model
-        ],
+        terminal_text(f'{plugin_id}.{path}', keep='')
+        for path, target in plugin_model_references(settings).items()
+        if target == model
     ]
+
+
+def plugin_model_references(settings: JsonValue) -> dict[str, str]:
+    """Known plugin model selections by field path."""
+    if not isinstance(settings, dict):
+        return {}
+    models: dict[str, str] = {}
+    if isinstance(summary := settings.get('summarization_model'), str):
+        models['summarization_model'] = summary
+    if isinstance(delegates := settings.get('delegate_models'), dict):
+        models.update(
+            {
+                f'delegate_models[{name}].model': model
+                for name, option in delegates.items()
+                if isinstance(option, dict) and isinstance(model := option.get('model'), str)
+            }
+        )
+    return models
+
+
+def model_references(values: Mapping[str, JsonValue], *, plugins: Iterable[JsonValue] = ()) -> set[str]:
+    """Live model selections in preferences and known plugin settings, excluding historical identities."""
+    models = {value for key in MODEL_REFERENCES[:-1] if isinstance(value := values.get(key), str)}
+    chains = values.get('models.chains')
+    if isinstance(chains, dict):
+        for members in chains.values():
+            if isinstance(members, list):
+                models.update(member for member in members if isinstance(member, str))
+    for settings in plugins:
+        models.update(plugin_model_references(settings).values())
+    return models

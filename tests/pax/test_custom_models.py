@@ -14,10 +14,11 @@ from termflow.tui.textinput import TextInputResult
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
-from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 from pydantic_ai_pax.models.model_identity import (
     display_label_problem,
     model_label,
+    model_references,
     plugin_model_pins,
     renamed_references,
 )
@@ -662,3 +663,149 @@ def test_model_id_edit_rejects_new_inherited_connection_without_writes(tmp_path:
     assert new not in context.store.models()
     assert context.store.model_settings(new) == {}
     assert context.store.chains() == {'team': [old, 'test']}
+
+
+async def test_model_id_edit_preserves_dependent_connection_bindings(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_model_settings('deepseek:old', {'api_key': 'PROXY_KEY'})
+    context.store.save_model_settings('deepseek@default:old', {'base_url': 'https://example.com/v1'})
+    resolver = ModelResolver(console=QUIET, store=context.store)
+    assert await resolver._api_key('deepseek@default:old') == 'PROXY_KEY'  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ValueError, match='depend'):
+        context.rename_model('deepseek:old', 'deepseek:new')
+    assert await resolver._api_key('deepseek@default:old') == 'PROXY_KEY'  # pyright: ignore[reportPrivateUsage]
+    assert context.store.model_settings('deepseek:old') == {'api_key': 'PROXY_KEY'}
+    assert context.store.model_settings('deepseek:new') == {}
+
+
+@pytest.mark.parametrize('direction', ['old', 'new'])
+@pytest.mark.parametrize(
+    'source',
+    [
+        'entry',
+        'settings',
+        'selected',
+        'naming',
+        'decision',
+        'chain',
+        'setting-chain',
+        'plugin',
+        'project-plugin',
+        'live',
+        'live-chain',
+    ],
+)
+def test_connection_dependency_guard_checks_persisted_and_live_references(
+    tmp_path: Path, source: str, direction: str
+) -> None:
+    context, _ = make_context(tmp_path)
+    old, new = 'system-one:old', 'system-one:new'
+    dependent = f'system-one@default:{direction}'
+    context.store.save_model_settings(old, {'api_key': 'PROXY_KEY'})
+    if source == 'entry':
+        context.store.add_model(name=dependent)
+    elif source == 'settings':
+        context.store.save_model_settings(dependent, {'temperature': 0.5})
+    elif source in ('selected', 'naming', 'decision', 'setting-chain'):
+        key = {
+            'selected': 'model',
+            'naming': 'sessions.naming_model',
+            'decision': 'run.decision_model',
+            'setting-chain': 'models.chains',
+        }[source]
+        value: JsonValue = {'team': [dependent, 'system-one:backup']} if source == 'setting-chain' else dependent
+        with closing(sqlite3.connect(context.store.path)) as connection, connection:
+            connection.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)', (key, setting_json(value)))
+    elif source == 'chain':
+        context.store.save_chain(name='team', models=[dependent, 'system-one:backup'])
+    elif source in ('plugin', 'project-plugin'):
+        declaration = PluginSettings(
+            id='custom',
+            factory='example:Plugin',
+            enabled=False,
+            settings={'delegate_models': {'work': {'model': dependent}}},
+        )
+        if source == 'plugin':
+            context.store.save_plugin(declaration)
+        else:
+            context.project = ProjectSettings(path=tmp_path / '.pax' / 'settings.json', plugins=(declaration,))
+    else:
+        other = CommandContext(
+            settings=Settings(model=dependent)
+            if source == 'live'
+            else Settings(chains={'team': [dependent, 'system-one:backup']}),
+            store=context.store,
+            apply_setting=lambda key, settings: None,
+        )
+        context.model_contexts = lambda: [other]
+    before = context.store.load()
+    live_before = context.settings
+    with pytest.raises(ValueError, match='dependent model'):
+        context.rename_model(old, new)
+    assert context.store.load() == before
+    assert context.settings == live_before
+    assert context.store.model_settings(old) == {'api_key': 'PROXY_KEY'}
+    assert context.store.model_settings(new) == {}
+    assert new not in context.store.models()
+
+
+@pytest.mark.parametrize('old', ['deepseek:old', 'deepseek@*:old'])
+async def test_model_id_edit_protects_dependent_profile_endpoint(tmp_path: Path, old: str) -> None:
+    context, _ = make_context(tmp_path)
+    dependent = 'deepseek@work:old'
+    context.store.save_model_settings(old, {'base_url': 'https://example.com/v1'})
+    context.store.add_model(name=dependent)
+    resolver = ModelResolver(console=QUIET, store=context.store)
+    assert await resolver._base_url(dependent) == 'https://example.com/v1'  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ValueError, match='dependent model'):
+        context.rename_model(old, old.replace(':old', ':new'))
+    assert await resolver._base_url(dependent) == 'https://example.com/v1'  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_explicit_profile_connections_allow_other_model_id_edits(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_model_settings('deepseek:old', {'api_key': 'PROXY_KEY'})
+    context.store.save_model_settings(
+        'deepseek@default:old', {'api_key': 'OWN_KEY', 'base_url': 'https://example.com/v1'}
+    )
+    context.store.save_model_settings('deepseek@Invalid:old', {'future': True})
+    context.rename_model('deepseek:old', 'deepseek:new')
+    resolver = ModelResolver(console=QUIET, store=context.store)
+    assert await resolver._api_key('deepseek@default:old') == 'OWN_KEY'  # pyright: ignore[reportPrivateUsage]
+    assert context.store.model_settings('deepseek:new') == {'api_key': 'PROXY_KEY'}
+    assert context.store.model_settings('deepseek@Invalid:old') == {'future': True}
+
+
+def test_model_reference_inventory_ignores_unknown_shapes_and_history() -> None:
+    values: dict[str, JsonValue] = {
+        'model': 'one',
+        'sessions.naming_model': 'two',
+        'models.chains': {'team': ['one', 4], 'future': True},
+        'history': 'ignored',
+    }
+    plugins: list[JsonValue] = [
+        None,
+        {},
+        {
+            'summarization_model': 'three',
+            'delegate_models': {'work': {'model': 'four'}, 'future': False, 'unknown': {'model': 4}},
+        },
+    ]
+    assert model_references(values, plugins=plugins) == {'one', 'two', 'three', 'four'}
+
+
+async def test_connection_dependency_guard_includes_default_account_from_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context, _ = make_context(tmp_path)
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'test')
+    settings = Settings.model_validate({'accounts': [{'account': 'deepseek'}]})
+    context.store.save_model_settings('deepseek:old', {'api_key': 'PROXY_KEY'})
+    context.store.add_model(name='deepseek@*:old')
+    resolver = ModelResolver(console=QUIET, store=context.store, settings=lambda: settings)
+    assert await resolver.expand('deepseek@*:old') == ['deepseek@default:old']
+    assert await resolver._api_key('deepseek@*:old') is None  # pyright: ignore[reportPrivateUsage]
+    assert await resolver._api_key('deepseek@default:old') == 'PROXY_KEY'  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ValueError, match='dependent model'):
+        context.rename_model('deepseek:old', 'deepseek:new')
+    assert await resolver._api_key('deepseek@default:old') == 'PROXY_KEY'  # pyright: ignore[reportPrivateUsage]
