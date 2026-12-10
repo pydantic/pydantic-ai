@@ -1334,6 +1334,7 @@ async def _protected_run(
     protected_paths: Sequence[str] = PROTECTED,
     extra: Sequence[AbstractCapability[None]] = (),
     file_tools: Sequence[str] = DEFAULT_TOOL_NAMES,
+    create_parents: bool = False,
 ) -> _Denier:
     person = _Denier()
     agent = Agent[None, 'str | DeferredToolRequests'](
@@ -1342,7 +1343,7 @@ async def _protected_run(
         output_type=[str, DeferredToolRequests],
         capabilities=[
             LocalWorkspace(tmp_path),
-            FileSystem(tools=file_tools),
+            FileSystem(tools=file_tools, create_parents=create_parents),
             Shell(denied_commands=[]),
             Permissions(mode, rules=rules, protected_paths=protected_paths, protected_commands=protected_commands),
             *extra,
@@ -1410,6 +1411,27 @@ class TestProtectedPaths:
             assert not (tmp_path / '.pax' / 'x').exists()
         else:
             assert (tmp_path / 'b.txt').read_text() == '{}'
+
+    @pytest.mark.parametrize(
+        ('tool', 'args'),
+        [
+            ('write_file', {'path': '.pax/new/x', 'content': 'x'}),
+            ('move_file', {'source': 'a.txt', 'destination': '.pax/new/x'}),
+            ('copy_file', {'source': 'a.txt', 'destination': '.pax/new/x'}),
+        ],
+    )
+    async def test_creating_a_protected_parent_asks(self, tmp_path: Path, tool: str, args: dict[str, str]) -> None:
+        # `.pax` doesn't exist yet: `create_parents` would create it, inside the file the call writes.
+        (tmp_path / 'a.txt').write_text('a')
+        person = await _protected_run(
+            tmp_path,
+            (tool, args),
+            file_tools=[*DEFAULT_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES],
+            create_parents=True,
+        )
+        assert [asked.person_only for asked in person.asked] == [True]
+        assert not (tmp_path / '.pax').exists()
+        assert (tmp_path / 'a.txt').exists()
 
     async def test_other_writes_and_reads_run(self, tmp_path: Path) -> None:
         (tmp_path / '.pax').mkdir()
