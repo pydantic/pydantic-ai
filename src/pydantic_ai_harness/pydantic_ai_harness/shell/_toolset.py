@@ -13,6 +13,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -26,6 +27,11 @@ from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, W
 from pydantic_ai_harness._output import truncate_tail
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
+from pydantic_ai_harness.shell._background import (
+    BackgroundShellJob,
+    ShellLaunchTool,
+    current_shell_job_observer,
+)
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans
 from pydantic_ai_harness.shell._limits import (
     JOB_DIR_CLEANUP_DENIED,
@@ -582,6 +588,11 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             timeout: Seconds to wait in foreground mode (default: the configured timeout).
         """
         self._check_command(command)
+        on_background = (
+            partial(self._notify_started, ctx=ctx, command=command, tool_name='shell')
+            if current_shell_job_observer() is not None
+            else None
+        )
         return await run_persistent_command(
             ctx,
             command,
@@ -594,6 +605,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             log_limit=self._max_log_bytes,
             secrets=self._secret_bytes,
             redact=self._redact,
+            on_background=on_background,
         )
 
     @recoverable
@@ -623,7 +635,54 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             log_limit=self._max_log_bytes,
             job_id=_job_id(ctx),
         )
+        self._notify_started(job, ctx=ctx, command=command, tool_name='start_command')
         return f'Started background command: {command!r}\nID: {ctx.workspace.paths.basename(job.directory)}'
+
+    def _notify_started(
+        self,
+        job: Job,
+        *,
+        ctx: RunContext[AgentDepsT],
+        command: str,
+        tool_name: ShellLaunchTool,
+    ) -> None:
+        observer = current_shell_job_observer()
+        if observer is None:
+            return
+        observer.on_job_started(
+            BackgroundShellJob(
+                job_id=job.workspace.paths.basename(job.directory),
+                command=command,
+                pid=job.pid,
+                tool_name=tool_name,
+                tool_call_id=ctx.tool_call_id,
+                conversation_id=ctx.conversation_id,
+                output_path=job.output_path,
+                status_path=job.status_path,
+                _status=job.status,
+                _read_result=partial(self._read_job_result, job),
+            )
+        )
+
+    async def _read_job_result(self, job: Job) -> tuple[int | None, str]:
+        """Read a finished background job's exit code and masked, tail-truncated output."""
+        _, exit_code = await job.status()
+        if job.combined:
+            limit = self._max_output_chars * _OUTPUT_BYTES_PER_CHAR
+            raw = await job.tail(job.output_path, limit, secrets=self._secret_bytes)
+            body = raw.decode('utf-8', errors='replace') or '(no output)'
+            identity = f'PID: {job.pid}'
+        else:
+            stdout, stderr = await self._read_bg_output(job)
+            body = _labelled(stdout, stderr, empty='(no output)')
+            identity = f'ID: {job.workspace.paths.basename(job.directory)}'
+        parts = [body, identity, '[status: finished]']
+        if exit_code is not None:
+            parts.append(format_exit_code(exit_code, self._max_file_bytes))
+        text = '\n'.join(parts)
+        if self._secret_values:
+            text = self._redact_tail(text)
+        return exit_code, truncate_tail(text, self._max_output_chars)
 
     async def _read_bg_output(self, job: Job) -> tuple[str, str]:
         """The retained tail of a background command's stdout and stderr logs."""
@@ -648,6 +707,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             return f'[Error: unknown command ID {command_id!r}]'
 
         running, exit_code = await job.status()
+        if not running and (observer := current_shell_job_observer()) is not None:
+            observer.on_job_stopped(command_id, conversation_id=ctx.conversation_id)
         stdout, stderr = await self._read_bg_output(job)
 
         parts = [
@@ -672,6 +733,9 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         job = await self._job(ctx, command_id)
         if job is None:
             return f'[Error: unknown command ID {command_id!r}]'
+
+        if (observer := current_shell_job_observer()) is not None:
+            observer.on_job_stopped(command_id, conversation_id=ctx.conversation_id)
 
         running, exit_code = await job.status()
         if running or job.pgid is not None:

@@ -443,23 +443,15 @@ class Job:
                     raise
             attempts += 1
             await anyio.sleep(_STATUS_READ_DELAY)
-        try:
-            exit_code = json.loads(text)['exit_code']
-        except (ValueError, KeyError, TypeError):
-            exit_code = None
         # A published exit code never changes; reuse it during drain and final rendering.
-        if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        if parse_status_exit_code(text) is not None:
             self._final_status = text
         return text
 
     async def status(self) -> tuple[bool, int | None]:
         """`(running, exit_code)`; a job whose status is not yet published counts as running."""
-        text = await self.status_text()
-        try:
-            exit_code = json.loads(text)['exit_code'] if text is not None else None
-        except (ValueError, KeyError, TypeError):
-            exit_code = None
-        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        exit_code = parse_status_exit_code(await self.status_text())
+        if exit_code is None:
             return True, None
         return False, exit_code
 
@@ -574,6 +566,17 @@ class Job:
             await self.workspace.remove(self.directory)
         except FileNotFoundError:
             pass
+
+
+def parse_status_exit_code(text: str | None) -> int | None:
+    """Extract the published integer `exit_code` from `status.json` text, or `None` while still running."""
+    if text is None:
+        return None
+    try:
+        exit_code = json.loads(text)['exit_code']
+    except (ValueError, KeyError, TypeError):
+        return None
+    return exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
 
 
 def secret_spans(data: AnyStr, secrets: Sequence[AnyStr], start: int = 0) -> Iterator[tuple[int, int, int]]:

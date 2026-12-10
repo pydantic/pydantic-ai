@@ -52,7 +52,7 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
+from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS, observe_shell_jobs
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -87,6 +87,7 @@ from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
+from pydantic_ai_pax.runtime.shell_jobs import ShellJobReports, ShellJobWatcher
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
 from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
@@ -1122,6 +1123,7 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.shell_jobs: ShellJobWatcher | None = None
         self.agent_folder: Path | None = None
         """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to.
 
@@ -2009,6 +2011,8 @@ class Session(Generic[DepsT, OutputT]):
                     priority='asap' if text is None else 'when_idle',
                 )
             )
+        if self.shell_jobs is not None:
+            capabilities.append(ShellJobReports(self.shell_jobs, conversation_id=self.summary.id))
         workspace: Literal['new'] | None = None
         roots: set[str] | None = None
         if await self._add_local_workspace(capabilities):
@@ -2048,6 +2052,7 @@ class Session(Generic[DepsT, OutputT]):
                 with (
                     capture_run_messages() as messages,
                     self.delegations.bind() if self.delegations is not None else nullcontext(),
+                    observe_shell_jobs(self.shell_jobs) if self.shell_jobs is not None else nullcontext(),
                 ):
                     try:
                         # The first save titles a new conversation. Inside the handlers below, so a

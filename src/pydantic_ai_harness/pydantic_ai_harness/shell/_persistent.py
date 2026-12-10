@@ -22,7 +22,15 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._events import event_ctx
 from pydantic_ai_harness.shell._events import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
-from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, POLL_MAX, POLL_MIN, Job, past_secrets, secret_spans
+from pydantic_ai_harness.shell._jobs import (
+    CONTROL_TIMEOUT,
+    POLL_MAX,
+    POLL_MIN,
+    Job,
+    parse_status_exit_code,
+    past_secrets,
+    secret_spans,
+)
 from pydantic_ai_harness.shell._temporal import unit_abandoned, unit_time_left
 
 MAX_FOREGROUND_WAIT: float = 270.0
@@ -205,6 +213,7 @@ async def run_persistent_command(
     log_limit: int | None = None,
     secrets: Sequence[bytes] = (),
     redact: Callable[[str], str] = str,
+    on_background: Callable[[Job], None] | None = None,
 ) -> str:
     """Start `command` as a detached job and return its PID, output log, and status file.
 
@@ -240,27 +249,34 @@ async def run_persistent_command(
                 await _wait_on_clock(job, output, timeout, time_left)
             await output.drain()
         await output.finish()
-
-        # Handles last: `ShellToolset.call_tool` keeps the tail of an over-long
-        # result, and the PID and paths are what the model must not lose.
-        result = ''
-        if mode == 'foreground':
-            result = await _output_tail(job, secrets)
-            if result and not result.endswith('\n'):
-                result += '\n'
-        result += (
-            f'{_handles_start(job.pid)}supervisor; use `{job.stop_command}` to stop the whole process tree)\n'
-            f'Output: {job.output_path}\nStatus: {job.status_path}'
-        )
-        if (status := await job.status_text()) is not None:
-            result += f'\n{status}'
+        result, status = await _format_result(job, mode=mode, secrets=secrets)
     except BaseException as error:
         # A cancelled or failed call cannot hand back its handles, so it stops the job it started, unless the engine
         # gave up on this attempt to run it again: the next attempt names the same job and attaches to it.
         if not unit_abandoned(ctx):
             await _stop_failed_call(job, error)
         raise
+    if on_background is not None and (mode == 'background' or parse_status_exit_code(status) is None):
+        on_background(job)
     return result
+
+
+async def _format_result(job: Job, *, mode: CommandMode, secrets: Sequence[bytes]) -> tuple[str, str | None]:
+    """Build the `shell` tool's reply (output tail, handles, and status JSON) and return `(reply, status_text)`."""
+    # Handles last: `ShellToolset.call_tool` keeps the tail of an over-long
+    # result, and the PID and paths are what the model must not lose.
+    result = ''
+    if mode == 'foreground':
+        result = await _output_tail(job, secrets)
+        if result and not result.endswith('\n'):
+            result += '\n'
+    result += (
+        f'{_handles_start(job.pid)}supervisor; use `{job.stop_command}` to stop the whole process tree)\n'
+        f'Output: {job.output_path}\nStatus: {job.status_path}'
+    )
+    if (status := await job.status_text()) is not None:
+        result += f'\n{status}'
+    return result, status
 
 
 async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: float) -> None:
