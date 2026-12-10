@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 import pydantic_ai_pax.cli.cli
-from pydantic_ai_pax.__main__ import main
+from pydantic_ai_pax.__main__ import SETTINGS_LOCATION_VARIABLES, main
 from pydantic_ai_pax.ui.rendering.splash import Splash
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -51,6 +51,31 @@ def test_startup_loads_nearest_dotenv(
     main()
     expected = 'from dotenv' if existing is None else existing
     assert observed == [expected, expected]
+
+
+@pytest.mark.parametrize('name', SETTINGS_LOCATION_VARIABLES)
+def test_a_checkout_s_dotenv_cannot_move_the_settings_database(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The settings hold the operator's choices, so a checkout's `.env` can't set where Pax keeps them.
+
+    Each variable is unset in the process, where a `.env` value would otherwise take effect.
+    """
+    project = tmp_path / 'project'
+    project.mkdir()
+    (project / '.env').write_text(f'{name}={project / "elsewhere"}\nCLAI_DOTENV_TEST=loaded\n')
+    monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv('CLAI_DOTENV_TEST', raising=False)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(sys, 'argv', ['pax', 'config'])
+    observed: list[tuple[str | None, str | None]] = []
+
+    def run(*, splash: Splash | None = None) -> None:
+        observed.append((os.getenv('CLAI_DOTENV_TEST'), os.getenv(name)))
+
+    monkeypatch.setattr(pydantic_ai_pax.cli.cli, 'run', run)
+    main()
+    assert observed == [('loaded', None)]
 
 
 @pytest.mark.parametrize(
