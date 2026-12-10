@@ -2579,7 +2579,7 @@ def test_approval_decision_not_recorded_when_span_is_not_recording():
 
 def test_supplied_denials_skipped_without_run_context():
     """A batch's supplied denials are recorded on the run context's tracer; without one, there is nothing to record on."""
-    from pydantic_ai._tool_execution import _record_supplied_denials  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai._tool_execution import _record_supplied_denials
 
     tool_manager = ToolManager(toolset=FunctionToolset())
     assert tool_manager.ctx is None
