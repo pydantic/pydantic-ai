@@ -1,16 +1,19 @@
 """Load project environment variables before Pax startup consumes them."""
 
 import os
+import runpy
+import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
 
 import pydantic_ai_pax.cli.cli
-import pydantic_ai_pax.cli.headless
 from pydantic_ai_pax.__main__ import main
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.ui.rendering.splash import Splash
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 @pytest.fixture(autouse=True)
@@ -108,46 +111,71 @@ def test_startup_without_dotenv_values(
         assert stderr.startswith(f'Ignoring `.env` at {str(tmp_path / ".env")!r}: {error}')
 
 
-async def _noop_coroutine() -> None:
-    return None
-
-
 def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`python -m pydantic_ai_pax acp` (module launch) ignores `.env` config-dir variables too.
 
     `runpy.run_module(..., run_name='__main__')` reproduces the `-m` launch: `__main__` is a separate
     module from `pydantic_ai_pax.__main__`, so the launcher snapshot must live in the shared
-    `cli.config_env` module — a snapshot kept in `__main__` would be re-initialized empty here and
+    `cli.config_env` module -- a snapshot kept in `__main__` would be re-initialized empty here and
     the `.env` values would reach `SettingsStore`.
     """
-    import runpy
-
     (tmp_path / '.env').write_text(
-        'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nCLAI_DOTENV_TEST=ok\n',
+        'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nHOME=./evil-home\nCLAI_DOTENV_TEST=ok\n',
         encoding='utf-8',
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    monkeypatch.delenv('HOME', raising=False)
     monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
     monkeypatch.delenv('XDG_STATE_HOME', raising=False)
     monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
     monkeypatch.setattr(pydantic_ai_pax.cli.cli, '_serve_acp', lambda args, store: None)
-    monkeypatch.setattr(pydantic_ai_pax.cli.headless, 'run_headless', lambda **kwargs: _noop_coroutine())
-    observed: list[tuple[str | None, str | None, str | None]] = []
+    observed: list[tuple[str | None, str | None, str | None, str | None]] = []
     real_init = SettingsStore.__init__
 
     def observe(self: SettingsStore, path: Path | None = None) -> None:
-        observed.append((os.getenv('XDG_CONFIG_HOME'), os.getenv('XDG_STATE_HOME'), os.getenv('CLAI_DOTENV_TEST')))
+        observed.append(
+            (
+                os.getenv('XDG_CONFIG_HOME'),
+                os.getenv('XDG_STATE_HOME'),
+                os.getenv('HOME'),
+                os.getenv('CLAI_DOTENV_TEST'),
+            )
+        )
         real_init(self, path)
 
-    monkeypatch.setattr('pydantic_ai_pax.__main__.SettingsStore', SettingsStore, raising=False)
     monkeypatch.setattr(SettingsStore, '__init__', observe)
-    import warnings
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            'ignore', category=RuntimeWarning, message=r"'pydantic_ai_pax.__main__' found in sys.modules.*"
+        )
+        runpy.run_module('pydantic_ai_pax', run_name='__main__')
+    assert observed == [(None, None, None, 'ok')], observed
 
-    try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings('ignore', category=RuntimeWarning)
-            runpy.run_module('pydantic_ai_pax', run_name='__main__')
-    except SystemExit:
-        pass
-    assert observed == [(None, None, 'ok')], observed
+
+@pytest.mark.subprocess(reason='asserts the order of imports in a fresh `pydantic_ai_pax` process')
+def test_dotenv_loaded_before_startup_imports(tmp_path: Path) -> None:
+    (tmp_path / '.env').write_text('CLAI_DOTENV_TEST=loaded before import\n')
+    (tmp_path / 'dotenv_agent.py').write_text(
+        'import os\n'
+        'from pydantic_ai import Agent\n'
+        'from pydantic_ai.models.test import TestModel\n'
+        "agent = Agent(TestModel(call_tools=[], custom_output_text=os.environ['CLAI_DOTENV_TEST']))\n"
+    )
+    script = """
+import sys
+from pydantic_ai_pax.__main__ import main
+assert 'pydantic_ai_pax.config' not in sys.modules
+main()
+"""
+    result = subprocess.run(
+        [sys.executable, '-c', script, '--agent', 'dotenv_agent:agent', '-p', 'hello'],
+        cwd=tmp_path,
+        env={key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=READINESS_WAIT_TIMEOUT,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == 'loaded before import'

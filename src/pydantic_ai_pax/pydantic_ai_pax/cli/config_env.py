@@ -9,7 +9,7 @@ CONFIG_DIR_ENV_VARS = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE
 """Directory variables a checkout `.env` may not set for `pax acp`, whose plugin folder follows them."""
 
 LAUNCHER_ENV_VARS: dict[str, str | None] | None = None
-"""Launcher values of `CONFIG_DIR_ENV_VARS`, taken before `.env` loads; restored for `pax acp` in `cli.run`."""
+"""Launcher values of `CONFIG_DIR_ENV_VARS`, taken before `.env` loads; restored for `pax acp` in `cli._launch`."""
 
 
 def take_launcher_env_vars() -> dict[str, str | None]:
