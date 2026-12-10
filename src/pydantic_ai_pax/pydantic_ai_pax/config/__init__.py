@@ -562,7 +562,16 @@ STRING_SETTINGS = frozenset(
 """Keys whose typed value is taken as text rather than parsed as JSON."""
 
 NULLABLE_STRING_SETTINGS = frozenset({'sessions.naming_model', 'run.decision_model'})
-"""Keys whose typed value is taken as text, except `null`, which resets them."""
+"""Keys whose typed value is taken as text, except `null`, which resets them, and a JSON string."""
+
+
+def parse_setting_text(key: str, raw: str) -> JsonValue:
+    """The value that text typed for `key` stands for, before it is checked against `Settings`."""
+    json_form = raw.strip() == 'null' or raw.lstrip().startswith('"')
+    if key in STRING_SETTINGS or (key in NULLABLE_STRING_SETTINGS and not json_form):
+        return raw
+    adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+    return adapter.validate_json(raw)
 
 
 _BINDING_ACTIONS: tuple[InputAction, ...] = ('send', 'steer', 'newline', 'question', 'queue')
