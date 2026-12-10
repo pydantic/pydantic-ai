@@ -840,7 +840,7 @@ def latest_workspace_ref(messages: Sequence[ModelMessage]) -> WorkspaceRef | Non
 
 
 def _stale_local_workspace(messages: Sequence[ModelMessage], roots: set[str]) -> bool:
-    """Whether the history's latest response names a local directory other than each of `roots`.
+    """Whether the history's latest response names a local directory that isn't one of `roots`.
 
     `LocalWorkspace` declines such a reference, so continuing from it would leave the run without a
     workspace. A sandbox plugin's reference is not stale here: it continues in that sandbox.
@@ -1792,9 +1792,10 @@ class Session(Generic[DepsT, OutputT]):
                 )
             )
         workspace: Literal['new'] | None = None
+        roots: set[str] = set()
         if await self._add_local_workspace(capabilities):
             roots = {self.workspace}
-        else:
+        elif self.agent_folder is not None:
             roots = local_workspace_roots(self.configured_capabilities)
         if roots and _stale_local_workspace(previous, roots):
             # A conversation resumed from another directory: work in this session's.

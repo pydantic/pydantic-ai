@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import pytest
 
@@ -227,20 +227,20 @@ async def test_an_agent_from_pax_agent_continues_in_its_own_root(
     root.mkdir()
     launch.mkdir()
     monkeypatch.chdir(launch)
-    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[LocalWorkspace(root)])
+    refs: list[WorkspaceRef | None] = []
+
+    class RecordingWorkspace(LocalWorkspace[None]):
+        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+            refs.append(ref)
+            return super().get_workspace(ctx, ref=ref)
+
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[RecordingWorkspace(root)])
     ran_there = ModelResponse(
         parts=[TextPart('ok')], workspace_ref=WorkspaceRef(provider='local', id=str(root.resolve()))
     )
     session = Session(agent, deps=None, message_history=[ModelRequest.user_text_prompt('hi'), ran_there])
     session.agent_folder = launch.resolve()
-    workspaces: list[object] = []
-    run = agent.run
-
-    async def recording_run(*args: Any, **kwargs: Any) -> Any:
-        workspaces.append(kwargs['workspace'])
-        return await run(*args, **kwargs)
-
-    monkeypatch.setattr(agent, 'run', recording_run)
     result = await session.prompt('again')
-    assert workspaces == [None]
+    # Continuing hands the workspace the history's reference; `workspace='new'` would hand it none.
+    assert refs and set(refs) == {ran_there.workspace_ref}
     assert result.response.workspace_ref == ran_there.workspace_ref
