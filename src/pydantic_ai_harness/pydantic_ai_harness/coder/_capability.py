@@ -8,7 +8,9 @@ from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, get_args
 
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ValidatedToolArgs
+import anyio.lowlevel
+
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ValidatedToolArgs, WrapperCapability
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
@@ -28,6 +30,8 @@ from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
+from pydantic_ai_harness.skills import Skills
+from pydantic_ai_harness.skills._capability import has_other_for_run_skills
 from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
 from pydantic_ai_harness.sub_agents._tasks import ASK_PARENT_TOOL_NAME
 from pydantic_ai_harness.sub_agents._toolset import CONTROL_TOOL_NAMES, CREATE_AGENT_TOOL_NAME, delegation_depth
@@ -213,6 +217,88 @@ def _file_system(*, unrestricted: bool, max_image_side: int | None) -> FileSyste
     return file_system
 
 
+SKILL_FOLDERS: tuple[str, ...] = ('.agents/skills', '.claude/skills')
+"""The project folders `Coder` loads Agent Skills from, relative to the workspace's working directory.
+
+The first skill with a name wins, so `.agents` precedes `.claude`.
+"""
+
+
+@dataclass
+class _SkillsInWorkspace(WrapperCapability[AgentDepsT]):
+    """`Skills` that wait for the run to have a workspace, so a run without one fails naming `Coder`.
+
+    `Skills` reads its catalog in `for_run`, before `RequireWorkspace` fails the run in `before_run`,
+    so without this the error would name `Skills`, a capability the user never bound.
+
+    `yield_to_bound` is set on the bundled default: when the run binds another `Skills`, which offers the
+    same skills under the same ids, the default offers nothing, so an agent that already binds its own
+    `Skills` next to `Coder` keeps working.
+    """
+
+    _: KW_ONLY
+    yield_to_bound: bool = False
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        if not ctx.workspace.attached or (self.yield_to_bound and await self._run_binds_other_skills(ctx)):
+            return CombinedCapability([])
+        return await super().for_run(ctx)
+
+    async def _run_binds_other_skills(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether the run binds a `Skills` that isn't one of the `Skills` this wraps."""
+        own: list[AbstractCapability[AgentDepsT]] = []
+        self.wrapped.apply(own.append)
+        own_ids = frozenset(id(capability) for capability in own)
+        # Inspect wrappers' wrapped trees too: `apply` on a wrapper visits the wrapper first and
+        # skips its `wrapped` subtree when the wrapper registers itself, so a `Skills` inside a
+        # `PrefixTools` is not yielded and would be missed here.
+        wrapped_trees: list[AbstractCapability[AgentDepsT]] = []
+        _collect_wrapped(self.wrapped, wrapped_trees)
+        own_ids |= frozenset(id(capability) for capability in wrapped_trees)
+        if ctx.root_capability is not None:
+            bound: list[AbstractCapability[AgentDepsT]] = []
+            ctx.root_capability.apply(bound.append)
+            _collect_wrapped(ctx.root_capability, bound)
+            return any(isinstance(capability, Skills) and id(capability) not in own_ids for capability in bound)
+        # Core leaves `ctx.root_capability` unset when no static workspace was selected before `for_run`
+        # (e.g. a capability function supplied it). Yield so sibling `Skills.for_run` tasks in the same
+        # gather register before deciding whether to step aside.
+        await anyio.lowlevel.checkpoint()
+        return has_other_for_run_skills(ctx, own_ids)
+
+
+def _collect_wrapped(
+    capability: AbstractCapability[AgentDepsT], collected: list[AbstractCapability[AgentDepsT]]
+) -> None:
+    """Add, once each, the capabilities an `apply` walk skips because their wrapper registers itself.
+
+    A wrapper visits itself, then its `wrapped` subtree only when that subtree registers more than
+    itself; a wrapper over a single capability therefore hides it. Walk each skipped subtree once,
+    deduplicating by identity across the whole collection, so wrappers nested over a group stay linear
+    instead of revisiting descendants `apply` already yielded.
+    """
+    seen = {id(node) for node in collected}
+    queue: list[AbstractCapability[AgentDepsT]] = [capability]
+    while queue:
+        visited: list[AbstractCapability[AgentDepsT]] = []
+        queue.pop().apply(visited.append)
+        for node in visited:
+            if id(node) not in seen:
+                seen.add(id(node))
+                collected.append(node)
+            wrapped = getattr(node, 'wrapped', None)
+            if wrapped is not None:
+                queue.append(wrapped)
+
+
+_MAX_BUNDLED_SKILL_BYTES = 1024 * 1024
+"""Maximum size in bytes of an auto-discovered `SKILL.md` read by `Coder`'s bundled `Skills`."""
+
+
+def _workspace_skills() -> Skills[AgentDepsT]:
+    return Skills[AgentDepsT]._bundled(SKILL_FOLDERS, max_skill_bytes=_MAX_BUNDLED_SKILL_BYTES)  # pyright: ignore[reportPrivateUsage]
+
+
 _CapabilityT = TypeVar('_CapabilityT', bound=AbstractCapability[Any])
 
 
@@ -275,6 +361,16 @@ class Coder(CombinedCapability[AgentDepsT]):
             own, so the instruction files are not loaded twice. Pass a
             `RepoContext` to use it in place of the bundled
             `RepoContext(walk_up='repo_root')`; e.g. `RepoContext()` loads only the working directory's instruction files.
+        skills: Include `Skills` over the workspace's project folders, `.agents/skills` then `.claude/skills`
+            in its working directory, so the agent offers the Agent Skills the project ships. A missing
+            folder is skipped, and when two folders define the same skill name the earlier one wins.
+            Each skill's authority comes from its `SKILL.md` in the workspace: a skill below `'operator'`
+            is offered as data through `list_skills` and `load_skill`, not in the catalog the model reads
+            as the operator's instructions. Personal folders such as `~/.agents/skills` are not read; pass
+            a `Skills` naming them to use it in place of the bundled one, or `False` to leave skills out.
+            With `True`, the bundled `Skills` steps aside when the run binds another `Skills`, such as one
+            next to `Coder`, since both would offer the same skills under the same ids; a `Skills` passed here
+            is always used.
         sub_agents: Add `delegate_task`, which hands a self-contained sub-task to a
             fresh run of the same agent `Coder` is bound to, including capabilities
             bound next to `Coder`. This requires binding `Coder` with
@@ -323,6 +419,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         autonomy: Autonomy = 'high',
         unrestricted_filesystem: bool = False,
         repo_context: bool | RepoContext[AgentDepsT] = True,
+        skills: bool | Skills[AgentDepsT] = True,
         sub_agents: bool | SubAgents[AgentDepsT] = True,
         agent_folders: str | Sequence[str | Path] | None = None,
         task_control: TaskControl | None = None,
@@ -379,6 +476,10 @@ class Coder(CombinedCapability[AgentDepsT]):
         ]
         if bundled_repo_context is not None:
             capabilities.append(bundled_repo_context)
+        capabilities += [
+            _SkillsInWorkspace[AgentDepsT](CombinedCapability([skill]), yield_to_bound=isinstance(skills, bool))
+            for skill in _bundled(skills, _workspace_skills)
+        ]
         tool_names = {*FILE_TOOL_NAMES, 'shell'}
         if delegation is not None:
             capabilities.append(delegation)

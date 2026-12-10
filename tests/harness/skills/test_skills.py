@@ -1038,6 +1038,28 @@ class TestSkillValidation:
             warnings.simplefilter('error')
             await _run(Skills('skills'), tmp_path)
 
+    async def test_plain_skills_loads_a_skill_file_over_one_mib(self, tmp_path: Path) -> None:
+        # The 1 MiB discovery cap applies only to `Coder`'s bundled auto-discovery, leaving explicit `Skills` uncapped.
+        huge_dir = tmp_path / 'skills' / 'huge'
+        huge_dir.mkdir(parents=True)
+        (huge_dir / 'SKILL.md').write_text(
+            '---\ndescription: Large skill.\n---\n\n' + 'x' * (1024 * 1024) + '\n', encoding='utf-8'
+        )
+
+        catalog = await Skills('skills').load(LocalWorkspaceBackend(tmp_path))
+
+        assert [skill.name for skill in catalog.skills] == ['huge']
+        assert catalog.skipped == ()
+
+    async def test_many_blank_lines_after_frontmatter_trim_cleanly(self, tmp_path: Path) -> None:
+        body = '\n' * 100_000 + 'Actual body.' + '\n' * 1_000
+        _write_skill(tmp_path / 'skills', 'spaced', description='Spaced.', body=body)
+
+        catalog = await Skills('skills').load(LocalWorkspaceBackend(tmp_path))
+
+        assert len(catalog.skills) == 1
+        assert catalog.skills[0].body == 'Actual body.'
+
 
 class TestSkillLibraryLayering:
     """Conventional libraries layered the way coding agents use them: project over personal, `.agents` over `.claude`."""

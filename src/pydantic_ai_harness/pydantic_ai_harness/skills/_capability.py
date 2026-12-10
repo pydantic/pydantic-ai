@@ -6,8 +6,8 @@ import warnings
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Annotated, Any, get_args, overload
-from weakref import WeakValueDictionary
+from typing import Annotated, Any, Self, get_args, overload
+from weakref import WeakValueDictionary, finalize
 
 from pydantic import Field
 
@@ -55,6 +55,36 @@ _UNTRUSTED_SKILLS_NOTE = (
 )
 
 
+_ACTIVE_FOR_RUN_SKILLS: dict[tuple[int, str | int], set[int]] = {}
+"""Per-run `Skills` instances that entered `for_run` without `ctx.root_capability`, cleaned up with `ctx.usage`.
+
+Lets `Coder`'s bundled `Skills` detect another `Skills` on the same run when core leaves `ctx.root_capability`
+unset during `for_run`, such as when a capability function supplies the workspace.
+"""
+
+
+def _for_run_skill_key(ctx: RunContext[Any]) -> tuple[int, str | int]:
+    return (id(ctx.usage), ctx.run_id if ctx.run_id is not None else id(ctx))
+
+
+def _record_for_run_skill(ctx: RunContext[Any], skill: Skills[Any]) -> None:
+    if ctx.root_capability is not None:
+        return
+    key = _for_run_skill_key(ctx)
+    seen = _ACTIVE_FOR_RUN_SKILLS.get(key)
+    if seen is None:
+        seen = set[int]()
+        _ACTIVE_FOR_RUN_SKILLS[key] = seen
+        finalize(ctx.usage, _ACTIVE_FOR_RUN_SKILLS.pop, key, None)
+    seen.add(id(skill))
+
+
+def has_other_for_run_skills(ctx: RunContext[Any], own_ids: frozenset[int]) -> bool:
+    """Whether another `Skills` (not in `own_ids`) has entered `for_run` for this run."""
+    seen = _ACTIVE_FOR_RUN_SKILLS.get(_for_run_skill_key(ctx))
+    return bool(seen and not seen.issubset(own_ids))
+
+
 @dataclass(frozen=True)
 class _SkillSource:
     """One `Skills(...)` configuration: libraries, the selection applied to them, and where they live."""
@@ -69,6 +99,8 @@ class _SkillSource:
     """The `workspace=` the libraries are read from, or `None` for the run's workspace."""
     scanner: ArtifactScanner | None
     read_files: bool
+    confine_to_working_dir: bool = False
+    max_skill_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +160,11 @@ class Skills(AbstractCapability[AgentDepsT]):
     from `load_skill` do.
 
     Two `Skills` on one agent combine, so every library either names stays reachable.
+
+    Constructed directly, `Skills` reads every directory it names, with no confinement to the working directory
+    and no limit on a `SKILL.md`'s size. Those limits apply only to `Coder`'s bundled default discovery, which
+    confines libraries inside the working directory and skips a `SKILL.md` the workspace reports as over
+    1 MiB (a backend that reports no size is read uncapped).
     """
 
     directories: tuple[str | Path, ...]
@@ -295,6 +332,20 @@ class Skills(AbstractCapability[AgentDepsT]):
         self._runs = WeakValueDictionary()
 
     @classmethod
+    def _bundled(
+        cls,
+        directories: str | Path | Sequence[str | Path],
+        *,
+        max_skill_bytes: int | None = None,
+    ) -> Self:
+        """Build a bundled-discovery `Skills`: missing folders skipped, first duplicate kept, confined to `working_dir`."""
+        skills = cls(directories, missing_directories='skip', duplicate_names='keep_first')
+        sources = tuple(
+            replace(source, confine_to_working_dir=True, max_skill_bytes=max_skill_bytes) for source in skills._sources
+        )
+        return replace_no_init(skills, _sources=sources)
+
+    @classmethod
     def from_spec(
         cls,
         directories: str | Sequence[str],
@@ -454,6 +505,7 @@ class Skills(AbstractCapability[AgentDepsT]):
         `SKILL.md` or library path, an overlong description, or unsupported frontmatter. Raises `UserError` when a
         configuration without `workspace=` meets a run without a workspace.
         """
+        _record_for_run_skill(ctx, self)
         if any(source.workspace is None for source in self._sources):
             require_workspace(ctx.workspace, 'Skills', ctx.messages)
         entries, skipped = await self._read(ctx.workspace)
@@ -577,6 +629,8 @@ class Skills(AbstractCapability[AgentDepsT]):
                 duplicate_names=source.duplicate_names,
                 # A name read again need not be in every library.
                 unknown_names=source.unknown_names if only is None else 'skip',
+                confine_to_working_dir=source.confine_to_working_dir,
+                max_skill_bytes=source.max_skill_bytes,
             )
             messages.extend(skipped)
             for skill in skills:
