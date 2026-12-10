@@ -386,7 +386,7 @@ class TestDetectLoops:
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
-        agent = _agent([[_call()]] * 3, DetectLoops())
+        agent = _agent([[_call()]] * 3, DetectLoops(id='loops'))
         agent.instrument = InstrumentationSettings(tracer_provider=provider)
 
         await agent.run('Read it')
@@ -399,6 +399,8 @@ class TestDetectLoops:
                 'pydantic_ai.detect_loops.count': 3,
                 'pydantic_ai.detect_loops.window': 3,
                 'pydantic_ai.detect_loops.tool_names': ('read_file',),
+                'pydantic_ai.capability.id': 'loops',
+                'pydantic_ai.capability.namespace': 'detect_loops',
                 'pydantic_ai.detect_loops.fingerprints': ('cad0390702834b89',),
             }
         )
@@ -449,7 +451,7 @@ class TestDetectLoops:
     ):
         """The model made the name up, so it is model output, not one of the run's tool names."""
         tracing, exporter = instrumented(include_content)
-        agent = _agent([[_call('made_up_tool')]] * 3, DetectLoops(), extra_capabilities=[tracing])
+        agent = _agent([[_call('made_up_tool')]] * 3, DetectLoops(id='loops'), extra_capabilities=[tracing])
 
         await agent.run('Read it')
 
@@ -462,6 +464,8 @@ class TestDetectLoops:
                     'pydantic_ai.detect_loops.count': 3,
                     'pydantic_ai.detect_loops.window': 3,
                     'pydantic_ai.detect_loops.tool_names': (),
+                    'pydantic_ai.capability.id': 'loops',
+                    'pydantic_ai.capability.namespace': 'detect_loops',
                 }
             )
             if not include_content
@@ -472,6 +476,8 @@ class TestDetectLoops:
                     'pydantic_ai.detect_loops.count': 3,
                     'pydantic_ai.detect_loops.window': 3,
                     'pydantic_ai.detect_loops.tool_names': ('made_up_tool',),
+                    'pydantic_ai.capability.id': 'loops',
+                    'pydantic_ai.capability.namespace': 'detect_loops',
                     'pydantic_ai.detect_loops.fingerprints': ('abc1c4bb4fcb40a0',),
                 }
             )
