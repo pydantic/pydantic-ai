@@ -91,6 +91,10 @@ _RULE_FILE_KINDS: dict[RuleFileKind, str] = {
 _RULE_FILE_KEY = 'pax_rule_file'
 _PREVIEW_LIMIT = 100_000
 """Characters of file and arguments past which a rule-file question shows the path instead of a diff."""
+_COMMAND_LIMIT = 65536
+"""Characters of a held command past which its question doesn't look for rule files, as `Permissions` doesn't."""
+_LISTED_LIMIT = 10
+"""Rule files a command's question names at most."""
 PROTECTED = "This may change Pax's own settings, which only you can approve."
 """The reason a call `Permissions` holds for `protected_paths` or `PROTECTED_COMMANDS` gives in its question."""
 
@@ -271,9 +275,13 @@ class RuleFilePermissions(Permissions[AgentDepsT]):
 async def _note(ctx: RunContext[Any], request: PermissionRequest, globs: Sequence[str]) -> _RuleFileNote | None:
     """What the question about a held call shows, when it changes a rule file; the diff only when small enough."""
     if request.action == 'command':
-        words = _words(request.subject, posix=ctx.workspace.platform != 'windows')
+        if len(request.subject) > _COMMAND_LIMIT:
+            return None
+        words = dict.fromkeys(_words(request.subject, posix=ctx.workspace.platform != 'windows'))
         matched: list[tuple[str, RuleFileKind]] = [(word, kind) for word in words if (kind := _kind(word, globs))]
-        return _RuleFileNote(kind=matched[0][1], paths=[word for word, _ in matched]) if matched else None
+        return (
+            _RuleFileNote(kind=matched[0][1], paths=[word for word, _ in matched[:_LISTED_LIMIT]]) if matched else None
+        )
     path = request.subject
     real, current = await _current(ctx, path)
     kind = _kind(path, globs) or (_kind(real, globs) if real else None)

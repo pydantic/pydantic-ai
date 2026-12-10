@@ -778,10 +778,11 @@ async def test_a_rule_file_question_shows_the_path_when_the_file_is_large_or_unr
 ) -> None:
     (tmp_path / 'AGENTS.md').write_text('x' * 100_000)
     (tmp_path / 'CLAUDE.md').write_bytes(b'\xff')
-    person = await run(tmp_path, write('AGENTS.md'), write('CLAUDE.md'))
-    for asked in person.asked:
+    large, unreadable = (await run(tmp_path, write('AGENTS.md'), write('CLAUDE.md'))).asked
+    for asked, path in ((large, 'AGENTS.md'), (unreadable, 'CLAUDE.md')):
+        assert asked.subject == path
         assert proposed_diff(asked) is None
-        assert approval_question(asked).questions[0].question.endswith(f'\n```\n{asked.subject}\n```')
+        assert approval_question(asked).questions[0].question.endswith(f'\n```\n{path}\n```')
 
 
 async def test_a_write_through_a_link_to_a_rule_file_asks_as_one(tmp_path: Path, config_home: Path) -> None:
@@ -817,6 +818,19 @@ async def test_auto_asks_before_a_command_that_changes_a_rule_file(
     assert question.header == RULE_FILE_HEADER
     assert question.question.startswith(f'The agent wants to change {paths}, which ')
     assert question.question.endswith(f'\n```\n{command}\n```')
+    assert RAN == []
+
+
+async def test_a_command_question_names_each_rule_file_once_and_at_most_ten(tmp_path: Path, config_home: Path) -> None:
+    files = ' '.join(f'd{i}/AGENTS.md' for i in range(12))
+    [asked] = (await run(tmp_path, ('run_command', {'command': f'rm AGENTS.md AGENTS.md {files}'}))).asked
+    listed = ', '.join(f'`{path}`' for path in ['AGENTS.md', *(f'd{i}/AGENTS.md' for i in range(9))])
+    assert approval_question(asked).questions[0].question.startswith(f'The agent wants to change {listed}, which ')
+
+
+async def test_a_command_too_long_to_check_asks_without_naming_rule_files(tmp_path: Path, config_home: Path) -> None:
+    [asked] = (await run(tmp_path, ('run_command', {'command': 'rm AGENTS.md ' + 'x' * 65536}))).asked
+    assert approval_question(asked).questions[0].header != RULE_FILE_HEADER
     assert RAN == []
 
 
