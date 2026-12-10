@@ -819,7 +819,7 @@ def web_fetch_tool(
 ) -> Tool[Any]:
     """Creates a web fetch tool that fetches URLs and converts content to markdown.
 
-    This tool uses SSRF protection via `pydantic_ai._ssrf.safe_download`.
+    This tool uses SSRF protection via [`safe_download`][pydantic_ai.models.safe_download].
 
     By default, sends `Accept: text/markdown` to request markdown directly from
     servers that support it (e.g. Cloudflare, Vercel, Mintlify). This reduces

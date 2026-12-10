@@ -115,12 +115,13 @@ async def test_foreground_wait_ends_before_the_activity_times_out(tmp_path: Path
     short = timedelta(seconds=0.5)
     env = _activity(timedelta(minutes=5), schedule_to_close=short) if schedule_to_close else _activity(short)
     started = anyio.current_time()
-    output = await env.run(toolset.shell, _ctx(LocalWorkspaceBackend(tmp_path)), 'sleep 60', timeout=20)
+    returned = await env.run(toolset.shell, _ctx(LocalWorkspaceBackend(tmp_path)), 'sleep 60', timeout=20)
     elapsed = anyio.current_time() - started
-    os.killpg(_pid(output), signal.SIGKILL)
+    assert isinstance(returned.return_value, str)
+    os.killpg(_pid(returned.return_value), signal.SIGKILL)
     # Well under the 20 s counted wait, with room for a loaded runner.
     assert elapsed < 10
-    assert '"exit_code": null' in output
+    assert '"exit_code": null' in returned.return_value
 
 
 @pytest.mark.parametrize('timeout', [timedelta(minutes=5), None], ids=['long', 'none'])
@@ -130,8 +131,9 @@ async def test_foreground_wait_keeps_the_callers_timeout_in_a_long_activity(
     # The command outlives the first polls, so a wait the activity cut short would return it still running.
     toolset = _toolset()
     env = _activity(timeout)
-    output = await env.run(toolset.shell, _ctx(LocalWorkspaceBackend(tmp_path)), 'sleep 0.5; echo done', timeout=20)
-    assert 'done' in output and '"exit_code": 0' in output
+    returned = await env.run(toolset.shell, _ctx(LocalWorkspaceBackend(tmp_path)), 'sleep 0.5; echo done', timeout=20)
+    assert isinstance(returned.return_value, str)
+    assert 'done' in returned.return_value and '"exit_code": 0' in returned.return_value
 
 
 async def _cancel_while_waiting(
@@ -178,9 +180,10 @@ async def test_an_abandoned_attempt_leaves_the_command_for_the_retry(
     os.kill(pid, 0)
 
     (tmp_path / 'release').touch()
-    output = await _activity(timedelta(minutes=5)).run(toolset.shell, _ctx(backend), command, timeout=200)
-    assert _pid(output) == pid
-    assert 'finished' in output and '"exit_code": 0' in output
+    returned = await _activity(timedelta(minutes=5)).run(toolset.shell, _ctx(backend), command, timeout=200)
+    assert isinstance(returned.return_value, str)
+    assert _pid(returned.return_value) == pid
+    assert 'finished' in returned.return_value and '"exit_code": 0' in returned.return_value
     assert (tmp_path / 'launches.txt').read_text() == 'launch\n'
 
 

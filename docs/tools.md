@@ -521,6 +521,32 @@ mapping built where you build it and emits exactly this `anyOf`-of-`const`s sche
 
     This visibility helps you understand why an agent made specific decisions and identify issues in tool implementations.
 
+## Limiting Concurrent Tool Calls
+
+When a model returns several tool calls in one response, Pydantic AI runs them concurrently by
+default. Set `max_tool_concurrency` on [`Agent`][pydantic_ai.Agent] to bound the number that execute
+at once within each agent run or [realtime session](realtime/overview.md):
+
+```python
+from pydantic_ai import Agent
+
+agent = Agent('openai:gpt-5', max_tool_concurrency=8)
+```
+
+The limit applies across function and output tools, including tools routed through a
+[durable execution](durable_execution/overview.md) integration. An integer or
+[`ConcurrencyLimit`][pydantic_ai.ConcurrencyLimit] creates an independent limiter for every run;
+pass an [`AbstractConcurrencyLimiter`][pydantic_ai.AbstractConcurrencyLimiter] to deliberately
+share a limit across runs or agents. A tool that calls other tools, such as [code mode](harness/code-mode.md)'s `run_code`, holds
+one slot for all of the calls it makes. A call that [background tools](harness/background-tools.md) moves into the
+background gives its slot back once it has started, so its body runs outside the limit. Don't share one limiter between an agent and an agent it runs from inside a
+tool: with every slot held by delegating calls, the inner run's tool calls wait for a slot that never frees up.
+
+[`Agent.parallel_tool_call_execution_mode()`][pydantic_ai.agent.AbstractAgent.parallel_tool_call_execution_mode]
+controls ordering separately. The numeric bound applies to both `'parallel'` and
+`'parallel_ordered_events'`. The `'sequential'` mode and a tool configured with `sequential=True`
+remain stricter: those tools execute one at a time, regardless of a higher numeric limit.
+
 ## Behavior Annotations {#behavior-annotations}
 
 You can declare how a tool behaves using [`ToolAnnotations`][pydantic_ai.tools.ToolAnnotations],
@@ -551,9 +577,11 @@ The same `annotations` argument is available on [`Tool`][pydantic_ai.tools.Tool]
 
 Annotations are facts you state about a tool, and they're never sent to the model. A capability may act on an
 annotation you set, since you set it on purpose. One you leave unset (`None`) means nothing and never changes
-anything. A capability that acts on an annotation says so in its docs: Pydantic AI Harness's
-[`BackgroundTools`](harness/background-tools.md#long-running-tools) runs a `long_running` tool in the background by
-default, and [Code Mode](harness/code-mode.md) keeps a `model_facing` tool out of `run_code`. How a tool runs is also set by separate fields on the tool:
+anything. In Pydantic AI itself, [realtime sessions](realtime/tools.md#long-running-tools) act on `long_running=True`,
+and nothing acts on the other annotations yet. A capability that acts on an annotation says so in its docs: Pydantic AI
+Harness's [`BackgroundTools`](harness/background-tools.md#long-running-tools) runs a `long_running` tool in the
+background by default, and [Code Mode](harness/code-mode.md) keeps a `model_facing` tool out of `run_code`. How a tool
+runs is also set by separate fields on the tool:
 
 - `durable` decides whether a [durable execution](durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs the tool in a durable unit. Annotations don't change it: a `long_running` or `read_only` tool keeps the engine's default placement unless you set `durable` yourself.
 - `sequential` makes the tool a [barrier](tools-advanced.md#parallel-tool-calls-concurrency) that runs alone.
