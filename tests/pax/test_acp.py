@@ -23,6 +23,7 @@ from inline_snapshot import snapshot
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness.experimental.acp import ACPRouter
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, open_acp_agent, open_acp_router
 from pydantic_ai_pax.config import PluginSettings
@@ -834,16 +835,21 @@ async def test_open_acp_router_serves_v2_session_config_and_closes_adapters_on_e
     assert seen_instructions and 'Trusted v2 router rule.' in seen_instructions[0]
     assert closed_count == 1
 
-    # Also verify `aclose()` still runs under a cancelled outer scope when exiting `open_acp_router`.
+    # Also verify `open_acp_router`'s own `finally: await router.aclose()` completes under a cancelled
+    # outer scope even when `router.run()` was never called.
+    router_aclose_completed = False
+    orig_router_aclose = ACPRouter.aclose
+
+    async def track_router_aclose(self: ACPRouter) -> None:
+        nonlocal router_aclose_completed
+        await orig_router_aclose(self)
+        router_aclose_completed = True
+
+    monkeypatch.setattr(ACPRouter, 'aclose', track_router_aclose)
     with anyio.CancelScope() as scope:
-        async with open_acp_router(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as router:
-            async with wire_router_v2(router) as (conn, _client):
-                await conn.initialize(
-                    protocol_version=2,
-                    info=v2_schema.Implementation(name='zed', version='1.0.0'),
-                )
+        async with open_acp_router(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()):
             scope.cancel()
-    assert closed_count == 2
+    assert router_aclose_completed
 
 
 async def test_pax_acp_v2_rejects_unapproved_tools_without_opening_terminals(tmp_path: Path) -> None:
