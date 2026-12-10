@@ -7255,7 +7255,7 @@ async def test_an_approved_call_that_then_asks_is_attributed_only_by_its_answer(
             return ModelResponse(parts=[TextPart('done')])
         return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id='call-1')])
 
-    def answer_inline(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults | None:
+    def answer_inline(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults | None:
         # Declines the first run's approval request, so the run pauses; answers the question the approved call asks.
         if not any(call.tool_call_id == 'call-1' for call in requests.calls):
             return None
