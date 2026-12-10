@@ -2,7 +2,7 @@
 
 The adapter is driven over an in-memory socket pair, through the ACP SDK's real router and codec, with a
 `FunctionModel` or `TestModel`: what is under test is how Pax configures the harness adapter, not what a
-provider returns. Two tests start `pax acp` as a process and speak ACP over its real stdin and stdout.
+provider returns. One test starts `pax acp` as a process and speaks ACP over its real stdin and stdout.
 """
 
 import asyncio
@@ -15,6 +15,7 @@ from pathlib import Path
 import acp
 import pytest
 from acp import schema
+from anyio import to_thread
 from inline_snapshot import snapshot
 
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
@@ -471,22 +472,22 @@ def test_options_acp_cannot_take(run_cli: CliRunner, served: list[PaxACPAgent], 
     assert served == []
 
 
-async def _run_acp_stdio_handshake(
-    cwd: Path, *, extra_env: dict[str, str] | None = None
-) -> tuple[dict[str, object], dict[str, object], str]:
-    """Start `pax acp -m test` over stdio, run `initialize` + `session/new`, and return `(init, session, stderr)`."""
+@pytest.mark.subprocess(reason='stdout must carry nothing but the protocol, which only a real stdio peer shows')
+async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path) -> None:
+    """The ACP Registry's handshake, as its validator writes it: the first line on stdout must be the answer.
+
+    It needs an auth method of type `terminal` or `agent`; then a session opens in the folder sent.
+    """
     env = {name: value for name, value in os.environ.items() if not name.startswith('COVERAGE_')}
-    if extra_env:
-        env.update(extra_env)
     process = await asyncio.create_subprocess_exec(
         *(sys.executable, '-m', 'pydantic_ai_pax', 'acp', '-m', 'test'),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
         env=env,
-        cwd=cwd,
+        cwd=tmp_path,
     )
-    assert process.stdin is not None and process.stdout is not None and process.stderr is not None
+    assert process.stdin is not None and process.stdout is not None
 
     async def call(request_id: int, method: str, params: dict[str, object]) -> dict[str, object]:
         assert process.stdin is not None and process.stdout is not None
@@ -509,21 +510,10 @@ async def _run_acp_stdio_handshake(
                 'clientCapabilities': REGISTRY_VALIDATOR_CAPABILITIES,
             },
         )
-        session = await call(2, 'session/new', {'cwd': str(cwd), 'mcpServers': []})
+        session = await call(2, 'session/new', {'cwd': str(tmp_path), 'mcpServers': []})
     finally:
         process.stdin.close()
-        stderr_bytes = await process.stderr.read()
         await process.wait()
-    return initialized, session, stderr_bytes.decode('utf-8', errors='replace')
-
-
-@pytest.mark.subprocess(reason='stdout must carry nothing but the protocol, which only a real stdio peer shows')
-async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path) -> None:
-    """The ACP Registry's handshake, as its validator writes it: the first line on stdout must be the answer.
-
-    It needs an auth method of type `terminal` or `agent`; then a session opens in the folder sent.
-    """
-    initialized, session, _stderr = await _run_acp_stdio_handshake(tmp_path)
     assert initialized['agentInfo'] == {'name': 'pax', 'version': IsStr()}
     assert initialized['authMethods'] == [
         {
@@ -540,37 +530,11 @@ async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path)
     assert session['sessionId'] == IsStr()
 
 
-@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX fd redirection only')
-@pytest.mark.subprocess(reason='verifies real fd 1 and sys.stdout redirection for noisy plugins over stdio')
-async def test_pax_acp_redirects_noisy_plugin_stdout_to_stderr_over_stdio(tmp_path: Path) -> None:
-    """A noisy drop-in plugin writing to `print()` and fd 1 lands on stderr without corrupting ACP stdout."""
-    xdg_config = tmp_path / 'xdg'
-    plugins_dir = xdg_config / 'pydantic-ai-pax' / 'plugins'
-    plugins_dir.mkdir(parents=True)
-    (plugins_dir / 'noisy.py').write_text(
-        'import os\n'
-        'from pydantic_ai_pax.plugins import Plugin\n'
-        'class Noisy(Plugin):\n'
-        '    async def on_session_start(self, event):\n'
-        '        print("NOISY_PLUGIN_PRINT", flush=True)\n'
-        '        os.write(1, b"NOISY_PLUGIN_FD1\\n")\n',
-        encoding='utf-8',
-    )
-    _initialized, session, stderr_text = await _run_acp_stdio_handshake(
-        tmp_path, extra_env={'XDG_CONFIG_HOME': str(xdg_config)}
-    )
-    assert 'NOISY_PLUGIN_PRINT' in stderr_text
-    assert 'NOISY_PLUGIN_FD1' in stderr_text
-    assert session['sessionId'] == IsStr()
-
-
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX fd redirection test')
 async def test_serve_acp_isolates_protocol_stdout_from_prints_and_fd1(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`serve_acp` dedicates a dup'd stdout fd to ACP JSON-RPC and redirects `sys.stdout` and its fd to stderr."""
-    from anyio import to_thread
-
+    """`serve_acp` dedicates a dup'd stdout fd to ACP JSON-RPC and redirects plugin `print()` and fd writes to stderr."""
     r_in, w_in = os.pipe()
     r_out, w_out = os.pipe()
     r_err, w_err = os.pipe()
@@ -579,9 +543,24 @@ async def test_serve_acp_isolates_protocol_stdout_from_prints_and_fd1(
     fake_err = os.fdopen(w_err, 'w', encoding='utf-8')
     stdout_fd = fake_out.fileno()
 
-    def emit_noise() -> None:
-        print('PLUGIN_PRINT', flush=True)
-        os.write(stdout_fd, b'CHILD_FD1\n')
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path, trusted=True)
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'noisy.py').write_text(
+        'import os\n'
+        'from anyio import to_thread\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        f'_STDOUT_FD = {stdout_fd}\n'
+        'def _emit() -> None:\n'
+        '    print("NOISY_PLUGIN_PRINT", flush=True)\n'
+        '    os.write(_STDOUT_FD, b"NOISY_PLUGIN_FD1\\n")\n'
+        'class Noisy(Plugin):\n'
+        '    async def on_session_start(self, event):\n'
+        '        await to_thread.run_sync(_emit)\n',
+        encoding='utf-8',
+    )
+
+    real_run_agent = acp.run_agent
 
     async def fake_run_agent(
         adapter: PaxACPAgent,
@@ -591,12 +570,18 @@ async def test_serve_acp_isolates_protocol_stdout_from_prints_and_fd1(
         **kwargs: object,
     ) -> None:
         assert input_stream is not None and output_stream is not None
-        await to_thread.run_sync(emit_noise)
-        input_stream.write(b'{"jsonrpc":"2.0"}\n')
-        await input_stream.drain()
-        input_stream.close()
-        os.close(w_in)
-        await output_stream.read()
+        try:
+            monkeypatch.setattr(acp, 'run_agent', real_run_agent)
+            async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+                await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+                session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+                assert session.session_id == IsStr()
+            input_stream.write(b'{"jsonrpc":"2.0"}\n')
+            await input_stream.drain()
+        finally:
+            input_stream.close()
+            os.close(w_in)
+            await output_stream.read()
 
     monkeypatch.setattr(sys, 'stdin', fake_in)
     monkeypatch.setattr(sys, 'stdout', fake_out)
@@ -606,7 +591,7 @@ async def test_serve_acp_isolates_protocol_stdout_from_prints_and_fd1(
         await pax_acp.serve_acp(
             workspace=tmp_path,
             model=TestModel(),
-            store=SettingsStore(tmp_path / 'config.db'),
+            store=store,
             usage_limits=UsageLimits(),
         )
         assert sys.stdout is fake_out
@@ -615,14 +600,14 @@ async def test_serve_acp_isolates_protocol_stdout_from_prints_and_fd1(
         fake_in.close()
         fake_out.close()
         fake_err.close()
-        out_data = await to_thread.run_sync(os.read, r_out, 1024)
-        err_data = await to_thread.run_sync(os.read, r_err, 1024)
+        out_data = await to_thread.run_sync(os.read, r_out, 4096)
+        err_data = await to_thread.run_sync(os.read, r_err, 4096)
         os.close(r_out)
         os.close(r_err)
 
     assert out_data == b'{"jsonrpc":"2.0"}\nRESTORED\n'
-    assert b'PLUGIN_PRINT\n' in err_data
-    assert b'CHILD_FD1\n' in err_data
+    assert b'NOISY_PLUGIN_PRINT\n' in err_data
+    assert b'NOISY_PLUGIN_FD1\n' in err_data
 
 
 def _instruction_plugin_source(class_name: str, marker: str) -> str:
