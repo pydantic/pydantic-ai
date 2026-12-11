@@ -165,7 +165,11 @@ async def test_a_delegation_in_a_tool_activity_records_how_it_ended(
     spans = capfire.exporter.exported_spans
     calls = {span.context.span_id for span in spans if span.name == 'execute_tool delegate_task' and span.context}
     ended_spans = [span for span in spans if span.name == 'sub_agents delegation ended']
-    seen = [(span.name, span.parent.span_id if span.parent else None) for span in spans]
+    seen = '\n'.join(
+        f'{span.name} id={span.context.span_id if span.context else None} '
+        f'parent={span.parent.span_id if span.parent else None} attributes={dict(span.attributes or {})}'
+        for span in spans
+    )
     assert len(ended_spans) == 1, seen
     [ended] = ended_spans
     # Under the call's `execute_tool` span.

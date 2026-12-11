@@ -2728,7 +2728,7 @@ class TestTaskControlTelemetry:
 
     async def test_a_directly_registered_toolset_records_its_decisions(self) -> None:
         """Without `SubAgents`, no capability owns the toolset, so it records for a stand-in in the same namespace."""
-        toolset = SubAgentToolset[Any](
+        toolset = SubAgentToolset[object](
             agents={'researcher': researcher(), 'limited': researcher(max_calls=0)},
             forward_usage=True,
             inherit_tools=False,
