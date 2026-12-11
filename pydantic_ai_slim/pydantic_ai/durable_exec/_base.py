@@ -1903,6 +1903,21 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 ctx.usage_limits.check_cost(ctx.usage, warn_if_cost_unavailable=False)
         return self._unwrap_tool_result(payload)
 
+    async def _patched(self, patch_id: str) -> bool:
+        """Whether this run takes the code path a change identified by `patch_id` introduced.
+
+        For a change to what a run records, like a durable unit added or removed: a run the engine recorded before
+        the change returns `False` and keeps its old path, so its replay finds its recorded results where it
+        recorded them. A run that starts on code with the change, or that got past the point where this was first
+        asked, returns `True`. The answer is deterministic on replay, and the engine records it as its own
+        versioning does, so the first call for a `patch_id` must come at the same point of the run every time and
+        not race other durable units. Called in workflow code: capabilities ask through `ctx.durability._patched`,
+        which answers `True` anywhere else.
+
+        Engines with no deterministic way to tell a run recorded before the change apart answer `True`.
+        """
+        return True
+
     def _rolls_up_child_workflow_usage(self) -> bool:
         """Whether the run adds the usage a tool call's child workflow recorded to its own.
 
