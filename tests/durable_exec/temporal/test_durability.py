@@ -546,6 +546,80 @@ async def test_durability_submit_output_needs_the_tool_in_the_workflow(client: C
     assert 'in the same process as the run itself' in activity_error.cause.message
 
 
+class _Borrowed(Capability[None]):
+    pass
+
+
+def _borrow(ctx: RunContext[None]) -> str:
+    try:
+        ctx.attributed_to(_Borrowed(id='borrowed'))
+    except UserError as exc:
+        return str(exc)
+    return 'attributed'
+
+
+def _attributing_agent(name: str, *, capability_tool: bool) -> Agent[None, str]:
+    owner = Capability[None](id='owner')
+    if capability_tool:
+        owner.tool(_borrow)
+    return Agent(
+        TestModel(call_tools=['_borrow']),
+        name=name,
+        deps_type=type(None),
+        toolsets=[] if capability_tool else [FunctionToolset([_borrow], id='application')],
+        capabilities=[owner, TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+    )
+
+
+capability_tool_attributing_agent = _attributing_agent('durability_capability_tool_attributing', capability_tool=True)
+application_tool_attributing_agent = _attributing_agent(
+    'durability_application_tool_attributing', capability_tool=False
+)
+
+
+@workflow.defn
+class CapabilityToolAttributingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await capability_tool_attributing_agent.run(prompt)).output
+
+
+@workflow.defn
+class ApplicationToolAttributingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await application_tool_attributing_agent.run(prompt)).output
+
+
+async def test_durability_attributed_to_in_a_tool_activity(client: Client):
+    """A tool's activity answers `attributed_to` as the run would: refused for a capability's tool, allowed otherwise.
+
+    The tool manager doesn't cross into the activity, so the tool's capability crosses with its run context.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[CapabilityToolAttributingWorkflow, ApplicationToolAttributingWorkflow],
+        plugins=[AgentPlugin(capability_tool_attributing_agent), AgentPlugin(application_tool_attributing_agent)],
+    ):
+        refused = await client.execute_workflow(
+            CapabilityToolAttributingWorkflow.run,
+            args=['Borrow'],
+            id=CapabilityToolAttributingWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+        allowed = await client.execute_workflow(
+            ApplicationToolAttributingWorkflow.run,
+            args=['Borrow'],
+            id=ApplicationToolAttributingWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+    in_process = await capability_tool_attributing_agent.run('Borrow')
+    assert 'This context already belongs to capability' in refused
+    assert refused == in_process.output
+    assert allowed == snapshot('{"_borrow":"attributed"}')
+
+
 async def _user_id_tool(ctx: RunContext[object]) -> str:
     return f'user: {ctx.user_id}'
 
