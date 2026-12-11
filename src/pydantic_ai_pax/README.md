@@ -34,11 +34,15 @@ Pax is batteries included, and most of what it ships is the Harness's
   rough edges of real tool use
 
 Pax adds what a terminal session needs around that: the TUI and its plugins, sessions you can resume, and
-model and account switching. Two things it does not do by default are worth knowing. **Pax runs the agent's
-actions without asking you first**; [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/) is the capability that adds an
-approval step when you compose an agent yourself. And Pax works in the directory you started it in until
-you run [`/workspace`](https://pydantic.dev/docs/ai/pax/#sandboxes), which starts a conversation somewhere isolated instead: a micro-VM
-on your own machine with [smol](https://pydantic.dev/docs/ai/harness/smol-sandbox/), or a cloud sandbox with [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/).
+model and account switching. Two defaults are worth knowing. **Pax runs in `/permissions auto` by default**
+(backed by harness [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/)): file edits and most
+commands run without asking, while commands that delete, push, rewrite history, use `sudo`, reach the
+network, or install packages, and changes to Pax's own settings, ask first (a convenience rather than a
+sandbox; `/permissions read-only` asks before every file write and command, and `/permissions full` runs
+everything without asking). And Pax works in the directory you started it in until you run
+[`/workspace`](https://pydantic.dev/docs/ai/pax/#sandboxes), which starts a conversation somewhere isolated
+instead: a micro-VM on your own machine with [smol](https://pydantic.dev/docs/ai/harness/smol-sandbox/), or
+a cloud sandbox with [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/).
 
 
 Everything in Pax is a plugin, the coding agent included, so you can add tools,
@@ -70,8 +74,11 @@ loads that agent on its own without Pax's plugins, unless you name some with `-x
   rewind it to an earlier prompt. `pax --resume-claude` and `pax --resume-codex` continue a
   Claude Code or Codex session, tool calls and sub-agents included, on any model.
 
-Pax runs commands and edits files as you, with no sandbox and no approval step. Run it in a
-project you trust, or put it in a [sandbox](#sandboxes).
+Pax runs commands and edits files as you, outside any sandbox: by default,
+[`/permissions auto`](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions)
+asks before commands that delete, push, rewrite history, use `sudo`, reach the network, or install
+packages, and before changes to Pax's own settings, a convenience rather than a sandbox. Run it in a
+project you trust, or in a [sandbox](#sandboxes).
 
 ## Pydantic AI, the harness SDK, `Coder`, and Pax
 
@@ -209,14 +216,15 @@ These are on from the start:
 - `diffs`: `/diffs`, a Git diff browser with review checkpoints and line notes for the prompt draft
 - `persistence`: extra checkpoints so an interrupted session can recover
 - `mcp`: MCP servers, managed with `/mcp`
-- `notifications`: a desktop notification when a turn finishes
-- `terminal_status`: OSC 7501 status reports, which terminals such as cmux show per pane
+- `notifications`: desktop or OSC 9 terminal notification when a turn finishes or input is needed
+- `terminal_status`: OSC 7501 status reports, OSC 0 tab titles, and OSC 9;4 tab progress
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
 Turn on more when you need them, such as `planning` (a todo list the model keeps for the
 conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
 `web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
-and `browser` (a headless Chromium the model drives; it needs the `playwright` extra).
+`browser` (a headless Chromium the model drives; it needs the `playwright` extra),
+and `macroscope` (local Macroscope code review with `/review`).
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 
@@ -291,6 +299,10 @@ Press <kbd>Ctrl</kbd>+<kbd>X</kbd> <kbd>Ctrl</kbd>+<kbd>S</kbd> to turn on specu
 reads and searches the moment their line appears. A row above the status line counts how
 many early starts paid off, and the time they saved.
 
+Install Pax with the `ipython` extra and run `/set run.code_mode_backend ipython` to use a
+persistent local IPython kernel instead of the Monty sandbox. It runs Python on your machine with
+your own permissions, not in a sandbox, so it requires `/permissions full`.
+
 ![A run_code call reading files, with the Speculative Execution row showing hits](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/code-mode.png)
 
 ### Rewind a conversation
@@ -354,7 +366,12 @@ keeps the titles taken from each session's first prompt. Press <kbd>/</kbd> to s
 From your shell, `pax --resume` opens the same browser, and `pax --continue` (`-c`)
 restores the most recent session in the current directory. `/resume claude` and
 `/resume codex` continue a session you started in Claude Code or Codex, in the folder
-it ran in.
+it ran in. What that harness added to the session itself, such as Claude Code's
+`<system-reminder>` blocks or Codex's environment context, comes in as data from an
+`ImportedSource`: the model is told that harness
+added it, and it isn't sent as instructions (see
+[capability parts](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts)). Text you typed stays your prompt, even when it
+starts with one of those tags.
 
 When you quit, Pax prints the command that reopens the session you were in:
 
@@ -392,6 +409,10 @@ runs your command inside the sandbox rather than on your machine.
 The sandbox stands in for the launch directory for that conversation, and `/workspace delete`
 removes it when you are done. A conversation stays in the sandbox its first turn ran in, and
 forked, resumed and background copies open that same sandbox.
+
+Some hosted sandboxes have a lifetime. Modal and Render sandboxes are terminated, with their files,
+24 hours after they start. An E2B sandbox pauses after an hour, the longest E2B's Hobby plan allows:
+a turn still running then fails, and the next turn resumes the sandbox with its files.
 
 The sandbox's files take the folder trust of the folder you ran `/workspace` from: in an untrusted
 folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
@@ -442,6 +463,21 @@ settings first, such as reasoning effort or thinking.
 Each model keeps its own settings. Change them later with `/model settings`, or use the
 shortcuts: `/effort high` sets reasoning effort, and `/fast` picks the speed of Codex
 models, ultrafast by default on the models that offer it.
+
+To override the model or reasoning effort for one prompt only, include `$PROVIDER:MODEL`,
+`$PROVIDER:MODEL+EFFORT`, or a bare `+EFFORT` (for example,
+`$anthropic:claude-sonnet-4-6+high review this diff` or `+high explain this`). A bare `+EFFORT`
+counts only as the first or last word of the prompt unless a `$MODEL` word is also present. The
+override words are stripped before the prompt reaches the model, and your session model and saved
+settings stay unchanged. Words that do not resolve (such as `$PATH` or `+1`) are left as text,
+but a `$PROVIDER:MODEL` word for a provider Pax knows whose credentials are missing or signed out
+fails the turn instead of passing through.
+
+Pax also includes `orcarouter`, `refuseless`, `synthetic` (synthetic.new), and
+`deepinfra`. Use `/login PROVIDER` for an API key, then `/model PROVIDER:MODEL_ID`,
+or set the service's `PROVIDER_API_KEY` environment variable. See the
+[hosted provider reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#orcarouter-refuseless-synthetic-and-deepinfra)
+for endpoints, named accounts, and per-model overrides.
 
 ### Sign in: `/login` and `/accounts`
 
@@ -496,6 +532,10 @@ Shell commands the agent runs do not see your provider API keys.
 Linear and Notion can use a saved key by name, so you change it in one place. The names are labels: Pax does not set them as
 environment variables. Press <kbd>a</kbd> to add a key, <kbd>Enter</kbd> to replace one, <kbd>r</kbd> to rename, and
 <kbd>d</kbd> to delete. Values are never shown.
+
+In `/model settings`, choose **API Key** to select a saved key or **Add an API key**
+to name and enter a new one. Creating a key selects it for that model. Press
+<kbd>Esc</kbd> to keep the current choice, or reset the row to use the default credential.
 
 ![/keys listing saved API key names](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/keys.png)
 

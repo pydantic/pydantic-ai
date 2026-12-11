@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from types import MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
@@ -24,24 +24,28 @@ from pydantic_ai._instrumentation import (
     InstrumentationNames,
     MessageJsonCache,
     get_agent_run_baggage_attributes,
+    get_instruction_parts,
     get_instructions,
     has_stale_message_json,
     mcp_telemetry_history_ids,
     mcp_telemetry_url_ids,
+    mcp_telemetry_url_toolset_ids,
     model_request_telemetry_url_ids,
     model_response_span_capture,
     open_model_request_span,
+    record_approval_decision,
     record_exception as _record_exception,
     record_uncaught_errors as _record_uncaught_errors,
     redact_binary_content,
     root_conversation_attributes,
+    run_metadata_span_attributes,
     safe_to_json,
     serialize_any,
     tool_result_otel_value,
     track_top_level_conversation,
 )
 from pydantic_ai._output import build_retried_tool_return
-from pydantic_ai._telemetry import bind_tool_call_span
+from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
 from pydantic_ai._utils import UNSET, Unset
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -264,6 +268,7 @@ class Instrumentation(AbstractCapability[Any]):
         include_message_history: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
+        span_metadata_keys: Sequence[str] = (),
     ) -> Instrumentation:
         """Build an `Instrumentation` capability from a YAML/JSON spec.
 
@@ -294,6 +299,7 @@ class Instrumentation(AbstractCapability[Any]):
                 include_message_history=include_message_history,
                 version=version,
                 use_aggregated_usage_attribute_names=use_aggregated_usage_attribute_names,
+                span_metadata_keys=span_metadata_keys,
             ),
         )
 
@@ -340,6 +346,7 @@ class Instrumentation(AbstractCapability[Any]):
             'logfire.msg': f'{agent_name} run',
         }
         span_attributes.update(root_conversation_attributes(ctx.conversation_id))
+        span_attributes.update(run_metadata_span_attributes(settings, ctx.metadata))
 
         if (workspace_ref := ctx.workspace.ref) is not None:
             span_attributes['pydantic_ai.workspace.provider'] = workspace_ref.provider
@@ -364,6 +371,8 @@ class Instrumentation(AbstractCapability[Any]):
             # Entered with the span and exited with it, so `_run_usage` ends up holding exactly
             # the usage this run recorded — nested runs report their own on their own spans.
             _usage_attribution.accumulate(self._run_usage),
+            # The contexts the run builds from here on store the span, so it travels with them.
+            bind_run_span(span, run_id=ctx.run_id),
         ):
             token = _otel_attach(_agent_run_baggage(agent_name, ctx))
             result: AgentRunResult[Any] | None = None
@@ -440,7 +449,6 @@ class Instrumentation(AbstractCapability[Any]):
         """
         settings = self.settings
 
-        last_instructions = get_instructions(message_history, self._last_model_request_parameters)
         mcp_url_ids = (
             frozenset(model_request_telemetry_url_ids(self._last_model_request_parameters))
             if self._last_model_request_parameters is not None
@@ -449,6 +457,19 @@ class Instrumentation(AbstractCapability[Any]):
                     ctx.capabilities.values(), ctx.tool_manager.toolset if ctx.tool_manager is not None else None
                 )
             )
+        )
+        last_parameters = self._last_model_request_parameters
+        instruction_parts = get_instruction_parts(
+            message_history,
+            last_parameters,
+            url_ids=set(mcp_url_ids),
+            toolset_ids=(
+                last_parameters._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
+                if last_parameters is not None
+                else mcp_telemetry_url_toolset_ids(ctx.tool_manager.toolset)
+                if ctx.tool_manager is not None
+                else None
+            ),
         )
         history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids)
 
@@ -473,7 +494,7 @@ class Instrumentation(AbstractCapability[Any]):
         all_messages, new_message_index = _run_otel_messages(settings, message_history, new_messages, history_ids)
         attrs: dict[str, Any] = {
             'pydantic_ai.all_messages': all_messages,
-            **settings.system_instructions_attributes(last_instructions),
+            **settings.system_instructions_attributes(instruction_parts),
         }
         if new_message_index > 0:
             attrs['pydantic_ai.new_message_index'] = new_message_index
@@ -532,6 +553,7 @@ class Instrumentation(AbstractCapability[Any]):
             request_context,
             message_json_cache=self._message_json_cache,
             defer_request_attributes=True,
+            run_metadata=ctx.metadata,
         ) as (finish, _):
             captured_response: ModelResponse | None = None
             captured_time_to_first_chunk: float | None = None
@@ -663,7 +685,7 @@ class Instrumentation(AbstractCapability[Any]):
         of the failure.
         """
         names = self._instrumentation_names
-        attributes = self._tool_span_attributes(call)
+        attributes = self._tool_span_attributes(ctx, call)
         # The tool never ran: keep the `execute_tool` operation name so backends find the
         # span, but say so in the message and mark the failure stage for querying.
         attributes['logfire.msg'] = f'invalid tool call: {call.tool_name}'
@@ -675,6 +697,9 @@ class Instrumentation(AbstractCapability[Any]):
             record_exception=False,
             set_status_on_exception=False,
         ) as span:
+            if ctx.tool_call_approved:
+                # The approval was granted even though the arguments it approved don't validate.
+                record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
             # Like any retry, recorded whether or not content is captured: why and which attempt, never what.
             _record_retry(span, names, error, ctx)
             if self.settings.include_content and span.is_recording():
@@ -686,7 +711,7 @@ class Instrumentation(AbstractCapability[Any]):
             span.set_status(StatusCode.ERROR)
         raise error
 
-    def _tool_span_attributes(self, call: ToolCallPart) -> dict[str, Any]:
+    def _tool_span_attributes(self, ctx: RunContext[Any], call: ToolCallPart) -> dict[str, Any]:
         """Build the span attributes shared by `wrap_tool_execute` and `wrap_output_process`.
 
         Both spans use `gen_ai.operation.name='execute_tool'` and the same `gen_ai.tool.*`
@@ -701,6 +726,7 @@ class Instrumentation(AbstractCapability[Any]):
             'gen_ai.tool.call.id': call.tool_call_id,
             **({names.tool_arguments_attr: call.args_as_json_str()} if include_content else {}),
             **get_agent_run_baggage_attributes(),
+            **run_metadata_span_attributes(self.settings, ctx.metadata),
             'logfire.msg': f'running tool: {call.tool_name}',
             'logfire.json_schema': to_json(
                 {
@@ -840,7 +866,7 @@ class Instrumentation(AbstractCapability[Any]):
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
     ) -> Any:
-        attributes = self._tool_span_attributes(call)
+        attributes = self._tool_span_attributes(ctx, call)
         if ctx.realtime:
             # Realtime spans all carry this marker (see `docs/realtime/observability.md`) so
             # backends can recognize the session tree; the tool span is shared with classic runs,
@@ -851,9 +877,15 @@ class Instrumentation(AbstractCapability[Any]):
             attributes['pydantic_ai.approval.answered_by'] = answered_by
 
         async def call_with_bound_span(span: Span) -> Any:
+            if ctx.tool_call_approved:
+                # The call runs because a deferred approval was granted, so the span
+                # `_run_tool_span` opened is where the decision is applied: record it as an
+                # event on that span. (A denied call never reaches this hook; its decision
+                # is recorded by the tool-execution path when the batch's results are applied.)
+                record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
             # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
             # `opentelemetry-api` versions leaves an enclosing run's span current.
-            with bind_tool_call_span(span, run_id=ctx.run_id):
+            with bind_tool_call_span(span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id):
                 return await handler(args)
 
         return await self._run_tool_span(
@@ -902,6 +934,7 @@ class Instrumentation(AbstractCapability[Any]):
             'gen_ai.operation.name': 'execute_tool',
             'gen_ai.tool.name': span_target,
             **get_agent_run_baggage_attributes(),
+            **run_metadata_span_attributes(self.settings, ctx.metadata),
             'logfire.msg': f'running output function: {span_target}',
         }
         if tool_call is not None and tool_call.tool_call_id:

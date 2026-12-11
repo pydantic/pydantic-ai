@@ -12,7 +12,6 @@ FTS5 `MATCH` only finds the candidate messages. Ranking is BM25 over the in-scop
 
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 from collections import Counter
@@ -25,16 +24,22 @@ import anyio.to_thread
 
 from pydantic_ai import __version__ as pydantic_ai_version
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import InstructionDeltaPart, ModelMessage, ModelRequest
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
 from pydantic_ai_harness._version import harness_version
-from pydantic_ai_harness.conversation_search._source import HistoryMatch, SnapshotHistorySource, message_hash
+from pydantic_ai_harness.conversation_search._source import (
+    HistoryMatch,
+    SnapshotHistorySource,
+    delta_keys,
+    inherited_count,
+    part_hashes,
+)
 from pydantic_ai_harness.conversation_search._toolset import DEFAULT_BM25_B, DEFAULT_BM25_K1, format_message
 from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore
 
 T = TypeVar('T')
 
-_FORMAT_VERSION = f'1 pydantic-ai {pydantic_ai_version} pydantic-ai-harness {harness_version()}'
+_FORMAT_VERSION = f'3 pydantic-ai {pydantic_ai_version} pydantic-ai-harness {harness_version()}'
 """Stored with each indexed run, so an upgrade rebuilds rows tokenized and hashed by other code.
 
 Bump the leading number when the rows, the rendering or the dedup keys change without a release.
@@ -126,28 +131,18 @@ class _IndexedMessage:
     """One message as the index stores it."""
 
     hash: str
-    """`message_hash` of the message, for the inherited-history dedup."""
+    """The message's `part_hashes`, space separated, for the inherited-history dedup."""
     deltas: str
-    """Keys of the instruction changes the message carries, space separated."""
+    """The message's `delta_keys`, space separated."""
     words: str
     """The words the search ranks, space separated."""
     length: int
     """How many `words` there are, for BM25 length normalization."""
 
 
-def _delta_keys(message: ModelMessage) -> str:
-    """Keys of the instruction changes `message` carries, which `message_hash` leaves out.
-
-    Built from the fields that define a change, not its `repr`: the index stores these keys, so
-    they must match the ones a later pydantic-ai release computes for the same change.
-    """
-    if not isinstance(message, ModelRequest):
-        return ''
-    return ' '.join(
-        hashlib.sha256(json.dumps([str(part.id), part.content, part.base_hash, part.authority]).encode()).hexdigest()
-        for part in message.parts
-        if isinstance(part, InstructionDeltaPart)
-    )
+def _row_keys(message: ModelMessage) -> tuple[str, str]:
+    """The `hash` and `deltas` a row holds for `message`."""
+    return ' '.join(part_hashes(message)), ' '.join(delta_keys(message))
 
 
 def _indexed(history: list[ModelMessage]) -> list[_IndexedMessage]:
@@ -155,33 +150,21 @@ def _indexed(history: list[ModelMessage]) -> list[_IndexedMessage]:
     indexed: list[_IndexedMessage] = []
     for message in history:
         words = tokenize(format_message(message, terms=None))
-        indexed.append(
-            _IndexedMessage(
-                hash=message_hash(message),
-                deltas=_delta_keys(message),
-                words=' '.join(words),
-                length=len(words),
-            )
-        )
+        key, deltas = _row_keys(message)
+        indexed.append(_IndexedMessage(hash=key, deltas=deltas, words=' '.join(words), length=len(words)))
     return indexed
 
 
 def _searchable_spans(keys: Mapping[str, list[tuple[str, str]]]) -> dict[str, int]:
-    """The position each run's searchable messages start at, given `(hash, delta keys)` per message.
+    """The position each run's searchable messages start at, given the `_row_keys` of each message.
 
-    The same rule the scan applies: runs arrive in `started_at` order, and the leading messages an
-    earlier run already holds, without a new instruction change, are inherited history. A run holding
+    Runs arrive in `started_at` order, and the leading messages left out are those the scan leaves out. A run holding
     nothing else is left out.
     """
-    seen: dict[str, frozenset[str]] = {}
+    seen: set[str] = set()
     spans: dict[str, int] = {}
     for run_id, messages in keys.items():
-        inherited = 0
-        for key, deltas in messages:
-            if key not in seen or not frozenset(deltas.split()) <= seen[key]:
-                break
-            inherited += 1
-        seen.update((key, frozenset(deltas.split())) for key, deltas in messages)
+        inherited = inherited_count([f'{key} {deltas}'.split() for key, deltas in messages], seen)
         if inherited < len(messages):
             spans[run_id] = inherited
     return spans
@@ -365,7 +348,7 @@ class _Window:
     registration: str
     start: int
     keys: list[tuple[str, str]]
-    """`(hash, delta keys)` of each message in the window."""
+    """The `_row_keys` of each message in the window."""
 
 
 def _matches(
@@ -464,7 +447,7 @@ class SqliteIndexedHistorySource:
         for window in windows:
             run_id = window.run.run_id
             messages = histories[run_id][window.start : window.start + len(window.keys)]
-            keys = [(message_hash(message), _delta_keys(message)) for message in messages]
+            keys = [_row_keys(message) for message in messages]
             if keys != window.keys or registrations.get(run_id) != window.registration:
                 continue
             matches.append(
