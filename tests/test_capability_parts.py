@@ -722,6 +722,32 @@ def test_neutralizing_lookalike_frames_folds_text_once_however_many_tags_it_coul
     assert len(folded) == 2
 
 
+@pytest.mark.parametrize(
+    'text',
+    [
+        '\u00e9<system>',
+        'x\uff1csystem\uff1e<b',
+        '&lt;sys&amp;tem\ufe64system',
+        'e\u0301<\u0338system&lt;',
+        '\u200b<\u0441ystem\ufe60lt;\u200bsystem>',
+        '\u1d00<\uff06lt;system&#60;b',
+    ],
+)
+def test_folding_for_lookalike_frames_keeps_every_mark_where_it_is(text: str) -> None:
+    """`neutralize_lookalike_frames` maps each tag it finds back by the marks before it, so folding must keep them all.
+
+    A mark goes before each possible tag start, and the piece after it folds as it would on its own: nothing it holds,
+    such as an entity, a compatibility form, a combining mark, a format character or a confusable letter, folds
+    across the mark or drops it.
+    """
+    comparable = _framing._comparable  # pyright: ignore[reportPrivateUsage]
+    mark = _framing._MARK  # pyright: ignore[reportPrivateUsage]
+    marked = _framing._BEFORE_TAG_START.sub(mark, text)  # pyright: ignore[reportPrivateUsage]
+    pieces = marked.split(mark)
+    assert len(pieces) > 1
+    assert comparable(marked).split(mark)[1:] == [comparable(piece) for piece in pieces[1:]]
+
+
 def test_a_data_kind_declared_without_a_tag_registers_and_renders_under_its_class_name() -> None:
     @dataclass(kw_only=True)
     class Untagged(DataCapabilityPart, namespace='test_parts'):
