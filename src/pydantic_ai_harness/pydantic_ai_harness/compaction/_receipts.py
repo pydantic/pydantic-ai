@@ -104,7 +104,8 @@ _HANDLE_PATTERN = re.compile(r'[A-Za-z0-9._:/-]{1,200}')
 
 The receipt speaks in the application's voice, and a handle can come from outside the application's own wording,
 such as a `run_id` an app takes from a client's thread id or a capability with less authority. Anything else is left
-out of the receipt's text, so it can't say something in that voice; the receipt's span event still records it.
+out of the receipt's text, so it can't say something in that voice; the receipt's span event still records it when
+trace content capture is on. Only the shape is checked: an identifier-shaped handle is stated wherever it came from.
 """
 
 

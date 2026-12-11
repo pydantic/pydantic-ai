@@ -5025,7 +5025,7 @@ class TestTranscriptHandleDiscovery:
         assert 'Persisted run handle' not in receipt
 
     async def test_hostile_step_persistence_run_id_stays_out_of_the_receipt(self):
-        """An app that takes `run_id` from a client's thread id can't put the client's text in the receipt.
+        """A `run_id` with markup, such as a hostile client's thread id, can't put its text in the receipt.
 
         Not a VCR test: the capability is registered on a synthetic `RunContext`, and no provider exchange exists.
         """

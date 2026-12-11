@@ -1322,11 +1322,11 @@ catch a runaway compaction and request or iteration limiters count compaction ca
 cost are the compaction's `CompactionResult.usage`, which Pydantic AI adds to the run's usage and
 checks against its token and cost limits. The nested summary run inherits the parent usage limits,
 with a finite request limit reduced by one so it can't spend the slot approved for the pending
-parent request. On an automatic compaction (any reason but `'manual'` or `'context_overflow'`), a
-summary that would leave no request after the one it precedes under `request_limit` isn't written:
-running out of requests means wrapping up, not summarizing. The strategy then leaves the request to
-the next capability and records `compaction.skipped='request_limit'` on a `compact_messages` span. It
-is filed under the parent run's `conversation_id`, so its requests, spans, and cost group with that
+parent request. On an automatic compaction (any reason but `'manual'` or `'context_overflow'`), a summary that would leave no request after the one
+it precedes under `request_limit` isn't written: running out of requests means wrapping up, not
+summarizing. The strategy then leaves the request to the next capability and records
+`compaction.skipped='request_limit'` on a `compact_messages` span. It is filed
+under the parent run's `conversation_id`, so its requests, spans, and cost group with that
 conversation.
 
 With a durable-execution capability attached, the summary call runs as a contributed durable
@@ -1514,8 +1514,10 @@ SlidingWindowCompaction(keep_messages=40, receipts=True)
   (the `TranscriptHandleProvider` protocol), such as `StepPersistence`, which returns its `run_id`,
   and the receipt gains a `Persisted run handle: <handle>` line, from a provider with `'operator'`
   authority and for an identifier-shaped handle (letters, digits and `._:/-`, up to 200 characters)
-  only: the receipt is in the application's voice, so any other handle is left out of its text. A
-  handle is recorded on the span event only when trace content capture is on. The handle points to
+  only: the receipt is in the application's voice, so any other handle is left out of its text. Only
+  the shape is checked, not where the handle came from: an identifier-shaped handle, such as a
+  client's thread ID used as the `run_id`, is stated as is. A handle is recorded on the span event
+  only when trace content capture is on. The handle points to
   the persisted *run*, not a pristine transcript: compaction's edits persist, so the run's latest snapshot holds
   the **compacted** history and does not recover what was dropped. A store keeping per-step
   snapshots may still hold pre-compaction steps, subject to its retention (`max_snapshots_per_run`
