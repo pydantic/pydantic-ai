@@ -1229,10 +1229,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         don't authorize on it. A context built outside a run has no event stream or message queue, so `emit` and
         `enqueue` still raise.
 
-        Attribution is provenance: the copy's spans, events and enqueued content are marked as the capability's, and
-        what it enqueues is held to the capability's authority. So only a context application code holds can be
-        attributed: a context a capability's hook or tool received already belongs to that capability. Inside a durable
-        unit, where the context can't always tell whether its tool is a capability's, attribution is refused too.
+        Only a context application code holds can be attributed: a context a capability's hook or tool received already
+        belongs to that capability. A durable unit's context whose payload doesn't say which capability its tool belongs
+        to, such as one from an older worker or a custom serializer, is refused too.
 
         Args:
             capability: The capability to attribute this context to. It doesn't have to be registered with the run.
@@ -1241,7 +1240,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
             A new context; this one is unchanged.
 
         Raises:
-            UserError: If this context belongs to a capability, or is a durable unit's that may.
+            UserError: If this context belongs to a capability, or is a durable unit's that doesn't say whether it does.
         """
         # A hook's context names its capability; a capability's tool is stamped with its id, even one this run can't
         # find, which still makes the tool the capability's, not the application's.
