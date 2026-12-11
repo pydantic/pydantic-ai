@@ -272,13 +272,15 @@ class Sessions(Generic[DepsT, OutputT]):
                 # The launch already started in its directory, if it could: a startup restore never moves.
                 resume = await self.import_session(resume_from, resume, follow=False)
             # A fork continues in the copy, so an archived original stays archived.
-            notice = await self.session.resume(resume, record=False, unarchive=not fork, unattended=unattended)
+            notice = await self.session.resume(
+                resume, record=False, unarchive=not fork, unattended=unattended, fork=fork
+            )
         elif resume is not None:
             notice = await self.command([resume_from] if resume_from else [], unarchive=not fork)
         else:
             notice = ''
         if fork and notice:
-            # Keep the resume notice: it warns about an interrupted session, which the copy no longer records.
+            # Keep the resume notice: with `fork`, `resume` already worded it as interrupted (it drops any pending pause), which the copy no longer records.
             source = self.session.summary
             forked = await self.session.fork(session_id, notify=not defer_notify)
             notice = f'{notice}\nForked {source.title} ({source.id}) into {forked.id}.'

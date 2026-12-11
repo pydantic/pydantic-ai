@@ -841,6 +841,34 @@ async def test_fork_delete_clear_commit_and_headless_handle_pending_safely(
     await deleter.close('exit')
 
 
+async def test_start_fork_restores_pending_as_interrupted_with_matching_notice(tmp_path: Path) -> None:
+    """`--resume ID --fork-session` on a pending pause: interrupted notice, nothing re-asked or run."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'before', tmp_path / 'after', _removing_agent(ran)
+    )
+    asked: list[PermissionRequest] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        asked.append(held)  # pragma: no cover
+        return PermissionDecision(approved=True)  # pragma: no cover
+
+    shell, _ = _shell(workspace, tmp_path / 'after', _removing_agent(ran), plugins=(approval_handler(approve),))
+    notice = await shell.sessions.start(resume=conversation_id, fork=True)
+    assert 'will be re-asked' not in notice
+    assert 'will be denied' not in notice
+    assert 'Interrupted session: inspect external effects before continuing. No tools were replayed.' in notice
+    assert shell.session.pending_deferred is None
+    assert shell.session.messages[-1].state == 'interrupted'
+    assert asked == []
+    assert ran == []
+    await shell.close('exit')
+    assert asked == []
+    assert ran == []
+
+
 class _CancelTurnPlugin(Plugin):
     async def on_turn_start(self, event: TurnStart) -> None:
         event.cancel('blocked by policy')

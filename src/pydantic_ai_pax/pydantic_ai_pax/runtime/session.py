@@ -1585,6 +1585,7 @@ class Session(Generic[DepsT, OutputT]):
         unarchive: bool = True,
         continuation: Continuation | None = None,
         unattended: bool = False,
+        fork: bool = False,
     ) -> str:
         """Restore a saved head without invoking the model or replaying tools.
 
@@ -1599,7 +1600,8 @@ class Session(Generic[DepsT, OutputT]):
         of this Pax holds raises `ValueError`. `continuation` is what `continuation(conversation_id)` returned to a
         caller that claimed it already, so it is not looked up again. `unattended=True` (no one to ask, as in
         headless `-p --resume`) words a restored pending pause as denied, because the coming turn's prompt
-        fails it closed instead of re-asking.
+        fails it closed instead of re-asking. `fork=True` (startup `--fork-session`) restores the pause as
+        interrupted history instead of restoring it for re-ask, so the notice matches what the fork keeps.
         """
         continuation = continuation or await self.continuation(conversation_id)
         with self.claim(continuation.conversation_id):
@@ -1610,6 +1612,7 @@ class Session(Generic[DepsT, OutputT]):
                 unarchive=unarchive,
                 busy=continuation.busy,
                 unattended=unattended,
+                fork=fork,
             )
         # Restoring parsed the whole saved history, and the one it replaced is freed.
         release_freed_memory_soon()
@@ -1645,6 +1648,7 @@ class Session(Generic[DepsT, OutputT]):
         unarchive: bool,
         busy: SessionConflict | None = None,
         unattended: bool = False,
+        fork: bool = False,
     ) -> str:
         """Restore `conversation_id`, or a new fork of it when a live process runs it.
 
@@ -1668,7 +1672,7 @@ class Session(Generic[DepsT, OutputT]):
             self._pending_checkpoint = False
             self._checkpoint_ids = frozenset()
             messages, warning, pending = await self._restore_messages(
-                saved.summary, saved.messages, forking=forking, unattended=unattended
+                saved.summary, saved.messages, forking=forking, unattended=unattended, fork=fork
             )
             summary = saved.summary
             notice = f'Resumed {summary.title} ({summary.id}).{warning}'
@@ -1720,9 +1724,13 @@ class Session(Generic[DepsT, OutputT]):
         *,
         forking: SessionConflict | None,
         unattended: bool = False,
+        fork: bool = False,
     ) -> tuple[list[ModelMessage], str, PendingDeferred | None]:
         """Resolve restored messages, notice suffix, and matching pending deferred state for `summary`."""
-        pending = await self._load_pending_deferred(summary, forking=forking)
+        # A restore about to be forked (busy-fork or startup `--fork-session`) drops the pause as
+        # interrupted history, so don't restore it: the notice must carry the interrupted wording,
+        # not a re-ask/denied promise.
+        pending = await self._load_pending_deferred(summary, forking=forking) if forking is None and not fork else None
         if pending is not None:
             return pending.messages, pending_notice(pending.requests, unattended=unattended), pending
         messages = saved_messages
