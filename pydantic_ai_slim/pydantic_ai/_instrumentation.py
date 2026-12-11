@@ -1648,11 +1648,14 @@ def record_denied_tool_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> 
 
     Nothing is recorded while a durable engine is replaying the run either: the denial
     was already recorded when the run first ran, and the replayed run's span can still
-    be exported once the engine catches up, so recording again would duplicate it.
+    be exported once the engine catches up, so recording again would duplicate it. An
+    engine that reports no replay state can only drop replayed telemetry with the rest
+    of the run's spans, so the event follows them.
     """
     if (replay := replay_snapshot_now()) is not None and replay.replayed():
         return
-    if isinstance(ctx.tracer, NoOpTracer):
+    # A context rebuilt inside a durable unit may not carry `tracer`, and reading a field it doesn't carry raises.
+    if 'tracer' not in ctx.__dataclass_fields__ or isinstance(ctx.tracer, NoOpTracer):
         return
     if not ctx.run_id or get_baggage(RUN_ID_BAGGAGE_KEY) != ctx.run_id:
         return

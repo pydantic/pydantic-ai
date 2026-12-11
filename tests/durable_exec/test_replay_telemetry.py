@@ -13,7 +13,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
-from tests.durable_exec.span_utils import approval_decision_events
+from tests.conftest import approval_decision_events
 
 
 def _span_names(capfire: CaptureLogfire) -> list[str]:

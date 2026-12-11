@@ -2208,8 +2208,28 @@ async def test_stalled_utterances_get_a_chat_span_each() -> None:
     assert [(s.attributes or {}).get('gen_ai.usage.input_tokens') for s in chat_spans] == [60, 70]
 
 
-@pytest.mark.parametrize('approved', [True, False])
-async def test_session_records_approval_decisions_for_approvals_only(approved: bool) -> None:
+@pytest.mark.parametrize(
+    ('approved', 'expected_events'),
+    [
+        (
+            True,
+            [
+                (
+                    'execute_tool transfer_funds',
+                    {
+                        'gen_ai.tool.call.id': 'c1',
+                        'gen_ai.tool.name': 'transfer_funds',
+                        'pydantic_ai.approval.approved': True,
+                    },
+                )
+            ],
+        ),
+        (False, []),
+    ],
+)
+async def test_session_records_approval_decisions_for_approvals_only(
+    approved: bool, expected_events: list[tuple[str, dict[str, str | bool]]]
+) -> None:
     """A session doesn't attach the run baggage the denial recorder checks, so only an approval is recorded.
 
     Not a VCR test: the event depends on no provider behavior.
@@ -2241,17 +2261,4 @@ async def test_session_records_approval_decisions_for_approvals_only(approved: b
         for span in exporter.get_finished_spans()
         for event in span.events
         if event.name == 'pydantic_ai.approval.decision'
-    ] == (
-        [
-            (
-                'execute_tool transfer_funds',
-                {
-                    'gen_ai.tool.call.id': 'c1',
-                    'gen_ai.tool.name': 'transfer_funds',
-                    'pydantic_ai.approval.approved': True,
-                },
-            )
-        ]
-        if approved
-        else []
-    )
+    ] == expected_events

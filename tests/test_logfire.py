@@ -75,11 +75,10 @@ from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_ai.usage import RequestUsage
-from tests.durable_exec.span_utils import approval_decision_events
 from tests.function_model_prefix import HOOK_REWRITES_REQUEST, INSTRUCTIONS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
-from .conftest import IsDatetime, IsInt, IsStr, strip_logfire_metrics, try_import
+from .conftest import IsDatetime, IsInt, IsStr, approval_decision_events, strip_logfire_metrics, try_import
 from .continuation_utils import ScriptedContinuationModel, StreamSegment
 
 with try_import():
