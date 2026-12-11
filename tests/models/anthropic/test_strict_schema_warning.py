@@ -318,19 +318,6 @@ def test_no_warning_unless_the_tool_asks_for_strict(case: str):
             {'type': 'object', 'properties': {'old': {'type': 'string', 'deprecated': True}}}, None, id='deprecated'
         ),
         pytest.param(_DISCRIMINATED_UNION_SCHEMA, None, id='discriminated-union'),
-        pytest.param(
-            {'anyOf': [{'type': 'string'}, {'type': 'integer'}], 'additionalProperties': {'type': 'string'}},
-            "Tool 'lookup': .*`additionalProperties`",
-            id='additional-properties-beside-any-of',
-        ),
-        pytest.param(
-            {
-                'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'boolean'}],
-                'oneOf': [{'type': 'string'}, {'type': 'integer'}],
-            },
-            "Tool 'lookup': .*`oneOf`",
-            id='one-of-beside-any-of',
-        ),
     ],
 )
 def test_non_constraint_keywords_do_not_warn(schema: JsonSchema, expected_warning: str | None):
@@ -348,6 +335,36 @@ def test_non_constraint_keywords_do_not_warn(schema: JsonSchema, expected_warnin
     else:
         with pytest.warns(UserWarning, match=expected_warning):
             _model().customize_request_parameters(parameters)
+
+
+@pytest.mark.parametrize(
+    ('schema', 'expected_warning'),
+    [
+        pytest.param(
+            {'anyOf': [{'type': 'string'}, {'type': 'integer'}], 'additionalProperties': {'type': 'string'}},
+            "Tool 'lookup': .*`additionalProperties`",
+            id='additional-properties-beside-any-of',
+        ),
+        pytest.param(
+            {
+                'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'boolean'}],
+                'oneOf': [{'type': 'string'}, {'type': 'integer'}],
+            },
+            "Tool 'lookup': .*`oneOf`",
+            id='one-of-beside-any-of',
+        ),
+    ],
+)
+def test_lost_keyword_outside_an_sdk_rewrite_warns(schema: JsonSchema, expected_warning: str):
+    """The SDK replaces only an object's `additionalProperties` and rewrites `oneOf` only without an `anyOf`.
+
+    Elsewhere the keyword is moved into the description or dropped, so its loss is reported.
+
+    Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
+    """
+    parameters = ModelRequestParameters(function_tools=[_lookup('lookup', True, schema)])
+    with pytest.warns(UserWarning, match=expected_warning):
+        _model().customize_request_parameters(parameters)
 
 
 def test_dict_field_raises_only_its_own_warning():
