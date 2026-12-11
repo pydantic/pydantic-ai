@@ -6886,17 +6886,18 @@ def _load_reveals(
 ) -> dict[int, _messages.ToolAvailabilityDeltaPart]:
     """The `ToolAvailabilityDeltaPart` revealing the tools of each load in `records`, keyed by the load's `id()`.
 
-    A load from code is queued before its capability's toolsets are listed, so it's queued without one.
+    A load from code is queued before its capability's toolsets are listed, so it's queued without one. A load
+    recorded again after a compaction inside a model request already carries its reveal, so it gets no second one.
     """
     tool_defs = {name: tool.tool_def for name, tool in (ctx.deps.tool_manager.tools or {}).items()}
     reveals: dict[int, _messages.ToolAvailabilityDeltaPart] = {}
-    for record in records:
-        names = (
-            sorted(
-                {name for capability_id in record.loaded for name in capability_tool_names(tool_defs, capability_id)}
-            )
-            if isinstance(record, _messages.CapabilityLoadDeltaPart)
-            else []
+    for record, following in zip(records, [*records[1:], None]):
+        if not isinstance(record, _messages.CapabilityLoadDeltaPart) or isinstance(
+            following, _messages.ToolAvailabilityDeltaPart
+        ):
+            continue
+        names = sorted(
+            {name for capability_id in record.loaded for name in capability_tool_names(tool_defs, capability_id)}
         )
         if names:
             reveals[id(record)] = _messages.ToolAvailabilityDeltaPart(
