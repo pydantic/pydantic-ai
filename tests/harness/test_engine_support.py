@@ -259,7 +259,7 @@ def test_a_pending_engine_lists_only_refusals_every_engine_makes(engine: Engine,
         assert cell.match is not None, f'{engine} refuses {name} without naming what it raises'
         capabilities: list[AbstractCapability[None]] = [*build_case(name, tmp_path / name), RecordingDurability()]
         with pytest.raises(UserError, match=cell.match):
-            Agent('test', capabilities=capabilities)
+            Agent('test', deps_type=type(None), capabilities=capabilities)
 
 
 def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
