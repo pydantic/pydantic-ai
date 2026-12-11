@@ -4,7 +4,7 @@ import asyncio
 import copy
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Hashable, Mapping
 from contextlib import nullcontext
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, replace
@@ -64,6 +64,7 @@ from ._agent import DBOSParallelExecutionMode
 from ._concurrent_units import (
     run_handed_over_unit,
     run_unit,
+    run_workflow_id,
     unit_workflow_id,
     units_patched,
     workflow_run_scope,
@@ -589,6 +590,10 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
     async def can_scope_concurrent_units(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or await self._units_patched()
+
+    def _run_scope(self, ctx: RunContext[AgentDepsT]) -> Hashable:
+        # Workflows can each run a run with the same explicit ID, as event reservations allow for.
+        return (run_workflow_id(), ctx.run_id)
 
     async def _units_patched(self) -> bool:
         """Whether this workflow runs concurrent work in units: not one recorded before them, nor a legacy one."""

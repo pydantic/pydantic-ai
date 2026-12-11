@@ -16,7 +16,7 @@ import hashlib
 from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine, Generator
 from contextlib import contextmanager
-from contextvars import Context, copy_context
+from contextvars import Context, ContextVar, copy_context
 from typing import Any, TypeVar
 
 import anyio
@@ -42,14 +42,19 @@ _units_patched: dict[str, asyncio.Future[bool]] = {}
 _open_runs: Counter[str] = Counter()
 """The agent runs open in each workflow running here, by ID, so its probe is forgotten once the last one ends."""
 
+_run_workflow_id: ContextVar[str | None] = ContextVar('_run_workflow_id', default=None)
+"""The workflow ID of the agent run open here, which work its units run keeps, unlike `DBOS.workflow_id`."""
+
 
 @contextmanager
 def workflow_run_scope(workflow_id: str) -> Generator[None]:
-    """Keep the workflow's probe while an agent run is open in it."""
+    """Keep the workflow's probe while an agent run is open in it, and the workflow as the run's."""
     _open_runs[workflow_id] += 1
+    token = _run_workflow_id.set(workflow_id)
     try:
         yield
     finally:
+        _run_workflow_id.reset(token)
         _open_runs[workflow_id] -= 1
         if not _open_runs[workflow_id]:
             del _open_runs[workflow_id]
@@ -79,6 +84,11 @@ async def units_patched() -> bool:
         raise
     probe.set_result(patched)
     return patched
+
+
+def run_workflow_id() -> str | None:
+    """The workflow ID of the agent run open here, also in its units' workflows, or the workflow's outside a run."""
+    return _run_workflow_id.get() or DBOS.workflow_id
 
 
 def _unit_body(unit_id: str) -> asyncio.Future[Callable[[], Awaitable[Any]]]:

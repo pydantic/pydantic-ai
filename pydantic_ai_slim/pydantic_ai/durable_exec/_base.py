@@ -12,6 +12,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Generator,
+    Hashable,
     Mapping,
     Sequence,
 )
@@ -886,13 +887,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self._event_stream_handler = event_stream_handler
         self._process_event_stream = ProcessEventStream(event_stream_handler) if event_stream_handler else None
         self._toolsets_by_id: dict[str, WrapperToolset[AgentDepsT]] = {}
-        self._tool_call_executions: dict[str | None, Counter[tuple[int, str | None]]] = {}
+        # The per-run state below is keyed by `_run_scope`, as one capability can run several durable runs at once.
+        self._tool_call_executions: dict[Hashable, Counter[tuple[int, str | None]]] = {}
         """How many times each durable run has executed each tool call, by run step and tool call ID."""
-        self._dispatched_tool_calls: dict[str | None, dict[tuple[int, str], deque[UnitRunner]]] = {}
+        self._dispatched_tool_calls: dict[Hashable, dict[tuple[int, str], deque[UnitRunner]]] = {}
         """The runners of each durable run's dispatched tool call executions, by run step and tool call ID."""
-        self._unit_counts: dict[str | None, Counter[str]] = {}
+        self._unit_counts: dict[Hashable, Counter[str]] = {}
         """How many units of each kind each durable run has named with `next_concurrent_unit_key`."""
-        self._undispatched_runs: set[str | None] = set()
+        self._undispatched_runs: set[Hashable] = set()
         """The runs resumed before their tools were prepared, whose tool calls `prepare_tools` makes sequential."""
         self._wrapper_toolset_leaf_ids: frozenset[str] = frozenset()
         self._bound_model_operations: _BoundModelOperations | None = None
@@ -1838,6 +1840,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         sleep_scope = (
             set_agent_graph_sleep(partial(self._sleep_in_container, ctx.run_id)) if has_timer else nullcontext()
         )
+        scope = self._run_scope(ctx)
         try:
             with _refuse_unsupported_external_events(self.engine_name), sleep_scope:
                 if not self.engine_spec.sequential_tools_in_durable_context or agent is None:
@@ -1845,10 +1848,18 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 with agent.parallel_tool_call_execution_mode('sequential'):
                     return await handler()
         finally:
-            self._tool_call_executions.pop(ctx.run_id, None)
-            self._dispatched_tool_calls.pop(ctx.run_id, None)
-            self._unit_counts.pop(ctx.run_id, None)
-            self._undispatched_runs.discard(ctx.run_id)
+            self._tool_call_executions.pop(scope, None)
+            self._dispatched_tool_calls.pop(scope, None)
+            self._unit_counts.pop(scope, None)
+            self._undispatched_runs.discard(scope)
+
+    def _run_scope(self, ctx: RunContext[AgentDepsT]) -> Hashable:
+        """What tells this durable run apart from the others the capability runs, for its per-run state.
+
+        The run ID, which an engine whose containers can each run a run with the same explicit ID qualifies with the
+        container's.
+        """
+        return ctx.run_id
 
     async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner | None:
         """Name the durable units of work that will run alongside other work of the run, at the point it's dispatched.
@@ -1883,7 +1894,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
         Each call takes the next key for `kind`, so call it once per unit, from the run's own code, in dispatch order.
         """
-        counts = self._unit_counts.setdefault(ctx.run_id, Counter())
+        counts = self._unit_counts.setdefault(self._run_scope(ctx), Counter())
         index = counts[kind]
         counts[kind] += 1
         return _unit_key(kind, ctx.run_id, index)
@@ -1892,14 +1903,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], *, node: AgentNode[AgentDepsT]
     ) -> AgentNode[AgentDepsT]:
         """Dispatch, in call order, each tool call of a response that runs alongside the response's other calls."""
-        self._undispatched_runs.discard(ctx.run_id)
+        self._undispatched_runs.discard(self._run_scope(ctx))
         if not isinstance(node, CallToolsNode) or not self.in_durable_context:
             return node
         manager = ctx.tool_manager
         if manager is None or manager.tools is None:
             # A run resumed with deferred tool results gets here before its tools are prepared for the step, so
             # `prepare_tools` runs them one at a time instead.
-            self._undispatched_runs.add(ctx.run_id)
+            self._undispatched_runs.add(self._run_scope(ctx))
             return node
         if manager.get_parallel_execution_mode() == 'sequential' or not self.isolates_tool_calls(ctx):
             return node
@@ -1923,7 +1934,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         A tool that already has units of its own runs as it is. Each occurrence of a call ID gets a runner of its own.
         """
         occurrences: Counter[str] = Counter()
-        runners = self._dispatched_tool_calls.setdefault(ctx.run_id, {})
+        runners = self._dispatched_tool_calls.setdefault(self._run_scope(ctx), {})
         for call, tool_def in concurrent:
             occurrences[call.tool_call_id] += 1
             dispatched = runners.setdefault((ctx.run_step, call.tool_call_id), deque())
@@ -1940,7 +1951,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """
         if not self.in_durable_context or not self.isolates_tool_calls(ctx):
             return tool_defs
-        resumed = ctx.run_id in self._undispatched_runs
+        resumed = self._run_scope(ctx) in self._undispatched_runs
         return [
             replace(tool_def, sequential=True) if resumed or tool_def.durable is False else tool_def
             for tool_def in tool_defs
@@ -1980,7 +1991,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """
         if ctx.run_id is not None and _executing_tool_call.get() == ctx.run_id:
             return await handler(args)
-        dispatched = self._dispatched_tool_calls.get(ctx.run_id, {}).get((ctx.run_step, call.tool_call_id))
+        dispatched = self._dispatched_tool_calls.get(self._run_scope(ctx), {}).get((ctx.run_step, call.tool_call_id))
         token = _executing_tool_call.set(ctx.run_id)
         try:
             with run_tool_calls_sequentially(ctx.run_id) if self.isolates_tool_calls(ctx) else nullcontext():
@@ -2003,7 +2014,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     def _tool_call_key(self, ctx: RunContext[AgentDepsT], call: ToolCallPart) -> str:
         """The key naming the next execution of `call` for `dispatch_concurrent_unit`."""
         # A capability can execute a tool call more than once, and each execution gets its own key.
-        executions = self._tool_call_executions.setdefault(ctx.run_id, Counter())
+        executions = self._tool_call_executions.setdefault(self._run_scope(ctx), Counter())
         execution = executions[(ctx.run_step, call.tool_call_id)]
         executions[(ctx.run_step, call.tool_call_id)] += 1
         return _unit_key('tool', ctx.run_id, ctx.run_step, execution, call.tool_call_id)

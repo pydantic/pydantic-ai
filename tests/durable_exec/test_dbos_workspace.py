@@ -20,7 +20,13 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext, Tool, ToolOutput
-from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, Toolset, ValidatedToolArgs
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    SetToolMetadata,
+    Toolset,
+    ValidatedToolArgs,
+    WrapToolExecuteHandler,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -712,6 +718,89 @@ async def test_dbos_a_unit_whose_run_has_ended_fails_instead_of_waiting(dbos: DB
     with pytest.raises(RuntimeError, match='that started this unit has ended'):
         await handle.get_result(polling_interval_sec=0.01)
     assert orphan_id not in concurrent_units._unit_bodies  # pyright: ignore[reportPrivateUsage]
+
+
+b_dispatched: anyio.Event
+a_done: anyio.Event
+
+
+async def meet(ctx: RunContext[None], label: str) -> str:
+    body_runs.append(f'{ctx.prompt}:{label}')
+    await ctx.workspace.write_text(f'{label}.txt', label)
+    if ctx.prompt == 'A':
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await b_dispatched.wait()
+    return f'{ctx.prompt}:{await ctx.workspace.read_text(f"{label}.txt")}'
+
+
+class _HoldB(AbstractCapability[None]):
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        if ctx.prompt == 'B':
+            b_dispatched.set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await a_done.wait()
+        return await handler(args)
+
+
+def _meet_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) > 1:
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[ToolCallPart('meet', {'label': label}, tool_call_id=label) for label in ('a', 'b')])
+
+
+meet_agent = Agent(
+    FunctionModel(_meet_model),
+    name='dbos_meet',
+    deps_type=type(None),
+    tools=[meet],
+    capabilities=[provider.capability(), _HoldB(), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def same_run_id_workflow(prompt: str) -> list[str]:
+    result = await meet_agent.run(prompt, run_id='shared')
+    return [str(p.content) for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+
+
+async def test_dbos_workflows_sharing_a_run_id_keep_their_own_units(dbos: DBOS) -> None:
+    """Concurrent workflows whose runs share an explicit `run_id` each run their tool calls in units of their own."""
+    global b_dispatched, a_done
+    b_dispatched, a_done = anyio.Event(), anyio.Event()
+    body_runs.clear()
+    provider.reset()
+    first, second = str(uuid.uuid4()), str(uuid.uuid4())
+
+    async def run_a() -> list[str]:
+        with SetWorkflowID(first):
+            try:
+                return await same_run_id_workflow('A')
+            finally:
+                a_done.set()
+
+    async def run_b() -> list[str]:
+        with SetWorkflowID(second):
+            return await same_run_id_workflow('B')
+
+    results = await asyncio.gather(run_a(), run_b())
+    assert results == [['A:a', 'A:b'], ['B:a', 'B:b']]
+    units = {
+        workflow_id: [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-unit-')]
+        for workflow_id in (first, second)
+    }
+    assert {workflow_id: len(found) for workflow_id, found in units.items()} == {first: 2, second: 2}
+    durability = DBOSDurability.from_agent(meet_agent)
+    assert durability is not None
+    assert durability._dispatched_tool_calls == {}  # pyright: ignore[reportPrivateUsage]
+    assert durability._tool_call_executions == {}  # pyright: ignore[reportPrivateUsage]
 
 
 # --- The replay-stable workspace create token ---------------------------------------------------

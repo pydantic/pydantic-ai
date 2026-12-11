@@ -11,7 +11,7 @@ except ImportError as _import_error:
     ) from _import_error
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
@@ -134,6 +134,11 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
 
     def isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         return self.in_durable_context
+
+    def _run_scope(self, ctx: RunContext[AgentDepsT]) -> Hashable:
+        # Tasks can each run a run with the same explicit ID.
+        task = current_async_task_context()
+        return (task.task_id if task is not None else None, ctx.run_id)
 
     async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner | None:
         """Scope the steps the unit uses under `key`, so they're numbered apart from other concurrent work's."""
