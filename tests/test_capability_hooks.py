@@ -21,11 +21,12 @@ import anyio
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai import ModelResponseOrigin, RetryFeedbackPart, UsageLimitUnavailableWarning
+from pydantic_ai import ModelResponseOrigin, ModelSelectionContext, RetryFeedbackPart, UsageLimitUnavailableWarning
 from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent, capture_run_messages
 from pydantic_ai.capabilities import (
     CombinedCapability,
+    SelectModel,
     ToolSearch,
     UseThreadExecutor,
 )
@@ -1761,9 +1762,55 @@ class TestStreamingHooks:
                         timestamp=IsDatetime(),
                         outcome='interrupted',
                     )
-                ]
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
             )
         )
+
+    async def test_model_selection_on_resume_sees_the_interrupted_calls_closed_out(self):
+        """A resumed run's model selection sees the history the run sends: the unchecked calls closed out, not pending.
+
+        A unit test rather than a VCR test: model selection previews framework-internal history, so there is no
+        provider request to record, and a `FunctionModel` stream that raises stands in for the cut-off response.
+        """
+        sent: list[list[ModelMessage]] = []
+
+        async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            yield {0: DeltaToolCall(name='do_work', json_args='{}', tool_call_id='call-1')}
+            raise RuntimeError('stream broke')
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(list(messages))
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond, stream_function=stream_function))
+
+        @agent.tool_plain
+        def do_work() -> str:  # pragma: no cover
+            return 'worked'
+
+        with capture_run_messages() as messages:
+            with pytest.raises(RuntimeError, match='stream broke'):
+                async with agent.run_stream('go') as result:
+                    await result.get_output()  # pragma: no cover
+
+        selected: list[list[ModelMessage]] = []
+
+        def select(ctx: ModelSelectionContext[None]) -> Model:
+            selected.append(list(ctx.messages))
+            return FunctionModel(respond)
+
+        await agent.run(message_history=messages, capabilities=[SelectModel(select)])
+
+        [selection_messages] = selected
+        closing = selection_messages[-1]
+        assert isinstance(closing, ModelRequest)
+        assert [(part.tool_call_id, part.outcome) for part in closing.parts if isinstance(part, ToolReturnPart)] == [
+            ('call-1', 'interrupted')
+        ]
+        assert [part.tool_call_id for part in sent[0][-1].parts if isinstance(part, ToolReturnPart)] == ['call-1']
 
     async def test_interrupted_text_response_is_not_taken_as_output_when_resumed(self):
         """A resumed run doesn't take a cut-off text response as its output: it asks the model again.

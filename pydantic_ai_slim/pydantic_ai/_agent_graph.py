@@ -1883,9 +1883,9 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         response, run_context = await self._adopt_resumed_response(ctx, messages, len(messages) - 1)
         if _after_model_request_skipped(response):
             # The run stopped before the response reached `after_model_request` (`_interrupted_stream_response`), so
-            # the hooks never passed a verdict on it. Keep it for its history and billing only: close out its tool
-            # calls and send a request after it, as a new prompt does, instead of acting on it unchecked.
-            messages[:] = _repair_dangling_tool_calls(messages, repair_last_response=True)
+            # the hooks never passed a verdict on it. `_repair_interrupted_tail` already closed out the tool calls of
+            # one that made any, so this one is text: keep it for its history and billing only, and send a request
+            # after it instead of taking it as output unchecked.
             return await self._new_request_node(ctx, messages, run_context)
         if response.tool_calls:
             # Pending tool calls must be processed before any new ModelRequest, regardless
@@ -2116,18 +2116,18 @@ def _repair_interrupted_tail(
     A trailing request interrupted during tool execution means the last response's still-unanswered
     calls will never be executed. A response that was itself cut off (e.g. a cancelled stream), or that
     the run stopped before acting on (e.g. one that crossed a token or cost usage limit), and is followed
-    by a new prompt won't have its calls executed either. Both get synthesized returns. A
-    'complete' trailing request (e.g. from a run that ended in `DeferredToolRequests`) is left alone:
-    its response's open calls may still receive `deferred_tool_results`.
+    by a new prompt won't have its calls executed either. Nor will a response the run stopped before
+    `after_model_request` saw, new prompt or not: the hooks never passed a verdict on it. All of these get
+    synthesized returns. A 'complete' trailing request (e.g. from a run that ended in `DeferredToolRequests`)
+    is left alone: its response's open calls may still receive `deferred_tool_results`.
     """
     if not messages:
         return messages
     last_message = messages[-1]
     if (isinstance(last_message, _messages.ModelRequest) and last_message.state == 'interrupted') or (
-        has_new_prompt
-        and isinstance(last_message, _messages.ModelResponse)
-        and last_message.state == 'interrupted'
+        isinstance(last_message, _messages.ModelResponse)
         and last_message.tool_calls
+        and ((has_new_prompt and last_message.state == 'interrupted') or _after_model_request_skipped(last_message))
     ):
         return _repair_dangling_tool_calls(messages, repair_last_response=True)
     return messages
