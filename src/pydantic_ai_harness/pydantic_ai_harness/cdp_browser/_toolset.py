@@ -278,7 +278,7 @@ returning the whole HTML. Prefer one JavaScript expression that returns structur
 so if what you need is missing, wait briefly and evaluate again.
 
 `Page.captureScreenshot` returns the image itself. Page dialogs (`alert`, `confirm`, `prompt`) are dismissed.
-{reach}: {hosts}. A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.\
+{reach}: {hosts}. A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or `net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.\
 """
 
 DRIVE_INSTRUCTIONS = """

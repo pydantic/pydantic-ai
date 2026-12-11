@@ -27,6 +27,7 @@ from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityPart,
+    CapabilitySource,
     CompactionPart,
     DataCapabilityPart,
     ImageUrl,
@@ -100,7 +101,12 @@ def _history() -> list[ModelMessage]:
         ModelResponse(parts=[TextPart('{"summary": "ok"}')]),
         # After the compaction, which supersedes an instruction change before it.
         ModelRequest(
-            parts=[CompactionPart(content=SUMMARY), InstructionDeltaPart(id=NOTES_ID, content=DELTA, authority='none')]
+            parts=[
+                CompactionPart(content=SUMMARY),
+                InstructionDeltaPart(
+                    id=NOTES_ID, content=DELTA, source=CapabilitySource(capability_id='notes', authority='none')
+                ),
+            ]
         ),
     ]
 
@@ -214,7 +220,9 @@ def test_a_short_application_text_inside_lowered_text_does_not_hide_it() -> None
         ToolReturnPart('fetch', [LOW, ImageUrl('https://example.com/chart.png')], tool_call_id='c1'),
         RetryFeedbackPart(content=LOW, retry=RetryInfo(cause='model_retry')),
         CompactionPart(content=LOW),
-        InstructionDeltaPart(id=NOTES_ID, content=LOW, authority='none'),
+        InstructionDeltaPart(
+            id=NOTES_ID, content=LOW, source=CapabilitySource(capability_id='notes', authority='none')
+        ),
         SpeechPart(speaker='user', transcript=LOW),
         FetchedPagePart(content=LOW, source=ToolResultSource(tool_name='fetch')),
         FetchedPagePart(content=[TextContent(LOW)], source=ToolResultSource(tool_name='fetch')),
@@ -266,7 +274,9 @@ def test_a_legacy_retry_prompts_validation_errors_are_looked_for_as_the_text_tha
 @pytest.mark.parametrize(
     'part',
     [
-        InstructionDeltaPart(id=NOTES_ID, content=None, authority='none'),
+        InstructionDeltaPart(
+            id=NOTES_ID, content=None, source=CapabilitySource(capability_id='notes', authority='none')
+        ),
         SpeechPart(speaker='user'),
         ToolAvailabilityDeltaPart(tools_added=['fetch']),
     ],
