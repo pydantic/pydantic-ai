@@ -610,9 +610,19 @@ async def test_a_nested_run_on_a_durable_case_model_is_answered_and_counted() ->
 @pytest.mark.parametrize(
     'name',
     [
-        pytest.param(name, marks=pytest.mark.moves_cache_prefix(reason=reason))
-        if (reason := case.calls.moves_cache_prefix)
-        else pytest.param(name)
+        pytest.param(
+            name,
+            marks=[
+                *([pytest.mark.moves_cache_prefix(reason=reason)] if (reason := case.calls.moves_cache_prefix) else []),
+                # The test runs the calls, so a case whose calls launch a Python interpreter is marked like in
+                # `contract_cases(..., runs_calls=True)`.
+                *(
+                    [pytest.mark.subprocess(reason=launches, conditional=True)]
+                    if (launches := case.calls.launches_python)
+                    else []
+                ),
+            ],
+        )
         for name, case in sorted(CASES.items())
         if name in PUBLIC and case.calls is not None
     ],
