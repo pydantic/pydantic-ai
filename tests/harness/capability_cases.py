@@ -156,8 +156,6 @@ from ..append_only import CLOCK, Fixture, ToolCall, discover_capabilities
 from ..capability_cases import (
     ECHO,
     ECHO_STEPS,
-    SCENARIO_SUPPORT,
-    SUITE_ENGINES,
     Anonymous,
     Calls,
     CapabilityCase,
@@ -615,7 +613,7 @@ def _tracks_in_flight_work(ctx: RunContext[None]) -> bool:
 
 _BACKGROUND_ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed from the background'}),)
 """`ECHO` with text found nowhere else in the request: the background result becomes a capability part, which the voice
-check finds on the wire by its text, and `ECHO`'s `'hi'` also turns up inside other words, such as `this`."""
+check finds on the wire by its text."""
 
 
 def _background_echo(_: Path) -> list[AbstractCapability[None]]:
@@ -1069,8 +1067,7 @@ CASES: dict[str, CapabilityCase] = {
                 ]
             ),
             # Under DBOS the delegation runs inline in the workflow, so recovery sends the helper's request again: its
-            # `ENGINE_SUPPORT` cell is `broken`, and `test_dbos_recovery_sends_the_sub_agents_delegate_request_again`
-            # pins the repeat (#16919).
+            # cell in DBOS's support table is `broken`, matching exactly that repeat (#16919).
             durable_steps=DurableSteps(temporal=('toolset__sub_agents__call_tool',), requests=('sub_agents.helper',)),
         ),
     ),
@@ -1125,11 +1122,9 @@ CASES: dict[str, CapabilityCase] = {
             _background_echo,
             durable_steps=ECHO_STEPS,
             follow_ups=1,
-            foreground_under=tuple(
-                engine
-                for engine in SUITE_ENGINES
-                if SCENARIO_SUPPORT['BackgroundTools.runs_in_background'][engine].level == 'limited'
-            ),
+            # The engines whose support table runs `BackgroundTools.runs_in_background` in the foreground (`limited`)
+            # and run the suite. Not read from the tables, as importing one imports its engine's SDK.
+            foreground_under=('dbos',),
         ),
     ),
     'BenchmarkInstructions': CapabilityCase(
@@ -1857,14 +1852,14 @@ CASES: dict[str, CapabilityCase] = {
         Collides('its toolset registers its browser tools under fixed names'),
         requires='browser_use',
         # Only the browser-use CI job installs `browser_use`, so only that job runs both durable suites for this
-        # case. Under DBOS its first run must make the `requests` below, and recovering it makes both again (its
-        # `ENGINE_SUPPORT` cell is `broken`, and `test_dbos_recovery_sends_the_browser_agents_requests_again` pins the
-        # repeat). Temporal refuses it without `llm` (its cell is `refused`), so it records nothing there.
+        # case. Under DBOS its first run must make the `requests` below, and recovering it makes both again (its DBOS
+        # cell is `broken`, matching the repeat). Temporal refuses it without `llm` (its cell is `refused`), so it
+        # records nothing there.
         calls=Calls(
             (('browse_web', {'task': 'Find the price of the Pro plan.'}),),
             _browser_use,
-            # Its stand-in browser agent's two requests, one per step, which `_durable_cases` counts under
-            # `UNPROMPTED_REQUEST`, the second one numbered.
+            # Its stand-in browser agent's two requests, one per step: `DurableEngineSuite` counts a capability's own
+            # run on the run's model as `model.unprompted_request`, numbering each one after the first.
             durable_steps=DurableSteps(requests=('model.unprompted_request', 'model.unprompted_request.2')),
         ),
     ),
