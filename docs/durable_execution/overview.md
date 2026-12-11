@@ -156,7 +156,7 @@ Where the wait is refused, end the run with [`DeferredToolRequests`](../deferred
 
 On AWS Lambda, Absurd and pgtask, a wait can't be combined with background work. AWS Lambda and, by default, Absurd and pgtask run tool calls one at a time, so `BackgroundTools` runs them in the foreground. On all three, `ctx.in_flight` raises a [`UserError`][pydantic_ai.exceptions.UserError] ([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)), and on Absurd and pgtask `BackgroundTools` refuses `parallel_execution_mode='parallel_ordered_events'` with one. Once `ctx.in_flight` is available on Absurd and pgtask ([#16537](https://github.com/pydantic/pydantic-ai/issues/16537)), work the run waits for will finish before the run parks, each within its tool's timeout, as parking ends the run.
 
-While a run waits, a stream consumer sees a `DeferredToolCallsWaitStartEvent`, and a `DeferredToolCallsWaitEndEvent` once the wait ends, outside durable execution and on Temporal. On DBOS, AWS Lambda, Absurd and pgtask, the run waits without them ([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)).
+While a run waits, a stream consumer sees a [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent], and a [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] once the wait ends, outside durable execution and on Temporal. On DBOS, AWS Lambda, Absurd and pgtask, the run waits without them ([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)).
 
 ## Secrets in tool arguments
 

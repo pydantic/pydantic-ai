@@ -72,6 +72,9 @@ class RunDurability:
         durability capability's
         [`external_event_waiter()`][pydantic_ai.durable_exec.BaseDurabilityCapability.external_event_waiter] returns
         a waiter, and `False` when the engine refuses the wait with a [`UserError`][pydantic_ai.exceptions.UserError].
+        An engine that installs its waiter around the run itself instead, with
+        [`external_event_scope`][pydantic_ai.external_events.external_event_scope], still waits through it, but reads
+        `False` here.
 
         Outside a durable workflow or flow it's `True`: a run that isn't durable waits in process, until code in the
         same process resolves the token. Inside a durable unit, such as a tool call in a Temporal activity, it's `True`

@@ -17,8 +17,9 @@ holds no compute while it lasts. Engines whose API hands out tokens map onto it 
 durable functions call it a callback, Restate an awakeable, Trigger.dev a waitpoint token, Vercel
 Workflow a hook. An engine returns an [`ExternalEventWaiter`][pydantic_ai.external_events.ExternalEventWaiter]
 from its durability capability's
-[`external_event_waiter()`][pydantic_ai.durable_exec.BaseDurabilityCapability.external_event_waiter], which installs
-it for each durable agent run with [`external_event_scope`][pydantic_ai.external_events.external_event_scope].
+[`external_event_waiter()`][pydantic_ai.durable_exec.BaseDurabilityCapability.external_event_waiter], and
+`BaseDurabilityCapability.wrap_run` installs it for each durable agent run with
+[`external_event_scope`][pydantic_ai.external_events.external_event_scope].
 In the durable runs of an engine that installs none, such as Prefect so far, the wait is refused:
 a wait in process would not be recorded, so a replay would ask again, could get a different answer than
 the one the run already acted on, and diverge from the engine's history.
@@ -126,6 +127,10 @@ async def _before_park(token: str) -> None:
     run's `'drain'` in-flight work is to finish before the run parks, each piece bounded by its tool's timeout, once
     `ctx.in_flight` is available there (https://github.com/pydantic/pydantic-ai/issues/16537): that is the decided
     behavior for Absurd and pgtask. Until then `ctx.in_flight` is refused on those engines, so no such work exists.
+    Making it live takes two changes: the Absurd and pgtask waiters have to call this, which needs the same answer
+    for histories recorded without it as announcing does (#13207), and `InFlightRegistry._durable_wait`, which drains
+    `'drain'` work after the wait, has to drain it here instead when `ctx.durability.keeps_tasks_across_waits` is
+    `False`.
     """
     if (on_wait := _on_wait.get()) is not None:
         await on_wait(token)
@@ -259,7 +264,7 @@ class _UnsupportedWaiter(ExternalEventWaiter):
 
 @contextmanager
 def _refuse_unsupported_external_events(engine_name: str) -> Generator[None]:
-    """Refuse waits inside, unless the engine already installed a waiter that supports them.
+    """Refuse waits inside, unless the code around the run already installed a waiter that supports them.
 
     Installed by `BaseDurabilityCapability.wrap_run` around every durable run, so that every engine
     refuses a wait it can't record instead of waiting in process.

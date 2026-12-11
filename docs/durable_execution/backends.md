@@ -389,18 +389,24 @@ encodes the workflow ID and an event key, calls `ask` in a local activity, or, w
 [DBOS one](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py)
 does the same with steps and a DBOS message.
 
-Once `ask` returned `None` and before your waiter suspends the run, the waiters in Pydantic AI and
-Pydantic AI Harness that announce the wait, the in-process one and Temporal's, tell the run, so a
-stream consumer sees a `DeferredToolCallsWaitStartEvent` while the wait lasts. The DBOS, AWS Lambda,
-Absurd and pgtask waiters don't yet ([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)):
-the event's dispatch adds a durable unit to histories those engines identify units by the order of.
-A waiter that doesn't announce still works; the run then waits without the event.
+An engine that installs its waiter around `super().wrap_run(...)` itself, as this page described
+before `external_event_waiter()` existed, still waits through it, but
+`ctx.durability.waits_for_external_events` reads `False` for it: return the waiter from
+`external_event_waiter()` instead.
 
-If your engine parks a run by ending it, as AWS Lambda, Absurd and pgtask do by raising an error
-listed in `control_flow_error_types`, any task the run still has running is cancelled, so
-[`ctx.durability.keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits]
-is `False` there. That's a private spec field for now, set on those three engines; ask on the
-[issue tracker](https://github.com/pydantic/pydantic-ai/issues) if your engine needs it.
+The in-process waiter and Temporal's announce the wait once `ask` returned `None` and before they
+suspend the run, so a stream consumer sees a
+[`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] while it
+lasts. Other waiters, including the DBOS, AWS Lambda, Absurd and pgtask ones, can't yet
+([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)); the run then waits without the event.
+
+AWS Lambda, Absurd and pgtask park a run by ending it, which cancels any task the run still has
+running, so [`ctx.durability.keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits]
+is `False` on them. It reads a private spec field set on those three engines, so it's `True` for an
+engine outside Pydantic AI and Pydantic AI Harness even if that engine parks by ending the run; ask on
+the [issue tracker](https://github.com/pydantic/pydantic-ai/issues) if yours needs it.
+[`ctx.durability.suspends_by_ending_run`][pydantic_ai.tools.RunDurability.suspends_by_ending_run] is
+read from `control_flow_error_types` instead, the errors an engine suspends the container with.
 
 Code inside a durable unit, such as a tool, can't wait: the wait has to be recorded in the run
 itself. `wait_for_external_event` rejects a call made inside
