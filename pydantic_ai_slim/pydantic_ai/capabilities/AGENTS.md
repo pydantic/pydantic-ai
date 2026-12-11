@@ -109,7 +109,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 
 ### Deferred capabilities, and restarting from any point
 
-- **What is loaded is read from the history**, never from memory in the process. This is the capabilities half of [Restart from any point](../AGENTS.md#message-history-invariant-restart-from-any-point), which owns the rule: a new run from any prefix of the history must offer the same catalog, the same loaded capabilities, the same instructions and the same tools. Anything else a capability has told the model belongs in the history or the conversation's state too. Run-scoped caches may reset.
+- **What is loaded is read from the history**, never from memory in the process. On a restart from any point, the catalog, the loaded capabilities, and the instructions, tools and authority a capability contributes come out as they were in the original run at that point, as [the owning rule](../AGENTS.md#message-history-invariant-restart-from-any-point) requires.
 - A compaction that removes a load records it again, and states the capability's instructions on that same request, whether it runs as a capability, in the provider, or inside a model request. (#11394, #16752, #17171) One made inside a model request restores loads only for responses a run produced: a history rebuilt without `run_id`, as a UI adapter does, resets them. (#17171)
 - A capability-owned tool can be called only once its capability is loaded, and a deferred tool only once it has been revealed. (#7271)
 - The catalog lists every deferred capability whether or not it's loaded, so loading one doesn't move the cached prefix. (#11103, #15774)
@@ -145,7 +145,7 @@ Bugs cluster in these classes. The issues and PRs cited are examples. A PR in th
 - Authority: `tests/test_capability_parts.py::test_with_authority_never_raises_authority`, `::test_with_authority_survives_a_fresh_instance_from_for_run`.
 - Deferred loading: `tests/test_capability_deferred_loading.py`, including `::test_deferred_capability_catalog_bytes_stable_across_turns`; `tests/test_loaded_capability_instructions.py`; `tests/test_capability_per_step.py::test_capability_a_resumed_run_lacks_is_unloaded_even_if_no_factory_returned_it`.
 - Loads across compaction: `tests/test_capability_compaction.py::test_capability_loads_survive_an_in_request_provider_compaction`, `::test_resuming_on_an_in_request_compaction_response_restores_the_load`, `::test_a_history_rebuilt_without_run_id_keeps_the_reset`.
-- Restart from any point: no test restarts a run from every prefix of a history. The tests above cover single points, so a PR that records or reads capability state adds its own restart test.
+- Restart from any point: a PR that records or reads capability state adds a test that restarts from each relevant point, as [the owning rule](../AGENTS.md#message-history-invariant-restart-from-any-point) requires.
 - Configuration: `tests/test_capability_native_or_local.py::test_restricted_instance_replaced_by_merge_raises`.
 - Specs: `tests/test_capability_spec.py`, `tests/harness/test_spec_conformance.py::test_schema_publishes_spec_parameters`. Realtime: `tests/realtime/test_capabilities.py::test_capability_with_uncalled_hook_warns`.
 - Durable: `tests/durable_exec/test_capability_durable_operation.py::test_two_durable_engines_for_one_run_are_refused_before_either_binds`, `::test_per_request_hook_dispatches_on_run_instance`.
