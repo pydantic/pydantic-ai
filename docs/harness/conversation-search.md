@@ -174,7 +174,7 @@ The instruction `ConversationSearch` adds follows `search_when`:
 - `'when_needed'` (default): search when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with.
 - `'always'`: search before acting. It costs more per task. `domain` names what the past runs are about, as in `domain='customer support'`.
 
-You can also ask only particular models to search before acting, such as GPT models and small models. Set `search_when='always'` when the agent runs on one of them, or keep the default and add a line per model with [ModelInstructions](../capabilities/model-instructions.md):
+For models your evals show under-search, such as `gpt-*` or small models, ask only those models to search before acting. [#17043](https://github.com/pydantic/pydantic-ai/issues/17043) measured the trade-off: the `'always'` line costs more per task. Turn off `ConversationSearch`'s own instruction and send both lines through [ModelInstructions](../capabilities/model-instructions.md), where the first matching pattern wins and `'*'` covers the other models:
 
 ```python {run_agent="agent"}
 from pydantic_ai import Agent
@@ -183,14 +183,18 @@ from pydantic_ai_harness.conversation_search import ConversationSearch, Snapshot
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
 
 store = InMemoryStepStore()
-check_first = 'Before acting, search your past runs for what they taught you.'
+when_needed = (
+    'The `search_conversation_history` tool searches earlier turns and past runs of this conversation. '
+    'Search them when the task depends on earlier work.'
+)
+always = 'Before acting, use `search_conversation_history` to search earlier turns and past runs of this conversation.'
 
 agent = Agent(
     'test',
     capabilities=[
         StepPersistence(store=store),
-        ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
-        ModelInstructions({pattern: check_first for pattern in ('gpt-*', '*haiku*', 'gemini-*flash-lite*')}),
+        ConversationSearch(SnapshotHistorySource(store), scope='conversation', add_instructions=False),
+        ModelInstructions({'gpt-*': always, '*haiku*': always, '*': when_needed}),
     ],
 )
 ```

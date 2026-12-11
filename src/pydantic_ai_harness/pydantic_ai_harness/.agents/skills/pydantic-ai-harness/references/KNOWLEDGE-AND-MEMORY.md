@@ -245,9 +245,9 @@ Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySou
 `tool_id='conversation-search'`, `max_scanned_messages=2000`, `search_when='when_needed'`, `domain=None` (the last three keyword-only).
 
 `search_when` picks the instruction: `'when_needed'` searches when the task depends on earlier work; `'always'` searches
-before acting and costs more, and only it takes `domain=` (what the past runs are about). To ask only particular models
-to search before acting (such as GPT or small models), keep the default and add a `ModelInstructions` entry for those
-model patterns.
+before acting and costs more, and only it takes `domain=` (what the past runs are about). For models your evals show
+under-search (such as `gpt-*` or small models), set `add_instructions=False` and send both lines through
+`ModelInstructions({'gpt-*': always_line, '*': when_needed_line})`, naming `search_conversation_history` in each.
 
 To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
 `search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your
