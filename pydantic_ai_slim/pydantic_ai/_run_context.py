@@ -1242,8 +1242,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         """
         if self._capability is not None:
             raise UserError(
-                f'This context already belongs to capability {self._capability!r}; only a context application code '
-                'holds can be attributed to a capability.'
+                f'This context already belongs to capability {self._capability!r}, and a capability cannot act as '
+                'another one. Use the context as it is: it already records and enqueues for its own capability. '
+                'To call a hook directly, as in a unit test, attribute a `RunContext` you built yourself.'
             )
         return self._attributed_to(capability)
 
