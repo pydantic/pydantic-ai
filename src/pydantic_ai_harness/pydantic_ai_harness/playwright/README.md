@@ -727,6 +727,10 @@ the socket (where a custom `EgressPolicy.refuse` sees a WebSocket as `ws://host:
 path). `<-loopback>` removes its implicit exemption for loopback and link-local destinations, non-proxied WebRTC UDP
 and QUIC are disabled, and `--host-resolver-rules` turns off browser-side hostname resolution.
 
+The two tunnels take no authentication. While the browser is running, any local process can send traffic through them
+under the upstream proxy's credentials, so don't run it on a host shared with untrusted users, or give the same agent a
+tool that reaches the host's loopback.
+
 In this mode the proxy resolves the destination and enforces its own allowlist, so the hostname goes to it as written
 and this session does not look anything up: `block_private_addresses` no longer adds a check (literal cloud-metadata IP
 addresses remain blocked client-side), and a name that only resolves on the proxy's network works. `blocked_domains`

@@ -126,6 +126,11 @@ pass `proxy=False` to attach it under `Egress`, or configure the proxy on the br
 reaches the proxy through a loopback SOCKS5 tunnel, because Chromium's own `--proxy-server` flags cannot carry a
 credential, a custom header or a TLS setting, and it connects there or not at all.
 
+!!! warning
+    The loopback tunnels a launched browser uses to reach the proxy take no authentication. While the browser is
+    running, any local process can send traffic through them under the upstream proxy's credentials, so don't run it
+    behind a proxy on a host shared with untrusted users, or alongside a tool that reaches the host's loopback.
+
 ## Agent specs
 
 `Egress` can be declared in an [agent spec](agent-spec.md), which carries the proxy URL and its serializable options:

@@ -320,6 +320,10 @@ and `https` go through one, `ws` and `wss` through the other, which applies the 
 `<-loopback>` removes Chrome's implicit exemption for loopback and link-local destinations, non-proxied WebRTC UDP and
 QUIC are disabled, and `--host-resolver-rules` turns off browser-side hostname resolution.
 
+The two tunnels take no authentication. While the browser is running, any local process can send traffic through them
+under the upstream proxy's credentials, so don't run it on a host shared with untrusted users, or give the same agent a
+tool that reaches the host's loopback.
+
 The proxy resolves the destination and enforces its own allowlist, so a connection carries the hostname as written and
 this capability stops looking names up: `block_private_addresses` no longer adds a check (literal cloud-metadata IP
 addresses remain blocked client-side). `blocked_domains` and the metadata IP-literal check apply at both tunnels before
