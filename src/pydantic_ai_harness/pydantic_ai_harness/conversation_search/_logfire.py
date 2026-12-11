@@ -109,8 +109,21 @@ def _valid_run_id(run_id: str | None) -> bool:
     return run_id is None or _SPAN_ID.fullmatch(run_id) is not None
 
 
+def _quotable(value: str) -> bool:
+    """Whether `value` can go into a SQL string literal by doubling quotes alone.
+
+    Backslashes and control characters are refused, not escaped: whether a backslash escapes the next character depends
+    on the SQL dialect, so a value holding one could end the literal early in some dialects.
+    """
+    return '\\' not in value and all(ch >= ' ' for ch in value)
+
+
 def _literal(value: str) -> str:
-    """Quote `value` as a SQL string literal."""
+    """Quote `value` as a SQL string literal. Callers check `_quotable` first."""
+    if not _quotable(value):
+        raise UserError(
+            f'{value!r} holds a backslash or control character, which `LogfireHistorySource` does not quote.'
+        )
     return "'" + value.replace("'", "''") + "'"
 
 
@@ -409,7 +422,7 @@ class LogfireHistorySource:
     ) -> list[HistoryMatch]:
         """Return up to `limit` BM25-ranked matches for `query` from the conversations holding the most of its words."""
         terms = list(dict.fromkeys(tokenize(query)))
-        if not terms or not _valid_run_id(run_id):
+        if not terms or not _valid_run_id(run_id) or not _quotable(conversation_id or ''):
             return []
         text = "lower(attributes->>'pydantic_ai.all_messages')"
         # Words under 3 characters ("we", "a") match nearly every run, so they don't select runs, unless nothing else

@@ -303,6 +303,10 @@ class TestLogfireHistorySource:
         # A run id that isn't a span id is rejected, so it makes no query.
         await source.search(words, conversation_id=None, run_id=hostile, limit=3, context_lines=0)
         await source.run_history(run_id=hostile)
+        if '\\' in hostile or any(ch < ' ' for ch in hostile):
+            # A backslash or control character can't be quoted safely in every SQL dialect, so it makes no query.
+            assert client.calls == []
+            return
         ((sql, _),) = client.calls
 
         terms = _selecting_terms(sql)
@@ -454,6 +458,21 @@ class TestLogfireHistorySource:
         await LogfireHistorySource(client, service_name='svc').list_runs()
         assert 'AND FALSE' in client.calls[1][0]
 
+    @pytest.mark.parametrize('conversation_id', ["x\\' OR 1=1) --\n", 'c1\\', 'c1\n', 'c1\x00'])
+    async def test_a_conversation_id_it_cannot_quote_matches_nothing_without_a_query(
+        self, conversation_id: str
+    ) -> None:
+        client = FakeClient([_run(SPAN, 'c1', [_user('alpha')])])
+        source = LogfireHistorySource(client, service_name='svc', agents='all')
+        assert (
+            await source.search('alpha', conversation_id=conversation_id, run_id=None, limit=3, context_lines=0) == []
+        )
+        assert client.calls == []
+
+    def test_configured_values_it_cannot_quote_are_refused(self) -> None:
+        with pytest.raises(UserError, match='backslash or control character'):
+            LogfireHistorySource(FakeClient(), service_name='svc', conversation_ids=['c\\1'])
+
     def test_a_single_name_string_is_refused(self) -> None:
         with pytest.raises(TypeError, match=re.escape("use `['researcher']`")):
             LogfireHistorySource(FakeClient(), service_name='svc', agents='researcher')
@@ -572,6 +591,16 @@ class TestFromLogfireConfiguration:
         assert client.read_token == 'pylf_v1_eu_key'
         assert client.base_url == 'https://logfire-eu.pydantic.dev'
         assert client.closed
+        assert client.environments == [['prod']]
+        assert "service_name = 'support'" in client.calls[0][0]
+
+    async def test_no_arguments_uses_the_default_instance(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        instance = self._instance(service_name='support', environment='prod', api_key='pylf_v1_us_key')
+        monkeypatch.setattr(logfire, 'DEFAULT_LOGFIRE_INSTANCE', instance)
+        source = LogfireHistorySource(agents='all')
+        await source.list_runs()
+        (client,) = OwnedClient.made
+        assert client.read_token == 'pylf_v1_us_key'
         assert client.environments == [['prod']]
         assert "service_name = 'support'" in client.calls[0][0]
 
