@@ -37,6 +37,7 @@ from pydantic_ai_pax.config import (
     PluginSettings,
     Settings,
     features,
+    resolve_settings,
 )
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.input_bindings import InputBindings
@@ -2724,3 +2725,15 @@ async def test_saved_report_stale_files_loads_in_builds_with_and_without_the_fea
     )
     assert store.plugins() == saved
     await second.close('exit')
+
+
+def test_plugin_keys_load_from_older_stores_and_skip_keys_this_build_cannot_bind(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    store.set('input.bindings', {'send': 'ctrl-s'})
+    assert SettingsStore(store.path).load().plugin_bindings == {}, 'saved before the setting existed'
+    store.set('input.plugin_bindings', {'keys.select': 'Option-S'})
+    assert SettingsStore(store.path).load().plugin_bindings == {'keys.select': 'alt-s'}
+    later: dict[str, JsonValue] = {'input.plugin_bindings': {'keys.select': 'hyper-z'}}
+    assert resolve_settings(later, stored=True).plugin_bindings == {}
+    with pytest.raises(ValueError, match='Choose a decoded key'):
+        resolve_settings(later)

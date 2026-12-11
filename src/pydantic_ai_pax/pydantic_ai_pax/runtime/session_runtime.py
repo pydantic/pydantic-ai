@@ -1191,7 +1191,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Name the input this drops, end this session's plugins, and leave the process's live sessions."""
         for task in self._background_tasks:
             task.cancel()
-        await asyncio.gather(*self._background_tasks, return_exceptions=True)
+        with CancelScope(shield=True):
+            await asyncio.gather(*self._background_tasks, return_exceptions=True)
         dropped = [
             *((text, ' (steering)') for text in self.session.unread_steering),
             *((entry.text, '') for entry in self._queued_prompts()),

@@ -72,6 +72,8 @@ class InputSource(SettingsSource):
 def _rebind(context: CommandContext, action: InputAction, key: str) -> tuple[str, ...]:
     """Save `key` for `action` through the same validation as `/set`; an action holding `key` takes the old one."""
     bindings = context.settings.input_bindings
+    if key in context.settings.plugin_bindings.values():
+        return (f"A plugin's action already uses {key}.",)
     values: dict[InputAction, str] = {other: bindings.key(other) for other in _ACTIONS}
     replaced = values[action]
     holder: InputAction | None = next(
@@ -116,9 +118,9 @@ async def choose_plugin_binding(
     typed = await dialogs.text(
         title=f'Key for {action}',
         label='Key',
-        placeholder=binding.key,
+        placeholder=context.settings.plugin_bindings.get(action, binding.key),
         check=check,
-        description=f'{binding.description}. One of {", ".join(BINDABLE_KEYS)}, or ctrl-x and a letter or digit.',
+        description=f'{binding.description}. One of {", ".join(BINDABLE_KEYS)}, or ctrl-x and a letter or digit. A key an /input action uses is refused.',
     )
     if typed is None:
         return ()
