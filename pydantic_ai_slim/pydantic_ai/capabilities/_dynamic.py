@@ -5,18 +5,15 @@ from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, TypeAlias
+from typing import Any, Self, TypeAlias
 
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import Authority
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 
-from .abstract import (
-    AbstractCapability,
-    CapabilityOrdering,
-    _inner_context,  # pyright: ignore[reportPrivateUsage]
-)
+from .abstract import AbstractCapability, CapabilityOrdering
 from .wrapper import WrapperCapability
 
 CapabilityFunc: TypeAlias = Callable[
@@ -74,6 +71,16 @@ class DynamicCapability(AbstractCapability[AgentDepsT]):
         # against at agent construction and match at run time, so it must never fork.
         self._toolset = DynamicToolset(toolset_func=self._resolve_toolset, per_run_step=False, id=self.id)
 
+    def with_authority(self, authority: Authority) -> Self:
+        """Return a copy whose factory, and the capability it returns, carry no more than `authority`.
+
+        The copy gets a toolset of its own, which resolves the factory as the copy: one shared with this instance
+        would call it as this one, at this one's authority.
+        """
+        lowered = super().with_authority(authority)
+        lowered._toolset = DynamicToolset(toolset_func=lowered._resolve_toolset, per_run_step=False, id=lowered.id)
+        return lowered
+
     def get_toolset(self) -> DynamicToolset[AgentDepsT]:
         return self._toolset
 
@@ -102,16 +109,16 @@ class DynamicCapability(AbstractCapability[AgentDepsT]):
 
     async def _call(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
         """Call the factory and bind what it returns to the agent, without calling its `for_run`."""
-        # The factory is this capability's code, so what it enqueues is held to this capability's authority, or to that
-        # of a wrapper with less authority.
-        capability = self.capability_func(_inner_context(ctx, self))
+        # The factory is this capability's code, so what it enqueues is held to this capability's authority.
+        capability = self.capability_func(ctx._attributed_to(self))  # pyright: ignore[reportPrivateUsage]
         if inspect.isawaitable(capability):
             capability = await capability
         if capability is None:
             return None
         assert ctx.agent is not None, 'CapabilityFunc requires an agent run context'
-        # The factory's capability keeps its own authority through its lifecycle hooks, as any other does.
-        return capability._keep_authority(capability.for_agent(ctx.agent))
+        # The factory's capability keeps its own authority through its lifecycle hooks, as any other does, and is held to
+        # this capability's: it's what this capability runs, as a wrapper's wrapped capability is.
+        return self._keep_authority(capability._keep_authority(capability.for_agent(ctx.agent)))
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         called = _called_factories.get()

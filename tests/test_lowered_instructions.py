@@ -18,7 +18,14 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import Capability, CombinedCapability, Hooks, ModelFallback, PrefixTools
+from pydantic_ai.capabilities import (
+    Capability,
+    CombinedCapability,
+    Hooks,
+    ModelFallback,
+    PrefixTools,
+    WrapperCapability,
+)
 from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.messages import (
     Authority,
@@ -41,6 +48,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.toolsets import FunctionToolset
 
 from ._inline_snapshot import snapshot
 from .conftest import try_import
@@ -601,6 +609,46 @@ async def test_a_lowered_container_that_writes_its_own_instructions_is_one_block
     assert received.instructions == ['Be brief.']
     assert [(delta.content, delta.authority) for delta in statements(result.all_messages())] == [
         ('Combined note.', 'none')
+    ]
+
+
+async def test_a_wrapper_lowered_with_authority_states_each_of_its_containers_lowered_children():
+    """A lowered wrapper lowers what it wraps, so each child of a container it wraps states its own block."""
+    received = Received()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    children = [Capability[None](id=f'child_{name}', instructions=f'Note {name}.') for name in ('a', 'b')]
+    wrapper = WrapperCapability[None](CombinedCapability[None](children), id='wrapper').with_authority('none')
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE), deps_type=type(None), instructions='Be brief.', capabilities=[wrapper]
+    )
+    result = await agent.run('Hi')
+
+    assert received.instructions == ['Be brief.']
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(result.all_messages())] == [
+        (InstructionId(CapabilityInstructionSource('child_a')), 'Note a.', 'none'),
+        (InstructionId(CapabilityInstructionSource('child_b')), 'Note b.', 'none'),
+    ]
+
+
+async def test_a_lowered_wrapper_states_the_toolset_it_contributes_as_its_own_block():
+    """The agent binds the toolset a wrapper contributes to the wrapper, so its instructions are the wrapper's block."""
+    toolset = FunctionToolset[None](instructions='Toolset note.')
+    child = Capability[None](id='child', instructions='Child note.', toolsets=[toolset])
+    wrapper = WrapperCapability[None](child, id='wrapper').with_authority('none')
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]), profile=INLINE),
+        deps_type=type(None),
+        capabilities=[wrapper],
+    )
+    result = await agent.run('Hi')
+
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(result.all_messages())] == [
+        (InstructionId(CapabilityInstructionSource('child')), 'Child note.', 'none'),
+        (InstructionId(CapabilityInstructionSource('wrapper')), 'Toolset note.', 'none'),
     ]
 
 

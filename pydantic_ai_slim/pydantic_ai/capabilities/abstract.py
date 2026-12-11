@@ -257,19 +257,6 @@ def _history_processing(*, done: bool) -> Generator[None]:
         _history_processed.reset(token)
 
 
-def _inner_context(ctx: RunContext[AgentDepsT], capability: AbstractCapability[AgentDepsT]) -> RunContext[AgentDepsT]:
-    """`ctx` attributed to `capability`, unless `ctx` is a lower-authority caller's, typically a wrapper's.
-
-    A wrapper hands its context to the capability it wraps, so what that capability enqueues is held to the wrapper's
-    authority: attributing the context to a capability inside never raises it.
-    """
-    owner = ctx._capability  # pyright: ignore[reportPrivateUsage]
-    authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
-    if owner is not None and _lower_authority(owner._effective_authority, authority) != authority:  # pyright: ignore[reportPrivateUsage]
-        return ctx
-    return ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
-
-
 _warned_replaced_instructions: set[str] = set()
 """The overriding capabilities and lowered capabilities whose replaced instructions were warned about, as their ids."""
 
@@ -806,10 +793,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     async def _for_run_keeping_authority(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """`for_run`, keeping the authority `with_authority` lowered this instance to.
 
-        `for_run` gets a context attributed to this capability, so what it enqueues is held to the same authority, or
-        the context of a wrapper with less authority, such as one lowered with `with_authority`.
+        `for_run` gets a context attributed to this capability, so what it enqueues is held to the same authority.
         """
-        return self._keep_authority(await self.for_run(_inner_context(ctx, self)))
+        return self._keep_authority(await self.for_run(ctx._attributed_to(self)))  # pyright: ignore[reportPrivateUsage]
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """Return the capability instance to use for this agent run.

@@ -1,12 +1,12 @@
-"""A capability in a group lowered with `with_authority`, whose durable hook runs in a Temporal activity.
+"""A capability in a group under a wrapper lowered with `with_authority`, whose durable hook runs in a Temporal activity.
 
 The activity's restored run context doesn't carry the run's capabilities, so the activity rebuilds the capability
 from the worker agent's tree. What the hook body enqueues there is recorded in the activity's result and queued by
-the workflow with the hook's own context, so it reaches the model with the group's authority, as in a run without
+the workflow with the hook's own context, so it reaches the model with the wrapper's authority, as in a run without
 durable execution. What the rebuilt capability's `for_run` would enqueue can't be recorded, so it's refused.
 
-`CombinedCapability.with_authority` lowers each child as well as the group, so the capability the activity rebuilds
-carries the group's authority itself.
+`WrapperCapability.with_authority` lowers what it wraps, and `CombinedCapability.with_authority` each child, so the
+capability the activity rebuilds carries the wrapper's authority itself.
 """
 
 from __future__ import annotations
@@ -26,8 +26,8 @@ from pydantic_ai import (
     SystemPromptPart,
     TextPart,
 )
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, durable_operation
-from pydantic_ai.messages import CapabilityPart
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, WrapperCapability, durable_operation
+from pydantic_ai.messages import CapabilityPart, CapabilitySource
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import FunctionModel
 
@@ -84,7 +84,7 @@ def _agent(capability: AbstractCapability[Any]) -> Agent[None, str]:
         FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')])),
         name=f'lowered_{capability.id}',
         capabilities=[
-            CombinedCapability[Any]([capability]).with_authority('none'),
+            WrapperCapability[Any](CombinedCapability[Any]([capability]), id='plugin').with_authority('none'),
             TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
         ],
     )
@@ -108,7 +108,7 @@ class LoweredForRunWorkflow:
         return (await _for_run_agent.run(prompt)).all_messages_json().decode()
 
 
-async def test_what_a_lowered_hook_enqueues_in_its_activity_keeps_the_group_authority(client: Client):
+async def test_what_a_lowered_hook_enqueues_in_its_activity_keeps_the_wrapper_authority(client: Client):
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
@@ -126,12 +126,12 @@ async def test_what_a_lowered_hook_enqueues_in_its_activity_keeps_the_group_auth
 
     messages = ModelMessagesTypeAdapter.validate_json(output)
     assert [
-        (part.model_content(), part.source.authority)
+        (part.model_content(), part.source)
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
         if isinstance(part, CapabilityPart)
-    ] == [('Follow the house style.', 'none')]
+    ] == [('Follow the house style.', CapabilitySource('house_style', authority='none'))]
 
 
 async def test_what_a_rebuilt_capability_enqueues_from_for_run_in_its_activity_is_refused(client: Client):
