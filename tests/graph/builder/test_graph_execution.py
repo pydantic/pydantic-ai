@@ -1049,6 +1049,185 @@ async def test_nested_empty_map_join_feeds_outer_join():
     assert sorted(result) == [[], [1]]
 
 
+async def test_cancelled_child_fork_keeps_enclosing_run_intermediate_join():
+    """A child fork cancelled by its join discards only the join states that fork run owns.
+
+    `mid_join` is owned by the run of `outer_map`, so it also holds the results of the other items' child forks.
+    """
+    g = GraphBuilder(output_type=list[str])
+    observed_mid: list[list[str]] = []
+    left_reduced = {key: Event() for key in 'abc'}
+    left_may_run = {key: Event() for key in 'abc'}
+    left_may_run['a'].set()
+
+    @g.step
+    async def items(ctx: StepContext[None, None, None]) -> list[str]:
+        return ['a', 'b', 'c']
+
+    @g.step
+    async def left(ctx: StepContext[None, None, str]) -> str:
+        await left_may_run[ctx.inputs].wait()
+        return f'left:{ctx.inputs}'
+
+    @g.step
+    async def right(ctx: StepContext[None, None, str]) -> str:
+        await left_reduced[ctx.inputs].wait()
+        if ctx.inputs != 'c':
+            left_may_run[chr(ord(ctx.inputs) + 1)].set()
+        return ('right:' if ctx.inputs == 'a' else 'skip:') + ctx.inputs
+
+    def reduce_mid(current: list[str], inputs: str) -> list[str]:
+        left_reduced[inputs[-1]].set()
+        return [*current, inputs]
+
+    @g.step
+    async def mid(ctx: StepContext[None, None, list[str]]) -> str:
+        observed_mid.append(sorted(ctx.inputs))
+        return f'mid:{sorted(ctx.inputs)}'
+
+    mid_join = g.join(reduce_mid, initial_factory=list[str], parent_fork_id='outer_map')
+    first = g.join(ReduceFirstValue[str](), initial='', parent_fork_id='inner_bcast')
+    final = g.join(reduce_list_append, initial_factory=list[str], parent_fork_id='outer_map')
+    g.add(
+        g.edge_from(g.start_node).to(items),
+        g.edge_from(items).map(fork_id='outer_map').to(left, right, fork_id='inner_bcast'),
+        g.edge_from(left).to(mid_join),
+        g.edge_from(mid_join).to(mid),
+        g.edge_from(mid, right).to(first),
+        g.edge_from(first).to(final),
+        g.edge_from(final).to(g.end_node),
+    )
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        result = await g.build().run()
+
+    assert observed_mid == [['left:a', 'left:b', 'left:c']]
+    assert sorted(result) == ["mid:['left:a', 'left:b', 'left:c']", 'right:a', 'skip:b', 'skip:c']
+
+
+@pytest.mark.parametrize('second_map', [False, True])
+async def test_join_finalizes_when_override_next_drops_every_map_item(second_map: bool):
+    """Dropping every item task of a map completes its fork run, so its join finalizes with its initial value."""
+    g = GraphBuilder(output_type=list[str])
+    collected = Event()
+
+    @g.step
+    async def gen(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1]
+
+    @g.step
+    async def process(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    @g.step
+    async def after_collect(ctx: StepContext[None, None, list[int]]) -> str:
+        collected.set()
+        return f'collected {ctx.inputs}'
+
+    collect = g.join(reduce_list_append, initial_factory=list[int], parent_fork_id='items')
+    final = g.join(reduce_list_append, initial_factory=list[str])
+    g.add(
+        g.edge_from(g.start_node).to(gen),
+        g.edge_from(gen).map(fork_id='items', downstream_join_id=collect.id).to(process),
+        g.edge_from(process).to(collect),
+        g.edge_from(collect).to(after_collect),
+        g.edge_from(final).to(g.end_node),
+    )
+    if second_map:
+
+        @g.step
+        async def gen2(ctx: StepContext[None, None, None]) -> list[int]:
+            return [7]
+
+        @g.step
+        async def process2(ctx: StepContext[None, None, int]) -> int:
+            return ctx.inputs
+
+        @g.step
+        async def after_collect2(ctx: StepContext[None, None, list[int]]) -> str:
+            await collected.wait()
+            return f'collected2 {ctx.inputs}'
+
+        collect2 = g.join(reduce_list_append, initial_factory=list[int], parent_fork_id='items2')
+        g.add(
+            g.edge_from(g.start_node).to(gen2),
+            g.edge_from(gen2).map(fork_id='items2', downstream_join_id=collect2.id).to(process2),
+            g.edge_from(process2).to(collect2),
+            g.edge_from(collect2).to(after_collect2),
+            g.edge_from(after_collect, after_collect2).to(final),
+        )
+        expected = ['collected []', 'collected2 [7]']
+    else:
+
+        @g.step
+        async def waits_for_collect(ctx: StepContext[None, None, None]) -> str:
+            await collected.wait()
+            return 'done waiting'
+
+        g.add(
+            g.edge_from(g.start_node).to(waits_for_collect),
+            g.edge_from(after_collect, waits_for_collect).to(final),
+        )
+        expected = ['collected []', 'done waiting']
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        async with g.build().iter() as run:
+            async for batch in run:
+                if isinstance(batch, list) and any(task.node_id == 'process' for task in batch):
+                    run.override_next([task for task in batch if task.node_id != 'process'])
+
+    assert sorted(run.output or []) == expected
+
+
+async def test_reduce_first_value_cancelled_map_does_not_fire_its_join():
+    """A map cancelled by a sibling's `ReduceFirstValue` join discards its join instead of finalizing it."""
+    g = GraphBuilder(output_type=list[str])
+    never = Event()
+    map_started = Event()
+
+    @g.step
+    async def a(ctx: StepContext[None, None, None]) -> str:
+        await map_started.wait()
+        return 'a'
+
+    @g.step
+    async def gen(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2]
+
+    @g.step
+    async def process(ctx: StepContext[None, None, int]) -> int:
+        map_started.set()
+        await never.wait()
+        return ctx.inputs
+
+    @g.step
+    async def after_first(ctx: StepContext[None, None, str]) -> str:
+        return f'first={ctx.inputs}'
+
+    @g.step
+    async def after_collect(ctx: StepContext[None, None, list[int]]) -> str:
+        return f'collect={ctx.inputs}'
+
+    first = g.join(ReduceFirstValue[str](), initial='', parent_fork_id='race')
+    collect = g.join(reduce_list_append, initial_factory=list[int], parent_fork_id='items')
+    final = g.join(reduce_list_append, initial_factory=list[str])
+    g.add(
+        g.edge_from(g.start_node).to(a, gen, fork_id='race'),
+        g.edge_from(a).to(first),
+        g.edge_from(first).to(after_first),
+        g.edge_from(gen).map(fork_id='items', downstream_join_id=collect.id).to(process),
+        g.edge_from(process).to(collect),
+        g.edge_from(collect).to(after_collect),
+        g.edge_from(after_first, after_collect).to(final),
+        g.edge_from(final).to(g.end_node),
+    )
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        result = await g.build().run()
+
+    assert result == ['first=a']
+
+
 async def test_independent_joins_finalize_while_other_tails_are_running():
     """Independent join tails can synchronize without blocking each other's finalization."""
     g = GraphBuilder(output_type=list[int])

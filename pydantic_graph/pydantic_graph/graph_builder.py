@@ -872,6 +872,9 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
 
     def _waits_on_intermediate_join(self, join_id: JoinID, join_state: JoinState) -> bool:
         """Whether an intermediate join of `join_id` is still an active reducer in the same run of its parent fork."""
+        if join_state.cancelled_sibling_tasks:
+            # The join cancelled its fork run and discarded the join states that run owns, so nothing it waits on is left.
+            return False
         parent_fork_id = self.graph.get_parent_fork(join_id).fork_id
         join_parent_fork_run_id = self._fork_run_id(join_state.downstream_fork_stack, parent_fork_id)
         for intermediate_join_id in self.graph.intermediate_join_nodes.get(join_id, set()):
@@ -1079,6 +1082,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             # reach it.
             if (join_id := node.downstream_join_id) is not None:
                 self._start_downstream_join(node, join_id, node_run_id, fork_stack)
+            self.streaming_fork_runs[task_id] = node_run_id
 
             # Eagerly raise a clear error if the input value is not iterable as expected
             if _is_any_iterable(inputs):
@@ -1087,9 +1091,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                         edges[0], input_item, fork_stack + (ForkStackItem(node.id, node_run_id, thread_index),)
                     )
                     new_tasks += item_tasks
-                self._record_empty_map_fork_run(task_id, node, node_run_id, new_tasks)
             elif _is_any_async_iterable(inputs):
-                self.streaming_fork_runs[task_id] = node_run_id
                 return _GraphTaskAsyncIterable(
                     self._map_async_iterable(node, node_run_id, edges, inputs, fork_stack), fork_stack
                 )
@@ -1114,17 +1116,6 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
         self.active_reducers.setdefault(
             (join_id, fork_run_id), JoinState(join_node.initial_factory(), downstream_fork_stack)
         )
-
-    def _record_empty_map_fork_run(
-        self, task_id: TaskID, node: Fork[Any, Any], node_run_id: NodeRunID, new_tasks: Sequence[GraphTask]
-    ) -> None:
-        """Let the result of a map task that dispatched no item complete the map's fork run.
-
-        No item task will carry that fork run, so its eagerly created join would otherwise wait for every other
-        running task to finish.
-        """
-        if not new_tasks and node.downstream_join_id is not None:
-            self.streaming_fork_runs[task_id] = node_run_id
 
     async def _map_async_iterable(
         self,
@@ -1174,14 +1165,20 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             await self._finish_task(task_id)
 
     def _discard_cancelled_intermediate_joins(self, join_id: JoinID, parent_fork_id: ForkID, node_run_id: NodeRunID):
-        """Discard the cancelled siblings' partially reduced intermediate joins, so `join_id` doesn't receive them."""
+        """Discard the join states the cancelled fork run owns.
+
+        A join state is owned by the run of its parent fork that its key names. The cancelled run owns the states of
+        the fork runs nested in it, and its own states for the intermediate joins of `join_id`. A state owned by an
+        enclosing fork run also holds the results of that run's other branches, so it is kept.
+        """
         intermediate_joins = self.graph.intermediate_join_nodes.get(join_id, set())
-        for key, join_state in list(self.active_reducers.items()):
-            if key[0] in intermediate_joins and any(
-                item.fork_id == parent_fork_id and item.node_run_id == node_run_id
-                for item in join_state.downstream_fork_stack
-            ):
-                del self.active_reducers[key]
+        for (other_join_id, owner_run_id), join_state in list(self.active_reducers.items()):
+            run_ids = [item.node_run_id for item in join_state.downstream_fork_stack]
+            if node_run_id not in run_ids:
+                continue
+            cancelled, owner = run_ids.index(node_run_id), run_ids.index(owner_run_id)
+            if owner > cancelled or (owner == cancelled and other_join_id in intermediate_joins):
+                del self.active_reducers[(other_join_id, owner_run_id)]
 
 
 def _decision_branch_matches(branch: DecisionBranch[Any], inputs: Any) -> bool:
