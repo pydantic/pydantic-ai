@@ -422,6 +422,11 @@ class ModelRequestParameters:
         default=None, repr=False, compare=False
     )
     """The request's `ModelSettings['framing_announcement']`, for `Model.prepare_messages`; `None` when unset."""
+    _unforced_tool_choice: Annotated[bool, Field(exclude_if=lambda unforced: not unforced)] = field(
+        default=False, repr=False, compare=False
+    )
+    """Whether the run found this model rejects a forced `tool_choice` that Pydantic AI resolved itself, such as an
+    output tool's, so `resolve_tool_choice` leaves it unforced."""
     tool_visibility: dict[str, ToolVisibility] | None = None
     """Maps each function tool name to its resolved [`ToolVisibility`][pydantic_ai.models.ToolVisibility].
 
@@ -3192,6 +3197,15 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
         Only for such a model does a run attempt a request again in Tool Output when the provider rejects the Native
         Output schema the model inferred, and open a stream that sends one before handing it over, to see the rejection.
+        """
+        return False
+
+    def _classifies_rejected_tool_choice(self) -> bool:
+        """Whether this model raises `ModelFeatureUnsupportedError` when the provider rejects a request's forced `tool_choice`.
+
+        Only for such a model does a run attempt a request again with `tool_choice='auto'` when the provider rejects
+        a forced choice Pydantic AI resolved itself, and open a stream that sends one before handing it over, to see
+        the rejection.
         """
         return False
 

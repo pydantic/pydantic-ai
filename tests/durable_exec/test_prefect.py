@@ -2931,6 +2931,25 @@ def test_cache_policy_keys_for_instruction_ids_are_pinned():
     )
 
 
+def test_cache_policy_keys_for_unset_unforced_tool_choice_are_pinned():
+    """An unset `_unforced_tool_choice` stays out of the key, so a flow retried across the upgrade that added it hits.
+
+    The digest was computed before the field existed. A run that unforced its tool choice sends a different request, so
+    the flag forks the key once set. Unit test because the key is computed from separately constructed
+    `ModelRequestParameters` that no recorded exchange carries, so the unset and set digests can only be pinned here.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    tool_def = ToolDefinition(name='get_weather', parameters_json_schema={'type': 'object'})
+    parameters = ModelRequestParameters(function_tools=[tool_def])
+
+    def key_for(value: ModelRequestParameters) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    assert key_for(parameters) == snapshot('feac05e3f14461938e4e34e24d9c1493')
+    assert key_for(replace(parameters, _unforced_tool_choice=True)) == snapshot('4a482cb5a4b8ae4b60edd010a6ed042d')
+
+
 def test_cache_policy_keys_for_workspace_calls_without_a_destination_are_pinned():
     """An unset `WorkspaceCall.destination` stays out of the key, so a flow retried across the upgrade that added it
     hits for every workspace call other than `move` and `copy`.

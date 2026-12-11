@@ -225,7 +225,8 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('mcp not installed', allow_module_level=True)
 
 try:
-    from pydantic_ai.models.openai import OpenAIChatModel  # noqa: F401  # pyright: ignore[reportUnusedImport]
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
 except ImportError:  # pragma: lax no cover
     pytest.skip('openai not installed', allow_module_level=True)
 
@@ -2424,6 +2425,57 @@ async def test_temporal_direct_activity_recovers_url_derived_native_mcp_id() -> 
     await ActivityEnvironment().run(
         temporal_model.request_activity, TypeAdapter(_RequestParams).validate_python(wire), deps
     )
+
+
+@pytest.mark.parametrize('unforced', [False, True])
+async def test_temporal_request_activity_keeps_an_unforced_output_tool_choice(
+    allow_model_requests: None, unforced: bool
+) -> None:
+    """A run that found the model rejects a forced `tool_choice` sends the activity's request with `'auto'`.
+
+    The flag crosses the activity boundary only when set, so an unforced run's payload is as it was. A mock transport
+    stands in for a cassette, as no provider rejects forcing on demand.
+    """
+    sent: list[object] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        sent.append(json.loads(request.content).get('tool_choice'))
+        message = {'role': 'assistant', 'content': 'ok'}
+        choice = {'index': 0, 'message': message, 'finish_reason': 'stop'}
+        return httpx2.Response(
+            200, json={'id': 'c', 'object': 'chat.completion', 'created': 0, 'model': 'm', 'choices': [choice]}
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
+        model = OpenAIChatModel(
+            'llama-4', provider=OpenAIProvider(base_url='http://localhost/v1', api_key='test', http_client=client)
+        )
+        temporal_model = TemporalModel(
+            model,
+            activity_name_prefix=f'test__unforced_tool_choice_{unforced}',
+            activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+            deps_type=object,
+        )
+        deps = object()
+        ctx = RunContext[object](deps=deps, model=model, usage=RunUsage())
+        payload = _RequestParams(
+            messages=[ModelRequest.user_text_prompt('Fruit?')],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(
+                output_mode='tool',
+                output_tools=[ToolDefinition(name='final_result', kind='output')],
+                allow_text_output=False,
+                _unforced_tool_choice=unforced,
+            ),
+            serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+        )
+        wire = TypeAdapter(_RequestParams).dump_python(payload, mode='json')
+        assert ('_unforced_tool_choice' in wire['model_request_parameters']) == unforced
+        await ActivityEnvironment().run(
+            temporal_model.request_activity, TypeAdapter(_RequestParams).validate_python(wire), deps
+        )
+
+    assert sent == ['auto' if unforced else 'required']
 
 
 @pytest.mark.parametrize('legacy_payload', [True, False])

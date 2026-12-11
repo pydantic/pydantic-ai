@@ -6982,6 +6982,17 @@
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::_restore_telemetry"
       ]
     },
+    "ModelRequestParameters._unforced_tool_choice": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+      ]
+    },
     "ModelRequestParameters.allow_image_output": {
       "engines": [
         "temporal"
