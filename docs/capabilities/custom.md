@@ -1894,9 +1894,8 @@ from pydantic_ai.usage import RunUsage
 
 
 @dataclass
-class CountCalls(AbstractCapability[Any]):
-    telemetry_namespace = 'acme.count_calls'
-    calls: int = 0
+class RecordToolCalls(AbstractCapability[Any]):
+    telemetry_namespace = 'acme.record_tool_calls'
 
     async def before_tool_execute(
         self,
@@ -1906,15 +1905,14 @@ class CountCalls(AbstractCapability[Any]):
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
     ) -> ValidatedToolArgs:
-        self.calls += 1
         ctx.instrumentation.record_decision(
-            'count_calls counted call', attributes={'acme.count_calls.total': self.calls}
+            'record_tool_calls saw call', attributes={'acme.record_tool_calls.tool': tool_def.name}
         )
         return args
 
 
 async def main():
-    capability = CountCalls()
+    capability = RecordToolCalls()
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage()).attributed_to(capability)
     args = await capability.before_tool_execute(
         ctx,
@@ -1922,8 +1920,8 @@ async def main():
         tool_def=ToolDefinition(name='lookup'),
         args={'query': 'q'},
     )
-    print(args, capability.calls)
-    #> {'query': 'q'} 1
+    print(args)
+    #> {'query': 'q'}
 ```
 
 ## Examples
