@@ -12,7 +12,7 @@ from __future__ import annotations
 import inspect
 import re
 import sys
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence, Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from functools import cache
@@ -807,7 +807,7 @@ def _sent(requests: Sequence[RecordedRequest], messages: Sequence[ModelMessage])
     return sent
 
 
-def _read_request(request: RecordedRequest, sent: _Sent, rendered: set[str]) -> None:
+def _read_request(request: RecordedRequest, sent: _Sent, rendered: AbstractSet[str] = frozenset()) -> None:
     """Add what `request`'s parameters and the text a hook or history processor added to it say it sent."""
     parameters = request.model_request_parameters
     for instruction in parameters.instruction_parts or []:
@@ -864,7 +864,7 @@ def _rendered_capability_text(messages: Sequence[ModelMessage]) -> set[str]:
     }
 
 
-def _is_rendered_capability_part(part: UserPromptPart, rendered: set[str]) -> bool:
+def _is_rendered_capability_part(part: UserPromptPart, rendered: AbstractSet[str]) -> bool:
     """Whether `part` is what a capability part in the history renders to, rather than text a hook wrote.
 
     Text that merely looks framed, such as `<system>...</system>` a hook put in the request, matches nothing the
