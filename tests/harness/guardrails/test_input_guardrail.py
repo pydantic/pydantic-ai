@@ -839,7 +839,10 @@ class TestInputGuardrailRedaction:
         assert prompt.content == '[redacted]'
 
     async def test_a_copied_delegated_task_is_screened_as_sent_and_its_stored_original_redacted(self):
-        """A task copied by saving and loading the history is found by its timestamp, like a user prompt's copy."""
+        """A task copied by saving and loading the history is found by its timestamp, like a user prompt's copy.
+
+        A lone task is screened as the run's prompt is, so it isn't matched by `record_id`, as several messages are.
+        """
         sent: list[str] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
