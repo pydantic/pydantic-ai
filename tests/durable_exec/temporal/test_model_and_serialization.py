@@ -244,7 +244,7 @@ with workflow.unsafe.imports_passed_through():
     from ...append_only import drain_events
 
     # Loads `vcr`, which Temporal doesn't like without passing through the import
-    from ...conftest import IsDatetime, IsStr, try_import
+    from ...conftest import IsDatetime, IsStr, inline_stored_files, try_import
     from ...unbuildable_event import UNBUILDABLE_EVENT_WARNING, unbuildable_event_registered
     from ..responses_websocket import responses_reply, websocket_model
 
@@ -4611,8 +4611,9 @@ def test_payload_converter_decodes_journal_entries_written_before_records():
         DocumentUrl('s3://bucket/report.pdf'),
         ImageUrl('https://example.com/chart.png', force_download=True),
     ]
-    journaled = TypeAdapter[Any](CallToolResult).dump_python(_ToolReturn(result=files), mode='json')
-    del journaled['content_file_digests']
+    journaled = inline_stored_files(
+        TypeAdapter[Any](CallToolResult).dump_python(_ToolReturn(result=files), mode='json'), 'result'
+    )
     payload = temporalio.api.common.v1.Payload(
         metadata={'encoding': b'json/plain'}, data=json.dumps(journaled).encode()
     )

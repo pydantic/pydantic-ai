@@ -136,7 +136,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from ..conftest import no_leaked_tasks
+from ..conftest import inline_stored_files, no_leaked_tasks
 from ..continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ..workspace_fakes import FakeWorkspace
 
@@ -3261,21 +3261,21 @@ _CALL_TOOL_RESULT_ADAPTER = TypeAdapter[Any](CallToolResult)
 
 def _dumped_file(item: FileUrl | UploadedFile) -> dict[str, Any]:
     """The mapping a tool result serializes `item` to, which a tool could also return as data."""
-    return _CALL_TOOL_RESULT_ADAPTER.dump_python(_ToolReturn(result=item), mode='json')['result']
+    return _CALL_TOOL_RESULT_ADAPTER.dump_python(_ToolReturn(result=item), mode='json')['files'][0]['item']
 
 
 def test_tool_call_results_record_their_files():
     """A durable tool-call result keeps a tool's files files and its file-shaped data data across the journal.
 
     Durable execution carries a tool's result between steps in these, outside any `ToolReturnPart`, so a
-    lookalike there would otherwise be rebuilt within a single run.
+    lookalike there would otherwise be rebuilt within a single run. A file nested in a mapping is data.
     """
     uploaded = UploadedFile('file-1', 'openai')
     lookalike = _dumped_file(UploadedFile('file-2', 'openai'))
     for result in (
         _ToolReturn(result=[uploaded, lookalike]),
         _ToolReturn(result=ToolReturn(return_value=[uploaded, lookalike])),
-        _ToolContentResult(result={'kind': 'tool-return', 'items': [uploaded, lookalike]}),
+        _ToolContentResult(result={'kind': 'tool-return', 'items': [lookalike]}),
     ):
         for payload in (_CALL_TOOL_RESULT_ADAPTER.dump_json(result), to_json(result)):
             assert _CALL_TOOL_RESULT_ADAPTER.validate_json(payload) == result
@@ -3295,7 +3295,7 @@ def test_tool_call_result_nested_return_keeps_its_own_record():
 
 @pytest.mark.parametrize('nested_record', ['missing', 'own digest'])
 def test_tool_call_result_nested_return_cannot_widen_the_record(nested_record: str):
-    """A nested result's own record, which the data around it could have written, can only narrow the outer one.
+    """In a journal an earlier version wrote, a nested result's own record can only narrow the outer one.
 
     Decoded as a journal entry, too: the outer result's record still governs what the nested one rebuilds.
     """
@@ -3303,10 +3303,10 @@ def test_tool_call_result_nested_return_cannot_widen_the_record(nested_record: s
     journaled = _CALL_TOOL_RESULT_ADAPTER.dump_python(
         _ToolReturn(result=ToolReturn(return_value=[lookalike])), mode='json'
     )
-    assert journaled['content_file_digests'] == []
-    if nested_record == 'missing':
-        del journaled['result']['content_file_digests']
-    else:
+    assert journaled.pop('files') == []
+    assert journaled['result'].pop('files') == []
+    journaled['content_file_digests'] = []
+    if nested_record == 'own digest':
         journaled['result']['content_file_digests'] = [_file_digest(lookalike)]
 
     for loaded in (_CALL_TOOL_RESULT_ADAPTER.validate_python(journaled), JSON_CODEC.load(CallToolResult, journaled)):
@@ -3332,9 +3332,9 @@ def test_journal_written_before_records_loads_like_any_other_history(shape: str)
         'list': [local, *others],
         'nested': {'outer': {'files': [local, *others]}},
     }[shape]
-    journaled = _CALL_TOOL_RESULT_ADAPTER.dump_python(_ToolReturn(result=content), mode='json')
-    assert journaled['content_file_digests']
-    del journaled['content_file_digests']
+    journaled = inline_stored_files(
+        _CALL_TOOL_RESULT_ADAPTER.dump_python(_ToolReturn(result=content), mode='json'), 'result'
+    )
 
     loaded = JSON_CODEC.load(CallToolResult, journaled).result
 
@@ -3349,18 +3349,18 @@ def test_journal_written_before_records_loads_like_any_other_history(shape: str)
     assert [type(item) for item in files[1:]] == [dict, dict, dict]
 
 
-def test_journal_with_a_record_keeps_its_files():
-    """A journal entry written with its record decodes every file it held, and its file-shaped data as data."""
+def test_journal_stores_its_files_apart():
+    """A journal entry decodes every file its result held, and its file-shaped data as data."""
     files: list[FileUrl | UploadedFile] = [
         UploadedFile('file-1', 'openai'),
         DocumentUrl('s3://bucket/report.pdf'),
         ImageUrl('https://example.com/chart.png', force_download='allow-local'),
     ]
     lookalike = _dumped_file(UploadedFile('file-2', 'openai'))
-    result = _ToolReturn(result={'files': files, 'rows': [lookalike]})
+    result = _ToolReturn(result=[*files, lookalike, {'rows': [lookalike]}])
 
     loaded = JSON_CODEC.load(CallToolResult, JSON_CODEC.dump(CallToolResult, result))
 
     assert loaded == result
-    assert loaded.result['files'][2].force_download == 'allow-local'
-    assert type(loaded.result['rows'][0]) is dict
+    assert loaded.result[2].force_download == 'allow-local'
+    assert type(loaded.result[3]) is dict

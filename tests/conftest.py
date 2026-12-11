@@ -2251,6 +2251,20 @@ def message(messages: Sequence[ModelMessage], message_type: type[T], *, index: i
     return msg
 
 
+def inline_stored_files(result: dict[str, Any], output_field: str = 'content') -> dict[str, Any]:
+    """A serialized tool result as a version before `files` wrote it: each stored file back in its output's slot.
+
+    `result` is changed in place and returned. Without a file record, it then loads by the rules for history
+    saved before records existed.
+    """
+    for stored in result.pop('files', []):
+        if stored['position'] is None:
+            result[output_field] = stored['item']
+        else:
+            result[output_field][stored['position']] = stored['item']
+    return result
+
+
 def message_part(
     messages: Sequence[ModelMessage], part_type: type[T], *, message_index: int = 0, part_index: int = 0
 ) -> T:

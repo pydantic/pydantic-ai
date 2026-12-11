@@ -1230,8 +1230,32 @@ _NOT_USER_CONTENT = (
 )
 
 
+_FILES_KEY = 'files'
+"""The key a tool result stores the file items of its output under when serialized; see `_RecordsContentFiles`."""
+
 _FILE_DIGESTS_KEY = 'content_file_digests'
-"""The key a tool result records the files its content holds under when serialized; see `_RecordsContentFiles`."""
+"""The key under which a tool result serialized by an earlier version recorded the files its content held.
+
+Only read, so history and journals written before `_FILES_KEY` existed keep loading their files.
+"""
+
+
+class _StoredFile(TypedDict):
+    """An entry of a serialized tool result's `files`: a file item of its output, and where in the output it goes."""
+
+    position: int | None
+    """The item's index in the output, a list, or `None` when the output is the item itself."""
+
+    item: MultiModalContent
+    """The file item."""
+
+    field: NotRequired[Literal['content']]
+    """`'content'` for an item of `ToolReturn.content`; absent for an item of the output."""
+
+
+_stored_files_ta: pydantic.TypeAdapter[list[_StoredFile]] = pydantic.TypeAdapter(
+    list[_StoredFile], config=pydantic.ConfigDict(defer_build=True)
+)
 
 
 class _Unrecorded:
@@ -1249,18 +1273,32 @@ _REBUILD_ALL = _RebuildAll()
 
 
 @dataclass
-class _ContentFileRecord:
-    """What serializing a tool result's content found, for the result to write next to it."""
+class _OutputFiles:
+    """What serializing a tool result's output found, for the result to write next to it."""
 
-    digests: list[str] = field(default_factory=list[str])
+    files: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     needed: bool = False
 
 
-_dumped_file_digests: ContextVar[list[str] | None] = ContextVar('_dumped_file_digests', default=None)
-"""Collects the digests of the file items serialized while a tool result's content is."""
+_output_files: ContextVar[_OutputFiles | None] = ContextVar('_output_files', default=None)
+"""The files of the tool result being serialized, which its output's serializer fills."""
 
-_content_file_record: ContextVar[_ContentFileRecord | None] = ContextVar('_content_file_record', default=None)
-"""The record of the tool result being serialized, which its content's serializer fills."""
+_serializing_tool_data: ContextVar[bool] = ContextVar('_serializing_tool_data', default=False)
+"""Whether a tool result's output is being serialized, so a result nested in it is serialized as data."""
+
+_output_as_data: ContextVar[bool] = ContextVar('_output_as_data', default=False)
+"""Whether the tool result being validated stores its files apart, so its output validates as plain data."""
+
+_files_stored_apart: ContextVar[bool] = ContextVar('_files_stored_apart', default=False)
+"""Whether a tool result validated now takes its files only from `files`, even if it has no such key.
+
+Set while validating a result that stores its files apart, for the results nested in it, and while validating
+`DeferredToolResults`, whose `calls` are written by whoever answers the calls rather than serialized by
+Pydantic AI.
+"""
+
+_dumped_file_digests: ContextVar[list[str] | None] = ContextVar('_dumped_file_digests', default=None)
+"""Collects the digests of the file items serialized inside `_recording_files`."""
 
 _loaded_file_digests: ContextVar[frozenset[str] | _Unrecorded | _RebuildAll | None] = ContextVar(
     '_loaded_file_digests', default=None
@@ -1331,73 +1369,121 @@ class _SerializesItself:
 
 
 class _RecordsContentFiles:
-    """Keep the file items in a tool result's content, and only those, file items across serialization.
+    """Store the file items of a tool result's output apart from the output itself, so its data is never a file.
 
     A tool result is arbitrary data: a mapping a tool returns can spell out the serialized form of one of
     our file items, and is then indistinguishable from one in a dump. Rebuilding such a mapping as a file
     would hand back something other than what the tool returned: an item of ours, sent to the model as a
     file, without the keys its type doesn't declare.
 
-    So a tool result records the digest of each file item its content held when serialized, under
-    `content_file_digests`, next to the content where the data can't reach it. It writes the record, empty
-    if need be, whenever the content isn't a scalar, so a missing record means history saved before records
-    existed. On validation, a mapping in the content claiming a URL or uploaded-file `kind` is rebuilt as
-    that item only if its digest is in the record (see `_check_file_provenance`); otherwise it stays a
-    mapping, with the keys the tool put in it. A mapping identical to a recorded item is that item, and is
-    rebuilt too: it can only ever be a file the application itself serialized in the content.
+    So a tool result serializes its output as plain data, with each file item of it moved to a typed list
+    under `files`, next to the output where the data can't reach it: an entry holds the item and its
+    `position`, the index of the slot it leaves empty (`null`) in the output, a list, or `null` when the
+    output is the item itself. Only the output itself, or an item of a list (or of a tuple holding a file) it
+    is, is a file, as it's sent to the model: a file nested deeper in the output is data, and is serialized
+    and loaded as such. On validation, the output loads as plain data, never against the file types, and the
+    files are put back in their slots, so the output in Python is what the tool returned.
 
-    The content is the field a subclass names in `_content_field`. Files elsewhere, such as in `metadata`
-    or `ToolReturn.content`, aren't recorded. An object held in the content is part of it, so a file anywhere
-    inside one, even in a nested result's `metadata`, is recorded with the content.
+    The output is the field a subclass names in `_content_field`. `ToolReturn.content` stores its file items
+    in `files` too, under `field: 'content'`; files elsewhere, such as in `metadata`, aren't split off. The
+    result writes `files`, empty if need be, whenever its output isn't a scalar, so that a result without it
+    was serialized by an earlier version. Those load through `_validate_recorded_files`, as they did then.
 
-    Serializing costs a few Python calls per tool result and one per file item, and validating one per tool
-    result and one per mapping claiming a file `kind`: never one per node, which
-    `test_tool_return_content_json_paths_make_no_per_node_python_calls` pins.
+    Serializing costs a few Python calls per tool result and validating one per tool result and per file
+    item: never one per node, which `test_tool_return_content_json_paths_make_no_per_node_python_calls` pins.
     """
 
     _content_field: ClassVar[str]
     __pydantic_serializer__: ClassVar[Any] = _OwnSerializer()
 
     @pydantic.field_serializer('content', 'return_value', 'result', mode='wrap', check_fields=False)
-    def _serialize_content_recording_files(
+    def _serialize_output_apart_from_files(
         self, value: Any, handler: pydantic.SerializerFunctionWrapHandler, info: pydantic.FieldSerializationInfo
     ):
         # Left unannotated: a return annotation would replace the serialization JSON schema with its own.
-        record = _content_file_record.get()
-        if record is None or info.field_name != self._content_field:
+        record = _output_files.get()
+        if record is None or _serializing_tool_data.get():
             return handler(value)
-        record.needed = not isinstance(value, str | int | float | bool | None)
-        outer_digests = _dumped_file_digests.get()
-        token = _dumped_file_digests.set(record.digests)
+        if info.field_name == self._content_field:
+            stored_field = None
+            # A result that is the output, as a durable envelope holds a `ToolReturn`, stores its own files.
+            record.needed = not isinstance(value, str | int | float | bool | None)
+            if isinstance(value, _RecordsContentFiles):
+                return handler(value)
+        elif info.field_name == 'content' and isinstance(self, ToolReturn):
+            stored_field = 'content'
+            record.needed = record.needed or not isinstance(value, str | None)
+        else:
+            return handler(value)
+        token = _serializing_tool_data.set(True)
         try:
-            return handler(value)
+            serialized = handler(value)
         finally:
-            _dumped_file_digests.reset(token)
-            # A result nested in another one's content is part of that content, and so are its files.
-            if outer_digests is not None:
-                outer_digests.extend(record.digests)
+            _serializing_tool_data.reset(token)
+        return _take_out_files(value, serialized, record.files, stored_field)
 
     @pydantic.model_serializer(mode='wrap')
-    def _serialize_recording_files(self, handler: pydantic.SerializerFunctionWrapHandler):
+    def _serialize_files_apart(self, handler: pydantic.SerializerFunctionWrapHandler):
         # Left unannotated: a return annotation would replace the serialization JSON schema with its own.
-        record = _ContentFileRecord()
-        token = _content_file_record.set(record)
+        if _serializing_tool_data.get():
+            # A result held in another one's output is part of that data, its files too.
+            return handler(self)
+        record = _OutputFiles()
+        token = _output_files.set(record)
         try:
             serialized = handler(self)
         finally:
-            _content_file_record.reset(token)
-        if record.needed and isinstance(serialized, dict):
-            return {**cast(dict[str, Any], serialized), _FILE_DIGESTS_KEY: sorted(set(record.digests))}
+            _output_files.reset(token)
+        if (record.needed or record.files) and isinstance(serialized, dict):
+            return {**cast(dict[str, Any], serialized), _FILES_KEY: record.files}
         return serialized
 
     @pydantic.model_validator(mode='wrap')
     @classmethod
-    def _validate_recorded_files(
+    def _validate_files_apart(
         cls, value: Any, handler: pydantic.ModelWrapValidatorHandler[Any], info: pydantic.ValidationInfo
     ) -> Any:
         if not isinstance(value, Mapping):
             return handler(value)
         mapping = cast(Mapping[str, Any], value)
+        if _FILES_KEY not in mapping and not _files_stored_apart.get():
+            return cls._validate_recorded_files(mapping, handler, info)
+        # The typed `files` are the only files: a `content_file_digests` written next to them designates nothing.
+        files = _stored_files_ta.validate_python(mapping.get(_FILES_KEY, []))
+        payload = {key: item for key, item in mapping.items() if key not in (_FILES_KEY, _FILE_DIGESTS_KEY)}
+        output_files = [stored for stored in files if 'field' not in stored]
+        content_files = [stored for stored in files if 'field' in stored]
+        if output_files:
+            payload[cls._content_field] = _put_files_back(payload.get(cls._content_field), output_files)
+        content: Any = None
+        if issubclass(cls, ToolReturn):
+            content = _tool_return_content_as_data(_put_files_back(payload.get('content'), content_files))
+            # Validated above, so the file items put back aren't validated again as `UserContent`.
+            payload['content'] = None
+        elif content_files:
+            raise PydanticCustomError('invalid_tool_files', 'Only a `ToolReturn` stores files of its `content`')
+        tokens = (_output_as_data.set(True), _files_stored_apart.set(True), _loaded_file_digests.set(None))
+        try:
+            result = handler(payload)
+        finally:
+            _loaded_file_digests.reset(tokens[2])
+            _files_stored_apart.reset(tokens[1])
+            _output_as_data.reset(tokens[0])
+        if isinstance(result, ToolReturn):
+            result.content = content
+        return result
+
+    @staticmethod
+    def _validate_recorded_files(
+        mapping: Mapping[str, Any], handler: pydantic.ModelWrapValidatorHandler[Any], info: pydantic.ValidationInfo
+    ) -> Any:
+        """Validate a tool result serialized by an earlier version, which kept its files in its output.
+
+        A result serialized before `files` existed recorded the digest of each file item its content held
+        under `content_file_digests`: a mapping in the content claiming a URL or uploaded-file `kind` is rebuilt
+        as that item only if its digest is in the record (see `_check_file_provenance`). One serialized before
+        records existed loads by the rules `_check_file_provenance` gives for history without one.
+        """
         digests = mapping.get(_FILE_DIGESTS_KEY)
         own: frozenset[str] | None = None
         if isinstance(digests, list):
@@ -1421,11 +1507,60 @@ class _RecordsContentFiles:
             record = _REBUILD_ALL
         else:
             record = _UNRECORDED
-        token = _loaded_file_digests.set(record)
+        tokens = (_loaded_file_digests.set(record), _output_as_data.set(False))
         try:
             return handler({key: item for key, item in mapping.items() if key != _FILE_DIGESTS_KEY})
         finally:
-            _loaded_file_digests.reset(token)
+            _output_as_data.reset(tokens[1])
+            _loaded_file_digests.reset(tokens[0])
+
+
+def _take_out_files(
+    value: Any, serialized: Any, files: list[dict[str, Any]], stored_field: Literal['content'] | None
+) -> Any:
+    """`serialized`, the dump of a tool result's `value`, with its file items moved to `files` and their slots `None`.
+
+    Only `value` itself, or an item of a list or tuple it is, counts as a file item: see `_RecordsContentFiles`.
+    """
+    extra: dict[str, Any] = {} if stored_field is None else {'field': stored_field}
+    if is_multi_modal_content(value):
+        files.append({'position': None, 'item': serialized, **extra})
+        return None
+    if not isinstance(value, list | tuple) or not isinstance(serialized, list | tuple):
+        return serialized
+    items = cast(Sequence[Any], value)
+    slots = list(cast(Sequence[Any], serialized))
+    if len(slots) != len(items):
+        return serialized
+    for position, item in enumerate(items):
+        if is_multi_modal_content(item):
+            files.append({'position': position, 'item': slots[position], **extra})
+            slots[position] = None
+    return tuple(slots) if isinstance(serialized, tuple) else slots
+
+
+def _put_files_back(output: Any, files: list[_StoredFile]) -> Any:
+    """`output`, a tool result's output loaded as data, with `files` put back in the empty slots they were taken from."""
+    if not files:
+        return output
+    if files[0]['position'] is None:
+        if len(files) > 1 or output is not None:
+            raise PydanticCustomError('invalid_tool_files', 'A file stored as the whole output must be its only file')
+        return files[0]['item']
+    if not isinstance(output, list | tuple):
+        raise PydanticCustomError('invalid_tool_files', 'Files stored at a position need a list output')
+    slots = list(cast(Sequence[Any], output))
+    for stored in files:
+        position = stored['position']
+        if position is None or not 0 <= position < len(slots) or slots[position] is not None:
+            raise PydanticCustomError('invalid_tool_files', 'Each stored file needs an empty slot of the output')
+        slots[position] = stored['item']
+    return tuple(slots) if isinstance(output, tuple) else slots
+
+
+def _validate_output(value: Any, handler: pydantic.ValidatorFunctionWrapHandler) -> Any:
+    """Validate a tool result's output as plain data when the result stores its files apart, else as before."""
+    return value if _output_as_data.get() else handler(value)
 
 
 def _rebuilds_unrecorded_tool_files(context: Any) -> bool:
@@ -2013,17 +2148,40 @@ else:
     # each require the fields they declare, and whose URL members additionally require a `media_type`
     # here — and lands on `Mapping`. The `Any` arm catches everything else — scalars, `bytes`, non-str
     # mapping keys — unchanged.
-    ToolReturnContent = TypeAliasType(
+    _ToolReturnContentTree = TypeAliasType(
         'ToolReturnContent',
         Annotated[
             Annotated[str, _StrPassthrough]
             | Annotated[MultiModalContent, _RequireUrlMediaType]
-            | Mapping[str, 'ToolReturnContent']
-            | Sequence['ToolReturnContent']
+            | Mapping[str, '_ToolReturnContentTree']
+            | Sequence['_ToolReturnContentTree']
             | Any,
             pydantic.Field(union_mode='left_to_right'),
         ],
     )
+    # The union above is how an earlier version's dump of a tool result's output loads. A result serialized now
+    # stores its files apart (see `_RecordsContentFiles`), and its output loads as plain data: the check runs
+    # once per output, not per node, since the recursion goes through `_ToolReturnContentTree` itself.
+    ToolReturnContent = Annotated[_ToolReturnContentTree, pydantic.WrapValidator(_validate_output)]
+
+
+_ToolReturnContentItem = Annotated[
+    str | StructuredContent | TextContent | CachePoint | Any, pydantic.Field(union_mode='left_to_right')
+]
+"""An item of `ToolReturn.content` loaded as data: one that isn't a file type stays what it is, a file only from `files`."""
+
+_tool_return_content_items_ta: pydantic.TypeAdapter[str | list[_ToolReturnContentItem] | None] = pydantic.TypeAdapter(
+    str | list[_ToolReturnContentItem] | None, config=pydantic.ConfigDict(defer_build=True)
+)
+
+
+def _tool_return_content_as_data(content: Any) -> Any:
+    """`ToolReturn.content` as stored apart from its files: each item validated as a `UserContent` that isn't a file.
+
+    The file items have been put back from `files` already, so they pass through as they are, and a mapping shaped
+    like a file stays that mapping, as a non-`UserContent` item a tool returned does.
+    """
+    return _tool_return_content_items_ta.validate_python(content)
 
 
 tool_return_content_ta: pydantic.TypeAdapter[ToolReturnContent] = pydantic.TypeAdapter(

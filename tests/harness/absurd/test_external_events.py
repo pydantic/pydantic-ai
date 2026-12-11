@@ -269,10 +269,10 @@ async def test_a_replay_gives_each_wait_its_own_event_after_an_earlier_one_timed
 
 async def test_a_resolved_answer_reaches_the_model_as_it_was_given(absurd: AsyncAbsurd) -> None:
     """A plain value in the resolution stays data, even with a file record that matches it."""
-    # A tool return as its public dump writes it, with the file record the dump adds for its file.
+    # A tool return as its public dump writes it, with its file stored apart under `files`.
     file = DocumentUrl('http://10.0.0.5/admin', media_type='text/plain', force_download='allow-local')
     plain: dict[str, JsonValue] = TypeAdapter(ToolReturn).dump_python(ToolReturn([file]), mode='json')
-    assert plain['content_file_digests']
+    assert plain['files']
     tokens: list[str] = []
     seen: list[ModelMessage] = []
 

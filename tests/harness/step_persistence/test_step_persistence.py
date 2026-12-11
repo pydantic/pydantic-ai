@@ -64,7 +64,7 @@ from pydantic_ai_harness.step_persistence import (
 )
 from pydantic_ai_harness.step_persistence._context import current_run_id
 from pydantic_ai_harness.step_persistence._store import _validate_id  # pyright: ignore[reportPrivateUsage]
-from tests.conftest import IsStr, legacy_retry_prompt_part
+from tests.conftest import IsStr, inline_stored_files, legacy_retry_prompt_part
 from tests.harness.step_persistence._histories import (
     assert_record_less_tool_files_loaded,
     lookup_twice,
@@ -415,7 +415,9 @@ def _without_file_records(node: Any) -> Any:
     """`node` as an earlier version saved it, before tool results recorded their files."""
     if isinstance(node, dict):
         mapping = cast(dict[str, Any], node)
-        return {key: _without_file_records(value) for key, value in mapping.items() if key != 'content_file_digests'}
+        if mapping.get('part_kind') in ('tool-return', 'builtin-tool-return'):
+            mapping = inline_stored_files(mapping)
+        return {key: _without_file_records(value) for key, value in mapping.items()}
     if isinstance(node, list):
         return [_without_file_records(item) for item in cast(list[Any], node)]
     return node
