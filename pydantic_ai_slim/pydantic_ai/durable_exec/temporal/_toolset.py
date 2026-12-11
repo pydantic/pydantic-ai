@@ -52,10 +52,21 @@ class CallToolParams:
     tool_def: ToolDefinition | None
     original_name: str | None = None
     """The name the toolset holds the tool under, when a `prepare` function renamed it in `tool_def.name`."""
-    discovered_fingerprint: str | None = None
-    """For a dynamic toolset's tool, a fingerprint of the definition the toolset returned at discovery.
 
-    Like `original_name`, it decodes as `None` from a payload recorded before it existed, which skips the check.
+
+@dataclass(kw_only=True)
+@with_config(ConfigDict(arbitrary_types_allowed=True))
+class DynamicCallToolParams(CallToolParams):
+    """A dynamic toolset's tool call, which also carries the fingerprint of the definition the run discovered.
+
+    A class of its own, so the payloads of function and MCP tool calls don't gain a key an activity worker running an
+    earlier version doesn't know.
+    """
+
+    discovered_fingerprint: str | None = None
+    """A fingerprint of the definition the dynamic toolset returned at discovery.
+
+    It decodes as `None` from a payload recorded before it existed, which skips the check.
     """
 
 

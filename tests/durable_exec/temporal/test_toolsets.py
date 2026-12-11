@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sys
 import uuid
@@ -109,6 +110,7 @@ try:
     from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
     from pydantic_ai.durable_exec.temporal._toolset import (
         CallToolParams,
+        DynamicCallToolParams,
         GetToolsParams,
         TemporalWrapperToolset,
         heartbeating,
@@ -720,6 +722,79 @@ async def test_dynamic_tool_rebuilt_differently_in_activity_is_refused(
                 execution_timeout=timedelta(seconds=30),
             )
     assert _refund_tools_run == []
+
+
+async def _greet_static(name: str) -> str:
+    return f'static hi {name}'
+
+
+async def _greet_dynamic(name: str) -> str:
+    return f'dynamic hi {name}'
+
+
+def _call_both_greets_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('_greet_static', {'name': 'x'}, tool_call_id='static-call'),
+                ToolCallPart('_greet_dynamic', {'name': 'x'}, tool_call_id='dynamic-call'),
+            ]
+        )
+    return ModelResponse(parts=[TextPart('done')])
+
+
+fingerprint_payload_agent = Agent(
+    FunctionModel(_call_both_greets_then_finish),
+    deps_type=type(None),
+    name='fingerprint_payload_agent',
+    toolsets=[
+        FunctionToolset([_greet_static], id='static_greet'),
+        DynamicToolset(lambda ctx: FunctionToolset([_greet_dynamic]), id='dynamic_greet'),
+    ],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class FingerprintPayloadWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await fingerprint_payload_agent.run(prompt)).output
+
+
+async def test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_fingerprint(client: Client):
+    """A function tool's call activity input has no `discovered_fingerprint` key, so it's the same as before it existed.
+
+    An activity worker running an earlier version may receive it during a rolling deploy, and must not get a key it
+    doesn't know. Only a dynamic toolset's call carries the fingerprint, in its own params class.
+    """
+    workflow_id = 'test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_fingerprint'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FingerprintPayloadWorkflow],
+        plugins=[AgentPlugin(fingerprint_payload_agent)],
+    ):
+        output = await client.execute_workflow(
+            FingerprintPayloadWorkflow.run,
+            args=['go'],
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=30),
+        )
+    assert output == 'done'
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    call_inputs = {
+        params['name']: params
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+        and event.activity_task_scheduled_event_attributes.activity_type.name.endswith('__call_tool')
+        for params in [json.loads(event.activity_task_scheduled_event_attributes.input.payloads[0].data)]
+    }
+    assert sorted(call_inputs) == ['_greet_dynamic', '_greet_static']
+    assert 'discovered_fingerprint' not in call_inputs['_greet_static']
+    assert call_inputs['_greet_dynamic']['discovered_fingerprint'] == IsStr(regex=r'[0-9a-f]{64}')
 
 
 # --- DynamicToolset.get_instructions test (issue #5282) ---
@@ -2532,7 +2607,7 @@ async def test_every_registered_activity_heartbeats(allow_model_requests: None):
             ],
             f'{prefix}__dynamic_toolset__hb_dynamic__get_tools': [get_tools_params, None],
             f'{prefix}__dynamic_toolset__hb_dynamic__call_tool': [
-                CallToolParams(
+                DynamicCallToolParams(
                     name='heartbeat_probe_tool',
                     tool_args={},
                     serialized_run_context=serialized_run_context,
@@ -2541,7 +2616,7 @@ async def test_every_registered_activity_heartbeats(allow_model_requests: None):
                 None,
             ],
             f'{prefix}__dynamic_toolset__hb_dynamic__validate_args': [
-                CallToolParams(
+                DynamicCallToolParams(
                     name='heartbeat_probe_tool',
                     tool_args={},
                     serialized_run_context=serialized_run_context,
