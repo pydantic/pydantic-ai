@@ -253,6 +253,14 @@ class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
         return await super().before_model_request(ctx, request_context)
 
 
+def _would_flatten_group(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
+    """Whether appending another run-level capability would make core flatten a sole `CombinedCapability` subclass (#16708)."""
+    if len(capabilities) != 1 or not isinstance(capabilities[0], AbstractCapability):
+        return False
+    sole = cast('AbstractCapability[DepsT]', capabilities[0])
+    return isinstance(sole, CombinedCapability) and type(sole) is not CombinedCapability and not sole.defer_loading
+
+
 def _group_supplies(capability: AbstractCapability[DepsT]) -> bool:
     """Whether `capability` is a `CombinedCapability` subclass that supplies the workspace itself."""
     return (
@@ -2137,7 +2145,8 @@ class Session(Generic[DepsT, OutputT]):
 
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
         has as its root. With `usage_limits` (`run.request_limit`), the last request the limits allow answers instead
-        of raising.
+        of raising — except when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where
+        appending the fallback would make core flatten its overrides (#16708).
         """
         run_model, capabilities = self._bind(models)
         if self.delegations is not None:
@@ -2157,7 +2166,7 @@ class Session(Generic[DepsT, OutputT]):
         if roots is not None and _stale_local_workspace(previous, roots):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
-        if self.usage_limits is not None:
+        if self.usage_limits is not None and not _would_flatten_group(capabilities):
             capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace
 
