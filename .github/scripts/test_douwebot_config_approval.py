@@ -10,11 +10,11 @@ import subprocess
 from pathlib import Path
 from typing import Any, get_args
 
+import publish_douwebot_review
 import pytest
 import yaml
 from category_classify_opencode import TOOL_GUIDANCE, Classification
 from douwebot_opencode_run import OPENCODE_GO, REFUSELESS
-import publish_douwebot_review
 from publish_douwebot_review import (
     EARLIER_REVIEW_ATTRIBUTIONS,
     REVIEW_ENGINES,
