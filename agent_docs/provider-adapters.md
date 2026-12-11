@@ -250,7 +250,7 @@ Code: `models/wrapper.py`, `models/instrumented.py`, `models/concurrency.py`, `m
 Code: `models/batch.py`, `models/_batch_codec.py`, `models/_batch_model.py`, `models/anthropic/_batch.py`, `models/openai/_batch.py`, `models/_google_batch.py`, `models/_in_memory_batch.py`. User docs: [Batch Processing](../docs/batch.md).
 
 - A batch API is a profile flag per provider: `anthropic_supports_message_batches`, `openai_supports_batch_api`, `google_supports_batch_api`. `AnthropicModel`, `OpenAIResponsesModel` and `GoogleModel` implement it. The test doubles run a batch in memory.
-- The batch group keys on the endpoint and on `_batch_codec.py::credential_hash` of the SDK client's credential. A codec refuses an HTTP client that carries its own `auth` (`refuse_http_client_auth`).
+- The batch group keys on the endpoint and on a hash of the SDK client's credential: `_batch_codec.py::credential_hash` for OpenAI and Anthropic, `_google_batch.py::_batch_group` for Gemini. A codec refuses an HTTP client that carries its own `auth` (`refuse_http_client_auth`).
 - A batch request ignores `max_retries` (#11931). A codec that uploads an input file deletes it when the provider refuses the job, including a 4xx a retrying transport gave up on (#13479). A retrying transport can re-send the create request (#13491).
 - Tests: `tests/models/test_batch.py`, `test_batch_resume.py`, `test_batch_runs.py`, and the per-provider `test_*_batch_vcr.py` files.
 
