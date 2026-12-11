@@ -2609,7 +2609,7 @@ def test_publisher_body_fallback_writes_the_optional_prefix():
     assert '\n\n### `a.py:3` (`RIGHT`)\n\nOptional: rename this\n\n' in body
 
 
-@pytest.mark.parametrize('engine', ['claude', 'opencode', 'opencode-zai', 'opencode-deepinfra'])
+@pytest.mark.parametrize('engine', ['claude', 'opencode', 'opencode-zai', 'opencode-deepinfra', 'opencode-refuseless'])
 def test_publisher_engine_attribution_preserves_the_gate(engine: publish_douwebot_review.ReviewEngine):
     result = ReviewResult(verdict='APPROVE', comments=[], discussion='')
     body = json.loads(publication(result, HEAD, 20, engine=engine))['body']
