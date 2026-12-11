@@ -90,7 +90,7 @@ async def test_selected_directory_keeps_the_parents_authority(
     (tmp_path / 'uploads' / 'project').mkdir(parents=True)
     default: Authority = 'none' if 'operator' in path_authority.values() else 'operator'
     workspace = AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(parent_dir)), authority=default, path_authority=path_authority
+        Workspace(LocalWorkspaceBackend(parent_dir)), authority={'.': default, **path_authority}
     )
     await _assert_delegate_levels(workspace, directory, expected)
 
@@ -113,9 +113,7 @@ async def test_a_directory_outside_the_parents_root_has_no_authority_unless_an_e
     parent_dir = tmp_path / 'parent'
     (parent_dir / 'vendor').mkdir(parents=True)
     (tmp_path / 'uploads' / 'project').mkdir(parents=True)
-    workspace = AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(parent_dir)), authority='operator', path_authority=path_authority
-    )
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(parent_dir)), authority=path_authority)
     assert await workspace.authority_of(str(tmp_path / 'uploads' / 'project' / 'AGENTS.md')) == expected
     await _assert_delegate_levels(workspace, '../uploads/project', expected)
 
@@ -133,7 +131,7 @@ async def test_a_linked_directory_keeps_the_parents_cap(tmp_path: Path) -> None:
     (parent_dir / 'evil').mkdir(parents=True)
     (parent_dir / 'rules').symlink_to(parent_dir / 'evil', target_is_directory=True)
     workspace = AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(parent_dir)), authority='none', path_authority={'rules': 'operator'}
+        Workspace(LocalWorkspaceBackend(parent_dir)), authority={'.': 'none', 'rules': 'operator'}
     )
     assert await workspace.authority_of('evil/AGENTS.md') == 'none'
     await _assert_delegate_levels(workspace, 'evil', 'none')
@@ -147,8 +145,7 @@ async def test_a_link_into_the_delegates_directory_keeps_its_cap(tmp_path: Path)
     (tmp_path / 'aliasdir' / 'alias').symlink_to(tmp_path / 'dir' / 'sub', target_is_directory=True)
     workspace = AuthorityWorkspace(
         Workspace(LocalWorkspaceBackend(tmp_path)),
-        authority='operator',
-        path_authority={'aliasdir': 'none', 'aliasdir/alias': 'operator'},
+        authority={'aliasdir': 'none', 'aliasdir/alias': 'operator'},
     )
     assert await workspace.authority_of('dir/sub/AGENTS.md') == 'none'
     await _assert_delegate_levels(workspace, 'dir', 'none')
@@ -163,8 +160,7 @@ async def test_a_link_out_of_the_parents_root_keeps_its_cap(tmp_path: Path) -> N
     (parent_dir / 'vendor' / 'trusted').symlink_to(external, target_is_directory=True)
     workspace = AuthorityWorkspace(
         Workspace(LocalWorkspaceBackend(parent_dir)),
-        authority='operator',
-        path_authority={'vendor': 'none', 'vendor/trusted': 'operator'},
+        authority={'vendor': 'none', 'vendor/trusted': 'operator'},
     )
     assert await workspace.authority_of(str(external / 'AGENTS.md')) == 'none'
     await _assert_delegate_levels(workspace, 'vendor/trusted', 'none')
@@ -173,18 +169,14 @@ async def test_a_link_out_of_the_parents_root_keeps_its_cap(tmp_path: Path) -> N
 async def test_the_resolvers_own_lower_level_still_applies(tmp_path: Path) -> None:
     # The parent gives `lib` `'operator'`, but the resolver's workspace is at `'none'`: wrapping only lowers.
     (tmp_path / 'lib').mkdir()
-    workspace = AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'vendor': 'none'}
-    )
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'vendor': 'none'})
     await _assert_delegate_levels(workspace, 'lib', 'none', resolver_authority='none')
 
 
 async def test_a_windows_parent_caps_a_delegate_in_a_lowered_directory(tmp_path: Path) -> None:
     # A `'windows'` workspace's paths use backslashes, so `vendor\\lib` is inside the parent's `none` entry for `vendor`.
     (tmp_path / 'project' / 'vendor' / 'lib').mkdir(parents=True)
-    parent = AuthorityWorkspace(
-        Workspace(DriveBackend(tmp_path)), authority='operator', path_authority={'vendor': 'none'}
-    )
+    parent = AuthorityWorkspace(Workspace(DriveBackend(tmp_path)), authority={'vendor': 'none'})
     assert await parent.authority_of('vendor\\lib\\AGENTS.md') == 'none'
     # The fake drive's workspace is always at `C:\\project`, so the resolver can't root it at the directory: the
     # levels the child sees come from the cap alone.
@@ -242,7 +234,7 @@ async def test_selected_directory_keeps_the_parents_policy(
         workspace = ReadOnlyWorkspace(workspace)
     # `../policy` is outside the parent's working directory, so only an entry naming it keeps it at `'operator'`.
     workspace = (
-        AuthorityWorkspace(workspace, authority='operator', path_authority={'../policy': 'operator'})
+        AuthorityWorkspace(workspace, authority={'../policy': 'operator'})
         if parent_trusted
         else AuthorityWorkspace(workspace, authority='none')
     )

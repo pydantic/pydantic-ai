@@ -374,8 +374,8 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
                 raise UserError(
                     f"`DynamicOutput` executes Python modules in its {label} as the operator's, but "
                     f"{path!r} has `'{authority}'` authority in the workspace. Point `directory` at a "
-                    "location controlled by the operator and give it `'operator'` authority with "
-                    "`path_authority`, which a directory outside the workspace's working directory needs too."
+                    "location controlled by the operator and give it `'operator'` in the workspace's "
+                    "`authority` mapping, which a directory outside the workspace's working directory needs too."
                 )
 
     async def _check_workspace(self, workspace: Workspace) -> None:

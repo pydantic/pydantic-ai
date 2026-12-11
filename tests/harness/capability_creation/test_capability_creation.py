@@ -1281,7 +1281,7 @@ class TestEndToEnd:
         agent = Agent(
             _authoring_model(tmp_path),
             capabilities=[
-                LocalWorkspace(tmp_path, path_authority={'vendor': 'none'}),
+                LocalWorkspace(tmp_path, authority={'vendor': 'none'}),
                 CapabilityCreation(tmp_path / 'vendor' / 'store'),
             ],
         )
@@ -1294,7 +1294,7 @@ class TestEndToEnd:
         agent = Agent(
             _authoring_model(tmp_path),
             capabilities=[
-                LocalWorkspace(tmp_path, authority='none', path_authority={'store': 'operator'}),
+                LocalWorkspace(tmp_path, authority={'.': 'none', 'store': 'operator'}),
                 CapabilityCreation(tmp_path / 'store'),
             ],
         )
@@ -1307,7 +1307,7 @@ class TestEndToEnd:
         agent = Agent(
             _authoring_model(tmp_path),
             capabilities=[
-                LocalWorkspace(tmp_path, path_authority={'vendor': 'none'}),
+                LocalWorkspace(tmp_path, authority={'vendor': 'none'}),
                 CapabilityCreation(tmp_path / 'store'),
             ],
         )
@@ -1322,7 +1322,7 @@ class TestEndToEnd:
         agent = Agent(
             _authoring_model(tmp_path),
             capabilities=[
-                LocalWorkspace(tmp_path, path_authority={'vendor': 'none'}),
+                LocalWorkspace(tmp_path, authority={'vendor': 'none'}),
                 CapabilityCreation(Path(f'{tmp_path}/link/../store')),
             ],
         )
@@ -1341,7 +1341,7 @@ class TestEndToEnd:
         agent = Agent(
             _authoring_model(tmp_path),
             capabilities=[
-                LocalWorkspace(tmp_path, path_authority={'vendor': 'none'}),
+                LocalWorkspace(tmp_path, authority={'vendor': 'none'}),
                 CapabilityCreation(Path('store')),
             ],
         )
@@ -1349,21 +1349,23 @@ class TestEndToEnd:
             await agent.run('go')
         assert not (tmp_path / 'ran').exists()
 
-    async def test_store_directory_outside_the_workspace_must_be_named_in_path_authority(self, tmp_path: Path) -> None:
+    async def test_store_directory_outside_the_workspace_must_be_named_in_the_authority_mapping(
+        self, tmp_path: Path
+    ) -> None:
         (tmp_path / 'workspace').mkdir()
         store = tmp_path / 'store'
         refused = Agent(
             _authoring_model(tmp_path),
             capabilities=[LocalWorkspace(tmp_path / 'workspace'), CapabilityCreation(store)],
         )
-        with pytest.raises(UserError, match='path_authority'):
+        with pytest.raises(UserError, match="in the workspace's `authority` mapping"):
             await refused.run('go')
         assert not (tmp_path / 'ran').exists()
 
         named = Agent(
             _authoring_model(tmp_path),
             capabilities=[
-                LocalWorkspace(tmp_path / 'workspace', path_authority={str(store): 'operator'}),
+                LocalWorkspace(tmp_path / 'workspace', authority={str(store): 'operator'}),
                 CapabilityCreation(store),
             ],
         )
@@ -1396,7 +1398,9 @@ class TestLoadActive:
         assert [type(capability).__name__ for capability in active] == ['Authored']
         assert (tmp_path / 'ran').exists()
 
-    async def test_store_directory_outside_the_workspace_must_be_named_in_path_authority(self, tmp_path: Path) -> None:
+    async def test_store_directory_outside_the_workspace_must_be_named_in_the_authority_mapping(
+        self, tmp_path: Path
+    ) -> None:
         (tmp_path / 'workspace').mkdir()
         store = _stored_without_validation(tmp_path)
         creation = CapabilityCreation[None](store)
@@ -1405,7 +1409,7 @@ class TestLoadActive:
             await creation.load_active(backend)
         assert not (tmp_path / 'ran').exists()
 
-        named = AuthorityWorkspace(Workspace(backend), authority='operator', path_authority={str(store): 'operator'})
+        named = AuthorityWorkspace(Workspace(backend), authority={str(store): 'operator'})
         assert len(await creation.load_active(named)) == 1
         assert (tmp_path / 'ran').exists()
 

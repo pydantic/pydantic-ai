@@ -2035,7 +2035,7 @@ async def _with_parent_authority(parent: Workspace, workspace: Workspace, direct
 
     - the lowest level the parent gives any path at or under `directory`, as
       [`lowest_authority_under`][pydantic_ai.workspaces.lowest_authority_under] finds it: a directory outside the
-      parent's working directory is at `'none'`, as the parent gives it, unless a `path_authority` entry contains it;
+      parent's working directory is at `'none'`, as the parent gives it, unless an `authority` mapping entry contains it;
     - the parent's own level, which a capability reading above the delegate's directory, such as `RepoContext`'s
       walk-up, gives the ancestors the parent doesn't list.
 
@@ -2046,7 +2046,7 @@ async def _with_parent_authority(parent: Workspace, workspace: Workspace, direct
         # A parent without a workspace has no files whose levels the delegate could raise.
         return workspace
     levels = {await lowest_authority_under(parent, directory), parent.authority}
-    # Both are needed: a `path_authority` entry can give `directory` more than the workspace's own level. The order
+    # Both are needed: an `authority` mapping entry can give `directory` more than the workspace's own level. The order
     # is core's (`'none'` < `'user'` < `'operator'`, as `lowest_authority` in
     # `pydantic_ai.workspaces._authority_paths` keeps it).
     lowest: Authority = 'none' if 'none' in levels else 'user' if 'user' in levels else 'operator'

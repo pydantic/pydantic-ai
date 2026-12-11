@@ -582,9 +582,7 @@ class TestUntrustedWorkspaces:
         # read, only the lowered skills are listed, and a listed skill's files can be read without loading it.
         _write_skill(tmp_path / 'own', 'mine', description='Mine help.', files={'notes.md': 'Own notes.'})
         _write_skill(tmp_path / 'vendor', 'alpha', description='Alpha help.', files={'notes.md': 'Vendor notes.'})
-        workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'vendor': 'none'}
-        )
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'vendor': 'none'})
         toolset = Skills[None](['own', 'vendor'], read_files=True).get_toolset()
         assert _is_toolset(toolset)
         ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), workspace=workspace, run_id='elsewhere')
@@ -631,7 +629,7 @@ class TestUntrustedWorkspaces:
         _write_skill(tmp_path / 'skills', 'own', description='Own help.')
         _write_skill(tmp_path / 'skills', 'vendored', description='Vendored help.')
         workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'skills/vendored': 'none'}
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority={'skills/vendored': 'none'}
         )
         model, requests, tools = _calling(ToolCallPart('list_skills', {}))
 
@@ -666,7 +664,7 @@ class TestUntrustedWorkspaces:
         _write_skill(tmp_path / 'skills', 'own', description='Own help.', files={'notes.md': 'Own notes.'})
         _write_skill(tmp_path / 'skills', 'vendored', description='Vendored help.', files={'notes.md': 'Vendor notes.'})
         workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'skills/vendored': 'none'}
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority={'skills/vendored': 'none'}
         )
         model, requests, tools = _calling(
             ToolCallPart('read_skill_file', {'skill': 'own', 'path': 'notes.md'}),
@@ -691,9 +689,7 @@ class TestUntrustedWorkspaces:
         (tmp_path / 'repo' / 'vendor' / 'skills' / 'evil').symlink_to(
             tmp_path / 'outside' / 'evil', target_is_directory=True
         )
-        workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path / 'repo')), authority='operator', path_authority={lowered: 'none'}
-        )
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path / 'repo')), authority={lowered: 'none'})
         model, requests, tools = _calling(ToolCallPart('list_skills', {}))
 
         await Agent(model, capabilities=[Skills('vendor/skills')]).run('go', workspace=workspace)

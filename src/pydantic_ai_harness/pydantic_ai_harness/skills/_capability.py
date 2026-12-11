@@ -701,12 +701,12 @@ async def _lowered(entries: dict[str, _Entry]) -> frozenset[str]:
 async def _skill_authority(workspace: Workspace, skill_file: str) -> Authority:
     """The level of the skill whose `SKILL.md` is `skill_file`, with its directory counted as part of `workspace`.
 
-    `authority_of` puts a path outside the working directory at `'none'` unless a `path_authority` entry covers it,
+    `authority_of` puts a path outside the working directory at `'none'` unless an `authority` mapping entry covers it,
     but a library is configured by the operator, and a skill directory in it may link elsewhere, such as to skills
     shared between projects. Naming the skill's directory at `'operator'` in a wrapper gives it the level of the entry
     covering it, if any, and otherwise the workspace's own; its link target gets no more than the link's location.
     The wrapper never raises a level, so a plain workspace offers its skills as before and a lowered one lowers them.
     """
     directory = workspace.paths.dirname(await workspace.resolve(skill_file))
-    view = AuthorityWorkspace(workspace, authority='operator', path_authority={directory: 'operator'})
+    view = AuthorityWorkspace(workspace, authority={directory: 'operator'})
     return await view.authority_of(skill_file)

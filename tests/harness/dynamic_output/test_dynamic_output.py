@@ -1459,13 +1459,15 @@ class TestDynamicOutput:
         with pytest.raises(UserError, match=f"has `'{authority}'` authority"):
             await agent.run('go')
 
-    async def test_refuses_symlink_to_lower_authority_and_allows_explicit_path_authority(self, tmp_path: Path) -> None:
+    async def test_refuses_symlink_to_lower_authority_and_allows_an_explicit_authority_mapping(
+        self, tmp_path: Path
+    ) -> None:
         (tmp_path / 'vendor').mkdir()
         (tmp_path / 'models').symlink_to(tmp_path / 'vendor')
         refused = Agent(
             TestModel(),
             capabilities=[
-                LocalWorkspace(tmp_path, path_authority={'vendor': 'none'}),
+                LocalWorkspace(tmp_path, authority={'vendor': 'none'}),
                 DynamicOutput(tmp_path / 'models'),
             ],
         )
@@ -1476,7 +1478,7 @@ class TestDynamicOutput:
         allowed = Agent(
             TestModel(call_tools=[]),
             capabilities=[
-                LocalWorkspace(tmp_path, authority='none', path_authority={'trusted_models': 'operator'}),
+                LocalWorkspace(tmp_path, authority={'.': 'none', 'trusted_models': 'operator'}),
                 DynamicOutput(allowed_dir),
             ],
         )
@@ -1499,7 +1501,7 @@ class TestDynamicOutput:
         loaded = await cap.active_output_type(LocalWorkspaceBackend(tmp_path))
         assert loaded is not None and loaded.__name__ == 'Grading'
 
-    async def test_module_level_path_authority_and_symlink_refused_before_import(self, tmp_path: Path) -> None:
+    async def test_module_level_authority_and_symlink_refused_before_import(self, tmp_path: Path) -> None:
         store_dir = tmp_path / 'models'
         await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
         pwned = tmp_path / 'pwned.txt'
@@ -1519,8 +1521,7 @@ class TestDynamicOutput:
         # Lower authority on the specific .py file while directory itself stays 'operator'.
         file_denied = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(tmp_path)),
-            authority='operator',
-            path_authority={'models/grading.v1.py': 'none'},
+            authority={'models/grading.v1.py': 'none'},
         )
         cap = DynamicOutput[object](directory=store_dir)
         with pytest.raises(UserError, match="has `'none'` authority"):
@@ -1530,7 +1531,7 @@ class TestDynamicOutput:
         agent_denied = Agent(
             TestModel(),
             capabilities=[
-                LocalWorkspace(tmp_path, authority='operator', path_authority={'models/grading.v1.py': 'none'}),
+                LocalWorkspace(tmp_path, authority={'models/grading.v1.py': 'none'}),
                 cap,
             ],
             output_type=cap.placeholder_output_type(),
@@ -1549,8 +1550,7 @@ class TestDynamicOutput:
 
         symlink_denied = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(tmp_path)),
-            authority='operator',
-            path_authority={'untrusted': 'none'},
+            authority={'untrusted': 'none'},
         )
         with pytest.raises(UserError, match="has `'none'` authority"):
             await cap.active_output_type(symlink_denied)

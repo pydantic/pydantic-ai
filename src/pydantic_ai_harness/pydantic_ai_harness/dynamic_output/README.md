@@ -123,8 +123,8 @@ Under [durable execution](https://pydantic.dev/docs/ai/durable_execution/overvie
 `DynamicOutput` imports generated and hand-edited `.py` modules from `directory` into the agent's own process on this machine. A run therefore refuses to start unless its [workspace](https://pydantic.dev/docs/ai/workspace/) is a writable `LocalWorkspace` that grants `directory` (and its resolved symlink target) `'operator'` authority, and each selected `.py` module file (and its symlink target) is also checked for `'operator'` authority before import:
 
 - A sandbox workspace, a read-only workspace, or no workspace is refused.
-- A workspace with `authority='user'` or `authority='none'` is refused unless `path_authority` gives `directory` (and the module file) `'operator'`.
-- A directory outside the workspace's working directory has `'none'` authority and must be named explicitly in `path_authority`.
+- A workspace with `authority='user'` or `authority='none'` is refused unless its `authority` mapping gives `directory` (and the module file) `'operator'`.
+- A directory outside the workspace's working directory has `'none'` authority and must be named explicitly in its `authority` mapping.
 
 With `defer_loading=True`, the same checks run before each authoring tool call, in `prepare_output_tools`, and in `wrap_output_validate`.
 
@@ -138,7 +138,7 @@ Code generation embeds model-controlled JSON Schema strings into Python source t
 
 These checks defend against schema-driven codegen escapes, but in-process Python execution is not a sandbox.
 
-If the agent also has `FileSystem` or `Shell` tools that can write to `directory`, it can edit generated `.py` files directly and execute arbitrary Python on the next load. Workspace `path_authority` does not restrict file or shell tools; keep `directory` unreachable from those tools (for example, outside a `FileSystem` root or matched by its deny patterns, and without an unrestricted `Shell` tool). A `ToolGuardrail` on `author_output_schema` gates only schema-authoring calls, not direct file or shell edits.
+If the agent also has `FileSystem` or `Shell` tools that can write to `directory`, it can edit generated `.py` files directly and execute arbitrary Python on the next load. A workspace's `authority` does not restrict file or shell tools; keep `directory` unreachable from those tools (for example, outside a `FileSystem` root or matched by its deny patterns, and without an unrestricted `Shell` tool). A `ToolGuardrail` on `author_output_schema` gates only schema-authoring calls, not direct file or shell edits.
 
 `DynamicOutput` holds a live disk-backed store and opts out of spec serialization (`get_serialization_name()` returns `None`).
 

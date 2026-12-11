@@ -592,11 +592,11 @@ async def main():
 Gotchas: a run raises `UserError` unless its workspace is a writable `LocalWorkspace`, because
 authored code executes in your process and would bypass a sandbox. A run also raises `UserError` unless
 `ctx.workspace.authority_of(directory)` is `'operator'`, so point `directory` at code the operator controls, not
-a clone or an upload; a directory outside the working directory needs `path_authority={path: 'operator'}`.
+a clone or an upload; a directory outside the working directory needs `authority={path: 'operator'}`.
 With `defer_loading=True` these checks refuse each authoring tool call instead. `creation.load_active(workspace)`
 makes them against `workspace` before loading, and only against it, so pass the same workspace as `agent.run(workspace=...)`
 instead of a `LocalWorkspace` capability (for a directory outside the working directory,
-`AuthorityWorkspace(Workspace(LocalWorkspaceBackend('.')), authority='operator', path_authority={'/abs/path': 'operator'})`); `creation.store.load_active()` has no workspace and skips them, so only
+`AuthorityWorkspace(Workspace(LocalWorkspaceBackend('.')), authority={'/abs/path': 'operator'})`); `creation.store.load_active()` has no workspace and skips them, so only
 use it where you would run the model's code yourself. Authored code runs during `author_capability` validation, in the current run.
 `load_active()` runs the same checks and skips entries that fail them. Inside a Temporal or DBOS
 workflow, `capabilities=` on a run is refused, so authored capabilities cannot be activated there;
@@ -641,7 +641,7 @@ same name creates `v2`, `v3`, ... without overwriting prior files; hand-edits on
 load. Trust boundary matches `CapabilityCreation`: runs, authoring tools, output validation, and
 `await dynamic_output.active_output_type(workspace)` require a writable `LocalWorkspace` giving `directory` and
 each selected `.py` module (and its symlink target) `'operator'` authority (loading via
-`active_output_type(workspace)` needs no extra deps; `path_authority` does not restrict `FileSystem`/`Shell`
+`active_output_type(workspace)` needs no extra deps; a workspace's `authority` does not restrict `FileSystem`/`Shell`
 tools). `guidance=''` omits the built-in guidance. Not spec-serializable.
 
 ## Harness capabilities in agent specs

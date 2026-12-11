@@ -190,7 +190,7 @@ Each skill takes the level of its own file, `Workspace.authority_of(path)`, in
 the workspace its library is read from. So with a run workspace at
 `authority='none'`, `Skills('skills', workspace=LocalWorkspaceBackend('/app'))`
 keeps its skills in the catalog, while `Skills('skills')`, read from the run's
-workspace, offers its skills through `list_skills`; and a `path_authority` entry
+workspace, offers its skills through `list_skills`; and an `authority` mapping entry
 such as `{'skills/vendored': 'none'}` moves just those skills.
 
 ## Choose which skills to expose
