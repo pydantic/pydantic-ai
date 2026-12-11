@@ -926,7 +926,9 @@ Available sub-agents:
         ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), workspace=workspace)
         run_guidance = await guidance.for_run(ctx)
         assert calls == []
-        text = '\n'.join(str(part) for part in run_guidance.get_instructions() or [] if isinstance(part, str))
+        instructions = run_guidance.get_instructions()
+        assert isinstance(instructions, list)
+        text = '\n'.join(part for part in instructions if isinstance(part, str))
         assert "if any, that it loads as instructions are already in your context; don't search for them." in text
 
     async def test_a_workspace_without_a_path_authority_zone_below_operator_keeps_the_plain_sentence(
