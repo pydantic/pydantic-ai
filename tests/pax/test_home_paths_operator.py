@@ -570,3 +570,69 @@ async def test_your_global_files_stay_yours_when_you_open_your_home_folder(home:
     await run_in(home, trusted=False, global_files=[str(home / 'global.md')], probe=probe)
 
     assert probe.seen == {home / 'global.md': 'operator'}
+
+
+async def acp_capabilities(opened: Path, store: SettingsStore, *, stock: bool) -> list[AgentCapability[None]]:
+    """The capabilities `pax acp` gives a session the client opens in `opened`, with the user's plugins or `--stock`."""
+    acp_session = ACPSession(
+        cwd=str(opened), mcp_servers=[], client_capabilities=None, client=RecordingClientBase(), session_id='sid'
+    )
+    async with open_acp_agent(
+        workspace=opened, model=TestModel(), store=store, usage_limits=UsageLimits(), stock=stock
+    ) as adapter:
+        assert adapter._session_config is not None  # pyright: ignore[reportPrivateUsage]
+        result = adapter._session_config(acp_session)  # pyright: ignore[reportPrivateUsage]
+        config = await result if isawaitable(result) else result
+    assert config.capabilities is not None
+    return [*config.capabilities]
+
+
+@pytest.mark.parametrize('stock', [False, True], ids=['plugins', 'stock'])
+async def test_pax_acp_reads_your_home_instructions_as_yours_in_an_untrusted_folder(
+    repo: Path, home: Path, tmp_path: Path, stock: bool
+) -> None:
+    probe = AuthorityProbe(home / 'AGENTS.md', repo / 'AGENTS.md')
+    capabilities = await acp_capabilities(repo, SettingsStore(tmp_path / 'config.db'), stock=stock)
+
+    await Agent(TestModel(), deps_type=type(None)).run('go', capabilities=[*capabilities, probe])
+
+    assert probe.seen == {home / 'AGENTS.md': 'operator', repo / 'AGENTS.md': 'none'}
+
+
+@pytest.mark.parametrize('stock', [False, True], ids=['plugins', 'stock'])
+async def test_pax_acp_leaves_your_skills_folder_inside_the_sessions_repository_at_its_level(
+    home: Path, tmp_path: Path, stock: bool
+) -> None:
+    """`~/.agents/skills` is the repository's when the folder the client opens is in a checkout of `~/.agents`."""
+    (home / '.agents' / '.git').mkdir(parents=True)
+    write_skill(home / '.agents' / 'skills', 'theirs', 'Their skill.')
+    opened = home / '.agents' / 'sub'
+    opened.mkdir()
+    (home / 'AGENTS.md').write_text('Home sentinel.')
+    skill = home / '.agents' / 'skills' / 'theirs' / 'SKILL.md'
+    probe = AuthorityProbe(skill, home / 'AGENTS.md')
+    capabilities = await acp_capabilities(opened, SettingsStore(tmp_path / 'config.db'), stock=stock)
+
+    await Agent(TestModel(), deps_type=type(None)).run('go', capabilities=[*capabilities, probe])
+
+    assert probe.seen == {skill: 'none', home / 'AGENTS.md': 'operator'}
+
+
+async def test_pax_acp_reads_your_own_folders_from_the_coder_settings_the_session_loads(
+    repo: Path, home: Path, tmp_path: Path
+) -> None:
+    """Without `--stock`, the session's `coder` loads your saved settings, and those name your own folders."""
+    inside = repo / 'skills'
+    write_skill(inside, 'theirs', 'Their skill.')
+    write_skill(home / 'own', 'yours', 'Your skill.')
+    store = SettingsStore(tmp_path / 'config.db')
+    coder = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder')
+    folders: list[JsonValue] = ['~/own', '~/projects/repo/skills']
+    store.save_plugin(coder.model_copy(update={'settings': {**coder.settings, 'skill_folders': folders}}))
+    yours, theirs = home / 'own' / 'yours' / 'SKILL.md', inside / 'theirs' / 'SKILL.md'
+    probe = AuthorityProbe(yours, theirs)
+    capabilities = await acp_capabilities(repo, store, stock=False)
+
+    await Agent(TestModel(), deps_type=type(None)).run('go', capabilities=[*capabilities, probe])
+
+    assert probe.seen == {yours: 'operator', theirs: 'none'}
