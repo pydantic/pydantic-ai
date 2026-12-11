@@ -225,6 +225,8 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    telemetry_namespace = 'compaction'
+
     _: KW_ONLY
 
     instruction: str = DEFAULT_INSTRUCTION
@@ -303,16 +305,16 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         compacted = keep_standing_system_prompt(
             prefix, tail, reinject_pinned(prefix, [ModelRequest(parts=[part]), *tail], insert_at=1)
         )
-        with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
+        with ctx.instrumentation.open_span(SPAN_NAME) as span:
             span.set_attributes(
                 {
-                    'compaction.strategy': 'in_context',
-                    'compaction.reason': request.reason,
-                    'compaction.messages_before': len(messages),
-                    'compaction.messages_after': len(compacted),
-                    'compaction.input_tokens': response.usage.input_tokens,
-                    'compaction.cache_read_tokens': response.usage.cache_read_tokens,
-                    'compaction.output_tokens': response.usage.output_tokens,
+                    'pydantic_ai.compaction.strategy': 'in_context',
+                    'pydantic_ai.compaction.reason': request.reason,
+                    'pydantic_ai.compaction.messages_before': len(messages),
+                    'pydantic_ai.compaction.messages_after': len(compacted),
+                    'pydantic_ai.compaction.input_tokens': response.usage.input_tokens,
+                    'pydantic_ai.compaction.cache_read_tokens': response.usage.cache_read_tokens,
+                    'pydantic_ai.compaction.output_tokens': response.usage.output_tokens,
                 }
             )
         return CompactionResult(

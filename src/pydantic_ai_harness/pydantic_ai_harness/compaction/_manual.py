@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, overload
 
 from opentelemetry.trace import NoOpTracer
 
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
@@ -17,6 +18,12 @@ if TYPE_CHECKING:
 
     from pydantic_ai.models import KnownModelName, Model
     from pydantic_ai_harness.compaction._shared import CompactionStrategy
+
+
+class _ManualCompaction(AbstractCapability[Any]):
+    """Stands in as the capability a `compact_now` span is recorded for, since there is no run to attribute it to."""
+
+    telemetry_namespace = 'compaction'
 
 
 @overload  # pragma: no cover -- a typing-only stub, never executed
@@ -123,7 +130,7 @@ async def compact_now(
         usage=usage if usage is not None else RunUsage(),
         conversation_id=conversation_id,
         tracer=tracer if tracer is not None else NoOpTracer(),
-    )
+    )._attributed_to(_ManualCompaction())  # pyright: ignore[reportPrivateUsage]
     return await compact_with_span(
         ctx,
         strategy=strategy_id(focused),

@@ -169,7 +169,7 @@ def _ctx(
     trace_include_content: bool = False,
     messages: list[ModelMessage] | None = None,
 ) -> RunContext[None]:
-    return RunContext(
+    ctx = RunContext(
         deps=None,
         model=TestModel(),
         usage=RunUsage(),
@@ -177,6 +177,8 @@ def _ctx(
         trace_include_content=trace_include_content,
         messages=messages or [],
     )
+    # The context a hook gets: attributed to the capability, which `ctx.instrumentation` requires.
+    return ctx._attributed_to(_judge(_judge_model('no'), id='judge'))  # pyright: ignore[reportPrivateUsage]
 
 
 def _tool_def(name: str = 'danger', *, metadata: dict[str, Any] | None = None) -> ToolDefinition:
@@ -792,12 +794,14 @@ class TestObservability:
                 args={'x': 1},
             )
         attributes = _only_span(exporter).attributes or {}
-        assert attributes['tool_call_judge.tool'] == 'danger'
-        assert attributes['tool_call_judge.tool_call_id'] == 'call-1'
-        assert attributes['tool_call_judge.model_result'] == 'yes'
-        assert attributes['tool_call_judge.verdict'] == 'block'
-        assert attributes['tool_call_judge.confidence'] == 0.75
-        assert 'tool_call_judge.arguments' not in attributes
+        assert attributes['pydantic_ai.tool_call_judge.tool'] == 'danger'
+        assert attributes['pydantic_ai.tool_call_judge.tool_call_id'] == 'call-1'
+        assert attributes['pydantic_ai.tool_call_judge.model_result'] == 'yes'
+        assert attributes['pydantic_ai.tool_call_judge.verdict'] == 'block'
+        assert attributes['pydantic_ai.tool_call_judge.confidence'] == 0.75
+        assert 'pydantic_ai.tool_call_judge.arguments' not in attributes
+        assert attributes['pydantic_ai.capability.namespace'] == 'tool_call_judge'
+        assert attributes['pydantic_ai.capability.id'] == 'judge'
 
     @pytest.mark.parametrize(
         'provider_details',
@@ -813,7 +817,7 @@ class TestObservability:
             tool_def=_tool_def(),
             args={'x': 1},
         )
-        assert 'tool_call_judge.confidence' not in (_only_span(exporter).attributes or {})
+        assert 'pydantic_ai.tool_call_judge.confidence' not in (_only_span(exporter).attributes or {})
 
     async def test_the_span_records_arguments_only_when_content_is_enabled(self) -> None:
         tracer, exporter = _recording_tracer()
@@ -824,7 +828,7 @@ class TestObservability:
             tool_def=_tool_def(),
             args={'x': 1},
         )
-        assert (_only_span(exporter).attributes or {})['tool_call_judge.arguments'] == '{"x": 1}'
+        assert (_only_span(exporter).attributes or {})['pydantic_ai.tool_call_judge.arguments'] == '{"x": 1}'
 
     async def test_the_span_records_a_model_failure_and_the_fail_closed_verdict(self) -> None:
         tracer, exporter = _recording_tracer()
@@ -837,9 +841,9 @@ class TestObservability:
                 args={'x': 1},
             )
         attributes = _only_span(exporter).attributes or {}
-        assert attributes['tool_call_judge.model_result'] == 'error'
-        assert attributes['tool_call_judge.error.type'] == 'RuntimeError'
-        assert attributes['tool_call_judge.verdict'] == 'block'
+        assert attributes['pydantic_ai.tool_call_judge.model_result'] == 'error'
+        assert attributes['pydantic_ai.tool_call_judge.error.type'] == 'RuntimeError'
+        assert attributes['pydantic_ai.tool_call_judge.verdict'] == 'block'
 
     @pytest.mark.parametrize('host_instrument', ['redacted', 'off'])
     async def test_the_internal_judge_does_not_trace_its_prompt(self, host_instrument: str) -> None:

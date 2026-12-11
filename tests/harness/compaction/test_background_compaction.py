@@ -125,6 +125,7 @@ def chain(summarizer: Summarizer, *, background_start: float | None = 0.5) -> Fa
         ],
         max_tokens=TRIGGER,
         background_start=background_start,
+        id='compaction',
     )
 
 
@@ -241,11 +242,13 @@ async def test_held_summary_swaps_in_and_keeps_what_came_after_verbatim() -> Non
     assert second.usage.requests == 1
     [background] = named(spans, 'background_compaction')
     assert dict(background.attributes or {}) == {
-        'compaction.strategy': 'summarizing',
-        'compaction.messages_before': 3,
+        'pydantic_ai.capability.id': 'compaction',
+        'pydantic_ai.capability.namespace': 'compaction',
+        'pydantic_ai.compaction.strategy': 'summarizing',
+        'pydantic_ai.compaction.messages_before': 3,
     }
     [compacted] = named(spans, 'compact_messages')
-    assert compacted.attributes is not None and compacted.attributes['compaction.background'] == 'used'
+    assert compacted.attributes is not None and compacted.attributes['pydantic_ai.compaction.background'] == 'used'
 
 
 async def test_waits_for_a_summary_still_being_written() -> None:
@@ -311,7 +314,7 @@ async def compact_after(
         second = await agent(Main([500]), compaction, model).run(prompt, message_history=history, conversation_id='c')
     assert 'c' not in compaction.background_conversations
     [compacted] = named(spans, 'compact_messages')
-    assert compacted.attributes is not None and compacted.attributes['compaction.background'] == outcome
+    assert compacted.attributes is not None and compacted.attributes['pydantic_ai.compaction.background'] == outcome
     return second.all_messages()
 
 
@@ -427,7 +430,7 @@ async def test_take_background_compaction_outside_a_run() -> None:
     )
     assert compacted is not None and summaries(compacted) == ['summary 1']
     [span] = named(spans, 'compact_messages')
-    assert span.attributes is not None and span.attributes['compaction.background'] == 'used'
+    assert span.attributes is not None and span.attributes['pydantic_ai.compaction.background'] == 'used'
     assert compacted[-3:] == history[-3:]
     assert summarizer.calls == 1 and 'c' not in compaction.background_conversations
     assert await compaction.take_background_compaction(history, model=main, conversation_id='c') is None
@@ -584,5 +587,5 @@ async def test_overhead_in_the_first_usage_is_not_credited_as_reclaimed(prompt: 
     with traced() as spans:
         await agent(Main([500]), compaction).run(prompt, message_history=first.all_messages(), conversation_id='c')
     [compacted] = named(spans, 'compact_messages')
-    assert compacted.attributes is not None and compacted.attributes['compaction.background'] == outcome
+    assert compacted.attributes is not None and compacted.attributes['pydantic_ai.compaction.background'] == outcome
     assert summarizer.calls == (1 if outcome == 'used' else 2)

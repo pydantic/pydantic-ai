@@ -300,10 +300,10 @@ async def test_span_marks_the_compaction_model_requested(capfire: CaptureLogfire
 
     [span] = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'compact_messages']
     attributes = span['attributes']
-    assert attributes['compaction.strategy'] == 'tail'
-    assert attributes['compaction.model_requested'] is True
-    assert attributes['compaction.messages_before'] == 5
-    assert attributes['compaction.messages_after'] == 2
+    assert attributes['pydantic_ai.compaction.strategy'] == 'tail'
+    assert attributes['pydantic_ai.compaction.model_requested'] is True
+    assert attributes['pydantic_ai.compaction.messages_before'] == 5
+    assert attributes['pydantic_ai.compaction.messages_after'] == 2
     # Measured with the configured tokenizer, not the characters-per-token heuristic.
-    assert attributes['compaction.tokens_before'] == estimate_token_count(before, len)
+    assert attributes['pydantic_ai.compaction.tokens_before'] == estimate_token_count(before, len)
     assert estimate_token_count(before, len) != estimate_token_count(before)

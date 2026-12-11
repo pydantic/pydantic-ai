@@ -39,7 +39,6 @@ from pydantic_ai._token_estimate import (
     has_reported_usage,
 )
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import open_span
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CompactionEndEvent,
@@ -266,7 +265,7 @@ BackgroundOutcome: TypeAlias = Literal['used', 'stale', 'failed']
 
 SPAN_NAME = 'compact_messages'
 """Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
-goes in the `compaction.strategy` attribute rather than the span name to keep cardinality low."""
+goes in the `pydantic_ai.compaction.strategy` attribute rather than the span name to keep cardinality low."""
 
 
 _pending_span_attributes: ContextVar[dict[str, AttributeValue] | None] = ContextVar(
@@ -318,18 +317,18 @@ async def compact_with_span(
 
     Args:
         ctx: Run context whose trace the span is emitted in and whose run the events go to.
-        strategy: Strategy identifier recorded in the `compaction.strategy` attribute and as the
+        strategy: Strategy identifier recorded in the `pydantic_ai.compaction.strategy` attribute and as the
             handler of the end event's record.
         messages: The pre-compaction messages, measured for the `*_before` attributes.
         compact: Zero-argument async callable returning the compacted message list.
-        tokenizer: Optional tokenizer for the `compaction.tokens_*` estimates. When `None`,
+        tokenizer: Optional tokenizer for the `pydantic_ai.compaction.tokens_*` estimates. When `None`,
             uses the same text estimate as `estimate_token_count`.
         reason: Why the history is compacted, reported on the events; `'model_requested'` is also
-            recorded as `compaction.model_requested`. `None` emits no events, for a compaction
+            recorded as `pydantic_ai.compaction.model_requested`. `None` emits no events, for a compaction
             outside an agent run, which has no event stream to dispatch them on.
         focus: What the compaction should keep, reported on the start event.
         on_cancel: Called when a listener cancelled the attempt, which then neither compacts nor records a span.
-        background: What became of a background compaction, recorded as `compaction.background`
+        background: What became of a background compaction, recorded as `pydantic_ai.compaction.background`
             when there was one.
     """
     # Snapshotted so a strategy that edits `messages` in place is still measured against what it was given.
@@ -351,33 +350,33 @@ async def compact_with_span(
     if not _history_changed(before, compacted):
         return messages
     await events.end(compacted)
-    with open_span(ctx, SPAN_NAME) as span:
+    with ctx.instrumentation.open_span(SPAN_NAME) as span:
         if span.is_recording():
             span.set_attributes(
                 {
                     # GenAI semconv flag; the convention says set `true` only, never `false`.
                     'gen_ai.conversation.compacted': True,
-                    'compaction.strategy': strategy,
-                    'compaction.messages_before': len(before),
-                    'compaction.messages_after': len(compacted),
-                    'compaction.tokens_before': estimate_token_count(before, tokenizer),
-                    'compaction.tokens_after': estimate_token_count(compacted, tokenizer),
+                    'pydantic_ai.compaction.strategy': strategy,
+                    'pydantic_ai.compaction.messages_before': len(before),
+                    'pydantic_ai.compaction.messages_after': len(compacted),
+                    'pydantic_ai.compaction.tokens_before': estimate_token_count(before, tokenizer),
+                    'pydantic_ai.compaction.tokens_after': estimate_token_count(compacted, tokenizer),
                 }
             )
             if reason == 'model_requested':
-                span.set_attribute('compaction.model_requested', True)
+                span.set_attribute('pydantic_ai.compaction.model_requested', True)
             if background is not None:
-                span.set_attribute('compaction.background', background)
+                span.set_attribute('pydantic_ai.compaction.background', background)
             span.set_attributes(recorded_attributes)
             for receipt in receipts:
                 attributes = {
-                    'compaction.receipt.strategy': receipt.strategy,
-                    'compaction.receipt.messages_dropped': receipt.dropped_messages,
-                    'compaction.receipt.tokens_dropped': receipt.dropped_tokens,
-                    'compaction.receipt.by': receipt.by,
+                    'pydantic_ai.compaction.receipt.strategy': receipt.strategy,
+                    'pydantic_ai.compaction.receipt.messages_dropped': receipt.dropped_messages,
+                    'pydantic_ai.compaction.receipt.tokens_dropped': receipt.dropped_tokens,
+                    'pydantic_ai.compaction.receipt.by': receipt.by,
                 }
                 if receipt.handle is not None:
-                    attributes['compaction.receipt.handle'] = receipt.handle
+                    attributes['pydantic_ai.compaction.receipt.handle'] = receipt.handle
                 span.add_event(RECEIPT_EVENT_NAME, attributes)
     return compacted
 
@@ -480,14 +479,14 @@ def record_failed_compaction(
     tokenizer: Callable[[str], int] | None = None,
 ) -> None:
     """Emit a `compact_messages` span recording a compaction attempt that raised *error* and was skipped."""
-    with open_span(ctx, SPAN_NAME) as span:
+    with ctx.instrumentation.open_span(SPAN_NAME) as span:
         span.set_attributes(
             {
-                'compaction.strategy': strategy,
-                'compaction.skipped': skipped,
+                'pydantic_ai.compaction.strategy': strategy,
+                'pydantic_ai.compaction.skipped': skipped,
                 'error.type': f'{type(error).__module__}.{type(error).__qualname__}',
-                'compaction.messages_before': len(messages),
-                'compaction.tokens_before': estimate_token_count(messages, tokenizer),
+                'pydantic_ai.compaction.messages_before': len(messages),
+                'pydantic_ai.compaction.tokens_before': estimate_token_count(messages, tokenizer),
             }
         )
 
@@ -505,25 +504,25 @@ async def compact_if_smaller(
 
     Automatic compaction runs to make the request smaller, so a result that isn't is rejected: the
     receipts the attempt recorded are discarded with it, and a `compact_messages` span with
-    `compaction.skipped='not_smaller'` records the attempt's estimated size. A result that is smaller,
+    `pydantic_ai.compaction.skipped='not_smaller'` records the attempt's estimated size. A result that is smaller,
     or the unchanged history, is returned, and its receipts reach the enclosing `compact_with_span`.
 
     An exception in *skip_on* rejects the attempt the same way, recorded as
-    `compaction.skipped='summary_failed'` with its `error.type`.
+    `pydantic_ai.compaction.skipped='summary_failed'` with its `error.type`.
     """
     token = open_receipt_scope()
     try:
         compacted = await compact()
         receipts = drain_receipts()
     except skip_on as error:
-        with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
+        with ctx.instrumentation.open_span(SPAN_NAME) as span:
             span.set_attributes(
                 {
-                    'compaction.strategy': strategy,
-                    'compaction.skipped': 'summary_failed',
+                    'pydantic_ai.compaction.strategy': strategy,
+                    'pydantic_ai.compaction.skipped': 'summary_failed',
                     'error.type': f'{type(error).__module__}.{type(error).__qualname__}',
-                    'compaction.messages_before': len(messages),
-                    'compaction.tokens_before': estimate_token_count(messages, tokenizer),
+                    'pydantic_ai.compaction.messages_before': len(messages),
+                    'pydantic_ai.compaction.tokens_before': estimate_token_count(messages, tokenizer),
                 }
             )
         return None
@@ -533,15 +532,15 @@ async def compact_if_smaller(
         tokens_before = estimate_token_count(messages, tokenizer)
         tokens_after = estimate_token_count(compacted, tokenizer)
         if tokens_after >= tokens_before:
-            with open_span(ctx, SPAN_NAME) as span:
+            with ctx.instrumentation.open_span(SPAN_NAME) as span:
                 span.set_attributes(
                     {
-                        'compaction.strategy': strategy,
-                        'compaction.skipped': 'not_smaller',
-                        'compaction.messages_before': len(messages),
-                        'compaction.messages_after': len(compacted),
-                        'compaction.tokens_before': tokens_before,
-                        'compaction.tokens_after': tokens_after,
+                        'pydantic_ai.compaction.strategy': strategy,
+                        'pydantic_ai.compaction.skipped': 'not_smaller',
+                        'pydantic_ai.compaction.messages_before': len(messages),
+                        'pydantic_ai.compaction.messages_after': len(compacted),
+                        'pydantic_ai.compaction.tokens_before': tokens_before,
+                        'pydantic_ai.compaction.tokens_after': tokens_after,
                     }
                 )
             return None
@@ -579,7 +578,7 @@ class CompactionStrategy(Protocol[AgentDepsT]):
     target.  Implementations must preserve tool-call / tool-return pairing.
 
     A strategy may declare a `strategy_id` class attribute: the stable identifier the
-    `compaction.strategy` span attribute, receipts and the `CompactionEndEvent` record's `handler`
+    `pydantic_ai.compaction.strategy` span attribute, receipts and the `CompactionEndEvent` record's `handler`
     carry. Without one, the snake-cased class name (minus a `Compaction` suffix) is used, which
     changes if the class is renamed -- declare an explicit id for anything consumers persist
     or branch on.

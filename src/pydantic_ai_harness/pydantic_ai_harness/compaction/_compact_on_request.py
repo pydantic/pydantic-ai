@@ -102,6 +102,8 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy: CompactionStrategy[AgentDepsT]
     """The strategy to run when the model asks. Its `compact` is called directly, so its own trigger is bypassed."""
 

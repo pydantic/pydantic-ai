@@ -37,8 +37,8 @@ def model_for(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse])
     return FunctionModel(respond, stream_function=stream)
 
 
-REPAIR_ATTRIBUTES = ('gen_ai.tool.', 'repair_tool_arguments.')
-"""Prefixes of the attributes `RepairToolArguments` sets on its span; core adds others to every span."""
+REPAIR_ATTRIBUTES = ('gen_ai.tool.', 'pydantic_ai.repair_tool_arguments.', 'pydantic_ai.capability.namespace')
+"""Prefixes of the attributes `RepairToolArguments` sets on its span, and its namespace (its id is random)."""
 
 
 @pytest.fixture(params=['standalone', 'coder'])
@@ -185,7 +185,14 @@ class TestRepairToolArguments:
             {key: value for key, value in span['attributes'].items() if key.startswith(REPAIR_ATTRIBUTES)}
             for span in spans
         ] == (
-            [{'gen_ai.tool.name': 'echo', 'gen_ai.tool.call.id': 'call-1', 'repair_tool_arguments.outcome': 'repaired'}]
+            [
+                {
+                    'gen_ai.tool.name': 'echo',
+                    'gen_ai.tool.call.id': 'call-1',
+                    'pydantic_ai.repair_tool_arguments.outcome': 'repaired',
+                    'pydantic_ai.capability.namespace': 'repair_tool_arguments',
+                }
+            ]
             if isinstance(arguments, str) and arguments.endswith(',}')
             else []
         )
@@ -216,7 +223,14 @@ class TestRepairToolArguments:
         assert [
             {key: value for key, value in span['attributes'].items() if key.startswith(REPAIR_ATTRIBUTES)}
             for span in spans
-        ] == [{'gen_ai.tool.name': 'echo', 'gen_ai.tool.call.id': 'call-1', 'repair_tool_arguments.outcome': 'failed'}]
+        ] == [
+            {
+                'gen_ai.tool.name': 'echo',
+                'gen_ai.tool.call.id': 'call-1',
+                'pydantic_ai.repair_tool_arguments.outcome': 'failed',
+                'pydantic_ai.capability.namespace': 'repair_tool_arguments',
+            }
+        ]
 
     @pytest.mark.parametrize('include_content', [True, False])
     async def test_an_escaping_repair_error_keeps_its_message_out_without_content(

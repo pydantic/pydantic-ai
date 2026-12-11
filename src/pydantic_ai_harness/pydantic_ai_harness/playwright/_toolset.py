@@ -180,7 +180,7 @@ import anyio
 from opentelemetry import trace
 from opentelemetry.trace import NoOpTracer
 
-from pydantic_ai.capabilities import open_span
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -919,6 +919,15 @@ tracer and content setting from here at call time.
 """
 
 
+class _StandaloneBrowser(AbstractCapability[Any]):
+    """Stands in as the capability a standalone toolset's spans are recorded for, as no capability contributed it."""
+
+    telemetry_namespace = 'playwright'
+
+
+_STANDALONE_BROWSER = _StandaloneBrowser()
+
+
 def _traced_calling_ctx() -> tuple[RunContext[Any] | None, bool]:
     """The calling tool call's `ctx` when its run is traced, else `None`, and whether to record content.
 
@@ -937,6 +946,9 @@ def _traced_calling_ctx() -> tuple[RunContext[Any] | None, bool]:
         return None, ctx.trace_include_content
     if isinstance(tracer, NoOpTracer):
         return None, True
+    if ctx._capability is None and ctx._calling_capability_id() is None:  # pyright: ignore[reportPrivateUsage]
+        # A toolset used directly, not through `PlaywrightBrowser`, whose tools are attributed to it.
+        ctx = ctx._attributed_to(_STANDALONE_BROWSER)  # pyright: ignore[reportPrivateUsage]
     return ctx, ctx.trace_include_content
 
 
@@ -1020,9 +1032,12 @@ class BrowserEvent:
         backend that already understands `url.full` or `http.response.status_code`
         reads these without a custom mapping.
         """
-        attributes: dict[str, str | int] = {'browser.event.kind': self.kind, 'browser.event.level': self.level}
+        attributes: dict[str, str | int] = {
+            'pydantic_ai.playwright.event.kind': self.kind,
+            'pydantic_ai.playwright.event.level': self.level,
+        }
         if self.message:
-            attributes['browser.event.message'] = self.message
+            attributes['pydantic_ai.playwright.event.message'] = self.message
         if self.url is not None:
             attributes['url.full'] = self.url
         if self.method is not None:
@@ -1250,7 +1265,7 @@ class PlaywrightBrowserSession:
             attributes = event.attributes()
             if span is self._content_free_span:
                 # The message and URL can quote page text, form values or tokens in a query string.
-                attributes.pop('browser.event.message', None)
+                attributes.pop('pydantic_ai.playwright.event.message', None)
                 attributes.pop('url.full', None)
             span.add_event(f'browser.{event.kind}', attributes)
 
@@ -2496,7 +2511,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         """
         span = self._session.operation_span
         if span is not None and span.is_recording():
-            span.set_attribute('browser.outcome', 'error')
+            span.set_attribute('pydantic_ai.playwright.outcome', 'error')
         return self._truncate_output(message)
 
     def _truncate_output_keeping(self, text: str, note: str) -> str:
@@ -2699,7 +2714,11 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 action,
                 # The outcome starts at `ok` and every failure path overwrites it,
                 # because a tool failure is a returned string, not an exception.
-                {'browser.action': action, 'browser.timeout_ms': reported, 'browser.outcome': 'ok'},
+                {
+                    'pydantic_ai.playwright.action': action,
+                    'pydantic_ai.playwright.timeout_ms': reported,
+                    'pydantic_ai.playwright.outcome': 'ok',
+                },
             ) as span:
                 self._session._begin_operation(  # pyright: ignore[reportPrivateUsage]
                     span, include_content=include_content
@@ -2717,7 +2736,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                     self._session.launch_error = None
                     return self._error(str(exc))
                 except BaseException:
-                    span.set_attribute('browser.outcome', 'error')
+                    span.set_attribute('pydantic_ai.playwright.outcome', 'error')
                     raise
                 finally:
                     # Recorded whether or not the operation succeeded: which page a
@@ -2747,7 +2766,9 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 return error
             # No page means no events and no URL, so the span is never published to the session.
             with self._operation_span(
-                _traced_calling_ctx()[0], action, {'browser.action': action, 'browser.outcome': 'error'}
+                _traced_calling_ctx()[0],
+                action,
+                {'pydantic_ai.playwright.action': action, 'pydantic_ai.playwright.outcome': 'error'},
             ):
                 return self._truncate_output(message)
 
@@ -2759,7 +2780,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         Outside a traced run there is no content setting to follow, so the span records as it always has.
         """
         if ctx is not None:
-            return open_span(ctx, f'browser {action}', attributes=attributes)
+            return ctx.instrumentation.open_span(f'browser {action}', attributes=attributes)
         return self._session.tracer.start_as_current_span(f'browser {action}', attributes=attributes)
 
     async def _settle(self, page: _Page, action: str, deadlines: _Deadlines) -> str | None:
@@ -3594,7 +3615,9 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         """
         async with self._operation_lock:
             with self._operation_span(
-                _traced_calling_ctx()[0], action, {'browser.action': action, 'browser.outcome': 'ok'}
+                _traced_calling_ctx()[0],
+                action,
+                {'pydantic_ai.playwright.action': action, 'pydantic_ai.playwright.outcome': 'ok'},
             ):
                 return body()
 

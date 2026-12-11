@@ -243,7 +243,7 @@ For a different question per tool, add more than one reviewer, each with its own
 
 ## Using a decision model
 
-Whether a call is risky is a classification, which is what a [decision model](https://pydantic.dev/docs/ai/models/decision/) such as [TypeSafe's Jev](https://pydantic.dev/docs/ai/models/typesafe/) answers, cheaper and faster than a language model. Pass one as the reviewer's model and nothing else changes: the review is one pick-one question over `yes`, `no`, and `unsure`, worded by your `question` and the reviewer instructions, about the `<tool_call>` block. The decision model's confidence in its answer is recorded on `ApprovalReview.confidence` and the `approval_reviewer.confidence` span attribute.
+Whether a call is risky is a classification, which is what a [decision model](https://pydantic.dev/docs/ai/models/decision/) such as [TypeSafe's Jev](https://pydantic.dev/docs/ai/models/typesafe/) answers, cheaper and faster than a language model. Pass one as the reviewer's model and nothing else changes: the review is one pick-one question over `yes`, `no`, and `unsure`, worded by your `question` and the reviewer instructions, about the `<tool_call>` block. The decision model's confidence in its answer is recorded on `ApprovalReview.confidence` and the `pydantic_ai.approval_reviewer.confidence` span attribute.
 
 For the models in the example below, install their provider extras and set API keys:
 
@@ -319,13 +319,13 @@ Every review opens a `review tool approval` span on the run's tracer:
 
 | Attribute | Value |
 |---|---|
-| `approval_reviewer.tool` | tool name |
-| `approval_reviewer.tool_call_id` | call identifier |
-| `approval_reviewer.model_result` | `yes`, `no`, `unsure`, or `error` |
-| `approval_reviewer.decision` | `approve` or `ask` |
-| `approval_reviewer.confidence` | answer confidence from provider metadata, when reported |
-| `approval_reviewer.error.type` | exception type when the review failed |
-| `approval_reviewer.arguments` | the call's arguments, only when `trace_include_content` is on |
+| `pydantic_ai.approval_reviewer.tool` | tool name |
+| `pydantic_ai.approval_reviewer.tool_call_id` | call identifier |
+| `pydantic_ai.approval_reviewer.model_result` | `yes`, `no`, `unsure`, or `error` |
+| `pydantic_ai.approval_reviewer.decision` | `approve` or `ask` |
+| `pydantic_ai.approval_reviewer.confidence` | answer confidence from provider metadata, when reported |
+| `pydantic_ai.approval_reviewer.error.type` | exception type when the review failed |
+| `pydantic_ai.approval_reviewer.arguments` | the call's arguments, only when `trace_include_content` is on |
 
 The internal reviewer agent is not instrumented, so its prompt (which contains the call's arguments) is not recorded even when global instrumentation is on. Its usage is still added to the outer run's usage. Core reports the approvals themselves in the run's `DeferredToolResultsEvent`.
 

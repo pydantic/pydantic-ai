@@ -118,13 +118,13 @@ agent = Agent(
 Gotchas: a tier's own `max_*` trigger is ignored inside `TieredCompaction`, so tiers need none.
 On its own trigger, a tier raising a `skip_on` exception (default: `ModelAPIError`,
 `FallbackExceptionGroup`, `UnexpectedModelBehavior`) is skipped with a warning and a span with
-`compaction.skipped='tier_failed'` and `error.type`; other errors, and any on a direct `compact()`,
+`pydantic_ai.compaction.skipped='tier_failed'` and `error.type`; other errors, and any on a direct `compact()`,
 propagate. `tiers` must be non-empty and exactly one of `target_tokens` / `target_fraction` is required. Any object with
 `async def compact(messages, ctx) -> list[ModelMessage]` (`CompactionStrategy`) can be a tier.
 Each tier's kept messages set a floor under `target_tokens`: its `keep_tokens`/`keep_messages` tail
 with the current turn, the first user message under `preserve_first_user_message`, and pins. A target
 below that floor can't be reached. The outermost chain then logs a warning on each attempt and sets
-`compaction.target_unreached`, `compaction.target_tokens` and `compaction.estimate` on its span when
+`pydantic_ai.compaction.target_unreached`, `pydantic_ai.compaction.target_tokens` and `pydantic_ai.compaction.estimate` on its span when
 the history changes; a no-op has no span, only the warning. The logger is
 `pydantic_ai_harness.compaction._tiered_compaction`. Use `preserve_first_user_message=False` on tiers
 that may drop or summarize the first user message.
@@ -171,7 +171,7 @@ When the history doesn't fit the summarizer model's own `context_window`, less r
 `max_tokens` setting, else a quarter of the window up to 8,192 tokens), it's summarized in chunks, oldest
 first, each chunk updating the summary so far. Chunks never split a tool call from its returns, and no
 message is dropped: an oversized message has its tool output cut instead. The span records
-`compaction.summary_calls`. More than 32 chunks raises `ModelContextWindowExceededError`, which
+`pydantic_ai.compaction.summary_calls`. More than 32 chunks raises `ModelContextWindowExceededError`, which
 `FallbackCompaction` falls back on.
 `model=None` inherits the run's model and allowlisted data-handling, safety, metadata, residency,
 and header settings from the request being compacted (such as `openai_store`,
@@ -206,9 +206,9 @@ exhausts its usage limits, add `UsageLimitExceeded` to its `fallback_on`, e.g.
 `keep_messages=0` still keeps the newest message, the request being answered, alongside the summary.
 On its own trigger, a summary whose compacted history is not estimated smaller than the original
 is discarded and the history left unchanged (a `compact_messages` span with
-`compaction.skipped='not_smaller'` records it); direct `compact()`/`compact_now()` calls return it
+`pydantic_ai.compaction.skipped='not_smaller'` records it); direct `compact()`/`compact_now()` calls return it
 anyway. On its own trigger, `UnexpectedModelBehavior`, `ModelAPIError` and `FallbackExceptionGroup`
-leave the history unchanged and discard the attempt's receipts, with `compaction.skipped='summary_failed'`
+leave the history unchanged and discard the attempt's receipts, with `pydantic_ai.compaction.skipped='summary_failed'`
 and `error.type` on the span. Explicit `compact()`/`compact_now()` calls still raise. Usage limits and
 programming errors propagate on both paths. A failed automatic summary is retried on the next request
 while the trigger stays exceeded. Usage (tokens and the request) folds into the run's `ctx.usage`,
@@ -226,7 +226,7 @@ The summary becomes a request-side `CompactionPart`; quotes follow it as unverif
 standing system prompt are kept. A reply with no `<summary>` raises on a `'manual'` compaction and otherwise
 falls through to the next `compact_history` handler, such as `NativeCompaction` (harness summarizers aren't
 handlers until #16582); `'context_overflow'` always falls through. Each compaction emits a `compact_messages`
-span with the record's token usage, and each fall-through one with `compaction.skipped='no_record'`.
+span with the record's token usage, and each fall-through one with `pydantic_ai.compaction.skipped='no_record'`.
 
 ### `RelevanceCompaction`
 
@@ -294,7 +294,7 @@ agent = Agent(
 request of the run, with `focus` forwarded through `with_focus` when the strategy supports it.
 Below `min_tokens`, after `max_per_run` accepted requests, or with one already scheduled, the tool
 return says why nothing happens. It orders itself after the automatic compaction capabilities and
-stands down when one already compacted that request. The span gets `compaction.model_requested`.
+stands down when one already compacted that request. The span gets `pydantic_ai.compaction.model_requested`.
 The strategy's own trigger is bypassed and can be omitted. Under durable execution the strategy runs as
 the `compact` durable operation; the stable default `id='compact_on_request'` makes recovery work
 without configuration, and `id=None` breaks it. Under Temporal that operation is an activity
@@ -325,7 +325,7 @@ persisted in history. Only results the latest response answered can be pruned; a
 ID, a typed result `ClearToolResults` also keeps, or a summary not shorter than the result is
 refused in the tool return. Token triggers and `ReportContextUsage` anchor on the latest response's
 usage, which still counts the result until the next response. The span gets
-`compaction.model_requested`.
+`pydantic_ai.compaction.model_requested`.
 
 ### `ResetCompaction`
 
@@ -350,7 +350,7 @@ keep it set.
 `restate=` takes an async `RunContext -> str | CurrentStatePart | None` whose result goes in a
 `<current_state>` frame after the notice; a string is recorded as the callable's output
 (`ToolResultSource`), and a `CurrentStatePart` keeps the source you give it. It runs as the `restate` durable operation, and
-an exception it raises fails the request. The span gets `compaction.reset.number`.
+an exception it raises fails the request. The span gets `pydantic_ai.compaction.reset.number`.
 
 Gotchas: put it last in `TieredCompaction` and don't combine it with `SlidingWindowCompaction` or
 `SummarizingCompaction`, which drop or summarize the notice; `RelevanceCompaction` keeps it. If the

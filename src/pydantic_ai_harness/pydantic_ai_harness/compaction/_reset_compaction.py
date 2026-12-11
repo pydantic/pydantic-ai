@@ -199,6 +199,8 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy_id = 'reset'
 
     work_log: WorkLog[AgentDepsT]
@@ -342,7 +344,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             kept_tool_calls=len(iter_tool_pairs(tail)),
             work_log_incomplete=await self._work_log_incomplete(ctx, messages, cutoff, log_id),
         )
-        record_span_attributes({'compaction.reset.number': facts.number})
+        record_span_attributes({'pydantic_ai.compaction.reset.number': facts.number})
         kept_responses = sum(isinstance(message, ModelResponse) for message in tail)
         parts: list[ModelRequestPart] = [
             ResetNoticePart(

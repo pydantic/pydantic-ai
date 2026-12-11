@@ -326,7 +326,7 @@ async def test_a_compaction_request_reports_its_focus_and_the_declared_strategy_
     assert (start.reason, start.focus) == ('model_requested', 'auth')
     assert end.record.handler == 'counted_custom', 'the declared id, not the class-name fallback'
     [span] = compact_spans(spans)
-    assert span.attributes is not None and span.attributes['compaction.strategy'] == 'counted_custom'
+    assert span.attributes is not None and span.attributes['pydantic_ai.compaction.strategy'] == 'counted_custom'
     assert summaries(result.all_messages()) == ['custom summary']
 
 
@@ -377,7 +377,7 @@ async def test_a_cancelled_prune_is_not_recorded_and_runs_on_the_next_request(
 
     assert recorder.kinds == ['compaction_start', 'compaction_start']
     [span] = compact_spans(spans)
-    assert span.attributes is not None and span.attributes['compaction.strategy'] == strategy
+    assert span.attributes is not None and span.attributes['pydantic_ai.compaction.strategy'] == strategy
     assert returns(second.all_messages()) != returns(tool_history())
 
 

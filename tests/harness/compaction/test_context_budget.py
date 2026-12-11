@@ -15,7 +15,7 @@ from opentelemetry.trace import NoOpTracer, Tracer, get_tracer
 import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import Capability, Hooks
+from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -39,7 +39,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import RunInstrumentation, ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
     DEFAULT_CONTEXT_WINDOW,
@@ -98,6 +98,10 @@ class _FakeRealtimeModel(AbstractModel):
         return 'openai'
 
 
+class _CompactionCapability(AbstractCapability[None]):
+    telemetry_namespace = 'compaction'
+
+
 def _ctx(model: Any = None, *, messages: list[ModelMessage] | None = None) -> Any:
     """Minimal `RunContext`-like object for driving hooks."""
 
@@ -114,10 +118,24 @@ def _ctx(model: Any = None, *, messages: list[ModelMessage] | None = None) -> An
         deps: None = None
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
+        trace_include_content: bool = False
         # Like a context outside an agent run's event stream, so no compaction events are emitted.
         _event_stream_buffer: None = None
         emitted: list[Any] = dataclasses.field(default_factory=list[Any])
         enqueued: list[Any] = dataclasses.field(default_factory=list[Any])
+        capabilities: dict[str, AbstractCapability[None]] = dataclasses.field(
+            default_factory=dict[str, AbstractCapability[None]]
+        )
+        # The capability a hook's context is attributed to, which `instrumentation` requires.
+        _capability: AbstractCapability[None] = dataclasses.field(default_factory=_CompactionCapability)
+
+        @property
+        def instrumentation(self) -> RunInstrumentation:
+            return RunInstrumentation(self)  # type: ignore[arg-type]
+
+        def _calling_capability_id(self) -> str | None:
+            # As outside any capability's hook: a strategy called directly runs under none.
+            return None
 
         async def emit(self, event: Any) -> Any:
             # Like the real `RunContext.emit` with no listeners: the event is recorded and
@@ -1420,8 +1438,8 @@ class TestCompactNowSpan:
         assert len(spans) == 1
         attrs = spans[0]['attributes']
         assert attrs['gen_ai.conversation.compacted'] is True
-        assert attrs['compaction.strategy'] == 'sliding_window'
-        assert attrs['compaction.messages_before'] > attrs['compaction.messages_after']
+        assert attrs['pydantic_ai.compaction.strategy'] == 'sliding_window'
+        assert attrs['pydantic_ai.compaction.messages_before'] > attrs['pydantic_ai.compaction.messages_after']
 
     async def test_the_span_is_measured_with_the_tokenizer_it_was_given(self, capfire: CaptureLogfire):
         """Without it the manual path reports the heuristic where the in-run path reported a real count."""
@@ -1433,7 +1451,9 @@ class TestCompactNowSpan:
         await compact_now(strategy, messages, model=TestModel(), tracer=get_tracer('test'), tokenizer=len)
 
         attributes = self._spans(capfire)[0]['attributes']
-        assert attributes['compaction.tokens_before'] == characters, 'the 4-characters heuristic was used instead'
+        assert attributes['pydantic_ai.compaction.tokens_before'] == characters, (
+            'the 4-characters heuristic was used instead'
+        )
 
     async def test_no_span_when_the_history_is_unchanged(self, capfire: CaptureLogfire):
 
@@ -1455,7 +1475,7 @@ class TestCompactNowSpan:
 
         await compact_now(tiered, _history(6), model=TestModel(), focus='auth', tracer=get_tracer('test'))
 
-        assert self._spans(capfire)[0]['attributes']['compaction.strategy'] == 'tiered'
+        assert self._spans(capfire)[0]['attributes']['pydantic_ai.compaction.strategy'] == 'tiered'
 
     async def test_a_default_tracer_records_nothing(self, capfire: CaptureLogfire):
         strategy: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_tokens=1, keep_messages=2)
