@@ -115,6 +115,42 @@ class TestIncrementalSnapshots:
             await full.save_snapshot(snapshot)
         assert _rows(tmp_path / 'incremental.db') == _rows(tmp_path / 'full.db')
 
+    async def test_incremental_saves_deduplicate_long_instructions_outside_media_store(self, tmp_path: Path) -> None:
+        instructions = 'Follow the rules. ' * 500
+        inc_db = tmp_path / 'incremental.db'
+        counting = Counting(inc_db)
+        agent = Agent(
+            FunctionModel(lookup_twice),
+            deps_type=type(None),
+            instructions=instructions,
+            capabilities=[StepPersistence(store=counting.store, run_id='r1')],
+        )
+
+        @agent.tool_plain
+        def lookup(q: str) -> str:
+            return q
+
+        result = await agent.run('start')
+        # Only the 6 text parts went to the media store; instructions stayed in `snapshot_instructions`.
+        assert counting.media.puts == 6
+        snapshots = await counting.store.list_snapshots(run_id='r1')
+        assert len(snapshots) == 3
+        assert snapshots[-1].messages == result.all_messages()
+
+        full_db = tmp_path / 'full.db'
+        full = SqliteStepStore(database=full_db, media_store=counting.media, media_threshold_bytes=1)
+        for snapshot in snapshots:
+            await full.save_snapshot(snapshot)
+        assert _rows(inc_db) == _rows(full_db)
+        with closing(sqlite3.connect(inc_db)) as conn:
+            assert conn.execute('SELECT COUNT(*) FROM snapshot_instructions').fetchone()[0] == 1
+            inc_inst = conn.execute('SELECT * FROM snapshot_instructions ORDER BY sha256').fetchall()
+            inc_links = conn.execute('SELECT * FROM snapshot_message_instructions ORDER BY message_sha256').fetchall()
+        with closing(sqlite3.connect(full_db)) as conn:
+            full_inst = conn.execute('SELECT * FROM snapshot_instructions ORDER BY sha256').fetchall()
+            full_links = conn.execute('SELECT * FROM snapshot_message_instructions ORDER BY message_sha256').fetchall()
+        assert (inc_inst, inc_links) == (full_inst, full_links)
+
     async def test_save_snapshot_serializes_everything_and_sees_in_place_changes(self, tmp_path: Path) -> None:
         counting = Counting(tmp_path / 'runs.db')
         history = growing_histories(2)[-1]
@@ -372,7 +408,12 @@ class TestIncrementalSnapshots:
             assert latest is not None
             assert latest.messages == result.all_messages()
 
-    async def test_the_store_remembers_a_bounded_number_of_runs(self, tmp_path: Path) -> None:
+    async def test_the_store_remembers_a_bounded_number_of_runs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Each filler run costs SQLite writes, so shrink the bound rather than run enough of them to reach 64.
+        monkeypatch.setattr('pydantic_ai_harness.step_persistence._store._LAST_SAVED_RUNS', 2)
+
         async def run_with_intervening(db: Path, intervening_runs: int) -> int:
             counting = Counting(db)
             filler = Agent(
@@ -399,9 +440,9 @@ class TestIncrementalSnapshots:
             await agent.run('start')
             return counting.media.puts - puts_after_intervening
 
-        # 65 intervening runs evict `'target'` from the bounded cache, so `'start'` is serialized again (5 vs 4 puts).
+        # 2 intervening runs evict `'target'` from the bounded cache, so `'start'` is serialized again (5 vs 4 puts).
         kept = await run_with_intervening(tmp_path / 'kept.db', intervening_runs=1)
-        evicted = await run_with_intervening(tmp_path / 'evicted.db', intervening_runs=65)
+        evicted = await run_with_intervening(tmp_path / 'evicted.db', intervening_runs=2)
         assert (kept, evicted) == (4, 5)
 
     @pytest.mark.parametrize(

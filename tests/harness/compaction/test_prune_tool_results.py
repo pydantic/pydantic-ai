@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
 import pytest
 from pydantic_core import to_jsonable_python
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
-from pydantic_ai.exceptions import ApprovalRequired
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionThreshold,
+    Hooks,
+    ValidatedToolArgs,
+)
+from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
 from pydantic_ai.messages import (
-    CompactionStartEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -23,11 +26,10 @@ from pydantic_ai.messages import (
     ToolSearchReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import CodeMode, PruneToolResults
-from pydantic_ai_harness.compaction import ClearToolResults
 from tests.conftest import try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
@@ -49,18 +51,7 @@ class Script:
             self.seen.append(list(messages))
             return self.responses[len(self.seen) - 1]
 
-        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-            # A listener on an immediately dispatched event streams the run.
-            for index, part in enumerate(respond(messages, info).parts):
-                if isinstance(part, ToolCallPart):
-                    yield {
-                        index: DeltaToolCall(part.tool_name, part.args_as_json_str(), tool_call_id=part.tool_call_id)
-                    }
-                else:
-                    assert isinstance(part, TextPart)
-                    yield part.content
-
-        return FunctionModel(respond, stream_function=stream)
+        return FunctionModel(respond)
 
 
 def _agent(script: Script, *capabilities: AbstractCapability[None]) -> Agent[None, str]:
@@ -106,22 +97,38 @@ class TestPruneToolResults:
         }
         assert _returns(result.all_messages())['g1'] == PRUNED
 
+    async def test_an_application_hook_can_veto_a_prune(self) -> None:
+        """Skipping the call in a `before_tool_execute` hook leaves the result as it was, answered with its reason."""
+        hooks = Hooks[None]()
+
+        @hooks.on.before_tool_execute(tools=['prune_tool_result'])
+        async def hold(
+            ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            raise SkipToolExecution('Not pruned: held back for now.')
+
+        script = Script([GREP, _prune('g1'), DONE])
+
+        result = await _agent(script, hooks, PruneToolResults()).run('find the TODOs')
+
+        assert _returns(result.all_messages()) == {'g1': JUNK, 'p1': 'Not pruned: held back for now.'}
+
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_automatic_compaction_sees_the_pruned_history(self) -> None:
         @dataclass
-        class Recorder(ClearToolResults[None]):
+        class Recorder(AbstractCapability[None]):
             seen: list[str] = field(default_factory=list[str])
 
-            async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
-                self.seen.append(_returns(messages).get('g1', ''))
-                return messages
+            async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> None:
+                self.seen.append(_returns(request.messages).get('g1', ''))
 
-        recorder = Recorder(max_messages=1)
+        recorder = Recorder()
         script = Script([GREP, _prune('g1'), DONE])
 
-        await _agent(script, recorder, PruneToolResults()).run('find the TODOs')
+        await _agent(script, CompactionThreshold(tokens=1), recorder, PruneToolResults()).run('find the TODOs')
 
-        assert recorder.seen == [JUNK, PRUNED]
+        # The threshold asks before every request, the first one included.
+        assert recorder.seen == ['', JUNK, PRUNED]
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_survives_a_run_paused_for_approval(self) -> None:
@@ -260,30 +267,8 @@ class TestPruneToolResults:
         assert returns['g1'] == JUNK
         assert returns['p1'] == 'Not pruned: the summary is not shorter than the result.'
 
-    @pytest.mark.parametrize('reason', ['activity state has not been saved', None])
-    async def test_a_cancelled_prune_answers_that_it_did_not_prune(self, reason: str | None) -> None:
-        hooks = Hooks[None]()
-
-        @hooks.on.event(CompactionStartEvent)
-        async def hold(ctx: RunContext[None], event: CompactionStartEvent) -> None:
-            event.cancel(reason)
-
-        script = Script([GREP, _prune('g1'), DONE])
-
-        result = await _agent(script, hooks, PruneToolResults()).run('find the TODOs')
-
-        returns = _returns(result.all_messages())
-        assert returns['g1'] == JUNK
-        assert returns['p1'] == 'Not pruned: pruning was held back for now.'
-
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
-    async def test_parallel_prunes_both_land_when_a_listener_yields(self) -> None:
-        hooks = Hooks[None]()
-
-        @hooks.on.event(CompactionStartEvent)
-        async def pause(ctx: RunContext[None], event: CompactionStartEvent) -> None:
-            await asyncio.sleep(0)
-
+    async def test_parallel_prunes_both_land(self) -> None:
         greps = ModelResponse(
             parts=[
                 ToolCallPart('grep', {'pattern': 'TODO'}, tool_call_id='g1'),
@@ -299,7 +284,7 @@ class TestPruneToolResults:
         )
         script = Script([greps, prunes, DONE])
 
-        result = await _agent(script, hooks, PruneToolResults()).run('find the TODOs')
+        result = await _agent(script, PruneToolResults()).run('find the TODOs')
 
         returns = _returns(result.all_messages())
         assert returns['g1'] == returns['g2'] == PRUNED

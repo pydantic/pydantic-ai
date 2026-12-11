@@ -117,7 +117,8 @@ AREAS: tuple[Area, ...] = (
         doc='pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md',
         floor=_floor(
             rf'{_SLIM}(durable_exec/.*|_durable_replay\.py)|docs/durable_execution/.*|tests/durable_exec/.*'
-            rf'|{_HARNESS}(_durable\.py|temporal/.*|dbos/.*|prefect/.*|absurd/.*|azure_durable_task/.*)'
+            rf'|{_HARNESS}(_durable\.py|temporal/.*|dbos/.*|prefect/.*|absurd/.*|azure_durable_task/.*'
+            r'|aws_lambda/.*|pgtask/.*|render/.*|sub_agents/_capability\.py|sub_agents/_toolset\.py)'
             r'|scripts/durable_exec_contract\.(json|py)|tests/temporal_utils\.py'
         ),
     ),
