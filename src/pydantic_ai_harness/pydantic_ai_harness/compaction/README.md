@@ -1322,11 +1322,11 @@ catch a runaway compaction and request or iteration limiters count compaction ca
 cost are the compaction's `CompactionResult.usage`, which Pydantic AI adds to the run's usage and
 checks against its token and cost limits. The nested summary run inherits the parent usage limits,
 with a finite request limit reduced by one so it can't spend the slot approved for the pending
-parent request. On an automatic compaction (any reason but `'manual'` or `'context_overflow'`), a summary that would leave no request after the one
-it precedes under `request_limit` isn't written: running out of requests means wrapping up, not
-summarizing. The strategy then leaves the request to the next capability and records
-`compaction.skipped='request_limit'` on a `compact_messages` span. It is filed
-under the parent run's `conversation_id`, so its requests, spans, and cost group with that
+parent request. On an automatic compaction (any reason but `'manual'` or `'context_overflow'`), a
+summary that would leave no request after the one it precedes under `request_limit` isn't written:
+running out of requests means wrapping up, not summarizing. The strategy then leaves the request to
+the next capability and records `compaction.skipped='request_limit'` on a `compact_messages` span. It
+is filed under the parent run's `conversation_id`, so its requests, spans, and cost group with that
 conversation.
 
 With a durable-execution capability attached, the summary call runs as a contributed durable
@@ -1512,11 +1512,11 @@ SlidingWindowCompaction(keep_messages=40, receipts=True)
   capability parts out of the dump, so history the client sends back has no receipts.
 - **Transcript handle.** Attach a capability exposing `compaction_transcript_handle() -> str | None`
   (the `TranscriptHandleProvider` protocol), such as `StepPersistence`, which returns its `run_id`,
-  and the receipt gains a `Persisted run handle: <handle>` line, from a provider with `'operator'` authority
-  and for an identifier-shaped handle (letters,
-  digits and `._:/-`, up to 200 characters) only: the receipt is in the application's voice, so any other
-  handle is left out of its text and only recorded on the span event. The handle points to the persisted
-  *run*, not a pristine transcript: compaction's edits persist, so the run's latest snapshot holds
+  and the receipt gains a `Persisted run handle: <handle>` line, from a provider with `'operator'`
+  authority and for an identifier-shaped handle (letters, digits and `._:/-`, up to 200 characters)
+  only: the receipt is in the application's voice, so any other handle is left out of its text. A
+  handle is recorded on the span event only when trace content capture is on. The handle points to
+  the persisted *run*, not a pristine transcript: compaction's edits persist, so the run's latest snapshot holds
   the **compacted** history and does not recover what was dropped. A store keeping per-step
   snapshots may still hold pre-compaction steps, subject to its retention (`max_snapshots_per_run`
   on the shipped stores); check it before promising an agent it can read the original.
@@ -1524,8 +1524,8 @@ SlidingWindowCompaction(keep_messages=40, receipts=True)
   with [the same approximations](#anchored-incremental-summarization-and-the-cross-model-bridge).
 - **Observability.** Each receipt is also a `compaction.receipt` event on the `compact_messages`
   span, with `compaction.receipt.strategy`, `compaction.receipt.messages_dropped`,
-  `compaction.receipt.tokens_dropped`, `compaction.receipt.by`, and `compaction.receipt.handle` when
-  a handle was found.
+  `compaction.receipt.tokens_dropped`, `compaction.receipt.by`, and, when a handle was found and trace
+  content capture is on, `compaction.receipt.handle`.
 
 Receipts are opt-in (`receipts=False` by default) because they add a message the model reads.
 
