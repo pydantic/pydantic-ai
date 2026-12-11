@@ -361,13 +361,15 @@ model reads with file tools; short values are masked everywhere).
 - Host background-job watching (`pydantic_ai_harness.shell`): `Shell` emits `CommandBackgroundedEvent` (with an in-process `BackgroundShellJob` handle) and `CommandCollectedEvent`. Attach `ShellJobWatcher` (opened around session turns) and `watcher.reports()` to deliver `ShellJobFinishedPart` notices and wake an idle host. `wake()` takes no arguments, is called synchronously, and must schedule a run for the active conversation; `can_wake()` reports whether the host may schedule one now (the watcher calls `wake()` only when it returns `True`). Keep the session loop inside `async with watcher.opened():` and add `watcher.reports()` to each run's capabilities; a notice queued while idle wakes the host and the woken run receives it as `'asap'`. The run's `conversation_id` must match what the watcher's `conversation_id` callable returns, or jobs are not watched.
 
 ```python
-from collections.abc import Callable
-
 from pydantic_ai_harness.shell import ShellJobWatcher
 
 conversation_id = ''  # the host's active conversation id
+
+
 def schedule_run() -> None:
     """Schedule a run for the active conversation; never start one inline."""
+
+
 watcher = ShellJobWatcher(
     conversation_id=lambda: conversation_id,
     can_wake=lambda: True,

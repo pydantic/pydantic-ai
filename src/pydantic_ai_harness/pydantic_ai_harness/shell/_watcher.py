@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from typing import Any
@@ -160,8 +160,6 @@ class ShellJobWatcher:
         poll_min: float = POLL_MIN,
         poll_max: float = 60.0,
         liveness_check_interval: float = 10.0,
-        sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
-        clock: Callable[[], float] = anyio.current_time,
     ) -> None:
         self._conversation_id = conversation_id
         self._can_wake = can_wake
@@ -169,8 +167,6 @@ class ShellJobWatcher:
         self._poll_min = poll_min
         self._poll_max = poll_max
         self._liveness_check_interval = liveness_check_interval
-        self._sleep = sleep
-        self._clock = clock
         self._group: TaskGroup | None = None
         self._watched: dict[str, _WatchedJob] = {}
         self._settled_jobs: dict[str, set[str]] = {}
@@ -377,7 +373,7 @@ class ShellJobWatcher:
     async def _watch(self, watched: _WatchedJob) -> None:
         job = watched.job
         delay = self._poll_min
-        last_liveness_check = self._clock()
+        last_liveness_check = anyio.current_time()
         try:
             with watched.scope:
                 while True:
@@ -386,7 +382,7 @@ class ShellJobWatcher:
                         if exit_code is None:
                             return
                         break
-                    await self._sleep(delay)
+                    await anyio.sleep(delay)
                     delay = min(delay * 2, self._poll_max)
                 completion = _CompletedJob(
                     job_id=job.job_id,
@@ -411,7 +407,7 @@ class ShellJobWatcher:
             if exit_code is None:
                 _LOGGER.debug('Stopping watch for shell job %s after process exited without status', job.job_id)
             return exit_code, True, last_liveness_check
-        now = self._clock()
+        now = anyio.current_time()
         if now - last_liveness_check < self._liveness_check_interval:
             return None, False, last_liveness_check
         last_liveness_check = now

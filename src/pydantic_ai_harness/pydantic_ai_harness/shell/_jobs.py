@@ -527,11 +527,18 @@ class Job:
     async def is_alive(self) -> bool:
         """Whether the job's supervisor process is still alive in the workspace."""
         if self.workspace.platform == 'windows':
-            result = await self.workspace.run(
-                f'if (Get-Process -Id {self.pid} -ErrorAction Ignore) {{ exit 0 }} else {{ exit 1 }}',
-                shell=True,
-                timeout=CONTROL_TIMEOUT,
-            )
+            # Windows reuses PIDs soon, so identity is the start time the launcher recorded in
+            # `wrapper.started` (as `Job.kill`'s stop script compares): a reused PID is not the supervisor.
+            try:
+                started = (
+                    (await self.workspace.read_bytes(self.workspace.paths.join(self.directory, 'wrapper.started')))
+                    .decode()
+                    .strip()
+                )
+            except (FileNotFoundError, UnicodeDecodeError):
+                started = ''
+            script = _powershell.liveness_script(self.pid, started)
+            result = await self.workspace.run(script, shell=True, timeout=CONTROL_TIMEOUT)
             return result.exit_code == 0
         result = await self.workspace.run(
             ['sh', '-c', _ALIVE_SCRIPT, 'sh', str(self.pid)],

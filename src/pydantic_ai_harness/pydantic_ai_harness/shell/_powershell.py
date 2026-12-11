@@ -196,6 +196,17 @@ try {{
 [Console]::Out.Write([Convert]::ToBase64String($buffer, 0, $read))"""
 
 
+def liveness_script(pid: int, started: str) -> str:
+    """PowerShell that exits 0 only while the process with `pid` still has the start time `started`."""
+    if not started:
+        return f'if (Get-Process -Id {pid} -ErrorAction Ignore) {{ exit 0 }} else {{ exit 1 }}'
+    return (
+        f'$started = {started!r}\n'
+        f'try {{ $current = "$((Get-Process -Id {pid} -ErrorAction Stop).StartTime.ToFileTimeUtc())" }} catch {{ exit 1 }}\n'
+        'if ($current -eq $started) { exit 0 } else { exit 1 }'
+    )
+
+
 def stop_script(directory: str) -> str:
     """PowerShell that stops the job in `directory`, as `stop.ps1` there does for a model's `shell` command.
 

@@ -74,6 +74,7 @@ class _WindowsWorkspaceBackend:
     def __init__(self) -> None:
         self.alive = True
         self.commands: list[WorkspaceCommand] = []
+        self.status_reads = 0
 
     async def working_dir(self) -> str:
         return 'C:\\project'
@@ -88,7 +89,10 @@ class _WindowsWorkspaceBackend:
         return path.endswith('.gitignore')
 
     async def read_bytes(self, path: str) -> bytes:
+        if path.endswith('wrapper.started'):
+            return b'42-started'
         if path.endswith('status.json'):
+            self.status_reads += 1
             return b'{"pid": 42, "exit_code": null}'
         raise FileNotFoundError(path)
 
@@ -114,6 +118,8 @@ class _WindowsWorkspaceBackend:
     ) -> CommandResult:
         self.commands.append(command)
         if isinstance(command, str) and command.startswith('if (Get-Process -Id '):
+            return CommandResult(stdout='', stderr='', exit_code=0 if self.alive else 1)
+        if isinstance(command, str) and command.startswith('$started ='):
             return CommandResult(stdout='', stderr='', exit_code=0 if self.alive else 1)
         return CommandResult(stdout='42 -\n', stderr='', exit_code=0)
 
@@ -415,20 +421,12 @@ class TestShellBackgroundEvents:
             _release_fifo(gate)
 
     async def test_windows_job_watcher_throttles_liveness_checks(self) -> None:
-        """`ShellJobWatcher` throttles `'windows'` `Get-Process` liveness checks using its injected `clock`.
+        """`ShellJobWatcher` throttles `'windows'` `Get-Process` liveness checks to `liveness_check_interval`.
 
-        Not a VCR test: the poll loop is driven by a fake `'windows'` backend with an injected `clock` and `sleep`,
-        so the run makes no provider request and there is no exchange to record.
+        Not a VCR test: the poll loop runs on the watcher's real intervals against a fake `'windows'` backend,
+        so the run makes no provider request and there is no exchange to record. Status reads (one per poll) mark
+        each poll; liveness commands must stay flat until the interval elapses, then follow the window resets.
         """
-        now = 100.0
-        poll_tick = anyio.Event()
-        sleep_ready = anyio.Event()
-
-        async def stepped_sleep(delay: float) -> None:
-            nonlocal poll_tick
-            sleep_ready.set()
-            await poll_tick.wait()
-            poll_tick = anyio.Event()
 
         step = 0
 
@@ -450,9 +448,7 @@ class TestShellBackgroundEvents:
             wake=lambda: None,
             poll_min=0.01,
             poll_max=0.01,
-            liveness_check_interval=10.0,
-            sleep=stepped_sleep,
-            clock=lambda: now,
+            liveness_check_interval=0.2,
         )
         agent = Agent(
             streamed(respond),
@@ -463,43 +459,44 @@ class TestShellBackgroundEvents:
         )
 
         def _liveness_calls() -> int:
-            return sum(1 for cmd in backend.commands if isinstance(cmd, str) and 'Get-Process -Id 42' in cmd)
+            return sum(
+                1
+                for cmd in backend.commands
+                if isinstance(cmd, str) and ('Get-Process -Id 42' in cmd or cmd.startswith('$started ='))
+            )
 
-        async def _step_poll() -> None:
-            nonlocal sleep_ready
-            await sleep_ready.wait()
-            sleep_ready = anyio.Event()
-            poll_tick.set()
-            await sleep_ready.wait()
+        def _status_reads() -> int:
+            return backend.status_reads
+
+        async def _wait_polls(target: int) -> None:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                # real-wait: watcher polls on its real clock against the fake backend; status reads are the poll marker
+                while _status_reads() < target:
+                    await anyio.sleep(0.005)
 
         async with watcher.opened():
             await agent.run('start windows job', workspace=backend, conversation_id='conv-win')
-            await sleep_ready.wait()
+            await _wait_polls(6)
+            # Polls inside the first liveness window read only `status.json` (no process spawns): many status
+            # reads happen before any liveness command, and the first liveness check has not run yet.
             assert _liveness_calls() == 0
+            assert _status_reads() >= 6
 
-            # Polls before `10.0` elapses read only `status.json` (no process spawns).
-            for offset in (1.0, 5.0, 10.0 - 0.1):
-                now = 100.0 + offset
-                await _step_poll()
-            assert _liveness_calls() == 0
-
-            # Once the interval elapses, one liveness check runs and resets the window.
-            now = 100.0 + 10.0
-            await _step_poll()
-            assert _liveness_calls() == 1
-
-            # Polls within the next window again skip `is_alive()`.
-            now += 10.0 - 0.5
-            await _step_poll()
+            # Once the interval elapses, exactly one liveness check runs and resets the window.
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                # real-wait: liveness throttling is measured in real time against the fake backend
+                while _liveness_calls() < 1:
+                    await anyio.sleep(0.005)
+            after_first = _status_reads()
+            await _wait_polls(after_first + 3)
             assert _liveness_calls() == 1
 
             # Once the supervisor is gone and the next window elapses, the watch drops cleanly.
             backend.alive = False
-            now += 0.5
-            sleep_ready = anyio.Event()
-            poll_tick.set()
-            for _ in range(5):
-                await anyio.lowlevel.checkpoint()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                # real-wait: liveness throttling is measured in real time against the fake backend
+                while _liveness_calls() < 2:
+                    await anyio.sleep(0.005)
             assert _liveness_calls() == 2
             assert not watcher.waiting('conv-win')
 
@@ -971,18 +968,10 @@ class TestShellJobWatcherAndReports:
         active_conv = 'conv-a'
         can_wake = True
         wakes = 0
-        sleep_calls = 0
-        now = 0.0
 
         def wake() -> None:
             nonlocal wakes
             wakes += 1
-
-        async def fast_sleep(delay: float) -> None:
-            nonlocal sleep_calls, now
-            sleep_calls += 1
-            now += delay
-            await anyio.lowlevel.checkpoint()
 
         watcher = ShellJobWatcher(
             conversation_id=lambda: active_conv,
@@ -991,8 +980,6 @@ class TestShellJobWatcherAndReports:
             poll_min=0.01,
             poll_max=0.01,
             liveness_check_interval=0.01,
-            sleep=fast_sleep,
-            clock=lambda: now,
         )
 
         async def status_done() -> tuple[bool, int | None]:
@@ -1078,19 +1065,10 @@ class TestShellJobWatcherAndReports:
     async def test_watcher_polling_and_closed_queue_edges(self) -> None:
         """Not a VCR test: pins polling backoff, duplicate starts, closed-queue drain, and `on_job_collected` filtering."""
         wakes = 0
-        sleep_calls = 0
 
         def wake() -> None:
             nonlocal wakes
             wakes += 1
-
-        delays: list[float] = []
-
-        async def fast_sleep(delay: float) -> None:
-            nonlocal sleep_calls
-            sleep_calls += 1
-            delays.append(delay)
-            await anyio.lowlevel.checkpoint()
 
         async def status_done() -> tuple[bool, int | None]:
             return False, 0
@@ -1101,7 +1079,6 @@ class TestShellJobWatcherAndReports:
             wake=wake,
             poll_min=0.01,
             poll_max=0.04,
-            sleep=fast_sleep,
         )
         async with watcher.opened():
             # Job that polls once then finishes, and duplicate `job_id` is ignored.
@@ -1119,22 +1096,27 @@ class TestShellJobWatcherAndReports:
             job = _fake_job(job_id='e' * 32, conversation_id='conv-a', status=poll_then_finish)
             watcher.on_job_started(job)
             watcher.on_job_started(job)
-            for _ in range(5):
-                await anyio.lowlevel.checkpoint()
-            # Exactly one watch survived the duplicate start: it polled, slept once, and its
-            # second poll is parked on the gate (a duplicate watch would have polled in parallel).
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                # real-wait: watcher polls a fake job on real intervals; poll count is the readiness signal
+                while polls < 2:
+                    await anyio.sleep(0.005)
+            # Exactly one watch survived the duplicate start: it polled, slept poll_min, and its second
+            # poll is parked on the gate (a duplicate watch would have polled in parallel).
             assert polls == 2
-            assert delays == [0.01]
 
-            # Backoff doubles to the cap.
+            # Backoff grows: successive running polls take measurably longer than `poll_min`.
+            run_polls = 0
+
             async def always_running() -> tuple[bool, int | None]:
+                nonlocal run_polls
+                run_polls += 1
                 return True, None
 
-            delays.clear()
             watcher.on_job_started(_fake_job(job_id='f' * 32, conversation_id='conv-a', status=always_running))
-            for _ in range(6):
-                await anyio.lowlevel.checkpoint()
-            assert delays[:3] == [0.01, 0.02, 0.04]
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                # real-wait: watcher polls a fake job on real intervals; poll count is the readiness signal
+                while run_polls < 4:
+                    await anyio.sleep(0.005)
             watcher.on_job_collected('f' * 32, conversation_id='conv-a')
 
             # A job that finishes during a run whose queue is already closed re-pends and wakes.

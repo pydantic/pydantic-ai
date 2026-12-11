@@ -546,10 +546,11 @@ async def test_idle_session_wakes_on_start_command_finish_and_collects_via_check
 
 @_requires_posix
 async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp_path: Path) -> None:
-    """Fast foreground `shell` calls never wake; a timed-out foreground `shell` call wakes once it finishes."""
-    output_path = tmp_path / 'late.log'
-    output_path.write_text('late-done\n')
-    finished = anyio.Event()
+    """A fast foreground `shell` call never wakes; a foreground call that outlives its timeout keeps running as a
+    background job and wakes once it finishes."""
+    gate = tmp_path / 'gate'
+    os.mkfifo(gate)
+    slow_command = f'cat {shlex.quote(str(gate))}; printf "late-done\\n"'
     turn_step = 0
     first_done = anyio.Event()
     second_done = anyio.Event()
@@ -567,7 +568,9 @@ async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp
             return ModelResponse(
                 parts=[
                     ToolCallPart(
-                        'shell', {'command': 'cat late.log', 'mode': 'foreground', 'timeout': 5.0}, tool_call_id='c2'
+                        'shell',
+                        {'command': slow_command, 'mode': 'foreground', 'timeout': 0.05},
+                        tool_call_id='c2',
                     )
                 ]
             )
@@ -585,7 +588,6 @@ async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp
     async def drive() -> None:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             # No job merges this turn, so the fake's advance comes from the drive task alone.
-            cid = shell.session.summary.id
             shell.send_input('run fast')
             await first_done.wait()
             await _wait_until_idle(shell)
@@ -598,28 +600,17 @@ async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp
             await _wait_until_idle(shell)
             assert turn_step == 4
 
-            async def status_fn() -> tuple[bool, int | None]:
-                if not finished.is_set():
-                    return True, None
-                return False, 0
-
-            shell.shell_jobs.on_job_started(
-                _fake_job(
-                    job_id='4' * 32,
-                    conversation_id=cid,
-                    tool_call_id='c2',
-                    output_path=str(output_path),
-                    status=status_fn,
-                )
-            )
-            finished.set()
+            await _open_gate(gate)
             await woken_done.wait()
             await _wait_until_idle(shell)
             shell.send_input('/exit')
 
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(drive)
-        reason = await shell.loop()
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drive)
+            reason = await shell.loop()
+    finally:
+        _release_fifo(gate)
 
     assert reason == 'exit'
     await shell.close(reason)
@@ -638,66 +629,48 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
     job2_started = anyio.Event()
     proceed_stop2 = anyio.Event()
     turn2_done = anyio.Event()
-    polled_running = anyio.Event()
     cid = ''
+
+    gate1 = tmp_path / 'gate1-stop'
+    os.mkfifo(gate1)
+    gate2 = tmp_path / 'gate2-stop'
+    os.mkfifo(gate2)
+    cmd1 = f'cat {shlex.quote(str(gate1))}'
+    cmd2 = f'cat {shlex.quote(str(gate2))}'
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal turn_step, cid
         turn_step += 1
         if turn_step == 1:
-            # Seed from the model step: this is still the launcher's run, so the registration is conversation-correct.
             cid = shell.session.summary.id
-
-            async def status_running() -> tuple[bool, int | None]:
-                polled_running.set()
-                return True, None
-
-            shell.shell_jobs.on_job_started(
-                _fake_job(
-                    job_id='5' * 32,
-                    conversation_id=cid,
-                    launch_tool='start_command',
-                    tool_call_id='s1',
-                    status=status_running,
-                )
-            )
-            return ModelResponse(parts=[_MARKER])
+            return ModelResponse(parts=[ToolCallPart('start_command', {'command': cmd1}, tool_call_id='s1')])
         if turn_step == 2:
-            # The watcher has polled the still-running job by now (status() set `polled_running`).
-            await polled_running.wait()
-            assert not shell.shell_jobs.waiting(cid)
-            shell.shell_jobs.on_job_collected('5' * 32, conversation_id=cid)
             return ModelResponse(parts=[_MARKER])
         if turn_step == 3:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('stop_command', {'command_id': _extract_command_id(messages)}, tool_call_id='stop1')
+                ]
+            )
+        if turn_step == 4:
             turn1_done.set()
             return ModelResponse(parts=[TextPart('Stopped running job.')])
-        if turn_step == 4:
-
-            async def status_rdy() -> tuple[bool, int | None]:
-                return False, 0
-
-            shell.shell_jobs.on_job_started(
-                _fake_job(
-                    job_id='6' * 32,
-                    conversation_id=cid,
-                    launch_tool='start_command',
-                    tool_call_id='s2',
-                    status=status_rdy,
-                )
-            )
-            return ModelResponse(parts=[_MARKER])
         if turn_step == 5:
+            return ModelResponse(parts=[ToolCallPart('start_command', {'command': cmd2}, tool_call_id='s2')])
+        if turn_step == 6:
             job2_started.set()
-            # The watcher has polled the finished job and pended its completion by now.
-            while not shell.shell_jobs.waiting(cid):
-                await anyio.lowlevel.checkpoint()
             await proceed_stop2.wait()
-            shell.shell_jobs.on_job_collected('6' * 32, conversation_id=cid)
-            return ModelResponse(parts=[_MARKER])
-        turn2_done.set()
-        return ModelResponse(parts=[TextPart('Stopped finished job.')])
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('stop_command', {'command_id': _extract_command_id(messages)}, tool_call_id='stop2')
+                ]
+            )
+        if turn_step == 7:
+            turn2_done.set()
+            return ModelResponse(parts=[TextPart('Stopped finished job.')])
+        return ModelResponse(parts=[TextPart('unexpected')])
 
-    agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], secret_env={})])
     marker_tool(agent)
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
@@ -711,18 +684,19 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
-            assert turn_step == 3
+            assert turn_step == 4
 
             # Case 2: job finishes and the watcher polls it BEFORE collection and BEFORE run end.
             shell.send_input('start finish then stop')
             await job2_started.wait()
+            await _open_gate(gate2)
             proceed_stop2.set()
             await turn2_done.wait()
             await _wait_until_idle(shell)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
-            assert turn_step == 6
+            assert turn_step == 7
             shell.send_input('/exit')
 
     async with anyio.create_task_group() as tg:
@@ -731,7 +705,7 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
 
     assert reason == 'exit'
     await shell.close(reason)
-    assert turn_step == 6
+    assert turn_step == 7
     assert _job_notices(shell.session.messages) == []
 
 
