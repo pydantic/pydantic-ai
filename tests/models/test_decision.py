@@ -1647,7 +1647,7 @@ async def test_an_unmarked_number_field_is_still_rounded_to_a_level(allow_model_
             ),
         ]
 
-    with pytest.warns(PydanticAIDeprecationWarning, match="'impact' is scored as a rubric only because"):
+    with pytest.warns(PydanticAIDeprecationWarning, match='An output field is scored as a rubric only because'):
         result = await Agent(ScoringDecisionModel(), output_type=Review).run('Triage this.')
 
     assert result.output == Review(impact=2)
