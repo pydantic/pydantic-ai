@@ -43,6 +43,18 @@ from .._timeouts import READINESS_WAIT_TIMEOUT
 _requires_posix = pytest.mark.skipif(sys.platform == 'win32', reason='FIFO test gate requires POSIX')
 
 
+def marker_tool(agent: Agent[None, str]) -> None:
+    """Register the no-op `marker` tool these wake tests call to keep a run going without spawning processes."""
+
+    @agent.tool_plain
+    def marker(tool_call_id: str) -> str:
+        """Echo the marker back."""
+        return tool_call_id
+
+
+_MARKER = ToolCallPart('marker', {'tool_call_id': 'marker'})
+
+
 async def _wait_until_idle(shell: SessionRuntime[None, str]) -> None:
     idle = anyio.Event()
 
@@ -434,11 +446,14 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
     assert str(output_path) in notices[0].content
     assert 'exit code 0' in notices[0].content
     assert 'build-ok' not in notices[0].content
-    # `shell`'s tool description stays static; automatic notification guidance arrives via `ShellJobReports` instructions.
-    assert 'No notification arrives when a background job finishes.' in shell_description
-    assert 'Despite what the `shell` tool description says' in turn_instructions
+    # While the watcher is active, `ShellJobReports.prepare_tools` rewrites `shell`'s description sentence.
+    assert 'No notification arrives when a background job finishes.' not in shell_description
     assert (
-        'background shell jobs you start in this session notify you automatically when they finish' in turn_instructions
+        'Background shell jobs you start in this session notify you automatically when they finish' in shell_description
+    )
+    assert 'Despite what the `shell` tool description says' not in turn_instructions
+    assert (
+        'Background shell jobs you start in this session notify you automatically when they finish' in turn_instructions
     )
     assert 'Jobs started before a restart' in turn_instructions
 
@@ -545,9 +560,7 @@ async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp
         nonlocal turn_step
         turn_step += 1
         if turn_step == 1:
-            return ModelResponse(
-                parts=[ToolCallPart('shell', {'command': 'printf "quick\n"', 'mode': 'foreground'}, tool_call_id='c1')]
-            )
+            return ModelResponse(parts=[_MARKER])
         if turn_step == 2:
             first_done.set()
             return ModelResponse(parts=[TextPart('Quick finished.')])
@@ -566,6 +579,7 @@ async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp
         return ModelResponse(parts=[TextPart('Late command done.')])
 
     agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    marker_tool(agent)
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -586,7 +600,8 @@ async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp
             assert turn_step == 4
 
             async def status_fn() -> tuple[bool, int | None]:
-                await finished.wait()
+                if not finished.is_set():
+                    return True, None
                 return False, 0
 
             shell.shell_jobs.on_job_started(
@@ -647,25 +662,13 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
                     status=status_running,
                 )
             )
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        'shell', {'command': 'printf "launched\n"', 'mode': 'foreground'}, tool_call_id='launch_marker'
-                    )
-                ]
-            )
+            return ModelResponse(parts=[_MARKER])
         if turn_step == 2:
             # The watcher has polled the still-running job by now (status() set `polled_running`).
             await polled_running.wait()
             assert not shell.shell_jobs.waiting(cid)
             shell.shell_jobs.on_job_collected('5' * 32, conversation_id=cid)
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        'shell', {'command': 'printf "stopped\n"', 'mode': 'foreground'}, tool_call_id='stop_marker'
-                    )
-                ]
-            )
+            return ModelResponse(parts=[_MARKER])
         if turn_step == 3:
             turn1_done.set()
             return ModelResponse(parts=[TextPart('Stopped running job.')])
@@ -683,15 +686,7 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
                     status=status_rdy,
                 )
             )
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        'shell',
-                        {'command': 'printf "launched-2\n"', 'mode': 'foreground'},
-                        tool_call_id='launch_marker_2',
-                    )
-                ]
-            )
+            return ModelResponse(parts=[_MARKER])
         if turn_step == 5:
             job2_started.set()
             # The watcher has polled the finished job and pended its completion by now.
@@ -699,19 +694,12 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
                 await anyio.lowlevel.checkpoint()
             await proceed_stop2.wait()
             shell.shell_jobs.on_job_collected('6' * 32, conversation_id=cid)
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        'shell',
-                        {'command': 'printf "stopped-finished\n"', 'mode': 'foreground'},
-                        tool_call_id='stop2_marker',
-                    )
-                ]
-            )
+            return ModelResponse(parts=[_MARKER])
         turn2_done.set()
         return ModelResponse(parts=[TextPart('Stopped finished job.')])
 
     agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    marker_tool(agent)
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -767,7 +755,8 @@ async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_
             cid = shell.session.summary.id
 
             async def status_fn() -> tuple[bool, int | None]:
-                await finished.wait()
+                if not finished.is_set():
+                    return True, None
                 return False, 0
 
             shell.shell_jobs.on_job_started(
@@ -780,13 +769,7 @@ async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_
                     status=status_fn,
                 )
             )
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        'shell', {'command': 'printf "launched\n"', 'mode': 'foreground'}, tool_call_id='launch_marker'
-                    )
-                ]
-            )
+            return ModelResponse(parts=[_MARKER])
         if turn_step == 2:
             mid_turn_ready.set()
             # The watcher has polled the finished job and delivered it `when_idle` by now.
@@ -808,6 +791,7 @@ async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_
         return ModelResponse(parts=[TextPart('Collected mid-turn result.')])
 
     agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    marker_tool(agent)
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -834,8 +818,8 @@ async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_
     assert len(notices) == 1
     assert 'check_command' in notices[0].content
     reads = _tool_returns(shell.session.messages, 'shell')
-    assert len(reads) == 2
-    assert isinstance(reads[1].content, str) and 'mid-turn-ok' in reads[1].content
+    assert len(reads) == 1
+    assert isinstance(reads[0].content, str) and 'mid-turn-ok' in reads[0].content
     # Delivered in the same run (same `run_id` as the initial user request), not a separate automated turn.
     request_run_ids = {
         msg.run_id for msg in shell.session.messages if isinstance(msg, ModelRequest) and msg.run_id is not None
@@ -857,11 +841,13 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
             cid = shell.session.summary.id
 
             async def status_done() -> tuple[bool, int | None]:
-                await finished.wait()
+                if not finished.is_set():
+                    return True, None
                 return False, 0
 
             async def status_nonzero() -> tuple[bool, int | None]:
-                await finished.wait()
+                if not finished.is_set():
+                    return True, None
                 return False, 2
 
             # Both finished-pending notices must coalesce into one automated wake turn.
@@ -936,7 +922,8 @@ async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_
             cid = shell.session.summary.id
 
             async def status_fn() -> tuple[bool, int | None]:
-                await finished.wait()
+                if not finished.is_set():
+                    return True, None
                 return False, 0
 
             shell.shell_jobs.on_job_started(
@@ -948,28 +935,17 @@ async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_
                     status=status_fn,
                 )
             )
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        'shell', {'command': 'printf "launched\n"', 'mode': 'foreground'}, tool_call_id='launch_marker'
-                    )
-                ]
-            )
+            return ModelResponse(parts=[_MARKER])
         if turn_step == 2:
             first_done.set()
             return ModelResponse(parts=[TextPart('Started in old conv.')])
         if turn_step == 3:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        'shell', {'command': 'printf "resumed\n"', 'mode': 'foreground'}, tool_call_id='resumed_marker'
-                    )
-                ]
-            )
+            return ModelResponse(parts=[_MARKER])
         resumed_wake_done.set()
         return ModelResponse(parts=[TextPart('Collected after resume.')])
 
     agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    marker_tool(agent)
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -1381,13 +1357,7 @@ async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_pat
             shell.shell_jobs.on_job_started(
                 _fake_job(job_id='a' * 32, conversation_id=cid, tool_call_id='bg_1', status=status_fn)
             )
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        'shell', {'command': 'printf "launched\n"', 'mode': 'foreground'}, tool_call_id='launch_marker'
-                    )
-                ]
-            )
+            return ModelResponse(parts=[_MARKER])
         if turn_step == 2:
             # A guarded-kill foreground call that names the job's pid but finishes with no exit_code line must not settle it.
             return ModelResponse(
@@ -1408,6 +1378,7 @@ async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_pat
         return ModelResponse(parts=[TextPart('Job finished after guarded kill.')])
 
     agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    marker_tool(agent)
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
@@ -1472,17 +1443,12 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
                     is_alive=is_alive,
                 )
             )
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        'shell', {'command': 'printf "launched\n"', 'mode': 'foreground'}, tool_call_id='launch_marker'
-                    )
-                ]
-            )
+            return ModelResponse(parts=[_MARKER])
         started.set()
         return ModelResponse(parts=[TextPart('Running stubborn job.')])
 
     agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    marker_tool(agent)
     shell = _make_shell(tmp_path, agent)
     shell.shell_jobs._liveness_check_interval = 0.05  # pyright: ignore[reportPrivateUsage]
     await shell.loader.load_all()

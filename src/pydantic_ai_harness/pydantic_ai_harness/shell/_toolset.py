@@ -135,6 +135,9 @@ _WINDOWS_JOB_HINT = (
 )
 """`_POSIX_JOB_HINT` for a `'windows'` workspace."""
 
+NO_JOB_NOTIFICATION_HINT = 'No notification arrives when a background job finishes.'
+"""What the `shell` description says about finished jobs; a watcher replaces it when it notifies automatically."""
+
 
 class ShellToolset(FunctionToolset[AgentDepsT]):
     """Gives an agent the ability to execute shell commands in the run's workspace.

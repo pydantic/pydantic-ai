@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import anyio
@@ -44,18 +44,13 @@ from pydantic_ai_harness.shell._events import (
     ShellLaunchTool,
 )
 from pydantic_ai_harness.shell._jobs import POLL_MIN, finished_status_pattern
+from pydantic_ai_harness.shell._toolset import NO_JOB_NOTIFICATION_HINT
 from pydantic_graph import End
 
 _LOGGER = logging.getLogger(__name__)
 
 
-_AUTOMATIC_NOTIFICATION_HINT = (
-    'Despite what the `shell` tool description says, background shell jobs you start in this session notify you '
-    'automatically when they finish; do not poll in a loop waiting for one. Jobs started before a restart, or '
-    'whose supervisor was killed, give no notice. Check those yourself.'
-)
-
-_DEFAULT_TOOLS_NOTIFICATION_HINT = (
+_JOB_NOTIFICATION_HINT = (
     'Background shell jobs you start in this session notify you automatically when they finish; do not poll '
     'in a loop waiting for one. Jobs started before a restart, or whose supervisor was killed, give no notice. '
     'Check those yourself.'
@@ -534,11 +529,26 @@ class ShellJobReports(AbstractCapability[object]):
 
         def _instructions(ctx: RunContext[object]) -> InstructionPart:
             has_shell, has_start = _launch_tool_kinds(ctx) if self.watcher.active else (False, False)
-            hint = _AUTOMATIC_NOTIFICATION_HINT if has_shell else _DEFAULT_TOOLS_NOTIFICATION_HINT
-            text = hint if (has_shell or has_start) else ''
+            text = _JOB_NOTIFICATION_HINT if (has_shell or has_start) else ''
             return InstructionPart(text, dynamic=True, name='notifications', on_change='append')
 
         return _instructions
+
+    async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        """Replace the `shell` description's no-notification sentence while this watcher notifies."""
+        if not self.watcher.active:
+            return tool_defs
+        has_shell, _has_start = _launch_tool_kinds(ctx)
+        if not has_shell:
+            return tool_defs
+        prepared: list[ToolDefinition] = []
+        for tool_def in tool_defs:
+            if tool_def.name == 'shell' and tool_def.description is not None:
+                description = tool_def.description.replace(NO_JOB_NOTIFICATION_HINT, _JOB_NOTIFICATION_HINT)
+                if description != tool_def.description:
+                    tool_def = replace(tool_def, description=description)
+            prepared.append(tool_def)
+        return prepared
 
     async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         def deliver(completion: _CompletedJob, priority: PendingMessagePriority) -> str | None:

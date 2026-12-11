@@ -366,7 +366,8 @@ from collections.abc import Callable
 from pydantic_ai_harness.shell import ShellJobWatcher
 
 conversation_id = ''  # the host's active conversation id
-schedule_run: Callable[[], None] = None  # schedule a run for the active conversation; never start one inline
+def schedule_run() -> None:
+    """Schedule a run for the active conversation; never start one inline."""
 watcher = ShellJobWatcher(
     conversation_id=lambda: conversation_id,
     can_wake=lambda: True,

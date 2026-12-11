@@ -503,8 +503,11 @@ class TestShellBackgroundEvents:
             assert _liveness_calls() == 2
             assert not watcher.waiting('conv-win')
 
-    async def test_shell_job_reports_instructions_keep_tool_description_static(self, tmp_path: Path) -> None:
-        """`ShellJobReports` states notification guidance via append-only instructions without mutating `shell`'s tool def."""
+    @pytest.mark.moves_cache_prefix(
+        reason='prepare_tools rewrites the shell description when the watcher toggles active/inactive across the two runs'
+    )
+    async def test_shell_job_reports_instructions_rewrite_shell_description_when_active(self, tmp_path: Path) -> None:
+        """While the watcher is active, `prepare_tools` rewrites `shell`'s description; guidance also arrives via instructions."""
         descriptions: list[str] = []
         instructions: list[str] = []
         can_wake = True
@@ -534,11 +537,18 @@ class TestShellBackgroundEvents:
             await agent.run('inactive', message_history=first.all_messages(), conversation_id='conv-1')
 
         assert len(descriptions) == 2
-        assert descriptions[0] == descriptions[1]
-        assert 'No notification arrives when a background job finishes.' in descriptions[0]
-        assert 'Despite what the `shell` tool description says' in instructions[0]
+        assert descriptions[0] != descriptions[1]
+        # Active watcher: `prepare_tools` rewrites the sentence; inactive (`can_wake` False) keeps it static.
+        assert 'No notification arrives when a background job finishes.' not in descriptions[0]
         assert (
-            'background shell jobs you start in this session notify you automatically when they finish'
+            'Background shell jobs you start in this session notify you automatically when they finish'
+            in descriptions[0]
+        )
+        assert 'No notification arrives when a background job finishes.' in descriptions[1]
+        assert 'Despite what the `shell` tool description says' not in instructions[0]
+        assert 'notify you automatically when they finish; do not poll' in instructions[0]
+        assert (
+            'Background shell jobs you start in this session notify you automatically when they finish'
             in instructions[0]
         )
         assert 'Jobs started before a restart' in instructions[0]
