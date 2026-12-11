@@ -45,6 +45,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.surface_terminal import SurfaceTerminal
 from tests.pax.test_live_prompt import editor
 from tests.pax.test_prompt_surface import drag, press, release
+from tests.pax.test_terminal_focus import Desk, settle
 
 
 class Selections(Plugin):
@@ -641,3 +642,38 @@ async def test_a_painted_drag_across_two_answers_reaches_the_plugin_for_each(tmp
     Selections.expected = 1
     assert [event.text for event in Selections.heard] == ['gamma beta', 'Delta beta']
     await shell.loader.close('exit')
+
+
+async def test_a_drag_in_a_real_terminal_reaches_the_plugin(tmp_path: Path) -> None:
+    """From the terminal's own editor, through the `Terminal` wiring and the session, to the plugin's handler."""
+    Selections.hosts.clear()
+    Selections.heard.clear()
+    Selections.selected, Selections.expected = anyio.Event(), 1
+    desk = Desk(tmp_path, builtin=(PluginSettings(id='selections', factory=f'{__name__}:Selections'),))
+
+    async def body() -> None:
+        await settle(lambda: desk.terminal.editor is not None and bool(Selections.hosts))
+        editor = desk.terminal.editor
+        assert editor is not None
+        surface = editor.output
+        surface.full_screen = True
+        answer = TextPart('Run the migration behind a flag.')
+        desk.home.session.replace_messages([ModelResponse(parts=[answer])])
+        block = surface.markdown(render=markdown_rows, width=100)
+        block.write(markdown_rows(source=answer.content, width=100))
+        block.extend(answer.content)
+        block.part = answer
+        editor.paint()
+        lines = desk.screen.lines()
+        row = next(index for index, line in enumerate(lines) if 'migration' in line)
+        start, end = lines[row].index('migration') + 1, lines[row].index('behind') + 3
+        editor.feed('mouse', press(start, row + 1))
+        editor.feed('mouse', drag(end, row + 1))
+        editor.feed('mouse', release(end, row + 1))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await Selections.selected.wait()
+        desk.home.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+    [selection] = Selections.heard
+    assert (selection.text, selection.block.part_index) == ('migration behind', 0)
