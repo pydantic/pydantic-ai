@@ -2,7 +2,7 @@
 
 > Rules for the code in `models/` that maps Pydantic AI messages to a provider's wire format and back
 
-**When to check**: Whenever you write or review a model adapter's request mapping (`_map_messages`, `_map_user_prompt`, a tool-return mapper), its response or stream parsing (`_process_response`, `_get_event_iterator`), a capability check in an adapter, or a profile flag an adapter reads, and whenever you review a pull request that changes `models/`, `providers/`, `profiles/`, `embeddings/` or `images/`
+**When to check**: Whenever you write or review a model adapter's request mapping (`_map_messages`, `_map_user_prompt`, a tool-return mapper), its response or stream parsing (`_process_response`, `_get_event_iterator`), a capability check in an adapter, or a profile flag an adapter reads, and whenever you review a pull request that changes `models/`, `providers/`, `profiles/`, `embeddings/` or `images/`, or `_model_errors.py`, `_fallback.py` or `direct.py`
 
 Every cross-provider feature reaches every adapter. When an adapter absorbs one as another branch inside its mapper, the mapper nests deeper with each feature, and each adapter solves the same concern its own way. These rules give each concern one shape, so a new feature adds one flat arm per adapter.
 
@@ -242,7 +242,6 @@ Tests: `tests/models/test_finish_reason_maps.py` covers the five finish-reason m
 Code: `models/wrapper.py`, `models/instrumented.py`, `models/concurrency.py`, `models/fallback.py`, `_fallback.py`.
 
 - Forwarding a new `Model` member through the wrappers, and what `FallbackModel` answers, are under "Model classes that pass requests on" in [`models/AGENTS.md`](../pydantic_ai_slim/pydantic_ai/models/AGENTS.md).
-- `FallbackModel` answers identity questions with its first candidate (`canonical_system`, `accepts_stateless_artifacts`, `base_url`) and lets each candidate prepare its own request. It does not implement `count_tokens`, `compact_messages` or the batch methods.
 - A streamed request falls back only until the first event: `FallbackModel` waits for a candidate's first stream event before it hands the stream over (#10386). A response handler in `fallback_on` applies to non-streamed requests only.
 - Tests: `tests/models/test_fallback.py`, `tests/test_capability_model_fallback.py`, `tests/models/test_instrumented.py`, `tests/test_instrumentation_content_redaction.py`.
 
