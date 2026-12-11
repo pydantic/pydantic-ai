@@ -25,7 +25,7 @@ import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, Tool, ToolReturn
 from pydantic_ai._context_size import mark_context_input_tokens
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, ToolSearch
+from pydantic_ai.capabilities import AbstractCapability, ContextState, ToolSearch
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -64,6 +64,7 @@ from pydantic_ai.messages import (
     PartStartEvent,
     RetryFeedbackPart,
     RetryInfo,
+    StatePart,
     StructuredContent,
     SystemPromptPart,
     TextContent,
@@ -6944,3 +6945,55 @@ def test_estimate_drops_loaded_capability_statements_from_before_a_compaction():
     without = estimate_token_count([ModelRequest(parts=[UserPromptPart('')]), compacted, window_opener])
 
     assert with_loaded == without
+
+
+@pytest.mark.parametrize('strategy', ['sliding_window', 'summarizing'])
+async def test_compaction_in_a_hook_restates_the_state_it_dropped(strategy: Literal['sliding_window', 'summarizing']):
+    """A strategy that drops the request holding a key's latest statement sends the model the current value."""
+
+    def cart(qty: int) -> dict[str, Any]:
+        return {'items': [{'name': f'item{i}', 'qty': qty if i == 3 else i, 'note': 'a long note'} for i in range(12)]}
+
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart(content='ok')])
+
+    compactor = (
+        SlidingWindowCompaction(max_messages=4, keep_messages=2)
+        if strategy == 'sliding_window'
+        else SummarizingCompaction(
+            model=FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(content='Summary.')])),
+            max_messages=4,
+            keep_messages=2,
+        )
+    )
+    state: dict[str, Any] = {'cart': cart(1)}
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[ContextState(key='cart', value=lambda ctx: state['cart'], authority='user'), compactor],
+    )
+    history: list[ModelMessage] = []
+    for turn in range(4):
+        if turn == 3:
+            state['cart'] = cart(77)
+        history = (await agent.run(f'Turn {turn}', message_history=history)).all_messages()
+    # The change to 77 is a patch on turn 3's request, which the compaction on the next request drops.
+    assert StatePart.current(history, 'cart').change is not None  # pyright: ignore[reportOptionalMemberAccess]
+
+    result = await agent.run('Turn 4', message_history=history)
+
+    text = ''.join(
+        item.content
+        for message in sent[-1]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+        for item in part.content
+        if isinstance(item, TextContent)
+    )
+    # The last value of item 3 the model reads is the current one.
+    assert re.findall(r'"name":"item3","qty":(\d+),', text)[-1] == '77'
+    latest = StatePart.current(result.all_messages(), 'cart')
+    assert latest is not None and latest.change is None and latest.content == StatePart.current(history, 'cart').content  # pyright: ignore[reportOptionalMemberAccess]

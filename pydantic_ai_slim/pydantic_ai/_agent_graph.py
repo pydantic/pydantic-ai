@@ -150,6 +150,8 @@ from ._state_parts import (
     record_enqueued_state,
     record_state,
     record_state_after_compaction,
+    restate_state_hooks_dropped,
+    state_hooks_dropped,
 )
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .conversation import Conversation
@@ -3380,6 +3382,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     """The state the capabilities stated this request before the hooks ran, and the ids of the capabilities that state any."""
     _step_state_records: frozenset[str] = field(default_factory=frozenset[str], init=False, repr=False)
     """The `record_id`s of the statements recorded on this request before the hooks ran."""
+    _step_state_dropped: dict[StateKey, _messages.StatePart] = field(
+        default_factory=dict[StateKey, _messages.StatePart], init=False, repr=False
+    )
+    """The latest statement of each key whose request the hooks dropped, to state again: see `state_hooks_dropped`."""
     _attempt_start: AttemptStart | None = field(default=None, init=False, repr=False)
     """When the attempt whose stream was handed to the consumer started."""
     _rejection_feedback: tuple[exceptions.ModelRetry, _messages.RetryFeedbackPart] | None = field(
@@ -4482,6 +4488,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         runs per attempt, in `_prepare_attempt`.
         """
         persistent_messages_before_processing = len(ctx.state.message_history)
+        # What the hooks are given, to tell which statements they dropped with the requests holding them.
+        shown, history_before = list(request_context.messages), list(ctx.state.message_history)
         mirrored_messages = HistoryMirroringMessages(
             request_context.messages, MirroredHistory(ctx.state.message_history, ctx.state.appended_messages)
         )
@@ -4509,6 +4517,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # request produced by the before-chain. The lifecycle also continues with this original
         # object, retaining read-only dispatch fields such as `streaming`.
         original_request_context.model = processed_context.model
+        self._step_state_dropped = state_hooks_dropped(shown, history_before, processed_context.messages)
         # A rewrite key's latest statement a hook left out takes the earlier ones it replaced with it, so pruning
         # history can't send the model a value that was withdrawn or replaced since.
         original_request_context.messages = drop_state_a_hook_ended(
@@ -4711,6 +4720,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         recording_targets = _history_recording_targets(ctx, messages)
         # Before the instruction changes, which are recorded from where each target's parts end now.
         record_enqueued_state(messages, recording_targets, self._step_state[0], self._step_state_records)
+        # A key whose latest statement the hooks dropped with its request is stated again, as after a compaction.
+        restate_state_hooks_dropped(messages, recording_targets, self._step_state_dropped)
         instructions_before = {id(target): target.instructions for target in [*recording_targets, self.request]}
         starts = [len(target.parts) for target in recording_targets]
         # Compared by value, as a hook may return the parts it was given in a new list.

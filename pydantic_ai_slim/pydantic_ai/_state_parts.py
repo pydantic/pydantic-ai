@@ -10,7 +10,10 @@ the model:
   once and stored on the record, when that's shorter. A key a capability stopped stating is withdrawn, and every live
   key the model can't see any more, after a compaction, is stated again.
 - [`record_enqueued_state`][pydantic_ai._state_parts.record_enqueued_state] runs after the hooks, for the `StatePart`s
-  enqueued meanwhile, judged against what the request sends. Nothing a hook left out of the request is stated again.
+  enqueued meanwhile, judged against what the request sends. Nothing a hook redacted or removed is stated again.
+- [`restate_state_hooks_dropped`][pydantic_ai._state_parts.restate_state_hooks_dropped] runs after it, for the keys
+  whose latest statement the hooks dropped along with the request holding it, as a sliding window does: each is stated
+  again in full, as after a compaction.
 - [`project_state`][pydantic_ai._state_parts.project_state] renders the statements in the window the model sees: a
   statement's stored change when the statement it was computed against is the one the model has, its full value
   otherwise.
@@ -375,8 +378,8 @@ def record_enqueued_state(
     `recorded` are the `record_id`s of the statements `record_state` recorded before the hooks, which stay as the hooks
     left them. Any other `StatePart` in `targets` was enqueued, by a tool through the queue the hooks drain or by a
     hook, and is judged against `messages`, the request the hooks left, alone: it's dropped when its capability states
-    the key itself, or when the model is sent the same statement already. Nothing the hooks left out of `messages` is
-    stated again, so a hook that redacts or removes a statement has the last word on what the model is sent.
+    the key itself, or when the model is sent the same statement already. Nothing the hooks redacted or removed is
+    stated again, so a hook that does has the last word on what the model is sent.
 
     Run before the instruction changes are recorded on `targets`: it takes the enqueued parts out of them, which would
     move the position those changes are recorded from.
@@ -396,6 +399,86 @@ def record_enqueued_state(
     ]
     for target in targets:
         target.parts = [*target.parts, *changes]
+
+
+def state_hooks_dropped(
+    shown: Sequence[ModelMessage], history: Sequence[ModelMessage], processed: Sequence[ModelMessage]
+) -> dict[StateKey, StatePart]:
+    """The latest statement in `history` of each key the `before_model_request` hooks dropped with its whole request.
+
+    `shown` is the request the hooks were given, `history` the persisted history before them and `processed` the
+    request they left. A key is listed when its latest statement isn't in `processed` because the hooks dropped the
+    request holding it, as a sliding window or a summary does, and they changed none of the key's statements they kept:
+    none was replaced, as a redaction does, or taken out of a request they kept. A hook that redacts or removes a
+    statement keeps the last word on what the model is sent.
+    """
+    latest = StateFold.of(history, window=False).parts
+    if not latest:
+        return {}
+    kept = _statements_by_record(processed)
+    edited = _keys_hooks_edited(shown, processed)
+    return {key: part for key, part in latest.items() if key not in edited and part.record_id not in kept}
+
+
+def _statements_by_record(messages: Sequence[ModelMessage]) -> dict[str, StatePart]:
+    """Every statement in `messages`, by its `record_id`."""
+    return {
+        part.record_id: part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StatePart)
+    }
+
+
+def _keys_hooks_edited(shown: Sequence[ModelMessage], processed: Sequence[ModelMessage]) -> set[StateKey]:
+    """The keys of the statements the hooks added, replaced with a copy, or took out of a request they kept.
+
+    `shown` is the request the hooks were given and `processed` the one they left. A statement they dropped along with
+    every other part of its request isn't an edit: that's a request they dropped.
+    """
+    kept_parts = {id(part) for message in processed if isinstance(message, ModelRequest) for part in message.parts}
+    kept = _statements_by_record(processed)
+    given = _statements_by_record(shown)
+    # A statement the hooks added themselves, such as a redacted stand-in for the value.
+    edited = {state_key(part) for record_id, part in kept.items() if record_id not in given}
+    for message in shown:
+        if isinstance(message, ModelRequest):
+            edited.update(_keys_edited_in(message, kept_parts, kept))
+    return edited
+
+
+def _keys_edited_in(message: ModelRequest, kept_parts: Collection[int], kept: Collection[str]) -> set[StateKey]:
+    """The keys of `message`'s statements the hooks replaced with a copy, or took out of it while keeping the request.
+
+    `kept_parts` are the ids of the parts the hooks kept, and `kept` the `record_id`s of the statements they kept.
+    """
+    request_kept = any(id(part) in kept_parts for part in message.parts if not isinstance(part, StatePart))
+    return {
+        state_key(part)
+        for part in message.parts
+        if isinstance(part, StatePart) and id(part) not in kept_parts and (part.record_id in kept or request_kept)
+    }
+
+
+def restate_state_hooks_dropped(
+    messages: Sequence[ModelMessage], targets: Sequence[ModelRequest], dropped: Mapping[StateKey, StatePart]
+) -> None:
+    """State again, in full, each key in `dropped` whose latest statement the request the hooks left doesn't end with.
+
+    `dropped` comes from `state_hooks_dropped`. Like a compaction, a hook that drops old requests would otherwise leave
+    the model an earlier value, or one withdrawn since, as current. The statement is recorded on `targets`, so history
+    holds what the request sends and the next request finds it in the window.
+    """
+    if not dropped:
+        return
+    visible = StateFold.of(messages, window=True)
+    changes: list[ModelRequestPart] = []
+    for key, last in dropped.items():
+        again = _fresh(last, content=None if last.withdrawn else last.content)
+        if _needs_statement(again, visible.values.statements.get(key), visible.parts.get(key), live=False):
+            changes.append(again)
+    _state.record_on(targets, changes)
 
 
 def record_state_after_compaction(
@@ -562,8 +645,8 @@ def drop_state_a_hook_ended(messages: list[ModelMessage], history: Sequence[Mode
     A `before_model_request` hook that leaves a rewrite key's latest statement out of the request, such as one that
     keeps only the first and the latest requests, would otherwise leave an earlier statement that one replaced as the
     one the model is sent: a value withdrawn since would come back. The key's earlier statements, matched by
-    `record_id`, are left out with it, from copies of the requests holding them; `history` stays as it is. Nothing is
-    added: the hook has the last word on what the model is sent.
+    `record_id`, are left out with it, from copies of the requests holding them; `history` stays as it is. When the hook
+    dropped the latest statement with the request holding it, `restate_state_hooks_dropped` states it again after this.
     """
     stored = _statement_parts(history)
     if not stored:

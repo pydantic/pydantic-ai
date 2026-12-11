@@ -1390,6 +1390,54 @@ async def test_a_rewrite_withdrawal_a_hook_prunes_from_the_request_does_not_revi
     assert [part.text for part in records(third.all_messages())] == ['the old value', None]
 
 
+@pytest.mark.parametrize('on_change', ['append', 'rewrite'])
+async def test_a_latest_statement_a_hook_drops_with_its_request_is_stated_again_in_full(
+    on_change: Literal['append', 'rewrite'],
+):
+    received = Received()
+    deps = Deps(cart())
+    first = await state_agent(received, on_change=on_change).run('One', deps=deps)
+    deps.state = cart(qty=30)
+    second = await state_agent(received, on_change=on_change).run(
+        'Two', deps=deps, message_history=first.all_messages()
+    )
+    stored = second.all_messages()
+
+    third = await state_agent(received, _KeepFirstAndLatestRequests(), on_change=on_change).run(
+        'Three', deps=deps, message_history=stored
+    )
+
+    # The hook dropped the request holding the latest statement, so the model is sent it again, in full, rather than
+    # taking the first request's value as current.
+    current = json.dumps(cart(qty=30), separators=(',', ':'))
+    assert received.texts()[-1] == f'<state key="cart">{current}</state>'
+    # A rewrite key's earlier statement, in the first request, is left off with the latest one the hook dropped.
+    stale = '"name":"item3","qty":1,'
+    assert any(stale in text for text in received.texts()) == (on_change == 'append')
+    # The history records what was sent, so `StatePart.current` reads it, and the next request finds it in the window.
+    messages = third.all_messages()
+    assert messages[: len(stored)] == stored
+    latest = StatePart.current(messages, 'cart')
+    assert latest is not None and latest.change is None and latest.content == records(stored)[-1].content
+    again = await state_agent(received, on_change=on_change).run('Four', deps=deps, message_history=messages)
+    assert len(records(again.all_messages())) == len(records(messages))
+
+
+async def test_a_hook_that_redacts_a_key_it_keeps_has_the_last_word_when_another_drops_its_latest_statement():
+    received = Received()
+    deps = Deps('the secret is 1')
+    first = await state_agent(received, key='doc').run('One', deps=deps)
+    deps.state = 'the secret is 2'
+    second = await state_agent(received, key='doc').run('Two', deps=deps, message_history=first.all_messages())
+
+    await state_agent(received, _RedactInRequest('redact'), _KeepFirstAndLatestRequests(), key='doc').run(
+        'Three', deps=deps, message_history=second.all_messages()
+    )
+
+    # The hooks redacted the statement they kept, so the one they dropped isn't stated again after them.
+    assert b'secret' not in ModelMessagesTypeAdapter.dump_json(received.messages[-1])
+
+
 def _redacted(messages: list[ModelMessage], how: Literal['redact', 'remove']) -> list[ModelMessage]:
     """`messages` with each statement whose text has a secret in it replaced by a redacted one, or removed."""
     redacted: list[ModelMessage] = []
