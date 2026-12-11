@@ -53,15 +53,15 @@ live tool result as failed on the wire; elsewhere the model learns of it from th
   `build_tool_return_part`), so hooks, retries and usage behave identically by construction. Any *policy* the graph
   applies before dispatch (declarative tool kinds: `'unapproved'` → `ApprovalRequired`, `'external'` →
   `CallDeferred`) is enforced inside `ToolManager.handle_call`. Don't reimplement or filter above it. A
-  reimplemented policy layer that drifts is a security bug, not a style problem: the realtime approval bypass was
-  exactly this.
+  reimplemented policy layer that drifts is a correctness and safety bug, not a style problem: it can run a tool
+  without the approval the library enforces.
 - When behavior differs from a standard run (no graph nodes, no `before_model_request`, deferred results resolved
   inline), the difference is deliberate, documented in [docs/realtime/](../../../docs/realtime/), and covered by a
   parity test in `tests/realtime/`.
 - A session uses the agent's current instructions, never `instructions` recorded in seeded history (#10896).
   History processors run over the seed before connecting (#11485).
 - Seeded `message_history` is trusted input. An application that takes it from a client runs `sanitize_messages`
-  first (#9692).
+  first (#9692). History processors that run over the seed are no substitute for that.
 - Durable workflow code refuses a session, because a live connection can't be recorded or replayed (#14526).
 
 ### History
