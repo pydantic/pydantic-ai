@@ -18183,10 +18183,10 @@ def test_effective_root_capability_follows_nested_overrides():
     agent's tree. All in-process: nothing here sends a request.
     """
 
-    class Outer(AbstractCapability[None]):
+    class Outer(AbstractCapability[object]):
         pass
 
-    class Inner(AbstractCapability[None]):
+    class Inner(AbstractCapability[object]):
         pass
 
     agent = Agent('test')
