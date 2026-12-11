@@ -179,9 +179,11 @@ class PtyRun:
     def _output(self) -> None:
         try:
             data = os.read(self.leader, 65536)
-        except BlockingIOError:  # pragma: no cover -- a spurious wakeup.
+        # A spurious wakeup.
+        except BlockingIOError:  # pragma: lax no cover
             return
-        except OSError:  # pragma: lax no cover -- Linux reports the other end's last close as an error.
+        # Linux reports the other end's last close as an error.
+        except OSError:  # pragma: lax no cover
             data = b''
         if not data:
             asyncio.get_running_loop().remove_reader(self.leader)

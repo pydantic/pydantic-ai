@@ -487,6 +487,8 @@ A run ends when the model produces a final result. That result usually comes fro
 
     This means that if the model streams text (with an output type like `str | Foo`, see [Streamed Results](#streamed-results)) or calls deferred tools before output tools when using these methods, that text or those deferred tool calls determine the agent run's final output, while the other [run methods](agent.md#running-agents) would have prioritized the tool output. Regardless of `end_strategy`, these methods commit the first matching output the instant it streams, so they behave like `'early'`: that result is locked in, and the [retry-after-tool-failure](#retrying-after-a-tool-failure) behavior below does not apply.
 
+    A deferred tool call that is the first matching output is the exception when a capability can resolve deferred calls, such as a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler (see [Resolving deferred calls with a handler](deferred-tools.md#resolving-deferred-calls-with-a-handler)). The call doesn't end the run when it streams: these methods hand it to the handlers first, like the other run methods, and end the run on [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] only if no handler resolves it.
+
 | Strategy | Output tools | Function tools — output succeeded | Function tools — every output failed |
 |---|---|---|---|
 | `'graceful'` (default) | Run in emission order; first success is the final result, later output tools skipped | Run, in parallel where possible, in emission order | Run; the run continues |
@@ -498,6 +500,8 @@ A run ends when the model produces a final result. That result usually comes fro
 Choose `'early'` to end the run the instant an output tool succeeds — function tools requested in the same response are then skipped entirely. This is the fastest option when you never need those function tools to run once you have a result.
 
 Choose `'exhaustive'` to run every tool, including additional output tools whose results won't be used. This gives the model full visibility that each tool ran, at the cost of executing output-tool side effects that are ultimately discarded.
+
+A call that is skipped this way gets a return with [`outcome='skipped'`][pydantic_ai.messages.BaseToolReturnPart.outcome], whose content says the tool wasn't executed. The model sees it as an ordinary result, and it isn't an error outcome, so you and [UI adapters](ui/overview.md) can tell skipped calls from executed ones by the field instead of matching the text.
 
 When *every* output tool fails, function tools run and the run continues under all three strategies: there is no result to end on, so the output failures go back to the model as retries and the function tools the model also asked for are run, letting it react to both on the next round.
 
@@ -516,6 +520,26 @@ A [deferred tool](deferred-tools.md) call in a response that ends on a final res
 ##### Retrying after a tool failure
 
 Under the `'graceful'` and `'exhaustive'` [end strategies](#parallel-output-tool-calls), function tools requested alongside an output tool still run. If one of them raises [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] (or its arguments fail validation) in the same response as a successful output tool, the output result is **not** used as the final result. Instead, the retry is sent back to the model so it can correct the problem, since the output may have been based on the failed tool call. This does not apply under `'early'`, where function tools don't run once an output succeeds, nor when [streaming](#parallel-output-tool-calls), where the first matching output is committed immediately.
+
+##### Output while work or messages are pending {#output-while-work-is-pending}
+
+An output tool call doesn't end the run while the run is still waiting for something:
+
+- [`'drain'` work](capabilities/custom.md#in-flight-work) is running, such as a background tool or a delegated sub-agent task;
+- or content [enqueued](message-history.md#injecting-messages-mid-run) for the model hasn't reached it yet.
+
+The output was produced without that work's result or that content, so, like an output beside a retried tool above, it isn't used.
+
+- This applies under every end strategy. Under `'graceful'` and `'exhaustive'`, work that a function tool in the same response starts counts. Under `'early'` those tools run only if the output is refused or fails, so an output that's refused for work or content from earlier steps lets them run, and what they start or queue counts toward the next one.
+- The model gets a retry for the call, with [`cause='unavailable_tool'`][pydantic_ai.messages.ToolRetryCause], saying what's pending. It doesn't use up the output tool's retries. Calls in the same response that need approval or are deferred stay pending, as they would without the output.
+- When the work or content was already pending as the output tool's turn came, the call is refused before your output function or [output validators](#output-validator-functions) run. When a function tool in the same response started the work after the output tool ran, as can happen under `'exhaustive'`, the output function has already run and its result is discarded, so give output functions with side effects a way to run twice safely.
+- An output a function tool [submits](#submit-output) while work or content is pending is refused too, before it's processed: `submit_output()` returns as usual, and the tool's return stays in the history with its content replaced by the refusal.
+- Queued content goes into the next model request, whatever its priority.
+- With only work pending, the refusal goes back at once, so the model can do something else meanwhile. If it gives an output again while work it was refused for is still running, the next request waits until work queues a result or finishes, and goes out with what was queued, so the model doesn't spend more turns on the same refusal.
+
+A plain text output already works this way: a model that ends its turn with text while `'drain'` work runs gets another turn once the work's result is queued. [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] checks before it commits a streamed output tool call, so it refuses one for work or content pending when the call streams in. Work a function tool in the same response starts later doesn't stop the commit: that output ends the run.
+
+To let an output win over a piece of work, start that work with `on_end='cancel'` (cancelled when the run ends), or register it with `on_end='detach'` (left running).
 
 ##### Controlling output tool parallelism
 
@@ -661,9 +685,9 @@ print(result.output)
 #> replace
 ```
 
-The descriptions are what make this worth a helper: each option carries its meaning into the schema the model receives, and the output is one of the keys, validated, and typed `str`. Passing a sequence of keys instead of a mapping describes nothing and asks the same question with a plain `enum`.
+The descriptions are what make this worth a helper: each option carries its meaning into the schema the model receives, and the output is one of the keys, validated, and typed `str`. Passing a sequence of keys instead of a mapping describes nothing and asks the same question with a plain `enum`. The keys can also be whole numbers, all of them rather than some, and then the output is the number, typed `int`.
 
-Like [`StructuredDict()`](#structured-dict), `Choices()` returns a type, so the same value works as an `output_type`, as a field of a Pydantic model, and as a [tool](tools.md) parameter. A type checker won't accept a type built at runtime in an annotation, though, so as a field or a parameter, put either one in `Annotated` on the type of the value it gives back: `Annotated[str, Intent]` for choices that don't [stand for something else](#choices-that-stand-for-something-else), and `Annotated[dict[str, Any], Person]` for a `StructuredDict()`. Pydantic reads the schema and validation from the metadata, and the type checker sees a plain `str` or `dict`:
+Like [`StructuredDict()`](#structured-dict), `Choices()` returns a type, so the same value works as an `output_type`, as a field of a Pydantic model, and as a [tool](tools.md) parameter. A type checker won't accept a type built at runtime in an annotation, though, so as a field or a parameter, put either one in `Annotated` on the type of the value it gives back: `Annotated[str, Intent]` for choices that don't [stand for something else](#choices-that-stand-for-something-else) (with `int` in place of `str` when the keys are whole numbers), and `Annotated[dict[str, Any], Person]` for a `StructuredDict()`. Pydantic reads the schema and validation from the metadata, and the type checker sees a plain `str` or `dict`:
 
 ```python {title="choices_annotated.py"}
 from typing import Annotated

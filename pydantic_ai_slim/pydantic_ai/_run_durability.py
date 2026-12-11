@@ -1,0 +1,87 @@
+from __future__ import annotations as _annotations
+
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
+
+__all__ = ('RunDurability',)
+
+
+class RunDurability:
+    """How the durable engine running this code runs it, through [`RunContext.durability`][pydantic_ai.tools.RunContext.durability].
+
+    For capabilities that adapt to durable execution without knowing which engine runs them: each property answers a
+    question about the code being run, not about the engine's name. Outside a durable workflow or flow, and inside the
+    Temporal activities and DBOS steps where tools and model requests run, `active` is `False` and every property has
+    its neutral value, as for a run that isn't durable. A Prefect task inherits its flow's context, so `active` is
+    `True` inside one too, as is [`RunContext.in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context].
+
+    The engine is the run's durability capability, found in the agent's capabilities or those passed to
+    `run(capabilities=...)`. Unlike [`RunContext.in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context],
+    which only considers the agent's own, `active` also counts one passed for the run.
+
+    The framework builds it for each run: read it from `ctx.durability` rather than constructing one.
+    """
+
+    __slots__ = ('_capability',)
+
+    def __init__(self, capability: BaseDurabilityCapability[Any] | None, /) -> None:
+        self._capability = capability
+
+    @property
+    def _spec(self) -> DurabilityEngineSpec | None:
+        """The engine's spec when this code runs in its durable workflow or flow, else `None`."""
+        capability = self._capability
+        return capability.engine_spec if capability is not None and capability.in_durable_context else None
+
+    @property
+    def active(self) -> bool:
+        """Whether this code runs inside a durable workflow or flow, where it must be deterministic.
+
+        On an engine that runs that code once, like Prefect, it's still `True`: see `replays_code`.
+        """
+        return self._spec is not None
+
+    @property
+    def replays_code(self) -> bool:
+        """Whether the engine runs this code again on recovery, so anything that depends on elapsed time could diverge."""
+        return (spec := self._spec) is not None and spec.replays_orchestrator_code
+
+    @property
+    def thread_wakeable_loop(self) -> bool:
+        """Whether another thread can wake this code's event loop, as with `asyncio.run_coroutine_threadsafe`.
+
+        `False` where the engine drives the loop itself, like a Temporal workflow's: code there must not wait on work
+        that completes from another thread.
+        """
+        return (spec := self._spec) is None or spec.thread_wakeable_loop
+
+    @property
+    def suspends_by_ending_run(self) -> bool:
+        """Whether the engine suspends a run by ending it, which cancels any task the run still has running."""
+        return (spec := self._spec) is not None and bool(spec.control_flow_error_types)
+
+    @property
+    def runs_function_tools_inline(self) -> bool:
+        """Whether the engine runs function tools in this code rather than in durable units of their own.
+
+        Durable work such a tool does then shares this code's recorded sequence, so tools doing it must not run
+        concurrently.
+        """
+        return (spec := self._spec) is not None and 'function' not in spec.wrapped_toolset_kinds
+
+    @property
+    def nondeterminism_error_types(self) -> tuple[type[BaseException], ...]:
+        """The errors the engine raises when this code diverges from what it recorded, to let through untouched."""
+        return spec.nondeterminism_error_types if (spec := self._spec) is not None else ()
+
+    @property
+    def name(self) -> str | None:
+        """The engine's name, like `'Temporal'`, for messages only: branch on the other properties instead."""
+        return spec.engine_name if (spec := self._spec) is not None else None
+
+    @property
+    def container_noun(self) -> str | None:
+        """What the engine calls the code it records, like `'workflow'` or `'flow'`, for messages only."""
+        return spec.durable_container_noun if (spec := self._spec) is not None else None

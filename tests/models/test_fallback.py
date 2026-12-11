@@ -1181,6 +1181,40 @@ async def test_all_failed_streaming() -> None:
     assert exceptions[0].body == {'error': 'test error'}
 
 
+@pytest.mark.parametrize('method', ['stream_response', 'stream_output', 'stream_text'])
+async def test_fallback_exception_group_survives_debounce(
+    method: Literal['stream_response', 'stream_output', 'stream_text'],
+) -> None:
+    def failing(name: str) -> FunctionModel:
+        async def stream(_messages: list[ModelMessage], _agent_info: AgentInfo) -> AsyncIterator[str]:
+            raise ModelAPIError(name, 'Connection was closed')
+            yield ''  # pragma: no cover
+
+        return FunctionModel(stream_function=stream, model_name=name)
+
+    agent = Agent(FallbackModel(failing('first'), failing('second')))
+
+    # `run_stream()` would raise on entry, before the debounced iterator exists; `node.stream()` doesn't.
+    async with agent.iter('hello') as agent_run:
+        node = agent_run.next_node
+        assert Agent.is_user_prompt_node(node)
+        node = await agent_run.next(node)
+        assert Agent.is_model_request_node(node)
+        with pytest.raises(FallbackExceptionGroup) as exc_info:
+            async with node.stream(agent_run.ctx) as stream:
+                iterators: dict[str, Callable[..., AsyncIterator[object]]] = {
+                    'stream_response': stream.stream_response,
+                    'stream_output': stream.stream_output,
+                    'stream_text': stream.stream_text,
+                }
+                await anext(iterators[method](debounce_by=0.1))
+
+    group = exc_info.value
+    assert [attempt.model_name for attempt in group.attempts] == ['first', 'second']
+    assert all(attempt.outcome == 'error' for attempt in group.attempts)
+    assert [type(error) for error in group.exceptions] == [ModelAPIError, ModelAPIError]
+
+
 async def failure_before_first_event_stream(
     _model_messages: list[ModelMessage], _agent_info: AgentInfo
 ) -> AsyncIterator[str | DeltaToolCalls]:

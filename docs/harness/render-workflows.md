@@ -483,6 +483,9 @@ arguments](../durable_execution/overview.md#secrets-in-tool-arguments).
 - **Streaming and cancellation:** Model responses and events are buffered until the chained task run finishes;
   provider tokens do not stream live to the caller. Pydantic AI cancellation tokens are unsupported inside a
   workflow, so use Render's native task cancellation. Cancellation does not undo external tool side effects.
+- **Execution attempts:** The Render SDK doesn't tell a running task which attempt it is, so the
+  [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on the
+  [`origin`](../agent.md#replaced-responses) of a retried model request's events stays `1`.
 - **Waits between checks:** Render Workflows has no durable timer, so the waits between checks of a background
   response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are plain sleeps in the entry task: it has to stay up for as
   long as the batch takes, within its timeout, and a retried entry task submits a waiting request again in a new
@@ -494,10 +497,12 @@ If a tool needs `ctx.model`, supply a model instance as the agent's default or r
 `models={...}`. A chained task run resolves that instance in its own process, and calls through `ctx.model` run
 inside that task. A model specified only by a string has no registered instance available through `ctx.model`.
 
-## Execution and tracing
+## Starting runs
 
 Render's synchronous and asynchronous clients create root-level task runs through its API. To start a run of the entry task on a
 schedule, use a Render cron job.
+
+## Telemetry
 
 The capability emits no additional OpenTelemetry spans. Pydantic AI traces model and tool operations, while
 Render records task runs, retries, logs, and metrics. Configure Pydantic AI instrumentation when each worker
