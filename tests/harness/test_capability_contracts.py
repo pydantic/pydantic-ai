@@ -1074,6 +1074,12 @@ async def test_a_stream_that_is_undeclared_or_above_its_authority_breaks_c7(
 
 
 def test_only_instructions_a_capability_or_toolset_wrote_are_its_instructions_stream() -> None:
+    """The application's own instructions are not a capability's `instructions` stream.
+
+    A unit test because no capability case runs with agent-level instructions, so this is the one place an
+    `AgentInstructionSource` part reaches `_read_request`; the run-based C7 test covers the capability and toolset sides.
+    """
+
     def sent_with(source: AgentInstructionSource | CapabilityInstructionSource | ToolsetInstructionSource) -> _Sent:
         parameters = ModelRequestParameters(instruction_parts=[InstructionPart('Be brief.', id=InstructionId(source))])
         sent = _Sent(set(), set())
