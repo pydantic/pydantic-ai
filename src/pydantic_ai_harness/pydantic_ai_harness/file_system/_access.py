@@ -33,10 +33,12 @@ def first_matching_pattern(path: str, patterns: Sequence[str]) -> str | None:
     case-sensitive match would let a differently cased spelling past. On a case-sensitive
     filesystem this only protects more. It is exact for literal text; a `?` or `[...]` can still miss a
     name whose case folding changes its length, such as `SS` for `ß` on APFS.
+
+    A trailing `/` marks a directory pattern: `.git/` protects `.git` and everything below it, as `.git` does.
     """
     parts = path.split('/')
     paths = ['/'.join(parts[:end]) for end in range(1, len(parts) + 1)]
-    return next((p for p in patterns if any(matches(c, p, ignore_case=True) for c in paths)), None)
+    return next((p for p in patterns if any(matches(c, p.rstrip('/'), ignore_case=True) for c in paths)), None)
 
 
 @dataclass(frozen=True)

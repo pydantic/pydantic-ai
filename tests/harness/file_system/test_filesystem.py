@@ -726,6 +726,17 @@ class TestAccessPatterns:
         with pytest.raises(ModelRetry, match=r"'private/ß\.txt' is protected \(matches 'private/\?\.txt'\)"):
             await single.write_file('private/ß.txt', 'X=1\n', workspace=ws)
 
+    async def test_trailing_slash_pattern_covers_the_directory_and_its_contents(self, tmp_path: Path) -> None:
+        toolset = FileSystem[None](read_only_patterns=['.git/', '.env']).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        (tmp_path / '.github').mkdir()
+        ws = LocalWorkspaceBackend(tmp_path)
+        with pytest.raises(ModelRetry, match=r"'\.git/config' is protected \(matches '\.git/'\)"):
+            await toolset.write_file('.git/config', '[core]\n', workspace=ws)
+        with pytest.raises(ModelRetry, match=r"'\.git' is protected \(matches '\.git/'\)"):
+            await toolset.write_file('.git', 'x\n', workspace=ws)
+        assert 'Wrote' in await toolset.write_file('.github/CODEOWNERS', '* @me\n', workspace=ws)
+
     async def test_default_read_only_patterns_protect_a_git_file(self, tmp_path: Path) -> None:
         # In a git worktree or submodule `.git` is a file naming the git directory; rewriting it
         # would point git at a config the agent wrote.
