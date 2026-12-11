@@ -927,11 +927,15 @@ Available sub-agents:
         ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), workspace=workspace)
         run_guidance = await guidance.for_run(ctx)
         assert calls == []
-        instructions = run_guidance.get_instructions()
-        assert isinstance(instructions, Sequence) and not isinstance(instructions, str) and instructions
-        text = instructions[0]
-        assert isinstance(text, str)
-        assert "if any, that it loads as instructions are already in your context; don't search for them." in text
+        # A sequence pattern, unlike `isinstance(..., Sequence)`, doesn't widen the instruction types to an unknown
+        # `Sequence` subclass, so `text` is a `str`.
+        match run_guidance.get_instructions():
+            case [str() as text, *_]:
+                assert (
+                    "if any, that it loads as instructions are already in your context; don't search for them." in text
+                )
+            case instructions:  # pragma: no cover
+                raise AssertionError(f'expected the guidance sentence first, got {instructions!r}')
 
     async def test_a_workspace_without_a_path_authority_zone_below_operator_keeps_the_plain_sentence(
         self, tmp_path: Path
