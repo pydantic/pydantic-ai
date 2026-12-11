@@ -210,13 +210,31 @@ def incomplete_tool_call_message(max_tokens: int | None) -> str:
 
 _OBJECT_ERROR_TYPES = frozenset({'dict_type', 'model_type', 'model_attributes_type', 'dataclass_type'})
 
+_UNPARSED = object()
+"""Marks an input `_with_json_string_hints` hasn't parsed yet; a failed parse is recorded as `None`."""
+
+
+def _parse_once(value: str, parsed_inputs: dict[int, object]) -> object:
+    """*value* parsed as JSON, or `None` if it isn't JSON, parsing each input object once across calls."""
+    if (parsed := parsed_inputs.get(id(value), _UNPARSED)) is _UNPARSED:
+        try:
+            parsed = json.loads(value)
+        except (ValueError, RecursionError):
+            parsed = None
+        parsed_inputs[id(value)] = parsed
+    return parsed
+
 
 def _with_json_string_hints(errors: list[ErrorDetails]) -> list[ErrorDetails]:
     """Add a hint to each error where the model sent a JSON string for an object or array field.
 
     Pydantic's "Input should be a valid dictionary" doesn't tell a model that the string it sent
     holds the right JSON, so it often resends the same call. The hint rides in that error's `msg`.
+
+    A union reports an error for each branch the value failed, all with the same input, so each input is parsed
+    once and the result reused.
     """
+    parsed_inputs: dict[int, object] = {}
     for detail in errors:
         value = detail.get('input')
         if not isinstance(value, str):
@@ -227,11 +245,7 @@ def _with_json_string_hints(errors: list[ErrorDetails]) -> list[ErrorDetails]:
             noun, expected = 'array', list
         else:
             continue
-        try:
-            parsed = json.loads(value)
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(parsed, expected):
+        if isinstance(_parse_once(value, parsed_inputs), expected):
             subject = f'`{".".join(map(str, detail["loc"]))}`' if detail['loc'] else 'The value'
             detail['msg'] += (
                 f'. {subject} must be an {noun}; you sent a string containing JSON.'

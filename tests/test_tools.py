@@ -7231,6 +7231,47 @@ async def test_json_string_for_object_or_array_gets_a_retry_hint(
         assert detail['loc'] == [field]
 
 
+async def test_json_string_in_a_union_is_parsed_once_however_many_branches_fail(monkeypatch: pytest.MonkeyPatch):
+    """A union reports one error per failed branch, all with the same string input, which is parsed only once.
+
+    Parsing it per branch would multiply a large string's cost by the union's size. A `FunctionModel` sends the
+    string, which a recorded model turn can't be steered into.
+    """
+    real_loads = json.loads
+    parsed: list[str] = []
+
+    def loads(s: Any, **kwargs: Any) -> Any:
+        parsed.append(s)
+        return real_loads(s, **kwargs)
+
+    monkeypatch.setattr(json, 'loads', loads)
+    sent = '{"name": "x"}'
+    state = {'calls': 0}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        state['calls'] += 1
+        if state['calls'] == 1:
+            return ModelResponse(parts=[ToolCallPart('save', {'value': sent})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool_plain
+    def save(value: _JsonStringGroup | _JsonStringRecord | dict[str, int] | list[int]) -> str:
+        return 'ok'  # pragma: no cover
+
+    result = await agent.run('go')
+
+    (retry,) = [
+        part
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.outcome == 'retried'
+    ]
+    details = TypeAdapter(list[dict[str, Any]]).validate_python(retry.content)
+    assert len(details) >= 4
+    assert parsed.count(sent) == 1
+
+
 async def test_json_string_for_the_whole_arguments_gets_a_retry_hint():
     """Arguments sent as a JSON string that itself holds the arguments object fail at the root, with an empty `loc`.
 
