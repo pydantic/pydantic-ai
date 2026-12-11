@@ -48,7 +48,7 @@ def build_annotation_parts(
 
     While a run is working, build them with `mid_turn=True` and pass them to
     [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue]. Otherwise put them in the next turn's first
-    `ModelRequest`, before the user's prompt.
+    `ModelRequest`, after the user's prompt, which is where `Annotations` puts them.
 
     Args:
         annotations: The annotations to deliver.

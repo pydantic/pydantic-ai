@@ -37,7 +37,7 @@ parts = build_annotation_parts(
     ],
     history=history,
 )
-result = agent.run_sync(message_history=[*history, ModelRequest(parts=[*parts, UserPromptPart('Go ahead.')])])
+result = agent.run_sync(message_history=[*history, ModelRequest(parts=[UserPromptPart('Go ahead.'), *parts])])
 ```
 
 ## Delivery

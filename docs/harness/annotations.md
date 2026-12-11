@@ -34,7 +34,7 @@ parts = build_annotation_parts(
     ],
     history=history,
 )
-result = agent.run_sync(message_history=[*history, ModelRequest(parts=[*parts, UserPromptPart('Go ahead.')])])
+result = agent.run_sync(message_history=[*history, ModelRequest(parts=[UserPromptPart('Go ahead.'), *parts])])
 ```
 
 ## Delivery
@@ -85,3 +85,5 @@ See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_
 ::: pydantic_ai_harness.annotations.Annotation
 
 ::: pydantic_ai_harness.annotations.QuotePart
+
+::: pydantic_ai_harness.annotations.QuoteTarget

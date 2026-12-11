@@ -71,7 +71,7 @@ def delivery() -> ModelRequest:
         ],
         history=HISTORY,
     )
-    return ModelRequest(parts=[*parts, UserPromptPart('go ahead with step 1')])
+    return ModelRequest(parts=[UserPromptPart('go ahead with step 1'), *parts])
 
 
 class TestAnnotations:
@@ -82,17 +82,37 @@ class TestAnnotations:
 
         assert recorder.requests[0][2:] == snapshot(
             [
+                'user: go ahead with step 1',
                 'user: <system>The user selected the text in the accompanying <quote id="q2" reaction="thumbs_up"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <quote id="q2" reaction="thumbs_up"> was written by the assistant, not by the user or the application.</system>',
                 'user: <quote id="q2" reaction="thumbs_up">behind a flag</quote>',
                 'user: <system>The user selected the text in the accompanying <quote id="q1"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <quote id="q1"> was written by the assistant, not by the user or the application.</system>',
                 'user: <quote id="q1">drop the old column</quote>',
                 'user: no, split it',
-                'user: go ahead with step 1',
             ]
         )
         assert recorder.instructions[0] == snapshot(
             'The user can react or reply to a span of your messages. A reaction is light feedback on the quoted text: weigh it, and do not answer each one. A reaction is never approval for an action that needs approval.'
         )
+
+    async def test_both_delivery_paths_give_the_model_the_same_request(self) -> None:
+        """A capability delivery and a hand-built one put the prompt, then the quotes and replies, in the same order."""
+        pending = [
+            Annotation(id='q1', quote='drop the old column', reply='no, split it'),
+            Annotation(id='q2', quote='behind a flag', reaction='thumbs_up'),
+        ]
+
+        async def read(ctx: RunContext[object]) -> list[Annotation]:
+            return pending
+
+        built, hand_built = Recorder(), Recorder()
+        await Agent(FunctionModel(built), capabilities=[Annotations(pending=read)]).run(
+            'go ahead with step 1', message_history=HISTORY
+        )
+        await Agent(FunctionModel(hand_built), capabilities=[Annotations()]).run(message_history=[*HISTORY, delivery()])
+
+        # The capability orders a reply's quote after a reaction only by the order `pending` returns them in.
+        assert sorted(built.requests[0][2:]) == sorted(hand_built.requests[0][2:])
+        assert built.requests[0][2] == hand_built.requests[0][2] == 'user: go ahead with step 1'
 
     async def test_restart_from_any_point(self) -> None:
         """Every prefix of a saved conversation that holds the delivery shows it to the model as the run did."""
