@@ -69,6 +69,7 @@ from .._capability_parts import (
     render_capability_parts,
     with_tool_result_attachments,
 )
+from .._deferred_capabilities import unloaded_reveals
 from .._file_input import (
     KNOWN_DOCUMENT_MEDIA_TYPES,
     FileInputKind,
@@ -202,6 +203,7 @@ from ..messages import (
     _tool_results_first_sort_key,  # pyright: ignore[reportPrivateUsage]
     _ToolContentPart,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
+    post_compaction_window,
 )
 from ..native_tools import SUPPORTED_NATIVE_TOOLS, AbstractNativeTool, ComputerTool
 from ..native_tools._tool_search import TOOL_SEARCH_FUNCTION_TOOL_NAME, ToolSearchTool
@@ -6063,7 +6065,8 @@ def _project_lowered_statement(
 def _drop_capability_load_deltas(messages: list[ModelMessage]) -> list[ModelMessage]:
     """`messages` without their `CapabilityLoadDeltaPart`s, or `messages` itself when there are none.
 
-    A request left with no parts is kept, as it is when every other part of it is dropped.
+    The reveals an unload among them ended go too: the capability's tools are no longer available, and a later load
+    reveals them afresh. A request left with no parts is kept, as it is when every other part of it is dropped.
     """
     if not any(
         isinstance(part, CapabilityLoadDeltaPart)
@@ -6072,8 +6075,16 @@ def _drop_capability_load_deltas(messages: list[ModelMessage]) -> list[ModelMess
         for part in message.parts
     ):
         return messages
+    ended = unloaded_reveals(post_compaction_window(messages))
     return [
-        replace(message, parts=[part for part in message.parts if not isinstance(part, CapabilityLoadDeltaPart)])
+        replace(
+            message,
+            parts=[
+                part
+                for part in message.parts
+                if not isinstance(part, CapabilityLoadDeltaPart) and id(part) not in ended
+            ],
+        )
         if isinstance(message, ModelRequest)
         else message
         for message in messages
