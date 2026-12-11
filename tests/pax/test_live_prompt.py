@@ -471,6 +471,52 @@ async def test_draft_rows_follow_a_prompt_marker() -> None:
         assert plain == ['❯ line 12', *(f'  line {index}' for index in range(13, 19)), '  line 19 ']
 
 
+async def test_shell_draft_shows_bang_prompt_marker() -> None:
+    async with editor() as (live, _, _):
+        accent = theme.sgr(theme.ACCENT)
+        cases = [
+            ('', '❯'),
+            ('hello', '❯'),
+            ('/help', '❯'),
+            ('!', '❯'),
+            ('!!', '❯'),
+            ('!ls', '!'),
+            ('!!ls', '!'),
+            ('! ls', '!'),
+            ('  !ls', '!'),
+        ]
+        for text, marker in cases:
+            live.buffer.replace(text)
+            row = live.frame()[1]
+            assert row.startswith(f'{accent}{marker}\x1b[0m '), f'draft {text!r}: got {row!r}'
+            assert Text.from_ansi(row).plain == f'{marker} {text} '
+
+        # Typing a shell command and deleting back flips the marker both ways with no sticky state.
+        live.buffer.replace('')
+        for key, marker in [
+            ('!', '❯'),
+            ('l', '!'),
+            ('s', '!'),
+            ('backspace', '!'),
+            ('backspace', '❯'),
+            ('backspace', '❯'),
+        ]:
+            live.feed(key)
+            assert live.frame()[1].startswith(f'{accent}{marker}\x1b[0m ')
+
+        # Multi-line and wrapped shell drafts keep the two-space continuation indent.
+        live.buffer.replace('!' + 'a' * 78 + '\nxy')
+        draft = live.frame()[1:-2]
+        assert draft[0].startswith(f'{accent}!\x1b[0m ')
+        assert [Text.from_ansi(row).plain for row in draft] == ['! !' + 'a' * 77, '  a', '  xy ']
+
+        # Narrow terminals keep the markerless single-row fallback.
+        live.console.size = (5, 24)
+        narrow = live.frame()
+        assert len(narrow) == 1
+        assert not Text.from_ansi(narrow[0]).plain.startswith('! ')
+
+
 async def test_completion_acceptance_and_cycling() -> None:
     ready = anyio.Event()
 
