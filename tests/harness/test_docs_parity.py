@@ -417,10 +417,19 @@ _MERMAID_FENCE = re.compile(r'^```mermaid\n(.*?)^```', flags=re.DOTALL | re.MULT
 def test_doc_page_diagrams_match_readme(page: Path) -> None:
     module, _ = _CAPABILITY_PAGE_META[page.name]
     readme = _PACKAGE / module / 'README.md'
-    # A README shared by several pages (`logfire`) carries every one of their diagrams.
-    pages = [p for p in _CAPABILITY_DOC_PAGES if _CAPABILITY_PAGE_META[p.name][0] == module]
-    expected = sorted(diagram for p in pages for diagram in _MERMAID_FENCE.findall(p.read_text(encoding='utf-8')))
-    assert sorted(_MERMAID_FENCE.findall(readme.read_text(encoding='utf-8'))) == expected, (
+    readme_diagrams = _MERMAID_FENCE.findall(readme.read_text(encoding='utf-8'))
+    own = _MERMAID_FENCE.findall(page.read_text(encoding='utf-8'))
+    # A README shared by several pages (`logfire`) carries every one of their diagrams. Each page
+    # still carries its own and none of a sibling's, so one page can't hold the diagrams of both.
+    siblings = [
+        diagram
+        for p in _CAPABILITY_DOC_PAGES
+        if p != page and _CAPABILITY_PAGE_META[p.name][0] == module
+        for diagram in _MERMAID_FENCE.findall(p.read_text(encoding='utf-8'))
+    ]
+    assert own or not readme_diagrams, f'{page.name} carries none of the Mermaid diagrams in its README.'
+    assert not set(own) & set(siblings), f'{page.name} carries a Mermaid diagram of another page of `{module}`.'
+    assert sorted(readme_diagrams) == sorted(own + siblings), (
         f'{page.name} and {readme.relative_to(_ROOT)} must carry the same Mermaid diagrams.'
     )
 
