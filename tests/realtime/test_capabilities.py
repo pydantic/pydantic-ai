@@ -1115,7 +1115,8 @@ class _Uncopyable:
     """A tool return value that can't be copied and has no `__eq__`, like one holding a client or a lock."""
 
     def __deepcopy__(self, memo: dict[int, object]) -> _Uncopyable:
-        raise TypeError('cannot copy')  # pragma: no cover — the session never copies what a tool returned
+        # The session never copies what a tool returned.
+        raise TypeError('cannot copy')  # pragma: no cover
 
 
 async def test_process_history_hands_out_tool_return_values_uncopied() -> None:
