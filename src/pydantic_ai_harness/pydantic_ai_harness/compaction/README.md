@@ -65,6 +65,16 @@ flowchart TB
 discarding earlier request-only edits even when it has nothing to shorten. List request-only
 injectors such as `Memory` after it so they apply to the clamped request.
 
+## Searching compacted history
+
+Compaction replaces older turns with a summary, so a summary of a long session keeps the gist but not
+the wording. To keep the original turns findable, add
+[`ConversationSearch`](../conversation_search/) alongside the compaction capability: it indexes
+persisted steps and returns the matching turns with their context. Over a plain `HistorySource` it
+scores only the newest `max_scanned_messages` in-scope messages and warns when it cuts the corpus, so
+pass a `SearchableHistorySource` such as `SqliteIndexedHistorySource` when the whole history must stay
+searchable.
+
 ## Triggers
 
 The strategies decide how to compact, not when. Pydantic AI [compacts when something on the run

@@ -548,7 +548,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         if not self._scan_limit_warned:
             self._scan_limit_warned = True
             warnings.warn(
-                f'ConversationSearchToolset scored the newest {scanned_messages} of '
+                f'`ConversationSearch` scored the newest {scanned_messages} of '
                 f'{total_messages} in-scope messages because max_scanned_messages='
                 f'{self._max_scanned_messages}; older messages were not searched. Raise '
                 'max_scanned_messages or pass a SqliteIndexedHistorySource to search the whole history.',

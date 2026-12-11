@@ -62,6 +62,10 @@ A long run accumulates tool outputs, file reads, and reasoning until the history
 
 `ClampOversizedMessages` updates the persisted run history and replaces the current request view, discarding earlier request-only edits even when it has nothing to shorten. List request-only injectors such as `Memory` after it so they apply to the clamped request.
 
+## Searching compacted history
+
+Compaction replaces older turns with a summary, so a summary of a long session keeps the gist but not the wording. To keep the original turns findable, add [`ConversationSearch`](conversation-search.md) alongside the compaction capability: it indexes persisted steps and returns the matching turns with their context. Over a plain `HistorySource` it scores only the newest `max_scanned_messages` in-scope messages and warns when it cuts the corpus, so pass a `SearchableHistorySource` such as `SqliteIndexedHistorySource` when the whole history must stay searchable.
+
 ## Triggers
 
 The strategies decide how to compact, not when. Pydantic AI [compacts when something on the run asks](../capabilities/compaction.md#requesting-compaction), and then calls the agent's compaction capabilities' [`compact_history`](../capabilities/compaction.md#the-compaction-hook) hooks in capability order until one compacts; a strategy with nothing to compact leaves the request to the next. Compaction is requested, with a reason the strategy sees:
@@ -1026,7 +1030,3 @@ The recommended default is `TieredCompaction`; the other strategies below work s
 ::: pydantic_ai_harness.compaction.reinject_pinned
 
 ::: pydantic_ai_harness.compaction.TranscriptHandleProvider
-
-## Searching compacted history
-
-Compaction replaces older turns with a summary, so a summary of a long session keeps the gist but not the wording. To keep the original turns findable, add [`ConversationSearch`](conversation-search.md) alongside the compaction capability: it indexes persisted steps and returns the matching turns with their context. Over a plain `HistorySource` it scores only the newest `max_scanned_messages` in-scope messages and warns when it cuts the corpus, so pass a `SearchableHistorySource` such as `SqliteIndexedHistorySource` when the whole history must stay searchable.
