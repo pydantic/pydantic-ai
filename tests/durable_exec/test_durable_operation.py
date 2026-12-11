@@ -3393,7 +3393,7 @@ async def test_durable_mcp_toolset_tools_check_their_arguments_when_validating()
         get_tools_operation=AsyncMock(return_value={'set_count': tool_def}),
         get_instructions_operation=None,
         call_tool_operation=AsyncMock(),
-        resolve_tool_config=lambda tool, name: None,
+        resolve_tool_config=lambda tool, name: False,
         lifecycle='enter-never',
     )
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
