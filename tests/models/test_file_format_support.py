@@ -315,9 +315,6 @@ async def test_probe(
     assert outcomes == load_support()[key]
 
 
-_PPTX_NOT_JUDGED = {'document.pptx'}
-"""`DocumentMediaType` doesn't list PPTX, so the profile can't judge it, though these adapters refuse it."""
-
 KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {
     # The Gemini API reads TIFF now; it rejected it when the profile was written (2026-11-04).
     'google_gemini3': {'image.tiff'},
@@ -335,10 +332,6 @@ KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {
     },
     # OpenAI Chat Completions rejects Office documents.
     'openai_chat': {'document.docx', 'document.xlsx', 'document.pptx'},
-    'anthropic': _PPTX_NOT_JUDGED,
-    'bedrock_claude': _PPTX_NOT_JUDGED,
-    'bedrock_nova': _PPTX_NOT_JUDGED,
-    'mistral': _PPTX_NOT_JUDGED,
 }
 """Files the probe and the model's profile disagree on today, each to be fixed in the profile and removed from here.
 

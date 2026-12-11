@@ -1,0 +1,5 @@
+{
+  "against": "v2.78.0",
+  "reason": "`DocumentMediaType` gains PowerPoint (`application/vnd.openxmlformats-officedocument.presentationml.presentation`); adding a member widens what callers can pass, and only code that matches every member exhaustively sees a new case.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15390"
+}
