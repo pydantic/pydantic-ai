@@ -82,4 +82,4 @@ def error_message(error: BaseException) -> str:
             )
     if isinstance(error, ModelConnectionError) and not isinstance(error, ModelHTTPError):
         return _connection_message(error=error, chain=chain)
-    return str(error)
+    return _scrub_header_value(str(error))

@@ -296,3 +296,10 @@ def test_connection_error_redacts_header_value_before_shortening() -> None:
     rendered = error_message(error)
     assert rendered == "Connection error. (model gpt-x, connect: Illegal header value '[redacted]')"
     assert 'SI_SECRET_TOKEN' not in rendered
+
+
+def test_raw_transport_error_redacts_header_value() -> None:
+    error = httpx2.LocalProtocolError("Illegal header value b'Bearer malformedVALUE9f3a2b'")
+    rendered = error_message(error)
+    assert rendered == "Illegal header value '[redacted]'"
+    assert 'malformedVALUE9f3a2b' not in rendered
