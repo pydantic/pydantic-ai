@@ -18,12 +18,14 @@ def flow_rows(rows: Sequence[str], continued: Sequence[bool]) -> str:
 
 
 def _visible_words(source: str) -> list[re.Match[str]]:
-    """The words of `source` the rendering shows: those outside a Markdown link's destination, `](...)`."""
+    """The words of `source` the rendering shows: those outside a link's destination, `](...)`, or label, `][...]`."""
     hidden: list[range] = []
-    at = source.find('](')
-    while at != -1 and (close := source.find(')', at + 2)) != -1:
-        hidden.append(range(at + 2, close))
-        at = source.find('](', close)
+    for opener, closer in (('](', ')'), ('][', ']')):
+        at = source.find(opener)
+        while at != -1 and (close := source.find(closer, at + 2)) != -1:
+            hidden.append(range(at + 2, close))
+            at = source.find(opener, close)
+    hidden.sort(key=lambda found: found.start)
     words: list[re.Match[str]] = []
     pending = iter(hidden)
     current = next(pending, None)

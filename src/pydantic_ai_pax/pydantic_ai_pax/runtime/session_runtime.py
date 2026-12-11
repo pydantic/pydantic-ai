@@ -92,6 +92,7 @@ from pydantic_ai_pax.plugins import (
     SessionEndReason,
     SessionStart,
     TaskProgress,
+    TranscriptBlock,
     TranscriptSelection,
     TurnEnd,
     TurnStart,
@@ -182,6 +183,7 @@ from pydantic_ai_pax.ui.prompt.prompt_queue import (
     find_queued,
     input_kind,
 )
+from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
@@ -751,6 +753,7 @@ def create_shell(
         model_settings=context.model_settings,
         composer=ask_in_composer,
         append_to_draft=lambda text: shell.append_to_draft(text),
+        transcript_blocks=lambda: shell.transcript_blocks(),
         inputs=lambda: shell,
         forks=lambda: shell.forks.listing(),
         title_state=lambda: shell.terminal.title_state if shell.terminal is not None else None,
@@ -1023,10 +1026,6 @@ class Inbox:
         return self.texts.popleft()
 
 
-SELECTION_DRAIN_SECONDS = 5.0
-"""How long `SessionRuntime.close` waits for plugins' selection handlers to end once it cancels them."""
-
-
 @dataclass(kw_only=True)
 class SessionRuntime(Generic[DepsT, OutputT]):
     """One live session and its prompt loop; one turn is one `TurnStart`, one agent run, one `TurnEnd`.
@@ -1034,6 +1033,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     While a `Terminal` shows it, it reads the terminal's editor, or its line prompt when the console is
     not a terminal; otherwise it reads only what `send_input` gives it.
     """
+
+    _SELECTION_DRAIN_SECONDS = 5.0
+    """How long `close` waits for plugins' selection handlers to end once it cancels them."""
 
     process: ClaiProcess[DepsT]
     agent: AbstractAgent[DepsT, OutputT]
@@ -1191,13 +1193,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.process.live.add(self)
 
     async def close(self, reason: SessionEndReason) -> None:
-        """Name the input this drops, end this session's plugins, and leave the process's live sessions."""
+        """Name the input this drops, end this session's plugins, and leave the process's live sessions.
+
+        A plugin's selection handler still running is cancelled first, and `close` waits briefly for it to end.
+        """
         for task in self._selections:
             task.cancel()
         if self._selections:
-            # Bounded, and not `gather`, which keeps waiting for a handler that swallows its cancellation.
+            # Bounded, unlike `_utils.cancel_and_drain` and `gather`, which keep waiting for a handler that swallows
+            # its cancellation.
             with CancelScope(shield=True):
-                await asyncio.wait(self._selections, timeout=SELECTION_DRAIN_SECONDS)
+                await asyncio.wait(self._selections, timeout=self._SELECTION_DRAIN_SECONDS)
         dropped = [
             *((text, ' (steering)') for text in self.session.unread_steering),
             *((entry.text, '') for entry in self._queued_prompts()),
@@ -1820,13 +1826,29 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """
         if not self.loader.handles(TranscriptSelection):
             return
-        messages = self.session.messages
-        for part, start, end in spans():
-            if block := transcript_block(part, messages):
-                event = TranscriptSelection(block=block, start=start, end=end)
-                task = asyncio.create_task(self.loader.fire(event))
-                self._selections.add(task)
-                task.add_done_callback(self._selections.discard)
+        messages = self.session.messages_so_far
+        events = [
+            TranscriptSelection(block=block, start=start, end=end)
+            for part, start, end in spans()
+            if (block := transcript_block(part, messages))
+        ]
+        if events:
+            # One task per selection, so a drag over several answers reaches the plugin in transcript order.
+            task = asyncio.create_task(self._fire_in_order(events))
+            self._selections.add(task)
+            task.add_done_callback(self._selections.discard)
+
+    async def _fire_in_order(self, events: Sequence[TranscriptSelection]) -> None:
+        for event in events:
+            await self.loader.fire(event)
+
+    def transcript_blocks(self) -> Sequence[TranscriptBlock]:
+        """The finished assistant text parts this session's live transcript shows, oldest first; none without one."""
+        surface = self.console.file
+        if not isinstance(surface, PromptSurface):
+            return ()
+        messages = self.session.messages_so_far
+        return [block for part in surface.transcript.parts() if (block := transcript_block(part, messages))]
 
     async def _serve_mid_turn(self, commands: MemoryObjectReceiveStream[str]) -> None:
         async with commands, create_task_group() as menus:

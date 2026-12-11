@@ -64,6 +64,7 @@ from pydantic_ai_pax.plugins import (
     TaskCatalog,
     TaskRenderer,
     Transcript,
+    TranscriptBlock,
     TurnStart,
     bare_screen,
     collect,
@@ -222,6 +223,7 @@ class SessionPlugins(Generic[DepsT]):
         composer: ComposerAnswerer | None = None,
         settings_overrides: Mapping[str, Mapping[str, JsonValue]] | None = None,
         append_to_draft: Callable[[str], bool] | None = None,
+        transcript_blocks: Callable[[], Sequence[TranscriptBlock]] | None = None,
         agent_includes: frozenset[str] = frozenset(),
         agent_yields: frozenset[str] = frozenset(),
     ) -> None:
@@ -274,6 +276,7 @@ class SessionPlugins(Generic[DepsT]):
             name: dict(values) for name, values in (settings_overrides or {}).items()
         }
         self._append_to_draft = append_to_draft
+        self._transcript_blocks = transcript_blocks
         self._project = canonical_plugin_declarations(project)
         self._entries: dict[str, PluginEntry[DepsT]] = {}
         self._loaded: dict[str, LoadedPlugin[DepsT]] = {}
@@ -323,6 +326,7 @@ class SessionPlugins(Generic[DepsT]):
             model_settings=model_settings,
             composer=composer,
             append_to_draft=append_to_draft,
+            transcript_blocks=transcript_blocks,
         )
         self.live_session = LiveRuntime(
             live_id=live_id or uuid4().hex,
@@ -742,7 +746,7 @@ class SessionPlugins(Generic[DepsT]):
             model_settings=(lambda name: here().model_settings(name)) if process else self._model_settings,
             composer=ask_here if process else self._composer,
             append_to_draft=(lambda text: here().append_to_draft(text)) if process else self._append_to_draft,
-            transcript_blocks=(lambda: here().transcript_blocks()) if process else None,
+            transcript_blocks=(lambda: here().transcript_blocks()) if process else self._transcript_blocks,
         )
         return host
 
