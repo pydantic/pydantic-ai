@@ -718,7 +718,7 @@ pydantic_ai_pax, which supplies the stock coder and ask_user plugins and lets
 /plugins manage them. A fully custom protocol belongs in a Pydantic AI Model and
 Provider implementation, not a terminal plugin. See
 https://pydantic.dev/docs/ai/models/overview/ and inspect installed core abstract
-classes for required methods. Supply that Model instance to Agent as above.
+classes for required methods. Supply that Model to Agent.
 To run an existing Agent without a launcher, pass pax --agent MODULE:ATTR (or
 -a), e.g. pax --agent pydantic_ai.main:my_cool_agent, or a .yaml/.yml/.json
 agent spec (https://pydantic.dev/docs/ai/core-concepts/agent-spec/). ATTR names
@@ -730,9 +730,9 @@ or deps_schema and no deps is refused at launch. For that session only (without
 changing saved settings), Pax loads no plugins (no built-in Coder/ask_user,
 user, or project plugins) and /plugins reports them off. The agent keeps its
 model unless -m or PAX_MODEL/CLAI_MODEL overrides it (saved/project models do
-not). Code mode starts off until /set run.code_mode true. -p and --resume work
-as usual; --worktree, config and plugins reject --agent. Use a launcher to pass
-plugins or builtin_plugins. Pax adds no workspace: use LocalWorkspace('.').
+not). Code mode starts off until /set run.code_mode true. --worktree/config/
+plugins reject --agent. Use a launcher to pass plugins/builtin_plugins.
+Pax adds no workspace: use LocalWorkspace('.').
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
@@ -768,12 +768,12 @@ followed by lowercase letters, digits, and hyphens. A prefix Pydantic AI or
 Pax runs (openai-chat, deepinfra, orcarouter, refuseless, synthetic) raises
 ValueError.
 
-`/effort` shows the active model's configured reasoning effort and supported values.
-`/effort high` (or another listed value) saves it for that model; `/effort reset`
-removes the native effort override. Custom parameters stay unchanged: remove any
-that override effort with `/model settings` first. Models without an effort
-control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
-model's next request.
+`/effort` shows the model's reasoning effort and options. `/effort high` saves
+it for that model; `/effort reset` removes it. Custom parameters stay
+unchanged: remove any that override effort with `/model settings` first.
+Models without one say so. Both `/effort` and `/fast` run mid-turn and apply
+to the active model's next request. `$MODEL[+EFFORT]` or a bare `+EFFORT`
+applies to that turn only. See the reference's Models and accounts section.
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs

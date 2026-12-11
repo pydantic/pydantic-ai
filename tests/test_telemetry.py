@@ -7,17 +7,32 @@ These are unit tests, not VCR tests: what they check is span attributes and the 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Generator
-from contextlib import contextmanager
+import contextvars
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
-from opentelemetry.trace import INVALID_SPAN, Link, NoOpTracer, Span, Tracer, TracerProvider as ApiTracerProvider
+from opentelemetry.trace import (
+    INVALID_SPAN,
+    Link,
+    NonRecordingSpan,
+    NoOpTracer,
+    Span,
+    SpanContext,
+    TraceFlags,
+    Tracer,
+    TracerProvider as ApiTracerProvider,
+    TraceState,
+    set_span_in_context,
+)
 from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -44,7 +59,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.realtime.codec import ResponseDone, ToolCall
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import SpanReference, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RunUsage
 
@@ -52,7 +67,7 @@ from .conftest import Instrumented, try_import
 from .realtime.test_session import FakeRealtimeConnection, FakeRealtimeModel
 
 with try_import() as otel_sdk_installed:
-    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -621,6 +636,185 @@ async def test_spans_and_decisions_carry_the_capability_id(instrumented: Instrum
             ('invoke_agent agent', None),
         ]
     )
+
+
+def span_ids(span: ReadableSpan) -> tuple[str, str]:
+    context = span.get_span_context()
+    assert context is not None
+    return format(context.trace_id, '032x'), format(context.span_id, '016x')
+
+
+async def test_a_span_opened_after_the_tool_call_parents_at_the_run_and_links_to_the_call(instrumented: Instrumented):
+    """A task the call starts keeps the call's context, so it reaches both spans after the call has returned."""
+    instrumentation, exporter = instrumented(False)
+    started: list[asyncio.Task[None]] = []
+
+    async def later(ctx: RunContext[object]) -> None:
+        await asyncio.sleep(0)
+        with ctx.instrumentation.open_span('example later', parent='run', link_tool_call=True):
+            pass
+        # The task inherited this call's binding: a context of another call doesn't get its span.
+        assert replace(ctx, tool_call_id='another-call').instrumentation.tool_call_span is None
+
+    @dataclass
+    class StartsWork(AbstractCapability[object]):
+        telemetry_namespace = 'example'
+
+        def get_toolset(self) -> AbstractToolset[object]:
+            async def start(ctx: RunContext[object]) -> str:
+                started.append(asyncio.ensure_future(later(ctx)))
+                return 'started'
+
+            return FunctionToolset([start])
+
+    agent = Agent(TestModel(call_tools=['start']), capabilities=[StartsWork(), instrumentation])
+    await agent.run('go')
+    await asyncio.gather(*started)
+
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    later_span, run_span, tool_span = spans['example later'], spans['invoke_agent agent'], spans['execute_tool start']
+    assert later_span.parent is not None
+    assert (format(later_span.parent.trace_id, '032x'), format(later_span.parent.span_id, '016x')) == span_ids(run_span)
+    [link] = later_span.links
+    assert (format(link.context.trace_id, '032x'), format(link.context.span_id, '016x')) == span_ids(tool_span)
+    assert dict(link.attributes or {}) == {'gen_ai.tool.call.id': (tool_span.attributes or {})['gen_ai.tool.call.id']}
+
+
+async def test_a_span_without_a_parent_starts_a_new_trace(instrumented: Instrumented):
+    instrumentation, exporter = instrumented(False)
+    references: list[SpanReference | None] = []
+
+    @dataclass
+    class Detaches(AbstractCapability[object]):
+        telemetry_namespace = 'example'
+
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            references.append(ctx.instrumentation.run_span)
+            with ctx.instrumentation.open_span('example detached', parent=None, link_tool_call=True):
+                pass
+            with ctx.instrumentation.open_span('example under the reference', parent=ctx.instrumentation.run_span):
+                pass
+
+    await Agent(TestModel(), capabilities=[Detaches(), instrumentation]).run('go')
+
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    run_trace, run_span_id = span_ids(spans['invoke_agent agent'])
+    assert [(reference.trace_id, reference.span_id) for reference in references if reference] == [
+        (run_trace, run_span_id)
+    ]
+    detached = spans['example detached']
+    assert detached.parent is None
+    assert span_ids(detached)[0] != run_trace
+    # Not in a tool call, so there is no call to link to.
+    assert detached.links == ()
+    under = spans['example under the reference']
+    assert under.parent is not None and format(under.parent.span_id, '016x') == run_span_id
+
+
+async def test_parent_run_falls_back_to_the_current_span_when_the_run_span_is_unknown(instrumented: Instrumented):
+    """A context built outside the run's contexts, as by hand here, has no run span stored.
+
+    A unit test: a run always stores its span, so only a hand-built context reaches the fallback.
+    """
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer('test')
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=tracer)._attributed_to(  # pyright: ignore[reportPrivateUsage]
+        TraceBeforeRun()
+    )
+
+    assert ctx.instrumentation.run_span is None
+    assert ctx.instrumentation.tool_call_span is None
+    with tracer.start_as_current_span('outer') as outer:
+        with ctx.instrumentation.open_span('example work', parent='run'):
+            pass
+
+    work = next(span for span in exporter.get_finished_spans() if span.name == 'example work')
+    assert work.parent is not None and work.parent.span_id == outer.get_span_context().span_id
+
+
+def test_an_untraced_run_has_no_span_references():
+    """A unit test: whether a run is traced is the tracer's choice, which a recording doesn't change."""
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())._attributed_to(  # pyright: ignore[reportPrivateUsage]
+        TraceBeforeRun()
+    )
+
+    with ctx.instrumentation.open_span('example work', parent='run', link_tool_call=True) as span:
+        pass
+
+    assert span is INVALID_SPAN
+    assert ctx.instrumentation.run_span is None
+    assert ctx.instrumentation.tool_call_span is None
+    assert not ctx.instrumentation._is_recording_tool_call  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_is_recording_tool_call_only_while_the_call_span_is_bound(instrumented: Instrumented):
+    instrumentation, _ = instrumented(False)
+    recording: list[tuple[str, bool]] = []
+
+    @dataclass
+    class Checks(AbstractCapability[object]):
+        telemetry_namespace = 'example'
+
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            recording.append(('before_run', ctx.instrumentation._is_recording_tool_call))  # pyright: ignore[reportPrivateUsage]
+
+        def get_toolset(self) -> AbstractToolset[object]:
+            def noop(ctx: RunContext[object]) -> str:
+                recording.append(('tool', ctx.instrumentation._is_recording_tool_call))  # pyright: ignore[reportPrivateUsage]
+                return 'ok'
+
+            return FunctionToolset([noop])
+
+    await Agent(TestModel(call_tools=['noop']), capabilities=[Checks(), instrumentation]).run('go')
+
+    assert recording == [('before_run', False), ('tool', True)]
+
+
+@pytest.mark.parametrize(
+    'bind', [bind_run_span, partial(bind_tool_call_span, tool_call_id='call')], ids=['run', 'tool_call']
+)
+def test_a_span_binding_can_end_in_another_context(bind: Callable[..., AbstractContextManager[None]]):
+    """A durable engine can close a workflow's run in another `Context`, e.g. on eviction: the binding mustn't raise.
+
+    A unit test: a workflow eviction can't be recorded, so the bindings are closed in another `Context` directly.
+    """
+    span = TracerProvider().get_tracer('test').start_span('span')
+    binding = bind(span, run_id='run')
+    contextvars.copy_context().run(binding.__enter__)
+    contextvars.copy_context().run(binding.__exit__, None, None, None)
+
+
+def test_span_reference_round_trips_a_span_context():
+    """A unit test: the reference is plain data, which no run is needed to round-trip, `trace_state` included."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    parent = SpanContext(
+        trace_id=0x1234,
+        span_id=0x5678,
+        is_remote=True,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+        trace_state=TraceState([('vendor', 'state')]),
+    )
+    with provider.get_tracer('test').start_as_current_span(
+        'span', context=set_span_in_context(NonRecordingSpan(parent))
+    ) as span:
+        reference = SpanReference.of(span)
+
+    assert reference is not None
+    assert (reference.trace_flags, reference.trace_state) == (int(span.get_span_context().trace_flags), 'vendor=state')
+    restored = reference.span_context()
+    assert restored.trace_flags == span.get_span_context().trace_flags
+    assert (restored.trace_id, restored.span_id, restored.is_remote) == (
+        span.get_span_context().trace_id,
+        span.get_span_context().span_id,
+        True,
+    )
+    assert restored.trace_state == TraceState([('vendor', 'state')])
+    assert SpanReference.of(NonRecordingSpan(parent)) is None
+    assert SpanReference.of(INVALID_SPAN) is None
 
 
 async def test_annotate_tool_call_does_not_add_the_capability_id_or_prefix_keys(instrumented: Instrumented):

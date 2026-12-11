@@ -8,9 +8,22 @@ from __future__ import annotations as _annotations
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, NamedTuple
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
-from opentelemetry.trace import INVALID_SPAN, Link, NoOpTracer, Span, Tracer
+from opentelemetry.context import Context
+from opentelemetry.trace import (
+    INVALID_SPAN,
+    Link,
+    NonRecordingSpan,
+    NoOpTracer,
+    Span,
+    SpanContext,
+    TraceFlags,
+    Tracer,
+    TraceState,
+    set_span_in_context,
+)
 from opentelemetry.util.types import AttributeValue
 
 from ._durable_replay import start_as_current_span
@@ -29,7 +42,7 @@ if TYPE_CHECKING:
     from ._run_context import RunContext
     from .capabilities.abstract import AbstractCapability
 
-__all__ = ('RunInstrumentation', 'bind_tool_call_span')
+__all__ = ('RunInstrumentation', 'SpanReference', 'bind_run_span', 'bind_tool_call_span', 'current_run_span')
 
 # Raised to defer, skip, retry or replace a call, not because it failed.
 _CONTROL_FLOW = (
@@ -43,6 +56,82 @@ _CONTROL_FLOW = (
 _CONTROL_FLOW_ATTR = 'pydantic_ai.control_flow'
 """Set to the control-flow exception's class name when one ends a span, so a span left unset because it was cut
 short can be told from one that ran to the end."""
+
+
+@dataclass(frozen=True)
+class SpanReference:
+    """A span's identity as plain data, to parent or link a span to it from anywhere, also after it has ended.
+
+    [`RunInstrumentation.run_span`][pydantic_ai.tools.RunInstrumentation.run_span] and
+    [`tool_call_span`][pydantic_ai.tools.RunInstrumentation.tool_call_span] return one, and
+    [`open_span`][pydantic_ai.tools.RunInstrumentation.open_span] takes one as `parent`. Unlike a live `Span`, it
+    serializes, so it travels with the run context into a durable unit on another worker.
+    """
+
+    trace_id: str
+    """The trace's id, as 32 lowercase hex characters."""
+    span_id: str
+    """The span's id, as 16 lowercase hex characters."""
+    trace_flags: int = 0
+    """The W3C trace flags, such as `1` for a sampled span."""
+    trace_state: str = ''
+    """The W3C `tracestate` header value, so vendor state survives the hop."""
+
+    @classmethod
+    def of(cls, span: Span) -> SpanReference | None:
+        """A reference to `span`, or `None` when it isn't recording, so there is nothing to parent or link to."""
+        context = span.get_span_context()
+        if not span.is_recording() or not context.is_valid:
+            return None
+        return cls(
+            trace_id=format(context.trace_id, '032x'),
+            span_id=format(context.span_id, '016x'),
+            trace_flags=int(context.trace_flags),
+            trace_state=context.trace_state.to_header(),
+        )
+
+    def span_context(self) -> SpanContext:
+        """The OpenTelemetry `SpanContext` this references, marked remote as it may come from another process."""
+        return SpanContext(
+            trace_id=int(self.trace_id, 16),
+            span_id=int(self.span_id, 16),
+            is_remote=True,
+            trace_flags=TraceFlags(self.trace_flags),
+            trace_state=TraceState.from_header([self.trace_state]) if self.trace_state else TraceState(),
+        )
+
+    def link(self, attributes: Mapping[str, AttributeValue] | None = None) -> Link:
+        """A link to the referenced span, for the `links` of a span that it caused but doesn't contain."""
+        return Link(self.span_context(), attributes)
+
+
+class _BoundRunSpan(NamedTuple):
+    """The run span `Instrumentation` opened for one run."""
+
+    span: SpanReference
+    run_id: str | None
+
+
+_bound_run_span: ContextVar[_BoundRunSpan | None] = ContextVar('pydantic_ai.bound_run_span', default=None)
+
+
+@contextmanager
+def bind_run_span(span: Span, *, run_id: str | None) -> Generator[None]:
+    """Make `span` the run span that the run's contexts reference, for the span's lifetime."""
+    reference = SpanReference.of(span)
+    previous = _bound_run_span.get()
+    _bound_run_span.set(None if reference is None else _BoundRunSpan(reference, run_id))
+    try:
+        yield
+    finally:
+        # A plain `set`, not `reset(token)`: a durable engine can close a workflow's run in another `Context`.
+        _bound_run_span.set(previous)
+
+
+def current_run_span(run_id: str | None) -> SpanReference | None:
+    """The run span bound for `run_id`, to store on a context built while it's open."""
+    bound = _bound_run_span.get()
+    return bound.span if bound is not None and bound.run_id == run_id else None
 
 
 class _TracedRun(NamedTuple):
@@ -61,22 +150,27 @@ class _BoundToolCall(NamedTuple):
 
     span: Span
     run_id: str | None
+    tool_call_id: str | None
+    reference: SpanReference | None
+    """Taken while the span records, so a task the call starts can still link to it after the span has ended."""
 
 
 _bound_tool_call: ContextVar[_BoundToolCall | None] = ContextVar('pydantic_ai.bound_tool_call', default=None)
 
 
 @contextmanager
-def bind_tool_call_span(span: Span, *, run_id: str | None) -> Generator[None]:
+def bind_tool_call_span(span: Span, *, run_id: str | None, tool_call_id: str | None) -> Generator[None]:
     """Make `span` what `RunInstrumentation.annotate_tool_call` writes to for this run's tool call.
 
     The binding lasts for the span's lifetime.
     """
-    token = _bound_tool_call.set(_BoundToolCall(span, run_id))
+    previous = _bound_tool_call.get()
+    _bound_tool_call.set(_BoundToolCall(span, run_id, tool_call_id, SpanReference.of(span)))
     try:
         yield
     finally:
-        _bound_tool_call.reset(token)
+        # A plain `set`, not `reset(token)`: a durable engine can close a workflow's run in another `Context`.
+        _bound_tool_call.set(previous)
 
 
 @contextmanager
@@ -87,6 +181,7 @@ def _open_span(
     attributes: Mapping[str, AttributeValue] | None,
     content: Mapping[str, AttributeValue] | None,
     links: Sequence[Link] = (),
+    parent: Context | None = None,
 ) -> Generator[Span]:
     if traced_run is None:
         yield INVALID_SPAN
@@ -96,6 +191,7 @@ def _open_span(
         name,
         attributes=_with_content(traced_run.include_content, attributes, content),
         links=links,
+        context=parent,
         record_exception=False,
         set_status_on_exception=False,
     ) as span:
@@ -366,6 +462,8 @@ class RunInstrumentation:
         attributes: Mapping[str, AttributeValue] | None = None,
         content: Mapping[str, AttributeValue] | None = None,
         links: Sequence[Link] = (),
+        parent: SpanReference | Literal['current', 'run'] | None = 'current',
+        link_tool_call: bool = False,
     ) -> Generator[Span]:
         """Open `name` on the run's tracer, around work that takes time and can fail.
 
@@ -380,19 +478,79 @@ class RunInstrumentation:
         without making them its parent, such as the `execute_tool` span of the call that started background work. In a
         Temporal workflow, from `wrap_run` on, a span that covered only replayed work is not exported again.
 
+        `parent` says where the span goes in the trace. `'current'`, the default, puts it under the current span.
+        `'run'` puts it under the run's span even where that span isn't current, such as in a task that outlives the
+        step that started it or in a durable unit on another worker; when the run span isn't known, the span goes under
+        the current one. A [`SpanReference`][pydantic_ai.tools.SpanReference] puts it under that span, and `None`
+        makes it the root of a new trace, for work that outlives the run, which `links` can relate back to; a new
+        trace doesn't carry the run's baggage either, such as the agent name and run id that Logfire copies onto spans.
+        `link_tool_call=True` adds a link, carrying `gen_ai.tool.call.id`, to the `execute_tool` span of the tool call
+        this context belongs to, from [`tool_call_span`][pydantic_ai.tools.RunInstrumentation.tool_call_span]; it adds
+        nothing when the context doesn't belong to a tool call.
+
         Raises:
             UserError: If the context isn't a capability's, or a key of `attributes` or `content` is outside the
                 capability's namespace.
         """
         capability_attributes = self._checked_capability_attributes(attributes, content)
+        if link_tool_call and (tool_call := self.tool_call_span) is not None:
+            tool_call_id = self._ctx.tool_call_id
+            links = [*links, tool_call.link(None if tool_call_id is None else {'gen_ai.tool.call.id': tool_call_id})]
         with _open_span(
             _traced_run_of(self._ctx),
             name,
             attributes={**(attributes or {}), **capability_attributes},
             content=content,
             links=links,
+            parent=self._parent_context(parent),
         ) as span:
             yield span
+
+    @property
+    def run_span(self) -> SpanReference | None:
+        """The run's span, to parent or link to from work that runs where it isn't current.
+
+        `None` when the run isn't traced or its span isn't recording. It is stored on the context, so it travels with
+        it, also into a durable unit on another worker.
+        """
+        reference = self._ctx._run_span  # pyright: ignore[reportPrivateUsage]
+        return reference if reference is not None else current_run_span(self._ctx.run_id)
+
+    @property
+    def tool_call_span(self) -> SpanReference | None:
+        """The `execute_tool` span of the tool call this context belongs to, also after the call has ended.
+
+        `None` outside a tool call and when the run isn't traced. A task the call starts keeps it, so it can link to
+        the call after the call returns, and it travels with the context into a durable unit on another worker.
+        """
+        reference = self._ctx._tool_call_span  # pyright: ignore[reportPrivateUsage]
+        if reference is not None:
+            return reference
+        # Not `_tool_call_span_of`: a task the call started inherits the binding, and still links to the call's span
+        # after it has ended.
+        bound = _bound_tool_call.get()
+        if bound is None or bound.run_id != self._ctx.run_id or bound.tool_call_id != self._ctx.tool_call_id:
+            # A task a call started can later work with another call's context: it isn't that call's span.
+            return None
+        return bound.reference
+
+    @property
+    def _is_recording_tool_call(self) -> bool:
+        """Whether `annotate_tool_call` would record, so a capability can skip work that only feeds the span."""
+        return _tool_call_span_of(self._ctx) is not INVALID_SPAN
+
+    def _parent_context(self, parent: SpanReference | Literal['current', 'run'] | None) -> Context | None:
+        """The OpenTelemetry context to start a span in for `parent`, or `None` to start it in the current one."""
+        if parent == 'run':
+            parent = self.run_span
+            if parent is None:
+                return None
+        elif parent == 'current':
+            return None
+        if parent is None:
+            # An empty context has no span, so the span starts a new trace.
+            return Context()
+        return set_span_in_context(NonRecordingSpan(parent.span_context()))
 
     def record_decision(
         self,
