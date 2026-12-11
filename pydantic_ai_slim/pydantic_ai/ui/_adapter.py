@@ -1350,7 +1350,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
           unless [`strip_workspace_refs`][pydantic_ai.ui.UIAdapter.strip_workspace_refs] is `False`.
         - Native tool parts, part-level provider ids and `provider_details` keys outside a short list of labels
           and signatures are dropped (`strip_provider_part_state=True`), so a later request doesn't continue
-          provider state from the client's copy of an earlier response. Keep the history on the server with
+          provider state from the client's copy of an earlier response. Native tool search parts are kept with only
+          their queries and the names of the tools found, so a tool they revealed can still be approved. Keep the history on the server with
           [`manage_message_history='server'`][pydantic_ai.ui.UIAdapter.manage_message_history] or a
           [`conversation_store`][pydantic_ai.ui.UIAdapter.conversation_store] to keep that state.
         - Tool calls at the end of the history are kept when they correspond to a resolution in

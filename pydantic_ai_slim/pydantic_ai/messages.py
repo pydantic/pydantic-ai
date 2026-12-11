@@ -7471,7 +7471,12 @@ def sanitize_messages(
       left without its return. They can carry references the provider resolves to its own state, such as a code
       execution container or a file, and opaque provider data. The text, thinking and tool calls around them are
       kept, so the model still sees what it wrote about their results. If that leaves a response with no parts,
-      the response is dropped from history entirely.
+      the response is dropped from history entirely. A native tool search's
+      [`NativeToolSearchCallPart`][pydantic_ai.messages.NativeToolSearchCallPart] and
+      [`NativeToolSearchReturnPart`][pydantic_ai.messages.NativeToolSearchReturnPart] are kept as a pair, so a
+      tool it revealed can still be called, or approved, on the next run. They keep only their queries, the names of
+      the tools found, and, in `provider_details`, Anthropic's `strategy`: their provider `id` and other
+      `provider_details` keys are dropped, and so are any other keys of `args` and `content`.
     - The `id` of each [`TextPart`][pydantic_ai.messages.TextPart],
       [`ThinkingPart`][pydantic_ai.messages.ThinkingPart], [`FilePart`][pydantic_ai.messages.FilePart],
       [`SpeechPart`][pydantic_ai.messages.SpeechPart] and [`ToolCallPart`][pydantic_ai.messages.ToolCallPart],
@@ -8267,27 +8272,74 @@ def _sanitize_response_parts(
 
 def _without_provider_part_state(parts: Sequence[ModelResponsePart]) -> list[ModelResponsePart]:
     """Untrusted response `parts` without the native tool parts, provider ids and `provider_details` keys we drop."""
-    # `ThinkingPart.id`s that name how the thinking is sent back, not an item the provider stored. See
-    # `REDACTED_THINKING_PART_IDS` and `OpenAIChatModel`'s thinking fields.
-    thinking_kind_ids = {'redacted_thinking', 'redacted_content', 'content', 'reasoning', 'reasoning_content'}
-    # Keys models send back that hold a label or the provider's own signature, not a reference to its state:
-    # OpenAI Responses' `phase`, Cohere's `tool_plan`, `reasoning_details`' `type`, `format` and `index`, and
-    # Gemini's `thought_signature`. Gemini's signature in a Chat Completions `extra_content` is kept below.
-    kept_details_keys = {'phase', 'tool_plan', 'type', 'format', 'index', 'thought_signature'}
+    # A tool search's call and return are kept as a pair, so the tools it revealed stay available on the next run.
+    search_call_ids = {part.tool_call_id for part in parts if isinstance(part, NativeToolSearchCallPart)}
+    search_return_ids = {part.tool_call_id for part in parts if isinstance(part, NativeToolSearchReturnPart)}
     kept: list[ModelResponsePart] = []
     for part in parts:
-        if isinstance(part, NativeToolCallPart | NativeToolReturnPart):
+        if isinstance(part, NativeToolSearchCallPart | NativeToolSearchReturnPart) and (
+            part.tool_call_id in search_call_ids & search_return_ids
+        ):
+            kept.append(_tool_search_part_without_provider_state(part))
+        elif isinstance(part, NativeToolCallPart | NativeToolReturnPart):
             # A native call and its return are both response parts, so dropping both leaves no call unanswered.
             continue
-        if isinstance(part, TextPart | ThinkingPart | FilePart | SpeechPart | ToolCallPart):
-            keeps_id = isinstance(part, ThinkingPart) and part.id in thinking_kind_ids
-            details = part.provider_details or {}
-            provider_details = {key: value for key, value in details.items() if key in kept_details_keys}
-            if _is_thought_signature_extra_content(details.get('extra_content')):
-                provider_details['extra_content'] = details['extra_content']
-            part = replace(part, id=part.id if keeps_id else None, provider_details=provider_details or None)
-        kept.append(part)
+        elif isinstance(part, TextPart | ThinkingPart | FilePart | SpeechPart | ToolCallPart):
+            kept.append(_part_without_provider_state(part))
+        else:
+            kept.append(part)
     return kept
+
+
+_KIND_THINKING_PART_IDS = frozenset(
+    {'redacted_thinking', 'redacted_content', 'content', 'reasoning', 'reasoning_content'}
+)
+"""`ThinkingPart.id`s that name how the thinking is sent back, not an item the provider stored.
+
+See `REDACTED_THINKING_PART_IDS` and `OpenAIChatModel`'s thinking fields.
+"""
+
+_KEPT_PART_DETAILS_KEYS = frozenset({'phase', 'tool_plan', 'type', 'format', 'index', 'thought_signature'})
+"""Part `provider_details` keys models send back that hold a label or the provider's own signature, not a reference.
+
+OpenAI Responses' `phase`, Cohere's `tool_plan`, `reasoning_details`' `type`, `format` and `index`, and Gemini's
+`thought_signature`. Gemini's signature in a Chat Completions `extra_content` is kept too, by
+`_part_without_provider_state`.
+"""
+
+_PartWithProviderStateT = TypeVar(
+    '_PartWithProviderStateT', bound='TextPart | ThinkingPart | FilePart | SpeechPart | ToolCallPart'
+)
+
+
+def _part_without_provider_state(part: _PartWithProviderStateT) -> _PartWithProviderStateT:
+    """An untrusted response part without its provider `id` and the `provider_details` keys we drop."""
+    keeps_id = isinstance(part, ThinkingPart) and part.id in _KIND_THINKING_PART_IDS
+    details = part.provider_details or {}
+    provider_details = {key: value for key, value in details.items() if key in _KEPT_PART_DETAILS_KEYS}
+    if _is_thought_signature_extra_content(details.get('extra_content')):
+        provider_details['extra_content'] = details['extra_content']
+    return replace(part, id=part.id if keeps_id else None, provider_details=provider_details or None)
+
+
+def _tool_search_part_without_provider_state(
+    part: NativeToolSearchCallPart | NativeToolSearchReturnPart,
+) -> NativeToolSearchCallPart | NativeToolSearchReturnPart:
+    """An untrusted native tool search part with only its queries or the names of the tools it found.
+
+    Its provider `id` and every `provider_details` key but Anthropic's `strategy`, the search variant to replay it
+    as, are dropped, and so are any keys of `args` or `content` besides the typed ones, which the typed parts allow.
+    """
+    strategy = (part.provider_details or {}).get('strategy')
+    provider_details = {'strategy': strategy} if strategy in ('bm25', 'regex') else None
+    if isinstance(part, NativeToolSearchCallPart):
+        return replace(part, args={'queries': part.queries}, id=None, provider_details=provider_details)
+    content: ToolSearchReturnContent = {
+        'discovered_tools': [{'name': match['name']} for match in part.discovered_tools]
+    }
+    if isinstance(message := part.content.get('message'), str):
+        content['message'] = message
+    return replace(part, content=content, provider_details=provider_details)
 
 
 def _is_thought_signature_extra_content(value: object) -> bool:

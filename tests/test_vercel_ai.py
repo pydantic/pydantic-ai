@@ -15276,6 +15276,91 @@ async def test_server_held_history_keeps_provider_part_state():
     )
 
 
+async def test_client_held_history_resumes_an_approval_for_a_tool_native_tool_search_found():
+    """An approval for a tool that native tool search revealed resumes from client-held history.
+
+    Sanitizing drops other native tool parts, but keeps a tool search's call and return, without their provider ids and
+    state, so the deferred-loading tool it found is still available when the approved call runs.
+    """
+    requests: list[list[ModelMessage]] = []
+    deleted: list[str] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        requests.append(messages)
+        yield 'Done.'
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True, defer_loading=True)
+    def delete_file(path: str) -> str:
+        deleted.append(path)
+        return f'Deleted {path}'
+
+    ui_history = VercelAIAdapter.dump_messages(
+        [
+            ModelRequest(parts=[UserPromptPart('delete a.txt')]),
+            ModelResponse(
+                parts=[
+                    NativeToolSearchCallPart(
+                        args={'queries': ['delete']},
+                        tool_call_id='ts_1',
+                        id='ts_1',
+                        provider_name='openai',
+                        provider_details={'call_id': None, 'execution': 'server', 'status': 'completed'},
+                    ),
+                    NativeToolSearchReturnPart(
+                        content={'discovered_tools': [{'name': 'delete_file'}]},
+                        tool_call_id='ts_1',
+                        provider_name='openai',
+                        provider_details={'id': 'tso_1', 'execution': 'server', 'status': 'completed'},
+                    ),
+                    ToolCallPart('delete_file', {'path': 'a.txt'}, tool_call_id='del-1'),
+                ],
+                provider_name='openai',
+            ),
+        ]
+    )
+    # The user approved the call, so the client sends it back answered.
+    assistant = ui_history[-1]
+    assistant.parts[-1] = DynamicToolApprovalRespondedPart(
+        tool_name='delete_file',
+        tool_call_id='del-1',
+        input={'path': 'a.txt'},
+        approval=ToolApprovalResponded(id='approval-1', approved=True),
+    )
+    adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=ui_history), sdk_version=6)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        async for _ in adapter.run_stream():
+            pass
+
+    assert deleted == ['a.txt']
+    sanitized = adapter.sanitize_messages(adapter.messages, deferred_tool_results=adapter.deferred_tool_results)
+    assert message(sanitized, ModelResponse, index=1).parts == snapshot(
+        [
+            NativeToolSearchCallPart(args={'queries': ['delete']}, tool_call_id='ts_1', provider_name='openai'),
+            NativeToolSearchReturnPart(
+                content={'discovered_tools': [{'name': 'delete_file'}]},
+                tool_call_id='ts_1',
+                timestamp=IsDatetime(),
+                provider_name='openai',
+            ),
+            ToolCallPart(tool_name='delete_file', args={'path': 'a.txt'}, tool_call_id='del-1'),
+        ]
+    )
+    # A model that doesn't run tool search itself is sent the search as the local `search_tools` exchange.
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: delete a.txt',
+            'call ts_1',
+            "return ts_1: {'discovered_tools': [{'name': 'delete_file'}]}",
+            'call del-1',
+            'return del-1: Deleted a.txt',
+        ]
+    )
+
+
 @pytest.mark.parametrize('held', ['message_history', 'server message_history', 'conversation_store'])
 async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: str):
     """`manage_system_prompt='server'` replaces only the stale prompt opening the trusted history (#13768).
