@@ -67,8 +67,10 @@ from pydantic_ai_harness.logfire._contract import (
     Block,
     InstructionBlock,
     OnUnmatched,
+    ParameterOverride,
     Section,
     ToolDef,
+    ToolDefinitionOverride,
     UnmatchedConfigError,
     apply_instructions,
     apply_settings,
@@ -346,6 +348,30 @@ def _dump(baseline: AgentConfig) -> str:
     return json.dumps(baseline.model_dump(exclude_none=True), indent=2)
 
 
+def _structure_only(baseline: AgentConfig) -> AgentConfig:
+    """The baseline without the text it quotes, for `AgentControl(baseline='structure')`.
+
+    Each instruction block keeps the `id` that addresses it and its `dynamic` flag, and each tool its
+    name, its toolset, and the names of its parameters. Instruction text and every description are
+    left out. A static block with no `id` is left out too: without its text it says nothing an editor
+    could show or address, just as a dynamic block with no `id` is left out of every baseline.
+    """
+    blocks = [
+        InstructionBlock(id=entry.id, dynamic=entry.dynamic)
+        for entry in baseline.instructions or ()
+        if isinstance(entry, InstructionBlock) and entry.id is not None
+    ]
+    tools = [
+        ToolDefinitionOverride(
+            name=tool.name,
+            parameters={name: ParameterOverride() for name in tool.parameters} if tool.parameters else None,
+            toolset=tool.toolset,
+        )
+        for tool in baseline.tool_definitions or ()
+    ]
+    return baseline.model_copy(update={'instructions': blocks or None, 'tool_definitions': tools or None})
+
+
 def _baseline_sha256(baseline: AgentConfig) -> str:
     """The digest that says whether two reports describe the same code.
 
@@ -353,9 +379,14 @@ def _baseline_sha256(baseline: AgentConfig) -> str:
     large for a span attribute is reported with its tool definitions dropped, or with no baseline at
     all, and a digest taken after that would change when nothing about the agent had -- and would
     leave every oversize report looking like every other one, which is the case that has nothing else
-    to tell it apart by. Which makes this the digest of a document the span does not always carry: a
-    consumer compares it with another hint's, and verifies it against `agent_control.baseline` only
-    when `agent_control.baseline_reduction` is `'none'`.
+    to tell it apart by. It is taken over the baseline with its text whatever
+    [`AgentControl.baseline`][pydantic_ai_harness.logfire.AgentControl.baseline] says, for the same
+    reason: the same code reports the same digest whether its span carries the text, only the
+    structure, or no baseline at all, and a change to a block's text is a change to the code even
+    where the text is not reported. Which makes this the digest of a document the span does not always
+    carry: a consumer compares it with another hint's, and verifies it against `agent_control.baseline`
+    only when `agent_control.baseline_content` is `'text'` and `agent_control.baseline_reduction` is
+    `'none'`.
 
     What makes that verification hold is that the hint's attributes are exempt from Logfire's
     scrubbing, which is on by default and matches substrings: an instruction block reading "Order
@@ -727,7 +758,8 @@ class AgentControl(AbstractCapability[AgentDepsT]):
     model request reports nothing. Its `instructions` are the code-defined
     blocks, listed separately with the `id` that addresses each block and a `dynamic` flag. This lets
     the UI offer an override per block instead of one copy-the-whole-prompt button that would produce
-    exactly the duplication described above.
+    exactly the duplication described above. `baseline` decides how much of the snapshot the span
+    carries: its text, only its structure, or none of it.
 
     ```python
     import logfire
@@ -792,6 +824,23 @@ class AgentControl(AbstractCapability[AgentDepsT]):
     advertise different tools from one request to the next, so an entry that reaches nothing now is
     not necessarily wrong. Once per process rather than once per run for the same reason every other
     drop is: the config is resolved on every run, and the signal has to survive its own repetition.
+    """
+
+    baseline: Literal['text', 'structure', 'off'] = field(default='text', kw_only=True)
+    """How much of the agent's code baseline the `agent_control_config_hint` span carries.
+
+    - `'text'` (the default) reports the baseline as it is: each instruction block's text, each tool's
+      description and parameter descriptions, the model, and the canonical settings. It is what the
+      Logfire editor shows a published value as a change to.
+    - `'structure'` reports what there is without what it says: each instruction block's `id` and
+      `dynamic` flag, each tool's name, toolset, and parameter names, the model, and the canonical
+      settings. For an agent whose prompt or tool descriptions should not leave the deployment, at the
+      cost of an editor with no code text to start from or diff against.
+    - `'off'` reports no baseline. The span still names the agent and the variable its config belongs
+      in, so the agent is still listed in Logfire.
+
+    `agent_control.baseline_sha256` is the digest of the baseline with its text in every mode, so a
+    change to the code still shows as one; see `_baseline_sha256` for why.
     """
 
     label: str | None = field(default=None, kw_only=True)
@@ -1227,15 +1276,23 @@ class AgentControl(AbstractCapability[AgentDepsT]):
         - `agent_control.schema_sha256` -- the contract schema this baseline was built against, so a
           consumer stores the matching JSON schema on the variable rather than guessing, and can tell
           a baseline from an older SDK from one it wrote the schema for.
+        - `agent_control.baseline_content` -- `'text'`, `'structure'`, or `'off'`: the capability's
+          [`baseline`][pydantic_ai_harness.logfire.AgentControl.baseline], which says whether
+          `agent_control.baseline` quotes the agent's text, lists its structure without it, or is
+          not reported at all.
         - `agent_control.baseline` -- the `AgentConfig` snapshot, as the JSON a variable's `example`
-          holds. Absent when `agent_control.baseline_reduction` is `'omitted'`.
+          holds, with its text or only its structure as `agent_control.baseline_content` says. Absent
+          when `agent_control.baseline_reduction` is `'omitted'`.
         - `agent_control.baseline_reduction` -- `'none'`, `'tool_definitions'`, or `'omitted'`: what
-          the baseline had to give up to fit `_MAX_BASELINE_BYTES`. Always present, so a partial
-          baseline is partial on the record rather than by inference.
-        - `agent_control.baseline_bytes` -- the full baseline's UTF-8 size before any reduction.
-        - `agent_control.baseline_sha256` -- the digest of the whole baseline; see `_baseline_sha256`.
-          Present whatever `agent_control.baseline_reduction` says, and taken before any reduction, so
-          two reports of the same code agree and two oversize reports of different code do not.
+          the reported baseline had to give up to fit `_MAX_BASELINE_BYTES`, or `'omitted'` when
+          `agent_control.baseline_content` is `'off'`. Always present, so a partial baseline is
+          partial on the record rather than by inference.
+        - `agent_control.baseline_bytes` -- the reported baseline's UTF-8 size before any reduction.
+          Absent when `agent_control.baseline_content` is `'off'`.
+        - `agent_control.baseline_sha256` -- the digest of the whole baseline, with its text; see
+          `_baseline_sha256`. Present whatever `agent_control.baseline_content` and
+          `agent_control.baseline_reduction` say, and taken before any reduction, so two reports of
+          the same code agree and two oversize reports of different code do not.
         - `agent_control.service_name`, `agent_control.environment`, `agent_control.service_version`
           -- which deployment reported it; see `_deployment_attributes`. Each is left off when the
           Logfire instance does not know it.
@@ -1258,10 +1315,10 @@ class AgentControl(AbstractCapability[AgentDepsT]):
         record for one more reason: a log below the configured `min_level` is dropped, and a signal
         the platform contract depends on cannot be something a logging setting silently withholds.
 
-        The baseline quotes the agent's own instructions and tool descriptions, and is *not* held
-        back by `trace_include_content`. What that flag governs is run content -- prompts, tool
-        arguments, outputs -- and a dynamic instruction block contributes its seam and never its
-        rendering. Tool definitions come from the assembled request, however, so a dynamic toolset's
+        The baseline quotes the agent's own instructions and tool descriptions unless `baseline` says
+        otherwise, and is *not* held back by `trace_include_content`. What that flag governs is run
+        content -- prompts, tool arguments, outputs -- and a dynamic instruction block contributes its
+        seam and never its rendering. Tool definitions come from the assembled request, however, so a dynamic toolset's
         model-facing names and descriptions must not contain request data or secrets. Settings are
         reduced to the canonical keys, which keeps `extra_headers` and `extra_body` out. What remains
         is the model-facing agent definition, and an agent wired to Agent Control is one whose author
@@ -1286,22 +1343,27 @@ class AgentControl(AbstractCapability[AgentDepsT]):
         # block past the length bound, a setting it has no word for -- is left out of the baseline and
         # warned about, so an agent whose own prompt is too big to describe keeps making requests.
         code_baseline = self._code_baseline(request_context)
-        baseline, reduction, size = _serialize_baseline(code_baseline)
         attributes: dict[str, Any] = {
             'agent_control.variable_name': variable.name,
             'agent_control.framework': _FRAMEWORK,
             'agent_control.baseline_source': 'code',
             'agent_control.schema_sha256': SCHEMA_SHA256,
             'agent_control.baseline_sha256': _baseline_sha256(code_baseline),
-            'agent_control.baseline_reduction': reduction,
-            'agent_control.baseline_bytes': size,
+            'agent_control.baseline_content': self.baseline,
+            'agent_control.baseline_reduction': 'omitted',
             'agent_control.resolution_reason': _resolution_reason(resolved),
             **_deployment_attributes(variable.logfire_instance),
         }
         if agent_name is not None:
             attributes['agent_control.agent_name'] = agent_name
-        if baseline is not None:
-            attributes['agent_control.baseline'] = baseline
+        if self.baseline != 'off':
+            baseline, reduction, size = _serialize_baseline(
+                code_baseline if self.baseline == 'text' else _structure_only(code_baseline)
+            )
+            attributes['agent_control.baseline_reduction'] = reduction
+            attributes['agent_control.baseline_bytes'] = size
+            if baseline is not None:
+                attributes['agent_control.baseline'] = baseline
         # A decision that took no time, so the span opens and closes on the spot.
         with variable.logfire_instance.span(_CONFIG_HINT_MESSAGE, _span_name=_CONFIG_HINT_SPAN_NAME, **attributes):
             pass

@@ -121,6 +121,25 @@ its own budget: a baseline over it loses its `tool_definitions`, and one still o
 left off entirely. Either way `agent_control.baseline_reduction` on the span says which happened, so
 a partial baseline is partial on the record.
 
+How much of the baseline the span carries is `AgentControl(baseline=...)`, and
+`agent_control.baseline_content` on the span says which:
+
+- `'text'` (the default) carries the baseline as described above.
+- `'structure'` carries what there is without what it says: each instruction block's `id` and
+  `dynamic` flag, each tool's name, toolset, and parameter names, the model, and the canonical
+  settings -- no instruction text and no descriptions. A static block with no `id` has nothing left to
+  show without its text, so it is left out, as a dynamic block with no `id` always is. The editor can
+  still offer an override per block and per tool, but has no code text to start from or diff against.
+- `'off'` carries no baseline (`agent_control.baseline_reduction` is `'omitted'` and
+  `agent_control.baseline_bytes` is absent). The span still names the agent and its variable, so the
+  agent is still listed.
+
+`agent_control.baseline_sha256` is the digest of the baseline *with* its text in every mode, so one
+agent's code reports one digest whatever the span carries, and a change to a prompt is still a change.
+It can be checked against `agent_control.baseline` only when the content is `'text'` and nothing was
+reduced. `agent_control.baseline_bytes` is the size of the baseline the span reports, before any
+reduction.
+
 Install the extra:
 
 uv:
@@ -661,8 +680,9 @@ reach it.
   agent identity and variable,
   whether or not a config resolved. It carries `agent_control.variable_name`,
   `agent_control.agent_name`, `agent_control.framework`, `agent_control.baseline_source`,
-  `agent_control.schema_sha256`, `agent_control.baseline`, `agent_control.baseline_reduction`,
-  `agent_control.baseline_bytes`, `agent_control.resolution_reason`, `agent_control.baseline_sha256`,
+  `agent_control.schema_sha256`, `agent_control.baseline_content`, `agent_control.baseline`,
+  `agent_control.baseline_reduction`, `agent_control.baseline_bytes`,
+  `agent_control.resolution_reason`, `agent_control.baseline_sha256`,
   and -- when the Logfire instance knows them -- `agent_control.service_name`,
   `agent_control.environment`, and `agent_control.service_version`. It is emitted on the Logfire
   instance the variable belongs to rather than on the run's tracer, because it is addressed to the

@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any
+from typing import Any, Literal
 
 import logfire
 import pytest
+from inline_snapshot import snapshot
 from logfire.testing import CaptureLogfire
 from logfire.variables import Rollout, VariableConfig, VariablesConfig
 from logfire.variables.local import LocalVariableProvider
@@ -245,6 +246,80 @@ async def test_the_hint_lists_every_instruction_block(capfire: CaptureLogfire) -
     # `UNNAMED: no declared id.` is absent entirely: the function declared no id, so there is nothing
     # to address it by, and it is dynamic, so there is no text to report. Nothing left to say about it.
     assert 'UNNAMED' not in attributes['agent_control.baseline']
+
+
+def documented_agent(name: str, mode: Literal['text', 'structure', 'off']) -> Agent[None, str]:
+    """An agent with text in every place a baseline can quote it from, reporting `mode`."""
+
+    def lookup(city: str) -> str:
+        """INTERNAL: look up a city.
+
+        Args:
+            city: INTERNAL: the city to look up.
+        """
+        return city  # pragma: no cover - advertised only; the test model's call is not checked
+
+    return Agent(
+        TestModel(call_tools=[]),
+        name=name,
+        instructions='INTERNAL: you are a checkout assistant.',
+        model_settings={'temperature': 0.3},
+        tools=[lookup],
+        toolsets=[weather_toolset()],
+        capabilities=[AgentControl(baseline=mode)],
+    )
+
+
+async def test_a_structure_baseline_lists_what_there_is_without_what_it_says(capfire: CaptureLogfire) -> None:
+    with variables_provider(capfire, VariablesConfig(variables={})):
+        # A block with no `id` -- here an unnamed `run(instructions=...)` string -- has nothing left to
+        # show once its text is gone, so it is left out, like a dynamic block with no `id` always is.
+        await documented_agent('structure_snapshot', 'structure').run(
+            'hello', instructions='INTERNAL: an unnamed block.'
+        )
+
+    attributes = hints(capfire)[0]
+    assert attributes['agent_control.baseline_content'] == 'structure'
+    assert attributes['agent_control.baseline_reduction'] == 'none'
+    assert attributes['agent_control.baseline_bytes'] == len(attributes['agent_control.baseline'].encode())
+    assert baseline(attributes) == snapshot(
+        {
+            'instructions': [{'id': 'agent', 'dynamic': False}, {'id': 'toolset:weather', 'dynamic': True}],
+            'model': 'test:test',
+            'settings': {'temperature': 0.3},
+            'tool_definitions': [
+                {'name': 'lookup', 'parameters': {'city': {}}, 'toolset': '<agent>'},
+                {'name': 'get_weather', 'parameters': {'city': {}}, 'toolset': 'weather'},
+            ],
+        }
+    )
+    assert 'INTERNAL' not in attributes['agent_control.baseline']
+
+
+async def test_an_agent_reporting_no_baseline_is_still_listed(capfire: CaptureLogfire) -> None:
+    with variables_provider(capfire, VariablesConfig(variables={})):
+        await documented_agent('no_baseline', 'off').run('hello')
+
+    attributes = hints(capfire)[0]
+    assert attributes['agent_control.variable_name'] == 'agent__no_baseline'
+    assert attributes['agent_control.baseline_content'] == 'off'
+    assert attributes['agent_control.baseline_reduction'] == 'omitted'
+    assert 'agent_control.baseline' not in attributes
+    assert 'agent_control.baseline_bytes' not in attributes
+    assert not any('INTERNAL' in str(value) for value in attributes.values())
+
+
+async def test_the_baseline_digest_is_the_codes_whatever_the_span_carries(capfire: CaptureLogfire) -> None:
+    # The digest is over the baseline with its text in every mode, so one agent's code reports one
+    # digest however much of it the span carries, and a change to its text is still a change.
+    with variables_provider(capfire, VariablesConfig(variables={})):
+        for mode in ('text', 'structure', 'off'):
+            await documented_agent(f'digest_{mode}', mode).run('hello')
+
+    digests = {attributes['agent_control.baseline_sha256'] for attributes in hints(capfire)}
+    assert len(digests) == 1
+    text = next(attributes for attributes in hints(capfire) if attributes['agent_control.baseline_content'] == 'text')
+    assert digests == {hashlib.sha256(canonical_json(baseline(text))).hexdigest()}
 
 
 async def test_a_dynamic_blocks_rendered_text_never_reaches_the_hint(capfire: CaptureLogfire) -> None:

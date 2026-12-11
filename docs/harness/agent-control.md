@@ -321,6 +321,14 @@ definitions are left out, and if it still does not fit it is left out entirely. 
 says which of the two happened, so a config created from it is never quietly a config for a different
 agent than the one you wrote.
 
+**Keeping your prompts out of the baseline.** If your instructions or tool descriptions shouldn't leave
+your deployment, pass `AgentControl(baseline='structure')`: the hint then lists each instruction block
+by its `id` and whether it's computed per request, and each tool by name, toolset and parameter names,
+with no text and no descriptions. Logfire can still offer you an override per block and per tool, but
+has no code text to show you or diff against. `AgentControl(baseline='off')` sends no baseline at all;
+the agent is still listed in Logfire. Either way `agent_control.baseline_sha256` is still the digest of
+your code's whole baseline, so Logfire can tell when it changed.
+
 ## Which agent in Logfire it controls
 
 The agent's `name`, which you have to **set explicitly** -- `AgentControl` refuses an agent that has
