@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol, cast
+from typing import Protocol, cast
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -51,7 +51,7 @@ class LogfireQueryClient(Protocol):
         min_timestamp: datetime,
         max_timestamp: datetime | None = None,
         limit: int | None = None,
-    ) -> Mapping[str, Any]: ...  # pragma: no cover
+    ) -> Mapping[str, object]: ...  # pragma: no cover
 
 
 def _literal(value: str) -> str:
@@ -59,21 +59,33 @@ def _literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _json(value: Any) -> Any:
+def _json(value: object) -> object:
     """Logfire returns a JSON attribute either decoded or as its JSON text."""
     if isinstance(value, str):
         try:
-            return json.loads(value)
+            return cast(object, json.loads(value))
         except ValueError:
             return value
     return value
 
 
-def _text(value: Any) -> str:
+def _text(value: object) -> str:
     return value if isinstance(value, str) else json.dumps(value, default=str)
 
 
-def _response_part(part: dict[str, Any]) -> ModelResponsePart:
+def _list(value: object) -> list[object]:
+    return cast(list[object], value) if isinstance(value, list) else []
+
+
+def _dicts(value: object) -> list[dict[str, object]]:
+    return [cast(dict[str, object], item) for item in _list(value) if isinstance(item, dict)]
+
+
+def _str_or_none(value: object) -> str | None:
+    return None if value is None else str(value)
+
+
+def _response_part(part: dict[str, object]) -> ModelResponsePart:
     kind = part.get('type')
     if kind == 'text':
         return TextPart(content=_text(part.get('content', '')))
@@ -82,13 +94,19 @@ def _response_part(part: dict[str, Any]) -> ModelResponsePart:
     if kind == 'tool_call':
         return ToolCallPart(
             tool_name=str(part.get('name', '')),
-            args=cast(dict[str, Any] | str | None, part.get('arguments')),
+            args=_arguments(part.get('arguments')),
             tool_call_id=str(part.get('id', '')),
         )
     return TextPart(content=f'[{kind}]')
 
 
-def _request_part(part: dict[str, Any], role: Any) -> ModelRequestPart:
+def _arguments(value: object) -> dict[str, object] | str | None:
+    if isinstance(value, dict):
+        return cast(dict[str, object], value)
+    return value if isinstance(value, str) else None
+
+
+def _request_part(part: dict[str, object], role: object) -> ModelRequestPart:
     kind = part.get('type')
     if kind == 'tool_call_response':
         return ToolReturnPart(
@@ -101,7 +119,7 @@ def _request_part(part: dict[str, Any], role: Any) -> ModelRequestPart:
     return UserPromptPart(content=f'[{kind}]')
 
 
-def otel_to_messages(otel_messages: Any) -> list[ModelMessage]:
+def otel_to_messages(otel_messages: object) -> list[ModelMessage]:
     """Rebuild `ModelMessage`s from the gen_ai message format of `pydantic_ai.all_messages`.
 
     The format keeps the text, tool calls, tool results and thinking of each message, not every field of the original
@@ -109,12 +127,9 @@ def otel_to_messages(otel_messages: Any) -> list[ModelMessage]:
     (images, files) become a short text placeholder.
     """
     messages: list[ModelMessage] = []
-    for message in otel_messages if isinstance(otel_messages, list) else []:
-        if not isinstance(message, dict):
-            continue
-        message = cast(dict[str, Any], message)
+    for message in _dicts(otel_messages):
         role = message.get('role')
-        parts = [cast(dict[str, Any], part) for part in message.get('parts') or [] if isinstance(part, dict)]
+        parts = _dicts(message.get('parts'))
         if not parts:
             continue
         if role == 'assistant':
@@ -201,10 +216,10 @@ class LogfireHistorySource:
             )
         self._scope = ' AND '.join(conditions)
 
-    async def _query(self, sql: str, limit: int) -> list[dict[str, Any]]:
+    async def _query(self, sql: str, limit: int) -> list[dict[str, object]]:
         now = datetime.now(UTC)
         result = await self._client.query_json_rows(sql, min_timestamp=now - self._lookback, limit=limit)
-        return list(result.get('rows') or [])
+        return _dicts(result.get('rows'))
 
     def _where(self, conversation_id: str | None, run_id: str | None) -> str:
         where = self._scope
@@ -247,7 +262,11 @@ class LogfireHistorySource:
         )
         rows = await self._query(sql, self._max_runs)
         runs = [
-            _Run(str(row['span_id']), row.get('conversation_id'), otel_to_messages(_json(row.get('messages'))))
+            _Run(
+                str(row['span_id']),
+                _str_or_none(row.get('conversation_id')),
+                otel_to_messages(_json(row.get('messages'))),
+            )
             for row in rows
         ]
         return _rank(runs, terms, limit, context_lines)
@@ -262,8 +281,8 @@ class LogfireHistorySource:
         return [
             RunRecord(
                 run_id=str(row['span_id']),
-                conversation_id=row.get('conversation_id'),
-                agent_name=row.get('agent_name'),
+                conversation_id=_str_or_none(row.get('conversation_id')),
+                agent_name=_str_or_none(row.get('agent_name')),
                 started_at=datetime.fromisoformat(str(row['start_timestamp'])),
             )
             for row in await self._query(sql, 10_000)
@@ -279,14 +298,15 @@ class LogfireHistorySource:
         rows = await self._query(sql, 1)
         if not rows:
             return []
-        messages = otel_to_messages(_json(rows[0].get('messages')))
-        return messages[int(rows[0].get('new_index') or 0) :]
+        # Slice the stored entries, not the rebuilt messages: an entry with no parts rebuilds to nothing.
+        new_index = int(str(rows[0].get('new_index') or 0))
+        return otel_to_messages(_list(_json(rows[0].get('messages')))[new_index:])
 
 
 def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int) -> list[HistoryMatch]:
     """Rank the messages of `runs` against `terms` and return windows around the best, without repeating a message."""
     documents = [
-        (run_index, position, Counter(tokenize(format_message(message, terms=None))))
+        (run_index, position, Counter(tokenize(_searchable_text(message))))
         for run_index, run in enumerate(runs)
         for position, message in enumerate(run.messages)
     ]
@@ -302,17 +322,17 @@ def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int
         Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B),
     )
     matches: list[HistoryMatch] = []
-    shown: set[tuple[int, int]] = set()
+    shown: dict[int, set[int]] = {}
     for index, _ in ranked:
         if len(matches) == limit:
             break
         run_index, position, _ = candidates[index]
-        if (run_index, position) in shown:
+        run_shown = shown.setdefault(run_index, set())
+        if position in run_shown:
             continue
         run = runs[run_index]
-        start = max(0, position - context_lines)
-        end = min(len(run.messages), position + context_lines + 1)
-        shown.update((run_index, shown_position) for shown_position in range(start, end))
+        start, end = _window(position, len(run.messages), context_lines, run_shown)
+        run_shown.update(range(start, end))
         matches.append(
             HistoryMatch(
                 messages=run.messages[start:end],
@@ -322,3 +342,19 @@ def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int
             )
         )
     return matches
+
+
+def _searchable_text(message: ModelMessage) -> str:
+    """The text a message is ranked on: what `format_message` shows, plus thinking, which it leaves out.
+
+    Logfire selects runs on all their stored text, thinking included, so ranking leaves none of it out either.
+    """
+    thinking = [part.content for part in message.parts if isinstance(part, ThinkingPart)]
+    return ' '.join([format_message(message, terms=None), *thinking])
+
+
+def _window(position: int, size: int, context_lines: int, shown: set[int]) -> tuple[int, int]:
+    """The window around `position`, stopping short of messages an earlier match already showed, so none repeats."""
+    start = max(max((p for p in shown if p < position), default=-1) + 1, position - context_lines)
+    end = min(min((p for p in shown if p > position), default=size), position + context_lines + 1)
+    return start, end

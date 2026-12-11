@@ -9,8 +9,8 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
 
 import pytest
 
@@ -35,8 +35,8 @@ from ...conftest import IsDatetime
 
 
 class FakeClient:
-    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
-        self.rows = rows or []
+    def __init__(self, rows: list[dict[str, object]] | None = None) -> None:
+        self.rows: list[dict[str, object]] = rows or []
         self.calls: list[tuple[str, int | None]] = []
 
     async def query_json_rows(
@@ -46,7 +46,7 @@ class FakeClient:
         min_timestamp: datetime,
         max_timestamp: datetime | None = None,
         limit: int | None = None,
-    ) -> Mapping[str, Any]:
+    ) -> Mapping[str, object]:
         assert min_timestamp.tzinfo is not None
         self.calls.append((sql, limit))
         return {'columns': [], 'rows': self.rows}
@@ -59,10 +59,18 @@ def _selecting_terms(sql: str) -> list[str]:
     return list(dict.fromkeys(_TERM.findall(sql)))
 
 
+@dataclass
+class Conversation:
+    conversation_id: str
+    span_id: str
+    ts: int
+    text: str
+
+
 class LogfireLikeClient(FakeClient):
     """Applies a search's selection the way Logfire would: the query's words, best run per conversation, the limit."""
 
-    def __init__(self, conversations: list[dict[str, Any]]) -> None:
+    def __init__(self, conversations: list[Conversation]) -> None:
         super().__init__()
         self.conversations = conversations
 
@@ -73,28 +81,29 @@ class LogfireLikeClient(FakeClient):
         min_timestamp: datetime,
         max_timestamp: datetime | None = None,
         limit: int | None = None,
-    ) -> Mapping[str, Any]:
+    ) -> Mapping[str, object]:
         await super().query_json_rows(sql, min_timestamp=min_timestamp, limit=limit)
         terms = _selecting_terms(sql)
-        scored = [(sum(term in c['text'].lower() for term in terms), c) for c in self.conversations]
-        ranked = sorted((item for item in scored if item[0]), key=lambda item: (item[0], item[1]['ts']), reverse=True)
-        return {
-            'rows': [
-                {'span_id': c['span_id'], 'conversation_id': c['conversation_id'], 'messages': [_user(c['text'])]}
-                for _, c in ranked[:limit]
-            ]
-        }
+        scored = [(sum(term in c.text.lower() for term in terms), c) for c in self.conversations]
+        ranked = sorted((item for item in scored if item[0]), key=lambda item: (item[0], item[1].ts), reverse=True)
+        rows: list[dict[str, object]] = [
+            {'span_id': c.span_id, 'conversation_id': c.conversation_id, 'messages': [_user(c.text)]}
+            for _, c in ranked[:limit]
+        ]
+        return {'rows': rows}
 
 
-def _user(text: str) -> dict[str, Any]:
+def _user(text: str) -> dict[str, object]:
     return {'role': 'user', 'parts': [{'type': 'text', 'content': text}]}
 
 
-def _assistant(text: str) -> dict[str, Any]:
+def _assistant(text: str) -> dict[str, object]:
     return {'role': 'assistant', 'parts': [{'type': 'text', 'content': text}]}
 
 
-def _run(span_id: str, conversation_id: str | None, messages: list[dict[str, Any]], *, as_text: bool = False):
+def _run(
+    span_id: str, conversation_id: str | None, messages: list[dict[str, object]], *, as_text: bool = False
+) -> dict[str, object]:
     return {
         'span_id': span_id,
         'conversation_id': conversation_id,
@@ -157,6 +166,23 @@ class TestOtelToMessages:
             ),
         ]
 
+    def test_tool_call_arguments_as_text_or_missing(self) -> None:
+        (response,) = otel_to_messages(
+            [
+                {
+                    'role': 'assistant',
+                    'parts': [
+                        {'type': 'tool_call', 'id': 'c1', 'name': 'a', 'arguments': '{"x": 1}'},
+                        {'type': 'tool_call', 'id': 'c2', 'name': 'b', 'arguments': 3},
+                    ],
+                }
+            ]
+        )
+        assert [(p.args, p.tool_call_id) for p in response.parts if isinstance(p, ToolCallPart)] == [
+            ('{"x": 1}', 'c1'),
+            (None, 'c2'),
+        ]
+
     def test_ignores_what_is_not_a_message_list(self) -> None:
         assert otel_to_messages('not json') == []
         assert otel_to_messages(None) == []
@@ -199,13 +225,8 @@ class TestLogfireHistorySource:
 
     async def test_rare_words_beat_recent_common_ones(self) -> None:
         """An older conversation holding the rare words is read even when newer ones fill `max_runs` on a common word."""
-        conversations = [
-            {'conversation_id': f'c{i}', 'span_id': f's{i}', 'ts': 100 + i, 'text': f'about the plan {i}'}
-            for i in range(25)
-        ]
-        conversations.append(
-            {'conversation_id': 'old', 'span_id': 'old', 'ts': 1, 'text': 'about the retry policy: back off'}
-        )
+        conversations = [Conversation(f'c{i}', f's{i}', 100 + i, f'about the plan {i}') for i in range(25)]
+        conversations.append(Conversation('old', 'old', 1, 'about the retry policy: back off'))
         client = LogfireLikeClient(conversations)
         source = LogfireHistorySource(client, service_name='svc', max_runs=20)
         matches = await source.search(
@@ -275,7 +296,7 @@ class TestLogfireHistorySource:
     async def test_run_history_returns_the_runs_own_messages(self) -> None:
         client = FakeClient([{'messages': [_user('old'), _user('new')], 'new_index': '1'}])
         history = await LogfireHistorySource(client, service_name='svc').run_history(run_id='s1')
-        assert [m.parts[0].content for m in history] == ['new']  # pyright: ignore[reportAttributeAccessIssue]
+        assert history == [ModelRequest(parts=[UserPromptPart(content='new', timestamp=IsDatetime())])]
         assert await LogfireHistorySource(FakeClient(), service_name='svc').run_history(run_id='nope') == []
 
     async def test_through_conversation_search(self) -> None:
@@ -291,3 +312,28 @@ class TestLogfireHistorySource:
         assert rendered.startswith('Found')
         assert 'which courier for 31 kg?' in rendered
         assert "attributes->>'gen_ai.conversation.id' = 'c1'" in client.calls[0][0]
+
+    async def test_overlapping_windows_never_repeat_a_message(self) -> None:
+        texts = ['x', 'alpha', 'y', 'alpha', 'z']
+        client = FakeClient([_run('span-1', 'c1', [_user(t) for t in texts])])
+        source = LogfireHistorySource(client, service_name='svc')
+        matches = await source.search('alpha', conversation_id=None, run_id=None, limit=5, context_lines=1)
+        positions = [m.first_index + i for m in matches for i in range(len(m.messages)) if m.first_index is not None]
+        assert sorted(positions) == [0, 1, 2, 3, 4]
+        assert len(positions) == len(set(positions))
+
+    async def test_matches_text_that_only_thinking_holds(self) -> None:
+        thinking: dict[str, object] = {'role': 'assistant', 'parts': [{'type': 'thinking', 'content': 'use freight'}]}
+        client = FakeClient([_run('span-1', 'c1', [_user('hi'), thinking])])
+        source = LogfireHistorySource(client, service_name='svc')
+        matches = await source.search('freight', conversation_id=None, run_id=None, limit=3, context_lines=0)
+        assert [m.first_index for m in matches] == [1]
+
+    async def test_run_history_slices_before_dropping_empty_entries(self) -> None:
+        empty: dict[str, object] = {'role': 'user', 'parts': []}
+        client = FakeClient([{'messages': [empty, _user('first own'), _user('second own')], 'new_index': 1}])
+        history = await LogfireHistorySource(client, service_name='svc').run_history(run_id='s1')
+        assert history == [
+            ModelRequest(parts=[UserPromptPart(content='first own', timestamp=IsDatetime())]),
+            ModelRequest(parts=[UserPromptPart(content='second own', timestamp=IsDatetime())]),
+        ]
