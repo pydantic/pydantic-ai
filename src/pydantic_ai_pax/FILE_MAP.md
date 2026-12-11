@@ -248,6 +248,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `runtime/image_codec.py` | image bytes for a prompt, from the terminal or the web UI: the size and pixel limits, `encode_image` (PNG, oriented, at most 1024 pixels on its longest side, without metadata), and `decode_images`, a bounded batch of base64 uploads; no terminal imports |
 | `ui/rendering/theme.py` | Existing brand roles, fixed shades for a light terminal background, opt-in Termflow palette scope, `color()`, `sgr()`, `prompt_background()`, `roles()` |
 | `ui/terminal_background.py` | asks the terminal for its background colour once at startup (OSC 11, ended by DA1), else reads `COLORFGBG`; drops a late reply when the editor opens |
+| `ui/terminal_osc.py` | shared VT-terminal gating (`terminal_writable`, `write_terminal_osc`), tmux DCS passthrough, OSC 9 notifications, OSC 0 tab titles (`SAVE_TITLE`/`RESTORE_TITLE`), and OSC 9;4 progress with terminal detection |
 | `ui/rendering/recolor.py` | repaints retained styled transcript lines in a newly selected theme |
 | `ui/menus/theme_picker.py` | `/theme` picker over Termflow's bundled palettes |
 | `ui/rendering/spinners.py` | the working-animation catalogue: builtins, plugin `get_spinners`, the user's `spinners.json`, `Spinners` |
