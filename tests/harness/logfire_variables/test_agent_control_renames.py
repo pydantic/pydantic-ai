@@ -7,7 +7,7 @@ its name. These tests pin both sides: what the model receives, and what everythi
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -252,7 +252,7 @@ async def stream_weather_then_finish(
         yield {0: DeltaToolCall(name='weather_now', json_args='{"city": "Paris"}', tool_call_id='call')}
 
 
-def event_tool_names(events: list[AgentStreamEvent]) -> list[tuple[str, str]]:
+def event_tool_names(events: Sequence[AgentStreamEvent | AgentRunResultEvent[Any]]) -> list[tuple[str, str]]:
     """The tool name each event that carries one shows its consumer, with the event's kind."""
     names: list[tuple[str, str]] = []
     for event in events:
