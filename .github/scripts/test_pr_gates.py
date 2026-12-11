@@ -25,6 +25,11 @@ from pydantic import BaseModel, Field
 
 WORKFLOW = Path(__file__).parent.parent / 'workflows' / 'pr-gates.yml'
 REVIEW_WORKFLOW = WORKFLOW.with_name('pr-review-gates.yml')
+# What the pending step publishes for the cleanup step to read.
+GATE_LIST = json.dumps(
+    ['Gate: clean douwebot approval', 'Gate: .github changes by a maintainer', 'Gate: review findings dispositioned'],
+    separators=(',', ':'),
+)
 PATH = f'.github/api-compatibility-waivers/{"a" * 64}.json'
 OTHER_PATH = f'.github/api-compatibility-waivers/{"b" * 64}.json'
 ALLOWLIST = '.github/api-compatibility-allowlist.json'
@@ -616,12 +621,12 @@ console.log(JSON.stringify(results));
             continue
         assert output['returncode'] == 0
         if scenario == 'checks-group':
-            assert output['outputs'] == {'group': OLD_HEAD, 'head': OLD_HEAD, 'active': 'true'}
+            assert output['outputs'] == {'group': OLD_HEAD, 'head': OLD_HEAD, 'gates': GATE_LIST, 'active': 'true'}
             assert output['calls'] == [['run', {'owner': 'pydantic', 'repo': 'pydantic-ai', 'run_id': 900}]]
         else:
             expected: dict[str, str | int] = {'number': 8, 'head': OLD_HEAD, 'repository': 888}
             if outcome == 'active':
-                expected['active'] = 'true'
+                expected |= {'gates': GATE_LIST, 'active': 'true'}
             assert output['outputs'] == expected
             # A review run cannot name a fork's owner, so it looks the branch up across repositories.
             lookup = (
@@ -1785,6 +1790,7 @@ def test_the_publisher_marks_the_gates_it_left_pending_as_error_when_the_job_fai
     pending = next(step for step in steps if step.id == 'pending')
     cleanup = steps[-1]
     assert "core.setOutput('head', head);" in pending.settings['script']
+    assert "core.setOutput('gates', JSON.stringify(gates));" in pending.settings['script']
     assert cleanup.condition == "failure() && steps.pending.outputs.active == 'true'"
     assert cleanup.uses == pending.uses
     assert (
@@ -1792,13 +1798,17 @@ def test_the_publisher_marks_the_gates_it_left_pending_as_error_when_the_job_fai
         == pending.settings['github-token']
         == '${{ steps.status-token.outputs.token }}'
     )
-    assert cleanup.env == {'HEAD_SHA': '${{ steps.pending.outputs.head }}'}
+    assert cleanup.env == {
+        'HEAD_SHA': '${{ steps.pending.outputs.head }}',
+        'GATES': '${{ steps.pending.outputs.gates }}',
+    }
     script = cleanup.settings['script']
     assert '${{' not in script
     assert "state: 'error'" in script
     assert "status.state !== 'pending' || status.target_url !== url" in script
-    for gate in re.findall(r"'(Gate: [^']+)'", pending.settings['script']):
-        assert f"'{gate}'" in script
+    # The pending step's list is the only one, so the cleanup can't miss a gate it marks pending.
+    assert 'JSON.parse(process.env.GATES)' in script
+    assert not re.findall(r"'Gate: [^']+'", script)
 
 
 def stub_main(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, merged_files: dict[str, str]) -> ReviewGitHub:
