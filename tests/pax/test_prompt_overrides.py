@@ -1,4 +1,9 @@
-"""Per-prompt `$MODEL`, `$MODEL+EFFORT`, and `+EFFORT` one-turn overrides."""
+"""Per-prompt `$MODEL`, `$MODEL+EFFORT`, and `+EFFORT` one-turn overrides.
+
+Not VCR tests: a cassette records the requests sent, not how many models were entered or
+closed. There is no provider exchange to record here — the model resolver and settings
+store are fakes, so the claim is about which model/settings Pax builds for one turn.
+"""
 
 from collections.abc import AsyncIterator, Sequence
 from io import StringIO

@@ -2224,17 +2224,24 @@ class Session(Generic[DepsT, OutputT]):
         resolved_models: dict[str, Model] | None = None,
     ) -> AgentRunResult[OutputT]:
         """`prompt` with the wiring a per-prompt override needs; see `_enter_resolved_models` for the handoff."""
-        if self._running:
-            raise RuntimeError('A conversation can only run one prompt at a time')
-        if model is not None:
-            _refuse_override_if_group(self._base_agent, self.plugins)
+        # Enter the override models first: the refusals below raise before the turn's `finally`, and
+        # the caller (`take_models`) has already given them up, so entering here is what puts them on
+        # `_end_turn_models`'s stack on every path; the `finally` after the refusals settles them.
+        await self._enter_resolved_models(resolved_models)
+        try:
+            if self._running:
+                raise RuntimeError('A conversation can only run one prompt at a time')
+            if model is not None:
+                _refuse_override_if_group(self._base_agent, self.plugins)
+        except BaseException:
+            await self._end_turn_models()
+            raise
         content = self._prompt_content(text, images)
         submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
         self._running = self._in_turn = True
         self._accepting_steering = True
         with session_context(self.summary.id), self._folder_authority():
             try:
-                await self._enter_resolved_models(resolved_models)
                 previous = self._messages
                 run_id = str(uuid4())
                 candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
