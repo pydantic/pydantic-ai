@@ -34,6 +34,7 @@ from ..messages import (
     FunctionToolResultEvent,
     ModelResponse,
     ModelResponseEndEvent,
+    ModelResponseOrigin,
     ModelResponseRejectedEvent,
     ModelResponseStartEvent,
     ModelSettingsDeltaEvent,
@@ -236,6 +237,12 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         default_factory=list[TextPartDelta | ThinkingPartDelta | ToolCallPartDelta]
     )
     """Deltas used to bring `_open_part` up to date only if a synthetic end event is needed."""
+    _open_response_origin: ModelResponseOrigin | None = field(default=None, init=False)
+    """The origin of the model response whose start was handled and whose end wasn't yet.
+
+    An end for any other origin is stale, like a superseded durable execution's that arrives after its successor
+    started, or one already applied: it must not close what the current response has open.
+    """
     _response_tool_calls: dict[str, str] = field(default_factory=dict[str, str], init=False)
     """The tool calls the current model response streamed, by `tool_call_id`, with their tool names.
 
@@ -465,7 +472,11 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             case ModelResponseStartEvent():
                 async for e in self._start_response():
                     yield e
+                self._open_response_origin = event.origin
             case ModelResponseEndEvent():
+                if event.origin != self._open_response_origin:
+                    return
+                self._open_response_origin = None
                 async for e in self._end_response(event):
                     yield e
             # The cases cover the event union, so the match never falls through.
@@ -540,6 +551,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         """
         if event.status == 'complete':
             return
+        if event.response is not None:
+            self._restamp_response_tool_calls(event.response)
         # Through `handle_event`, as the ends the model streams are, so what a protocol adds to those applies.
         if (end := self._pop_open_part_end()) is not None:
             async for e in self.handle_event(end):
@@ -548,6 +561,24 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             return
         async for e in self._answer_response_tool_calls(cancelled=event.status == 'interrupted'):
             yield e
+
+    def _restamp_response_tool_calls(self, response: ModelResponse) -> None:
+        """Take each of the response's tool calls by its final name and `ui_visibility`, not the ones it started with.
+
+        A name streamed in pieces can first match another tool, and the parts manager stamps a call again from the
+        tool its grown name names, which the response's parts carry. A call that turns out `'private'` is sent
+        nothing more: its open part's end and its closing result are withheld.
+        """
+        for part in response.parts:
+            if not isinstance(part, ToolCallPart) or part.tool_call_id not in self._response_tool_calls:
+                continue
+            self._response_tool_calls[part.tool_call_id] = part.tool_name
+            if ui_visibility_of(part, call_visibility=None, default=self.default_ui_visibility) != 'private':
+                continue
+            self._call_ui_visibilities[part.tool_call_id] = 'private'
+            open_part = self._open_part
+            if isinstance(open_part, ToolCallPart) and open_part.tool_call_id == part.tool_call_id:
+                self._hidden_part_indices.add(self._open_part_index)
 
     async def _answer_response_tool_calls(
         self, *, cancelled: bool, content: str | None = None

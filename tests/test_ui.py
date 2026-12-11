@@ -1242,6 +1242,83 @@ async def test_event_stream_response_boundary_hooks():
     )
 
 
+@pytest.mark.parametrize('status', ['failed', 'interrupted'])
+async def test_event_stream_response_end_withholds_a_call_whose_grown_name_is_private(
+    status: Literal['failed', 'interrupted'],
+):
+    """A call whose name grew into a `'private'` tool's is closed by its final name and stamp: nothing of it is sent.
+
+    The response's end carries the call as the parts manager stamped it after the name delta. A model can't be made
+    to split a tool name across deltas on demand, so the events are built by hand.
+    """
+    origin = ModelResponseOrigin(run_id='run', run_step=1)
+    started = ToolCallPart('search', None, tool_call_id='c1')
+    grown = ToolCallPart('search_internal', '{"q": ', tool_call_id='c1', ui_visibility='private')
+
+    async def event_generator():
+        yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+        yield PartStartEvent(index=0, part=started)
+        yield PartDeltaEvent(index=0, delta=ToolCallPartDelta(tool_name_delta='_internal', tool_call_id='c1'))
+        yield PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='{"q": ', tool_call_id='c1'))
+        yield ModelResponseEndEvent(origin=origin, status=status, response=ModelResponse(parts=[grown]))
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hi')])
+    events = [event async for event in DummyUIEventStream(run_input=request).transform_stream(event_generator())]
+
+    # Neither the call's end nor a closing result for it is sent.
+    assert events == snapshot(
+        [
+            '<stream>',
+            '<response>',
+            "<tool-call name='search'>None",
+            'None',
+            '{"q": ',
+            '</response>',
+            '<request>',
+            '</request>',
+            '</stream>',
+        ]
+    )
+
+
+async def test_event_stream_ignores_a_stale_end_of_a_superseded_execution():
+    """A late `'failed'` end from a durable execution that a retry superseded leaves the retry's tool call alone.
+
+    The engine can deliver the earlier execution's end after its successor started streaming, so only the end of the
+    response that is open closes anything. A durable engine's delivery order can't be produced on demand, so the
+    events are built by hand.
+    """
+    first = ModelResponseOrigin(run_id='run', run_step=1)
+    retry = ModelResponseOrigin(run_id='run', run_step=1, execution_attempt=2)
+    call = ToolCallPart('lookup', {'q': 'x'}, tool_call_id='c1')
+
+    async def event_generator():
+        yield ModelResponseStartEvent(origin=first, model_name='a', provider_name=None)
+        yield ModelResponseEndEvent(origin=first, status='superseded', response=None)
+        yield ModelResponseStartEvent(origin=retry, model_name='a', provider_name=None)
+        yield PartStartEvent(index=0, part=call)
+        yield ModelResponseEndEvent(origin=first, status='failed', response=None, error='late')
+        yield PartEndEvent(index=0, part=call)
+        yield ModelResponseEndEvent(origin=retry, status='complete', response=None)
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hi')])
+    events = [event async for event in DummyUIEventStream(run_input=request).transform_stream(event_generator())]
+
+    # No synthetic result answers `c1`: the retry's call ends as streamed.
+    assert events == snapshot(
+        [
+            '<stream>',
+            '<response>',
+            '</response>',
+            '<response>',
+            "<tool-call name='lookup'>{'q': 'x'}",
+            "</tool-call name='lookup'>",
+            '</response>',
+            '</stream>',
+        ]
+    )
+
+
 async def test_event_stream_response_start_closes_the_open_part_and_response_of_the_previous_one():
     """A response that starts before the previous one ended closes its open part, then its response turn."""
     origin = ModelResponseOrigin(run_id='run', run_step=1)
