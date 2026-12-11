@@ -507,7 +507,8 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
 
 - The provider refused the run before its first step: the event stream has no `step_finish` event, and its last
   `error` event has a type the refusing provider hands over. That is `provider.go-limit` or `provider.quota` from Go,
-  and `provider.quota` or `provider.rate-limit` from Refuseless. OpenCode 2.2.5 retries a rate
+  and `provider.quota`, `provider.rate-limit`, `provider.transport`, `provider.internal` or `provider.auth` from
+  Refuseless, so the next link also takes a run Refuseless cannot serve. OpenCode 2.2.5 retries a rate
   limit within the run before it writes `provider.rate-limit`, and does not retry the other types; see `isRetryable`
   in [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts) and
   `toSessionError` in
@@ -518,8 +519,9 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   of that type.
 - The OpenCode Zen free link, which runs with no key, refused the run before its first step with `provider.auth`. Zen
   answers 403 `RegionError` for a model it does not serve in the runner's country, and OpenCode 2.2.5 types any 401 or
-  403 `provider.auth`. No key of the link's own is at fault, so the next link takes the run. A keyed link's
-  `provider.auth` still fails the run: it means a wrong or missing key.
+  403 `provider.auth`. No key of the link's own is at fault, so the next link takes the run. A Refuseless link hands
+  its `provider.auth` over too. A Go or Mistral link's `provider.auth` still fails the run: it means a wrong or
+  missing key.
 - A Mistral or Refuseless link rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
   names the link that restarts it.
@@ -678,7 +680,8 @@ the `PR Review Checks` cases included:
 - A Refuseless link's run config also declares the provider: its package, endpoint and key variable
   (`PROVIDER_DECLARATIONS`), so the run does not depend on the catalog OpenCode 2.2.5 fetches while it runs. It hands a
   run on after `provider.quota`, its [402 codes](https://docs.refuseless.com/guides/errors.md), or
-  `provider.rate-limit`, its 429 codes, before the run's first step, and restarts it after a `provider.rate-limit` once
+  `provider.rate-limit`, its 429 codes, before the run's first step, and after `provider.transport`,
+  `provider.internal` or `provider.auth` there, so an outage or a rejected key does not fail the run. It restarts it after a `provider.rate-limit` once
   it took steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
   mid-run included. Its string error codes do not print in the job log. Threat detection does not pass
   `REFUSELESS_API_KEY`, so it leaves a Refuseless link out, and its default chain is OpenCode Go alone. A Refuseless run sends Refuseless the same content a Go run

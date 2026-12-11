@@ -619,10 +619,10 @@ def test_run_span_counts_steps_and_tokens_past_lines_that_are_not_events(
             id='no-error-event',
         ),
         pytest.param(
-            [REFUSED[0], {'type': 'error', 'error': {'type': 'provider.auth', 'message': 'Invalid', 'status': 401}}],
+            [*FINISHED, {'type': 'error', 'error': {'type': 'provider.auth', 'status': 401}}],
             subprocess.CalledProcessError(1, 'opencode'),
             f'{REFUSELESS_LOG} failed with error type provider.auth, status 401.',
-            id='rejected-key',
+            id='rejected-key-after-a-step',
         ),
         pytest.param(
             [REFUSED[0], {'type': 'error', 'error': {'type': ['provider.quota'], 'status': 429}}],
@@ -653,7 +653,7 @@ def test_refuseless_failure_stays_on_refuseless(
     error: BaseException,
     log: str | None,
 ) -> None:
-    """Only a refusal or rate limit falls back to Go; the job fails as before.
+    """A failure after a step, other than a rate limit, or one of no handed-over type stays on Refuseless.
 
     A failed process names its error type in the job log. A timeout is not a failed process.
     """
@@ -664,6 +664,28 @@ def test_refuseless_failure_stays_on_refuseless(
     assert_runs_on(call, REFUSELESS)
     assert review_env.read_text(encoding='utf-8') == ''
     assert capsys.readouterr().out == ('' if log is None else log + '\n')
+
+
+@pytest.mark.parametrize(
+    ('kind', 'status'),
+    [
+        pytest.param('provider.transport', None, id='refused-connection'),
+        pytest.param('provider.internal', 500, id='500'),
+        pytest.param('provider.internal', 503, id='503'),
+        pytest.param('provider.auth', 401, id='401'),
+        pytest.param('provider.auth', 403, id='403'),
+    ],
+)
+def test_go_serves_a_run_refuseless_cannot_serve(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, kind: str, status: int | None
+) -> None:
+    """An outage or a rejected key before the first step hands the review to Go, without `restart_errors`."""
+    failed = [REFUSED[0], {'type': 'error', 'error': {'type': kind, **({'status': status} if status else {})}}]
+    invoked = fake_opencode(monkeypatch, (failed, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    douwebot_opencode_run.main()
+    assert_runs_on(invoked[0], REFUSELESS)
+    assert_runs_on(invoked[1], OPENCODE_GO)
+    assert review_env.read_text(encoding='utf-8') == 'engine=opencode\n'
 
 
 @pytest.mark.parametrize('refuseless_key', [None, ''])
@@ -957,7 +979,7 @@ def test_a_410_of_another_type_ends_the_chain(review_env: Path, monkeypatch: pyt
     """Only a 410 that OpenCode types `provider.invalid-request` reads as a model the provider no longer serves."""
     other = [REFUSED[0], {'type': 'error', 'error': {'type': 'provider.internal', 'status': 410}}]
     invoked = fake_opencode(monkeypatch, (other, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
-    chain = [{'model': REFUSELESS.model, 'secret': 'REFUSELESS_API_KEY'}, {'model': ZEN_HY4.model, 'secret': None}]
+    chain = [{'model': GO_HY4.model, 'secret': 'OPENCODE_API_KEY'}, {'model': ZEN_HY4.model, 'secret': None}]
     with pytest.raises(subprocess.CalledProcessError):
         review_on(review_env, json.dumps(chain))
     assert len(invoked) == 1
