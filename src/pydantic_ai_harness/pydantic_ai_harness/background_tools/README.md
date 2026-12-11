@@ -250,7 +250,7 @@ and lose its result. So inside an Absurd or pgtask task with
 tools and one would run in the background: usually before its first model request, or later if a
 background tool only becomes available mid-run, for example through `defer_loading` or a dynamic toolset.
 
-With DBOS, `ctx.in_flight` is unavailable until [#16537](https://github.com/pydantic/pydantic-ai/issues/16537), so
+With DBOS, `ctx.in_flight` is unavailable (see [#16537](https://github.com/pydantic/pydantic-ai/issues/16537)), so
 background tools run in the foreground there, with one `UserWarning` per run and no background instructions for the
 model. Put durable work in an explicit DBOS step and call that step from the tool. With a workspace attached, such a
 call runs alongside the response's other tool calls, each in a [workflow of its own](https://ai.pydantic.dev/durable_execution/dbos/#parallel-tool-execution), so recovery

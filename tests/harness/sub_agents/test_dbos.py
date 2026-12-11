@@ -156,7 +156,7 @@ async def test_child_workflow_rejects_options_that_need_the_parent_run(
 
 
 async def test_background_task_runs_in_the_foreground_and_survives_recovery(dbos: DBOS) -> None:
-    """DBOS has no `ctx.in_flight` until #14500, so nothing would wait for a background task."""
+    """DBOS has no `ctx.in_flight` (see #16537), so nothing would wait for a background task."""
     events = EventKinds()
     calls: list[str] = []
 

@@ -279,7 +279,7 @@ async def test_dbos_with_a_workspace_rejects_in_flight(dbos: DBOS) -> None:
     await in_flight_workflow()
     assert in_flight_errors == snapshot(
         [
-            '`ctx.in_flight` is not supported in DBOS runs yet: DBOS identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
+            '`ctx.in_flight` is not supported in DBOS runs yet: DBOS identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
         ]
     )
 

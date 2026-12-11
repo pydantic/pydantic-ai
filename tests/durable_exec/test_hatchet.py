@@ -1494,10 +1494,10 @@ async def test_non_durable_tool_runs_in_the_durable_task(app: App):
     """A tool with `durable=False` runs in the durable task's own code, not in a child task, where `ctx.in_flight` is refused."""
     assert await _result(app.run_inline_tool) == {'ran': True}
     assert app.inline_tool_contexts == ['DurableContext']
-    # Hatchet identifies child tasks by spawn order, so work running alongside the run is refused (#14500).
+    # Hatchet identifies child tasks by spawn order, so work running alongside the run is refused (see #16537).
     assert app.inline_in_flight_errors == snapshot(
         [
-            '`ctx.in_flight` is not supported in Hatchet runs yet: Hatchet identifies each recorded task by the order it starts in, so on recovery work running alongside the run could start its tasks in a different order and read the recorded result of another task (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+            '`ctx.in_flight` is not supported in Hatchet runs yet: Hatchet identifies each recorded task by the order it starts in, so on recovery work running alongside the run could start its tasks in a different order and read the recorded result of another task (see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
         ]
     )
 

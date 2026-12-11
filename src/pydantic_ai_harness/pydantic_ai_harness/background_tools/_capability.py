@@ -102,7 +102,7 @@ def _foreground_reason(ctx: RunContext[Any]) -> str | None:
     # A context with no run, like `agent.system_prompt_parts()`'s, has no registry but keeps the instructions: only
     # the durable engines that refuse `ctx.in_flight` mean calls can't run in the background.
     if ctx.in_durable_context and (error := _in_flight_unavailable(ctx)) is not None:
-        # The error says why, such as DBOS until https://github.com/pydantic/pydantic-ai/issues/14500 is fixed.
+        # The error says why, such as on DBOS (see https://github.com/pydantic/pydantic-ai/issues/16537).
         return (
             ', and does not tell the model about background calls, because `ctx.in_flight` is unavailable in this '
             f'run. {error}'
