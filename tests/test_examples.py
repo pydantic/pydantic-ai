@@ -997,7 +997,8 @@ AGENTS_NOT_RUN_ALLOWLIST: frozenset[str] = frozenset(
 """Pages whose examples build a module-level `Agent` without running it or saying `run_agent="skip - <reason>"`.
 
 This list may only shrink: fix a page by adding `run_agent` to its fences, then remove it here.
-Agent-facing pages (`.agents/skills` and `docs/harness/`) go first, since agents copy what they read.
+Agent-facing `docs/harness/` pages go first, since agents copy what they read. `.agents/skills` pages are not
+collected by `find_filter_examples()`, so this check does not cover them.
 """
 
 _RUN_METHODS = frozenset(
@@ -1035,7 +1036,25 @@ def _agents_built_but_not_run(source: str) -> list[str]:
     return [name for name in built if name not in used]
 
 
+def _says_how_its_agent_runs(run_agent: str) -> bool:
+    """Whether a fence's `run_agent` setting names the agent to run, or opts out with a reason."""
+    return bool(run_agent) and (not run_agent.startswith('skip') or bool(run_agent.removeprefix('skip').strip(' -')))
+
+
+def test_says_how_its_agent_runs():
+    """No cassette is needed: this only reads a fence setting, and no provider request can reach it."""
+    assert _says_how_its_agent_runs('agent')
+    assert _says_how_its_agent_runs('skip - needs a real sandbox')
+    assert not _says_how_its_agent_runs('')
+    assert not _says_how_its_agent_runs('skip')
+    assert not _says_how_its_agent_runs('skip - ')
+
+
 def test_agents_built_but_not_run():
+    """No cassette is needed: the helper only parses example source with `ast`, and no provider request can reach it.
+
+    The cases pin forms the docs may not contain today, like `pydantic_ai.Agent(...)` and an annotated assignment.
+    """
     assert _agents_built_but_not_run('agent = Agent("test")\nagent.run_sync("hi")') == []
     assert _agents_built_but_not_run('agent = Agent("test")') == ['agent']
     assert _agents_built_but_not_run('agent = Agent("test")\nasync def main():\n    await agent.run("hi")') == []
@@ -1062,7 +1081,7 @@ def test_examples_that_build_an_agent_run_it():
         ex = param.values[0]
         assert isinstance(ex, CodeExample)
         settings = ex.prefix_settings()
-        if settings.get('test', '').startswith('skip') or 'run_agent' in settings:
+        if settings.get('test', '').startswith('skip') or _says_how_its_agent_runs(settings.get('run_agent', '')):
             continue
         try:
             names = _agents_built_but_not_run(ex.source)
