@@ -2257,23 +2257,29 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self._report_invalid_model_settings(session_model, exc)
             return TurnEnd(text=start.text, outcome='failed', error=exc)
         if override.active:
-            try:
-                # The turn's target model's saved settings validate now too, before the run starts;
-                # `Session.prompt` looks them up again per request, and the inline effort rides over
-                # them as `model_settings`. The session keeps its own model's, so an override turn
-                # leaves between-turn work untouched.
-                from pydantic_ai_pax.models.model_settings import (
-                    live_model_overrides,  # Loaded here, not at import time: model_settings is a first-use module.
-                    model_settings_from_json,
-                )
-
-                live_model_overrides(self.context.store, target_model)
-            except ValidationError as exc:
-                self._report_invalid_model_settings(target_model, exc)
-                return TurnEnd(text=start.text, outcome='failed', error=exc)
-            extra = override.extra_settings
-            return (model_settings_from_json(extra).to_model_settings() if extra is not None else None), override
+            return self._override_settings(start, override, target_model)
         return None, override
+
+    def _override_settings(
+        self, start: TurnStart, override: PromptOverrides, target_model: str
+    ) -> tuple[ModelSettings | None, PromptOverrides] | TurnEnd:
+        """Validate the override model's saved settings; the inline effort rides over them as `model_settings`.
+
+        `Session.prompt` looks them up again per request. The session keeps its own model's, so an
+        override turn leaves between-turn work untouched.
+        """
+        from pydantic_ai_pax.models.model_settings import (
+            live_model_overrides,  # Loaded here, not at import time: model_settings is a first-use module.
+            model_settings_from_json,
+        )
+
+        try:
+            live_model_overrides(self.context.store, target_model)
+        except ValidationError as exc:
+            self._report_invalid_model_settings(target_model, exc)
+            return TurnEnd(text=start.text, outcome='failed', error=exc)
+        extra = override.extra_settings
+        return (model_settings_from_json(extra).to_model_settings() if extra is not None else None), override
 
     def _report_effort_error(self, exc: InlineEffortError, session_model: str) -> None:
         """Report a refused inline effort: invalid saved settings get the friendly settings failure."""
