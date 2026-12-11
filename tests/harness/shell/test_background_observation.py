@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from inspect import isawaitable
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NoReturn
 
 import anyio
 import pytest
@@ -493,7 +493,7 @@ class TestShellBackgroundEvents:
         watcher = ShellJobWatcher(
             conversation_id=lambda: 'conv-win',
             can_wake=lambda: True,
-            wake=lambda: True,
+            wake=lambda: None,
             poll_min=0.01,
             poll_max=0.01,
             liveness_check_interval=10.0,
@@ -565,7 +565,7 @@ class TestShellBackgroundEvents:
         watcher = ShellJobWatcher(
             conversation_id=lambda: 'conv-1',
             can_wake=lambda: can_wake,
-            wake=lambda: True,
+            wake=lambda: None,
         )
         agent = Agent(
             _streamed(respond),
@@ -682,30 +682,6 @@ class TestShellBackgroundEvents:
             fail_run = False
             _release_fifo(gate)
 
-    async def test_custom_background_shell_job_protocol_conformance(self) -> None:
-        """Not a VCR test: pins `BackgroundShellJob` as a plain protocol with no private constructor kwargs."""
-
-        @dataclass(frozen=True)
-        class _CustomJob:
-            job_id: str = 'job1'
-            command: str = 'echo hi'
-            pid: int = 42
-            launch_tool: ShellLaunchTool = 'start_command'
-            tool_call_id: str | None = 'call_1'
-            conversation_id: str | None = 'conv_1'
-            output_path: str = '/tmp/out'
-            status_path: str = '/tmp/status.json'
-
-            async def status(self) -> tuple[bool, int | None]:
-                return False, 0
-
-            async def is_alive(self) -> bool:
-                return False
-
-        job: BackgroundShellJob = _CustomJob()
-        assert await job.status() == (False, 0)
-        assert await job.is_alive() is False
-
 
 class TestShellJobWatcherAndReports:
     """`ShellJobWatcher` and `ShellJobReports` edge cases, pause semantics, and structured settlement."""
@@ -716,7 +692,7 @@ class TestShellJobWatcherAndReports:
         watcher = ShellJobWatcher(
             conversation_id=lambda: cid,
             can_wake=lambda: True,
-            wake=lambda: True,
+            wake=lambda: None,
             poll_min=0.01,
             poll_max=0.01,
             liveness_check_interval=0.01,
@@ -782,7 +758,7 @@ class TestShellJobWatcherAndReports:
         watcher = ShellJobWatcher(
             conversation_id=lambda: cid,
             can_wake=lambda: True,
-            wake=lambda: True,
+            wake=lambda: None,
             poll_min=0.01,
             poll_max=0.01,
             liveness_check_interval=0.01,
@@ -879,10 +855,9 @@ class TestShellJobWatcherAndReports:
         sleep_calls = 0
         now = 0.0
 
-        def wake() -> bool:
+        def wake() -> None:
             nonlocal wakes
             wakes += 1
-            return True
 
         async def fast_sleep(delay: float) -> None:
             nonlocal sleep_calls, now
@@ -986,10 +961,9 @@ class TestShellJobWatcherAndReports:
         wakes = 0
         sleep_calls = 0
 
-        def wake() -> bool:
+        def wake() -> None:
             nonlocal wakes
             wakes += 1
-            return True
 
         delays: list[float] = []
 
@@ -1085,10 +1059,9 @@ class TestShellJobWatcherAndReports:
         active_conv = 'conv-a'
         wakes = 0
 
-        def wake() -> bool:
+        def wake() -> None:
             nonlocal wakes
             wakes += 1
-            return True
 
         async def status_done() -> tuple[bool, int | None]:
             return False, 0
@@ -1154,10 +1127,9 @@ class TestShellJobWatcherAndReports:
         """Not a VCR test: pins in-flight drop/re-pend, `opened()` unwrapping, and collection via `on_job_collected`."""
         wakes = 0
 
-        def wake() -> bool:
+        def wake() -> None:
             nonlocal wakes
             wakes += 1
-            return True
 
         async def status_done() -> tuple[bool, int | None]:
             return False, 0
@@ -1174,7 +1146,7 @@ class TestShellJobWatcherAndReports:
         def respond_ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return ModelResponse(parts=[TextPart('ok')])
 
-        def respond_boom(messages: list[ModelMessage], info: AgentInfo) -> object:
+        def respond_boom(messages: list[ModelMessage], info: AgentInfo) -> NoReturn:
             raise RuntimeError('boom')
 
         async with watcher.opened():
@@ -1184,7 +1156,7 @@ class TestShellJobWatcherAndReports:
             while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
             failing_agent = Agent(
-                _streamed(respond_boom),  # type: ignore[arg-type]
+                _streamed(respond_boom),
                 capabilities=[watcher.reports(conversation_id='conv-a')],
             )
             with pytest.raises(RuntimeError, match='boom'):

@@ -46,7 +46,7 @@ from pydantic_ai_harness import (
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, read_peer_message
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.report_stale_files import StaleFilesPart
-from pydantic_ai_harness.shell import Shell, ShellJobFinishedPart, ShellJobWatcher
+from pydantic_ai_harness.shell import Shell, ShellJobFinishedPart, ShellJobWatcher, ShellLaunchTool
 from pydantic_ai_harness.sub_agents import (
     DelegationReports,
     DelegationTaskEvent,
@@ -656,9 +656,8 @@ def _shell_job_reports(
     woken = anyio.Event()
     finished = anyio.Event()
 
-    def wake() -> bool:
+    def wake() -> None:
         woken.set()
-        return True
 
     watcher = ShellJobWatcher(
         conversation_id=lambda: 'parent',
@@ -672,7 +671,7 @@ def _shell_job_reports(
         job_id: str = 'a' * 32
         command: str = 'echo hi'
         pid: int = 1234
-        launch_tool: str = 'start_command'
+        launch_tool: ShellLaunchTool = 'start_command'
         tool_call_id: str | None = 'call_1'
         conversation_id: str | None = 'parent'
         output_path: str = ''

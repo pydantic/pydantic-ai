@@ -144,7 +144,7 @@ class ShellJobWatcher:
         *,
         conversation_id: Callable[[], str],
         can_wake: Callable[[], bool],
-        wake: Callable[[], bool],
+        wake: Callable[[], None],
         poll_min: float = POLL_MIN,
         poll_max: float = 60.0,
         liveness_check_interval: float = 10.0,

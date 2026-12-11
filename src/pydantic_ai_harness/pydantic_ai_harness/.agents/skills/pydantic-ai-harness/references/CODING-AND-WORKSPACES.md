@@ -358,7 +358,7 @@ model reads with file tools; short values are masked everywhere).
   Clean up with `stop_command` or your own code. They need `mv` and `base64` in the workspace, and
   `setsid` for process-group stops.
 - `persist_cwd` does not apply to `shell`. A read-only workspace gets no Shell tools.
-- Host background-job watching (`pydantic_ai_harness.shell`): `Shell` emits `CommandBackgroundedEvent` (with an in-process `BackgroundShellJob` handle) and `CommandCollectedEvent`. Attach `ShellJobWatcher` (opened around session turns) and `watcher.reports(conversation_id=...)` to deliver `ShellJobFinishedPart` notices and wake an idle host. `wake()` starts a run for the conversation and returns whether one started; `can_wake()` reports whether the host may start one now. Keep the session loop inside `async with watcher.opened():` and add `watcher.reports(conversation_id=...)` to each run's capabilities; a notice queued while idle wakes the host and the woken run receives it as `'asap'`.
+- Host background-job watching (`pydantic_ai_harness.shell`): `Shell` emits `CommandBackgroundedEvent` (with an in-process `BackgroundShellJob` handle) and `CommandCollectedEvent`. Attach `ShellJobWatcher` (opened around session turns) and `watcher.reports(conversation_id=...)` to deliver `ShellJobFinishedPart` notices and wake an idle host. `wake()` takes no arguments, is called synchronously, and must schedule a run for the active conversation; `can_wake()` reports whether the host may schedule one now (the watcher calls `wake()` only when it returns `True`). Keep the session loop inside `async with watcher.opened():` and add `watcher.reports(conversation_id=...)` to each run's capabilities; a notice queued while idle wakes the host and the woken run receives it as `'asap'`.
 
 ```python
 from pydantic_ai_harness.shell import ShellJobWatcher
@@ -366,7 +366,7 @@ from pydantic_ai_harness.shell import ShellJobWatcher
 watcher = ShellJobWatcher(
     conversation_id=lambda: conversation_id,
     can_wake=lambda: True,
-    wake=lambda: start_run(conversation_id),
+    wake=lambda: schedule_run(),  # schedule a run for the active conversation; never start one inline
 )
 ```
 

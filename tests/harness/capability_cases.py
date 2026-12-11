@@ -1237,10 +1237,10 @@ CASES: dict[str, CapabilityCase] = {
             'two for one conversation are one delivery surface stated twice; the last watcher and conversation win',
             make=lambda: (
                 ShellJobWatcher(
-                    conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: True, poll_max=5.0
+                    conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: None, poll_max=5.0
                 ).reports(conversation_id='c1'),
                 ShellJobWatcher(
-                    conversation_id=lambda: 'c2', can_wake=lambda: True, wake=lambda: True, poll_max=9.0
+                    conversation_id=lambda: 'c2', can_wake=lambda: True, wake=lambda: None, poll_max=9.0
                 ).reports(conversation_id='c2'),
             ),
             check=_check_shell_job_reports,

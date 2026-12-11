@@ -298,9 +298,9 @@ A host (such as a CLI or session runner) can attach `ShellJobWatcher` from `pyda
 | `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) telling the model a job exited so it reads output through its normal tools (`check_command` or reading the log), keeping all `after_tool_execute` hooks and guardrails in the path. |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming which tool launched the job. |
 
-`wake()` should start a run for the conversation it is given and return whether one was started; `can_wake()` reports whether the host may start one now. A notice queued while a run is active is delivered into that run; one queued while the host is idle wakes it, and the woken run receives the notice as `'asap'`.
+`wake()` takes no arguments and is called synchronously (including from inside an ending run), so it must schedule a run for the active conversation rather than starting one inline; `can_wake()` reports whether the host may schedule one now, and the watcher only calls `wake()` when it returns `True` for that conversation. A notice queued while a run is active is delivered into that run; one queued while the host is idle wakes it, and the woken run receives the notice as `'asap'`.
 
-```python
+```python {test="skip - illustrative host loop: this page is not run by tests/test_examples.py, and the scripted model cannot start a background job that finishes"}
 import anyio
 
 from pydantic_ai import Agent
@@ -312,9 +312,8 @@ conversation_id = 'task-1'
 woken = anyio.Event()
 
 
-def wake() -> bool:
+def wake() -> None:
     woken.set()
-    return True
 
 
 watcher = ShellJobWatcher(

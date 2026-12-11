@@ -1572,17 +1572,16 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return False
         return not (self.prompt is not None and self.editor is None)
 
-    def wake(self) -> bool:
-        """Wake an idle prompt loop for an automated turn; `False` when reading a line-mode prompt."""
+    def wake(self) -> None:
+        """Wake an idle prompt loop for an automated turn; a no-op when reading a line-mode prompt."""
         if not self.can_wake:
-            return False
+            return
         self._wake_requested = True
         if self.editor is not None:
             self.editor.wake()
         else:
             self._inbox.wake()
         self.live_session.changed()
-        return True
 
     def request_reload(self, args: list[str]) -> str:
         if args:
