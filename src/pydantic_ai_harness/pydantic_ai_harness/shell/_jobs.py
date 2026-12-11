@@ -27,7 +27,7 @@ import anyio
 
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.workspaces import Workspace, WorkspaceCommand, WorkspaceError
+from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspaceTimeoutError
 from pydantic_ai_harness._typeguards import is_mapping
 from pydantic_ai_harness.shell import _powershell
 from pydantic_ai_harness.shell._limits import LIMIT_FUNCTION
@@ -381,7 +381,14 @@ class Job:
             log_limit=log_limit,
             wait=wait,
         )
-        result = await run_model_command(workspace, launcher, command, env=env, timeout=CONTROL_TIMEOUT + wait)
+        try:
+            result = await run_model_command(workspace, launcher, command, env=env, timeout=CONTROL_TIMEOUT + wait)
+        except WorkspaceTimeoutError:
+            # The attached launch ran past its bound, with `CONTROL_TIMEOUT` to spare, so the workspace gave up on it.
+            # The job is running, and no verdict was seen for it.
+            if wait and (job := await cls.attach(workspace, directory, combined=combined)):
+                return job
+            raise
         if result.exit_code == _MISSING_TOOLS:
             # Without these the launcher would wait out `CONTROL_TIMEOUT` for a status that is never
             # published, or a log read would fail looking like the command's own output.
@@ -392,6 +399,13 @@ class Job:
             # An existing claim can be an in-flight launch, a lost reply, or a cleanup that failed partway. Never
             # spawn a second process in any case.
             return await cls._attach_claimed(workspace, directory, combined=combined)
+        return cls._launched(result, workspace, directory, combined=combined, wait=wait)
+
+    @classmethod
+    def _launched(
+        cls, result: CommandResult, workspace: Workspace, directory: str, *, combined: bool, wait: float
+    ) -> Job:
+        """The job a launcher's `result` names: its handle, and with a `wait` the exit status it saw, if it saw one."""
         tokens = result.stdout.split()
         detached = tokens[2:] == [_DETACHED]
         fields = tokens[: 2 + detached]

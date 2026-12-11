@@ -22,7 +22,14 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import CommandResult, FileEntry, LocalWorkspaceBackend, WorkspaceCommand, WorkspaceError
+from pydantic_ai.workspaces import (
+    CommandResult,
+    FileEntry,
+    LocalWorkspaceBackend,
+    WorkspaceCommand,
+    WorkspaceError,
+    WorkspaceTimeoutError,
+)
 from pydantic_ai_harness.shell import (
     MAX_FOREGROUND_WAIT,
     RUN_SCOPED_TOOL_NAMES,
@@ -606,6 +613,26 @@ class TestShellTool:
         # The call fails before launching, so no job directory is left behind.
         jobs = tmp_path / '.pydantic-ai-harness' / 'shell'
         assert not jobs.exists() or not any(jobs.iterdir())
+
+
+class TimesOutAfterLaunch(LocalWorkspaceBackend):
+    """A workspace that gives up on the attached launch after it started the job, as a remote one can."""
+
+    async def run(self, command: WorkspaceCommand, **kwargs: Any) -> CommandResult:
+        await super().run(command, **kwargs)
+        raise WorkspaceTimeoutError('command timed out')
+
+
+class TestAttachedLaunch:
+    async def test_a_launch_the_workspace_times_out_reports_no_exit_code(self, tmp_path: Path) -> None:
+        # No verdict was seen, so the code is `None` even though the command ran to its end and exited 0.
+        output = await call_tool(
+            [Shell[None](denied_commands=[], tools=['shell'])],
+            'shell',
+            {'command': 'echo hi'},
+            workspace=TimesOutAfterLaunch(tmp_path),
+        )
+        assert 'hi' in output and output.endswith('"exit_code": null}')
 
 
 class TestForgedExitCode:

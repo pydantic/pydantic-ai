@@ -136,6 +136,19 @@ try {
 foreach ($log in $logs) { [IO.File]::WriteAllBytes((Join-Path $dir $log), [byte[]]@()) }
 [IO.File]::WriteAllText((Join-Path $dir 'command.ps1'), $script, [Text.UTF8Encoding]::new($true))
 [IO.File]::WriteAllText((Join-Path $dir 'supervisor.ps1'), $supervisor, [Text.UTF8Encoding]::new($true))
+# Held open for reading until this launcher exits, which is as long as it waits for a verdict: Windows refuses to write,
+# delete or rename over a file held without `FileShare.Write`, so the wrapper reads the scripts written above.
+$held = @()
+foreach ($file in @(@('command.ps1', $script), @('supervisor.ps1', $supervisor))) {
+  $stream = [IO.FileStream]::new((Join-Path $dir $file[0]), 'Open', 'Read', 'Read')
+  $held += $stream
+  $text = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($true), $true, 1024, $true).ReadToEnd()
+  if ($text -ne $file[1]) {
+    foreach ($open in $held) { $open.Dispose() }
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Ignore
+    exit 125
+  }
+}
 [IO.File]::WriteAllText((Join-Path $dir 'launcher'), "$PID")
 $wrapper = Start-Process -FilePath (Get-Process -Id $PID).Path -WindowStyle Hidden -PassThru -ArgumentList (
   '-NoLogo -NoProfile -NonInteractive -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText(''{0}'')))"' -f `

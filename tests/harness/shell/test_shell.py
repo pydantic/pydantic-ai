@@ -2995,3 +2995,21 @@ class TestJobStatusReads:
         with pytest.raises(type(error)) as exc_info:
             await self._job_on(backend).status()
         assert (exc_info.value, backend.reads) == (error, reads)
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows refuses writes to a file held open for reading')
+async def test_a_foreground_command_cannot_replace_the_supervisor_script(tmp_path: Path) -> None:
+    """The launcher holds the job's scripts open while it waits, so the command cannot swap the supervisor that reports its exit."""
+    from pydantic_ai.workspaces import WindowsWorkspaceBackend
+
+    command = (
+        '$f = Get-ChildItem -Path .pydantic-ai-harness/shell -Recurse -Filter supervisor.ps1 | Select-Object -First 1; '
+        "try { Set-Content -LiteralPath $f.FullName -Value 'exit 0'; 'swapped' } catch { 'refused' }"
+    )
+    output = await call_tool(
+        [Shell[None](denied_commands=[], allow_interactive=True, tools=['shell'])],
+        'shell',
+        {'command': command},
+        workspace=WindowsWorkspaceBackend(tmp_path),
+    )
+    assert 'refused' in output and 'swapped' not in output
