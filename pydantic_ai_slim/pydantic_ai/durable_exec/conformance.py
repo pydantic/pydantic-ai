@@ -109,7 +109,7 @@ class _ScenarioScript(_Script, Protocol):
     @property
     def observed(self) -> Sequence[str]:
         """What a correct run observes, each once, in the form of `EngineRun.observed`."""
-        ...
+        ...  # pragma: no cover
 
 
 class DurableEngine(Protocol):

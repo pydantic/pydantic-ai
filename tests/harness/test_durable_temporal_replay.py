@@ -23,7 +23,7 @@ from datetime import timedelta
 
 import pytest
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.durable_exec.conformance import EngineRun
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -217,3 +217,29 @@ class TestTemporal(BuiltInEngineSuite):
         recovered = await engine.recover(run)
         assert recovered.output is run.output
         assert recovered.units == run.units
+
+    async def test_a_refusal_in_an_activity_fails_that_activity_and_the_run(self, engine: TemporalEngine):
+        """A tool that raises `UserError` in its activity fails that activity, and the run with that `UserError`.
+
+        No case refuses inside an activity today, so the suite alone wouldn't reach how the engine reports one.
+        """
+
+        def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('refuse', {})])
+
+        agent = Agent(
+            FunctionModel(call_tool),
+            name='refuses_in_activity_agent',
+            deps_type=type(None),
+            capabilities=[engine.durability()],
+        )
+
+        @agent.tool_plain
+        def refuse() -> str:
+            raise UserError('the tool is refused')
+
+        run = await engine.run(agent, 'Hello')
+        assert isinstance(run.output, UserError)
+        assert str(run.output) == 'the tool is refused'
+        assert run.units == ['model_request']
+        assert len(run.failed) == 1

@@ -17,6 +17,7 @@ from types import ModuleType
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec.conformance import DurableEngineSuite, EngineRun, Recovery, Support
 from pydantic_ai.exceptions import UserError
 
@@ -256,8 +257,9 @@ def test_a_pending_engine_lists_only_refusals_every_engine_makes(engine: Engine,
     cells = {name: cell for name, cell in _table(engine).support.items() if name not in SCENARIOS}
     for name, cell in cells.items():
         assert cell.match is not None, f'{engine} refuses {name} without naming what it raises'
+        capabilities: list[AbstractCapability[None]] = [*build_case(name, tmp_path / name), RecordingDurability()]
         with pytest.raises(UserError, match=cell.match):
-            Agent('test', capabilities=[*build_case(name, tmp_path / name), RecordingDurability()])
+            Agent('test', capabilities=capabilities)
 
 
 def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
