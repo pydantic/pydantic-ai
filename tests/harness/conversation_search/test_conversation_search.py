@@ -1706,6 +1706,66 @@ class TestCorpusAcrossRuns:
         assert 'the ZEBRA passphrase is 42' in scoped
         assert f'run: {last_run.run_id}' in scoped
 
+    @pytest.mark.parametrize('indexed', [False, True], ids=['scan', 'sqlite-index'])
+    async def test_a_regenerated_dynamic_system_prompt_is_not_indexed_again(
+        self, tmp_path: Path, indexed: bool
+    ) -> None:
+        """Each run generates a dynamic system prompt again, in a part that differs only in its timestamp."""
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[StepPersistence(store=store)])
+
+        @agent.system_prompt(dynamic=True)
+        def persona() -> str:
+            return 'You are a PUFFIN expert.'
+
+        history: list[ModelMessage] = []
+        for turn in range(3):
+            history = (await agent.run(f'question {turn}', message_history=history)).all_messages()
+
+        source = SqliteIndexedHistorySource(store) if indexed else SnapshotHistorySource(store)
+        rendered = await _search(source, 'PUFFIN', context_lines=0)
+
+        assert rendered.count('You are a PUFFIN expert.') == 1
+
+    @pytest.mark.parametrize('indexed', [False, True], ids=['scan', 'sqlite-index'])
+    async def test_a_dynamic_system_prompt_with_new_text_is_indexed_again(self, tmp_path: Path, indexed: bool) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[StepPersistence(store=store)])
+        versions = iter(range(3))
+
+        @agent.system_prompt(dynamic=True)
+        def persona() -> str:
+            return f'PUFFIN version {next(versions)}.'
+
+        history: list[ModelMessage] = []
+        for turn in range(3):
+            history = (await agent.run(f'question {turn}', message_history=history)).all_messages()
+
+        source = SqliteIndexedHistorySource(store) if indexed else SnapshotHistorySource(store)
+        rendered = await _search(source, 'PUFFIN', context_lines=0)
+
+        for version in range(3):
+            assert rendered.count(f'PUFFIN version {version}.') == 1
+
+    async def test_a_restated_identical_dynamic_system_prompt_is_indexed_again(self) -> None:
+        """A prompt that goes back to an earlier text is a new statement, not the inherited one."""
+        store = InMemoryStepStore()
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[StepPersistence(store=store)])
+        versions = iter(['PUFFIN alpha.', 'PUFFIN beta.', 'PUFFIN alpha.'])
+
+        @agent.system_prompt(dynamic=True, on_change='append')
+        def persona() -> str:
+            return next(versions)
+
+        history: list[ModelMessage] = []
+        for turn in range(3):
+            history = (await agent.run(f'question {turn}', message_history=history)).all_messages()
+
+        rendered = await _search(SnapshotHistorySource(store), 'PUFFIN', context_lines=0)
+
+        assert rendered.count('PUFFIN alpha.') == 2
+        assert rendered.count('PUFFIN beta.') == 1
+
     async def test_only_the_inherited_head_is_left_out(self) -> None:
         """A message that repeats after the run's own first message stays in the corpus.
 

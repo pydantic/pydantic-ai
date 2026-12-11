@@ -1179,10 +1179,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         Return a filtered or modified list. The result flows into both the model's request
         parameters and `ToolManager.tools`, so filtering also blocks tool execution.
 
-        On a deferred capability this runs only once the capability is loaded, and then receives
-        every function tool, as an always-on capability does. There is nothing to govern
-        before that: an unloaded capability's tools are neither advertised to the model nor
-        callable, so no filtering here could change what the model can reach.
+        Once a deferred capability is loaded, this receives every function tool, as an always-on
+        capability does. Before the load it runs over the capability's own tools only, with
+        `ctx.capability_active` set to `False`: they're offered with `defer_loading` before the
+        load, so a tool it hides stays hidden there too, a description it rewrites is the one
+        offered, and the definitions don't change when the capability loads.
         """
         return tool_defs
 

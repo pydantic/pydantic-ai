@@ -77,6 +77,7 @@ from pydantic_ai._utils import (
 )
 from pydantic_ai._uuid import uuid7
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
+from pydantic_ai.capabilities._dynamic import has_per_step_capabilities, refresh_per_step_capabilities
 from pydantic_ai.capabilities.abstract import AbstractCapability, ModelSelector
 from pydantic_ai.capabilities.capability import Capability
 from pydantic_ai.capabilities.combined import CombinedCapability
@@ -102,6 +103,7 @@ from . import (
     _display,
     _enqueue,
     _output,
+    _run_user,
     _system_prompt,
     _usage_attribution,
     exceptions,
@@ -154,6 +156,7 @@ from ._run_context import (
     set_current_request_attempt,
     set_current_run_context,
 )
+from ._telemetry import current_run_span
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .conversation import Conversation
 from .exceptions import ToolRetryError
@@ -1360,6 +1363,23 @@ def _latest_context_tokens(messages: Sequence[_messages.ModelMessage]) -> int | 
     return (context_tokens(latest) or None) if latest is not None else None
 
 
+async def _user_bound_events(
+    events: AsyncIterator[_messages.AgentStreamEvent], user_id: str | None
+) -> AsyncGenerator[_messages.AgentStreamEvent]:
+    """A node's event stream whose every step runs with the run's `user_id` bound.
+
+    The consumer drives the stream, so the hooks and tools it runs start nested runs as the run's user
+    however the consumer's own context is bound, and nothing stays bound across the consumer's own code.
+    """
+    while True:
+        with _run_user.bind_user_id(user_id):
+            try:
+                event = await anext(events)
+            except StopAsyncIteration:
+                return
+        yield event
+
+
 @dataclasses.dataclass(kw_only=True)
 class GraphAgentState:
     """State kept across the execution of the agent graph."""
@@ -1381,6 +1401,8 @@ class GraphAgentState:
     `conversation_id` on `message_history`, or a freshly generated UUID7. See the
     `Agent.iter` docstring for the resolution priority.
     """
+    user_id: str | None = None
+    """The end user this run is for: the `user_id` argument to `Agent.run` (etc.), or the one inherited from the run that started this one."""
     conversation_revision: str | None = None
     """The [`revision`][pydantic_ai.conversation.Conversation.revision] of the conversation this run was given, if any.
 
@@ -1964,6 +1986,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             retry=ctx.state.output_retries_used,
             max_retries=ctx.deps.tool_manager.default_max_retries,
         )
+        await refresh_per_step_capabilities(run_context)
         ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
         return response, run_context
 
@@ -3539,7 +3562,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, T]],
     ) -> AsyncGenerator[result.AgentStream[DepsT, T]]:
         try:
-            async with self._stream(ctx) as agent_stream:
+            async with AsyncExitStack() as open_stack:
+                # The model request task `_stream` starts copies the context it's created in, so binding while
+                # it opens, and not across the yield to the caller, has it start nested runs as this run's user.
+                with _run_user.bind_user_id(ctx.state.user_id):
+                    agent_stream = await open_stack.enter_async_context(self._stream(ctx))
                 yield agent_stream
         except BaseException:
             # A stream interrupted after it opened has already committed its partial response, which
@@ -4421,6 +4448,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         await _select_model(ctx)
 
+        await _refresh_per_step_capabilities(ctx)
+
         _refresh_loaded_capability_ids(ctx)
 
         _refresh_discovered_tool_names(ctx)
@@ -4553,6 +4582,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         ctx.state.run_step += 1
 
+        await _refresh_per_step_capabilities(ctx)
         _refresh_loaded_capability_ids(ctx)
         _refresh_discovered_tool_names(ctx)
 
@@ -4886,6 +4916,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         update_lowered_instruction_history(
             messages, loaded_parts, self._lowered_authorities, recording_targets, loaded=loaded
         )
+        _record_capability_unloads(ctx, recording_targets)
         # A hook that rewrote the history (`ctx.messages[:] = ...`) with a copy of this request left
         # `self.request` out of it, so the instructions sent are recorded where the history now holds them.
         instruction_targets = (
@@ -6077,10 +6108,11 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             )
         stream = self._wrapped_stream(ctx)
         try:
-            yield stream
+            yield _user_bound_events(stream, ctx.state.user_id)
 
-            # Run the stream to completion if it was not finished:
-            async for _event in stream:
+            # Run the stream to completion if it was not finished, still as the run's user: a consumer that stopped
+            # early leaves the rest of the step to run here, in its own context.
+            async for _event in _user_bound_events(stream, ctx.state.user_id):
                 pass
         finally:
             # The capability-wrapped stream is memoized on the node, so a consumer that bails out
@@ -6090,7 +6122,9 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             aclose: Callable[[], Awaitable[None]] | None = getattr(stream, 'aclose', None)
             try:
                 if aclose is not None:  # pragma: no branch
-                    await aclose()
+                    # Closing runs the wrappers' cleanup, after an error or cancellation too, as the run's user.
+                    with _run_user.bind_user_id(ctx.state.user_id):
+                        await aclose()
             finally:
                 self.model_response.workspace_ref = ctx.deps.workspace_ref
 
@@ -6698,6 +6732,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         messages=ctx.state.message_history,
         validation_context=None,
         tracer=ctx.deps.tracer,
+        _run_span=current_run_span(ctx.state.run_id),
         trace_include_content=ctx.deps.instrumentation_settings is not None
         and ctx.deps.instrumentation_settings.include_content,
         instrumentation_version=ctx.deps.instrumentation_settings.version
@@ -6706,6 +6741,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         run_step=ctx.state.run_step,
         run_id=ctx.state.run_id,
         conversation_id=ctx.state.conversation_id,
+        user_id=ctx.state.user_id,
         metadata=ctx.state.metadata,
         tool_manager=ctx.deps.tool_manager,
         root_capability=ctx.deps.root_capability,
@@ -6774,6 +6810,30 @@ def _deliver_capability_loads(
     if loads := queue.pop_capability_loads():
         request.parts = [*request.parts, *loads]
     return loads
+
+
+def _record_capability_unloads(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]], targets: Sequence[_messages.ModelRequest]
+) -> None:
+    """Unload the capabilities history loads that the run doesn't have, in a run with a per-step `DynamicCapability`, on `targets`.
+
+    A `CapabilityLoadDeltaPart` naming them in `unloaded`, on the request of the step they left at, so a capability
+    returned again later has to be loaded again. Recorded after the withdrawal of their instructions, which the
+    unload takes out of scope. Read from history, so a retried request or a durable replay finds the unload it
+    already recorded, and a step that sends no request leaves it to the next one. History doesn't record which
+    capability returned a loaded one, so this covers any the run lacks, such as one an earlier run was given.
+    """
+    if not has_per_step_capabilities(ctx.deps.capabilities.values()):
+        return
+    # The whole history, not the post-compaction window: dispatch honors a load before a compaction marker that the
+    # provider answering doesn't recognize, so a capability the factory dropped must be unloaded for that one too.
+    unloaded = sorted(_parse_loaded_capabilities(ctx.state.message_history) - ctx.deps.capabilities.keys())
+    if not unloaded:
+        return
+    part = _messages.CapabilityLoadDeltaPart(unloaded=unloaded)
+    for target in targets:
+        target.parts = [*target.parts, part]
+    ctx.state.event_stream_buffer.append(_messages.CapabilityLoadDeltaEvent(part=part))
 
 
 def _keep_loaded_state_across_response_compaction(
@@ -6861,6 +6921,16 @@ def _with_reveals(
     return result
 
 
+async def _refresh_per_step_capabilities(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]]) -> None:
+    """Call the factories of the run's per-step `DynamicCapability`s for the step being prepared.
+
+    Before the loaded capability ids are refreshed, which only count capabilities the registry holds, and before the
+    tools are resolved, which reads the step's capabilities through the `DynamicCapability`'s toolset.
+    """
+    if has_per_step_capabilities(ctx.deps.capabilities.values()):
+        await refresh_per_step_capabilities(build_run_context(ctx))
+
+
 def _refresh_loaded_capability_ids(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]]) -> None:
     """Refresh the history-derived loaded capability ids from the current graph state."""
     # The `load_capability` tool (and therefore any `LoadCapability*` history parts) only exists
@@ -6869,7 +6939,10 @@ def _refresh_loaded_capability_ids(ctx: GraphRunContext[GraphAgentState, GraphAg
     # (`discovered_tool_names` has no equally-cheap guard: tool search is auto-injected and its trigger
     # is "deferred tools exist", which isn't known without resolving toolsets, so its refresh stays
     # unconditional.)
-    if not any(is_deferred(capability) for capability in ctx.deps.capabilities.values()):
+    # A per-step `DynamicCapability` can also remove the last one, whose load then stops counting.
+    if not ctx.deps.loaded_capability_ids and not any(
+        is_deferred(capability) for capability in ctx.deps.capabilities.values()
+    ):
         return
 
     loaded_capability_ids = registered_loaded_capability_ids(ctx.state.message_history, ctx.deps.capabilities.keys())
