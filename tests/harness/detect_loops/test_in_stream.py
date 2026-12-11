@@ -26,7 +26,6 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     NativeToolCallPart,
-    PartStartEvent,
     RetryFeedbackPart,
     TextPart,
     ThinkingPart,
@@ -605,7 +604,6 @@ class TestDetectLoops:
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             yield 'hello'
-            yield ' world'
 
         detector = (
             DetectLoops[object]()
@@ -616,12 +614,11 @@ class TestDetectLoops:
         entered = asyncio.Event()
 
         async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
-            async for event in events:
-                if isinstance(event, PartStartEvent):
-                    entered.set()
-                    if interrupt == 'handler raises':
-                        raise RuntimeError('consumer failed')
-                    await asyncio.Event().wait()
+            await anext(aiter(events))
+            entered.set()
+            if interrupt == 'handler raises':
+                raise RuntimeError('consumer failed')
+            await asyncio.Event().wait()
 
         with no_leaked_tasks():
             run = asyncio.create_task(agent.run('hi', event_stream_handler=handler))
