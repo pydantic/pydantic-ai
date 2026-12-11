@@ -35,14 +35,15 @@ the conversation comes out as ordinary `ModelMessage` history that a standard ru
 
 ### Where providers differ
 
-| | Lifecycle | After a dropped connection | Who asks for the reply to a tool result |
+| | Lifecycle | After a dropped connection, with a `reconnect` policy | Who asks for the reply to a tool result |
 |---|---|---|---|
-| OpenAI, Azure, xAI, Eleven Realtime | from the protocol | dials again and replays local history as text | the connection, once per calling response |
+| OpenAI, Azure, xAI, Eleven Realtime | from the protocol | dials again and replays local history without its media | the connection, once per calling response |
 | Gemini Live | inferred | resumes with a handle, or replays local history without one (#11074) | the server |
-| GPT-Live | inferred, replies ended by output timing | re-attaches a sideband, forks a stored session, or replays (#9401) | the connection, once a delegated round's results are in |
-| ElevenLabs Agents | inferred | ends the session | the server |
+| GPT-Live | inferred, replies ended by output timing | re-attaches a sideband (#11070), forks a stored session, or replays (#9401) | the connection, once a delegated round's results are in |
+| ElevenLabs Agents | inferred | can't reconnect: the session ends | the server |
 
-Only ElevenLabs Agents marks a failed tool result on the wire. Everywhere else the model learns of it from the text.
+Without a `reconnect` policy, a dropped connection ends the session on every provider. Only ElevenLabs Agents marks a
+live tool result as failed on the wire; elsewhere the model learns of it from the text.
 
 ## Invariants and decided rules
 
@@ -65,14 +66,15 @@ Only ElevenLabs Agents marks a failed tool result on the wire. Everywhere else t
 
 ### History
 
-- History is a valid input for `Agent.run(message_history=...)` at all times. Closing, or losing the connection,
-  settles everything: partial replies are recorded as interrupted and running tools get a return, so history never
-  ends on a dangling `ToolCallPart` (#8135, #8142).
+- Once a session closes or its connection is lost, its history is a valid input for `Agent.run(message_history=...)`:
+  partial replies are recorded as interrupted and running tools get a return, so it never ends on a dangling
+  `ToolCallPart` (#8135, #8142). A snapshot taken while a tool runs can hold its call without a return.
 - History follows the order of the provider's own conversation, and a message appears in `all_messages()` only once
   everything before it is final (#9612). What is already visible doesn't move, except that a tool return sits right
   after the response that made the call. Recorded messages are replaced by copies, never edited in place.
-- A reply the user cut off is recorded as interrupted where playback stopped, even when it had finished generating
-  (#10466, #10723, #10948).
+- When the session knows the playback position (`interrupt(played_bytes=...)`, `handle_barge_in=True`, or a provider
+  that reports it), a reply the user cut off is recorded as interrupted where playback stopped, even when it had
+  finished generating (#10466, #10723, #10948).
 - [Restarting from any point](../AGENTS.md#message-history-invariant-restart-from-any-point) applies to sessions:
   what the model was told mid-call (changed instructions, revealed tools) is recorded where it was sent (#11930,
   #12440). State a connection keeps only in memory, such as a resumption handle or held audio, may improve a
@@ -88,22 +90,25 @@ Only ElevenLabs Agents marks a failed tool result on the wire. Everywhere else t
   nothing more (#10517). The session derives it; it is never read off the wire. Where a protocol has no
   end-of-turn frame, the connection synthesizes `ResponseDone` and the profile says so with
   `synthesizes_turn_boundary`.
-- A batch of parallel tool results asks for one reply (#8765). A held request is skipped when nothing joined the
-  conversation since the last one (#15555), but an explicit `create_response()` is always sent.
+- A batch of parallel tool results asks for one reply (#8765). On the OpenAI-protocol providers, an automatic
+  follow-up to tool results that was held back is skipped when nothing joined the conversation since the last request
+  (#15555). A request for new input, or an explicit `create_response()`, is always sent.
 
 ### Tools
 
-- Every call is answered, on every provider. A tool that raised sends a fixed generic failure, never the exception's
-  message, and the conversation goes on (#11086). A usage limit is the exception: its result must not ask for
-  another request.
+- A tool that raises an unhandled exception sends a fixed generic failure, never the exception's message, so the model
+  answers it on every provider; the exception is also raised to the application (#11086). `ModelRetry` and
+  `ToolFailed` send their own text, as in a standard run.
+- Nothing is sent for a call the provider cancelled, one a usage limit stopped, or one whose result couldn't be sent.
+  The connection is told, so it stops waiting (`_tool_call_unanswered`).
 - `ToolCallsAbandoned` (the model moved on, the tool keeps running) and `ToolCallCancelled` (the tool is stopped)
   are different events (#10793).
 - Changed instructions and revealed tools go out ahead of the result that asks for the next response.
 
 ### Provider adapters
 
-- Parse provider frames through typed SDK models, never ad-hoc `dict` access. OpenAI-protocol event types come from
-  the OpenAI SDK, Gemini's from `google-genai`.
+- Parse provider frames through typed models, never ad-hoc `dict` access. OpenAI-protocol event types come from the
+  OpenAI SDK, Gemini's from `google-genai`, and ElevenLabs Agents', which has no SDK here, from local Pydantic models.
 - Azure, xAI and Eleven Realtime reuse the OpenAI codec. Fix a protocol bug in `_openai_protocol.py` or `openai.py`
   when all of them have it; put real divergence in the provider's own module.
 - Capability differences go through `RealtimeModelProfile` flags (defaults → provider → user `profile=`), never
@@ -111,7 +116,8 @@ Only ElevenLabs Agents marks a failed tool result on the wire. Everywhere else t
 - Connect and handshake failures become `ModelAPIError` / `ModelHTTPError`. A recoverable error in a session becomes
   `RealtimeSessionErrorEvent` and leaves the session usable. A failed send raises `RealtimeError`, never a raw SDK or
   `websockets` exception.
-- A frame that can't be parsed is reported, and still ends the response it would have ended (#9393, #10511, #13701).
+- On the OpenAI-protocol providers, GPT-Live and ElevenLabs Agents, a frame that can't be parsed is reported as a
+  recoverable error, and still ends the response it would have ended (#9393, #10511, #13611, #13701).
 
 ## Known failure classes
 
@@ -141,11 +147,12 @@ All under `tests/realtime/`.
 - **Simulator** (`simulation/`): real sessions and connections against a fake server per protocol, in virtual time.
   `test_simulation.py::test_exploration` draws random interleavings and checks `_invariants.py` after every step. A
   known violation is a `Finding` in `_findings.py` with a strict expected-failure scenario; when a fix makes that
-  scenario pass, delete the finding and keep the scenario as a regression test.
+  scenario pass, delete the finding and keep the scenario as a regression test. Findings marked `accepted` are
+  provider limits with no scenario.
 - **Cassette conformance**: `simulation/test_conformance.py::test_cassette_obeys_the_codec_lifecycle` replays every
   recorded WebSocket cassette through its real connection and checks the lifecycle contract.
-- **Parity matrix**: `test_parity_ws.py` runs the same public-API conversations on every provider. Extend it when
-  adding provider behavior.
+- **Parity matrix**: `test_parity_ws.py` runs the same public-API conversations on each provider whose profile allows
+  them. Most Azure rows are skipped, so a green run doesn't cover Azure. Extend it when adding provider behavior.
 - **Core**: `test_session_core.py`, `test_inferred_lifecycle.py`, `test_openai_lifecycle.py`.
 - **Approval**: `test_session.py::test_realtime_session_does_not_execute_an_approval_gated_tool_without_a_handler`
   and its siblings.
@@ -175,12 +182,12 @@ A reviewer of a PR that touches the area verifies:
 4. **Failed sends.** If `send()` raises, history, usage, the queue and `wait_for_reply()` agree with what the provider
    received.
 5. **Waits.** Every path that asks for a response ends in one answer, or settles the wait without one. Every tool
-   call is answered once, or abandoned or cancelled explicitly.
+   call is answered once, or the connection is told that no answer is coming.
 6. **Providers.** No provider branch in `_session.py` or `_core.py`. A claim about a protocol has a cassette, a live
    check or SDK types behind it, and shared OpenAI-protocol changes were checked for Azure, xAI and Eleven Realtime.
 7. **Simulator.** A new `Finding` has evidence and a tracked cause; none was added to hide a regression.
-8. **Concurrency.** Sends go through `_send_frame`, background tasks are owned and cancelled on close, and nothing
-   grows with the length of the call.
+8. **Concurrency.** Sends go through `_send_frame`, background tasks are owned and cancelled on close, nothing but
+   recorded history grows with the call, and work per frame doesn't depend on its length.
 9. **Docs.** The owning page under `docs/realtime/` changed with the behavior, and this file when a rule above moves.
 10. **Related work.** A PR that adds or changes public API names the open PRs and issues about the same concept, or
     says none were found and what was searched. Flag one that duplicates another.
