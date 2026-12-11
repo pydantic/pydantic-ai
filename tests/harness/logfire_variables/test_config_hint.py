@@ -26,6 +26,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
 from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.messages import InstructionPart
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -297,6 +298,23 @@ async def test_a_structure_baseline_lists_what_there_is_without_what_it_says(cap
         }
     )
     assert 'INTERNAL' not in attributes['agent_control.baseline']
+
+
+@pytest.mark.parametrize('mode', ['text', 'structure'])
+async def test_a_named_run_instruction_is_left_out_of_the_baseline(
+    capfire: CaptureLogfire, mode: Literal['text', 'structure']
+) -> None:
+    # Instructions passed to the run are the caller's, not the agent as written, so a named one --
+    # the only kind Pydantic AI can tell apart from the agent's own -- is neither quoted nor listed.
+    with variables_provider(capfire, VariablesConfig(variables={})):
+        await documented_agent(f'run_instructions_{mode}', mode).run(
+            'hello', instructions=InstructionPart(content='CALL SITE: premium plan.', name='plan')
+        )
+
+    attributes = hints(capfire)[0]
+    assert 'CALL SITE' not in attributes['agent_control.baseline']
+    assert 'run:plan' not in attributes['agent_control.baseline']
+    assert [block['id'] for block in baseline(attributes)['instructions']] == ['agent', 'toolset:weather']
 
 
 async def test_an_agent_reporting_no_baseline_is_still_listed(capfire: CaptureLogfire) -> None:

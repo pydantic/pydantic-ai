@@ -297,6 +297,18 @@ async def test_an_id_nothing_matches_applies_nothing_and_warns_once(capfire: Cap
     assert triples(parts) == [AGENT_BLOCK, TODAY_BLOCK, TOOLSET_BLOCK]
 
 
+async def test_a_named_run_instruction_is_not_addressable(capfire: CaptureLogfire) -> None:
+    # The call site outranks a published value, so text passed to the run is not the config's to
+    # change even when it is named: an entry for its `run:<name>` key reaches nothing.
+    seen: list[InstructionPart] = []
+    agent = Agent(capture_instructions(seen), capabilities=[AgentControl('run_block', label='production')])
+    published = {'instructions': [{'id': 'run:plan', 'instructions': 'REMOTE: free plan.'}]}
+    with variables_provider(capfire, published_value('agent__run_block', published)):
+        with pytest.warns(UserWarning, match=r"addresses instruction block 'run:plan', which this request"):
+            await agent.run('hello', instructions=InstructionPart(content='CALL SITE: premium plan.', name='plan'))
+    assert triples(seen) == [('run:plan', 'CALL SITE: premium plan.', False)]
+
+
 @pytest.mark.parametrize(
     'value',
     [

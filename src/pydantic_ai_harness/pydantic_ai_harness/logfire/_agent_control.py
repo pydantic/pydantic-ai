@@ -47,6 +47,7 @@ from pydantic_ai.messages import (
     ModelResponseRejectedEvent,
     PartEndEvent,
     PartStartEvent,
+    RunInstructionSource,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
@@ -537,9 +538,22 @@ def _instruction_key(part: InstructionPart) -> str | None:
     `'capability:<id>'` for what a toolset or capability contributes, and `'agent:<declared name>'` /
     `'capability:<id>:<declared name>'` for a single declared block. Blocks Pydantic AI cannot key --
     a callable passed to `Agent(instructions=...)`, a toolset with no `id` of its own -- cannot be
-    addressed at all.
+    addressed at all. Neither can a part passed to the run itself, even a named one Pydantic AI keys
+    as `'run:<name>'`: the call site outranks a published value, so its text is not the config's to
+    replace or drop.
     """
-    return str(part.id) if part.id is not None else None
+    if part.id is None or _is_run_part(part):
+        return None
+    return str(part.id)
+
+
+def _is_run_part(part: InstructionPart) -> bool:
+    """Whether the part was passed to the run (`run(instructions=...)` or `spec=`) rather than defined by the agent.
+
+    Only a named run part says so: an unnamed one arrives with no `id`, the same as an unkeyed
+    toolset's or capability's.
+    """
+    return part.id is not None and isinstance(part.id.source, RunInstructionSource)
 
 
 _MASKED = '[REDACTED]'
@@ -1565,6 +1579,9 @@ class AgentControl(AbstractCapability[AgentDepsT]):
                     dynamic=part.dynamic,
                 )
                 for part in parameters.instruction_parts or []
+                # Text passed to the run is the caller's, not the agent's code, so it is not part of
+                # the agent as written. An unnamed run part has no `id` to tell it apart, so it stays.
+                if not _is_run_part(part)
             ],
             model=self._code_model.get(),
             settings=self._code_settings.get(),

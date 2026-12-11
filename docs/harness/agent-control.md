@@ -340,7 +340,10 @@ Tool definitions are different: the baseline records the names, descriptions, an
 descriptions assembled for that request. If a dynamic toolset derives those fields from `deps` or
 user input, that text reaches the hint span and may become the variable's example. Keep request data
 and secrets out of tool-definition metadata. Tools the client defines and runs (`kind='external'`, such as AG-UI frontend tools)
-are left out. Settings the contract has no field for are omitted,
+are left out. A named `InstructionPart` passed to a run (`run(instructions=...)` or `spec=`) is the
+caller's rather than your agent's, so it is left out too; unnamed run text is still included until
+Pydantic AI can tell it apart from your agent's own ([#17538](https://github.com/pydantic/pydantic-ai/issues/17538)).
+Settings the contract has no field for are omitted,
 which keeps `extra_headers` and `extra_body` out of the baseline. An MCP toolset or capability whose
 `id` was derived from its server URL is reported as `[REDACTED]`, as it is in every other trace, so
 the blocks and tools it contributes appear without the hostname.
