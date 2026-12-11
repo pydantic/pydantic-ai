@@ -24,7 +24,6 @@ from pydantic_ai.capabilities import (
     RawToolArgs,
     SetToolMetadata,
 )
-from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -109,25 +108,10 @@ def _foreground_reason(ctx: RunContext[Any]) -> str | None:
     return None
 
 
-def _active_durability(ctx: RunContext[Any]) -> list[BaseDurabilityCapability[Any]]:
-    """The run's durability capabilities whose durable container is executing this code."""
-    return [
-        capability
-        for capability in ctx.capabilities.values()
-        if isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
-    ]
-
-
 def _engine_suspending_by_ending_run(ctx: RunContext[Any]) -> str | None:
     """The name of the durable engine running this code, if it suspends a run by ending it, which cancels its tasks."""
-    return next(
-        (
-            capability.engine_name
-            for capability in _active_durability(ctx)
-            if capability.engine_spec.control_flow_error_types
-        ),
-        None,
-    )
+    durability = ctx.durability
+    return durability.name if durability.suspends_by_ending_run else None
 
 
 def _refuse_if_suspending_by_ending_run(ctx: RunContext[Any], background: list[str]) -> None:
@@ -302,7 +286,7 @@ def _runs_on_unthreaded_loop(ctx: RunContext[Any]) -> bool:
 
     Code there runs no worker threads: its tools run in the engine's durable units.
     """
-    return any(not capability.engine_spec.thread_wakeable_loop for capability in _active_durability(ctx))
+    return not ctx.durability.thread_wakeable_loop
 
 
 async def _run_call(ctx: RunContext[Any], call: Callable[[], Coroutine[Any, Any, None]]) -> None:

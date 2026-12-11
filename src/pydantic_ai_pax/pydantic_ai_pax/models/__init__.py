@@ -2,7 +2,19 @@
 
 from collections.abc import Iterable
 
-CLAI_PROVIDERS = frozenset({'chain', 'github-copilot', 'openai-codex', 'openrouter', 'vllm'})
+CLAI_PROVIDERS = frozenset(
+    {
+        'chain',
+        'deepinfra',
+        'github-copilot',
+        'openai-codex',
+        'openrouter',
+        'orcarouter',
+        'refuseless',
+        'synthetic',
+        'vllm',
+    }
+)
 """Prefixes Pax's own model resolver handles before Pydantic AI sees the name."""
 
 LOGINS = ('openai-codex', 'github-copilot')

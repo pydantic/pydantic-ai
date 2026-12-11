@@ -530,7 +530,7 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
 `PR Review Checks`, `Community Demand`, `Feature Digest`, and threat detection (`gh_aw_opencode_detect.py`) also pass
 `restart_errors`:
 
-- An OpenCode Go or Mistral link failed the run with `provider.transport`, `provider.internal`,
+- An OpenCode Go, Mistral or Refuseless link failed the run with `provider.transport`, `provider.internal`,
   `provider.invalid-output` or `provider.quota`, before or after the run took steps. OpenCode 2.2.5 retries a failed
   step up to 10 times when `isRetryable` in
   [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts) accepts
@@ -665,6 +665,7 @@ outside this table makes the whole value invalid:
 | `opencode`, OpenCode Zen | `null` | `the OpenCode Zen free tier` |
 | `mistral`, Mistral's API through Mistral's Vibe CLI | `MISTRAL_API_KEY` | `Mistral Vibe` |
 | `mistral`, a second Mistral subscription | `MISTRAL_API_KEY_2` | `Mistral Vibe 2` |
+| `refuseless`, Refuseless's OpenAI-compatible API | `REFUSELESS_API_KEY` | `Refuseless` |
 
 The review step passes each secret by a fixed `secrets.<NAME>` expression, never by `secrets[...]`. The runner hands
 an entry's key only to the provider the table pairs it with. So the variable cannot send a key to another provider,
@@ -689,6 +690,14 @@ the `PR Review Checks` cases included:
 - A Zen run sends Zen the same content a Go run sends Go. Zen offers free models
   for a limited time. Before you add one, check its data retention on
   [Zen's model list](https://opencode.ai/v2/docs/console/models/).
+- A Refuseless link's run config also declares the provider: its package, endpoint and key variable
+  (`PROVIDER_DECLARATIONS`), so the run does not depend on the catalog OpenCode 2.2.5 fetches while it runs. It hands a
+  run on after `provider.quota`, its [402 codes](https://docs.refuseless.com/guides/errors.md), or
+  `provider.rate-limit`, its 429 codes, before the run's first step, and restarts it after a `provider.rate-limit` once
+  it took steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
+  mid-run included. Its string error codes do not print in the job log. Threat detection does not pass
+  `REFUSELESS_API_KEY`, so it leaves a Refuseless link out. A Refuseless run sends Refuseless the same content a Go run
+  sends Go, and Refuseless's [docs](https://docs.refuseless.com) state no data retention or training terms.
 - A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key of the Mistral Pro subscription its
   entry's `secret` names. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
   declares. Mistral bills usage through Vibe to the subscription's Vibe allowance, and the same key's usage through any
@@ -806,21 +815,21 @@ job's image: on another one it never finds the key and downloads the whole envir
 Edit the variable under **Settings → Secrets and variables → Actions → Variables**. The next
 scheduled run reads the new value without a pull request.
 
-# Code owners review dependency, CI config and durable runtime changes
+# Code owners review dependency and CI config changes
 
-`.github/CODEOWNERS` owns three scopes:
+`.github/CODEOWNERS` owns two scopes:
 
 - **Dependency and build config**, owned by `@DouweM`, `@adtyavrdhn`, `@mpfaffenberger` and
   `@dsfaccini`: every `pyproject.toml` and `uv.lock`, `.pre-commit-config.yaml` and `Makefile`.
 - **Everything under `.github/`**, owned by `@dsfaccini` only: workflows, actions, scripts and the
   rest of the directory. `CODEOWNERS` itself is the exception: `@DouweM` and `@adtyavrdhn` own it
-  too, so the durable runtime owners see every ownership change.
-- **The durable runtime and its deep harness integrations**, owned by `@DouweM` and `@adtyavrdhn`
-  only: the runtime under `pydantic_ai_slim/pydantic_ai/durable_exec/`, every harness durable
-  engine (a `BaseDurabilityCapability` subclass), the harness's shared durable helper, and the
-  `SubAgents` code that runs a delegated agent run inside a durable unit. Other capabilities that
-  use `@durable_operation` or check for durable execution stay outside this scope. `CODEOWNERS`
-  lists the exact paths.
+  too, so the lead maintainers see every ownership change.
+
+Code areas, such as the durable runtime and its harness engines, are not listed here. Ownership
+of code areas is moving to per-area review, where each area a PR touches gets an `area-review:<id>`
+label and that area's owner reviews it. The `area-labeler` check in `PR Review Checks` adds those
+labels from `.github/scripts/review_areas.py`. No area has an owner or a gate there yet, so nothing
+requests these reviews automatically.
 
 GitHub requests a review from the owners of each path a PR changes. That request is not a merge
 gate. The `main` ruleset has no `pull_request` rule, so it does not require code-owner review, and

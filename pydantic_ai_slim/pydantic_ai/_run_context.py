@@ -40,7 +40,8 @@ from ._enqueue import (
     set_pending_priority,
     stamp_capability_parts,
 )
-from ._telemetry import RunInstrumentation
+from ._run_durability import RunDurability
+from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
 
@@ -597,6 +598,20 @@ class RunContext(Generic[RunContextAgentDepsT]):
     approved. The `Instrumentation` capability records it on the call's `execute_tool` span.
     """
 
+    _run_span: SpanReference | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The run's span, stored when the context is built so it travels with the context, also into a durable unit.
+    Read through `RunInstrumentation.run_span`. Excluded from equality because span ids differ on every attempt.
+    """
+
+    _tool_call_span: SpanReference | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The `execute_tool` span of the tool call a durable unit's context belongs to, carried in from the dispatching
+    process, where the span is bound for the call instead. Read through `RunInstrumentation.tool_call_span`.
+    """
+
     _tool_name_path: ToolNamePath = field(default=(), repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -700,8 +715,20 @@ class RunContext(Generic[RunContextAgentDepsT]):
         return find_durability(self.agent.root_capability if self.agent is not None else None)
 
     @property
+    def durability(self) -> RunDurability:
+        """How the durable engine running this code runs it, for a capability that adapts to durable execution.
+
+        Always set: outside a durable workflow or flow, [`active`][pydantic_ai.tools.RunDurability.active] is `False`.
+        Its properties say what the engine does, such as whether it replays this code or runs function tools in it, so a
+        capability can adapt without checking which engine it is. See
+        [`RunDurability`][pydantic_ai.tools.RunDurability].
+        """
+        return RunDurability(self._run_durability)
+
+    @property
     def _run_durability(self) -> BaseDurabilityCapability[object] | None:
-        # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too.
+        # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too. A run has
+        # at most one: the agent refuses a second before the run starts.
         return find_durability(self.root_capability) if self.root_capability is not None else self._durability
 
     @property

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 from collections.abc import Callable, Sequence
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -63,7 +65,12 @@ from pydantic_ai_harness.step_persistence import (
 from pydantic_ai_harness.step_persistence._context import current_run_id
 from pydantic_ai_harness.step_persistence._store import _validate_id  # pyright: ignore[reportPrivateUsage]
 from tests.conftest import IsStr, legacy_retry_prompt_part
-from tests.harness.step_persistence._histories import lookup_twice
+from tests.harness.step_persistence._histories import (
+    assert_record_less_tool_files_loaded,
+    lookup_twice,
+    record_less_json,
+    tool_files_history,
+)
 
 
 def build_run_context(
@@ -427,6 +434,37 @@ def _counting(calls: list[None], function: Callable[_P, None]) -> Callable[_P, N
     return counted
 
 
+@pytest.mark.parametrize('store_kind', ['file', 'sqlite'])
+async def test_snapshot_saved_before_file_records_loads_like_any_other_history(tmp_path: Path, store_kind: str) -> None:
+    """A snapshot saved without file records loads like any other history saved before records.
+
+    Only an HTTP(S) URL is rebuilt as a file, with `force_download` reset; a provider file URL or an
+    uploaded file comes back as the mapping it was saved as, at the top level, in a list or nested.
+    Both `latest_snapshot` and `list_snapshots` load it this way.
+    """
+    snapshot = ContinuableSnapshot(run_id='run', step_index=0, messages=tool_files_history(), state='complete')
+    store: FileStepStore | SqliteStepStore
+    if store_kind == 'file':
+        store = FileStepStore(tmp_path / 'runs')
+        await store.save_snapshot(snapshot)
+        [path] = (tmp_path / 'runs' / 'run' / 'snapshots').glob('*.json')
+        path.write_text(json.dumps(_without_file_records(json.loads(path.read_text()))))
+    else:
+        store = SqliteStepStore(database=tmp_path / 'runs.db')
+        await store.save_snapshot(snapshot)
+        # A row written before messages were stored once holds the history's JSON list itself.
+        with closing(sqlite3.connect(tmp_path / 'runs.db')) as conn, conn:
+            conn.execute(
+                'UPDATE snapshots SET messages = ? WHERE run_id = ?', (record_less_json(snapshot.messages), 'run')
+            )
+
+    latest = await store.latest_snapshot(run_id='run')
+    assert latest is not None
+    assert_record_less_tool_files_loaded(latest.messages)
+    [listed] = await store.list_snapshots(run_id='run')
+    assert_record_less_tool_files_loaded(listed.messages)
+
+
 class TestFileStepStore:
     async def test_keyed_writes_are_idempotent_after_snapshot_pruning(self, tmp_path: Path) -> None:
         store = FileStepStore(tmp_path, max_snapshots_per_run=1)
@@ -703,7 +741,7 @@ class TestFileStepStore:
         assert snap.agent_name == 'a'
         assert len(snap.messages) == 2
 
-    async def test_snapshot_saved_before_file_records_keeps_its_tool_files(self, tmp_path: Path) -> None:
+    async def test_snapshot_with_file_records_keeps_its_tool_files(self, tmp_path: Path) -> None:
         files = [UploadedFile('file-1', 'openai'), DocumentUrl('s3://bucket/report.pdf')]
         messages: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart(content='read it')]),
@@ -712,8 +750,6 @@ class TestFileStepStore:
         ]
         store = FileStepStore(tmp_path / 'runs')
         await store.save_snapshot(ContinuableSnapshot(run_id='run', step_index=0, messages=messages, state='complete'))
-        for path in (tmp_path / 'runs' / 'run' / 'snapshots').glob('*.json'):
-            path.write_text(json.dumps(_without_file_records(json.loads(path.read_text()))))
 
         snapshot = await store.latest_snapshot(run_id='run')
 

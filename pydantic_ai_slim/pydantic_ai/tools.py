@@ -41,7 +41,8 @@ from ._deferred import (
 )
 from ._json_schema import UseEnumMemberDocstrings
 from ._run_context import AgentDepsT, RunContext
-from ._telemetry import RunInstrumentation
+from ._run_durability import RunDurability
+from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import EnumDocstringsUnavailableWarning, UserError
 from .function_signature import FunctionSignature
@@ -58,7 +59,9 @@ __all__ = (
     'ArgsValidatorFunc',
     'DocstringFormat',
     'RunContext',
+    'RunDurability',
     'RunInstrumentation',
+    'SpanReference',
     'SystemPromptFunc',
     'ToolFuncContext',
     'ToolFuncPlain',

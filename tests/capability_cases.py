@@ -25,6 +25,7 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal, TypeGuard, get_args
 from unittest.mock import patch
@@ -77,6 +78,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool, WebFetchTool, WebSearchTool, XSearchTool
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.toolsets import FunctionToolset
 
 from .append_only import Fixture, ToolCall, drain_events
@@ -188,8 +190,8 @@ class DurableSteps:
 
     The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS` and
     `DURABLE_TEMPORAL` fail when a case records anything else. The run's own model requests are left out, as
-    every case makes one per call and one to answer. A case whose tools do no I/O through a durable unit records
-    nothing, which is checked too.
+    every case makes one per call, one per follow-up its calls' `follow_ups` counts, and one to answer. A case
+    whose tools do no I/O through a durable unit records nothing, which is checked too.
     """
 
     dbos: tuple[str, ...] = ()
@@ -215,12 +217,22 @@ class Calls:
     registers a workflow before launch. A toolset it builds has an `id`, which Temporal names its activities by."""
     durable_steps: DurableSteps = DurableSteps()
     """What the calls record under each durable engine, run one per response."""
+    follow_ups: int = 0
+    """How many extra model requests the calls cause in all, one per result that arrives as a follow-up message
+    (`BackgroundTools` delivers each backgrounded call's result in a later request). `journal_breaks` adds it once."""
+    foreground_under: tuple[Engine, ...] = ()
+    """The durable engines that run the calls in the foreground, with a `UserWarning` saying so: their results
+    arrive inline, so the calls cause no follow-up there, whatever `follow_ups` says."""
     moves_cache_prefix: str | None = None
     """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
     that runs them one per response marks the run `moves_cache_prefix` with it."""
     model_profile: ModelProfile | None = None
     """The profile of the model that makes the calls in the durable suites, for a capability that reads it, such as
     the image media types a model accepts."""
+
+    def follow_ups_under(self, engine: Engine) -> int:
+        """How many follow-up requests the calls cause under `engine`."""
+        return 0 if engine in self.foreground_under else self.follow_ups
 
 
 @dataclass(frozen=True)
@@ -377,6 +389,15 @@ def echo_toolset() -> FunctionToolset[None]:
 def with_echo(build: Callable[[], AbstractCapability[None]]) -> Fixture:
     """The capability beside a toolset with one `echo` tool, for a capability whose hooks run around other tools."""
     return lambda _: [build(), Toolset(echo_toolset())]
+
+
+def _approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+    return requests.build_results(approve_all=True)
+
+
+def _approve_echo(_: Path) -> list[AbstractCapability[None]]:
+    """An approving `HandleDeferredToolCalls` beside an `echo` tool that needs approval, so the handler answers it."""
+    return [HandleDeferredToolCalls(_approve_all), Toolset(FunctionToolset([echo], id='echo', requires_approval=True))]
 
 
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -701,6 +722,7 @@ CASES: dict[str, CapabilityCase] = {
     'HandleDeferredToolCalls': CapabilityCase(
         Anonymous('`CombinedCapability` chains handlers via `remaining`'),
         build=lambda _: HandleDeferredToolCalls(lambda ctx, requests: requests.build_results()),
+        calls=Calls(ECHO, _approve_echo, durable_steps=ECHO_STEPS),
     ),
     'RequestInput': CapabilityCase(
         Anonymous('deprecated alias of `HandleDeferredToolCalls`, chained the same way'),
@@ -799,7 +821,11 @@ RENAMED = Contract(
         ),
     },
 )
-"""A capability's tools behave the same under `prefix_tools()`: a tool, hook or event found by name breaks it."""
+"""A capability's tools behave the same under `prefix_tools()`: a tool, hook or event found by name breaks it.
+
+A tool return that quotes a tool by the name the model sees, such as `BackgroundTools`' acknowledgement, is the same
+reply under a prefix: the comparison reads `'<prefix>_<tool>'` in it as `'<tool>'`, for every case.
+"""
 
 
 def _buildable(_: str, case: CapabilityCase) -> bool:
@@ -943,14 +969,12 @@ DECLARES_CALLS = Contract(
         ),
         'BubblewrappedWorkspace': Exempt('needs a sandbox backend: the `bwrap` binary and user namespaces'),
         'PlaywrightBrowser': Exempt('needs a browser that Playwright launches'),
-        **dict.fromkeys(('BackgroundTools', 'CodeMode', 'IPythonCodeMode', 'ToolBridge'), Exempt(_ROUTE)),
+        **dict.fromkeys(('CodeMode', 'IPythonCodeMode', 'ToolBridge'), Exempt(_ROUTE)),
         'ToolSearch': Exempt(
             f'{PENDING_CALLS}; other tools run through it, so its calls run a tool of a case beside it'
         ),
         **dict.fromkeys(
             (
-                'AskUser',
-                'ComputerUse',
                 'Peers',
                 'Permissions',
                 'Pixeltable',
@@ -1055,6 +1079,13 @@ ENGINE_SUPPORT: Mapping[str, Mapping[Engine, Support]] = {
             raises=r'`BrowserUse` does not support durable execution with',
         ),
     },
+    'SubAgents': {
+        'dbos': Support(
+            'broken',
+            "a plain delegation runs inline in the workflow, so recovery sends the delegate's model requests again",
+            issue=16919,
+        ),
+    },
     'Timers': {
         engine: Support(
             'refused',
@@ -1101,7 +1132,7 @@ _SEQUENTIAL_DEFAULT = f"{_FOREGROUND}; `parallel_execution_mode='sequential'` is
 _NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
 _WAIT_REFUSED = 'does not support waiting for external events yet'
 _DBOS_NO_IN_FLIGHT = (
-    '`ctx.in_flight` is unavailable under DBOS (#14500), so `BackgroundTools` runs the tool in the foreground, with a '
+    '`ctx.in_flight` is unavailable under DBOS (#16537), so `BackgroundTools` runs the tool in the foreground, with a '
     '`UserWarning`, and returns its result inline'
 )
 _HATCHET_UNTESTED = Support('untested', 'no test runs the scenario under Hatchet yet', issue=UNTESTED_ENGINES_ISSUE)
