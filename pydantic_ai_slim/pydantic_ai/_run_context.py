@@ -1222,10 +1222,12 @@ class RunContext(Generic[RunContextAgentDepsT]):
         Use it to call a capability's hook directly, as in a unit test: on the copy,
         [`instrumentation`][pydantic_ai.tools.RunContext.instrumentation] records the hook's spans for the capability,
         stamped with its `telemetry_namespace` and its `id` if it has one, instead of raising a `UserError`. During a
-        run, the copy's [`emit`][pydantic_ai.tools.RunContext.emit] also accepts the capability's events, and what it
-        [`enqueue`s][pydantic_ai.tools.RunContext.enqueue] is held to its
-        [`authority`][pydantic_ai.capabilities.AbstractCapability.authority]; a context built outside a run has no
-        event stream or message queue, so those still raise.
+        run, what the copy [`enqueue`s][pydantic_ai.tools.RunContext.enqueue] is held to the capability's
+        [`authority`][pydantic_ai.capabilities.AbstractCapability.authority], and its
+        [`emit`][pydantic_ai.tools.RunContext.emit] stamps the capability's id on events that don't already carry one.
+        An event's `capability_id` records provenance, not proof: any capability can set it on an event it emits, so
+        don't authorize on it. A context built outside a run has no event stream or message queue, so `emit` and
+        `enqueue` still raise.
 
         Attribution is provenance: the copy's spans, events and enqueued content are marked as the capability's, and
         what it enqueues is held to the capability's authority. So only a context application code holds can be
