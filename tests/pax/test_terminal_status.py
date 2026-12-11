@@ -455,7 +455,8 @@ async def test_progress_follows_plan_steps_and_titles(monkeypatch: pytest.Monkey
 async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan() -> None:
     """A plan event's `capability_id` is whatever its emitter set, so progress reads the run's `Planning` by type.
 
-    The listener is called directly: one agent can't register a second `Planning`, whose tools would clash.
+    The listener is called directly: a run can't hold a second `Planning` (a repeated id keeps one, another id's
+    tools clash), and `LoadedPlugin.dispatch` carries Pax's session events, not capability events.
     """
     plugin = load_plugin(
         TerminalStatusPlugin,
