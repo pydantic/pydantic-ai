@@ -1326,6 +1326,7 @@ async def test_inline_model_without_credentials_fails_turn_instead_of_staying_te
 
 
 async def test_expand_failure_for_known_provider_raises_model_build_error(tmp_path: Path) -> None:
+    # No VCR test applies: these guards fail before any request is made.
     # `expand_model` raising `UserError` for a known provider surfaces as ModelBuildError (want of
     # credentials/account), not a quiet miss; a `ValueError` stays a miss.
     async def expand_raises(name: str) -> list[str]:
@@ -1353,6 +1354,7 @@ async def test_expand_failure_for_known_provider_raises_model_build_error(tmp_pa
 
 
 async def test_probe_member_build_failures_raise_model_build_error(tmp_path: Path) -> None:
+    # No VCR test applies: these guards fail before any request is made.
     # A resolver `UserError` on a known provider, and a core-probe `UserError` after a `None` build,
     # both surface as ModelBuildError; an unknown provider's resolver error stays a miss.
     async def resolve_user_error(name: str) -> Model | str:
@@ -1378,7 +1380,8 @@ async def test_probe_member_build_failures_raise_model_build_error(tmp_path: Pat
         )
     except ModelBuildError:
         pass
-    else:  # pragma: no cover -- CI has no provider keys, so the probe always raises above.
+    # CI has no provider keys, so the core probe always raises above.
+    else:  # pragma: no cover
         assert probed.model == 'openai:gpt-5'
     missed = await parse_prompt_overrides(
         '$foo:bar hi',
@@ -1391,6 +1394,7 @@ async def test_probe_member_build_failures_raise_model_build_error(tmp_path: Pat
 
 
 async def test_try_resolve_unknown_member_build_failure_raises(tmp_path: Path) -> None:
+    # No VCR test applies: these guards fail before any request is made.
     # `_try_resolve_model`'s `UserError` guard: a member build failure on a known-provider candidate
     # surfaces as ModelBuildError; on an unknown provider it is a miss. The candidate's own provider
     # is consulted, so an unknown member of a known candidate still raises.
@@ -1415,7 +1419,7 @@ async def test_try_resolve_unknown_member_build_failure_raises(tmp_path: Path) -
     assert missed.model is None and missed.text == '$foo:bar hi'
 
 
-def test_mask_code_spans_blanks_unclosed_inline_run() -> None:
+def test_mask_code_spans_leaves_unclosed_inline_run_intact() -> None:
     # An inline run with no closer blanks nothing; a closed run blanks its span; newlines are kept.
     assert _mask_code_spans('`$openai:gpt-5') == '`$openai:gpt-5'
     assert _mask_code_spans('a `$x:y` b') == 'a        b'

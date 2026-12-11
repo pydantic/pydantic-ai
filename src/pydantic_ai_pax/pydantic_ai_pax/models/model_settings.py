@@ -414,23 +414,29 @@ def model_settings_from_json(values: dict[str, JsonValue], *, model: str | None 
     return ModelSettingsForm.model_validate({**defaults, **chosen_codex_speed(values)}, extra='ignore')
 
 
-def saved_model_overrides(store: 'SettingsStore', model: str) -> ModelSettings | None:
+def saved_model_overrides(
+    store: 'SettingsStore', model: str, *, extra: Mapping[str, JsonValue] | None = None
+) -> ModelSettings | None:
     """Saved `/model settings` overrides alone for `model`, without family defaults."""
-    return model_settings_from_json(store.model_settings(model)).to_model_settings()
+    saved = store.model_settings(model)
+    values = {**saved, **extra} if extra else saved
+    return model_settings_from_json(values).to_model_settings()
 
 
-def live_model_overrides(store: 'SettingsStore', model: str) -> Callable[[object], ModelSettings]:
+def live_model_overrides(
+    store: 'SettingsStore', model: str, *, extra: Mapping[str, JsonValue] | None = None
+) -> Callable[[object], ModelSettings]:
     """Saved overrides for `model`, validated now and re-read before each model request.
 
     Invalid saved settings raise `ValidationError` now, before the run starts; an invalid read
     later keeps the last valid settings instead of failing the running turn.
     """
-    current = saved_model_overrides(store, model) or ModelSettings()
+    current = saved_model_overrides(store, model, extra=extra) or ModelSettings()
 
     def resolve(_: object) -> ModelSettings:
         nonlocal current
         with suppress(ValidationError):
-            current = saved_model_overrides(store, model) or ModelSettings()
+            current = saved_model_overrides(store, model, extra=extra) or ModelSettings()
         return current
 
     return resolve

@@ -444,11 +444,8 @@ def _mask_code_spans(text: str) -> str:
 
 
 def _blank(chars: list[str], start: int, end: int) -> None:
-    for index in range(start, end):
-        if (
-            chars[index] != '\n'
-        ):  # pragma: no branch -- callers bound `_blank` to a single line, so it holds no newline.
-            chars[index] = ' '
+    # Callers bound `_blank` to a single line, so the span holds no newline to preserve.
+    chars[start:end] = ' ' * (end - start)
 
 
 def _mask_inline(chars: list[str], text: str, start: int, end: int) -> None:

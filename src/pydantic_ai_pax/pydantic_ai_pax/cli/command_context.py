@@ -2,12 +2,11 @@
 
 import threading
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
 
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax.commands import Command, set_completions
@@ -226,11 +225,9 @@ class CommandContext:
 
     def model_overrides(self, model: str, *, extra: Mapping[str, JsonValue] | None = None) -> ModelSettings | None:
         """The saved overrides alone, for `agent.run(model_settings=...)`, where they beat every other setting."""
-        from pydantic_ai_pax.models.model_settings import model_settings_from_json
+        from pydantic_ai_pax.models.model_settings import saved_model_overrides
 
-        saved = self.store.model_settings(model)
-        values = {**saved, **extra} if extra else saved
-        return model_settings_from_json(values).to_model_settings()
+        return saved_model_overrides(self.store, model, extra=extra)
 
     def live_model_overrides(
         self, model: str, *, extra: Mapping[str, JsonValue] | None = None
@@ -241,15 +238,9 @@ class CommandContext:
         request. Invalid saved settings raise `ValidationError` now, before the run starts; an
         invalid read later keeps the last valid settings instead of failing the running turn.
         """
-        current = self.model_overrides(model, extra=extra) or ModelSettings()
+        from pydantic_ai_pax.models.model_settings import live_model_overrides
 
-        def resolve(_: object) -> ModelSettings:
-            nonlocal current
-            with suppress(ValidationError):
-                current = self.model_overrides(model, extra=extra) or ModelSettings()
-            return current
-
-        return resolve
+        return live_model_overrides(self.store, model, extra=extra)
 
     def model_defaults(self, model: str) -> 'FamilyDefaults':
         """Family defaults and account settings for a model name; for `model`, only those its saved overrides leave unset.
