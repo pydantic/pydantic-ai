@@ -75,7 +75,9 @@ except UserError as e:
 Combined capability: default instructions + `FileSystem` + `Shell` + `RepoContext` + `SubAgents` +
 `ClearToolResults()` behind a private compaction threshold at 70% of the model's context window (of
 200,000 tokens when the window is unknown), a `ToolOutputLimits`
-that truncates any tool result to 64,000 chars (no `read_tool_result`), `RepairToolArguments`, and
+that spills any tool result over 64,000 chars to `.pydantic-ai-harness/tool-output/` in the workspace, for the model to
+read with `read_file` and `grep` (no `read_tool_result`; truncated to 64,000 chars, with a warning, when the workspace
+can't take the file), `RepairToolArguments`, and
 prompt caching (unified `cache=True`).
 
 ```bash
@@ -174,8 +176,8 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   `Coder`'s `ClearToolResults` goes first; list a `TieredCompaction` or `SummarizingCompaction` of your own to
   take over when it declines. `WrapUpAtLimits` runs inside compactions that make model requests (such as
   `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
-  `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's 64,000-char
-  result. For `shell`, bands must sit under ~16,000 chars.
+  `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's spill
+  marker for a result over 64,000 chars. For `shell`, bands must sit under ~16,000 chars.
 
 `pydantic_ai_harness.coder:coder_agent` is a model-less `Agent(name='coder')` with
 `LocalWorkspace('.')` (cwd at import) and `Coder()`:
