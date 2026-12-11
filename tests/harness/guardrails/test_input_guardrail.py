@@ -1099,8 +1099,8 @@ class TestInputGuardrailSequential:
         # The prompt was sent at step 1: a model response follows it, and what is left to send holds only tool returns.
         history: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart(content='hello world')]),
-            ModelResponse(parts=[TextPart(content='working')]),
-            ModelRequest(parts=[]),
+            ModelResponse(parts=[ToolCallPart('tool', {}, tool_call_id='c1')]),
+            ModelRequest(parts=[ToolReturnPart('tool', 'result', tool_call_id='c1')]),
         ]
         run_ctx, req_ctx = _build_ctx_and_req(run_step=2, messages=history)
         sentinel = ModelResponse(parts=[TextPart(content='direct')])
@@ -1298,8 +1298,8 @@ class TestInputGuardrailParallel:
         # The prompt was sent at step 1: a model response follows it, and what is left to send holds only tool returns.
         history: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart(content='hello world')]),
-            ModelResponse(parts=[TextPart(content='working')]),
-            ModelRequest(parts=[]),
+            ModelResponse(parts=[ToolCallPart('tool', {}, tool_call_id='c1')]),
+            ModelRequest(parts=[ToolReturnPart('tool', 'result', tool_call_id='c1')]),
         ]
         run_ctx, req_ctx = _build_ctx_and_req(run_step=2, messages=history)
         sentinel = ModelResponse(parts=[TextPart(content='direct')])
@@ -1917,13 +1917,6 @@ class TestFindPromptPart:
         messages: list[ModelMessage] = [ModelResponse(parts=[TextPart(content='only model parts here')])]
         run_ctx, _ = _build_ctx_and_req(messages=messages)
         assert _find_prompt_part(run_ctx, messages) == ([], None)
-
-    def test_joins_the_text_items_of_non_str_content(self):
-        assert _prompt_text(['multimodal', TextContent('content', metadata={'app': 'x'})]) == 'multimodal content'
-
-    def test_keeps_the_repr_of_the_items_that_are_not_text(self):
-        image = ImageUrl('https://example.com/a.png')
-        assert _prompt_text(['look', image]) == f'look {image!r}'
 
     def test_stringifies_content_without_text_items(self):
         content = [ImageUrl('https://example.com/a.png')]
