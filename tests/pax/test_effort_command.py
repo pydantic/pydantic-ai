@@ -29,7 +29,7 @@ from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
         ('openai@work:gpt-5', 'openai_reasoning_effort', ('minimal', 'low', 'medium', 'high')),
         ('anthropic:claude-sonnet-4-6', 'anthropic_effort', ('low', 'medium', 'high', 'max')),
         ('anthropic:claude-opus-4-6', 'anthropic_effort', ('low', 'medium', 'high', 'max')),
-        ('vllm:glm-5.3', 'glm_reasoning_effort', ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')),
+        ('vllm:glm-5.3', 'glm_reasoning_effort', ('max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none')),
         ('test', None, ()),
         ('google-gla:gemini-3-pro-preview', None, ()),
     ],
@@ -66,9 +66,8 @@ async def test_effort_command(tmp_path: Path, model: str, key: str | None, choic
             assert 'No reasoning effort control' in await shell.commands.execute_async(command)
         assert store.model_settings(model) == saved
         return
-    # Choice order is not part of the contract (`GLM_REASONING_EFFORTS` is Literal introspection);
-    # the exact tuples are pinned by `test_effort_control_matches_supported_models` below.
-    assert sorted(completions[:-1]) == sorted(choices)
+    # The completions follow the served tuple exactly, GLM's reversed order included.
+    assert completions[:-1] == list(choices)
     assert completions[-1] == 'reset'
     assert f'({key})' in await shell.commands.execute_async('/effort')
     assert store.model_settings(model) == saved  # Viewing never materializes defaults.
@@ -321,9 +320,10 @@ def test_effort_control_matches_supported_models() -> None:
     # parametrized `/effort` test above only checks sorted. No VCR test applies: it reads profiles.
     assert effort_control(model='openai:gpt-5') == ('openai_reasoning_effort', ('minimal', 'low', 'medium', 'high'))
     assert effort_control(model='anthropic:claude-opus-4-6') == ('anthropic_effort', ('low', 'medium', 'high', 'max'))
-    glm_key, glm_choices = effort_control(model='vllm:glm-5.3') or (None, ())
-    assert glm_key == 'glm_reasoning_effort'
-    assert sorted(glm_choices) == sorted(('max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none'))
+    assert effort_control(model='vllm:glm-5.3') == (
+        'glm_reasoning_effort',
+        ('max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none'),
+    )
     assert effort_control(model='google-gla:gemini-3-pro-preview') is None
     assert effort_control(model='test') is None
 

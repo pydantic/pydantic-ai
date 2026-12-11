@@ -5,10 +5,10 @@ closed. There is no provider exchange to record here — the model resolver and 
 store are fakes, so the claim is about which model/settings Pax builds for one turn.
 """
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from io import StringIO
 from pathlib import Path
-from typing import Self
+from typing import Self, cast
 
 import anyio
 import pytest
@@ -39,7 +39,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import LocalWorkspaceBackend
-from pydantic_ai_harness.sub_agents import DelegationTasks, SubAgents, TaskControl
+from pydantic_ai_harness.sub_agents import DelegationTask, DelegationTasks, SubAgents, TaskControl
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.config import PluginSettings, Settings
@@ -52,7 +52,7 @@ from pydantic_ai_pax.runtime.prompt_overrides import (
     PromptOverrideError,
     parse_prompt_overrides,
 )
-from pydantic_ai_pax.runtime.session import ModelDefaults, Session, TurnOverride
+from pydantic_ai_pax.runtime.session import Session, TurnOverride
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
 
@@ -1599,11 +1599,26 @@ class _SettingsCapturingCompaction(AbstractCapability[None]):
         return CompactionResult(messages=[ModelRequest(parts=[part])], part=part, handler='capture')
 
 
+class _MergedSettingsCapture(AbstractCapability[None]):
+    """Records the settings merged for each model request, as the model receives them."""
+
+    def __init__(self) -> None:
+        self.seen_settings: list[ModelSettings] = []
+
+    def get_model_settings(self) -> Callable[[RunContext[None]], ModelSettings]:
+        def resolve(ctx: RunContext[None]) -> ModelSettings:
+            settings = cast('ModelSettings', ctx.model_settings or ModelSettings())
+            self.seen_settings.append(settings)
+            return ModelSettings()
+
+        return resolve
+
+
 async def test_task_prompt_bind_during_override_turn_keeps_session_defaults(tmp_path: Path) -> None:
-    # No VCR test applies: the fakes answer locally; the claim is which capabilities a bind carries.
-    # `prompt_task` resumes a task beside a turn by binding exactly `self._bind(await self._models())`
-    # on the session model; while an override turn runs, that bind must still carry the session model's
-    # defaults (the task's run is not the override), while the turn's own bind must not.
+    # No VCR test applies: the fakes answer locally; the claim is which settings each run sends with.
+    # A task prompt resumed beside an override turn runs on the session model with its family defaults,
+    # while the override turn's own run sends none of the session model's defaults.
+    capture = _MergedSettingsCapture()
     started = anyio.Event()
     release = anyio.Event()
 
@@ -1612,26 +1627,48 @@ async def test_task_prompt_bind_during_override_turn_keeps_session_defaults(tmp_
         await release.wait()
         yield 'done'
 
+    def stream_for(name: str) -> AsyncIterator[str]:
+        if name == 'b:second':
+            return slow_stream([], None)  # type: ignore[arg-type]
+        return _noop_stream([], None)  # type: ignore[arg-type]
+
     session = Session(
-        Agent(TestModel(custom_output_text='unused'), deps_type=type(None)), deps=None, workspace=tmp_path
+        create_stock_agent(TestModel(custom_output_text='unused')),
+        deps=None,
+        workspace=tmp_path,
+        plugins=[capture, SubAgents[None](include_self=True, agent_folders=None, task_control=TaskControl())],
     )
-    session.resolve_model = lambda name: _TrackedFunctionModel(slow_stream, model_name=name)
+    session.resolve_model = lambda name: _TrackedFunctionModel(
+        (lambda messages, info, _name=name: stream_for(_name)), model_name=name
+    )
     session.model = 'a:first'
     session.model_defaults = lambda name: ModelSettings(temperature=0.7) if name == 'a:first' else None
-    models = await session._models()  # pyright: ignore[reportPrivateUsage] -- white-box: the bind `prompt_task` makes
-    _, turn_caps = session._bind(models, override_models=['b:second'], override_active=True)  # pyright: ignore[reportPrivateUsage]
-    assert not any(isinstance(cap, ModelDefaults) for cap in turn_caps)
-    async with anyio.create_task_group() as tg:
+    task_settings: list[ModelSettings] = []
+    override_settings: list[ModelSettings] = []
+    async with DelegationTasks().opened() as session.delegations:
+        record = DelegationTask(
+            id='task', agent_name='self', prompt='hello', conversation_id=session.summary.id, status='finished'
+        )
+        session.delegations.records[record.id] = record
+        async with anyio.create_task_group() as tg:
 
-        async def run_turn() -> None:
-            await session.prompt('first', model='b:second')
+            async def run_turn() -> None:
+                await session.prompt('first', model='b:second')
 
-        tg.start_soon(run_turn)
-        await started.wait()
-        # `prompt_task`'s bind, while the override turn is running:
-        _, caps = session._bind(await session._models())  # pyright: ignore[reportPrivateUsage]
-        assert any(isinstance(cap, ModelDefaults) for cap in caps)
-        release.set()
+            tg.start_soon(run_turn)
+            await started.wait()
+            override_settings = list(capture.seen_settings)
+            capture.seen_settings.clear()
+            await session.prompt_task(agent_name=record.agent_name, task_id=record.id, text='resume')
+            task_settings = list(capture.seen_settings)
+            release.set()
+    assert task_settings and any(seen.get('temperature') == 0.7 for seen in task_settings), task_settings
+    # The resumed child's own request runs inside the delegate call, not as a session turn, so it
+    # carries no defaults; the task-prompt run's requests on either side of it do.
+    assert task_settings[1].get('temperature') != 0.7, task_settings
+    assert task_settings[-1].get('temperature') == 0.7, task_settings
+    # The override turn's own request merged before it blocked, and carries none of the session defaults.
+    assert override_settings and all(seen.get('temperature') != 0.7 for seen in override_settings), override_settings
     await session.close_models()
 
 
