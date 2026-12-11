@@ -679,7 +679,7 @@ class SelectionFallback(ModelFallback[DepsT]):
 
     _ran_as: list[tuple[weakref.ref[Model], str]] = field(repr=False)
     """The models the selection's steps ran on, with the name each ran as, shared by every run of the agent."""
-    _judged_step: tuple[int, str | None] | None = field(repr=False)
+    _judged_step: int | None = field(repr=False)
     _on_selection: bool = field(repr=False)
 
     def __init__(self, *models: str) -> None:
@@ -710,9 +710,7 @@ class SelectionFallback(ModelFallback[DepsT]):
     ) -> ModelRequestContext:
         known = self._ran_as_name(request_context.model)
         name = request_context.model_id or known
-        # Keyed on the child too: a delegated task's steps restart at 1, so its first step must judge
-        # afresh instead of inheriting the parent step's verdict at the same run_step.
-        judged = (ctx.run_step, DelegationTasks.child_id())
+        judged = ctx.run_step
         if self._judged_step != judged:
             self._judged_step = judged
             self._on_selection = (
