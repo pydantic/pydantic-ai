@@ -33,6 +33,8 @@ from pydantic_ai import (
     RunContext,
     RunUsage,
     TextPart,
+    ThinkingPart,
+    ThinkingPartDelta,
     ToolCallPart,
     UserPromptPart,
 )
@@ -45,6 +47,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 
 try:
+    from openai.types import responses
     from temporalio import activity, workflow
     from temporalio.client import (
         Client,
@@ -76,6 +79,8 @@ try:
     from pydantic_ai.durable_exec.temporal._event_stream import (
         _DurableAgentRunResultEvent,  # pyright: ignore[reportPrivateUsage]
     )
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+    from pydantic_ai.providers.openai import OpenAIProvider
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
 
@@ -88,6 +93,7 @@ if sys.version_info >= (3, 14):  # pragma: lax no cover
     )
 
 with workflow.unsafe.imports_passed_through():
+    from ...models.mock_openai import MockOpenAIResponses, response_stream
     from ...rejected_response_utils import ANSWER, announce_then_answer, reject_announcements
     from ._shared import BASE_ACTIVITY_CONFIG, TASK_QUEUE
 
@@ -776,6 +782,135 @@ async def test_topic_filter_keeps_the_terminal_event(client: Client) -> None:
     assert any(isinstance(event, PartStartEvent) for event in received)
     assert any(isinstance(event, FunctionToolResultEvent) for event in received)
     assert isinstance(received[-1], AgentRunResultEvent)
+
+
+# --- Raw reasoning deltas -------------------------------------------------------------------------
+#
+# OpenAI Responses streams gpt-oss's raw chain of thought as deltas whose `provider_details` is a
+# callable that updates the thinking part's `raw_content`. A callable can't cross the payload boundary.
+
+_raw_reasoning_item = responses.ResponseReasoningItem(id='rs_1', summary=[], type='reasoning')
+_raw_reasoning_model = OpenAIResponsesModel(
+    'gpt-oss-120b',
+    provider=OpenAIProvider(
+        openai_client=MockOpenAIResponses.create_mock_stream(
+            response_stream(
+                [
+                    responses.ResponseOutputItemAddedEvent(
+                        item=_raw_reasoning_item, output_index=0, type='response.output_item.added', sequence_number=0
+                    ),
+                    *(
+                        responses.ResponseReasoningTextDeltaEvent(
+                            content_index=content_index,
+                            delta=delta,
+                            item_id='rs_1',
+                            output_index=0,
+                            type='response.reasoning_text.delta',
+                            sequence_number=0,
+                        )
+                        for content_index, delta in [(0, 'Let me '), (0, 'think.'), (1, 'The answer '), (1, 'is 4.')]
+                    ),
+                    # A summary delta on the same part carries no `provider_details`, so it's published unchanged.
+                    responses.ResponseReasoningSummaryTextDeltaEvent(
+                        delta='Thinking about it.',
+                        item_id='rs_1',
+                        output_index=0,
+                        summary_index=0,
+                        type='response.reasoning_summary_text.delta',
+                        sequence_number=0,
+                    ),
+                    responses.ResponseOutputItemDoneEvent(
+                        item=_raw_reasoning_item, output_index=0, type='response.output_item.done', sequence_number=0
+                    ),
+                    responses.ResponseTextDeltaEvent(
+                        content_index=0,
+                        delta='4',
+                        item_id='msg_1',
+                        output_index=1,
+                        logprobs=[],
+                        type='response.output_text.delta',
+                        sequence_number=0,
+                    ),
+                ]
+            )
+        )
+    ),
+)
+_raw_reasoning_durability = TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, event_stream_topic=TOPIC)
+_raw_reasoning_agent = Agent(
+    _raw_reasoning_model, name='raw_reasoning_stream_agent', capabilities=[_raw_reasoning_durability]
+)
+
+
+@workflow.defn
+class RawReasoningWorkflow:
+    @workflow.init
+    def __init__(self, prompt: str) -> None:
+        self.events = AgentEventStream()
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        async with self.events:
+            result = await _raw_reasoning_agent.run(prompt)
+        return result.output
+
+
+def _rebuild_thinking_part(events: list[Any]) -> ThinkingPart:
+    part = next(event.part for event in events if isinstance(event, PartStartEvent))
+    for event in events:
+        if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ThinkingPartDelta):
+            part = event.delta.apply(part)
+    return part
+
+
+async def test_raw_reasoning_deltas_are_published_with_their_content(
+    allow_model_requests: None, client: Client
+) -> None:
+    """A subscriber rebuilds the same raw reasoning content from the topic as an in-process consumer does."""
+    in_process: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            in_process.append(event)
+
+    await Agent(_raw_reasoning_model).run('Hello', event_stream_handler=collect)
+
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[RawReasoningWorkflow],
+        plugins=[AgentPlugin(_raw_reasoning_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            RawReasoningWorkflow.run,
+            args=['Hello'],
+            id=f'{RawReasoningWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        received = await _collect(
+            _raw_reasoning_durability.stream_agent_events(client, handle, poll_cooldown=timedelta(milliseconds=50))
+        )
+        assert await handle.result() == '4'
+
+    # Each raw content delta carries the raw content resolved up to that point, in place of the callable.
+    assert [
+        event.delta.provider_details
+        for event in received
+        if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ThinkingPartDelta)
+    ] == snapshot(
+        [
+            {'raw_content': ['Let me think.']},
+            {'raw_content': ['Let me think.', 'The answer ']},
+            {'raw_content': ['Let me think.', 'The answer is 4.']},
+            None,
+        ]
+    )
+    rebuilt = _rebuild_thinking_part(received)
+    assert (rebuilt.content, rebuilt.provider_details) == snapshot(
+        ('Thinking about it.', {'raw_content': ['Let me think.', 'The answer is 4.']})
+    )
+    assert rebuilt == _rebuild_thinking_part(in_process)
 
 
 # --- More than one run on one stream --------------------------------------------------------------

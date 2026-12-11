@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Annotated, Any, Generic, cast
 from weakref import WeakValueDictionary
@@ -23,7 +23,7 @@ from temporalio.service import RPCError
 
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AgentStreamEvent
+from pydantic_ai.messages import AgentStreamEvent, PartDeltaEvent, PartStartEvent, ThinkingPart, ThinkingPartDelta
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -338,10 +338,34 @@ async def _publishing(
     events: AsyncIterable[AgentStreamEvent], topic: WorkflowStreamTopic, topic_handle: TopicHandle[Any]
 ) -> AsyncIterator[AgentStreamEvent]:
     """Yield each event, publishing it first when the topic selects it."""
+    thinking_details: dict[int, dict[str, Any] | None] = {}
     async for event in events:
+        # Resolve every event, selected or not, so the running details stay complete.
+        published = _with_resolved_provider_details(event, thinking_details)
         if topic.events is None or topic.events(event):
-            topic_handle.publish(event)
+            topic_handle.publish(published)
         yield event
+
+
+def _with_resolved_provider_details(
+    event: AgentStreamEvent, thinking_details: dict[int, dict[str, Any] | None]
+) -> AgentStreamEvent:
+    """Return `event` with a callable `ThinkingPartDelta.provider_details` resolved into the dict it produces.
+
+    A callable can't be serialized into a payload, so subscribers would otherwise get no `provider_details`.
+    Resolving it needs the part's details so far, so `thinking_details` tracks them per part index, as applying
+    the deltas does.
+    """
+    if isinstance(event, PartStartEvent) and isinstance(event.part, ThinkingPart):
+        thinking_details[event.index] = event.part.provider_details
+    elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, ThinkingPartDelta):
+        existing = thinking_details.get(event.index)
+        details = event.delta.provider_details
+        if callable(details):
+            details = details(existing)
+            event = replace(event, delta=replace(event.delta, provider_details=details))
+        thinking_details[event.index] = {**(existing or {}), **(details or {})} or None
+    return event
 
 
 class DurableAgentRunEvents(Generic[OutputDataT], AsyncIterator['NativeEvent']):
