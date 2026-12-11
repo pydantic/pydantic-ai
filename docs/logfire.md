@@ -590,7 +590,7 @@ Usage is recorded under `pydantic_ai.decision.usage.*` rather than `gen_ai.usage
 
 ### End user {#end-user}
 
-A run's [`user_id`](agent.md#run-user-id) is recorded as the standard OpenTelemetry `user.id` attribute on the agent run span and on every model request and tool span of the run, including those of runs started from it that inherit it. A [realtime session](realtime/observability.md)'s `user_id` is recorded the same way, on its session, `chat` and tool spans. It's identity rather than content, so [`include_content=False`](#excluding-prompts-and-completions) doesn't remove it. The attribute is absent when the run has no `user_id`.
+A run's [`user_id`](agent.md#run-user-id) is recorded as the standard OpenTelemetry `user.id` attribute on the agent run span and on every model request and tool span of the run, including those of runs started from it that inherit it. A [realtime session](realtime/observability.md)'s `user_id` is recorded the same way, on its session, `chat` and tool spans. It's identity rather than content, so [`include_content=False`](#excluding-prompts-and-completions) doesn't remove it. The attribute is absent when the run has no `user_id`, so to keep an end user's identifier, such as an email address, out of your traces, don't pass it as `user_id`, or drop `user.id` in a span processor before export.
 
 ### Adding Custom Metadata
 

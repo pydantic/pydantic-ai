@@ -336,6 +336,7 @@ def _set_google_ws_gateway_auth(client: GoogleClient, api_key: str) -> None:
     raw_headers['Authorization'] = f'Bearer {api_key}'
 
 
+# The Gateway's own validation of `X-Pydantic-End-User-Id`, published in `docs/gateway.md#end-user`: keep the two in step.
 _GATEWAY_END_USER_ID = re.compile(r'[A-Za-z0-9._:@+=-]{1,128}')
 
 
