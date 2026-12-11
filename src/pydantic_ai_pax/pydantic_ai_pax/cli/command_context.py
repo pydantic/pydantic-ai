@@ -1,7 +1,7 @@
 """Conversation-local settings and actions behind `/set`."""
 
 import threading
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -223,15 +223,13 @@ class CommandContext:
         saved = {**self.account_settings(model), **self.store.model_settings(model)}
         return model_settings_from_json(saved, model=self.settings_model(model)).to_model_settings()
 
-    def model_overrides(self, model: str, *, extra: Mapping[str, JsonValue] | None = None) -> ModelSettings | None:
+    def model_overrides(self, model: str) -> ModelSettings | None:
         """The saved overrides alone, for `agent.run(model_settings=...)`, where they beat every other setting."""
         from pydantic_ai_pax.models.model_settings import saved_model_overrides
 
-        return saved_model_overrides(self.store, model, extra=extra)
+        return saved_model_overrides(self.store, model)
 
-    def live_model_overrides(
-        self, model: str, *, extra: Mapping[str, JsonValue] | None = None
-    ) -> Callable[[object], ModelSettings]:
+    def live_model_overrides(self, model: str) -> Callable[[object], ModelSettings]:
         """`model_overrides(model)` for a run, read again before each model request.
 
         Core resolves a callable per request, so edits saved while a turn runs reach its next
@@ -240,7 +238,7 @@ class CommandContext:
         """
         from pydantic_ai_pax.models.model_settings import live_model_overrides
 
-        return live_model_overrides(self.store, model, extra=extra)
+        return live_model_overrides(self.store, model)
 
     def model_defaults(self, model: str) -> 'FamilyDefaults':
         """Family defaults and account settings for a model name; for `model`, only those its saved overrides leave unset.

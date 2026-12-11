@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 import weakref
-from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import copy as shallow_copy
@@ -146,9 +146,9 @@ copy, which shares the token). Delegated tasks run under a child id and keep the
 
 @dataclass
 class TurnOverride(Generic[DepsT]):
-    """One turn's override handoff from `SessionRuntime` to `Session.run_prompt`.
+    """One turn's override handoff from `SessionRuntime` to `Session.prompt`.
 
-    The runtime sets it on the session before the turn and clears it after (see `run_turn`); `run_prompt`
+    The runtime sets it on the session before the turn and clears it after (see `run_turn`); `prompt`
     reads it once, then owns the resolved models until the turn ends.
     """
 
@@ -156,6 +156,14 @@ class TurnOverride(Generic[DepsT]):
     model_settings: AgentModelSettings[DepsT] | None = None
     model_defaults: 'FamilyDefaults | None' = None
     resolved_models: dict[str, Model] | None = None
+
+
+async def _close_turn_models(models: Iterable[Model]) -> None:
+    """Close models this call resolved but will not run (see the `_running` refusal in `Session.prompt`)."""
+    for model in models:
+        with suppress(Exception):
+            async with model:
+                pass
 
 
 @contextmanager
@@ -1242,10 +1250,10 @@ class Session(Generic[DepsT, OutputT]):
         self.model_defaults: FamilyDefaults | None = None
         """Pax's default settings for a model name, beneath the agent's capabilities' settings."""
         self.turn_override: TurnOverride[DepsT] | None = None
+        self._override_active = False
         """The next turn's override handoff, set by `SessionRuntime` before a turn and cleared after it.
 
-        `run_prompt` reads all of it once at turn start; a turn that never reads it (a plain `prompt`) leaves
-        it for the runtime to clear. See `TurnOverride`."""
+        `prompt` reads all of it once at turn start. See `TurnOverride`."""
         self.tool_retries: int | None = None
         self.instructions = ''
         """The user's own instructions, sent after the agent's and its plugins' on each request; empty sends none.
@@ -1916,7 +1924,8 @@ class Session(Generic[DepsT, OutputT]):
     def _per_run_capabilities(self, *, model_defaults: FamilyDefaults | None = None) -> list[AgentCapability[DepsT]]:
         """What each run adds whether or not the agent is rebound: model defaults and windows, project instructions."""
         capabilities: list[AgentCapability[DepsT]] = []
-        defaults = self.model_defaults if model_defaults is None else model_defaults
+        # `model_defaults` here is the turn's (an override model's own), or the session's for the session model only: another model's run must not get the session model's defaults (and `model_settings` likewise, via `_run_settings`).
+        defaults = model_defaults if model_defaults is not None or self._override_active else self.model_defaults
         if defaults is not None:
             capabilities.append(ModelDefaults[DepsT](defaults))
         if self.saved_context_window is not None:
@@ -2236,35 +2245,31 @@ class Session(Generic[DepsT, OutputT]):
         images: Sequence[BinaryContent] = (),
         model: str | None = None,
     ) -> AgentRunResult[OutputT]:
-        """Execute the complete native agent loop, including tool calls."""
-        return await self.run_prompt(text, images=images, model=model)
+        """Execute the complete native agent loop, including tool calls.
 
-    async def run_prompt(
-        self,
-        text: str | None,
-        *,
-        images: Sequence[BinaryContent] = (),
-        model: str | None = None,
-    ) -> AgentRunResult[OutputT]:
-        """One turn, including the override handoff `self.turn_override` if any.
-
-        For `SessionRuntime` (the shell): it sets `turn_override` before the turn and clears it after, so a
-        per-prompt override's model, turn settings/defaults and pre-resolved models reach the turn as one
-        typed value instead of extra `prompt` kwargs. `prompt` is the embedder-facing spelling of the same turn.
+        `model` runs this one turn on another model; it must be a model name, not a chain/pool/group. The
+        turn's settings come from `self.turn_override` when the shell set it (an override model's own), else
+        the session model's (`model_settings`/`model_defaults`, scoped to the session model by `_run_settings`
+        and `_per_run_capabilities`: another model's turn never gets them).
         """
+        if self._running:
+            # A second prompt must not tear down the running turn: close only this call's models, directly.
+            if self.turn_override is not None and self.turn_override.resolved_models:
+                await _close_turn_models(self.turn_override.resolved_models.values())
+            raise RuntimeError('A conversation can only run one prompt at a time')
         override = self.turn_override
+        override_active = override is not None and override.model is not None
         model_settings = override.model_settings if override is not None else None
         model_defaults = override.model_defaults if override is not None else None
         resolved_models = override.resolved_models if override is not None else None
         if override is not None and model is None:
             model = override.model
-        # Enter the override models first: the refusals below raise before the turn's `finally`, and
-        # the caller (`take_models`) has already given them up, so entering here is what puts them on
-        # `_end_turn_models`'s stack on every path; the `finally` after the refusals settles them.
+        self._override_active = override_active
+        # Enter the override models before the group refusal: the caller (`take_models`) has given them up,
+        # and the refusal raises before the turn's `finally`, so entering here puts them on `_end_turn_models`'s
+        # stack on every path (no turn is running on this path, so settling the stack is safe).
         await self._enter_resolved_models(resolved_models)
         try:
-            if self._running:
-                raise RuntimeError('A conversation can only run one prompt at a time')
             if model is not None:
                 _refuse_override_if_group(self._base_agent, self.plugins)
         except BaseException:
@@ -2296,7 +2301,7 @@ class Session(Generic[DepsT, OutputT]):
         model_settings: AgentModelSettings[DepsT] | None,
         model_defaults: FamilyDefaults | None,
     ) -> AgentRunResult[OutputT]:
-        """Save and run one submitted turn; `run_prompt` owns turn setup, the caller owns the `finally`."""
+        """Save and run one submitted turn; `prompt` owns turn setup, the caller owns the `finally`."""
         try:
             run_id = str(uuid4())
             candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)

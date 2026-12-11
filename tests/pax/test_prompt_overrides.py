@@ -23,7 +23,16 @@ from pydantic_ai.capabilities import (
     CompactionResult,
 )
 from pydantic_ai.exceptions import ModelHTTPError, UserError
-from pydantic_ai.messages import BinaryImage, CompactionPart, ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import (
+    BinaryImage,
+    CompactionPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.test import TestModel
@@ -43,7 +52,7 @@ from pydantic_ai_pax.runtime.prompt_overrides import (
     PromptOverrideError,
     parse_prompt_overrides,
 )
-from pydantic_ai_pax.runtime.session import Session
+from pydantic_ai_pax.runtime.session import Session, TurnOverride
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
 
@@ -1083,6 +1092,31 @@ async def test_override_words_in_code_spans_are_ignored(tmp_path: Path) -> None:
         assert mixed.effort == 'high'
         assert '+low' in mixed.text
         await mixed.close()
+
+        # Discriminating: a $MODEL word on its own line inside a fence, or a bare +EFFORT
+        # first inside a space-padded inline span, stays text only because masking blanks it —
+        # without masking the word sits at a whitespace edge and would be taken as an override.
+        fenced_model = await parse_prompt_overrides(
+            'look:\n```\n$openai:gpt-5\n```',
+            session_model='openai:gpt-5',
+            expand_model=shell.session.expand_model,
+            resolve_model=shell.session.resolve_model,
+            settings_model=shell.context.settings_model,
+            known_models=shell.context.models(),
+        )
+        assert fenced_model.model is None and fenced_model.text == 'look:\n```\n$openai:gpt-5\n```'
+        await fenced_model.close()
+
+        inline_effort = await parse_prompt_overrides(
+            '` +high ` explain',
+            session_model='openai:gpt-5',
+            expand_model=shell.session.expand_model,
+            resolve_model=shell.session.resolve_model,
+            settings_model=shell.context.settings_model,
+            known_models=shell.context.models(),
+        )
+        assert inline_effort.effort is None and inline_effort.text == '` +high ` explain'
+        await inline_effort.close()
     finally:
         await shell.close('exit')
 
@@ -1301,6 +1335,42 @@ async def test_override_turn_refused_for_sandbox_group_workspace(tmp_path: Path)
     assert session.messages == []
 
 
+async def test_second_prompt_during_running_turn_leaves_it_intact(tmp_path: Path) -> None:
+    # No VCR test applies: the fakes fail/complete before any request leaves the process.
+    # A second `prompt()` during a running turn is refused; it must close only its own
+    # pre-resolved models and leave the running turn (and its stack) untouched, so the
+    # running turn still completes on its resolved model.
+    started = anyio.Event()
+    release = anyio.Event()
+
+    async def slow_stream(messages: Sequence[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        started.set()
+        await release.wait()
+        yield 'done'
+
+    running_model = _TrackedFunctionModel(slow_stream, model_name='test')
+    session = Session(
+        Agent(TestModel(custom_output_text='unused'), deps_type=type(None)), deps=None, workspace=tmp_path
+    )
+    session.resolve_model = lambda name: running_model
+    session.model = 'test'
+    refused_model = _TrackedFunctionModel(_noop_stream, model_name='other')
+    async with anyio.create_task_group() as tg:
+
+        async def run_first() -> None:
+            await session.prompt('first')
+
+        tg.start_soon(run_first)
+        await started.wait()
+        session.turn_override = TurnOverride(model='other', resolved_models={'other': refused_model})
+        with pytest.raises(RuntimeError, match='one prompt at a time'):
+            await session.prompt('second')
+        assert refused_model.enters == 1 and refused_model.exits == 1
+        assert running_model.enters == 1 and running_model.exits == 0
+        release.set()
+    assert running_model.exits == 1
+
+
 async def test_inline_model_without_credentials_fails_turn_instead_of_staying_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1428,40 +1498,46 @@ async def test_try_resolve_unknown_member_build_failure_raises(tmp_path: Path) -
     assert missed.model is None and missed.text == '$foo:bar hi'
 
 
-async def test_mask_code_spans_leaves_unclosed_inline_run_intact() -> None:
+async def test_mask_code_spans_leaves_unclosed_inline_run_live() -> None:
     # No VCR test applies: masking decides whether a word is an override before any request.
-    # An inline run with no closer blanks nothing, so the word stays live as an override;
-    # a closed run blanks its span, leaving only surrounding prose; newlines are kept.
+    # The override word sits at a whitespace edge, so only masking decides its fate: an unclosed
+    # run blanks nothing and the word resolves; a closed span blanks it and the word stays text.
     async def expand(name: str) -> list[str]:
         return [name]
+
+    def resolve(name: str) -> Model:
+        return FunctionModel(lambda req, info: ModelResponse(parts=[TextPart('ok')]), model_name=name)
 
     def identity(name: str) -> str:
         return name
 
     unclosed = await parse_prompt_overrides(
-        '`$openai:gpt-5 explain',
+        '` $openai:gpt-5 explain',
         session_model='test',
         expand_model=expand,
-        resolve_model=identity,
+        resolve_model=resolve,
         settings_model=identity,
     )
-    assert unclosed.model is None and unclosed.text == '`$openai:gpt-5 explain'
+    assert unclosed.model == 'openai:gpt-5'
+    await unclosed.close()
     closed = await parse_prompt_overrides(
-        'a `$openai:gpt-5` b',
+        'a ` $openai:gpt-5 ` b',
         session_model='test',
         expand_model=expand,
-        resolve_model=identity,
+        resolve_model=resolve,
         settings_model=identity,
     )
-    assert closed.model is None and closed.text == 'a `$openai:gpt-5` b'
+    assert closed.model is None and closed.text == 'a ` $openai:gpt-5 ` b'
     fenced = await parse_prompt_overrides(
-        '`$openai:gpt-5\ncode` done',
+        '` $openai:gpt-5\ncode\n` done',
         session_model='test',
         expand_model=expand,
-        resolve_model=identity,
+        resolve_model=resolve,
         settings_model=identity,
     )
-    assert fenced.model is None and fenced.text == '`$openai:gpt-5\ncode` done'
+    # A run opened on one line and closed on another masks per line, so neither line blanks:
+    # the word on the first line sits at a whitespace edge and resolves.
+    assert fenced.model == 'openai:gpt-5'
 
 
 class _SettingsCapturingCompaction(AbstractCapability[None]):

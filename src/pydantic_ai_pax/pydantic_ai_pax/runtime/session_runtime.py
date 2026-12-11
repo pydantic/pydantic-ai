@@ -79,6 +79,7 @@ from pydantic_ai_pax.errors import error_message
 from pydantic_ai_pax.models import login_names
 from pydantic_ai_pax.models.chains import settings_model as chain_settings_model
 from pydantic_ai_pax.models.context_window import saved_context_window
+from pydantic_ai_pax.models.model_settings import live_model_overrides
 from pydantic_ai_pax.models.profiles import base_model, provider_of
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import (
@@ -2196,7 +2197,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print()
             return TurnEnd(text=start.text, outcome='failed', error=error)
         try:
-            turn_settings = self.context.live_model_overrides(target_model, extra=override.extra_settings)
+            turn_settings = live_model_overrides(self.context.store, target_model, extra=override.extra_settings)
             turn_defaults = self.context.model_defaults(target_model)
         except ValidationError as exc:
             await override.close()
@@ -2260,7 +2261,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         images: Sequence[BinaryContent],
     ) -> TurnEnd:
         try:
-            result = await self.session.run_prompt(None if automated else override.text, images=images)
+            result = await self.session.prompt(None if automated else override.text, images=images)
         except Exception as exc:  # noqa: BLE001 -- report a failed headless turn to the CLI.
             return TurnEnd(text=start.text, outcome='failed', error=exc)
         return TurnEnd(text=start.text, outcome='completed', result=result)
@@ -2399,7 +2400,7 @@ async def _prompt_with_steering(
     echo: Callable[[str], Awaitable[None]],
 ) -> AgentRunResult[OutputT]:
     """Own feedback alongside the prompt, draining accepted messages at normal EOF."""
-    prompt_call = partial(session.run_prompt, text, images=images)
+    prompt_call = partial(session.prompt, text, images=images)
     send, receive = steering
 
     async def consume() -> None:
