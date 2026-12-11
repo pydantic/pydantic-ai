@@ -4,12 +4,16 @@ The invariant this checks: everything a run tells the model comes from its messa
 it, never from memory only the original process had. A fresh agent restarted from any prefix of the history has to
 send the request the original run sent at that point.
 
+The limit: restarts hand over `message_history` only. State stored beside the history, such as a `Conversation` in a
+`ConversationStore`, can't be handed over yet, so a restart that depends on it isn't covered.
+
 `assert_restart_reproduces_every_request` does the whole check. It runs a reference conversation, a list of `Turn`s,
 on one agent built by `make_agent`, the way an application reuses its agent across runs. A `FunctionModel` answers
-with `respond` and records every request it is sent: the messages, the function and output tools, and the
-instructions. Then, at each cut point, it builds a fresh agent from `make_agent`, so no in-memory state is shared,
-restarts it from the history up to the cut, and checks the first request the restart sends equals the one the
-reference run sent there. The cut points, for each request of each turn, are:
+with `respond` and records every request it is sent: the messages, the function and output tools, the native
+tools, the output mode, whether text output is allowed, the instructions and the model settings. Then, at each cut
+point, it builds a fresh agent from `make_agent`, so no in-memory state is shared, restarts it from the history up to
+the cut, and checks the first request the restart sends equals the one the reference run sent there. The cut points,
+for each request of each turn, are:
 
 - before the request: the history the request was built from, a turn's input history or a response whose tool calls
   are still to run. A turn's first request restarts with that turn's prompt and `deferred_tool_results`, so a
@@ -43,10 +47,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic import JsonValue, TypeAdapter
+from pydantic_core import to_jsonable_python
 
 from pydantic_ai import Agent, ModelRequestNode, capture_run_messages
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
+from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.tools import DeferredToolResults, ToolDefinition
 from pydantic_graph import End
 
@@ -92,12 +98,20 @@ class Turn:
 
 @dataclass
 class SentRequest:
-    """A request the model was sent: everything that makes up the model's world at that point."""
+    """A request the model was sent: the messages, tools, output configuration, instructions and settings.
+
+    The rest of `ModelRequestParameters` is derived from these on every request, and `ModelSettings` is compared as
+    given: both are what the model is told, so a restart that changes either is a difference.
+    """
 
     messages: list[ModelMessage]
     function_tools: list[ToolDefinition]
     output_tools: list[ToolDefinition]
     instructions: str | None
+    native_tools: list[AbstractNativeTool] = field(default_factory=list[AbstractNativeTool])
+    output_mode: str | None = None
+    allow_text_output: bool = True
+    model_settings: dict[str, Any] | None = None
 
     @classmethod
     def of(cls, messages: list[ModelMessage], info: AgentInfo) -> SentRequest:
@@ -106,6 +120,10 @@ class SentRequest:
             function_tools=copy.deepcopy(info.function_tools),
             output_tools=copy.deepcopy(info.output_tools),
             instructions=info.instructions,
+            native_tools=copy.deepcopy(info.model_request_parameters.native_tools),
+            output_mode=info.model_request_parameters.output_mode,
+            allow_text_output=info.allow_text_output,
+            model_settings=copy.deepcopy(dict(info.model_settings)) if info.model_settings is not None else None,
         )
 
     @property
@@ -119,6 +137,10 @@ class SentRequest:
             'instructions': self.instructions,
             'function_tools': _TOOL_DEFINITIONS.dump_python(self.function_tools, mode='json'),
             'output_tools': _TOOL_DEFINITIONS.dump_python(self.output_tools, mode='json'),
+            'native_tools': to_jsonable_python(self.native_tools),
+            'output_mode': self.output_mode,
+            'allow_text_output': self.allow_text_output,
+            'model_settings': to_jsonable_python(self.model_settings),
             'messages': _without_volatile(ModelMessagesTypeAdapter.dump_python(self.messages, mode='json')),
         }
 

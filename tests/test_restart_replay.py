@@ -18,7 +18,14 @@ import pytest
 from _pytest.mark import ParameterSet
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, Capability, CompactionThreshold, ProcessHistory, ToolSearch
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    CompactionThreshold,
+    NativeTool,
+    ProcessHistory,
+    ToolSearch,
+)
 from pydantic_ai.capabilities.compaction import CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import CallDeferred
 from pydantic_ai.messages import (
@@ -35,7 +42,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
-from pydantic_ai.native_tools import AbstractNativeTool
+from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
@@ -53,6 +60,7 @@ from .restart_replay import (
     Turn,
     assert_restart_reproduces_every_request,
     cuts_at_every_message,
+    record_reference,
     restart_at,
 )
 
@@ -520,3 +528,28 @@ async def test_cuts_at_every_message_restart_with_a_custom_check():
     for cut in cuts[2:]:
         restart = await restart_at(cut, without_lookup)
         assert 'lookup' not in restart.request.tool_names, cut.name
+
+
+async def test_a_restart_that_loses_a_native_tool_or_changes_a_setting_is_detected():
+    """The request records the native tools, output mode and model settings, not only the function tools."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('hi')])
+
+    def agent_without(native: bool, temperature: float) -> AgentFactory:
+        def make(model: FunctionModel) -> Agent[Any, Any]:
+            return Agent(
+                model,
+                capabilities=[NativeTool(WebSearchTool())] if native else [],
+                model_settings={'temperature': temperature},
+            )
+
+        return make
+
+    reference = await record_reference(agent_without(True, 0.5), respond, ['Hello.'])
+    cut = reference.cuts[0]
+    assert cut.expected is not None
+    assert cut.expected.native_tools == [WebSearchTool()]
+    assert (await restart_at(cut, agent_without(True, 0.5))).request.comparable() == cut.expected.comparable()
+    assert (await restart_at(cut, agent_without(False, 0.5))).request.comparable() != cut.expected.comparable()
+    assert (await restart_at(cut, agent_without(True, 0.9))).request.comparable() != cut.expected.comparable()
