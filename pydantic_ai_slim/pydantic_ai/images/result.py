@@ -63,7 +63,8 @@ class ImageGenerationResult:
     provider_url: str | None = None
     """Provider API URL, if available.
 
-    Any user info is removed and every query value is replaced with `REDACTED`.
+    Any user info is removed and every query value is replaced with `REDACTED`. A URL too malformed to split is
+    recorded as just `REDACTED` when it may hold either.
     """
 
     def __post_init__(self) -> None:

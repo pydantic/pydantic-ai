@@ -1627,7 +1627,7 @@ def atomic_write_bytes(path: Path, content: bytes) -> None:
 def redact_url(url: str) -> str:
     """`url` without its user info and with every query value replaced, so it can be recorded or printed.
 
-    A URL with neither is returned unchanged.
+    A URL with neither is returned unchanged. One too malformed to split, which has either, becomes `REDACTED`.
     """
     # This runs for every response, so most URLs are passed over without being parsed.
     if '@' not in url and '?' not in url:

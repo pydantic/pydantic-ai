@@ -80,8 +80,10 @@ async def test_run_with_credential_in_base_url(allow_model_requests: None):
     assert model.accepts_server_state(stored)
     # History stored before URLs were redacted loads redacted, and still matches the provider that created it.
     raw_history = history.replace(REDACTED_URL.encode(), CREDENTIAL_URL.encode())
+    assert CREDENTIAL_URL.encode() in raw_history
     loaded = ModelMessagesTypeAdapter.validate_json(raw_history)
-    assert b's3cret' not in ModelMessagesTypeAdapter.dump_json(loaded)
+    dumped = ModelMessagesTypeAdapter.dump_json(loaded)
+    assert b's3cret' not in dumped and b'key=abc' not in dumped
     assert isinstance(loaded[-1], ModelResponse)
     assert loaded[-1].provider_url == REDACTED_URL
     assert model.accepts_server_state(loaded[-1])

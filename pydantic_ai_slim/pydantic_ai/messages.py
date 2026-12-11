@@ -6375,7 +6375,8 @@ class ModelResponse:
     provider_url: str | None = None
     """The base URL of the LLM provider that generated the response.
 
-    Any user info is removed and every query value is replaced with `REDACTED`.
+    Any user info is removed and every query value is replaced with `REDACTED`. A URL too malformed to split is
+    recorded as just `REDACTED` when it may hold either.
     """
 
     pricing_provider: str | None = None
