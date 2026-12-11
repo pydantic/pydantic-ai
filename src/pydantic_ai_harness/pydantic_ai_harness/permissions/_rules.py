@@ -7,7 +7,7 @@ import ntpath
 import posixpath
 import re
 import shlex
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from fnmatch import fnmatchcase
 from typing import Any, Generic, Literal, NamedTuple, Required
@@ -38,6 +38,7 @@ _GLOB_LIMIT = 4096
 COMMAND_LIMIT = 65536
 """Longer commands aren't parsed: no rule allows them, and they ask when an ask or deny command rule applies."""
 _HARMLESS_REDIRECTS = frozenset({('>', '/dev/null'), *(('>&', str(fd)) for fd in range(10))})
+_PROGRAM_SUFFIXES = frozenset({'.exe', '.cmd', '.bat'})
 
 
 @dataclass(frozen=True)
@@ -64,10 +65,10 @@ class PermissionRule(Generic[AgentDepsT]):
     words and has no redirection other than to `/dev/null` or a file descriptor.
 
     An `'ask'` or `'deny'` rule matches a simple command that contains its first word followed by the others in order,
-    other words allowed in between, so `sudo git -C x push` matches `'git push'`. A short-option cluster such as `-rf`
-    matches those options in any grouping, the first word also matches a path ending in it, such as `/bin/rm`, and a
-    pattern such as `r[m]` matches the words it could expand to. Quoted text that matches may only be data, so there a
-    deny rule asks instead.
+    other words allowed in between, so `sudo git -C x push` matches `'git push'`. Words are compared ignoring case, a
+    short-option cluster such as `-rf` matches those options in any grouping, the first word also matches a path
+    ending in it, such as `/bin/rm` or `C:\\tools\\rm.exe`, and a pattern such as `r[m]` matches the words it could
+    expand to. Quoted text that matches may only be data, so there a deny rule asks instead.
     """
 
     args: Mapping[str, str] = field(default_factory=dict[str, str])
@@ -76,7 +77,7 @@ class PermissionRule(Generic[AgentDepsT]):
     An `'allow'` rule that globs a shell tool's command argument never matches: use `command` to allow commands.
 
     Each value is matched as given and as a normalized path: an `'allow'` rule needs both to match, others either,
-    and also match the end of a longer path, so `'secrets/*'` covers `/project/secrets/key`.
+    ignoring case, and also match the end of a longer path, so `'secrets/*'` covers `/project/SECRETS/key`.
     """
 
     reason: str | None = None
@@ -113,14 +114,20 @@ def _words(command: str) -> list[str]:
         return []
 
 
-def _chars(command: str) -> Iterator[tuple[str, str]]:
-    """Each character of `command` other than quoting syntax, with how it is quoted: `''`, a quote, or a backslash."""
+def _chars(command: str) -> Generator[tuple[str, str], None, bool]:
+    """Each character of `command` other than quoting syntax, with how it is quoted: `''`, a quote, or a backslash.
+
+    Returns whether every quote outside a comment is closed.
+    """
     quote = ''
     escaped = comment = False
-    previous = ' '
+    # A `#` starts a comment only where it starts a word: after an unquoted, unescaped space or operator.
+    boundary = True
     for char in command:
+        separates = False
         if comment:
             comment = char != '\n'
+            separates = not comment
         elif escaped:
             escaped = False
             yield char, '\\'
@@ -130,11 +137,23 @@ def _chars(command: str) -> Iterator[tuple[str, str]]:
             quote = ''
         elif not quote and char in '\'"':
             quote = char
-        elif not quote and char == '#' and (previous.isspace() or previous in _OPERATOR_CHARS):
+        elif not quote and char == '#' and boundary:
             comment = True  # the shell ignores the rest of the line, quotes included
         else:
+            separates = not quote and (char.isspace() or char in _OPERATOR_CHARS)
             yield char, quote
-        previous = char
+        boundary = separates
+    return not quote
+
+
+def _balanced(command: str) -> bool:
+    """Whether `command` closes every quote outside a comment, so which of its words are quoted is clear."""
+    chars = _chars(command)
+    while True:
+        try:
+            next(chars)
+        except StopIteration as stop:
+            return stop.value
 
 
 def _quotes_an_operator(command: str) -> bool:
@@ -244,28 +263,30 @@ def _shortest(pattern: str) -> int:
     return count
 
 
+def _runs(word: str, program: str) -> bool:
+    """Whether `word` runs `program`: names it, or a path ending in it, with or without a suffix such as `.exe`."""
+    name = posixpath.basename(word)
+    stem, suffix = posixpath.splitext(name)
+    return _matches_word(word, program) or _matches_word(stem if suffix in _PROGRAM_SUFFIXES else name, program)
+
+
 def _contains(words: Sequence[str], rule: Sequence[str]) -> bool:
     """Whether `rule`'s first word is in `words`, followed by the rest in order, other words allowed in between.
 
-    The first word also matches a path ending in it. A short-option cluster such as `-rf` matches when the options
-    after the first word include its letters in any grouping or case, as in `-fr`, `-Rf`, or `-r -f`.
+    Words are compared ignoring case, as macOS and Windows find programs by default. The first word also matches a
+    path ending in it, with or without a Windows suffix such as `.exe`. A short-option cluster such as `-rf` matches
+    when the options after the first word include its letters in any grouping or case, as in `-fr`, `-Rf`, or `-r -f`.
     """
-    head, rest = rule[0], rule[1:]
-    start = next(
-        (
-            i
-            for i, word in enumerate(words)
-            if _matches_word(word, head) or _matches_word(posixpath.basename(word), head)
-        ),
-        None,
-    )
+    words = [word.lower() for word in words]
+    head, *rest = (word.lower() for word in rule)
+    start = next((i for i, word in enumerate(words) if _runs(word, head)), None)
     if start is None:
         return False
     following = words[start + 1 :]
-    letters = {letter for word in following if _OPTIONS.fullmatch(word) for letter in word[1:].lower()}
+    letters = {letter for word in following if _OPTIONS.fullmatch(word) for letter in word[1:]}
     remaining = iter(following)
     return all(
-        set(expected[1:].lower()) <= letters or any(_matches_word(word, expected) for word in following)
+        set(expected[1:]) <= letters or any(_matches_word(word, expected) for word in following)
         if _OPTIONS.fullmatch(expected)
         else any(_matches_word(word, expected) for word in remaining)
         for expected in rest
@@ -344,15 +365,16 @@ def _unsplittable_rule(
     """Match a command too complex to split word by word, quotes removed; no rule allows it.
 
     When the shell `expands` part of it, a rule's words could be hidden, so an ask or deny rule makes it ask.
-    PowerShell names are case-insensitive, so without `posix` words are compared ignoring case.
+    Without `posix`, a backslash separates folders, as in PowerShell, rather than escaping.
     """
     if not _restricts(rules):
         return None
-    fold = str if posix else str.lower
-    restrictive = [(rule, _loose(_words(fold(rule.command or '')))) for rule in rules if rule.verdict != 'allow']
+    if not posix:
+        command = command.replace('\\', '/')
+    restrictive = [(rule, _loose(_words(rule.command or ''))) for rule in rules if rule.verdict != 'allow']
 
     def strictest_in(text: str) -> PermissionRule[Any] | None:
-        words = _loose([fold(_REDIRECTION.sub(' ', text))])
+        words = _loose([_REDIRECTION.sub(' ', text)])
         readings = _readings(words, assigned=assigned)
         return _strictest(
             rule for rule, rule_words in restrictive if any(_contains(reading, rule_words) for reading in readings)
@@ -363,6 +385,14 @@ def _unsplittable_rule(
     return found or (_UNSPLITTABLE_RULE if expands else None)
 
 
+def _hides(command: str, *, posix: bool) -> bool:
+    """Whether a rule's words could be hidden in `command`, as the shell expands part of it or its quotes don't balance.
+
+    Unbalanced quotes leave unclear which words are quoted; on Windows, PowerShell quotes differently, so they don't count.
+    """
+    return _expands(command) or (posix and not _balanced(command))
+
+
 def _command_rule(
     rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool, assigned: bool = False
 ) -> PermissionRule[Any] | None:
@@ -371,7 +401,7 @@ def _command_rule(
         return _UNSPLITTABLE_RULE if _restricts(rules) else None
     segments = _segments(command) if posix else None
     if segments is None:
-        return _unsplittable_rule(rules, command, expands=_expands(command), assigned=assigned, posix=posix)
+        return _unsplittable_rule(rules, command, expands=_hides(command, posix=posix), assigned=assigned, posix=posix)
     if _globbed_name(segments):
         return _unsplittable_rule(rules, command, expands=True, assigned=assigned)
     parsed = [_CommandRule(rule, words := _words(rule.command or ''), _loose(words)) for rule in rules]
@@ -385,8 +415,9 @@ def _command_rule(
 def _arg_matches(rule: PermissionRule[Any], value: object, glob: str, *, posix: bool) -> bool:
     """Whether a string argument matches `glob` as given and as a normalized path: both for `'allow'`, else either.
 
-    For `'ask'` and `'deny'` the glob also matches the end of a longer path, such as an absolute one. On Windows
-    paths are compared case-insensitively, with `/` for separators.
+    For `'ask'` and `'deny'` the glob also matches the end of a longer path, such as an absolute one, and case is
+    ignored, as macOS and Windows file systems do by default. On Windows paths are compared case-insensitively for
+    every verdict, with `/` for separators.
     """
     if not isinstance(value, str):
         return False
@@ -394,7 +425,9 @@ def _arg_matches(rule: PermissionRule[Any], value: object, glob: str, *, posix: 
         return rule.verdict != 'allow'
     forms = [value, posixpath.normpath(value)]
     if not posix:
-        forms = [form.replace('\\', '/').lower() for form in (value, ntpath.normpath(value))]
+        forms = [form.replace('\\', '/') for form in (value, ntpath.normpath(value))]
+    if not posix or rule.verdict != 'allow':
+        forms = [form.lower() for form in forms]
         glob = glob.lower()
     if rule.verdict == 'allow':
         return all(fnmatchcase(form, glob) for form in forms)

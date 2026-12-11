@@ -484,6 +484,21 @@ class TestPermissions:
     def test_default_ask_commands(self, command: str, asks: bool) -> None:
         assert any(re.search(pattern, command) for pattern in DEFAULT_ASK_COMMANDS) is asks
 
+    @pytest.mark.parametrize(
+        ('command', 'verdict'),
+        [
+            ('SUDO -n true', 'ask'),
+            ('CURL --version', 'ask'),
+            ('GIT push', 'ask'),
+            ('Rm -RF build', 'ask'),
+            ('GIT status', 'allow'),
+            ('LS -la', 'allow'),
+        ],
+    )
+    async def test_ask_commands_ignore_case(self, command: str, verdict: str) -> None:
+        """macOS and Windows find `SUDO` as `sudo` by default, so `ask_commands` are searched for ignoring case."""
+        assert await _verdict(command, [], 'auto') == verdict
+
 
 def _run_command(command: str) -> str:
     return 'ran'
@@ -654,6 +669,59 @@ class TestPermissionRules:
         """With ask or deny rules for the tool, a command they cannot split asks unless one denies it; else the mode decides."""
         assert await _verdict(command, rules, 'full') == verdict
 
+    @pytest.mark.parametrize(
+        ('command', 'rules', 'verdict'),
+        [
+            ('RM -rf build', [PermissionRule('deny', command='rm -rf')], 'deny'),
+            ('/BIN/Rm -RF build', [PermissionRule('deny', command='rm -rf')], 'deny'),
+            ('ls; Git Push origin', [PermissionRule('ask', command='git push')], 'ask'),
+            ('SUDO -n true', [PermissionRule('ask', command='sudo')], 'ask'),
+            ('sudo -n true', [PermissionRule('deny', command='SUDO')], 'deny'),
+            ('echo "RM -rf x"', [PermissionRule('deny', command='rm -rf')], 'ask'),
+            ('rm.exe -rf build', [PermissionRule('deny', command='rm -rf')], 'deny'),
+            ('rm.sh -rf build', [PermissionRule('deny', command='rm -rf')], 'allow'),
+            ('rmdir build', [PermissionRule('deny', command='rm')], 'allow'),
+            ('git status', [PermissionRule('ask', command='git push')], 'allow'),
+        ],
+    )
+    async def test_ask_and_deny_rules_ignore_case_and_windows_suffixes(
+        self, command: str, rules: list[PermissionRule], verdict: str
+    ) -> None:
+        """macOS and Windows find `RM` and `rm.exe` as `rm` by default, so ask and deny rules match those spellings."""
+        assert await _verdict(command, rules, 'full') == verdict
+
+    async def test_allow_rules_keep_case(self) -> None:
+        """Ignoring case only adds asks and denies: an allow rule still needs its words as written."""
+        rules = [PermissionRule('allow', command='git status')]
+
+        assert await _verdict('git status', rules) == 'allow'
+        assert await _verdict('GIT status', rules) == 'ask'
+
+    @pytest.mark.parametrize(
+        ('command', 'rules', 'verdict'),
+        [
+            ('echo a\\ #; gi{t,} push', [PermissionRule('ask', command='git push')], 'ask'),
+            ('echo a\\ #$(x)', [PermissionRule('deny', command='rm -rf')], 'ask'),
+            ('echo a\\ #$(r\\m -rf x)', [PermissionRule('deny', command='rm -rf')], 'deny'),
+            ('true a\\ #; rm -rf x', [PermissionRule('deny', command='rm -rf')], 'deny'),
+            ('echo a #$(x)', [PermissionRule('deny', command='rm -rf')], 'allow'),
+            ("echo hi # don't", [PermissionRule('deny', command='rm -rf')], 'allow'),
+        ],
+    )
+    async def test_a_hash_after_an_escaped_space_is_no_comment(
+        self, command: str, rules: list[PermissionRule], verdict: str
+    ) -> None:
+        """The shell reads `a\\ #` as one word, so what follows it runs and is checked; after a real space it's a comment."""
+        assert await _verdict(command, rules, 'full') == verdict
+
+    @pytest.mark.parametrize(
+        ('command', 'verdict'),
+        [("rm -rf x 'unbalanced", 'deny'), ('echo "unbalanced', 'ask'), ("echo it's", 'ask')],
+    )
+    async def test_unbalanced_quotes_ask_when_command_rules_apply(self, command: str, verdict: str) -> None:
+        """With unbalanced quotes, which words are quoted is unclear, so ask and deny rules make the command ask."""
+        assert await _verdict(command, [PermissionRule('deny', command='rm -rf')], 'full') == verdict
+
     async def test_powershell_commands_are_never_split(self) -> None:
         """PowerShell quoting differs from `sh`, so on a `'windows'` workspace an allow rule cannot vouch for a command."""
         rules = [PermissionRule('allow', command='echo')]
@@ -670,6 +738,35 @@ class TestPermissionRules:
         result = await agent.run('go', workspace=Workspace(_WindowsBackend()))
 
         assert result.output == 'A permission rule denied this command, so it did not run. Do not retry it.'
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            'rm.exe -rf x',
+            'RM.EXE -RF x',
+            'rm.cmd -rf x',
+            'C:\\tools\\rm -rf x',
+            'C:\\tools\\rm.exe -rf x',
+            '& "C:\\Program Files\\Git\\bin\\git.exe" push',
+            'git.bat push',
+        ],
+    )
+    async def test_powershell_program_paths_and_suffixes_match(self, command: str) -> None:
+        rules = [PermissionRule('deny', command='rm -rf'), PermissionRule('deny', command='git push')]
+        agent = _rules_agent(_calls(('run_command', {'command': command})), rules)
+
+        result = await agent.run('go', workspace=Workspace(_WindowsBackend()))
+
+        assert result.output == 'A permission rule denied this command, so it did not run. Do not retry it.'
+
+    @pytest.mark.parametrize('command', ['Remove-Item x', 'echo "C:\\dir\\"', 'C:\\tools\\rmdir x'])
+    async def test_other_powershell_commands_still_run(self, command: str) -> None:
+        rules = [PermissionRule('deny', command='rm -rf'), PermissionRule('deny', command='rm')]
+        agent = _rules_agent(_calls(('run_command', {'command': command})), rules)
+
+        result = await agent.run('go', workspace=Workspace(_WindowsBackend()))
+
+        assert result.output == 'ran'
 
     async def test_a_tool_wide_allow_needs_no_split(self) -> None:
         """An allow rule without a `command` doesn't look at the command, so it holds even where commands can't be split."""
@@ -730,6 +827,34 @@ class TestPermissionRules:
         result = await agent.run('go', workspace=Workspace(_WindowsBackend()) if windows else None)
 
         assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
+
+    @pytest.mark.parametrize(('verdict', 'held'), [('deny', False), ('ask', True)])
+    async def test_ask_and_deny_path_globs_ignore_case(self, verdict: PermissionVerdict, held: bool) -> None:
+        """macOS file systems ignore case by default, so `private/*` also covers `PRIVATE/k`."""
+
+        def save(path: str) -> str:
+            raise NotImplementedError
+
+        rules = [PermissionRule(verdict, tools=['save'], args={'path': 'private/*'})]
+        result = await _rules_agent(_calls(('save', {'path': 'PRIVATE/k'})), rules, 'full', Tool(save)).run('go')
+
+        assert isinstance(result.output, DeferredToolRequests) is held
+        if not held:
+            assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
+
+    async def test_allow_path_globs_keep_case_on_posix(self) -> None:
+        def save(path: str, content: str) -> str:
+            return 'saved'
+
+        rules = [PermissionRule('allow', tools=['save'], args={'path': 'notes/*'})]
+        tool = Tool(save, tool_kind=WRITE_FILE_KIND)
+        calls = [('save', {'path': path, 'content': 'x'}) for path in ('notes/a', 'NOTES/a')]
+
+        ran = await _rules_agent(_calls(calls[0]), rules, 'read-only', tool).run('go')
+        held = await _rules_agent(_calls(calls[1]), rules, 'read-only', tool).run('go')
+
+        assert ran.output == 'saved'
+        assert isinstance(held.output, DeferredToolRequests)
 
     @pytest.mark.parametrize(('path', 'runs'), [('Notes\\a.txt', True), ('notes\\..\\secrets\\k', False)])
     async def test_windows_allow_path_globs_need_every_spelling_to_match(self, path: str, runs: bool) -> None:
@@ -1040,6 +1165,13 @@ class TestProtectedPaths:
             tmp_path, *(('run_command', {'command': c}) for c in commands), protected_commands=['settings set']
         )
         assert [(asked.subject, asked.person_only) for asked in person.asked] == [(commands[0], True)]
+
+    async def test_a_protected_command_asks_in_any_case(self, tmp_path: Path) -> None:
+        commands = ['SETTINGS Set model x', 'settings.exe set model x', 'settings get model']
+        person = await _protected_run(
+            tmp_path, *(('run_command', {'command': c}) for c in commands), protected_commands=['settings set']
+        )
+        assert [asked.subject for asked in person.asked] == commands[:2]
 
     async def test_protected_commands_alone_leave_paths_unchecked(self, tmp_path: Path) -> None:
         """With no `protected_paths`, only the protected command asks; a write the paths would cover runs."""

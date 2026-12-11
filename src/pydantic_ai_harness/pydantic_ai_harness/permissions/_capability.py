@@ -61,7 +61,8 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
     r'\b(mkfs|dd)\b',
 )
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
-history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
+history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command,
+ignoring case."""
 
 _PROTECTED_REASONS: dict[PermissionAction, str] = {
     'command': 'This command may change a protected path, so only a person can approve it.',
@@ -211,7 +212,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
     """Rules that allow, ask about, or deny matching calls, checked before the mode."""
 
     ask_commands: Sequence[str] = DEFAULT_ASK_COMMANDS
-    """Regular expressions for the commands `'auto'` asks about, searched for anywhere in the command."""
+    """Regular expressions for the commands `'auto'` asks about, searched for anywhere in the command, ignoring case.
+
+    Case is ignored as macOS and Windows find programs by default, so `GIT push` asks like `git push`.
+    """
 
     protected_paths: Sequence[str] = ()
     """Globs for paths only a person may approve a change to, such as the agent's own settings.
@@ -251,7 +255,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         """Compile `ask_commands` and `protected_commands`, so a bad one fails when the capability is built."""
         try:
-            self._patterns = tuple(re.compile(pattern) for pattern in self.ask_commands)
+            self._patterns = tuple(re.compile(pattern, re.IGNORECASE) for pattern in self.ask_commands)
         except re.error as error:
             raise UserError(f'Permissions.ask_commands has an invalid pattern: {error}') from error
         self._protected_rules = tuple(PermissionRule[AgentDepsT]('ask', command=c) for c in self.protected_commands)
