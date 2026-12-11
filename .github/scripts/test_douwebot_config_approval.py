@@ -752,3 +752,25 @@ def test_publisher_publishes_no_new_review_under_a_retired_engine(monkeypatch: p
     monkeypatch.setenv('REVIEW_ENGINE', engine)
     with pytest.raises(ValueError, match='Unknown review engine'):
         publish_douwebot_review.main()
+
+
+def test_publisher_reads_the_result_file_and_reports_a_missing_one_as_withheld(tmp_path: Path) -> None:
+    """A missing or empty result is reported as withheld, never as invalid JSON."""
+    result = tmp_path / 'result.json'
+    result.write_text('{"a": 1}', encoding='utf-8')
+    assert (
+        publish_douwebot_review.read_review_result({'REVIEW_RESULT_FILE': str(result), 'REVIEW_RESULT': ''})
+        == '{"a": 1}'
+    )
+    assert (
+        publish_douwebot_review.read_review_result({'REVIEW_RESULT_FILE': '', 'REVIEW_RESULT': '{"b": 2}'})
+        == '{"b": 2}'
+    )
+    result.write_text(' \n', encoding='utf-8')
+    for env in (
+        {'REVIEW_RESULT_FILE': str(result), 'REVIEW_RESULT': ''},
+        {'REVIEW_RESULT_FILE': str(tmp_path / 'missing.json'), 'REVIEW_RESULT': ''},
+        {'REVIEW_RESULT_FILE': '', 'REVIEW_RESULT': ''},
+    ):
+        with pytest.raises(ValueError, match=r'Review result withheld.*Check the review result for secret values'):
+            publish_douwebot_review.read_review_result(env)

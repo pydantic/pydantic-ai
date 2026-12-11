@@ -7,6 +7,8 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -87,6 +89,22 @@ def publication(
     return json.dumps(payload)
 
 
+def read_review_result(env: Mapping[str, str]) -> str:
+    """The result's JSON, from the artifact file the review job wrote or from the fallback engine's job output."""
+    path = env.get('REVIEW_RESULT_FILE', '')
+    if path:
+        result = Path(path).read_text(encoding='utf-8') if Path(path).is_file() else ''
+    else:
+        result = env['REVIEW_RESULT']
+    if not result.strip():
+        raise ValueError(
+            'Review result withheld: none reached the publisher. The review job fails its '
+            '`Check the review result for secret values` step on a result that holds a secret value, and the runner '
+            'drops a job output that holds one. Read the review job and its artifact.'
+        )
+    return result
+
+
 def main() -> None:
     """Read only host-bound repository/PR/head values, then publish through `gh`."""
     env = os.environ
@@ -104,7 +122,7 @@ def main() -> None:
             print('PR closed or moved while douwebot was reviewing; no review needed.')
             return
         if result is None:
-            result = ReviewResult.model_validate_json(env['REVIEW_RESULT'])
+            result = ReviewResult.model_validate_json(read_review_result(env))
         posted = subprocess.run(
             ['gh', 'api', '--method', 'POST', '--input', '-', f'{endpoint}/reviews'],
             input=publication(result, head, int(env['GITHUB_RUN_ID']), inline=inline, engine=engine),
