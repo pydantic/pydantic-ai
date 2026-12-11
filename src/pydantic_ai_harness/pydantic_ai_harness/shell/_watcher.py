@@ -284,13 +284,40 @@ class ShellJobWatcher:
             ):
                 self._wake_if_active(conversation_id)
 
-    def _drain_when_idle(self, conversation_id: str | None) -> None:
-        """Enqueue uncollected completion notices for `conversation_id` as `'when_idle'` before a run ends."""
+    async def _drain_when_idle(self, conversation_id: str | None) -> None:
+        """Settle jobs this run already saw finish, then enqueue the rest as `'when_idle'` before a run ends."""
         cid = conversation_id or self._conversation_id()
+        await self._settle_observed(cid)
         receiver = self._delivery.active(cid)
         if receiver is None or not self._pending.get(cid):
             return
         self._drain_pending(cid, receiver, priority='when_idle')
+
+    async def _settle_observed(self, conversation_id: str) -> None:
+        """Settle watched jobs whose finished status a `shell` call in this run already reported.
+
+        Only `CommandCollectedEvent` settles a job, and only `check_command` and `stop_command` emit it, so a
+        job the model killed or status-read through `shell` stayed pending and its notice extended the active
+        turn with a paid request after the model had already acted. A job whose status this run's `shell` calls
+        already finished keeps no watch; a completion the watcher already recorded for this run is dropped
+        undelivered; a job still running keeps its watch.
+        """
+        for job_id, watched in list(self._watched.items()):
+            if watched.conversation_id != conversation_id:
+                continue
+            running = True
+            try:
+                # The watcher may be parked inside `status()` (e.g. a test gate): read the published status
+                # without awaiting that poll, so a run never hangs on it. The wait only covers the read itself.
+                with anyio.move_on_after(0.5):
+                    running, _exit_code = await watched.job.status()
+            except (WorkspaceError, OSError):
+                continue
+            if not running:
+                self.on_job_collected(job_id, conversation_id=conversation_id)
+        for completion in self._pending.get(conversation_id, []):
+            self._settled_jobs.setdefault(conversation_id, set()).add(completion.job_id)
+        self._pending.pop(conversation_id, None)
 
     def _drain_pending(
         self,
@@ -434,7 +461,7 @@ class ShellJobReports(AbstractCapability[object]):
     ) -> NodeResult[object]:
         """Enqueue uncollected mid-turn completion notices as `'when_idle'` right before the run ends."""
         if isinstance(result, End) and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
-            self.watcher._drain_when_idle(ctx.conversation_id)  # pyright: ignore[reportPrivateUsage]
+            await self.watcher._drain_when_idle(ctx.conversation_id)  # pyright: ignore[reportPrivateUsage]
         return result
 
     @on_event(EnqueuedMessagesEvent)

@@ -6,9 +6,7 @@ import os
 import shlex
 import signal
 import sys
-from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 
@@ -27,11 +25,8 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, Work
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolGuardrail, ToolResultInfo
 from pydantic_ai_harness.shell import (
-    BackgroundShellJob,
     Shell,
-    ShellJobFinishedPart,
     ShellJobWatcher,
-    ShellLaunchTool,
 )
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -41,6 +36,7 @@ from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
+from tests.harness.shell._context import fake_job as _fake_job, job_notices as _job_notices
 from tests.pax.function_models import streamed
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
@@ -180,26 +176,6 @@ def _extract_pid(messages: list[ModelMessage]) -> int:
     )
 
 
-def _tool_returns(messages: list[ModelMessage], tool_name: str) -> list[ToolReturnPart]:
-    return [
-        part
-        for msg in messages
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, ToolReturnPart) and part.tool_name == tool_name
-    ]
-
-
-def _job_notices(messages: list[ModelMessage]) -> list[ShellJobFinishedPart]:
-    return [
-        part
-        for msg in messages
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, ShellJobFinishedPart)
-    ]
-
-
 def _user_prompts(messages: list[ModelMessage]) -> list[UserPromptPart]:
     return [
         part
@@ -210,44 +186,14 @@ def _user_prompts(messages: list[ModelMessage]) -> list[UserPromptPart]:
     ]
 
 
-@dataclass(frozen=True, kw_only=True)
-class _FakeJob:
-    job_id: str = 'a' * 32
-    command: str = 'echo hi'
-    pid: int = 1234
-    launch_tool: ShellLaunchTool = 'shell'
-    tool_call_id: str | None = 'call_1'
-    conversation_id: str | None = 'conv-1'
-    output_path: str = '/tmp/output.log'
-    status_path: str = '/tmp/status.json'
-    status_fn: Callable[[], Awaitable[tuple[bool, int | None]]]
-
-    async def status(self) -> tuple[bool, int | None]:
-        return await self.status_fn()
-
-    async def is_alive(self) -> bool:
-        return True
-
-
-def _fake_job(
-    *,
-    job_id: str = 'a' * 32,
-    pid: int = 1234,
-    conversation_id: str | None = 'conv-1',
-    tool_name: ShellLaunchTool = 'shell',
-    tool_call_id: str | None = 'call_1',
-    output_path: str = '/tmp/output.log',
-    status: Callable[[], Awaitable[tuple[bool, int | None]]],
-) -> BackgroundShellJob:
-    return _FakeJob(
-        job_id=job_id,
-        pid=pid,
-        launch_tool=tool_name,
-        tool_call_id=tool_call_id,
-        conversation_id=conversation_id,
-        output_path=output_path,
-        status_fn=status,
-    )
+def _tool_returns(messages: list[ModelMessage], tool_name: str) -> list[ToolReturnPart]:
+    return [
+        part
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == tool_name
+    ]
 
 
 @_requires_posix
@@ -710,7 +656,7 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
                 _fake_job(
                     job_id='1' * 32,
                     conversation_id=cid,
-                    tool_name='start_command',
+                    launch_tool='start_command',
                     tool_call_id='c1',
                     status=status_done,
                 )
@@ -719,7 +665,7 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
                 _fake_job(
                     job_id='2' * 32,
                     conversation_id=cid,
-                    tool_name='start_command',
+                    launch_tool='start_command',
                     tool_call_id='c2',
                     status=status_nonzero,
                 )
@@ -1021,7 +967,7 @@ async def test_woken_check_command_runs_all_after_tool_execute_hooks(tmp_path: P
 
 @_requires_posix
 async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notice(tmp_path: Path) -> None:
-    """Killing a `shell` job mid-turn delivers one notice at turn end, settled by delivery ack; `kill -0` does not."""
+    """Killing a `shell` job mid-turn settles it without a spurious notice; `kill -0` does not settle a running job."""
     gate = tmp_path / 'gate'
     os.mkfifo(gate)
     command = f'cat {shlex.quote(str(gate))}; printf "never-reported\\n"'
@@ -1063,10 +1009,6 @@ async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notic
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             shell.send_input('start and kill')
             await turn_done.wait()
-            # The woken notice turn runs after the first text answer; wait for its notice, then drain.
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                while len(_job_notices(shell.session.messages)) < 1:
-                    await anyio.lowlevel.checkpoint()
             await _wait_until_idle(shell)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
@@ -1084,13 +1026,13 @@ async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notic
 
     assert reason == 'exit'
     await shell.close(reason)
-    assert turn_step == 5
-    assert len(_job_notices(shell.session.messages)) == 1
+    assert turn_step == 4
+    assert _job_notices(shell.session.messages) == []
 
 
 @_requires_posix
 async def test_persistent_shell_status_observation_settles_only_once_finished(tmp_path: Path) -> None:
-    """Reading `status.json` while running keeps the watch; once finished the completion notice is delivered once."""
+    """Reading `status.json` while running keeps the watch; once the run has seen it finished, no notice is delivered."""
     gate = tmp_path / 'gate'
     os.mkfifo(gate)
     command = f'cat {shlex.quote(str(gate))}; printf "done\\n"'
@@ -1130,7 +1072,6 @@ async def test_persistent_shell_status_observation_settles_only_once_finished(tm
             shell.send_input('start and poll status')
             await polled_running.wait()
             await _open_gate(gate)
-            await _wait_until_waiting(shell.shell_jobs, shell.session.summary.id)
             proceed_second_read.set()
             await turn_done.wait()
             await _wait_until_idle(shell)
@@ -1150,8 +1091,8 @@ async def test_persistent_shell_status_observation_settles_only_once_finished(tm
 
     assert reason == 'exit'
     await shell.close(reason)
-    assert turn_step == 5
-    assert len(_job_notices(shell.session.messages)) == 1
+    assert turn_step == 4
+    assert _job_notices(shell.session.messages) == []
 
 
 @_requires_posix

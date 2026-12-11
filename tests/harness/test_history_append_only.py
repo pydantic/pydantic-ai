@@ -721,7 +721,7 @@ def _shell_job_reports(
     capabilities: list[AbstractCapability[object]] = [
         LocalWorkspace(tmp_path),
         Shell(denied_commands=[]),
-        watcher.reports(conversation_id='parent'),
+        watcher.reports(),
     ]
     return capabilities, scenario, delivered_once
 

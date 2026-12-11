@@ -6,9 +6,8 @@ import os
 import shlex
 import signal
 import sys
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NoReturn
 
@@ -16,9 +15,9 @@ import anyio
 import pytest
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WrapRunHandler, on_event
-from pydantic_ai.messages import CapabilityEvent, ToolReturnPart
+from pydantic_ai.messages import CapabilityEvent
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.output import PendingModelResponse
@@ -39,14 +38,17 @@ from pydantic_ai_harness.shell import (
     CommandBackgroundedEvent,
     CommandCollectedEvent,
     Shell,
-    ShellJobFinishedPart,
     ShellJobWatcher,
-    ShellLaunchTool,
     ShellToolset,
 )
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
-from ._context import streamed
+from ._context import (
+    fake_job as _fake_job,
+    job_notices as _job_notices,
+    streamed,
+    tool_return_text as _tool_return_text,
+)
 
 _requires_posix = pytest.mark.skipif(sys.platform == 'win32', reason='FIFO test gate requires POSIX')
 
@@ -65,60 +67,6 @@ class _RecordingEvents(AbstractCapability[object]):
     @on_event(CommandCollectedEvent)
     async def on_collected(self, ctx: RunContext[object], event: CommandCollectedEvent) -> None:
         self.collected.append(event)
-
-
-@dataclass(frozen=True, kw_only=True)
-class _FakeJob:
-    job_id: str = 'a' * 32
-    command: str = 'echo hi'
-    pid: int = 1234
-    launch_tool: ShellLaunchTool = 'shell'
-    tool_call_id: str | None = 'call_1'
-    conversation_id: str | None = 'conv-1'
-    output_path: str = '/tmp/output.log'
-    status_path: str = '/tmp/status.json'
-    status_fn: Callable[[], Awaitable[tuple[bool, int | None]]]
-    alive_fn: Callable[[], Awaitable[bool]] | None = None
-
-    async def status(self) -> tuple[bool, int | None]:
-        return await self.status_fn()
-
-    async def is_alive(self) -> bool:
-        return True if self.alive_fn is None else await self.alive_fn()
-
-
-def _fake_job(
-    *,
-    job_id: str = 'a' * 32,
-    pid: int = 1234,
-    conversation_id: str | None = 'conv-1',
-    launch_tool: ShellLaunchTool = 'shell',
-    tool_call_id: str | None = 'call_1',
-    tool_name: ShellLaunchTool | None = None,
-    output_path: str = '/tmp/output.log',
-    status: Callable[[], Awaitable[tuple[bool, int | None]]],
-    is_alive: Callable[[], Awaitable[bool]] | None = None,
-) -> BackgroundShellJob:
-    return _FakeJob(
-        job_id=job_id,
-        pid=pid,
-        launch_tool=tool_name or launch_tool,
-        tool_call_id=tool_call_id,
-        conversation_id=conversation_id,
-        output_path=output_path,
-        status_fn=status,
-        alive_fn=is_alive,
-    )
-
-
-def _job_notices(messages: Sequence[ModelMessage]) -> list[ShellJobFinishedPart]:
-    return [
-        part
-        for msg in messages
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, ShellJobFinishedPart)
-    ]
 
 
 class _WindowsWorkspaceBackend:
@@ -214,8 +162,8 @@ async def _wait_alive(job: BackgroundShellJob) -> None:
         pytest.skip(f'supervisor pid {job.pid} already dead before liveness check (state: {state})')
     try:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            # real-wait: the detached supervisor becomes visible to `kill -0` once the OS schedules it
-            while not await job.is_alive():
+            # real-wait: the detached supervisor becomes visible to `kill -0` once the OS schedules it; a live `/proc` state also counts, as `kill -0` through the workspace can lag the host's view of the pid.
+            while not await job.is_alive() and not _is_alive_state(_pid_state(job.pid)):
                 await anyio.sleep(0.02)
     except TimeoutError:
         state = _pid_state(job.pid)
@@ -706,20 +654,7 @@ class TestShellBackgroundEvents:
             _release_fifo(gate)
 
 
-def _parse_command_id(result: str) -> str:
-    assert 'ID: ' in result, f'Expected "ID: " in result: {result!r}'
-    return result.split('ID: ')[1].strip()
-
-
-def _tool_return_text(messages: list[ModelMessage], tool_name: str) -> str:
-    for message in reversed(messages):
-        if isinstance(message, ModelRequest):
-            for part in reversed(message.parts):
-                if isinstance(part, ToolReturnPart) and part.tool_name == tool_name and isinstance(part.content, str):
-                    return _parse_command_id(part.content) if tool_name == 'start_command' else part.content
-    raise AssertionError(f'no {tool_name} return in messages')
-
-
+@_requires_posix
 async def test_bare_toolset_lifecycle_is_best_effort_without_events(tmp_path: Path) -> None:
     """A bare `ShellToolset` in `toolsets=` runs the lifecycle tools but emits no lifecycle events.
 
@@ -797,7 +732,7 @@ class TestShellJobWatcherAndReports:
                     _fake_job(
                         job_id='a' * 32,
                         conversation_id=cid,
-                        tool_name='start_command',
+                        launch_tool='start_command',
                         tool_call_id='bg_deferred',
                         status=status_done,
                     )
@@ -883,7 +818,7 @@ class TestShellJobWatcherAndReports:
                     _fake_job(
                         job_id='b' * 32,
                         conversation_id=cid,
-                        tool_name='start_command',
+                        launch_tool='start_command',
                         tool_call_id='bg_suspended',
                         status=status_done,
                     )
@@ -1310,7 +1245,7 @@ class TestShellJobWatcherAndReports:
                 _fake_job(
                     job_id='b' * 32,
                     conversation_id='conv-a',
-                    tool_name='start_command',
+                    launch_tool='start_command',
                     tool_call_id='start_call',
                     status=status_done,
                 )
