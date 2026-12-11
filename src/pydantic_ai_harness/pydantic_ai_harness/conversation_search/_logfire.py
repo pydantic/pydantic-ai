@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Protocol, cast
 
+import anyio.to_thread
+
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -194,6 +196,7 @@ class LogfireHistorySource:
             conversation_ids: Only these conversations are searched, when given. An empty collection searches nothing.
             lookback: How far back to search.
             max_runs: The most runs read per search, one per conversation, those holding the most query words first.
+                Each is a whole conversation's history, so this bounds the work and memory a search takes.
         """
         if not service_name:
             raise UserError('`LogfireHistorySource` needs a `service_name`, so a search never spans every service.')
@@ -261,15 +264,8 @@ class LogfireHistorySource:
             ') AS runs WHERE best = 1 ORDER BY hits DESC, start_timestamp DESC'
         )
         rows = await self._query(sql, self._max_runs)
-        runs = [
-            _Run(
-                str(row['span_id']),
-                _str_or_none(row.get('conversation_id')),
-                otel_to_messages(_json(row.get('messages'))),
-            )
-            for row in rows
-        ]
-        return _rank(runs, terms, limit, context_lines)
+        # Rebuilding and ranking whole histories is CPU work, so it runs off the event loop.
+        return await anyio.to_thread.run_sync(_rank_rows, rows, terms, limit, context_lines)
 
     async def list_runs(self) -> list[RunRecord]:
         """Return the runs in scope, oldest first, identified by their span id."""
@@ -301,6 +297,16 @@ class LogfireHistorySource:
         # Slice the stored entries, not the rebuilt messages: an entry with no parts rebuilds to nothing.
         new_index = int(str(rows[0].get('new_index') or 0))
         return otel_to_messages(_list(_json(rows[0].get('messages')))[new_index:])
+
+
+def _rank_rows(rows: list[dict[str, object]], terms: list[str], limit: int, context_lines: int) -> list[HistoryMatch]:
+    runs = [
+        _Run(
+            str(row['span_id']), _str_or_none(row.get('conversation_id')), otel_to_messages(_json(row.get('messages')))
+        )
+        for row in rows
+    ]
+    return _rank(runs, terms, limit, context_lines)
 
 
 def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int) -> list[HistoryMatch]:

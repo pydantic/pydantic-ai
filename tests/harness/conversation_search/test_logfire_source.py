@@ -16,6 +16,7 @@ import pytest
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    ModelMessage,
     ModelRequest,
     ModelResponse,
     SystemPromptPart,
@@ -29,7 +30,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.conversation_search import ConversationSearchToolset, LogfireHistorySource
-from pydantic_ai_harness.conversation_search._logfire import otel_to_messages
 
 from ...conftest import IsDatetime
 
@@ -123,8 +123,14 @@ def _ctx(conversation_id: str | None) -> RunContext[None]:
     )
 
 
-class TestOtelToMessages:
-    def test_rebuilds_every_part_kind(self) -> None:
+async def _history(messages: object) -> list[ModelMessage]:
+    """Rebuild stored trace messages through the public `run_history`, with the run owning every message."""
+    client = FakeClient([{'messages': messages, 'new_index': 0}])
+    return await LogfireHistorySource(client, service_name='svc').run_history(run_id='s1')
+
+
+class TestTraceMessages:
+    async def test_rebuilds_every_part_kind(self) -> None:
         raw: list[object] = [
             {'role': 'system', 'parts': [{'type': 'text', 'content': 'be brief'}]},
             {'role': 'user', 'parts': [{'type': 'text', 'content': 'ship it'}, {'type': 'image-url'}]},
@@ -142,7 +148,7 @@ class TestOtelToMessages:
             {'role': 'user', 'parts': []},
             'not a message',
         ]
-        messages = otel_to_messages(raw)
+        messages = await _history(raw)
         assert messages == [
             ModelRequest(parts=[SystemPromptPart(content='be brief', timestamp=IsDatetime())]),
             ModelRequest(
@@ -165,7 +171,7 @@ class TestOtelToMessages:
             ),
         ]
 
-    def test_tool_call_arguments_as_text_or_missing(self) -> None:
+    async def test_tool_call_arguments_as_text_or_missing(self) -> None:
         raw: list[object] = [
             {
                 'role': 'assistant',
@@ -175,15 +181,15 @@ class TestOtelToMessages:
                 ],
             }
         ]
-        (response,) = otel_to_messages(raw)
+        (response,) = await _history(raw)
         assert [(p.args, p.tool_call_id) for p in response.parts if isinstance(p, ToolCallPart)] == [
             ('{"x": 1}', 'c1'),
             (None, 'c2'),
         ]
 
-    def test_ignores_what_is_not_a_message_list(self) -> None:
-        assert otel_to_messages('not json') == []
-        assert otel_to_messages(None) == []
+    async def test_ignores_what_is_not_a_message_list(self) -> None:
+        assert await _history('not json') == []
+        assert await _history(None) == []
 
 
 class TestLogfireHistorySource:
@@ -218,8 +224,12 @@ class TestLogfireHistorySource:
         source = LogfireHistorySource(client, service_name='svc')
         await source.search('what did we do on retry', conversation_id=None, run_id=None, limit=3, context_lines=0)
         assert _selecting_terms(client.calls[0][0]) == ['what', 'did', 'retry']
+
+    async def test_short_words_select_only_when_no_longer_word_remains(self) -> None:
+        client = FakeClient()
+        source = LogfireHistorySource(client, service_name='svc')
         await source.search('we do', conversation_id=None, run_id=None, limit=3, context_lines=0)
-        assert _selecting_terms(client.calls[1][0]) == ['we', 'do']
+        assert _selecting_terms(client.calls[0][0]) == ['we', 'do']
 
     async def test_rare_words_beat_recent_common_ones(self) -> None:
         """An older conversation holding the rare words is read even when newer ones fill `max_runs` on a common word."""

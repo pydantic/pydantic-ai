@@ -145,7 +145,7 @@ agent = Agent(
 - **Ranking.** Logfire selects the runs whose stored history holds the query's words (words under three characters only count toward the ranking), and reads one run per conversation, since a later run carries the earlier runs' messages again. Conversations holding more of the query's distinct words come first, the newest on a tie, so a common word cannot push out an older conversation that holds the rare ones. Up to `max_runs` (default 20) are read, and their messages are ranked with BM25 like the other sources. Every message that reached Logfire is searchable; `max_scanned_messages` does not apply.
 - **What a match holds.** Messages are rebuilt from the trace format, which keeps text, tool calls and results, and thinking, not every field of the original parts; images and files appear as a placeholder. A match's `run_id` is the run's span id. History is only there for as long as the project keeps its data (`lookback`, default 30 days).
 - **Needs message content in the traces.** With `InstrumentationSettings(include_content=False)` the run spans keep the message structure but no text, so a search matches little beyond tool names. Use `StepPersistence` with `SqliteIndexedHistorySource` instead.
-- **Cost.** Each search is one Logfire query that reads the stored history of every in-scope run holding a query word, so a common word in a long history reads a lot.
+- **Cost.** Each search is one Logfire query that reads the stored history of every in-scope run holding a query word, so a common word in a long history reads a lot. Up to `max_runs` whole histories are then rebuilt and ranked in a worker thread; lower `max_runs` to bound that work.
 
 ### Your own searchable source
 
