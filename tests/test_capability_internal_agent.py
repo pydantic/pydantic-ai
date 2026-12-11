@@ -13,9 +13,13 @@ import pytest
 from pydantic_ai import Agent, AgentCapability, RunContext, _display
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation, WrapperCapability
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
+from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.durable_exec import DurableRunContext
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, NativeToolCallPart, TextPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.native_tools import MCPServerTool
 
 from .conftest import try_import
 
@@ -110,6 +114,39 @@ async def test_internal_run_follows_the_last_instrumentation(
     inner = [span for span in _spans(capfire) if span['attributes'].get('gen_ai.agent.name') == 'inner']
     assert inner
     assert ('inner prompt' in str(inner)) == last_include_content
+
+
+class _SupportsMCP(FunctionModel):
+    @classmethod
+    def supported_native_tools(cls) -> frozenset[type[MCPServerTool]]:
+        return frozenset({MCPServerTool})
+
+
+def _done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('done')])
+
+
+@pytest.mark.parametrize('names_mcp', ['url-derived-capability', 'history'])
+async def test_internal_run_records_no_content_when_the_parent_names_an_mcp_server(
+    capfire: CaptureLogfire, names_mcp: str
+) -> None:
+    """The parent's traces mask an MCP server's URL-derived identity, which the internal agent's prompt holds as text."""
+    capabilities: list[AbstractCapability[None]] = [Inner(), Instrumentation()]
+    history: list[ModelMessage] = []
+    if names_mcp == 'url-derived-capability':
+        capabilities.append(MCP('https://mcp.example.test/private', native=True, local=False))
+    else:
+        history = [
+            ModelRequest.user_text_prompt('before'),
+            ModelResponse(parts=[NativeToolCallPart('mcp_server:docs', {}, tool_call_id='n1'), TextPart('ok')]),
+        ]
+    await Agent(_SupportsMCP(_done), name='parent', deps_type=type(None), capabilities=capabilities).run(
+        'hi', message_history=history
+    )
+
+    inner = [span for span in _spans(capfire) if span['attributes'].get('gen_ai.agent.name') == 'inner']
+    assert inner
+    assert 'inner prompt' not in str(inner)
 
 
 async def test_internal_run_is_traced_under_instrument_all(capfire: CaptureLogfire) -> None:

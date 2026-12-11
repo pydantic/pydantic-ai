@@ -21,8 +21,9 @@ def parent_instrumentation(ctx: RunContext[Any]) -> list[AbstractCapability[Any]
 
     The internal agent's model calls are traced under the parent run's instrumentation and content setting, nothing
     more: the same tracer and `include_content` as the parent, and no spans at all when the parent isn't instrumented.
-    When the parent excludes binary content (`include_binary_content=False`), the internal agent records no content at
-    all, since its prompt holds the parent's transcript as text. An agent run's instrumentation comes from its own
+    When the parent excludes binary content (`include_binary_content=False`), or uses or names an MCP server whose
+    identity its traces mask, the internal agent records no content at all, since its prompt holds the parent's
+    transcript as text. An agent run's instrumentation comes from its own
     `Instrumentation` capability, `instrument=` or `Agent.instrument_all`, never from the parent's, so an internal agent
     passes this to `Agent(capabilities=...)` or `run(capabilities=...)`.
 
@@ -39,7 +40,7 @@ def parent_instrumentation(ctx: RunContext[Any]) -> list[AbstractCapability[Any]
     if isinstance(ctx, DurableRunContext):
         return _worker_instrumentation(ctx)
     if (settings := run_instrumentation(ctx)) is not None:
-        return [Instrumentation(settings=_narrowed(settings, settings.include_content))]
+        return [Instrumentation(settings=_narrowed(settings, settings.include_content and not _names_mcp_servers(ctx)))]
     return [Instrumentation(settings=_uninstrumented())]
 
 
@@ -93,6 +94,21 @@ def _worker_instrumentation(ctx: DurableRunContext[Any]) -> list[AbstractCapabil
         return [Instrumentation(settings=_uninstrumented())]
     # A durable context that doesn't carry `trace_include_content` reads it as `False`.
     return [Instrumentation(settings=_narrowed(worker, worker.include_content and ctx.trace_include_content))]
+
+
+def _names_mcp_servers(ctx: RunContext[Any]) -> bool:
+    """Whether the parent run uses an MCP server identity derived from its URL, or its messages name an MCP server.
+
+    The parent's traces mask those identities, but an internal agent's prompt holds the parent's transcript as text,
+    where its telemetry can't find them to mask, so the internal agent records no content instead. A durable unit
+    doesn't carry the run's capabilities or messages to check, so its internal agents follow `trace_include_content`.
+    """
+    from pydantic_ai._instrumentation import mcp_telemetry_history_ids, mcp_telemetry_url_ids
+
+    toolset = ctx.tool_manager.toolset if ctx.tool_manager is not None else None
+    return bool(mcp_telemetry_url_ids(ctx.capabilities.values(), toolset)) or bool(
+        mcp_telemetry_history_ids(ctx.messages, frozenset())
+    )
 
 
 def _narrowed(settings: InstrumentationSettings, include_content: bool) -> InstrumentationSettings:
