@@ -4,7 +4,6 @@ import warnings
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import cast
 
 import pytest
 from inline_snapshot import snapshot
@@ -929,9 +928,9 @@ Available sub-agents:
         run_guidance = await guidance.for_run(ctx)
         assert calls == []
         instructions = run_guidance.get_instructions()
-        assert isinstance(instructions, list)
-        # `list` is invariant, so narrowing the `AgentInstructions` union to it leaves the element type unknown.
-        text = '\n'.join(part for part in cast(list[object], instructions) if isinstance(part, str))
+        assert isinstance(instructions, list) and instructions
+        text: object = instructions[0]
+        assert isinstance(text, str)
         assert "if any, that it loads as instructions are already in your context; don't search for them." in text
 
     async def test_a_workspace_without_a_path_authority_zone_below_operator_keeps_the_plain_sentence(
