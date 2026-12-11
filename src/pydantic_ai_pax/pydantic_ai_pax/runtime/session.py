@@ -291,8 +291,7 @@ def _refuse_override_if_group(plugins: Sequence[AgentCapability[DepsT]], *, stoc
 def refuse_override_if_group(plugins: Sequence[AgentCapability[DepsT]], *, stock: bool) -> None:
     """Refuse a per-prompt model override when appending beside the plugins would flatten a group.
 
-    `Session.prompt` calls this for embedders; the shell calls it in `_prepare_turn`, before any
-    notice or state change, so a refused turn reports only the refusal.
+    `Session.prompt` calls this for embedders.
     """
     _refuse_override_if_group(plugins, stock=stock)
 

@@ -37,7 +37,6 @@ from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.settings import ModelSettings
@@ -135,7 +134,6 @@ from pydantic_ai_pax.runtime.session import (
     StockAgent,
     agent_capabilities,
     current_session_id,
-    refuse_override_if_group,
     runs_unwrapped,
     shell_line_workspace,
     supplies_workspace,
@@ -2233,15 +2231,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             )
             self.console.print()
             return TurnEnd(text=start.text, outcome='failed', error=exc)
-        if override.active:
-            # Refuse before the notice prints (`_run_interactive_turn`), so a refused turn shows
-            # only the refusal, never "Using X for this turn." plus the generic failure line.
-            try:
-                refuse_override_if_group(self.plugins, stock=isinstance(self.agent, StockAgent))
-            except UserError as exc:
-                self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
-                self.console.print()
-                return TurnEnd(text=start.text, outcome='failed', error=exc)
         if override.needs_prompt and not images:
             error = PromptOverrideError('Add a prompt after `$MODEL`/`+EFFORT`.')
             self.console.print(str(error), style=theme.color(theme.ERROR), markup=False)

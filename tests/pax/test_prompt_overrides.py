@@ -1790,11 +1790,12 @@ async def test_compact_after_refused_override_keeps_session_settings(tmp_path: P
     assert (capture.seen_settings[0] or {}).get('max_tokens') == 9
 
 
-async def test_group_refusal_reports_only_the_refusal_in_the_shell(tmp_path: Path) -> None:
-    # No VCR test applies: the refusal happens before any request, on the plugin shape alone.
-    # A non-stock agent whose only capability is a workspace-supplying group refuses the turn in
-    # `_prepare_turn`, before the "Using X for this turn." notice prints, so the user sees only
-    # the refusal and nothing runs.
+async def test_shell_override_turn_runs_beside_a_sole_supplied_group(tmp_path: Path) -> None:
+    # No VCR test applies: the fakes answer locally; the claim is which model the run sends with.
+    # The shell's run plugins append UI hooks beside whatever was supplied, so the run core binds
+    # never has the supplied group as its only capability: the override turn runs on the override
+    # model instead of being refused. The embedder gate (`test_override_turn_refused_for_sandbox_
+    # group_workspace`) still refuses `Session.prompt` beside a sole group.
     sandbox = tmp_path / 'sandbox'
     sandbox.mkdir()
 
@@ -1804,13 +1805,16 @@ async def test_group_refusal_reports_only_the_refusal_in_the_shell(tmp_path: Pat
 
     calls: list[tuple[str, str]] = []
 
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        calls.append((info.model_system, _last_prompt_text(messages)))
-        yield 'answer'
+    def respond_for(label: str) -> StreamFunctionDef:
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            calls.append((label, _last_prompt_text(messages)))
+            yield 'answer'
+
+        return respond
 
     buf = StringIO()
     shell = create_shell(
-        Agent(_TrackedFunctionModel(respond, model_name='agent-own')),
+        Agent(_TrackedFunctionModel(respond_for('agent-own'), model_name='agent-own')),
         deps=None,
         plugins=[SandboxGroup([AbstractCapability[None]()])],
         usage_limits=None,
@@ -1821,17 +1825,13 @@ async def test_group_refusal_reports_only_the_refusal_in_the_shell(tmp_path: Pat
         project=ProjectSettings(),
         headless=True,
     )
-    shell.session.resolve_model = lambda name: _TrackedFunctionModel(respond, model_name=name)
+    shell.session.resolve_model = lambda name: _TrackedFunctionModel(respond_for(name), model_name=name)
     try:
         ended = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 hello'))
     finally:
         await shell.close('exit')
-    assert ended.outcome == 'failed'
-    assert isinstance(ended.error, UserError)
-    assert "aren't available with this agent" in str(ended.error)
-    assert "aren't available with this agent" in buf.getvalue()
-    assert 'Using' not in buf.getvalue()
-    assert calls == []
+    assert ended.outcome == 'completed'
+    assert calls == [('anthropic:claude-opus-4-6', 'hello')]
 
 
 async def test_prompt_model_arg_never_gets_session_model_settings(tmp_path: Path) -> None:
