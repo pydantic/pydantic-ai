@@ -53,7 +53,8 @@ The public description is [Composition and middleware semantics](../../../docs/c
 
 | Hooks | Order | Result |
 |---|---|---|
-| `before_*`, `prepare_*`, `on_event` | first to last | a hook that returns a value passes it to the next |
+| `before_*`, `prepare_*` | first to last | a hook that returns a value passes it to the next |
+| `on_event` | first to last | each listener is notified; nothing is passed on |
 | `process_history` | first to last, each right before the same capability's `before_model_request` | the history it returns is kept, and passed to the next |
 | `after_*` | last to first | a hook that returns a value passes it to the next |
 | `on_*_error` | last to first | the first to return a result recovers; a raised error goes to the next, except `RetryModelRequest`, which answers for the whole chain |
