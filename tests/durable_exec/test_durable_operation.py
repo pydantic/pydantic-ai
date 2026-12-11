@@ -7,7 +7,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, M
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, assert_never, cast
+from typing import TYPE_CHECKING, Any, Literal, assert_never, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -139,6 +139,9 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import no_leaked_tasks
 from ..continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ..workspace_fakes import FakeWorkspace
+
+if TYPE_CHECKING:
+    from fastmcp import FastMCP
 
 JOURNAL_OPERATION_NAMES = {
     'compat__model.request',
@@ -3366,11 +3369,11 @@ def test_journal_with_a_record_keeps_its_files():
     assert type(loaded.result['rows'][0]) is dict
 
 
-def _set_count_server() -> Any:
+def _set_count_server() -> FastMCP[None]:
     """An in-process MCP server with one tool that takes an integer `count`."""
     from fastmcp import FastMCP
 
-    server: Any = FastMCP('counts')
+    server: FastMCP[None] = FastMCP('counts')
 
     @server.tool
     def set_count(count: int) -> int:
@@ -3380,7 +3383,10 @@ def _set_count_server() -> Any:
 
 
 async def test_durable_mcp_toolset_tools_check_their_arguments_when_validating() -> None:
-    """Under durable execution, `MCPToolset(validate_args=True)` tools rebuilt from recorded definitions keep the check."""
+    """Under durable execution, `MCPToolset(validate_args=True)` tools rebuilt from recorded definitions keep the check.
+
+    Not a VCR test: the tools are rebuilt from definitions inside the durable wrapper, which no recorded exchange shows.
+    """
     pytest.importorskip('mcp')
     pytest.importorskip('fastmcp.server')
     from pydantic_ai.mcp import MCPToolset
@@ -3406,7 +3412,11 @@ async def test_durable_mcp_toolset_tools_check_their_arguments_when_validating()
 
 
 async def test_dynamic_mcp_tool_call_checks_its_arguments_when_validating() -> None:
-    """A dynamic `MCPToolset(validate_args=True)` tool's call unit checks the arguments before calling the server."""
+    """A dynamic `MCPToolset(validate_args=True)` tool's call unit checks the arguments before calling the server.
+
+    Not a VCR test: the check runs in the durable call unit's dispatch, against an in-process server, with no model
+    request to record.
+    """
     pytest.importorskip('mcp')
     pytest.importorskip('fastmcp.server')
     from pydantic_ai.mcp import MCPToolset
@@ -3422,7 +3432,10 @@ async def test_dynamic_mcp_tool_call_checks_its_arguments_when_validating() -> N
 
 
 async def test_dynamic_discovery_rejects_an_external_toolset_that_validates_args() -> None:
-    """An external call never runs in a durable unit, so a schema check on it could never run: discovery refuses it."""
+    """An external call never runs in a durable unit, so a schema check on it could never run: discovery refuses it.
+
+    Not a VCR test: the refusal happens in durable discovery, before any model request that a cassette could record.
+    """
     schema = {'type': 'object', 'properties': {'count': {'type': 'integer'}}, 'required': ['count']}
     tool_def = ToolDefinition(name='set_count', parameters_json_schema=schema)
 
