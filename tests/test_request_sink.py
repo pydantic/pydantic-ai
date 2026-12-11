@@ -176,6 +176,9 @@ async def test_no_text_below_operator_reaches_the_system_voice(
 
     # Not vacuous: what the application and an `'operator'` capability say is in the system voice.
     assert [marker for marker in OPERATOR if 'system' not in captured.voices_of(marker)] == []
+    # Nor are the tool definitions: the `'operator'` capability's tool reaches the model, and reads as the system voice.
+    assert 'system' in captured.voices_of('bump_operator')
+    assert 'system' in captured.voices_of(TOOL_DESCRIPTION.format('OPERATOR'))
 
     lowered = {marker: captured.voices_of(marker) for markers in LOWERED.values() for marker in markers}
     # Each lowered marker reached the model, so its absence from the system voice isn't for nothing.
@@ -200,6 +203,5 @@ async def test_no_tool_definition_holds_text_below_operator(
 ) -> None:
     history, parameters = conversation
     captured = await capture(provider, history, parameters, ModelProfile(supports_inline_system_prompts=inline))
-    assert 'system' in captured.voices_of('bump_operator')
     lowered = ('bump_user', 'bump_none', *(TOOL_DESCRIPTION.format(authority) for authority in ('USER', 'NONE')))
     assert [text for text in lowered if 'system' in captured.voices_of(text)] == []
