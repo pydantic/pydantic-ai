@@ -1,6 +1,6 @@
 """C3, the role-site guard: every place the library builds a system or developer message is reviewed.
 
-`scan_role_sites` parses the library's source and finds each place that creates model-visible text in the system or
+`scan_role_site_lines` parses the library's source and finds each place that creates model-visible text in the system or
 developer voice. `ROLE_SITES` lists them with the reason each is safe. A new site fails
 `test_role_sites_are_classified` until it is listed with a reason, which a reviewer checks. See "Voice and
 authority" in `agent_docs/capability-conformance.md`.
@@ -19,7 +19,7 @@ from .role_sites import (
     SYSTEM_FRAME,
     SYSTEM_PART,
     Site,
-    scan_role_sites,
+    scan_role_site_lines,
     scan_source,
     scan_source_lines,
 )
@@ -222,7 +222,7 @@ ROLE_SITES: dict[Site, str] = {
     ),
     (CORE + 'models/groq.py', 'GroqModel._map_messages', ROLE_LITERAL): _LIFTS_PREPARED,
     (CORE + 'models/groq.py', 'GroqModel._map_user_message', ROLE_LITERAL): _MAPS_PREPARED,
-    (CORE + 'models/huggingface.py', 'HuggingFaceModel._map_messages', ROLE_LITERAL): (_LIFTS_PREPARED),
+    (CORE + 'models/huggingface.py', 'HuggingFaceModel._map_messages', ROLE_LITERAL): _LIFTS_PREPARED,
     (CORE + 'models/huggingface.py', 'HuggingFaceModel._map_user_message', ROLE_LITERAL): _MAPS_PREPARED,
     (CORE + 'models/mistral.py', 'MistralModel._map_messages', ROLE_LITERAL): _LIFTS_PREPARED,
     (CORE + 'models/mistral.py', 'MistralModel._map_user_message', ROLE_LITERAL): _MAPS_PREPARED,
@@ -342,8 +342,13 @@ it with `KNOWN: <issue>` for a site where text below `'operator'` is known to re
 
 
 def test_role_sites_are_classified():
+    sites = scan_role_site_lines()
+    # A `#N` key names a position, not code, so an unlisted site is reported with the line it is on.
+    described = {site: f'{site[0]}:{line} {site[1]} {site[2]}' for site, line in sites.items()}
+    unlisted = sorted(described[site] for site in sites.keys() - ROLE_SITES.keys())
+    assert not unlisted, 'Add each site to `ROLE_SITES` with its reason:\n' + '\n'.join(unlisted)
     assert_classified(
-        scan_role_sites(),
+        sites,
         {site: Exempt(reason) for site, reason in ROLE_SITES.items()},
         complete_walk=True,
         table_name='ROLE_SITES',

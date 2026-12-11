@@ -1,6 +1,6 @@
 """Static scan for every place the library builds a system- or developer-voice message.
 
-`tests/test_role_sites.py` compares what `scan_role_sites` finds with its reviewed allowlist.
+`tests/test_role_sites.py` compares what `scan_role_site_lines` finds with its reviewed allowlist.
 The scan only parses source files, so it imports no provider SDK. It finds a `SystemPromptPart(...)` call, an SDK
 system or developer message constructor, a `role` keyword or `'role'` dict key whose value is `'system'` or
 `'developer'` or is not a string literal at all (a variable could hold either; `'user'` is not a site), the
@@ -79,11 +79,11 @@ class _Visitor(ast.NodeVisitor):
         self.sites: dict[Site, int] = {}
         self._seen: Counter[Site] = Counter()
 
-    def _add(self, kind: str, node: ast.AST) -> None:
+    def _add(self, kind: str, node: ast.expr) -> None:
         function = '.'.join(self.scope) or '<module>'
         self._seen[(self.path, function, kind)] += 1
         count = self._seen[(self.path, function, kind)]
-        self.sites[(self.path, function if count == 1 else f'{function}#{count}', kind)] = getattr(node, 'lineno', 0)
+        self.sites[(self.path, function if count == 1 else f'{function}#{count}', kind)] = node.lineno
 
     def _scoped(self, node: ast.AST, name: str) -> None:
         self.scope.append(name)
@@ -179,8 +179,3 @@ def scan_role_site_lines() -> dict[Site, int]:
     for file in _python_files():
         sites |= scan_source_lines(file.relative_to(REPO).as_posix(), file.read_text())
     return sites
-
-
-def scan_role_sites() -> set[Site]:
-    """Every site under the library roots, found by parsing their source."""
-    return set(scan_role_site_lines())
