@@ -5,7 +5,6 @@ Not VCR tests: the behavior is what the source reads from a store and how it ran
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 import pytest
@@ -67,9 +66,10 @@ async def _find(
     conversation_id: str | None = None,
     run_id: str | None = None,
     context_lines: int = 0,
+    limit: int = 10,
 ) -> HistoryMatches:
     return await source.search(
-        query, conversation_id=conversation_id, run_id=run_id, limit=10, context_lines=context_lines
+        query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
     )
 
 
@@ -151,6 +151,14 @@ async def test_run_id_limits_matches_and_their_context(store: ConversationStore)
     assert [match.run_id for match in matches] == ['run-2']
 
 
+async def test_limit_bounds_the_matches(store: ConversationStore) -> None:
+    await _save(store, 'chat', [*_turn('zebra one', 'ok'), *_turn('zebra two', 'ok')])
+    source = ConversationStoreHistorySource(store, conversation_scope=None)
+
+    assert len(await _find(source, 'zebra')) == 2
+    assert len(await _find(source, 'zebra', limit=1)) == 1
+
+
 async def test_compaction_summaries_are_not_searched(store: ConversationStore) -> None:
     summary = ModelRequest(parts=[CompactionPart(content='zebra summary', kind='truncation')])
     await _save(store, 'chat', [summary, *_turn('the zebra', 'ok')])
@@ -221,7 +229,5 @@ def test_max_scanned_messages_belongs_to_the_source() -> None:
         ConversationStoreHistorySource(store, conversation_scope=None, max_scanned_messages=0)
 
     source = ConversationStoreHistorySource(store, conversation_scope=None)
-    with pytest.raises(
-        UserError, match=re.escape('Set `max_scanned_messages` on `ConversationStoreHistorySource(...)` instead.')
-    ):
+    with pytest.raises(UserError, match='cannot be set with a `SearchableHistorySource`'):
         ConversationSearch(source, scope='all', max_scanned_messages=5).get_toolset()
