@@ -6,7 +6,7 @@ This module has to use numerous internal Pydantic APIs and is therefore brittle 
 from __future__ import annotations as _annotations
 
 import warnings
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from inspect import Parameter, Signature, signature
@@ -101,6 +101,8 @@ class FunctionSchema:
     """
     secret_moving_kwargs: bool = False
     """Whether the schema of the arguments `**kwargs` takes has a serializer function of its own over a secret."""
+    argument_schemas: _ArgumentSchemas | None = None
+    """The parameters' schemas, to find the `val_json_bytes` that applies to a secret's bytes."""
     warned_of_masked_secret: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether `dump_json_parameters` warned about a secret it sent masked, so it warns once per tool."""
 
@@ -164,6 +166,8 @@ class FunctionSchema:
         as the secret. So the argument is also dumped in Python mode, which keeps the secrets, and each one is
         replaced by its value. A secret whose place in the JSON-mode dump can't be found, like one inside a `Json`
         value, stays masked, and a warning says so, once per tool. Every other argument is returned as it is.
+
+        Secret bytes are written with the `val_json_bytes` of their position, which is what `revalidate` reads them with.
         """
         if not (
             self.json_parameter_serializers
@@ -193,11 +197,14 @@ class FunctionSchema:
         self, name: str, value: Any, masked: list[str], *, by_alias: bool | None, round_trip: bool
     ) -> Any:
         """Dump one argument for `dump_json_parameters`."""
+        schemas = self.argument_schemas
         if name in self.parameter_fields or name == self.single_arg_name:
+            argument_schema = schemas and schemas.parameters.get(name)
             json_serializer = self.json_parameter_serializers.get(name)
             secret_serializer = self.secret_parameter_serializers.get(name)
             moves_secrets = name in self.secret_moving_parameters
         else:
+            argument_schema = schemas and schemas.kwargs
             json_serializer, secret_serializer = self.json_kwargs_serializer, self.secret_kwargs_serializer
             moves_secrets = self.secret_moving_kwargs
         serializer = json_serializer or secret_serializer
@@ -210,7 +217,14 @@ class FunctionSchema:
             # JSON string in `dumped`, so the secrets inside one stay masked. Computed fields are left out, so a secret
             # one returns stays masked: the durable unit computes it again.
             kept = serializer.to_python(value, by_alias=by_alias, exclude_computed_fields=True, warnings=False)
-            dumped = _with_revealed_secrets(dumped, kept, name, masked, by_position=not moves_secrets)
+            bytes_modes: dict[int, _BytesMode] = {}
+            # A secret serializer is only built from the arguments' schemas.
+            assert schemas is not None and argument_schema is not None
+            # `function_schema` sets no `val_json_bytes`, so the top level is UTF-8.
+            _find_bytes_modes(value, argument_schema, 'utf8', schemas.definitions_by_ref, bytes_modes)
+            dumped = _with_revealed_secrets(
+                dumped, kept, name, masked, by_position=not moves_secrets, bytes_modes=bytes_modes
+            )
         if not round_trip and json_serializer is not None:
             plain = serializer.to_python(value, mode='json', by_alias=by_alias, warnings=False)
             dumped = _with_left_out_fields(dumped, plain)
@@ -390,6 +404,7 @@ def function_schema(
         secret_kwargs_serializer=secret_kwargs_serializer,
         secret_moving_parameters=secret_moving_parameters,
         secret_moving_kwargs=secret_moving_kwargs,
+        argument_schemas=arguments,
     )
 
 
@@ -476,7 +491,15 @@ def _with_left_out_fields(round_tripped: Any, plain: Any) -> Any:
     return round_tripped
 
 
-def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str], *, by_position: bool) -> Any:
+def _with_revealed_secrets(
+    dumped: Any,
+    kept: Any,
+    path: str,
+    masked: list[str],
+    *,
+    by_position: bool,
+    bytes_modes: dict[int, _BytesMode],
+) -> Any:
     """`dumped`, a JSON-mode dump, with each secret that `kept`, the Python-mode dump of the same value, holds revealed.
 
     A model's fields and a dict's items are paired by their keys' JSON form, as a serializer may reorder a dict. An
@@ -484,13 +507,18 @@ def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str],
     paired by position, only `by_position`: not when a serializer function of the argument's own may have reordered
     them in JSON mode. Where the two dumps differ in shape, as a `Json` value or a serializer that reads the mode makes
     them, `dumped` is kept, and the `path` to it is added to `masked` if `kept` holds a secret.
+
+    `bytes_modes` is what `_find_bytes_modes` found for the value.
     """
     if isinstance(kept, Secret | SecretStr | SecretBytes):
         # `isinstance` leaves `Secret`'s type parameter unknown.
-        return _revealed_secret(dumped, cast(Secret[Any] | SecretStr | SecretBytes, kept), path, masked)
+        secret = cast(Secret[Any] | SecretStr | SecretBytes, kept)
+        return _revealed_secret(dumped, secret, path, masked, bytes_modes.get(id(secret), 'utf8'))
     if is_str_dict(dumped) and is_str_dict(kept) and (kept_values := _paired_values(dumped, kept)) is not None:
         return {
-            key: _with_revealed_secrets(value, kept_value, f'{path}.{key}', masked, by_position=by_position)
+            key: _with_revealed_secrets(
+                value, kept_value, f'{path}.{key}', masked, by_position=by_position, bytes_modes=bytes_modes
+            )
             for (key, value), kept_value in zip(dumped.items(), kept_values)
         }
     if (
@@ -501,7 +529,9 @@ def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str],
         and len(dumped) == len(kept_items := cast(Sequence[Any], kept))
     ):
         return [
-            _with_revealed_secrets(item, kept_item, f'{path}[{index}]', masked, by_position=by_position)
+            _with_revealed_secrets(
+                item, kept_item, f'{path}[{index}]', masked, by_position=by_position, bytes_modes=bytes_modes
+            )
             for index, (item, kept_item) in enumerate(zip(dumped, kept_items))
         ]
     if _holds_secret(kept):
@@ -509,7 +539,13 @@ def _with_revealed_secrets(dumped: Any, kept: Any, path: str, masked: list[str],
     return dumped
 
 
-def _revealed_secret(dumped: Any, secret: Secret[Any] | SecretStr | SecretBytes, path: str, masked: list[str]) -> Any:
+def _revealed_secret(
+    dumped: Any,
+    secret: Secret[Any] | SecretStr | SecretBytes,
+    path: str,
+    masked: list[str],
+    bytes_mode: _BytesMode,
+) -> Any:
     """`secret`'s value where `dumped` is Pydantic's mask for it, for `_with_revealed_secrets`.
 
     A serializer that writes the secret its own way, like as a reference to it, keeps that form. A `Json` value holds
@@ -517,10 +553,102 @@ def _revealed_secret(dumped: Any, secret: Secret[Any] | SecretStr | SecretBytes,
     """
     mask = to_jsonable_python(secret)
     if dumped == mask:
-        return secret.get_secret_value()
+        value = secret.get_secret_value()
+        # UTF-8 bytes stay bytes: that's how the engine's own JSON conversion writes them.
+        if isinstance(value, bytes) and bytes_mode != 'utf8':
+            return to_jsonable_python(value, bytes_mode=bytes_mode)
+        return value
     if dumped == to_json(mask).decode():
         masked.append(path)
     return dumped
+
+
+def _find_bytes_modes(
+    value: Any,
+    schema: core_schema.CoreSchema,
+    mode: _BytesMode,
+    definitions: dict[str, core_schema.CoreSchema],
+    modes: dict[int, _BytesMode],
+) -> None:
+    """Add to `modes` the `val_json_bytes` in effect for each secret in `value`, keyed by the secret's `id`.
+
+    Not `ser_json_bytes`: the dump is only read back by `revalidate`, and the two may differ.
+    As in pydantic-core, a model, dataclass or `TypedDict` is read with its schema's own `config`, and anything else
+    with the mode around it. A dataclass or `TypedDict` that sets none has the inherited mode written into that
+    `config`; a model inherits nothing. `value` is walked as validated, so aliases and serializers don't matter. A
+    secret that isn't found, or whose places disagree, is written as UTF-8.
+    """
+    value_id = id(value)  # Before `isinstance`, which leaves `Secret`'s type parameter unknown.
+    if isinstance(value, Secret | SecretBytes):
+        # One object in places that disagree, like one a hook put in both, falls back to UTF-8.
+        if modes.setdefault(value_id, mode) != mode:
+            modes[value_id] = 'utf8'
+        return
+    if schema['type'] == 'model' or schema['type'] == 'dataclass':
+        if not isinstance(value, schema['cls']):
+            return
+        mode = schema.get('config', {}).get('val_json_bytes', 'utf8')
+    elif schema['type'] == 'typed-dict':
+        mode = schema.get('config', {}).get('val_json_bytes', 'utf8')
+    for child, child_schema in _schema_children(value, schema, definitions):
+        _find_bytes_modes(child, child_schema, mode, definitions, modes)
+
+
+def _schema_children(
+    value: Any, schema: core_schema.CoreSchema, definitions: dict[str, core_schema.CoreSchema]
+) -> Iterator[tuple[Any, core_schema.CoreSchema]]:
+    """Each part of `value` that a schema under `schema` may describe, with that schema.
+
+    Every choice of a union is tried: one that doesn't fit `value` yields nothing, or the walk stops at its class.
+    """
+    match schema:
+        case {'type': 'definition-ref', 'schema_ref': ref} if ref in definitions:
+            yield value, definitions[ref]
+        case {'type': 'model', 'root_model': True, 'schema': inner}:
+            yield value.root, inner
+        case {'type': 'model-fields' | 'dataclass-args' | 'typed-dict'}:
+            yield from _schema_fields(value, schema)
+        case {'type': 'list', 'items_schema': items} if issubclass(type(value), list):
+            # `issubclass`, as `isinstance` would leave the item type unknown.
+            yield from ((item, items) for item in value)
+        case {'type': 'tuple', 'items_schema': items} if issubclass(type(value), tuple):
+            variadic = schema.get('variadic_item_index')
+            for index, item in enumerate(value):
+                position = index if variadic is None else min(index, variadic)
+                if position < len(items):
+                    yield item, items[position]
+        case {'type': 'named-tuple', 'fields': fields} if issubclass(type(value), tuple):
+            yield from zip(value, (f['schema'] for f in fields))
+        case {'type': 'dict', 'values_schema': values} if issubclass(type(value), dict):
+            yield from ((item, values) for item in value.values())
+        case {'type': 'union', 'choices': choices}:
+            yield from ((value, choice[0] if isinstance(choice, tuple) else choice) for choice in choices)
+        case {'type': 'tagged-union', 'choices': choices}:
+            yield from ((value, choice) for choice in choices.values())
+        case {'schema': inner}:
+            # A wrapper, like a model, `nullable`, `default` or a validator function.
+            yield value, inner
+        case _:
+            pass
+
+
+def _schema_fields(
+    value: Any, schema: core_schema.ModelFieldsSchema | core_schema.DataclassArgsSchema | core_schema.TypedDictSchema
+) -> Iterator[tuple[Any, core_schema.CoreSchema]]:
+    """`_schema_children` for the fields of a model, dataclass or `TypedDict`, and its extra items."""
+    if schema['type'] == 'dataclass-args':
+        # An `InitVar` isn't stored on the instance.
+        yield from ((getattr(value, f['name']), f['schema']) for f in schema['fields'] if not f.get('init_only'))
+        return
+    if schema['type'] == 'model-fields':
+        fields, extra = value.__dict__, value.__pydantic_extra__
+    elif is_str_dict(value):
+        fields = extra = value
+    else:
+        return
+    yield from ((fields[name], f['schema']) for name, f in schema['fields'].items() if name in fields)
+    if extra and (extras_schema := schema.get('extras_schema')) is not None:
+        yield from ((item, extras_schema) for name, item in extra.items() if name not in schema['fields'])
 
 
 def _holds_secret(kept: Any) -> bool:
@@ -557,6 +685,8 @@ _SECRET_SERIALIZERS: tuple[Any, ...] = tuple(
     if (serializer := getattr(pydantic_types, name, None)) is not None
 )
 
+_BytesMode = Literal['utf8', 'base64', 'hex']
+
 _NON_SCHEMA_KEYS = frozenset({'metadata', 'serialization', 'default'})
 """Core schema keys whose values aren't validation schemas, so a `{'type': 'json'}` dict there isn't a `Json` value."""
 
@@ -574,7 +704,7 @@ class _ArgumentSchemas:
     parameters: dict[str, core_schema.CoreSchema]
     kwargs: core_schema.CoreSchema | None
     definitions: list[core_schema.CoreSchema]
-    definitions_by_ref: dict[str, Any]
+    definitions_by_ref: dict[str, core_schema.CoreSchema]
 
     @classmethod
     def of(cls, schema: core_schema.CoreSchema, single_arg_name: str | None) -> _ArgumentSchemas:
@@ -584,7 +714,9 @@ class _ArgumentSchemas:
             definitions = schema['definitions']
             arguments_schema = schema['schema']
         parameters, kwargs = _argument_schemas(arguments_schema, single_arg_name)
-        definitions_by_ref = {definition['ref']: definition for definition in definitions if 'ref' in definition}
+        definitions_by_ref: dict[str, core_schema.CoreSchema] = {
+            definition['ref']: definition for definition in definitions if 'ref' in definition
+        }
         return cls(parameters, kwargs, definitions, definitions_by_ref)
 
     def contains(self, schema: Any, matches: Callable[[dict[str, Any]], bool]) -> bool:
