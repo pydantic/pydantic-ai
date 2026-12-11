@@ -136,7 +136,7 @@ from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.spend_limits import Budget
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
-from pydantic_ai_harness.system_reminders import Reminder
+from pydantic_ai_harness.system_reminders import LLMReminder, Reminder
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
 from ..append_only import CLOCK, Fixture, discover_capabilities
@@ -582,8 +582,8 @@ CASES: dict[str, CapabilityCase] = {
                 ('search_memory', {'query': 'tabs'}),
                 ('delete_memory', {'file': 'missing.md'}),
             ),
-            # Seeded, as an empty store's snapshot is skipped and the stream would never be sent.
-            lambda _: Memory(store=InMemoryMemoryStore({'MEMORY.md': 'The user prefers tabs.'})),
+            # Seeded under the agent's scope, as an empty store's snapshot is skipped and the stream would never be sent.
+            lambda _: Memory(store=InMemoryMemoryStore({'main/MEMORY.md': 'The user prefers tabs.'})),
             durable_steps=DurableSteps(
                 dbos=(
                     'capability__memory.load_snapshot',
@@ -665,7 +665,13 @@ CASES: dict[str, CapabilityCase] = {
             Stream('tool_definitions', 'operator', 'operator', None),
             Stream('tool_returns', 'tool-result', 'none', None),
             # The plan the model wrote, put back in front of it.
-            Stream('capability_parts', 'model', 'none', None),
+            Stream(
+                'capability_parts',
+                'model',
+                'none',
+                None,
+                unsent='the plan tools return the plan, so the reminder is only sent once compaction or an outside write hides it',
+            ),
         ),
     ),
     'SpendLimits': CapabilityCase(
@@ -780,7 +786,13 @@ CASES: dict[str, CapabilityCase] = {
             ),
             _check_system_reminders,
         ),
-        build=lambda _: SystemReminders(dynamic_reminders=[_time_reminder]),
+        # An `LLMReminder` fires every `interval` requests, and its nested run goes to a model of its own.
+        build=lambda _: SystemReminders(
+            dynamic_reminders=[
+                _time_reminder,
+                LLMReminder(model=TestModel(custom_output_text='Stay on task.'), interval=1),
+            ]
+        ),
         streams=(
             Stream('capability_parts', 'operator', 'operator', None),
             # An `LLMReminder`'s text, which a model wrote.

@@ -870,6 +870,11 @@ def _stream_breaks(
                 f'it sends `{author}` text in `{channel}` with {authority!r} authority, '
                 f'above the declared {declared_authority!r}'
             )
+    for stream in declared:
+        if stream.unsent is None and not any(
+            (channel, author) == (stream.channel, stream.author) for channel, author, _ in sent.streams
+        ):
+            breaks.append(f'it declares `{stream.author}` text in `{stream.channel}`, but its run never sends it')
     for part_type, authority in sorted(sent.unclaimed):
         breaks.append(f'it sends a `{part_type}` with {authority!r} authority, which no channel covers')
     return breaks
@@ -891,8 +896,9 @@ async def _run_for_streams(
         workspace = [] if _supplies_workspace(capabilities) else [LocalWorkspace[None](directory)]
         model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]))
         result = await Agent(model, deps_type=type(None), capabilities=[*capabilities, *workspace]).run(RUN_PROMPT)
-    # A nested run's requests, such as a sub-agent's, go to other models.
-    return [r for r in recorder.requests if r.model is recorder.requests[0].model], result.all_messages()
+    # A nested run's requests, such as a sub-agent's or an `LLMReminder`'s, go to other models and finish before the
+    # request that follows them, so the last request is the run's own.
+    return [r for r in recorder.requests if r.model is recorder.requests[-1].model], result.all_messages()
 
 
 @pytest.mark.parametrize('name', _cases(SENDS_ONLY_ITS_STREAMS))
@@ -994,7 +1000,8 @@ async def test_a_stream_that_is_undeclared_or_above_its_authority_breaks_c7(
         'it sends `operator` text in `capability_parts`, which it does not declare'
     ]
     assert await breaks(ModelSource('judge'), operator) == [
-        'it sends `model` text in `capability_parts`, which it does not declare'
+        'it sends `model` text in `capability_parts`, which it does not declare',
+        'it declares `operator` text in `capability_parts`, but its run never sends it',
     ]
     assert await breaks(OperatorSource(), Stream('capability_parts', 'operator', 'none', None)) == [
         "it sends `operator` text in `capability_parts` with 'operator' authority, above the declared 'none'"
@@ -1005,6 +1012,12 @@ async def test_a_stream_that_is_undeclared_or_above_its_authority_breaks_c7(
     assert await breaks(OperatorSource(), as_user_text=True) == [
         "it sends a `UserPromptPart` with 'user' authority, which no channel covers"
     ]
+    # A declared stream the run never sends breaks it too, unless the case says why a plain run can't send it.
+    model = Stream('capability_parts', 'model', 'none', None)
+    assert await breaks(OperatorSource(), operator, model) == [
+        'it declares `model` text in `capability_parts`, but its run never sends it'
+    ]
+    assert await breaks(OperatorSource(), operator, replace(model, unsent='a plain run never reaches it')) == []
     assert await breaks(OperatorSource(), Stream('capability_parts', 'operator', 'operator', 'nudge')) == []
     assert await breaks(OperatorSource(), Stream('capability_parts', 'operator', 'operator', 'missing')) == [
         'its `capability_parts` stream declares `missing`, which `__init__` does not take'

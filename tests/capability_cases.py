@@ -235,7 +235,7 @@ instructions and tool definitions, a tool for a tool return."""
 class Stream:
     """One kind of text a capability writes to the model, and the authority it carries by default.
 
-    Every field is required, so an incomplete declaration is a type error rather than a gap C7 finds.
+    Every field but `unsent` is required, so an incomplete declaration is a type error rather than a gap C7 finds.
     """
 
     channel: Channel
@@ -244,6 +244,8 @@ class Stream:
     """The most authority the stream reaches the model with when nothing is configured, which C7 checks."""
     override: str | None
     """The `__init__` argument that sets `authority`, such as `'feedback_authority'`, or `None` while it has none."""
+    unsent: str | None = None
+    """Why a plain run of the case's calls can't send the stream, which C7 then doesn't require it to."""
 
 
 @dataclass(frozen=True)
