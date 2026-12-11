@@ -26,6 +26,7 @@ from anyio import (
     create_memory_object_stream,
     create_task_group,
     get_cancelled_exc_class,
+    move_on_after,
     to_thread,
 )
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
@@ -1191,7 +1192,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Name the input this drops, end this session's plugins, and leave the process's live sessions."""
         for task in self._background_tasks:
             task.cancel()
-        with CancelScope(shield=True):
+        # Bounded: an action that swallows its cancellation must not keep Pax from exiting.
+        with move_on_after(5, shield=True):
             await asyncio.gather(*self._background_tasks, return_exceptions=True)
         dropped = [
             *((text, ' (steering)') for text in self.session.unread_steering),

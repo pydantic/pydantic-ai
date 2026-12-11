@@ -3526,7 +3526,8 @@ the Markdown source is not reported. The selection is copied to the clipboard ei
 
 Return `KeyBinding`s from `get_key_bindings()` to run an action from a key at the prompt. The key
 is one `/input` offers, or `ctrl-x` followed by a letter or digit, and the user can change it in
-`/input`. A key that a Pax shortcut or an `/input` action uses keeps that meaning, and of two
+`/input`. A key that a Pax shortcut or an `/input` action uses keeps that meaning, so a plugin
+action on it does not run until one of the two is moved. Of two
 plugins asking for one key, the later loaded gets it.
 
 ```python

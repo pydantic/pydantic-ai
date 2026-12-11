@@ -119,8 +119,8 @@ async def test_input_saves_a_typed_key(tmp_path: Path) -> None:
     await choose(ScriptedDialogs([Type(text='Ctrl-X B')]))
     assert shell.context.settings.plugin_bindings == {'keys.select': 'ctrl-x b'}
     await choose(ScriptedDialogs([Type(text='alt-s')]))
-    rebound = await menu.actions['steer'](ScriptedDialogs([Pick(value='alt-s')]))
-    assert rebound == ("A plugin's action already uses alt-s.",)
+    await menu.actions['steer'](ScriptedDialogs([Pick(value='alt-s')]))
+    assert 'alt-s' not in shell.plugin_chords(), 'the /input action keeps the key'
     await shell.loader.close('exit')
 
 
@@ -176,3 +176,19 @@ async def test_closing_the_session_cancels_a_running_action(tmp_path: Path) -> N
             scope.cancel()
             await shell.close('exit')
     assert Waits.stopped.is_set()
+    assert shell.process.live.listing() == []
+
+
+async def test_a_plugin_single_key_leaves_a_built_in_chord_alone() -> None:
+    ran: list[str] = []
+
+    def action(name: str) -> str:
+        ran.append(name)
+        return ''
+
+    async with editor() as (live, _, _):
+        live.chords['ctrl-x ctrl-s'] = lambda: action('built-in')
+        live.plugin_chords = lambda: {'ctrl-s': lambda: action('plugin')}
+        for key in ('ctrl-x', 'ctrl-s', 'ctrl-s'):
+            live.feed(key)
+        assert ran == ['built-in', 'plugin']
