@@ -57,7 +57,7 @@ from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.compaction import ResetCompaction, SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.compaction._summarizing_compaction import SUMMARY_PREFIX
-from pydantic_ai_harness.compaction._summary import summary_request
+from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, summary_request
 from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
     ConversationSearchToolset,
@@ -412,6 +412,39 @@ class TestSnapshotHistorySource:
         history = await SnapshotHistorySource(store).run_history(run_id='r1')
         assert history == [prompt, app]
         assert 'PELICAN' in await _search(SnapshotHistorySource(store), 'PELICAN')
+
+    @pytest.mark.parametrize(
+        'message',
+        [
+            pytest.param(
+                ModelRequest(
+                    parts=[CompactionPart(content='', metadata={SUMMARY_METADATA_KEY: True}), UserPromptPart('on')]
+                ),
+                id='empty',
+            ),
+            pytest.param(
+                ModelRequest(
+                    parts=[CompactionPart(content='S', metadata={SUMMARY_METADATA_KEY: 'yes'}), UserPromptPart('on')]
+                ),
+                id='wrong-marker',
+            ),
+            pytest.param(
+                ModelResponse(
+                    parts=[
+                        CompactionPart(content='S', provider_name='anthropic', metadata={SUMMARY_METADATA_KEY: True})
+                    ]
+                ),
+                id='provider',
+            ),
+        ],
+    )
+    async def test_a_part_marked_like_a_summary_but_not_one_stays(self, message: ModelMessage) -> None:
+        """A part carrying the summary marker that is not a whole `SummarizingCompaction` summary is the application's."""
+        store = InMemoryStepStore()
+        prompt = _user('go on')
+        await _seed_run(store, 'r1', [prompt, message])
+
+        assert await SnapshotHistorySource(store).run_history(run_id='r1') == [prompt, message]
 
     async def test_an_app_authored_truncation_note_stays_out(self) -> None:
         """Any strategy's note of what it left out is an artifact, an application's included; the turn beside it stays."""
