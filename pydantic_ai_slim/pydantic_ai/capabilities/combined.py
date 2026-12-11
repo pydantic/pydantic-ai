@@ -1705,9 +1705,9 @@ async def _after_model_request_held(
 
 
 def _what_it_says(error: BaseException, *, copy: bool = False) -> object:
-    """What an error tells the model: a skip's response parts or a retry's feedback, or `None`."""
+    """What an error tells the model: a skip's response, provider fields included, or a retry's feedback, or `None`."""
     if isinstance(error, SkipModelRequest):
-        return copy_said(error.response.parts) if copy else error.response.parts
+        return copy_said(error.response) if copy else error.response
     if isinstance(error, ModelRetry):
         return error.message
     return None
