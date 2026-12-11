@@ -26,6 +26,7 @@ from pydantic import SerializerFunctionWrapHandler, TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import AgentRunResult, AgentStreamEvent, CapabilityEvent, RunContext, capture_run_messages
+from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, on_event
 from pydantic_ai.exceptions import ModelRetry, RunCancelled, UserError
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
@@ -34,7 +35,6 @@ from pydantic_ai.messages import (
     FinalResultEvent,
     ModelMessage,
     ModelMessagesTypeAdapter,
-    ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
     TextPart,
@@ -43,7 +43,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness._report_delivery import EnqueuePriority
+from pydantic_ai_harness._report_delivery import enqueue_while_open, unregister_from_stack
 from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, make_task_output, make_task_question
 from pydantic_ai_harness.step_persistence import StepPersistence, StepStore
 from pydantic_ai_harness.step_persistence.conversations import process_running
@@ -312,14 +312,6 @@ _KeyT = TypeVar('_KeyT')
 _ItemT = TypeVar('_ItemT')
 
 
-def _unregister(stacks: dict[_KeyT, list[_ItemT]], key: _KeyT, item: _ItemT) -> None:
-    """Remove `item`, by identity, from the stack under `key`, and the stack once it is empty."""
-    stack = stacks[key]
-    del stack[max(index for index, registered in enumerate(stack) if registered is item)]
-    if not stack:
-        del stacks[key]
-
-
 _ADAPTER = TypeAdapter(DelegationTask)
 _SAFE_ID = re.compile(r'[0-9a-f]{32}\Z')
 
@@ -538,9 +530,9 @@ class DelegationTasks:
         self._receivers: dict[
             tuple[str, str | None], list[Callable[[TaskOutputPart | TaskQuestionPart], str | None]]
         ] = {}
-        self._queued: dict[str, tuple[str, int]] = {}
         self._steering: dict[str, list[Callable[[str], str | None]]] = {}
         self._unsteered: dict[str, list[str]] = {}
+        self._queued: dict[str, tuple[str, int]] = {}
         self._save_locks: dict[str, anyio.Lock] = {}
         self._index_lock = anyio.Lock()
         self._holding: set[str] = set()
@@ -1334,9 +1326,9 @@ class DelegationTasks:
         try:
             yield
         finally:
-            _unregister(self._receivers, key, receive)
+            unregister_from_stack(self._receivers, key, receive)
             if steer is not None and parent_id is not None:
-                _unregister(self._steering, parent_id, steer)
+                unregister_from_stack(self._steering, parent_id, steer)
             self._queued = {
                 enqueue_id: identity for enqueue_id, identity in self._queued.items() if enqueue_id not in queued
             }
@@ -1406,7 +1398,7 @@ class DelegationTasks:
         try:
             yield
         finally:
-            _unregister(self._emitters, key, emit)
+            unregister_from_stack(self._emitters, key, emit)
 
     def delegation_of(self, run_id: str | None) -> DelegationTask | None:
         """The child that the run `run_id` runs, or `None` for a run that isn't one of this owner's delegations.
@@ -1543,23 +1535,8 @@ def run_owned(owner: DelegationTasks) -> bool:
     return entry is not None and entry[1] is owner
 
 
-def enqueue_while_open(ctx: RunContext[object], part: ModelRequestPart, *, priority: EnqueuePriority) -> str | None:
-    """Queue `part` on the run of `ctx`, or return `None` once that run takes no more messages.
-
-    A run closes its queue when it reads its last queued messages, but its capabilities still receive until it
-    returns. What it no longer takes stays with the owner, which queues it on the conversation's next run.
-    """
-    try:
-        return ctx.enqueue(part, priority=priority)
-    except UserError:
-        # The only `UserError` a running agent's `enqueue` raises for a part: the run has ended.
-        return None
-
-
 class DelegationReports(AbstractCapability[object]):
     """Use core's queued-message seam for automated reports."""
-
-    id: str | None = 'delegation_reports'
 
     def __init__(
         self,
@@ -1567,12 +1544,13 @@ class DelegationReports(AbstractCapability[object]):
         *,
         conversation_id: str,
         task_id: str | None = None,
-        priority: EnqueuePriority = 'when_idle',
+        priority: PendingMessagePriority = 'when_idle',
     ) -> None:
         self.priority: Literal['asap', 'when_idle'] = priority
         self.owner = owner
         self.conversation_id = conversation_id
         self.task_id = task_id
+        self.id = 'delegation_reports'
 
     async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         with self.owner.receiving(

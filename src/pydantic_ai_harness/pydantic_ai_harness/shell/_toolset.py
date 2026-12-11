@@ -275,13 +275,9 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         if ctx.workspace.platform == 'windows':
             # `run_command` and `persist_cwd` wrap a command in `sh` (`cd ... || exit`, the saved-directory script).
             tools.pop('run_command', None)
-        if (
-            ctx.workspace.platform == 'windows'
-            and (shell := tools.get(PERSISTENT_TOOL_NAME)) is not None
-            and shell.tool_def.description is not None
-        ):
-            description = shell.tool_def.description.replace(_POSIX_JOB_HINT, _WINDOWS_JOB_HINT)
-            tools[PERSISTENT_TOOL_NAME] = replace(shell, tool_def=replace(shell.tool_def, description=description))
+            if (shell := tools.get(PERSISTENT_TOOL_NAME)) is not None and shell.tool_def.description is not None:
+                description = shell.tool_def.description.replace(_POSIX_JOB_HINT, _WINDOWS_JOB_HINT)
+                tools[PERSISTENT_TOOL_NAME] = replace(shell, tool_def=replace(shell.tool_def, description=description))
         return tools
 
     async def call_tool(
@@ -638,20 +634,20 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             log_limit=self._max_log_bytes,
             job_id=_job_id(ctx),
         )
-        job_name = ctx.workspace.paths.basename(job.directory)
-        track_job(ctx, job_name, command)
+        command_id = ctx.workspace.paths.basename(job.directory)
+        track_job(ctx, command_id, command)
         await _emit_best_effort(
             ctx,
             CommandBackgroundedEvent(
                 tool_call_id=ctx.tool_call_id,
-                job_id=job_name,
+                job_id=command_id,
                 command=command,
                 pid=job.pid,
                 launch_tool='start_command',
                 output_path=job.output_path,
                 status_path=job.status_path,
                 job=make_background_shell_job(
-                    job_id=job_name,
+                    job_id=command_id,
                     command=command,
                     pid=job.pid,
                     launch_tool='start_command',
@@ -664,7 +660,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                 ),
             ),
         )
-        return f'Started background command: {command!r}\nID: {job_name}'
+        return f'Started background command: {command!r}\nID: {command_id}'
 
     async def _read_bg_output(self, job: Job) -> tuple[str, str]:
         """The retained tail of a background command's stdout and stderr logs."""

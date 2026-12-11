@@ -703,11 +703,8 @@ _YOU_KEY = {'YDC_API_KEY': 'test-key'}
 
 
 def _check_shell_job_reports(merged: object) -> None:
-    assert getattr(merged, 'conversation_id') == 'c2'
-
-
-def _check_delegation_reports(merged: DelegationReports) -> None:
-    assert (merged.conversation_id, merged.owner.directory) == ('c2', Path('b'))
+    watcher = getattr(merged, 'watcher')
+    assert (getattr(merged, 'conversation_id'), watcher.poll_max) == ('c2', 9.0)
 
 
 CASES: dict[str, CapabilityCase] = {
@@ -1230,14 +1227,7 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ClampOversizedMessages(max_part_chars=100_000),
     ),
     'DelegationReports': CapabilityCase(
-        Combines(
-            'two for one conversation are one delivery surface stated twice; the last owner and conversation win',
-            lambda: (
-                DelegationReports(DelegationTasks(directory=Path('a')), conversation_id='c1'),
-                DelegationReports(DelegationTasks(directory=Path('b')), conversation_id='c2'),
-            ),
-            _check_delegation_reports,
-        ),
+        Anonymous('one per task owner and conversation; each delivers only its own reports'),
         build=lambda tmp_path: DelegationReports(
             owner=DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'
         ),
@@ -1246,12 +1236,12 @@ CASES: dict[str, CapabilityCase] = {
         Combines(
             'two for one conversation are one delivery surface stated twice; the last watcher and conversation win',
             make=lambda: (
-                ShellJobWatcher(conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: True).reports(
-                    conversation_id='c1'
-                ),
-                ShellJobWatcher(conversation_id=lambda: 'c2', can_wake=lambda: True, wake=lambda: True).reports(
-                    conversation_id='c2'
-                ),
+                ShellJobWatcher(
+                    conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: True, poll_max=5.0
+                ).reports(conversation_id='c1'),
+                ShellJobWatcher(
+                    conversation_id=lambda: 'c2', can_wake=lambda: True, wake=lambda: True, poll_max=9.0
+                ).reports(conversation_id='c2'),
             ),
             check=_check_shell_job_reports,
         ),

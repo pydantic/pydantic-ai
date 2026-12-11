@@ -11,6 +11,7 @@ import anyio
 from anyio import CancelScope, create_task_group
 from anyio.abc import TaskGroup
 
+from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentNode,
@@ -29,7 +30,7 @@ from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolRequests, RunContext
 from pydantic_ai.workspaces import WorkspaceError
-from pydantic_ai_harness._report_delivery import DeliveryTracker, EnqueuePriority, enqueue_while_open
+from pydantic_ai_harness._report_delivery import DeliveryTracker, enqueue_while_open
 from pydantic_ai_harness.shell._capability import Shell
 from pydantic_ai_harness.shell._events import (
     BackgroundShellJob,
@@ -47,7 +48,7 @@ _AUTOMATIC_NOTIFICATION_HINT = (
     'You are notified automatically when a background shell job finishes; do not poll in a loop waiting for it.'
 )
 
-_DeliverCompletion = Callable[['_CompletedJob', EnqueuePriority], str | None]
+_DeliverCompletion = Callable[['_CompletedJob', PendingMessagePriority], str | None]
 
 
 @dataclass(kw_only=True)
@@ -288,7 +289,7 @@ class ShellJobWatcher:
         conversation_id: str,
         receiver: _RunReceiver,
         *,
-        priority: EnqueuePriority,
+        priority: PendingMessagePriority,
     ) -> bool:
         queued = self._pending.pop(conversation_id, [])
         for index, completion in enumerate(queued):
@@ -370,7 +371,7 @@ class ShellJobWatcher:
         completion: _CompletedJob,
         receiver: _RunReceiver,
         *,
-        priority: EnqueuePriority,
+        priority: PendingMessagePriority,
     ) -> bool:
         enqueue_id = receiver.deliver(completion, priority)
         if enqueue_id is not None:
@@ -455,7 +456,7 @@ class _ShellJobReports(AbstractCapability[object]):
         return _instructions
 
     async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
-        def deliver(completion: _CompletedJob, priority: EnqueuePriority) -> str | None:
+        def deliver(completion: _CompletedJob, priority: PendingMessagePriority) -> str | None:
             return enqueue_while_open(ctx, _completion_part(completion), priority=priority)
 
         with self.watcher._receiving(  # pyright: ignore[reportPrivateUsage]

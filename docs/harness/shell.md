@@ -345,6 +345,47 @@ A host (such as a CLI or session runner) can attach `ShellJobWatcher` from `pyda
 | `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) telling the model a job exited so it reads output through its normal tools (`check_command` or reading the log), keeping all `after_tool_execute` hooks and guardrails in the path. |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming which tool launched the job. |
 
+`wake()` should start a run for the conversation it is given and return whether one was started; `can_wake()` reports whether the host may start one now. A notice queued while a run is active is delivered into that run; one queued while the host is idle wakes it, and the woken run receives the notice as `'asap'`.
+
+```python
+import anyio
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+
+from pydantic_ai_harness.shell import Shell, ShellJobWatcher
+
+conversation_id = 'task-1'
+woken = anyio.Event()
+
+
+def wake() -> bool:
+    woken.set()
+    return True
+
+
+watcher = ShellJobWatcher(
+    conversation_id=lambda: conversation_id,
+    can_wake=lambda: True,
+    wake=wake,
+)
+agent = Agent(
+    'openai:gpt-5.4-mini',
+    capabilities=[LocalWorkspace('.'), Shell(), watcher.reports(conversation_id=conversation_id)],
+)
+
+
+async def main() -> None:
+    async with watcher.opened():
+        await agent.run('Start the tests in the background.', conversation_id=conversation_id)
+        await woken.wait()  # the watcher woke us when the job finished
+        await agent.run('Check on the tests.', conversation_id=conversation_id)
+
+
+anyio.run(main)
+```
+
+
 ## Persistent commands
 
 Name `shell` in `tools` to register the persistent tool instead of the four

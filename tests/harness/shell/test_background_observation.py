@@ -18,11 +18,12 @@ import pytest
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
-from pydantic_ai.capabilities import AbstractCapability, on_event
+from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, on_event
 from pydantic_ai.messages import CapabilityEvent
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionDef, FunctionModel
 from pydantic_ai.output import PendingModelResponse
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, RunContext
 from pydantic_ai.workspaces import (
@@ -218,10 +219,17 @@ async def _wait_finished(job: BackgroundShellJob) -> int | None:
 
 
 async def _wait_alive(job: BackgroundShellJob) -> None:
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        # real-wait: the detached supervisor becomes visible to `kill -0` once the OS schedules it
-        while not await job.is_alive():
-            await anyio.sleep(0.02)
+    # The launcher waits for the wrapper's `status.json` before returning its pid, so the supervisor
+    # already exists; this only absorbs scheduling lag before `kill -0` can see it.
+    try:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # real-wait: the detached supervisor becomes visible to `kill -0` once the OS schedules it
+            while not await job.is_alive():
+                await anyio.sleep(0.02)
+    except TimeoutError:
+        proc = Path(f'/proc/{job.pid}/stat')
+        state = proc.read_text(encoding='utf-8').split(') ')[1][0] if proc.exists() else 'no /proc entry'
+        raise AssertionError(f'job pid {job.pid} never became kill-0 visible (state: {state})') from None
 
 
 class TestShellBackgroundEvents:
@@ -1036,38 +1044,32 @@ class TestShellJobWatcherAndReports:
             assert delays[:3] == [0.01, 0.02, 0.04]
             watcher.on_job_collected('f' * 32, conversation_id='conv-a')
 
-            # Enqueue into an active run whose queue is already closed re-pends and wakes.
-            def deliver_closed(completion: object, priority: Literal['asap', 'when_idle']) -> str | None:
-                return None
+            # A job that finishes during a run whose queue is already closed re-pends and wakes.
+            def respond_ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                return ModelResponse(parts=[TextPart('ok')])
 
             wakes_before = wakes
-            with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
-                conversation_id='conv-a',
-                deliver=deliver_closed,
-                dequeue=lambda eid: False,
-            ):
-                gate.set()
-                while not watcher.waiting('conv-a'):
-                    await anyio.lowlevel.checkpoint()
-                watcher._drain_when_idle('conv-a')  # pyright: ignore[reportPrivateUsage]
-            assert wakes == wakes_before + 1
+            closed_gate = anyio.Event()
 
-            # `_drain_when_idle` with no receiver is a no-op.
-            watcher._drain_when_idle('conv-a')  # pyright: ignore[reportPrivateUsage]
+            async def closed_status() -> tuple[bool, int | None]:
+                await closed_gate.wait()
+                return False, 0
 
-            # Draining pending items when the queue is closed preserves all items without looping.
-            watcher.on_job_started(_fake_job(job_id='a' * 32, conversation_id='conv-a', status=status_done))
-            for _ in range(5):
+            class _CloseQueue(AbstractCapability[object]):
+                async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+                    result = await handler()
+                    closed_gate.set()
+                    return result
+
+            closed_agent = Agent(
+                _streamed(respond_ok),
+                capabilities=[_CloseQueue(), watcher.reports(conversation_id='conv-a')],
+            )
+            watcher.on_job_started(_fake_job(job_id='a' * 32, conversation_id='conv-a', status=closed_status))
+            await closed_agent.run('hi', conversation_id='conv-a')
+            while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
-            wakes_before_closed_drain = wakes
-            with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
-                conversation_id='conv-a',
-                deliver=deliver_closed,
-                dequeue=lambda eid: False,
-            ):
-                pass
-            assert wakes == wakes_before_closed_drain
-            assert watcher.waiting('conv-a')
+            assert wakes == wakes_before + 1
 
             # `on_job_collected` for an unrelated job leaves other pending notices intact, then drops matching ones.
             watcher.on_job_collected('missing', conversation_id='conv-a')
@@ -1076,7 +1078,6 @@ class TestShellJobWatcherAndReports:
             watcher.on_job_collected('a' * 32, conversation_id='conv-a')
             assert not watcher.waiting('conv-a')
             watcher.on_job_collected('missing', conversation_id='conv-a')
-            watcher._acknowledge('unrelated-enqueue-id')  # pyright: ignore[reportPrivateUsage]
             watcher.clear()
 
     async def test_wake_if_waiting_closed_queue_and_empty_event_handle(self) -> None:
@@ -1170,57 +1171,51 @@ class TestShellJobWatcherAndReports:
             async with watcher.opened():
                 raise RuntimeError('plain body error')
 
+        def respond_ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('ok')])
+
+        def respond_boom(messages: list[ModelMessage], info: AgentInfo) -> object:
+            raise RuntimeError('boom')
+
         async with watcher.opened():
-            # In-flight drop via `on_job_collected` calls `dequeue`, and unacknowledged normal exit re-pends and wakes.
+            # A notice delivered into a run whose model then fails is consumed with that run
+            # (core acknowledges it on enqueue); a later notice still delivers normally.
             watcher.on_job_started(_fake_job(job_id='f' * 32, conversation_id='conv-a', status=status_done))
+            while not watcher.waiting('conv-a'):
+                await anyio.lowlevel.checkpoint()
+            failing_agent = Agent(
+                _streamed(respond_boom),  # type: ignore[arg-type]
+                capabilities=[watcher.reports(conversation_id='conv-a')],
+            )
+            with pytest.raises(RuntimeError, match='boom'):
+                await failing_agent.run('hi', conversation_id='conv-a')
+            assert not watcher.waiting('conv-a')
             watcher.on_job_started(_fake_job(job_id='0' * 32, conversation_id='conv-a', status=status_done))
             while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
-            for _ in range(5):
+            ok_agent = Agent(_streamed(respond_ok), capabilities=[watcher.reports(conversation_id='conv-a')])
+            result = await ok_agent.run('hi', conversation_id='conv-a')
+            assert _job_notices(result.all_messages())
+            assert not watcher.waiting('conv-a')
+
+            # A notice for a job collected while the run that would deliver it is active never appears.
+            watcher.on_job_started(_fake_job(job_id='1' * 32, conversation_id='conv-a', status=status_done))
+            while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
-            wakes_before = wakes
-            dequeued: list[str] = []
-            seq = 0
 
-            def deliver_ok(completion: object, priority: Literal['asap', 'when_idle']) -> str:
-                nonlocal seq
-                seq += 1
-                return f'eq-{seq}'
+            class _CollectOnRun(AbstractCapability[object]):
+                async def before_run(self, ctx: RunContext[object]) -> None:
+                    watcher.on_job_collected('1' * 32, conversation_id='conv-a')
 
-            with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
-                conversation_id='conv-a',
-                deliver=deliver_ok,
-                dequeue=lambda eid: dequeued.append(eid) is None,
-            ):
-                watcher.on_job_collected('f' * 32, conversation_id='conv-a')
-            assert dequeued == ['eq-1']
-            assert watcher.waiting('conv-a')
-            assert wakes == wakes_before + 1
+            collect_agent = Agent(
+                _streamed(respond_ok),
+                capabilities=[_CollectOnRun(), watcher.reports(conversation_id='conv-a')],
+            )
+            result = await collect_agent.run('hi', conversation_id='conv-a')
+            assert not _job_notices(result.all_messages())
+            assert not watcher.waiting('conv-a')
 
-            # Failure or cancellation during `_receiving` re-pends without waking.
-            wakes_before_fail = wakes
-            with pytest.raises(RuntimeError, match='boom'):
-                with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
-                    conversation_id='conv-a',
-                    deliver=deliver_ok,
-                    dequeue=lambda eid: True,
-                ):
-                    raise RuntimeError('boom')
-            assert watcher.waiting('conv-a')
-            assert wakes == wakes_before_fail
-
-            with anyio.CancelScope() as scope:
-                with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
-                    conversation_id='conv-a',
-                    deliver=deliver_ok,
-                    dequeue=lambda eid: True,
-                ):
-                    scope.cancel()
-                    await anyio.lowlevel.checkpoint()
-            assert watcher.waiting('conv-a')
-            assert wakes == wakes_before_fail
-
-            # `clear(conversation_id=...)` ignores unrelated conversations, then cancels matching watches and in-flight notices.
+            # `clear(conversation_id=...)` ignores unrelated conversations, then cancels matching watches and notices.
             gate = anyio.Event()
 
             async def blocked_status() -> tuple[bool, int | None]:
@@ -1228,24 +1223,12 @@ class TestShellJobWatcherAndReports:
                 return False, 0  # pragma: no cover
 
             watcher.on_job_started(_fake_job(job_id='5' * 32, conversation_id='conv-a', status=blocked_status))
-            await anyio.lowlevel.checkpoint()
+            watcher.on_job_started(_fake_job(job_id='2' * 32, conversation_id='conv-a', status=status_done))
+            while not watcher.waiting('conv-a'):
+                await anyio.lowlevel.checkpoint()
             watcher.clear(conversation_id='conv-other')
             assert watcher.waiting('conv-a')
-
-            cleared_dequeued: list[str] = []
-            with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
-                conversation_id='conv-a',
-                deliver=deliver_ok,
-                dequeue=lambda eid: cleared_dequeued.append(eid) is None,
-            ):
-                with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
-                    conversation_id='conv-a',
-                    deliver=deliver_ok,
-                    dequeue=lambda eid: True,
-                ):
-                    pass
-                watcher.clear(conversation_id='conv-a')
-            assert cleared_dequeued
+            watcher.clear(conversation_id='conv-a')
             assert not watcher.waiting('conv-a')
             gate.set()
             for _ in range(5):
@@ -1279,18 +1262,11 @@ class TestShellJobWatcherAndReports:
             watcher.on_job_collected('b' * 32, conversation_id='conv-a')
             assert not watcher.waiting('conv-a')
 
-            # Pending and in-flight `shell` jobs drop their notices on collection too.
+            # A pending notice drops when its job is collected.
             watcher.on_job_started(_fake_job(job_id='d' * 32, conversation_id='conv-a', status=status_done))
             while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
-            in_flight_dequeued: list[str] = []
-            with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
-                conversation_id='conv-a',
-                deliver=lambda completion, priority: 'eq-in-flight',
-                dequeue=lambda eid: in_flight_dequeued.append(eid) is None,
-            ):
-                watcher.on_job_collected('d' * 32, conversation_id='conv-a')
-            assert in_flight_dequeued == ['eq-in-flight']
+            watcher.on_job_collected('d' * 32, conversation_id='conv-a')
             assert not watcher.waiting('conv-a')
 
             # No-op for conversation with no `shell` jobs.

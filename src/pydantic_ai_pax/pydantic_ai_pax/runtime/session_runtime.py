@@ -816,12 +816,12 @@ def create_shell(
         updates=updates,
     )
 
-    async def on_switch() -> None:
+    async def on_conversation_switch() -> None:
         shell.plan_mode.reset()
         shell.shell_jobs.wake_if_waiting()
         await shell.speculation.close()
 
-    footer.on_switch = on_switch
+    footer.on_switch = on_conversation_switch
 
     async def on_delete(event: ConversationDeleted) -> None:
         await shell.plan_mode.clear_conversation(event.conversation_id)

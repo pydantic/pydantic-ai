@@ -11,10 +11,9 @@ between requests.
 from __future__ import annotations
 
 import asyncio
-import shlex
-import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import anyio
@@ -654,8 +653,8 @@ def _shell_job_reports(
     tmp_path: Path,
 ) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
     """A background shell job that finishes between runs enters the second run's history once as `ShellJobFinishedPart`."""
-    gate = tmp_path / 'gate'
     woken = anyio.Event()
+    finished = anyio.Event()
 
     def wake() -> bool:
         woken.set()
@@ -667,16 +666,34 @@ def _shell_job_reports(
         wake=wake,
         poll_min=0.01,
     )
-    script = f'import os, time; exec("while not os.path.exists({str(gate)!r}): time.sleep(0.01)")'
-    cmd = f'{shlex.quote(sys.executable)} -c {shlex.quote(script)}'
+
+    @dataclass(frozen=True, kw_only=True)
+    class _FakeJob:
+        job_id: str = 'a' * 32
+        command: str = 'echo hi'
+        pid: int = 1234
+        launch_tool: str = 'start_command'
+        tool_call_id: str | None = 'call_1'
+        conversation_id: str | None = 'parent'
+        output_path: str = ''
+        status_path: str = ''
+
+        async def status(self) -> tuple[bool, int | None]:
+            return (not finished.is_set(), 0 if finished.is_set() else None)
+
+        async def is_alive(self) -> bool:
+            return not finished.is_set()
+
+    job = _FakeJob(output_path=str(tmp_path / 'output.log'), status_path=str(tmp_path / 'status.json'))
 
     @asynccontextmanager
     async def watching() -> AsyncGenerator[None]:
         async with watcher.opened():
+            watcher.on_job_started(job)  # pyright: ignore[arg-type]
             yield
 
     async def settle() -> None:
-        gate.write_text('go')
+        finished.set()
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await woken.wait()
 
@@ -693,8 +710,7 @@ def _shell_job_reports(
 
     scenario = Scenario(
         turns=(
-            Turn(calls=(('start_command', {'command': cmd}),)),
-            Turn(text='Started the background command.'),
+            Turn(text='First turn.'),
             Turn(calls=(('look_up', {'topic': 'sports'}),)),
             Turn(text='Noted the finished job.'),
         ),
@@ -756,7 +772,7 @@ def test_only_coder_repairs_tool_arguments_by_default(name: str, tmp_path: Path,
 @pytest.mark.parametrize(
     'name',
     sorted(CAPABILITIES.keys() - UNBUILDABLE)
-    + sorted((VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys()) - UNBUILDABLE),
+    + sorted((VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys()) - (UNBUILDABLE - CONVERSATIONS.keys())),
 )
 async def test_conversation_only_appends(
     name: str, provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None

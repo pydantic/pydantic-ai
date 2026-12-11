@@ -4,20 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Generic, Literal, TypeVar
+from typing import Generic, TypeVar
 
 from pydantic_ai import RunContext
+from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequestPart
-
-EnqueuePriority = Literal['asap', 'when_idle']
 
 _KeyT = TypeVar('_KeyT')
 _ItemT = TypeVar('_ItemT')
 _ReceiverT = TypeVar('_ReceiverT')
 
 
-def enqueue_while_open(ctx: RunContext[object], part: ModelRequestPart, *, priority: EnqueuePriority) -> str | None:
+def enqueue_while_open(
+    ctx: RunContext[object], part: ModelRequestPart, *, priority: PendingMessagePriority
+) -> str | None:
     """Queue `part` on the run of `ctx`, or return `None` once that run takes no more messages.
 
     A run closes its queue when it reads its last queued messages, but its capabilities still receive until it
@@ -76,10 +77,6 @@ class DeliveryTracker(Generic[_KeyT, _ItemT, _ReceiverT]):
     def record(self, enqueue_id: str, *, key: _KeyT, item: _ItemT, receiver: _ReceiverT) -> None:
         """Record `item` as in-flight under `enqueue_id` until acknowledged, dropped, or re-pended."""
         self._in_flight[enqueue_id] = _InFlight(key=key, item=item, receiver=receiver)
-
-    def has_in_flight(self, item: _ItemT) -> bool:
-        """Whether an item equal to `item` is currently in flight."""
-        return any(entry.item == item for entry in self._in_flight.values())
 
     def acknowledge(self, enqueue_id: str) -> tuple[_KeyT, _ItemT] | None:
         """Pop `enqueue_id` once core confirms delivery into message history."""
