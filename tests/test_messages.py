@@ -4421,7 +4421,7 @@ def test_tool_removal_is_left_out_of_a_serialized_delta_while_empty():
         ]
     )
     assert ToolAvailabilityDeltaPart(tools_removed=['look']).otel_message_parts(InstrumentationSettings()) == snapshot(
-        [{'type': 'text', 'content': 'Tool availability changed: -look'}]
+        [{'type': 'text', 'content': 'Tool availability changed: -look', 'kind': 'tool-availability-delta'}]
     )
 
 
