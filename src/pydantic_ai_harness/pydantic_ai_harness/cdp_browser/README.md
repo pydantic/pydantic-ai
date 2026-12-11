@@ -313,6 +313,46 @@ socket it refuses fails to connect. A custom `EgressPolicy.refuse` sees the sock
 `ws://host:port/`, without its real scheme or path. Chrome's own proxy settings are replaced, so a system proxy is
 not used.
 
+### What it turns off in Chrome
+
+These launch settings reduce the ways a page can send traffic outside the egress guard, but they are not network
+isolation: the gaps under [Limitations](#limitations) still apply. What follows is what Chrome would otherwise turn on
+by itself (paths below are relative to `src/pydantic_ai_harness/pydantic_ai_harness/`):
+
+| Chrome feature | Flag | Source |
+|---|---|---|
+| Federated Credential Management (`FedCm`) | `--disable-features=FedCm` | `cdp_browser/_toolset.py:74` |
+| Reporting API | `--disable-features=Reporting` | `cdp_browser/_toolset.py:74` |
+| Network Error Logging | `--disable-features=NetworkErrorLogging` | `cdp_browser/_toolset.py:74` |
+| Payment Request | `--disable-features=WebPayments` | `cdp_browser/_toolset.py:74` |
+
+All four ride in one `--disable-features`, since Chrome keeps only the last one it is given
+(`cdp_browser/_toolset.py:77`). Reporting and Network Error Logging send requests of their own, and FedCm and
+WebPayments reach browser-level UI outside the tab, so none of them can be left to `Fetch` interception.
+
+Network prediction is turned off through the profile rather than a flag: `net.network_prediction_options` is set to
+`2`, which disables Chrome's profile-controlled preloading — prefetching, preconnecting and DNS resolution for the
+links a page holds (`cdp_browser/_toolset.py:80`) — but it does not block every speculative connection: Chrome opens
+preconnects for `103 Early Hints` in its network layer, before the policy sees the request. Profile preferences are read at startup from `Default/Preferences` of the throwaway
+profile directory, and `chrome-headless-shell` does not read them (`cdp_browser/_client.py:9-10`). With that binary
+the prediction setting does not apply, while the launch flags above still do; use Chrome or Chromium when the
+prediction gap matters.
+
+Two more guards are not flags. Downloads are denied as soon as the connection is up:
+`Browser.setDownloadBehavior` is sent with `behavior: 'deny'`, so a download never writes to the host
+(`cdp_browser/_client.py:121`). To suppress service worker registration, an injected script replaces the main
+world's `ServiceWorkerContainer.prototype.register` (`cdp_browser/_toolset.py:100`), the same script Playwright
+installs for `service_workers='block'`, because a worker's requests would come from a target of its own. The
+isolated world that `browser_drive` opens for `_driver.js` (`cdp_browser/_driver.py:229`) is not patched, so a
+`Runtime.evaluate` aimed at that world can still register a worker.
+
+The launcher adds `--user-data-dir` (a throwaway profile), `--remote-debugging-port=0`, `--no-first-run` and
+`--no-default-browser-check`, plus `--headless=new` when `headless` and `--no-sandbox` when `chrome_sandbox=False`
+(`cdp_browser/_client.py:101-113`). WebSockets go through the loopback proxy described above, so Chrome is launched
+with `--proxy-server=http=direct://;https=direct://;socks=socks5://127.0.0.1:{port}` and
+`--proxy-bypass-list=<-loopback>`: `http` and `https` stay direct, and `ws` and `wss` cannot bypass the proxy
+(`cdp_browser/_websocket_proxy.py:33-34`).
+
 ## Lifecycle
 
 With `defer_loading=False` (default), Chrome launches at run start before the first model request and fails the run if
