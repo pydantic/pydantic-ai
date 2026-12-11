@@ -363,6 +363,28 @@ async def test_blocks_injection_in_bare_string_result() -> None:
     assert isinstance(out, ToolReturn)
 
 
+@pytest.mark.parametrize(
+    'result',
+    [
+        pytest.param(['Line one.', INJECTION], id='list'),
+        pytest.param(('Line one.', INJECTION), id='tuple'),
+        pytest.param([['Line one.', INJECTION]], id='nested-list'),
+        pytest.param([{'body': 'ok'}, INJECTION], id='mixed-list'),
+        pytest.param(ToolReturn(return_value=['Line one.', INJECTION]), id='tool-return-value'),
+    ],
+)
+async def test_blocks_injection_in_string_list_result(result: object) -> None:
+    out = await _run(PromptInjectionDefender(block_high_risk=True), result)
+    assert isinstance(out, ToolReturn)
+    assert isinstance(out.return_value, str)
+    assert 'withheld' in out.return_value
+
+
+async def test_clean_string_list_result_passes_through() -> None:
+    result = ['Line one.', 'Line two.']
+    assert await _run(PromptInjectionDefender(block_high_risk=True), result) is result
+
+
 async def test_blocked_result_includes_prompt_injection_diagnostics() -> None:
     out = await _run(PromptInjectionDefender(block_high_risk=True), {'body': INJECTION})
     assert isinstance(out, ToolReturn)

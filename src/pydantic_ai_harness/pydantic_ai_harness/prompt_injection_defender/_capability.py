@@ -7,7 +7,7 @@ import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import KW_ONLY, dataclass, field
 from functools import cached_property
-from typing import Any
+from typing import Any, cast
 
 import anyio.to_thread
 from pydantic_core import to_jsonable_python
@@ -102,8 +102,22 @@ def _trace(ctx: RunContext[Any], call: ToolCallPart, verdict: DefenseResult) -> 
 
 
 def _payload(value: object) -> object:
-    """Put a bare string under Defender's standard `content` field."""
-    return {'content': value} if isinstance(value, str) else to_jsonable_python(value, fallback=str)
+    """Put each string outside a mapping under Defender's standard `content` field."""
+    return _label_strings(to_jsonable_python(value, fallback=str))
+
+
+def _label_strings(value: object) -> object:
+    """Label a bare string, and the strings in a list, as `content`; leave mappings as they are.
+
+    Tier 1 only checks a string that is the direct value of a risky field, so a string list
+    under `content` would still go unchecked: each string is labelled on its own.
+    """
+    if isinstance(value, str):
+        return {'content': value}
+    if isinstance(value, list):
+        # `isinstance` narrows to `list[Unknown]`; the items are JSON values from `to_jsonable_python`.
+        return [_label_strings(item) for item in cast(list[object], value)]
+    return value
 
 
 def _model_visible_values(result: object) -> list[object]:
@@ -142,8 +156,8 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
 
     Pass `semantic_detection=True` to add the local ML classifier, which is what catches
     injection in text under unrecognized fields (pattern detection inspects known risky
-    fields, bare string results, and `ToolReturn` content). Pass a fully configured
-    `defense` for anything beyond the defaults.
+    fields, bare string results, the strings in a list result, and `ToolReturn` content).
+    Pass a fully configured `defense` for anything beyond the defaults.
 
     Provider-native tools (for example hosted web search) run server-side and never transit
     the client, so they are not classified here.
