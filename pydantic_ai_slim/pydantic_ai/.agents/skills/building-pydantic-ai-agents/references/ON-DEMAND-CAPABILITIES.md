@@ -111,6 +111,7 @@ Initial request:
 
 - deferred capability instructions are not included
 - deferred capability function tools are present in the framework toolset but marked with `defer_loading=True`, and they are not callable until the capability loads
+- the capability's `prepare_tools` shapes those deferred definitions before the load too, so a tool it hides or a description it redacts never leaks before the load and the definitions don't change at it; before the load it receives only its own tools, with `ctx.capability_active` set to `False`
 - capability-owned tools are hidden but never searchable, so when every deferred tool is capability-owned no tool search is advertised at all — not the provider's and not the local `search_tools` function. Anthropic pre-advertises those capability-only definitions with `defer_loading=True`; OpenAI Responses leaves them out of `tools` and reveals them through `additional_tools`
 - adding a standalone `defer_loading=True` tool restores search for that searchable tool. Capability-owned tools stay off the wire until reveal; on Anthropic the revealed definition is appended with `defer_loading=True` beside its `tool_addition`. Search stays fully native — server-executed strategies included — because there is nothing hidden on the wire for a query to surface
 - the deferred-capability catalog steers the model to load a capability rather than search for its tools, but only in runs that actually have a search surface (a searchable standalone deferred tool); capability-only runs get catalog wording with no mention of searching
