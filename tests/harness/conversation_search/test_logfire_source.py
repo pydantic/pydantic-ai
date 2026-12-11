@@ -411,6 +411,12 @@ class TestLogfireHistorySource:
         await LogfireHistorySource(client, service_name='svc').list_runs()
         assert 'AND FALSE' in client.calls[1][0]
 
+    def test_a_single_name_string_is_refused(self) -> None:
+        with pytest.raises(TypeError, match=re.escape("use `['researcher']`")):
+            LogfireHistorySource(FakeClient(), service_name='svc', agents='researcher')
+        with pytest.raises(TypeError, match=re.escape("use `['c1']`")):
+            LogfireHistorySource(FakeClient(), service_name='svc', conversation_ids='c1')
+
     async def test_agents_all_or_named(self) -> None:
         client = FakeClient()
         ctx = _ctx(None, agent=Agent(TestModel(), name='triage'))

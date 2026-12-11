@@ -228,12 +228,13 @@ class LogfireHistorySource:
 
     Scope is fixed by the application, never by the model: every query is restricted to the service, by default to the
     instance's environment and to the searching agent's own runs, and to `conversation_ids` when given. To recall
-    earlier conversations ("what did we decide last week"), use `ConversationSearch(..., scope='all')`, with `conversation_ids` as the allowlist when users must not see each
-    other's conversations; `scope='conversation'` only searches the calling run's own conversation.
+    earlier conversations ("what did we decide last week"), use `ConversationSearch(..., scope='all')`, with
+    `conversation_ids` as the allowlist when users must not see each other's conversations; `scope='conversation'`
+    only searches the calling run's own conversation.
 
-    A Logfire API key or read token can read the whole project, so the key, not this source, is the security boundary: use it
-    for your own agents, or one tenant per project. Don't point it at a project that holds other users' or tenants'
-    traces, or private work you wouldn't show the model.
+    A Logfire API key or read token can read the whole project, so the key, not this source, is the security boundary:
+    use it for your own agents, or one tenant per project. Don't point it at a project that holds other users' or
+    tenants' traces, or private work you wouldn't show the model.
 
     Matching runs in Logfire is a substring match on the stored history, so the search covers every message that
     reached Logfire, with no limit on how many are scanned. Conversations holding more of the query's words are read
@@ -272,7 +273,9 @@ class LogfireHistorySource:
             agents: Whose runs are searched, by `gen_ai.agent.name`. `'self'` (the default) searches the searching
                 agent's own runs, under its `name` (`'agent'` when it has none, as its traces record it), so two agents
                 in one service don't read each other's runs. `'all'` searches every agent in the service; a list of
-                names searches those agents, such as an agent's current and former name after a rename.
+                names searches those agents, such as an agent's current and former name after a rename. An agent's
+                name is often inferred from the variable it is assigned to, so renaming that variable also hides
+                its earlier runs.
             conversation_ids: Only these conversations are searched, when given. An empty collection searches nothing.
             lookback: How far back to search.
             max_runs: The most runs read per search, one per conversation, those holding the most query words first.
@@ -280,6 +283,9 @@ class LogfireHistorySource:
         """
         if max_runs < 1:
             raise UserError('`max_runs` must be positive.')
+        for name, value in (('agents', agents), ('conversation_ids', conversation_ids)):
+            if isinstance(value, str) and value not in ('self', 'all'):
+                raise TypeError(f'`{name}` must be a collection of names, not a single string: use `[{value!r}]`.')
         self._client = client
         self._logfire_instance = logfire_instance
         self._environment = environment
