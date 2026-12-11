@@ -21,6 +21,7 @@ from ...conftest import try_import
 with try_import() as imports_successful:
     from anthropic import AsyncAnthropic, transform_schema
 
+    from pydantic_ai.models import anthropic as anthropic_models
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.profiles.anthropic import _COUNTING_STRICT_SCHEMAS  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.providers.anthropic import (
@@ -365,6 +366,30 @@ def test_lost_keyword_outside_an_sdk_rewrite_warns(schema: JsonSchema, expected_
     parameters = ModelRequestParameters(function_tools=[_lookup('lookup', True, schema)])
     with pytest.warns(UserWarning, match=expected_warning):
         _model().customize_request_parameters(parameters)
+
+
+def test_warning_is_kept_out_of_the_warning_registry_and_raised_once_per_tool():
+    """Tools and keywords from a client don't fill the module's warning registry, and each warns once.
+
+    `warnings.warn` keeps every distinct message in the registry of the module that raised it, for the life of the
+    process, which a client submitting tools with ever-changing names would grow without bound.
+
+    Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
+    """
+    before = len(getattr(anthropic_models, '__warningregistry__', {}))
+    model = _model()
+
+    def prepare(*names: str) -> None:
+        tools = [_lookup(name, True) for name in names]
+        model.customize_request_parameters(ModelRequestParameters(function_tools=tools))
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter('default')
+        prepare(*(f'lookup_{index}' for index in range(20)))
+        prepare('lookup_0', 'lookup_1')
+
+    assert len(record) == 20
+    assert len(getattr(anthropic_models, '__warningregistry__', {})) == before
 
 
 def test_dict_field_raises_only_its_own_warning():

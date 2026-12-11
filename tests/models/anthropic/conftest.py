@@ -15,8 +15,15 @@ with try_import() as imports_successful:
     from anthropic.types.beta import BetaMessage, BetaTextBlock, BetaToolUseBlock, BetaUsage
     from pydantic import BaseModel
 
+    from pydantic_ai.models import anthropic as anthropic_models
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
+
+
+@pytest.fixture(autouse=True)
+def fresh_lossy_strict_tool_warnings() -> None:
+    """`AnthropicModel` warns once per tool and removed keywords; each test starts with none warned."""
+    anthropic_models._WARNED_LOSSY_STRICT_TOOLS.clear()  # pyright: ignore[reportPrivateUsage]
 
 
 # The `anthropic_model` factory lives in the parent `tests/models/conftest.py` so that the tests in
