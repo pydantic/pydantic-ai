@@ -336,13 +336,9 @@ def _set_google_ws_gateway_auth(client: GoogleClient, api_key: str) -> None:
     raw_headers['Authorization'] = f'Bearer {api_key}'
 
 
-# The Gateway's own validation of `X-Pydantic-End-User-Id`, published in `docs/gateway.md#end-user`: keep the two in step.
-_GATEWAY_END_USER_ID = re.compile(r'[A-Za-z0-9._:@+=-]{1,128}')
-
-
-def _is_gateway_end_user_id(user_id: str) -> bool:
-    """Whether the Gateway accepts `user_id` in `X-Pydantic-End-User-Id`; it rejects the request otherwise."""
-    return _GATEWAY_END_USER_ID.fullmatch(user_id) is not None and not user_id.startswith('pydantic:')
+# The Gateway's whole rule for `X-Pydantic-End-User-Id`, reserved prefix included: it rejects a request with any other
+# value. Published in `docs/gateway.md#end-user`; keep the two in step.
+_GATEWAY_END_USER_ID = re.compile(r'(?!pydantic:)[A-Za-z0-9._:@+=-]{1,128}')
 
 
 class _GatewayRequestHook:
@@ -382,7 +378,7 @@ class _GatewayRequestHook:
 
         # Read per request, so a client shared across runs sends each run's own end user.
         if (user_id := _run_user.resolve_user_id(None)) is not None:
-            if _is_gateway_end_user_id(user_id):
+            if _GATEWAY_END_USER_ID.fullmatch(user_id):
                 request.headers['X-Pydantic-End-User-Id'] = user_id
             else:
                 warnings.warn(
