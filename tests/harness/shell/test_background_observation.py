@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from inspect import isawaitable
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 import anyio
 import pytest
@@ -43,10 +43,10 @@ from pydantic_ai_harness.shell import (
     CommandCollectedEvent,
     Shell,
     ShellJobFinishedPart,
-    ShellJobReports,
     ShellJobWatcher,
     ShellLaunchTool,
 )
+from pydantic_ai_harness.shell._watcher import _ShellJobReports  # pyright: ignore[reportPrivateUsage]
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -493,7 +493,7 @@ class TestShellBackgroundEvents:
             _streamed(respond),
             capabilities=[
                 Shell(denied_commands=[], tools=['shell']),
-                ShellJobReports(watcher=watcher, conversation_id='conv-win'),
+                watcher.reports(conversation_id='conv-win'),
             ],
         )
 
@@ -560,7 +560,7 @@ class TestShellBackgroundEvents:
             _streamed(respond),
             capabilities=[
                 Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']),
-                ShellJobReports(watcher=watcher, conversation_id='conv-1'),
+                watcher.reports(conversation_id='conv-1'),
             ],
         )
         async with watcher.opened():
@@ -584,7 +584,7 @@ class TestShellBackgroundEvents:
         async with watcher.opened():
             await Agent(
                 _streamed(no_shell_respond),
-                capabilities=[ShellJobReports(watcher=watcher, conversation_id='conv-1')],
+                capabilities=[watcher.reports(conversation_id='conv-1')],
             ).run('plain', conversation_id='conv-1')
         assert no_shell_instructions == ['']
 
@@ -746,7 +746,7 @@ class TestShellJobWatcherAndReports:
             paused = await agent.run(
                 'run gated tool',
                 conversation_id=cid,
-                capabilities=[ShellJobReports(watcher=watcher, conversation_id=cid)],
+                capabilities=[watcher.reports(conversation_id=cid)],
             )
             assert isinstance(paused.output, DeferredToolRequests)
             assert watcher.waiting(cid)
@@ -756,7 +756,7 @@ class TestShellJobWatcherAndReports:
                 message_history=paused.all_messages(),
                 deferred_tool_results=paused.output.build_results(approve_all=True),
                 conversation_id=cid,
-                capabilities=[ShellJobReports(watcher=watcher, conversation_id=cid)],
+                capabilities=[watcher.reports(conversation_id=cid)],
             )
             assert resumed.output == 'Done after approval.'
             assert not watcher.waiting(cid)
@@ -838,7 +838,7 @@ class TestShellJobWatcherAndReports:
             async with agent.iter(
                 'run suspended',
                 conversation_id=cid,
-                capabilities=[ShellJobReports(watcher=watcher, conversation_id=cid)],
+                capabilities=[watcher.reports(conversation_id=cid)],
             ) as run:
                 async for _ in run:
                     pass
@@ -851,7 +851,7 @@ class TestShellJobWatcherAndReports:
             resumed = await agent.run(
                 message_history=run.result.all_messages(),
                 conversation_id=cid,
-                capabilities=[ShellJobReports(watcher=watcher, conversation_id=cid)],
+                capabilities=[watcher.reports(conversation_id=cid)],
             )
             assert resumed.output == 'Saw job notice.'
             assert not watcher.waiting(cid)
@@ -1038,7 +1038,7 @@ class TestShellJobWatcherAndReports:
                 return None
 
             wakes_before = wakes
-            with watcher._receiving(
+            with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
                 conversation_id='conv-a',
                 deliver=deliver_closed,
                 dequeue=lambda eid: False,
@@ -1046,18 +1046,18 @@ class TestShellJobWatcherAndReports:
                 gate.set()
                 while not watcher.waiting('conv-a'):
                     await anyio.lowlevel.checkpoint()
-                watcher._drain_when_idle('conv-a')
+                watcher._drain_when_idle('conv-a')  # pyright: ignore[reportPrivateUsage]
             assert wakes == wakes_before + 1
 
             # `_drain_when_idle` with no receiver is a no-op.
-            watcher._drain_when_idle('conv-a')
+            watcher._drain_when_idle('conv-a')  # pyright: ignore[reportPrivateUsage]
 
             # Draining pending items when the queue is closed preserves all items without looping.
             watcher.on_job_started(_fake_job(job_id='a' * 32, conversation_id='conv-a', status=status_done))
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
             wakes_before_closed_drain = wakes
-            with watcher._receiving(
+            with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
                 conversation_id='conv-a',
                 deliver=deliver_closed,
                 dequeue=lambda eid: False,
@@ -1073,7 +1073,7 @@ class TestShellJobWatcherAndReports:
             watcher.on_job_collected('a' * 32, conversation_id='conv-a')
             assert not watcher.waiting('conv-a')
             watcher.on_job_collected('missing', conversation_id='conv-a')
-            watcher._acknowledge('unrelated-enqueue-id')
+            watcher._acknowledge('unrelated-enqueue-id')  # pyright: ignore[reportPrivateUsage]
             watcher.clear()
 
     async def test_wake_if_waiting_closed_queue_and_empty_event_handle(self) -> None:
@@ -1095,7 +1095,7 @@ class TestShellJobWatcherAndReports:
             wake=wake,
         )
         async with watcher.opened():
-            reports = ShellJobReports(watcher=watcher, conversation_id='conv-a')
+            reports: _ShellJobReports = cast(_ShellJobReports, watcher.reports(conversation_id='conv-a'))
             bare_ctx: RunContext[object] = RunContext(deps=None, model=TestModel(), usage=RunUsage())
 
             # Deserialized/replayed event with `job=None` is safely ignored.
@@ -1175,7 +1175,7 @@ class TestShellJobWatcherAndReports:
                 seq += 1
                 return f'eq-{seq}'
 
-            with watcher._receiving(
+            with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
                 conversation_id='conv-a',
                 deliver=deliver_ok,
                 dequeue=lambda eid: dequeued.append(eid) is None,
@@ -1188,7 +1188,7 @@ class TestShellJobWatcherAndReports:
             # Failure or cancellation during `_receiving` re-pends without waking.
             wakes_before_fail = wakes
             with pytest.raises(RuntimeError, match='boom'):
-                with watcher._receiving(
+                with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
                     conversation_id='conv-a',
                     deliver=deliver_ok,
                     dequeue=lambda eid: True,
@@ -1198,7 +1198,7 @@ class TestShellJobWatcherAndReports:
             assert wakes == wakes_before_fail
 
             with anyio.CancelScope() as scope:
-                with watcher._receiving(
+                with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
                     conversation_id='conv-a',
                     deliver=deliver_ok,
                     dequeue=lambda eid: True,
@@ -1221,12 +1221,12 @@ class TestShellJobWatcherAndReports:
             assert watcher.waiting('conv-a')
 
             cleared_dequeued: list[str] = []
-            with watcher._receiving(
+            with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
                 conversation_id='conv-a',
                 deliver=deliver_ok,
                 dequeue=lambda eid: cleared_dequeued.append(eid) is None,
             ):
-                with watcher._receiving(
+                with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
                     conversation_id='conv-a',
                     deliver=deliver_ok,
                     dequeue=lambda eid: True,
@@ -1272,7 +1272,7 @@ class TestShellJobWatcherAndReports:
             while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
             in_flight_dequeued: list[str] = []
-            with watcher._receiving(
+            with watcher._receiving(  # pyright: ignore[reportPrivateUsage]
                 conversation_id='conv-a',
                 deliver=lambda completion, priority: 'eq-in-flight',
                 dequeue=lambda eid: in_flight_dequeued.append(eid) is None,

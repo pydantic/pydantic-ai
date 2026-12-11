@@ -15,7 +15,6 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentNode,
     NodeResult,
-    ValidatedToolArgs,
     WrapRunHandler,
     on_event,
 )
@@ -25,14 +24,12 @@ from pydantic_ai.messages import (
     InstructionPart,
     OperatorSource,
     OperatorText,
-    ToolCallPart,
 )
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, RunContext
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._report_delivery import DeliveryTracker, EnqueuePriority, enqueue_while_open
-from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness.shell._capability import Shell
 from pydantic_ai_harness.shell._events import (
     BackgroundShellJob,
@@ -118,34 +115,6 @@ def _completion_part(completion: _CompletedJob) -> ShellJobFinishedPart:
         output_path=completion.output_path,
         exit_code=completion.exit_code,
     )
-
-
-def _call_text(args: ValidatedToolArgs, result: object) -> str:
-    """The string values of a tool call's args and result: what the call could have referenced."""
-    parts: list[str] = []
-    if isinstance(result, str):
-        parts.append(result)
-    elif is_tool_return(result) and isinstance(result.return_value, str):
-        parts.append(result.return_value)
-    stack: list[object] = [args]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, str):
-            parts.append(current)
-        elif isinstance(current, dict):
-            stack.extend(current.values())  # pyright: ignore[reportUnknownArgumentType]
-        elif isinstance(current, (list, tuple, set, frozenset)):
-            stack.extend(current)  # pyright: ignore[reportUnknownArgumentType]
-    return chr(10).join(parts)
-
-
-def _references_job(job: BackgroundShellJob | _CompletedJob, text: str) -> bool:
-    """Whether `text` names `job` by its id, output/status file, or supervisor `PID` with exit code."""
-    if job.job_id in text:
-        return True
-    if isinstance(job, _CompletedJob):
-        return job.output_path in text
-    return job.status_path in text or f'"pid": {job.pid}, "exit_code": ' in text
 
 
 def _has_background_shell(ctx: RunContext[object]) -> bool:
@@ -251,43 +220,9 @@ class ShellJobWatcher:
         self._drop_pending(job_id=job_id, conversation_id=conversation_id)
         self._drop_in_flight(job_id=job_id, conversation_id=conversation_id)
 
-    async def _settle_finished(
-        self,
-        *,
-        conversation_id: str,
-        exclude_call_id: str,
-        referenced: Callable[[BackgroundShellJob | _CompletedJob], bool],
-    ) -> None:
-        """Settle a referenced `shell`-launched job in `conversation_id` whose `status()` already reports finished."""
-        for job_id, watched_job in self._shell_jobs_for(conversation_id, exclude_call_id=exclude_call_id):
-            if referenced(watched_job) and await self._confirm_stopped(watched_job):
-                self.on_job_collected(job_id, conversation_id=conversation_id)
-
-    async def _confirm_stopped(self, watched_job: BackgroundShellJob | _CompletedJob) -> bool:
-        if isinstance(watched_job, _CompletedJob):
-            return True
-        try:
-            running, _ = await watched_job.status()
-        except (WorkspaceError, OSError):
-            return False
-        return not running
-
-    def _shell_jobs_for(
-        self, conversation_id: str, *, exclude_call_id: str
-    ) -> list[tuple[str, BackgroundShellJob | _CompletedJob]]:
-        jobs: dict[str, BackgroundShellJob | _CompletedJob] = {}
-        for watched in self._watched.values():
-            job = watched.job
-            if (
-                watched.conversation_id == conversation_id
-                and job.launch_tool == 'shell'
-                and job.tool_call_id != exclude_call_id
-            ):
-                jobs[job.job_id] = job
-        for completion in self._pending.get(conversation_id, ()):
-            if completion.launch_tool == 'shell' and completion.tool_call_id != exclude_call_id:
-                jobs.setdefault(completion.job_id, completion)
-        return list(jobs.items())
+    def reports(self, *, conversation_id: str | None = None) -> AbstractCapability[object]:
+        """The run capability that delivers this watcher's completion notices into a run."""
+        return _ShellJobReports(watcher=self, conversation_id=conversation_id)
 
     def wake_if_waiting(self) -> None:
         """Wake the active conversation when it already has pending completion notices (e.g. after resume)."""
@@ -475,31 +410,13 @@ class ShellJobWatcher:
 
 
 @dataclass(kw_only=True)
-class ShellJobReports(AbstractCapability[object]):
+class _ShellJobReports(AbstractCapability[object]):
     """Deliver finished background shell job notices into a run via core's queued-message seam."""
 
     watcher: ShellJobWatcher
     conversation_id: str | None = None
     """Fallback delivery key when `ctx.conversation_id` is `None`; normally the run's own id wins."""
     id: str | None = 'shell_job_reports'
-
-    async def after_tool_execute(
-        self,
-        ctx: RunContext[object],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: ValidatedToolArgs,
-        result: object,
-    ) -> object:
-        """Settle a job this call referenced once its `status()` already reports finished."""
-        text = _call_text(args, result)
-        await self.watcher._settle_finished(  # pyright: ignore[reportPrivateUsage]
-            conversation_id=ctx.conversation_id or self.conversation_id or self.watcher._conversation_id(),  # pyright: ignore[reportPrivateUsage]
-            exclude_call_id=call.tool_call_id,
-            referenced=lambda job: _references_job(job, text),
-        )
-        return result
 
     async def after_node_run(
         self,

@@ -1015,7 +1015,7 @@ async def test_woken_check_command_runs_all_after_tool_execute_hooks(tmp_path: P
 
 
 async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notice(tmp_path: Path) -> None:
-    """Stopping a persistent `shell` job before a later tool call finishes settles it via `status()`; `kill -0` does not."""
+    """Killing a `shell` job mid-turn delivers one notice at turn end, settled by delivery ack; `kill -0` does not."""
     gate = tmp_path / 'gate'
     os.mkfifo(gate)
     command = f'cat {shlex.quote(str(gate))}; printf "never-reported\\n"'
@@ -1057,6 +1057,10 @@ async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notic
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             shell.send_input('start and kill')
             await turn_done.wait()
+            # The woken notice turn runs after the first text answer; wait for its notice, then drain.
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while len(_job_notices(shell.session.messages)) < 1:
+                    await anyio.lowlevel.checkpoint()
             await _wait_until_idle(shell)
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
@@ -1074,12 +1078,12 @@ async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notic
 
     assert reason == 'exit'
     await shell.close(reason)
-    assert turn_step == 4
-    assert _job_notices(shell.session.messages) == []
+    assert turn_step == 5
+    assert len(_job_notices(shell.session.messages)) == 1
 
 
 async def test_persistent_shell_status_observation_settles_only_once_finished(tmp_path: Path) -> None:
-    """Reading `status.json` while running keeps the watch; a later tool call once finished settles without a notice."""
+    """Reading `status.json` while running keeps the watch; once finished the completion notice is delivered once."""
     gate = tmp_path / 'gate'
     os.mkfifo(gate)
     command = f'cat {shlex.quote(str(gate))}; printf "done\\n"'
@@ -1139,8 +1143,8 @@ async def test_persistent_shell_status_observation_settles_only_once_finished(tm
 
     assert reason == 'exit'
     await shell.close(reason)
-    assert turn_step == 4
-    assert _job_notices(shell.session.messages) == []
+    assert turn_step == 5
+    assert len(_job_notices(shell.session.messages)) == 1
 
 
 async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_path: Path) -> None:

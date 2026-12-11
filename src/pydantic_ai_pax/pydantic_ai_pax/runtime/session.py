@@ -60,7 +60,7 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness.shell import ShellJobReports, ShellJobWatcher
+from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -2059,7 +2059,7 @@ class Session(Generic[DepsT, OutputT]):
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
         has as its root. `ShellJobReports` and `_FallbackWrapUp` (when `usage_limits` / `run.request_limit` is set)
         are omitted when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where
-        appending another capability would make core flatten its overrides (#16708).
+        appending another capability would make core flatten its overrides (#16708). The shell-jobs reports capability is appended via `shell_jobs.reports(...)`.
         """
         run_model, capabilities = self._bind(models)
         if self.delegations is not None:
@@ -2081,7 +2081,7 @@ class Session(Generic[DepsT, OutputT]):
             workspace = 'new'
         if not _would_flatten_group(capabilities):
             if self.shell_jobs is not None:
-                capabilities.append(ShellJobReports(watcher=self.shell_jobs, conversation_id=self.summary.id))
+                capabilities.append(self.shell_jobs.reports(conversation_id=self.summary.id))
             if self.usage_limits is not None:
                 capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace

@@ -47,7 +47,7 @@ from pydantic_ai_harness import (
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, read_peer_message
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.report_stale_files import StaleFilesPart
-from pydantic_ai_harness.shell import Shell, ShellJobFinishedPart, ShellJobReports, ShellJobWatcher
+from pydantic_ai_harness.shell import Shell, ShellJobFinishedPart, ShellJobWatcher
 from pydantic_ai_harness.sub_agents import (
     DelegationReports,
     DelegationTaskEvent,
@@ -706,7 +706,7 @@ def _shell_job_reports(
     capabilities: list[AbstractCapability[object]] = [
         LocalWorkspace(tmp_path),
         Shell(denied_commands=[]),
-        ShellJobReports(watcher=watcher, conversation_id='parent'),
+        watcher.reports(conversation_id='parent'),
     ]
     return capabilities, scenario, delivered_once
 
@@ -715,7 +715,7 @@ CONVERSATIONS = {
     'Peers': _peer_message,
     'ReportStaleFiles': _stale_files,
     'DelegationReports': _delegation_reports,
-    'ShellJobReports': _shell_job_reports,
+    '_ShellJobReports': _shell_job_reports,
     'SummarizingCompaction+Capability(defer_loading=True)': _summarized_load(
         ('load_capability', {'id': 'forecasting'})
     ),
@@ -732,7 +732,7 @@ UNBUILDABLE = {name for name, case in CASES.items() if isinstance(case.build, Un
 def test_every_table_entry_names_a_capability():
     """Every table entry names a capability that still exists, so renames and removals don't leave dead rows."""
     tables = SCENARIOS.keys() | KNOWN.keys() | ALLOWED.keys()
-    stale = tables - CAPABILITIES.keys() - VARIANTS.keys() - CONVERSATIONS.keys()
+    stale = tables - CAPABILITIES.keys() - VARIANTS.keys() - CONVERSATIONS.keys() - UNBUILDABLE
     assert not stale, f'entries for capabilities that no longer exist: {sorted(stale)}'
 
 
@@ -755,7 +755,8 @@ def test_only_coder_repairs_tool_arguments_by_default(name: str, tmp_path: Path,
 @pytest.mark.parametrize('provider', PROVIDERS)
 @pytest.mark.parametrize(
     'name',
-    sorted(CAPABILITIES.keys() - UNBUILDABLE) + sorted(VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys()),
+    sorted(CAPABILITIES.keys() - UNBUILDABLE)
+    + sorted((VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys()) - UNBUILDABLE),
 )
 async def test_conversation_only_appends(
     name: str, provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None

@@ -141,7 +141,10 @@ from pydantic_ai_harness.plan_mode import (
 from pydantic_ai_harness.planning import SqlitePlanStore
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
-from pydantic_ai_harness.shell import ShellJobReports, ShellJobWatcher
+from pydantic_ai_harness.shell import ShellJobWatcher
+from pydantic_ai_harness.shell._watcher import (
+    _ShellJobReports,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
@@ -658,11 +661,8 @@ _EXA_KEY = {'EXA_API_KEY': 'test-key'}
 _YOU_KEY = {'YDC_API_KEY': 'test-key'}
 
 
-def _check_shell_job_reports(merged: ShellJobReports) -> None:
-    lasted = merged.conversation_id
-    expected = 'c2'
-    if lasted != expected:
-        raise AssertionError(f'{lasted!r} != {expected!r}')
+def _check_shell_job_reports(merged: _ShellJobReports) -> None:
+    assert merged.conversation_id == 'c2'
 
 
 def _check_delegation_reports(merged: DelegationReports) -> None:
@@ -1150,24 +1150,21 @@ CASES: dict[str, CapabilityCase] = {
             owner=DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'
         ),
     ),
-    'ShellJobReports': CapabilityCase(
+    '_ShellJobReports': CapabilityCase(
         Combines(
             'two for one conversation are one delivery surface stated twice; the last watcher and conversation win',
             make=lambda: (
-                ShellJobReports(
-                    watcher=ShellJobWatcher(conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: True),
-                    conversation_id='c1',
+                ShellJobWatcher(conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: True).reports(
+                    conversation_id='c1'
                 ),
-                ShellJobReports(
-                    watcher=ShellJobWatcher(conversation_id=lambda: 'c2', can_wake=lambda: True, wake=lambda: True),
-                    conversation_id='c2',
+                ShellJobWatcher(conversation_id=lambda: 'c2', can_wake=lambda: True, wake=lambda: True).reports(
+                    conversation_id='c2'
                 ),
             ),
             check=_check_shell_job_reports,
         ),
-        build=lambda _: ShellJobReports(
-            watcher=ShellJobWatcher(conversation_id=lambda: 'c', can_wake=lambda: True, wake=lambda: True),
-            conversation_id='c',
+        build=Unbuildable(
+            'A private delivery capability, built only by `ShellJobWatcher.reports`; suites reach it as part of `Shell`.'
         ),
     ),
     'TaskLink': CapabilityCase(Anonymous('the abstract base of the links below; never attached itself')),
