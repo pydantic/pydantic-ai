@@ -3650,6 +3650,32 @@ async def test_eager_input_streaming_sent_to_openrouter(
 
 
 @pytest.mark.parametrize(
+    'model_name,eager_enabled,expected_eager_key',
+    [
+        ('~anthropic/claude-haiku-latest', True, True),
+        ('~anthropic/claude-haiku-latest', False, False),
+        ('~openai/gpt-latest', True, False),
+    ],
+    ids=['anthropic-alias-enabled', 'anthropic-alias-disabled', 'non-anthropic-alias-enabled'],
+)
+def test_eager_input_streaming_openrouter_latest_alias(
+    model_name: str, eager_enabled: bool, expected_eager_key: bool
+) -> None:
+    """OpenRouter `~provider/...-latest` aliases route to the same provider, so the
+    Anthropic eager-streaming flag must apply to `~anthropic/...` ids too."""
+    provider = OpenRouterProvider(api_key='test-key')
+    model = OpenRouterModel(model_name, provider=provider)
+    my_tool = ToolDefinition(name='get_weather', description='Get weather for a city')
+
+    tool_param = model._map_tool_definition(  # pyright: ignore[reportPrivateUsage]
+        my_tool, AnthropicModelSettings(anthropic_eager_input_streaming=eager_enabled)
+    )
+    assert ('eager_input_streaming' in tool_param) is expected_eager_key
+    if expected_eager_key:
+        assert tool_param['eager_input_streaming'] is True
+
+
+@pytest.mark.parametrize(
     ('usage', 'cost'),
     [
         pytest.param(
