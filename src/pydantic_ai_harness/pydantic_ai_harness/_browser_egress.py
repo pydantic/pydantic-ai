@@ -283,8 +283,10 @@ class EgressPolicy:
     resolved_kinds: frozenset[RequestKind] = DEFAULT_RESOLVED_KINDS
     """Which kinds have their host resolved so `block_private_addresses` can see where a name points.
 
-    This sets what the request guards look up. The proxies that carry `CDPBrowser`'s connections, and every
-    connection of a launched `PlaywrightBrowser`, check every name they connect to whatever this holds.
+    This sets what the request guards look up. The proxies that carry `CDPBrowser`'s connections, and the proxy a
+    launched `PlaywrightBrowser` connects through, check every name they connect to whatever this holds. A
+    `PlaywrightBrowser` launched where a proxy is already set gets no such proxy, so there this decides what is looked
+    up.
     """
 
     def __post_init__(self) -> None:
