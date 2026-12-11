@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, cast
 
 import pytest
-from pydantic import Discriminator, TypeAdapter, ValidationError
+from pydantic import Discriminator, JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai import (
     Agent,
@@ -1533,7 +1533,9 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
         pass
 
     class Waiter(durable_exec.ExternalEventWaiter):
-        async def wait(self, name: str, *, ask: Callable[[str], Awaitable[Any]], timeout: timedelta | None) -> Any:
+        async def wait(
+            self, name: str, *, ask: Callable[[str], Awaitable[JsonValue]], timeout: timedelta | None
+        ) -> JsonValue:
             raise NotImplementedError
 
     class UnusualJournalDurability(JournalDurability):
