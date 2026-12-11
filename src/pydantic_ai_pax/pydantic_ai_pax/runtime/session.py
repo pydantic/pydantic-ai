@@ -60,7 +60,7 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS, ShellJobReports, ShellJobWatcher
+from pydantic_ai_harness.shell import ShellJobReports, ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
