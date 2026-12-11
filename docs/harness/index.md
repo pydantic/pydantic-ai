@@ -324,6 +324,7 @@ How the agent spends its context window over a long run, and how often it pays f
 | [Tool Output Limits](tool-output-limits.md) | Harness | Truncate, spill to a queryable file, or summarize oversized tool returns at the source |
 | [Warn On Cache Busts](warn-on-cache-busts.md) | Harness | Detect prompt-cache prefix collapses between requests, from the provider's own numbers |
 | [Label Cross Model History](label-cross-model-history.md) | Harness | Tell the model when earlier assistant turns came from another model, after a model switch or handoff |
+| [Annotations](annotations.md) | Harness | Tell the model about a user's reactions and replies to spans of its earlier messages |
 
 ### Knowledge & memory
 

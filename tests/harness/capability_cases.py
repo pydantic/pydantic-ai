@@ -126,6 +126,7 @@ from pydantic_ai_harness import (
     WorkLog,
     WrapUpAtLimits,
 )
+from pydantic_ai_harness.annotations import Annotation, Annotations
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
 from pydantic_ai_harness.github import GitHub
@@ -654,6 +655,18 @@ def _check_benchmark_instructions(merged: BenchmarkInstructions[None]) -> None:
 
 def _check_working_directory(merged: AnnounceWorkingDirectory[None]) -> None:
     assert merged.id == 'announce_working_directory'
+
+
+async def _no_annotations(ctx: RunContext[None]) -> list[Annotation]:
+    return []
+
+
+async def _later_annotations(ctx: RunContext[None]) -> list[Annotation]:
+    return []
+
+
+def _check_annotations(merged: Annotations[None]) -> None:
+    assert (merged.id, merged.pending) == ('annotations', _later_annotations)
 
 
 def _check_current_time(merged: AnnounceCurrentTime[None]) -> None:
@@ -1570,6 +1583,14 @@ CASES: dict[str, CapabilityCase] = {
                 requests=('ask_user.answer',),
             ),
         ),
+    ),
+    'Annotations': CapabilityCase(
+        Combines(
+            'one pending store per conversation; two readers would deliver each annotation twice',
+            lambda: (Annotations[None](pending=_no_annotations), Annotations[None](pending=_later_annotations)),
+            _check_annotations,
+        ),
+        build=lambda _: Annotations(),
     ),
     'Peers': CapabilityCase(
         Narrows(

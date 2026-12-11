@@ -1,0 +1,72 @@
+# Annotations
+
+Let a person react or reply to a span of an earlier assistant message. The model gets the span quoted as data with a note saying what they did. The annotated message is never edited.
+
+> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](../../README.md#version-policy).
+
+## Usage
+
+```bash
+pip/uv-add pydantic-ai-harness
+```
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai_harness import Annotations
+from pydantic_ai_harness.annotations import Annotation, build_annotation_parts
+
+agent = Agent('anthropic:claude-opus-5-5', capabilities=[Annotations()])
+
+history: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart('How should we ship the migration?')]),
+    ModelResponse(parts=[TextPart('Add the new column behind a flag, then drop the old one.')]),
+]
+parts = build_annotation_parts(
+    [
+        Annotation(id='q1', quote='behind a flag', reaction='thumbs_up'),
+        Annotation(id='q2', quote='drop the old one', reply='Do that in a follow-up.'),
+    ],
+    history=history,
+)
+result = agent.run_sync(message_history=[*history, ModelRequest(parts=[*parts, UserPromptPart('Go ahead.')])])
+```
+
+## Delivery
+
+Give `Annotations` a `pending` function that reads the annotations your application is holding. Before each model request the capability checks each quote, then adds the parts to that request: the running turn's next one while the agent works, and the next run's first otherwise. It never causes a request of its own.
+
+```python
+from pydantic_ai import Agent, RunContext
+from pydantic_ai_harness import Annotations
+from pydantic_ai_harness.annotations import Annotation
+
+store: dict[str, Annotation] = {}
+
+
+async def pending(ctx: RunContext[None]) -> list[Annotation]:
+    return list(store.values())
+
+
+agent = Agent('anthropic:claude-opus-5-5', capabilities=[Annotations(pending=pending)])
+```
+
+Your application keeps the pending store, so an annotation survives the process. Drop a record once the history you saved holds a `QuotePart` with its `id`. If the process dies before the history is saved, the record is still pending and is delivered again; if it dies after, the capability sees the `id` in the history and doesn't resend it. Ids must be unique within a conversation. An annotation whose quote can't be verified is skipped with a `UserWarning` and stays pending.
+
+`pending` isn't supported with durable execution, which wouldn't record the read.
+
+To deliver some other way, `build_annotation_parts` returns the same parts: pass them to `ctx.enqueue` (with `mid_turn=True` while a run is working) or put them in a `ModelRequest`.
+
+## What the model sees
+
+Each quote is framed as data in a `<quote>` tag. A note in the application's voice says that the user selected it, that it came from one of the model's own messages, and, with `mid_turn=True`, that they sent it while the model was working. `Annotations` adds instructions saying that a reaction is light feedback and is never approval for a gated action.
+
+## Verification
+
+A quote has to occur verbatim in a `TextPart` of a `ModelResponse` in the `history` you pass, or `build_annotation_parts` raises `UserError`. So a client can't present its own text as something the model wrote. After compaction, pass a history that still holds the original text. `Annotation.target` is stored for your UI and is never sent or trusted.
+
+See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/annotations/).
+
+## Telemetry
+
+`Annotations` emits no spans, events, or callbacks. It adds static instructions, calls `pending` before each model request, and the delivered parts appear in the `chat` span.

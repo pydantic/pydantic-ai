@@ -492,6 +492,9 @@ navigation:
           - page: "Label Cross Model History"
             path: "harness/label-cross-model-history.md"
             slug: "harness/label-cross-model-history"
+          - page: "Annotations"
+            path: "harness/annotations.md"
+            slug: "harness/annotations"
       - section: "Knowledge & Memory"
         slug: ""
         contents:

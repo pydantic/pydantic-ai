@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from .absurd import AbsurdDurability
     from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
+    from .annotations import Annotations
     from .announce_current_time import AnnounceCurrentTime
     from .announce_working_directory import AnnounceWorkingDirectory
     from .approval_reviewer import ApprovalReviewer
@@ -156,6 +157,7 @@ __all__ = [
     'Advisor',
     'AnnounceCurrentTime',
     'AnnounceWorkingDirectory',
+    'Annotations',
     'ApprovalReviewer',
     'ArtifactScanner',
     'AskUser',
@@ -332,6 +334,7 @@ _LAZY_EXPORTS = {
     'Advisor': 'advisor',
     'AnnounceCurrentTime': 'announce_current_time',
     'AnnounceWorkingDirectory': 'announce_working_directory',
+    'Annotations': 'annotations',
     'ApprovalReviewer': 'approval_reviewer',
     'ArtifactScanner': 'artifact_scanning',
     'AskUser': 'ask_user',
