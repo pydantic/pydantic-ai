@@ -297,7 +297,7 @@ class LogfireHistorySource:
         if max_runs < 1:
             raise UserError('`max_runs` must be positive.')
         for name, value in (('agents', agents), ('conversation_ids', conversation_ids)):
-            if isinstance(value, str) and value not in ('self', 'all'):
+            if isinstance(value, str) and (name == 'conversation_ids' or value not in ('self', 'all')):
                 raise TypeError(f'`{name}` must be a collection of names, not a single string: use `[{value!r}]`.')
         self._client = client
         self._logfire_instance = logfire_instance

@@ -478,6 +478,12 @@ class TestLogfireHistorySource:
             LogfireHistorySource(FakeClient(), service_name='svc', agents='researcher')
         with pytest.raises(TypeError, match=re.escape("use `['c1']`")):
             LogfireHistorySource(FakeClient(), service_name='svc', conversation_ids='c1')
+        with pytest.raises(TypeError, match=re.escape("use `['all']`")):
+            LogfireHistorySource(FakeClient(), service_name='svc', conversation_ids='all')
+
+    def test_a_client_without_a_service_name_is_refused(self) -> None:
+        with pytest.raises(UserError, match='service_name'):
+            LogfireHistorySource(FakeClient())
 
     async def test_agents_all_or_named(self) -> None:
         client = FakeClient()
