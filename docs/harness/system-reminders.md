@@ -130,7 +130,7 @@ SystemReminders(
 )
 ```
 
-Every reminder is sent as a system prompt, so the model reads it with the authority of your instructions. Static `Reminder` content and a `str` a dynamic callable returns are operator text, sent in system voice as written: return only text you wrote yourself. Static `Reminder` content that looks like a framework frame, such as a `<system>` tag, raises `UserError` when the `Reminder` is created. The built-in dynamic reminders never put text they didn't write in system voice.
+Static `Reminder` content and a `str` a dynamic callable returns are operator text, sent in system voice as written, so the model reads them with the authority of your instructions: return only text you wrote yourself. Static `Reminder` content that looks like a framework frame, such as a `<system>` tag, raises `UserError` when the `Reminder` is created. The built-in dynamic reminders never put text they didn't write in system voice.
 
 `GoalReanchor` doesn't quote the user at all: it points the model back at the user's first request, which is already in the conversation. `LLMReminder` returns a `GeneratedReminder`, a distinct type rather than a `str`, so string operations can't turn the generated text into operator text; a wrapper that passes it through keeps it as data.
 
@@ -199,6 +199,18 @@ Without a durability engine, generation runs directly in all three cases, with t
 - `TrajectoryJudge` asks whether the run is on track and adds nothing to the history when it is. Outside durable execution it runs alongside the agent, so it adds no latency, and it reads the opening request and the most recent activity within `window` tokens, tool calls and results included. An evaluation error is raised on the run, so give it an `agent` with a fallback model if it should degrade instead.
 
 Use `LLMReminder` for a regular, model-written refresher of the goal, and `TrajectoryJudge` to correct a run only when it goes off course. For plain goal re-anchoring with no model call, use `GoalReanchor`.
+
+## Authority by kind of text
+
+Each kind of text this capability sends the model has a default authority, set by who wrote it:
+
+| Text | Written by | Reaches the model as |
+|---|---|---|
+| Static `Reminder` content, a `str` a dynamic reminder returns, and `GoalReanchor` text | You, or the library's fixed wording | In the application's voice, as operator text |
+| An `LLMReminder`'s generated text | The reminder model | Data on the user channel, framed as written by the reminder model (authority `'none'`) |
+| The note ahead of an `LLMReminder`'s generated text | The library's fixed wording | In the application's voice, as operator text |
+
+There's no option to raise a kind's authority. A capability's own `authority` (set with [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority]) lowers its operator-voice text, so it reaches the model as data instead. [Trajectory Judge](trajectory-judge.md#authority-by-kind-of-text) covers the judge's text.
 
 ## Observing reminders
 

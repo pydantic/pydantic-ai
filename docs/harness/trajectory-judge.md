@@ -72,6 +72,17 @@ Text in the message that imitates a framing tag is marked as written by the judg
 
 The UI adapters leave capability parts out of the history they send to a frontend, so history that comes back from one has no steering for the judge to see.
 
+## Authority by kind of text
+
+Each kind of text this capability sends the model has a default authority, set by who wrote it:
+
+| Text | Written by | Reaches the model as |
+|---|---|---|
+| The judge's feedback (a `Steer` message) | The judge model, after reading the run's tool results | Data on the user channel, framed as written by the trajectory judge (authority `'none'`) |
+| The note that a judge steered | The library's fixed wording | In the application's voice, as operator text |
+
+There's no option to raise a kind's authority. A capability's own `authority` (set with [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority]) lowers its operator-voice text, so it reaches the model as data instead. See [capability parts](../capabilities/custom.md#capability-parts) for how a source's authority decides how text is framed.
+
 ## Cadence and window
 
 - `every` counts model requests within the run; the judge evaluates on each multiple.

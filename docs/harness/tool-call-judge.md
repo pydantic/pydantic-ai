@@ -74,7 +74,7 @@ print(result.output)
 #> ...
 ```
 
-A blocked call is not an error. The model receives `denial_message` in place of the tool's result and carries on, so the run continues without the call.
+A blocked call is not an error. The model receives `denial_message` in place of the tool's result and carries on, so the run continues without the call. The judge's own output is only the verdict, so no text the judge model wrote reaches the agent; `denial_message` is your own text, or the library's fixed default.
 
 The judging model returns only the literal `yes`, `no`, or `unsure`, not a free-text explanation. That keeps the response contract small and lets typed non-text models answer. Where a provider reports its own answer confidence in response metadata, it is read from there rather than asked for as another output field.
 

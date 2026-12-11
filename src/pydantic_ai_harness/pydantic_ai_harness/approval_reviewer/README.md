@@ -347,7 +347,7 @@ An exception raised by `on_review` is not caught: it ends the run, and approvals
 
 ## Safety boundary
 
-An approval a model gives is a model's decision, on input the agent partly controls. `ApprovalReviewer` is a filter that decides which requests a person no longer sees, not a security boundary. Keep authentication, authorization, argument validation, least privilege, sandboxing, and recovery controls inside or below any tool that destroys data, spends money, exposes secrets, or cannot be undone, and scope `tools` to the calls where an automatic approval is acceptable.
+An approval a model gives is a model's decision, on input the agent partly controls. `ApprovalReviewer` is a filter that decides which requests a person no longer sees, not a security boundary. Keep authentication, authorization, argument validation, least privilege, sandboxing, and recovery controls inside or below any tool that destroys data, spends money, exposes secrets, or cannot be undone, and scope `tools` to the calls where an automatic approval is acceptable. The reviewer's own output is only a verdict, so no text the reviewer model wrote reaches the agent.
 
 ## Agent specs
 
