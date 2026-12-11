@@ -78,6 +78,8 @@ $start.RedirectStandardInput = $true
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
 $process = [Diagnostics.Process]::Start($start)
+# `exit $null` would exit 0, which the launcher reports as a command that passed.
+if ($null -eq $process) { Publish 1; exit 1 }
 $process.StandardInput.Close()
 $logs = @{}
 $pipes = @(@{ source = $process.StandardOutput.BaseStream; log = $out }, @{ source = $process.StandardError.BaseStream; log = $err })
@@ -104,8 +106,10 @@ while ($open = @($pipes | Where-Object { $_.read })) {
 if ($limit) { Clear-Logs }
 foreach ($stream in $logs.Values) { $stream.Dispose() }
 $process.WaitForExit()
-Publish $process.ExitCode
-exit $process.ExitCode
+$code = $process.ExitCode
+if ($null -eq $code) { $code = 1 }
+Publish $code
+exit $code
 """
 )
 """The job's supervisor, given `$dir`, `$cwd`, the logs `$out` and `$err`, the log limit `$limit` (`0` for none),
@@ -164,7 +168,11 @@ while (-not (Test-Path -LiteralPath (Join-Path $dir 'status.json'))) { Start-Sle
 [Console]::Out.Write("$($wrapper.Id) -")
 if ($wait) {
   # The wrapper's own exit code, which `Job.launch` reads from this script's exit status like the `sh` launcher's.
-  if ($wrapper.WaitForExit([int]($wait * 1000))) { exit $wrapper.ExitCode }
+  if ($wrapper.WaitForExit([int]($wait * 1000))) {
+    $code = $wrapper.ExitCode
+    if ($null -eq $code) { $code = 1 }
+    exit $code
+  }
   [Console]::Out.Write("`ndetached`n")
   exit 124
 }

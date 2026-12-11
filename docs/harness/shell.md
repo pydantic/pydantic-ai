@@ -359,8 +359,12 @@ The exit code of a background command, and the one `check_command` and
 `stop_command` report, is read from the status file, a file in the workspace
 that the command itself can write. Do not treat it as a verification result:
 run a check whose outcome must be trusted with `run_command` or a foreground
-`shell` call. `RequireVerification` counts only a foreground `shell` call or a
-`run_command` as a passing check.
+`shell` call. `RequireVerification` does not count a background `shell` call,
+`start_command`, `check_command` or `stop_command` as a passing check.
+
+A job that can ptrace the harness's own processes, or on Windows end them with
+an exit code of its choosing, is outside this protection. On POSIX a signal can
+only make the call fail or report no exit code.
 
 The handles come last so that `max_output_chars`, which keeps the tail of an
 over-long result, can't drop them. The 270-second cap keeps a tool call shorter

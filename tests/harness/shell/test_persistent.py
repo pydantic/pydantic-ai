@@ -420,7 +420,7 @@ class TestShellTool:
         assert moved.strip().endswith('child')
         assert listed.splitlines()[0] == str(tmp_path.resolve())
 
-    async def test_supervisor_killed_mid_command_returns_stale_status(self, tmp_path: Path) -> None:
+    async def test_supervisor_killed_mid_command_reports_the_signal_status(self, tmp_path: Path) -> None:
         # The supervisor publishes its status before the command runs, so the test sequences the
         # steps itself: wait for the command's output and for that file, then kill the supervisor.
         recorder = Recorder()
@@ -462,8 +462,9 @@ class TestShellTool:
         output = results[0]
         group_id = int(output.split('kill -- -')[1].split('`')[0])
         try:
-            assert '"exit_code": null' in output
-            assert recorder.finished.exit_code is None
+            # The launcher's wait sees the supervisor die of SIGKILL: a non-zero status, as for any killed process.
+            assert '"exit_code": 137' in output
+            assert recorder.finished.exit_code == 137
             started = recorder.events[0]
             assert isinstance(started, CommandStartedEvent)
         finally:
@@ -507,8 +508,8 @@ class TestShellTool:
         # The model's command can delete the job directory; the call still returns its handles.
         recorder = Recorder()
         # The command removes the job directory once the launcher and the log watcher have written their last files
-        # there (`handle`, `watch.trapped`): one that lands in the middle of the `rm` keeps the directory. The call's
-        # status reads wait until it's gone, so its wait never ends first.
+        # there (`handle`, `watch.trapped`): one that lands in the middle of the `rm` keeps the directory. Reads of the
+        # job's files wait until it's gone.
         command = (
             'for job in .pydantic-ai-harness/shell/*; do'
             ' until [ -e "$job/handle" ] && [ -e "$job/watch.trapped" ]; do sleep 0.01; done;'
@@ -521,8 +522,9 @@ class TestShellTool:
             workspace=ReadsAfterJobsRemoved(tmp_path),
         )
         assert output.startswith('PID: ')
-        assert output.endswith('status.json')
-        assert recorder.finished.exit_code is None
+        # The exit code comes from the launcher's wait, so it is reported with no job directory left.
+        assert output.endswith('"exit_code": 0}')
+        assert recorder.finished.exit_code == 0
         assert recorder.finished.line_count == 0
         assert recorder.output == ''
 
@@ -583,8 +585,13 @@ LATE_FORGE = (
 class TimesOutAfterLaunch(LocalWorkspaceBackend):
     """A workspace that gives up on the attached launch after it started the job, as a remote one can."""
 
+    timed_out = False
+
     async def run(self, command: WorkspaceCommand, **kwargs: Any) -> CommandResult:
-        await super().run(command, **kwargs)
+        result = await super().run(command, **kwargs)
+        if self.timed_out:
+            return result
+        self.timed_out = True
         raise WorkspaceTimeoutError('command timed out')
 
 

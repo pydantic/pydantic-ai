@@ -302,6 +302,9 @@ async def _launch_streaming(
         raise stream_failures[0]
     if launch_failures:
         raise launch_failures[0]
+    if not launched:
+        # The group ended with neither a launch nor a failure: a cancellation from outside ended it.
+        raise anyio.get_cancelled_exc_class()
     [job] = launched
     if streamed:
         return job, streamed[0]

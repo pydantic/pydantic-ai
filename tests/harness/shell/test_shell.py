@@ -60,6 +60,7 @@ from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS, Shell
 from pydantic_ai_harness.shell._jobs import Job, JobClaimedError
 from pydantic_ai_harness.shell._policy import is_interactive_command
+from pydantic_ai_harness.shell._powershell import launch_script
 from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -2925,6 +2926,18 @@ at its timeout, or truncated long output, read the log or status file (e.g.
 `Get-Content -Tail` in a later shell call) and stop the process tree with the
 stop command the result names. Commands run in PowerShell, not `sh`. No notification arrives when a background job finishes.\
 """)
+
+
+def test_the_windows_scripts_never_exit_zero_for_a_command_that_has_no_exit_code() -> None:
+    """A process that failed to start leaves `$null`, which `exit` turns into 0, a pass, so each script exits 1 instead.
+
+    PowerShell is not available to run them here; this pins the guards in the script the launcher is given.
+    """
+    launcher = launch_script(
+        'C:\\jobs\\1', 'C:\\project', 'exit 2', exclusive=False, combined=True, log_limit=None, interval=1, wait=5
+    )
+    assert launcher.count('$null -eq $code') == 2
+    assert 'if ($null -eq $process) { Publish 1; exit 1 }' in launcher
 
 
 class _RefusedReads(_WindowsCommandsBackend):

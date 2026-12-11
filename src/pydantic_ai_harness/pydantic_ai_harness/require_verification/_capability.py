@@ -25,7 +25,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
-from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
+from pydantic_ai_harness._shell_command import runs_in_background, shell_command, shell_command_arg
 from pydantic_ai_harness._typeguards import is_mapping, is_tool_return
 from pydantic_ai_harness.file_system._tool_kinds import EDIT_FILE_KIND, WRITE_FILE_KIND
 from pydantic_ai_harness.require_verification._events import CompletionUnverifiedEvent
@@ -80,7 +80,7 @@ DEFAULT_EDIT_COMMANDS: tuple[str, ...] = (
 _ASSIGNMENTS = re.compile(r'^(?:env\s+)?(?:\w+=\S*\s+)*')
 _MASKING = re.compile(r'[|&]')
 _STATEMENT_SEPARATOR = re.compile(r'[;\n]')
-_PROBE = re.compile(r'(?<!\S)(?:--version|--help|-h|--collect-only|--co)(?!\S)')
+_PROBE = re.compile(r'(?<!\S)(?:--version|-V|--help|-h|--collect-only|--co|--exit-zero)(?!\S)')
 _SHORT_CIRCUIT = re.compile(r'(?<![\w/.-])(?:exit|exec|return)\b')
 _FD_DUPLICATION = re.compile(r'(?<!\d)\d*[<>]&(?:\d+|-)')
 _QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
@@ -93,6 +93,8 @@ _FAILED = (
     '[terminated by signal',
 )
 """The last line of a failed command's result from `Shell`'s tools and ACP's `run_command`."""
+_TRUNCATED = '[... output truncated'
+"""The start of a result whose head `Shell`'s `max_output_chars` cut, which keeps the tail."""
 _FILE_EDIT_KINDS = (WRITE_FILE_KIND.id, EDIT_FILE_KIND.id)
 _SUPERVISOR = re.compile(r'PID: \d+ \(supervisor\b')
 """The handles header of the `shell` tool's result, before its output, log, and status lines."""
@@ -195,7 +197,7 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         # A command started in the background is not a check, even if it finished before the tool returned.
         if (
             (command := shell_command(tool_def, args)) is not None
-            and args.get('mode') != 'background'
+            and not runs_in_background(tool_def, args)
             and self._verifies(command)
         ):
             self._started[call.tool_call_id] = self._edits
@@ -363,7 +365,10 @@ def _passed_from_text(result: str) -> bool | None:
         return exit_code == 0 if exit_code is not None else None
     if len(lines) >= 3 and _SUPERVISOR.match(lines[-3]) or result.startswith('Started background command:'):
         return None
-    return not lines[-1].startswith(_FAILED)
+    if lines[-1].startswith(_FAILED):
+        return False
+    # A cut can take the failure trailer with it, so the rest is no evidence of a pass.
+    return None if result.startswith(_TRUNCATED) else True
 
 
 def _passed(result: object) -> bool | None:

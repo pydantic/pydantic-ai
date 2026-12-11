@@ -205,7 +205,8 @@ async def test_an_abandoned_attempt_leaves_the_command_for_the_retry(
     returned = await _activity(timedelta(minutes=5)).run(toolset.shell, _ctx(backend), command, timeout=200)
     assert isinstance(returned.return_value, str)
     assert _pid(returned.return_value) == pid
-    assert 'finished' in returned.return_value and '"exit_code": 0' in returned.return_value
+    # The retry did not launch the job, so no launcher saw its exit: the output is read, the exit code is not.
+    assert 'finished' in returned.return_value and returned.return_value.endswith('"exit_code": null}')
     assert (tmp_path / 'launches.txt').read_text() == 'launch\n'
 
 
