@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -29,11 +32,11 @@ from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
-    compact_now,
     estimate_token_count,
     pin,
 )
 from tests.conftest import legacy_retry_prompt_part
+from tests.harness.compaction._compact import handled
 
 StrategyType = type[SlidingWindowCompaction[None]] | type[SummarizingCompaction[None]]
 
@@ -43,6 +46,25 @@ def strategy_type(request: pytest.FixtureRequest) -> StrategyType:
     if request.param is SlidingWindowCompaction:
         return SlidingWindowCompaction
     return SummarizingCompaction
+
+
+def _make(
+    strategy_type: StrategyType,
+    *,
+    keep_tokens: int | None,
+    tokenizer: Callable[[str], int] | None = None,
+    receipts: bool = False,
+    preserve_first_user_message: bool = True,
+) -> SlidingWindowCompaction[None] | SummarizingCompaction[None]:
+    """*strategy_type* configured with these; a summary carries the first user message, so it isn't kept."""
+    if strategy_type is SummarizingCompaction:
+        return SummarizingCompaction[None](keep_tokens=keep_tokens, tokenizer=tokenizer, receipts=receipts)
+    return SlidingWindowCompaction[None](
+        keep_tokens=keep_tokens,
+        tokenizer=tokenizer,
+        receipts=receipts,
+        preserve_first_user_message=preserve_first_user_message,
+    )
 
 
 def response(text: str) -> ModelResponse:
@@ -71,11 +93,14 @@ class TestCompactionTokenRetention:
             seen.extend(messages)
             return response('done')
 
-        strategy = strategy_type(max_tokens=170_000, keep_tokens=50_000, preserve_first_user_message=False)
+        strategy = _make(strategy_type, keep_tokens=50_000, preserve_first_user_message=False)
         if isinstance(strategy, SummarizingCompaction):
             strategy.model = TestModel(custom_output_text='summary')
         agent = Agent(
-            FunctionModel(answer), deps_type=type(None), instructions='Follow the task.', capabilities=[strategy]
+            FunctionModel(answer),
+            deps_type=type(None),
+            instructions='Follow the task.',
+            capabilities=[CompactionThreshold(tokens=170_000), strategy],
         )
 
         result = await agent.run(message_history=history)
@@ -93,14 +118,18 @@ class TestCompactionTokenRetention:
         self, strategy_type: StrategyType, keep_tokens: int | None
     ) -> None:
         history: list[ModelMessage] = [response('older'), response('recent'), response('newest')]
-        strategy = strategy_type(
-            max_messages=1, keep_messages=1, keep_tokens=keep_tokens, preserve_first_user_message=False
+        strategy = (
+            SummarizingCompaction[None](keep_messages=1, keep_tokens=keep_tokens)
+            if strategy_type is SummarizingCompaction
+            else SlidingWindowCompaction[None](
+                keep_messages=1, keep_tokens=keep_tokens, preserve_first_user_message=False
+            )
         )
 
-        result = await compact_now(strategy, history, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, history, model=TestModel(custom_output_text='summary'))
 
         assert result[-1] is history[-1]
-        assert len(result) == 1 + int(isinstance(strategy, SummarizingCompaction))
+        assert len(result) == 1 + 1
 
     @pytest.mark.parametrize('empty', [False, True])
     async def test_zero_token_history_is_unchanged(self, strategy_type: StrategyType, empty: bool) -> None:
@@ -109,9 +138,7 @@ class TestCompactionTokenRetention:
         snapshot = ModelMessagesTypeAdapter.dump_json(history)
         usage = RunUsage()
 
-        result = await compact_now(
-            strategy_type(max_messages=1, keep_tokens=0), history, model=TestModel(), usage=usage
-        )
+        result = await handled(_make(strategy_type, keep_tokens=0), history, model=TestModel(), usage=usage)
 
         assert result == history
         assert ModelMessagesTypeAdapter.dump_json(result) == snapshot
@@ -119,12 +146,12 @@ class TestCompactionTokenRetention:
 
     async def test_zero_token_mode_keeps_a_zero_token_tail(self, strategy_type: StrategyType) -> None:
         history: list[ModelMessage] = [response('discard'), response('also discard'), response('')]
-        strategy = strategy_type(max_messages=1, keep_tokens=0, tokenizer=len, preserve_first_user_message=False)
+        strategy = _make(strategy_type, keep_tokens=0, tokenizer=len, preserve_first_user_message=False)
 
-        result = await compact_now(strategy, history, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, history, model=TestModel(custom_output_text='summary'))
 
         assert result[-1] is history[-1]
-        assert len(result) == 1 + int(isinstance(strategy, SummarizingCompaction))
+        assert len(result) == 1 + 1
 
     async def test_zero_token_mode_still_preserves_tool_pairs(self, strategy_type: StrategyType) -> None:
         history: list[ModelMessage] = [
@@ -134,12 +161,12 @@ class TestCompactionTokenRetention:
         ]
         suffix = history[1:]
         snapshot = ModelMessagesTypeAdapter.dump_json(suffix)
-        strategy = strategy_type(max_messages=1, keep_tokens=0, tokenizer=len, preserve_first_user_message=False)
+        strategy = _make(strategy_type, keep_tokens=0, tokenizer=len, preserve_first_user_message=False)
 
-        result = await compact_now(strategy, history, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, history, model=TestModel(custom_output_text='summary'))
 
         assert_original_suffix(result, suffix, snapshot)
-        assert len(result) == len(suffix) + int(isinstance(strategy, SummarizingCompaction))
+        assert len(result) == len(suffix) + 1
 
     @pytest.mark.parametrize('retry', [False, True])
     async def test_reused_tool_id_only_retains_the_latest_call(self, strategy_type: StrategyType, retry: bool) -> None:
@@ -157,12 +184,12 @@ class TestCompactionTokenRetention:
         ]
         suffix = history[-2:]
         snapshot = ModelMessagesTypeAdapter.dump_json(suffix)
-        strategy = strategy_type(max_messages=1, keep_tokens=1, tokenizer=len, preserve_first_user_message=False)
+        strategy = _make(strategy_type, keep_tokens=1, tokenizer=len, preserve_first_user_message=False)
 
-        result = await compact_now(strategy, history, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, history, model=TestModel(custom_output_text='summary'))
 
         assert_original_suffix(result, suffix, snapshot)
-        assert len(result) == len(suffix) + int(isinstance(strategy, SummarizingCompaction))
+        assert len(result) == len(suffix) + 1
 
     async def test_transitive_tool_dependencies_extend_the_suffix(self, strategy_type: StrategyType) -> None:
         history: list[ModelMessage] = [
@@ -175,17 +202,17 @@ class TestCompactionTokenRetention:
         ]
         suffix = history[1:]
         snapshot = ModelMessagesTypeAdapter.dump_json(suffix)
-        strategy = strategy_type(
-            max_messages=1,
+        strategy = _make(
+            strategy_type,
             keep_tokens=estimate_token_count(history[-2:], tokenizer=len),
             tokenizer=len,
             preserve_first_user_message=False,
         )
 
-        result = await compact_now(strategy, history, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, history, model=TestModel(custom_output_text='summary'))
 
         assert_original_suffix(result, suffix, snapshot)
-        assert len(result) == len(suffix) + int(isinstance(strategy, SummarizingCompaction))
+        assert len(result) == len(suffix) + 1
 
     @pytest.mark.parametrize('system_count', [1, 2])
     @pytest.mark.parametrize('suffix_kind', ['response', 'system_only', 'retained_pin'])
@@ -204,14 +231,14 @@ class TestCompactionTokenRetention:
         messages: list[ModelMessage] = [ModelRequest(parts=[missing_pin]), response('discard'), *suffix]
         snapshot = ModelMessagesTypeAdapter.dump_json(suffix)
         original_snapshot = ModelMessagesTypeAdapter.dump_json(messages)
-        strategy = strategy_type(
-            max_messages=1,
+        strategy = _make(
+            strategy_type,
             keep_tokens=estimate_token_count(suffix, tokenizer=len),
             tokenizer=len,
             preserve_first_user_message=False,
         )
 
-        result = await compact_now(strategy, messages, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, messages, model=TestModel(custom_output_text='summary'))
 
         assert_original_suffix(result, suffix, snapshot)
         assert ModelMessagesTypeAdapter.dump_json(messages) == original_snapshot
@@ -247,19 +274,19 @@ class TestCompactionTokenRetention:
         ]
         before = ModelMessagesTypeAdapter.dump_json(messages)
         suffix = messages[1:]
-        strategy = strategy_type(
-            max_messages=1,
+        strategy = _make(
+            strategy_type,
             keep_tokens=200 if use_tokenizer else 50,
             tokenizer=len if use_tokenizer else None,
             preserve_first_user_message=False,
         )
 
-        result = await compact_now(strategy, messages, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, messages, model=TestModel(custom_output_text='summary'))
 
         assert_original_suffix(result, suffix, ModelMessagesTypeAdapter.dump_json(suffix))
         assert ModelMessagesTypeAdapter.dump_json(messages) == before
         assert all(message is not messages[0] for message in result)
-        assert len(result) == 2 + int(isinstance(strategy, SummarizingCompaction))
+        assert len(result) == 2 + 1
 
     @pytest.mark.parametrize('minimum', [8, 9, 100])
     @pytest.mark.parametrize('instruction_only', [False, True])
@@ -272,9 +299,9 @@ class TestCompactionTokenRetention:
         ]
         before = ModelMessagesTypeAdapter.dump_json(messages)
         usage = RunUsage()
-        strategy = strategy_type(max_messages=1, keep_tokens=minimum, tokenizer=len)
+        strategy = _make(strategy_type, keep_tokens=minimum, tokenizer=len)
 
-        result = await compact_now(strategy, messages, model=TestModel(), usage=usage)
+        result = await handled(strategy, messages, model=TestModel(), usage=usage)
 
         assert len(result) == len(messages)
         assert all(actual is original for actual, original in zip(result, messages))
@@ -287,16 +314,14 @@ class TestCompactionTokenRetention:
         # not discard the 48k message because it overshoots a 50k target.
         messages: list[ModelMessage] = [response('old'), response('x' * (48 * scale)), response('y' * (3 * scale))]
         snapshot = ModelMessagesTypeAdapter.dump_json(messages[1:])
-        strategy = strategy_type(
-            max_messages=1, keep_tokens=50 * scale, tokenizer=len, preserve_first_user_message=False
-        )
+        strategy = _make(strategy_type, keep_tokens=50 * scale, tokenizer=len, preserve_first_user_message=False)
 
-        result = await compact_now(strategy, messages, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, messages, model=TestModel(custom_output_text='summary'))
 
         assert_original_suffix(result, messages[1:], snapshot)
         assert estimate_token_count(result[-2:], tokenizer=len) == 51 * scale
         assert all(message is not messages[0] for message in result)
-        assert len(result) == (3 if isinstance(strategy, SummarizingCompaction) else 2)
+        assert len(result) == 3
 
     @pytest.mark.parametrize('minimum,retained_count', [(3, 1), (4, 2), (51, 2), (52, 3)])
     async def test_exact_threshold_and_one_token_boundary(
@@ -305,12 +330,12 @@ class TestCompactionTokenRetention:
         messages: list[ModelMessage] = [response('older'), response('x' * 48), response('yyy')]
         suffix = messages[-retained_count:]
         snapshot = ModelMessagesTypeAdapter.dump_json(suffix)
-        strategy = strategy_type(max_messages=1, keep_tokens=minimum, tokenizer=len, preserve_first_user_message=False)
+        strategy = _make(strategy_type, keep_tokens=minimum, tokenizer=len, preserve_first_user_message=False)
 
-        result = await compact_now(strategy, messages, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, messages, model=TestModel(custom_output_text='summary'))
 
         assert_original_suffix(result, suffix, snapshot)
-        expected_extra = int(isinstance(strategy, SummarizingCompaction) and retained_count < len(messages))
+        expected_extra = int(retained_count < len(messages))
         assert len(result) == retained_count + expected_extra
 
     @pytest.mark.parametrize('contents', [[], [''], ['tiny'], ['one', 'two']])
@@ -320,9 +345,9 @@ class TestCompactionTokenRetention:
         messages: list[ModelMessage] = [response(text) for text in contents]
         snapshot = ModelMessagesTypeAdapter.dump_json(messages)
         usage = RunUsage()
-        strategy = strategy_type(max_messages=1, keep_tokens=100, tokenizer=len)
+        strategy = _make(strategy_type, keep_tokens=100, tokenizer=len)
 
-        result = await compact_now(strategy, messages, model=TestModel(), usage=usage)
+        result = await handled(strategy, messages, model=TestModel(), usage=usage)
 
         assert result == messages
         assert all(actual is original for actual, original in zip(result, messages))
@@ -354,13 +379,13 @@ class TestCompactionTokenRetention:
         suffix = messages[-2:] if reply_kind in ('generic_retry', 'legacy_generic_retry') else messages[1:]
         snapshot = ModelMessagesTypeAdapter.dump_json(suffix)
         minimum = estimate_token_count(messages[-2:], tokenizer=len)
-        strategy = strategy_type(max_messages=1, keep_tokens=minimum, tokenizer=len, preserve_first_user_message=False)
+        strategy = _make(strategy_type, keep_tokens=minimum, tokenizer=len, preserve_first_user_message=False)
 
-        result = await compact_now(strategy, messages, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, messages, model=TestModel(custom_output_text='summary'))
 
         assert_original_suffix(result, suffix, snapshot)
         assert all(message is not messages[0] for message in result)
-        assert len(result) == len(suffix) + int(isinstance(strategy, SummarizingCompaction))
+        assert len(result) == len(suffix) + 1
 
     async def test_custom_tokenizer_controls_boundary(self, strategy_type: StrategyType) -> None:
         seen: list[str] = []
@@ -374,12 +399,10 @@ class TestCompactionTokenRetention:
             response('two words'),
             ModelRequest(parts=[UserPromptPart('longsingleword')], instructions='attached instruction ' * 1000),
         ]
-        strategy = strategy_type(
-            max_messages=1, keep_tokens=3, tokenizer=word_tokens, preserve_first_user_message=False
-        )
+        strategy = _make(strategy_type, keep_tokens=3, tokenizer=word_tokens, preserve_first_user_message=False)
         snapshot = ModelMessagesTypeAdapter.dump_json(messages[1:])
 
-        result = await compact_now(strategy, messages, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, messages, model=TestModel(custom_output_text='summary'))
 
         assert_original_suffix(result, messages[1:], snapshot)
         assert 'longsingleword' in seen
@@ -391,31 +414,32 @@ class TestCompactionTokenRetention:
         messages: list[ModelMessage] = [response('discard'), response('abc'), response('xyz')]
         suffix = messages[1:]
         snapshot = ModelMessagesTypeAdapter.dump_json(suffix)
-        strategy = strategy_type(max_messages=1, keep_tokens=1, preserve_first_user_message=False)
+        strategy = _make(strategy_type, keep_tokens=1, preserve_first_user_message=False)
         assert estimate_token_count(messages[-1:]) == 0
         assert estimate_token_count(suffix) == 1
 
-        result = await compact_now(strategy, messages, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, messages, model=TestModel(custom_output_text='summary'))
 
         assert_original_suffix(result, suffix, snapshot)
-        assert len(result) == 2 + int(isinstance(strategy, SummarizingCompaction))
+        assert len(result) == 2 + 1
 
     async def test_first_user_preservation_is_additive(self, strategy_type: StrategyType) -> None:
         first = ModelRequest.user_text_prompt('original user request')
         messages: list[ModelMessage] = [first, response('discard'), response('x' * 48), response('yyy')]
         snapshot = ModelMessagesTypeAdapter.dump_json(messages[-2:])
-        strategy = strategy_type(max_messages=1, keep_tokens=50, tokenizer=len)
+        strategy = _make(strategy_type, keep_tokens=50, tokenizer=len)
 
-        result = await compact_now(strategy, messages, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, messages, model=TestModel(custom_output_text='summary'))
 
-        assert any(message is first for message in result)
+        # A summary carries the first user request rather than keeping it ahead of itself.
+        assert any(message is first for message in result) == (strategy_type is SlidingWindowCompaction)
         assert_original_suffix(result, messages[-2:], snapshot)
         assert all(message is not messages[1] for message in result)
 
     async def test_existing_receipt_in_protected_suffix_is_untouched(self, strategy_type: StrategyType) -> None:
         # Obtain a real receipt from the public API rather than depending on its metadata format.
-        receipted = await compact_now(
-            SlidingWindowCompaction(max_messages=1, keep_messages=2, receipts=True, preserve_first_user_message=False),
+        receipted = await handled(
+            SlidingWindowCompaction(keep_messages=2, receipts=True, preserve_first_user_message=False),
             [response('discarded history'), response('kept')],
             model=TestModel(),
         )
@@ -424,15 +448,15 @@ class TestCompactionTokenRetention:
         suffix: list[ModelMessage] = [response('protected before receipt'), receipt, response('tail')]
         messages: list[ModelMessage] = [response('older prefix'), *suffix]
         snapshot = ModelMessagesTypeAdapter.dump_json(suffix)
-        strategy = strategy_type(
-            max_messages=1,
+        strategy = _make(
+            strategy_type,
             keep_tokens=estimate_token_count(suffix, tokenizer=len),
             tokenizer=len,
             receipts=True,
             preserve_first_user_message=False,
         )
 
-        result = await compact_now(strategy, messages, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, messages, model=TestModel(custom_output_text='summary'))
 
         assert_original_suffix(result, suffix, snapshot)
         assert sum(message is receipt for message in result) == 1
@@ -449,10 +473,12 @@ class TestSummarizingCompactionTokenRetention:
             response('latest response'),
         ]
         strategy: SummarizingCompaction[None] = SummarizingCompaction(
-            max_messages=1, keep_tokens=0, keep_messages=keep_messages, keep_user_messages=True
+            keep_tokens=0,
+            keep_messages=keep_messages,
+            keep_user_messages=True,
         )
 
-        result = await compact_now(strategy, history, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, history, model=TestModel(custom_output_text='summary'))
 
         kept_text = [
             ''.join(item.content for item in part.content if isinstance(item, TextContent))
@@ -471,10 +497,11 @@ class TestSummarizingCompactionTokenRetention:
         suffix = history[1:]
         snapshot = ModelMessagesTypeAdapter.dump_json(suffix)
         strategy: SummarizingCompaction[None] = SummarizingCompaction(
-            max_messages=1, keep_messages=2, keep_user_messages=True
+            keep_messages=2,
+            keep_user_messages=True,
         )
 
-        result = await compact_now(strategy, history, model=TestModel(custom_output_text='summary'))
+        result = await handled(strategy, history, model=TestModel(custom_output_text='summary'))
 
         assert_original_suffix(result, suffix, snapshot)
         assert len(result) == 3
@@ -505,17 +532,15 @@ class TestSummarizingCompactionTokenRetention:
         before = ModelMessagesTypeAdapter.dump_json(messages)
         snapshot = ModelMessagesTypeAdapter.dump_json(suffix)
         strategy: SummarizingCompaction[None] = SummarizingCompaction(
-            max_messages=1,
             keep_messages=1,
             keep_tokens=estimate_token_count(suffix, tokenizer=len),
             tokenizer=len,
             keep_user_messages=keep_user_messages,
             keep_user_messages_max_chars=30,
-            preserve_first_user_message=False,
             receipts=receipts,
         )
 
-        result = await compact_now(strategy, messages, model=FunctionModel(summarize))
+        result = await handled(strategy, messages, model=FunctionModel(summarize))
 
         assert_original_suffix(result, suffix, snapshot)
         assert ModelMessagesTypeAdapter.dump_json(messages) == before
@@ -561,21 +586,19 @@ class TestSummarizingCompactionTokenRetention:
             ModelRequest.user_text_prompt('y' * 30),
         ]
         strategy: SummarizingCompaction[None] = SummarizingCompaction(
-            max_tokens=100,
             keep_tokens=80,
             tokenizer=len,
-            preserve_first_user_message=preserve_first_user_message,
             receipts=receipts,
             model=FunctionModel(summarize),
         )
 
-        compacted = await compact_now(strategy, history, model=TestModel())
+        compacted = await handled(strategy, history, model=TestModel())
         assert calls == 1
         grown: list[ModelMessage] = [*compacted, response('z' * 5)]
         assert estimate_token_count(grown, tokenizer=len) > 100
         snapshot = ModelMessagesTypeAdapter.dump_json(grown)
 
-        result = await compact_now(strategy, grown, model=TestModel())
+        result = await handled(strategy, grown, model=TestModel())
 
         assert calls == 1
         assert len(result) == len(grown)
@@ -584,25 +607,11 @@ class TestSummarizingCompactionTokenRetention:
 
         # Once the newer messages meet the floor without it, the crossing message is summarized.
         newer: list[ModelMessage] = [*grown, response('n' * 80)]
-        result = await compact_now(strategy, newer, model=TestModel())
+        result = await handled(strategy, newer, model=TestModel())
 
         assert calls == 2
         assert result[-1] is newer[-1]
         assert all(message is not history[1] for message in result)
-
-    async def test_prefix_of_only_the_preserved_first_user_turn_is_not_summarized(self) -> None:
-        # The first user turn is kept verbatim alongside any summary, so summarizing it alone
-        # would cost a model call and make the history longer.
-        history: list[ModelMessage] = [ModelRequest.user_text_prompt('o' * 50), response('x' * 60)]
-        snapshot = ModelMessagesTypeAdapter.dump_json(history)
-        usage = RunUsage()
-        strategy: SummarizingCompaction[None] = SummarizingCompaction(max_messages=1, keep_tokens=40, tokenizer=len)
-
-        result = await compact_now(strategy, history, model=TestModel(), usage=usage)
-
-        assert all(actual is original for actual, original in zip(result, history, strict=True))
-        assert ModelMessagesTypeAdapter.dump_json(result) == snapshot
-        assert usage.requests == 0
 
     async def test_model_error_falls_back_to_sliding_window_with_same_minimum(self) -> None:
         calls = 0
@@ -617,22 +626,22 @@ class TestSummarizingCompactionTokenRetention:
         chain: FallbackCompaction[None] = FallbackCompaction(
             fallback_chain=[
                 SummarizingCompaction(
-                    max_messages=1,
                     keep_tokens=50,
                     tokenizer=len,
-                    preserve_first_user_message=False,
                     model=FunctionModel(fail),
                 ),
                 SlidingWindowCompaction(
-                    max_messages=1, keep_tokens=50, tokenizer=len, preserve_first_user_message=False
+                    keep_tokens=50,
+                    tokenizer=len,
+                    preserve_first_user_message=False,
                 ),
             ]
         )
 
-        result = await compact_now(chain, messages, model=TestModel())
+        result = await handled(chain, messages, model=TestModel())
 
         assert calls == 1
-        assert len(result) == 2
+        assert len(result) == 3
         assert_original_suffix(result, messages[1:], ModelMessagesTypeAdapter.dump_json(messages[1:]))
         assert ModelMessagesTypeAdapter.dump_json(messages) == snapshot
 
@@ -640,12 +649,12 @@ class TestSummarizingCompactionTokenRetention:
 @pytest.mark.parametrize(
     'strategy',
     [
-        SlidingWindowCompaction[None](max_messages=1, keep_tokens=10),
-        SlidingWindowCompaction[None](max_messages=1, keep_tokens=0),
-        SlidingWindowCompaction[None](max_messages=1, keep_messages=1),
-        SummarizingCompaction[None](max_messages=1, keep_tokens=10),
-        SummarizingCompaction[None](max_messages=1, keep_tokens=0),
-        SummarizingCompaction[None](max_messages=1, keep_messages=1),
+        SlidingWindowCompaction[None](keep_tokens=10),
+        SlidingWindowCompaction[None](keep_tokens=0),
+        SlidingWindowCompaction[None](keep_messages=1),
+        SummarizingCompaction[None](keep_tokens=10),
+        SummarizingCompaction[None](keep_tokens=0),
+        SummarizingCompaction[None](keep_messages=1),
     ],
     ids=[
         'sliding tokens',
@@ -668,5 +677,5 @@ async def test_the_latest_workspace_response_is_kept(
         ModelResponse(parts=[TextPart('two ' * 100)], workspace_ref=ref),
         ModelRequest(parts=[UserPromptPart('a pasted log ' * 500)]),
     ]
-    result = await compact_now(strategy, history, model=TestModel(custom_output_text='summary'))
+    result = await handled(strategy, history, model=TestModel(custom_output_text='summary'))
     assert result[-2:] == history[-2:]

@@ -485,6 +485,26 @@ Agent.instrument_all(instrumentation_settings)
 
 This setting is particularly useful in production environments where compliance requirements or data sensitivity concerns make it necessary to limit what content is sent to your observability platform.
 
+### Run metadata on model and tool spans
+
+[Run metadata](agent.md#run-metadata) is recorded on the agent run span only, so finding the model requests and tool calls of, say, one tenant means joining on the run. Name the metadata keys to record on the run span and its model request and tool execution spans with `span_metadata_keys`: each is set as a `pydantic_ai.run.metadata.<key>` attribute when one of those spans starts, so it is there even while the run is still going or paused. Only top-level metadata keys are read, a key the run's metadata doesn't have or has as `None` is left out, and values that aren't strings, numbers or booleans are recorded as JSON. Other spans of the run, such as a model request's `model request attempt` spans, don't get them: group those by their parent span.
+
+You choose the keys, so pick ones that are safe to record on these spans: they are recorded regardless of [`include_content`](#excluding-prompts-and-completions). A sub-agent run records its own metadata under its own instrumentation settings.
+
+```python {title="span_metadata_keys.py"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.models.instrumented import InstrumentationSettings
+
+instrumentation_settings = InstrumentationSettings(span_metadata_keys=['tenant'])
+
+agent = Agent(
+    '{{ openai:medium }}',
+    capabilities=[Instrumentation(settings=instrumentation_settings)],
+    metadata={'tenant': 'tenant-123'},
+)
+```
+
 ### Excluding model request parameters
 
 By default, each model request span carries a `model_request_parameters` attribute that serializes the full [`ModelRequestParameters`][pydantic_ai.models.ModelRequestParameters], including the output configuration and every tool definition. Tools that carry large output schemas (some MCP toolsets, for example) can make this attribute big enough to strain span export and inflate memory use. Set `include_model_request_parameters=False` to omit it entirely:

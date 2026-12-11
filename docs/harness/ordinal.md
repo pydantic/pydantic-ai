@@ -150,6 +150,10 @@ from pydantic_ai_harness import Ordinal
 agent = Agent.from_file('agent.yaml', custom_capability_types=[Ordinal])
 ```
 
+## Telemetry
+
+`Ordinal` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records each Ordinal tool call as a tool span.
+
 ## API reference
 
 ::: pydantic_ai_harness.ordinal.Ordinal

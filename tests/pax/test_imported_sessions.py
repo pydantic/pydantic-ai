@@ -1367,6 +1367,24 @@ async def test_resume_command_imports_by_id_and_continues(tmp_path: Path) -> Non
     assert [entry.tags for entry in await store.listing()] == [('claude',)]
 
 
+async def test_the_resume_browser_refresh_keeps_only_the_newest_within_its_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = sessions_service(tmp_path)
+    await service.session.prompt('A Pax session')
+    await service.session.clear()
+    os.utime(claude_session(tmp_path), (2_000, 2_000))
+    listed: list[list[str]] = []
+
+    def refresh(browser: SessionBrowser) -> str:
+        listed.append([entry.title for entry in browser.refresh('', 1, False)])
+        return ''
+
+    monkeypatch.setattr(SessionBrowser, 'run', refresh)
+    assert await service.command([]) == ''
+    assert listed == [['A Pax session']]
+
+
 async def test_resume_browser_lists_imports_beside_saved_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2018,3 +2036,31 @@ def test_resume_completes_import_sources(tmp_path: Path) -> None:
         'codex',
     ]
     assert list(shell.commands.get_completions(Document('/resume claude '), CompleteEvent())) == []
+
+
+def test_claude_code_blocks_pax_does_not_import(tmp_path: Path) -> None:
+    blocks = [
+        {'type': 'tool_reference', 'tool_name': 'Read'},
+        {'type': 'server_tool_use'},
+        {'type': 'document', 'source': {'type': 'text', 'data': 'notes'}},
+    ]
+    path = write_jsonl(
+        tmp_path / 'blocks.jsonl',
+        [
+            claude_entry('u1', None, 'user', blocks),
+            claude_entry('m1', 'u1', 'user', [], isMeta=True),
+            claude_entry('a1', 'm1', 'assistant', [{'type': 'server_tool_use'}], model='claude-opus-5'),
+        ],
+    )
+    messages = claude_code_sessions.messages(path)
+    # Between the import's opening and closing notes, the prompt keeps only the blocks Pax imports.
+    assert parts(messages) == [('ModelRequest', ['UserPromptPart', 'UserPromptPart', 'UserPromptPart'])]
+    prompt = messages[0].parts[1]
+    assert isinstance(prompt, UserPromptPart) and prompt.content == ['Tool loaded: Read', 'notes']
+
+
+def test_claude_code_titles_come_only_from_title_entries(tmp_path: Path) -> None:
+    """Only `custom-title` and `ai-title` entries name the session, though others can hold `-title"`."""
+    prompt = {**claude_entry('u1', None, 'user', 'Typed prompt'), 'cwd': '/w'}
+    path = write_jsonl(tmp_path / 'titled.jsonl', [prompt, {'type': 'summary', 'sub-title': 'x'}])
+    assert claude_code_sessions.header(path) == Header(native_id='titled', cwd='/w', title='Typed prompt')

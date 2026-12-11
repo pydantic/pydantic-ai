@@ -26,7 +26,6 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
-from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness.file_system._events import FileOperation
 from pydantic_ai_harness.file_system._tool_kinds import (
@@ -392,7 +391,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if (
             asked is not None
             and not person_only
-            and not in_durable_context(ctx)
+            and not ctx.durability.active
             and answered is not None
             and answered.remember
         ):
@@ -400,7 +399,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         return decision._replace(verdict='allow', source='approved')
 
     def _remembered(self, ctx: RunContext[AgentDepsT], tool_name: str, asked: _Asked) -> bool:
-        if in_durable_context(ctx):
+        if ctx.durability.active:
             # In-process memory would not survive a replay or a move to another worker; history does.
             remembered = _Remembered(conversation_id=ctx.conversation_id, subject=asked.subject, creates=asked.creates)
             return _remembered_in(ctx.messages, remembered, tool_name)
@@ -417,7 +416,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
     ) -> Any:
         """Inside a durable run, record a call approved with `remember=True` in its `ToolReturnPart`'s metadata."""
         answered = _answered(ctx.tool_call_metadata)
-        if not (ctx.tool_call_approved and in_durable_context(ctx) and answered is not None and answered.remember):
+        if not (ctx.tool_call_approved and ctx.durability.active and answered is not None and answered.remember):
             return result
         asked = (await self._decide(ctx, self.mode_for(ctx), tool_def=tool_def, args=args)).asked
         if asked is None or asked.person_only or _nests_tool_return(result):
@@ -557,7 +556,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return True
         if not self.protected_paths:
             return False
-        durable = in_durable_context(ctx)
+        durable = ctx.durability.active
         if action == 'write':
             # Each path the call changes: both ends of a move, which removes its source, and a copy's destination.
             for path in written_paths(tool_def.tool_kind, args) or ():
