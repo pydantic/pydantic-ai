@@ -1160,8 +1160,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
 
     The same goes for a `FileUrl` that names a file some model passes on for its provider to resolve
     with the application's credentials rather than fetching publicly: Gemini Files API URLs in any
-    form, including a bare `files/<id>` name, Cloud Storage URLs on `storage.googleapis.com`, and
-    any URL without a scheme. Ordinary public `http(s)` URLs are kept.
+    form, including a bare `files/<id>` name, Cloud Storage URLs on `storage.googleapis.com`, YouTube
+    URLs (which `GoogleModel` sends for Google to fetch, on Google Cloud with the application's
+    credentials), and any URL without a scheme. Other public `http(s)` URLs are kept.
 
     Like a non-HTTP `FileUrl`, an `UploadedFile` references an object that the model provider
     fetches using the server-side IAM role or service account, so a client that can supply
