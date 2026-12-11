@@ -147,17 +147,24 @@ async def _wait_finished(job: BackgroundShellJob) -> int | None:
 
 def _pid_state(pid: int) -> str:
     proc = Path(f'/proc/{pid}/stat')
-    return proc.read_text(encoding='utf-8').split(') ')[1][0] if proc.exists() else 'no /proc entry'
+    return proc.read_text(encoding='utf-8').split(') ')[1][0] if proc.exists() else 'unknown'
 
 
 def _is_alive_state(state: str) -> bool:
-    return state != 'no /proc entry' and state != 'Z'
+    return state != 'Z' and state != 'unknown'
 
 
 async def _wait_alive(job: BackgroundShellJob) -> None:
     # The launcher waits for the wrapper's `status.json` before returning its pid, so the supervisor
     # already exists; this only absorbs scheduling lag before `kill -0` can see it.
     state = _pid_state(job.pid)
+    if state == 'unknown':
+        # No `/proc` (e.g. macOS): the state probe cannot distinguish alive from dead, so rely on `is_alive()`.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # real-wait: the detached supervisor becomes visible to `kill -0` once the OS schedules it
+            while not await job.is_alive():
+                await anyio.sleep(0.02)
+        return
     if not _is_alive_state(state):
         pytest.skip(f'supervisor pid {job.pid} already dead before liveness check (state: {state})')
     try:

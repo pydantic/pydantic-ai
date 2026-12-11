@@ -287,7 +287,7 @@ Background commands and the `shell` tool keep their status and output in files, 
 
 `Shell` does not wake an agent on its own when a background command exits. Instead, `Shell` emits `CommandBackgroundedEvent` (carrying an in-process `BackgroundShellJob` handle, excluded from serialization) whenever `start_command` or `shell` (in background mode or after a foreground timeout) leaves a job running, and `CommandCollectedEvent` when `check_command` collects a finished job or `stop_command` stops one.
 
-A host (such as a CLI or session runner) can attach `ShellJobWatcher` from `pydantic_ai_harness.shell` (also exported from `pydantic_ai_harness`) and its `ShellJobWatcher.reports(...)` delivery capability:
+A host (such as a CLI or session runner) can attach `ShellJobWatcher` from `pydantic_ai_harness.shell` (also exported from `pydantic_ai_harness`) and its `ShellJobWatcher.reports()` delivery capability:
 
 | Export | Role |
 |---|---|
@@ -297,7 +297,7 @@ A host (such as a CLI or session runner) can attach `ShellJobWatcher` from `pyda
 | `ShellJobWatcher` | Host-owned watcher polling `status()` (with throttled `is_alive()` checks via `liveness_check_interval`), queuing notices per conversation, and calling an injected `wake()` when idle. |
 | `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) telling the model a job exited so it reads output through its normal tools (`check_command` or reading the log), keeping all `after_tool_execute` hooks and guardrails in the path. |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming which tool launched the job. |
-| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them on `EnqueuedMessagesEvent`, and settles jobs on `CommandCollectedEvent`. Hosts get it from `watcher.reports(...)`, not by constructing it. |
+| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them on `EnqueuedMessagesEvent`, and settles jobs on `CommandCollectedEvent`. Hosts get it from `watcher.reports()`, not by constructing it. |
 
 `wake()` takes no arguments and is called synchronously (including from inside an ending run), so it must schedule a run for the active conversation rather than starting one inline; `can_wake()` reports whether the host may schedule one now, and the watcher only calls `wake()` when it returns `True` for that conversation. A notice queued while a run is active is delivered into that run; one queued while the host is idle wakes it, and the woken run receives the notice as `'asap'`. The run's `conversation_id` must match what the watcher's `conversation_id` callable returns, or jobs are not watched.
 
@@ -370,7 +370,7 @@ polls the status file.
 The command outlives the agent run and the event loop, so a server the model
 starts keeps serving for as long as the workspace does. `Shell` does not wake the agent
 when the command finishes on its own; the model polls, uses `run_command` with
-`BackgroundTools`, or relies on a host using `ShellJobWatcher.reports(...)` (above). Cancelling a foreground call kills the command. Logs
+`BackgroundTools`, or relies on a host using `ShellJobWatcher.reports()` (above). Cancelling a foreground call kills the command. Logs
 that were handed back are never deleted: clean them up yourself, and keep
 verbose commands' output bounded.
 

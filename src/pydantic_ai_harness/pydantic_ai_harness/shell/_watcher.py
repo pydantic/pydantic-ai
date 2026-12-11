@@ -6,6 +6,7 @@ import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
+from typing import Any
 
 import anyio
 from anyio import CancelScope, create_task_group
@@ -16,6 +17,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentNode,
     NodeResult,
+    ValidatedToolArgs,
     WrapRunHandler,
     on_event,
 )
@@ -25,10 +27,13 @@ from pydantic_ai.messages import (
     InstructionPart,
     OperatorSource,
     OperatorText,
+    ToolCallPart,
+    ToolReturn,
+    ToolReturnPart,
 )
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai.tools import DeferredToolRequests, RunContext
+from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._report_delivery import DeliveryTracker, enqueue_while_open
 from pydantic_ai_harness.shell._capability import Shell
@@ -166,6 +171,7 @@ class ShellJobWatcher:
         self._settled_jobs: dict[str, set[str]] = {}
         self._pending: dict[str, list[_CompletedJob]] = {}
         self._delivery: DeliveryTracker[str, _CompletedJob, _RunReceiver] = DeliveryTracker()
+        self._observed: dict[str, set[str]] = {}
 
     @property
     def is_open(self) -> bool:
@@ -284,40 +290,53 @@ class ShellJobWatcher:
             ):
                 self._wake_if_active(conversation_id)
 
-    async def _drain_when_idle(self, conversation_id: str | None) -> None:
-        """Settle jobs this run already saw finish, then enqueue the rest as `'when_idle'` before a run ends."""
+    def _drain_when_idle(self, conversation_id: str | None) -> None:
+        """Settle jobs this run observed finished, then enqueue the rest as `'when_idle'` before a run ends.
+
+        Only jobs a `shell` call in this run reported as finished (`_observed`) are settled undelivered;
+        a completion the run never observed — a build that finished while the model worked elsewhere in
+        the turn — still drains as `'when_idle'`.
+        """
         cid = conversation_id or self._conversation_id()
-        await self._settle_observed(cid)
+        for job_id in self._observed.pop(cid, set()):
+            self.on_job_collected(job_id, conversation_id=cid)
         receiver = self._delivery.active(cid)
         if receiver is None or not self._pending.get(cid):
             return
         self._drain_pending(cid, receiver, priority='when_idle')
 
-    async def _settle_observed(self, conversation_id: str) -> None:
-        """Settle watched jobs whose finished status a `shell` call in this run already reported.
+    def _note_shell_observed(
+        self, conversation_id: str | None, tool_name: str, call: ToolCallPart, result: object
+    ) -> None:
+        """Record jobs this run referenced in a tool call, so only observed finishes settle at run end.
 
         Only `CommandCollectedEvent` settles a job, and only `check_command` and `stop_command` emit it, so a
-        job the model killed or status-read through `shell` stayed pending and its notice extended the active
-        turn with a paid request after the model had already acted. A job whose status this run's `shell` calls
-        already finished keeps no watch; a completion the watcher already recorded for this run is dropped
-        undelivered; a job still running keeps its watch.
+        job the model killed or read the published status of through `shell`/`read_file` in this run would
+        otherwise extend the turn with a notice for something the model already acted on. A tool call that
+        names a job's output/status paths (or its directory/job id, as in a `kill` issued against its PID's
+        status-file wait) is the run observing that job; a job the run never referenced keeps its pending
+        completion and still drains as `'when_idle'` at run end.
         """
-        for job_id, watched in list(self._watched.items()):
+        if conversation_id is None:
+            return
+        # The call's arguments name the job the model acted on (a status-file path, a kill's status wait);
+        # the result's return text carries the job directory's paths when it reported its own finished job.
+        content = (
+            result.return_value
+            if isinstance(result, ToolReturn)
+            else result.content
+            if isinstance(result, ToolReturnPart)
+            else result
+        )
+        finished = isinstance(content, str) and '"exit_code":' in content and '"exit_code": null' not in content
+        for watched in self._watched.values():
             if watched.conversation_id != conversation_id:
                 continue
-            running = True
-            try:
-                # The watcher may be parked inside `status()` (e.g. a test gate): read the published status
-                # without awaiting that poll, so a run never hangs on it. The wait only covers the read itself.
-                with anyio.move_on_after(0.5):
-                    running, _exit_code = await watched.job.status()
-            except (WorkspaceError, OSError):
-                continue
-            if not running:
-                self.on_job_collected(job_id, conversation_id=conversation_id)
-        for completion in self._pending.get(conversation_id, []):
-            self._settled_jobs.setdefault(conversation_id, set()).add(completion.job_id)
-        self._pending.pop(conversation_id, None)
+            job = watched.job
+            for name in (job.output_path, job.status_path, f'/{job.job_id}/'):
+                if name in str(call.args_as_dict()) or (finished and isinstance(content, str) and name in content):
+                    self._observed.setdefault(conversation_id, set()).add(job.job_id)
+                    break
 
     def _drain_pending(
         self,
@@ -461,7 +480,7 @@ class ShellJobReports(AbstractCapability[object]):
     ) -> NodeResult[object]:
         """Enqueue uncollected mid-turn completion notices as `'when_idle'` right before the run ends."""
         if isinstance(result, End) and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
-            await self.watcher._drain_when_idle(ctx.conversation_id)  # pyright: ignore[reportPrivateUsage]
+            self.watcher._drain_when_idle(ctx.conversation_id)  # pyright: ignore[reportPrivateUsage]
         return result
 
     @on_event(EnqueuedMessagesEvent)
@@ -478,6 +497,19 @@ class ShellJobReports(AbstractCapability[object]):
         job = event.job
         if job is not None:
             self.watcher.on_job_started(job)
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        """Settle jobs a `shell` call in this run already reported finished, before the end-of-run drain."""
+        self.watcher._note_shell_observed(ctx.conversation_id, call.tool_name, call, result)  # pyright: ignore[reportPrivateUsage]
+        return result
 
     def get_instructions(self) -> Callable[[RunContext[object]], InstructionPart]:
         """Tell the model about automatic background-job notifications when active, cache-safely."""
