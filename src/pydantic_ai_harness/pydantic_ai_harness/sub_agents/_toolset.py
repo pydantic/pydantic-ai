@@ -482,6 +482,26 @@ def _emits_events(ctx: RunContext[AgentDepsT]) -> bool:
     return tool_def is not None and tool_def.capability_id is not None
 
 
+class _StandaloneSubAgents(AbstractCapability[Any]):
+    """Stands in as the capability a directly registered toolset's spans are recorded for, as no capability contributed it."""
+
+    telemetry_namespace = 'sub_agents'
+
+
+_STANDALONE_SUB_AGENTS = _StandaloneSubAgents()
+
+
+def _recording_ctx(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
+    """`ctx` as a capability's, so `ctx.instrumentation` records with it.
+
+    A `SubAgentToolset` registered directly in `Agent(toolsets=[...])` has no owning capability, so its spans are
+    recorded for a stand-in in the same namespace. A durable unit's context records without a capability already.
+    """
+    if isinstance(ctx, DurableRunContext) or _emits_events(ctx):
+        return ctx
+    return ctx._attributed_to(_STANDALONE_SUB_AGENTS)  # pyright: ignore[reportPrivateUsage]
+
+
 def _tree_has(toolset: AbstractToolset[AgentDepsT], predicate: Callable[[AbstractToolset[AgentDepsT]], bool]) -> bool:
     """Whether a toolset in `toolset`'s tree matches `predicate`."""
     found = False
@@ -1304,14 +1324,12 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         return {name: sub_agent for name, (_, sub_agent) in self._created.get(ctx.run_id or '', {}).items()}
 
     def _telemetry(self, ctx: RunContext[AgentDepsT]) -> TaskTelemetry:
-        # A directly registered toolset isn't a capability's, and `ctx.instrumentation` is for capabilities.
-        recorded = isinstance(ctx, DurableRunContext) or _emits_events(ctx)
         # Decided by name, not by this run's created agents: a task outlives the run that created its agent.
         configured = {*self._agents, *self._remote, *([SELF_AGENT_NAME] if self._include_self else [])}
         if (owner := DelegationTasks.current()) is not None:
             # The application gave a bound owner its agents, which resolve before this toolset's.
             configured.update(owner.agents)
-        return TaskTelemetry(ctx=ctx if recorded else None, configured_names=frozenset(configured))
+        return TaskTelemetry(ctx=_recording_ctx(ctx), configured_names=frozenset(configured))
 
     def _owner(self) -> DelegationTasks:
         owner = DelegationTasks.current()
@@ -1996,8 +2014,6 @@ def _record_ended(
     delegation ends within its tool call, so its end goes on that call's `execute_tool` span.
     """
     ctx = telemetry.ctx
-    if ctx is None:
-        return
     attributes: dict[str, str] = {'pydantic_ai.sub_agents.outcome': outcome}
     if model is not None:
         attributes['pydantic_ai.sub_agents.model'] = model

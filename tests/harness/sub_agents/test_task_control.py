@@ -2710,8 +2710,8 @@ class TestTaskControlTelemetry:
         assert isinstance(attributes['pydantic_ai.sub_agents.task_id'], str)
         assert attributes['pydantic_ai.capability.namespace'] == 'sub_agents'
 
-    async def test_a_directly_registered_toolset_records_nothing(self) -> None:
-        """Without `SubAgents`, no capability owns the toolset, so it doesn't record through `ctx.instrumentation`."""
+    async def test_a_directly_registered_toolset_records_its_decisions(self) -> None:
+        """Without `SubAgents`, no capability owns the toolset, so it records for a stand-in in the same namespace."""
         toolset = SubAgentToolset[Any](
             agents={'researcher': researcher(), 'limited': researcher(max_calls=0)},
             forward_usage=True,
@@ -2742,10 +2742,31 @@ class TestTaskControlTelemetry:
                 with owner.bind():
                     await parent.run('Go.')
                 await owner.wait_children(None)
-        assert [record.outcome for record in owner.records.values()] == ['ok']
-        assert decisions(exporter) == []
-        for span in exporter.get_finished_spans():
-            assert not [key for key in span.attributes or {} if key.startswith('pydantic_ai.sub_agents.')]
+        assert decisions(exporter) == [
+            (
+                'sub_agents task backgrounded',
+                {'pydantic_ai.sub_agents.agent_name': 'researcher', 'pydantic_ai.sub_agents.reason': 'requested'},
+            ),
+            (
+                'sub_agents task settled',
+                {
+                    'pydantic_ai.sub_agents.agent_name': 'researcher',
+                    'pydantic_ai.sub_agents.outcome': 'ok',
+                    'pydantic_ai.sub_agents.model': 'test:test',
+                },
+            ),
+        ]
+        spans = exporter.get_finished_spans()
+        assert {
+            (span.attributes or {}).get('pydantic_ai.capability.namespace')
+            for span in spans
+            if span.name.startswith('sub_agents ')
+        } == {'sub_agents'}
+        assert not [span for span in spans if 'pydantic_ai.capability.id' in (span.attributes or {})]
+        [limited, _] = [span for span in spans if span.name == 'execute_tool delegate_task']
+        assert {
+            key: value for key, value in (limited.attributes or {}).items() if key.startswith('pydantic_ai.sub_agents.')
+        } == {'pydantic_ai.sub_agents.agent_name': 'limited', 'pydantic_ai.sub_agents.outcome': 'max_calls'}
 
     @pytest.mark.parametrize('include_content', [False, True])
     async def test_a_listener_answer_is_a_span(self, include_content: bool) -> None:

@@ -346,7 +346,7 @@ A child run has its own `conversation_id`, so adding up cost by `gen_ai.conversa
 
 A veto reason, question, or answer, and the name of an agent the model created, are recorded only when the run's instrumentation includes content. While a run waits for its background tasks, core's `in_flight drain` span covers the wait.
 
-A `SubAgentToolset` registered directly in `Agent(toolsets=[...])` has no owning capability, so it records none of these, as it emits no [events](#events). Besides sending remote tasks over their `transport`, `SubAgents` makes no model or network calls of its own: the child runs' model requests are core spans under the delegation.
+A `SubAgentToolset` registered directly in `Agent(toolsets=[...])` has no owning capability, so its spans carry `pydantic_ai.capability.namespace` but no `pydantic_ai.capability.id`. Besides sending remote tasks over their `transport`, `SubAgents` makes no model or network calls of its own: the child runs' model requests are core spans under the delegation.
 
 ## Task control
 

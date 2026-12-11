@@ -79,8 +79,8 @@ class TaskTelemetry:
     content.
     """
 
-    ctx: RunContext[Any] | None
-    """The delegating run's context, or `None` when no capability owns the toolset, so nothing is recorded."""
+    ctx: RunContext[Any]
+    """The delegating run's context, as the context of the capability its decisions are recorded for."""
     configured_names: frozenset[str] = frozenset()
     """Agent names the application configured. Any other name was chosen by the model, by creating that agent, so it
     is recorded only as content."""
@@ -105,8 +105,6 @@ class TaskTelemetry:
         `after_tool_call` is for a decision made after the tool call that led to it returned, such as a background
         task settling: it goes under the run's span, linked to that call's span, not under the ended call's span.
         """
-        if self.ctx is None:
-            return
         name_attributes, name_content = self.agent_name_attributes(agent_name)
         recorded = {**name_attributes, **(attributes or {})}
         if task_id is not None:
