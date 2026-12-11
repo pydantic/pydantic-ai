@@ -117,8 +117,8 @@ def test_measured_cells_only_go_up() -> None:
     )
     assert dict(measured) == snapshot(
         {
-            'dbos': 56,
-            'temporal': 56,
+            'dbos': 57,
+            'temporal': 57,
             'prefect': 1,
             'aws_lambda': 1,
             'absurd': 1,

@@ -1061,6 +1061,13 @@ ENGINE_SUPPORT: Mapping[str, Mapping[Engine, Support]] = {
             raises=r'`BrowserUse` does not support durable execution with',
         ),
     },
+    'SubAgents': {
+        'dbos': Support(
+            'broken',
+            "a plain delegation runs inline in the workflow, so recovery sends the delegate's model requests again",
+            issue=16919,
+        ),
+    },
     'Timers': {
         engine: Support(
             'refused',

@@ -1015,7 +1015,23 @@ CASES: dict[str, CapabilityCase] = {
                 SubAgents[None](agents=[SubAgent(Agent(TestModel(), name='beta'))]),
             ),
             _check_sub_agents,
-        )
+        ),
+        calls=Calls(
+            (('delegate_task', {'agent_name': 'helper', 'task': 'Summarize the notes.'}),),
+            lambda _: SubAgents[None](
+                agents=[
+                    SubAgent(
+                        Agent(
+                            counting_model('sub_agents.helper', lambda _: ModelResponse(parts=[TextPart('summary')])),
+                            name='helper',
+                        )
+                    )
+                ]
+            ),
+            # Under DBOS the delegation runs inline in the workflow, so recovery sends the helper's request again: its
+            # `ENGINE_SUPPORT` cell is `broken`.
+            durable_steps=DurableSteps(temporal=('toolset__sub_agents__call_tool',), requests=('sub_agents.helper',)),
+        ),
     ),
     'AdaptiveReasoning': CapabilityCase(
         Combines(
