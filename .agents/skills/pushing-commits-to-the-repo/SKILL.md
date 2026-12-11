@@ -56,8 +56,8 @@ After addressing comments, obtain a clean approval on the resulting head.
 Resolve every review thread.
 
 Douwebot posts as `github-actions[bot]` through the trusted [PR Bots publisher](../../../.github/workflows/bots.yml).
-Verify its successful run and `<!-- douwebot:review run=<id> head=<sha> engine=<claude|opencode|opencode-zai> -->` receipt.
-Legacy receipts omit `engine` or carry `engine=opencode-deepinfra`.
+Verify its successful run and `<!-- douwebot:review run=<id> head=<sha> engine=<claude|opencode|opencode-refuseless> -->` receipt.
+Legacy receipts omit `engine` or carry `engine=opencode-zai` or `engine=opencode-deepinfra`.
 Retired gh-aw review workflows (`CI Review`, `UI security review`) used the same bot account with separate gh-aw receipts; they cannot satisfy this bar.
 Associate inline comments with the `head=` in their parent review's receipt, or with the comment's `original_commit_id` when the parent has none, because GitHub can move both a review's and a comment's `commit_id` after a push.
 A clean, maintainer-authorized `douwebot:review-agent-config` approval satisfies the same requirement for protected paths.

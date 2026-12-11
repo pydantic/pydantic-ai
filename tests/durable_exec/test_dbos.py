@@ -8947,6 +8947,46 @@ async def test_dbos_child_workflow_via_set_tool_metadata(dbos: DBOS) -> None:
     assert (await agent.run('Go.', deps='deps')).output == '{"delegate":"deps in None"}'
 
 
+async def test_dbos_child_workflow_tool_attributed_to(dbos: DBOS) -> None:
+    """A child workflow's tool answers `attributed_to` as the run would: refused for a capability's tool, allowed otherwise.
+
+    The child workflow rebuilds the tool's run context without a tool manager, so the tool's capability crosses with it.
+    """
+    child_workflow: dict[str, Any] = {'dbos': {'child_workflow': {}}}
+
+    async def borrow(ctx: RunContext[object]) -> str:
+        try:
+            ctx.attributed_to(Capability[object](id='borrowed'))
+        except UserError as exc:
+            return str(exc)
+        return 'attributed'
+
+    def build(name: str, *, capability_tool: bool, durable: bool) -> Agent[object, str]:
+        owner = Capability[object](id='owner')
+        if capability_tool:
+            owner.tool(metadata=child_workflow)(borrow)
+        return Agent(
+            TestModel(),
+            deps_type=object,
+            name=name,
+            tools=[] if capability_tool else [Tool(borrow, metadata=child_workflow)],
+            capabilities=[owner, *([DBOSDurability[object]()] if durable else [])],
+        )
+
+    capability_tool = build('child_wf_attributed_to_capability_tool', capability_tool=True, durable=True)
+    application_tool = build('child_wf_attributed_to_application_tool', capability_tool=False, durable=True)
+
+    @DBOS.workflow()
+    async def run_agents() -> tuple[str, str]:
+        return (await capability_tool.run('Go.')).output, (await application_tool.run('Go.')).output
+
+    refused, allowed = await run_agents()
+    in_process = await build('child_wf_attributed_to_plain', capability_tool=True, durable=False).run('Go.')
+    assert 'This context already belongs to capability' in refused
+    assert refused == in_process.output
+    assert allowed == snapshot('{"borrow":"attributed"}')
+
+
 async def test_dbos_child_workflow_tool_executed_again_by_capability(dbos: DBOS) -> None:
     """A capability that executes a tool call again gets a new child workflow, not the first one's result."""
     attempts: list[str | None] = []
