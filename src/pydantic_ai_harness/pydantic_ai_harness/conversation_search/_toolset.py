@@ -14,6 +14,7 @@ import inspect
 import json
 import math
 import typing
+import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, assert_never, get_args
 
@@ -413,6 +414,8 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             _reject_scan_options(max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
         self._source = source
         self._max_scanned_messages = max_scanned_messages
+        # One warning per toolset instance, so a retrying model does not repeat it on every call.
+        self._scan_limit_warned = False
         self._max_matches = max_matches
         self._context_lines = context_lines
         self._params = Bm25Params(k1=bm25_k1, b=bm25_b)
@@ -552,6 +555,18 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 f'the newest {len(flat_index_lines)} of {total_messages} persisted messages; '
                 'older messages were not searched'
             )
+            # The model sees the cut in the tool result; the developer who set up a long session does not,
+            # so surface it once per toolset instance rather than on every truncated search.
+            if not self._scan_limit_warned:
+                self._scan_limit_warned = True
+                warnings.warn(
+                    f'ConversationSearchToolset scored the newest {len(flat_index_lines)} of '
+                    f'{total_messages} in-scope messages because max_scanned_messages='
+                    f'{self._max_scanned_messages}; older messages were not searched. Raise '
+                    'max_scanned_messages or pass a SqliteIndexedHistorySource to search the whole history.',
+                    UserWarning,
+                    stacklevel=2,
+                )
         if not ranked:
             return f"No matches for '{echoed}' in {searched}."
 
