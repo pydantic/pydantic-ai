@@ -171,10 +171,10 @@ A source counts as searchable when it has a `search` method, even if it also imp
 
 The instruction `ConversationSearch` adds follows `search_when`:
 
-- `'when_needed'` (default): search when the task depends on earlier work, and check first when it names someone or something there is history with.
+- `'when_needed'` (default): search when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there is history with.
 - `'always'`: search before acting. It costs more per task. `domain` names what the past runs are about, as in `domain='customer support'`.
 
-Some models, such as GPT models and small models, may need the second line while others don't. Set `search_when='always'` when the agent runs on one of them, or keep the default and add the line per model with [ModelInstructions](../capabilities/model-instructions.md):
+You can also ask only particular models to search before acting, such as GPT models and small models. Set `search_when='always'` when the agent runs on one of them, or keep the default and add a line per model with [ModelInstructions](../capabilities/model-instructions.md):
 
 ```python
 from pydantic_ai import Agent

@@ -69,7 +69,6 @@ its final answers, and any feedback it received.
 _DESCRIPTION_WHEN = """\
 When to use:
 - You need to recall exact details from earlier in the conversation
-- The conversation summary or a compaction receipt lacks a detail you need
 - You need specific code, file paths, or decisions from a past run
 
 When NOT to use:
