@@ -22,7 +22,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers import _claude_agent_sessions
     from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
 
-    from .claude_code_fake import FakeClaudeCode, FakeResponse, FakeSession, text, tool_use
+    from .claude_code_fake import FakeClaudeCode, FakeResponse, FakeSession, frame_shape, text, tool_use
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='claude-agent-sdk not installed'),
@@ -51,13 +51,6 @@ def fork_points(agent: Agent[None, str]) -> list[tuple[str, str]]:
     assert isinstance(provider, ClaudeAgentProvider)
     points = provider._sessions.fork_points.values()  # pyright: ignore[reportPrivateUsage]
     return [(point.session_id, point.message_uuid) for point in points]
-
-
-def frame_shape(session: FakeSession) -> list[tuple[str, list[str], bool]]:
-    return [
-        (frame['type'], [block['type'] for block in frame['message']['content']], frame.get('shouldQuery', True))
-        for frame in session.frames
-    ]
 
 
 async def test_the_next_run_forks_the_last_ones_transcript():

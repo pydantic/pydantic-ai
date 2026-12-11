@@ -517,3 +517,11 @@ class FakeSession(Transport):
         name = block['name'].removeprefix('mcp__pydantic_ai__')
         result = await self._mcp('tools/call', {'name': name, 'arguments': block['input']})
         self.tool_results.append({'tool_use_id': block['id'], **result['result']})
+
+
+def frame_shape(session: FakeSession) -> list[tuple[str, list[str], bool]]:
+    """Each frame a session was sent: its role, its content block types, and whether it queried the model."""
+    return [
+        (frame['type'], [block['type'] for block in frame['message']['content']], frame.get('shouldQuery', True))
+        for frame in session.frames
+    ]

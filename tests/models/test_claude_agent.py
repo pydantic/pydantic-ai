@@ -68,6 +68,7 @@ with try_import() as imports_successful:
         FakeClaudeCode,
         FakeResponse,
         FakeSession,
+        frame_shape,
         restart,
         structured_output,
         text,
@@ -87,14 +88,6 @@ def claude_agent(*responses: FakeResponse) -> tuple[ClaudeAgentModel, FakeClaude
     provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
     # Each test scripts every request it expects; `test_a_failed_request_is_retried` covers the default retries.
     return ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0}), fake
-
-
-def frame_shape(session: FakeSession) -> list[tuple[str, list[str], bool]]:
-    """Each frame a session was sent: its role, its content block types, and whether it queried the model."""
-    return [
-        (frame['type'], [block['type'] for block in frame['message']['content']], frame.get('shouldQuery', True))
-        for frame in session.frames
-    ]
 
 
 def test_infer_model():

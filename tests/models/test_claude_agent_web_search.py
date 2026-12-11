@@ -24,7 +24,7 @@ with try_import() as imports_successful:
     from pydantic_ai.models.claude_agent import ClaudeAgentModel
     from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
 
-    from .claude_code_fake import FakeClaudeCode, FakeResponse, FakeSession, text, tool_use, web_search_use
+    from .claude_code_fake import FakeClaudeCode, FakeResponse, frame_shape, text, tool_use, web_search_use
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='claude-agent-sdk not installed'),
@@ -49,13 +49,6 @@ def claude_agent(*responses: FakeResponse) -> tuple[ClaudeAgentModel, FakeClaude
 
 def search_call() -> FakeResponse:
     return FakeResponse([web_search_use('toolu_1', 'pydantic ai release')], stop_reason='tool_use')
-
-
-def frame_shape(session: FakeSession) -> list[tuple[str, list[str], bool]]:
-    return [
-        (frame['type'], [block['type'] for block in frame['message']['content']], frame.get('shouldQuery', True))
-        for frame in session.frames
-    ]
 
 
 async def test_claude_codes_web_search_comes_back_as_native_tool_parts():

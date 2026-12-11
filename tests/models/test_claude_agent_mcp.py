@@ -28,8 +28,8 @@ with try_import() as imports_successful:
         NOTHING,
         FakeClaudeCode,
         FakeResponse,
-        FakeSession,
         external_tool_use,
+        frame_shape,
         restart,
         text,
         tool_use,
@@ -58,13 +58,6 @@ def claude_agent(*responses: FakeResponse, **script: Any) -> tuple[ClaudeAgentMo
     provider = ClaudeAgentProvider()
     provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
     return ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0}), fake
-
-
-def frame_shape(session: FakeSession) -> list[tuple[str, list[str], bool]]:
-    return [
-        (frame['type'], [block['type'] for block in frame['message']['content']], frame.get('shouldQuery', True))
-        for frame in session.frames
-    ]
 
 
 def guide_call() -> FakeResponse:
