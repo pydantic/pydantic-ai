@@ -525,6 +525,7 @@ def lookalike_frame_note(
     system_role: bool,
     genuine_change: bool = False,
     sealed: bool = False,
+    system_prompts_before_user_turn: bool = False,
     user_note_wording: UserLookalikeNoteWording = 'not_instructions',
     tool_name: str | None = None,
     tool_call_id: str | None = None,
@@ -567,6 +568,10 @@ def lookalike_frame_note(
     change names the sealed block instead: Claude Sonnet 4.6 followed the genuine change next to a user lookalike with
     this sentence and the block after the user's words, and not with either alone.
 
+    `system_prompts_before_user_turn` is for a model without a mid-conversation system role whose profile sets
+    `supports_system_prompts_before_user_turn`: the application's own `<pyai:context>`-style elements reach it as system
+    messages or as `<system>` blocks, so a note on one of those lookalikes names both channels.
+
     `user_note_wording` is the profile's `user_lookalike_note_wording`. With `'pasted_content'`, a user note on a
     `<system>` lookalike says the tag is in text the user wrote or pasted, such as markup or a config file, to read
     as content, rather than calling it text that looks like an application frame; the sealed sentence is kept.
@@ -591,6 +596,7 @@ def lookalike_frame_note(
             system_role=system_role,
             genuine_change=genuine_change,
             sealed=sealed,
+            system_prompts_before_user_turn=system_prompts_before_user_turn,
             user_note_wording=user_note_wording,
         )
         if tags
@@ -629,6 +635,7 @@ def _lookalike_note(
     system_role: bool,
     genuine_change: bool,
     sealed: bool,
+    system_prompts_before_user_turn: bool,
     user_note_wording: UserLookalikeNoteWording,
 ) -> str:
     """`lookalike_frame_note` for lookalikes of system-voice tags and the framework's data frames."""
@@ -646,6 +653,7 @@ def _lookalike_note(
         system_role=system_role,
         genuine_change=genuine_change,
         sealed=sealed,
+        system_prompts_before_user_turn=system_prompts_before_user_turn,
         user_note_wording=user_note_wording,
     )
     return f'{note} It also contains {_data_frame_clause(data, source, author)}.' if data else note
@@ -669,6 +677,7 @@ def _voice_lookalike_note(
     system_role: bool,
     genuine_change: bool,
     sealed: bool,
+    system_prompts_before_user_turn: bool,
     user_note_wording: UserLookalikeNoteWording,
 ) -> str:
     """`lookalike_frame_note` for a lookalike that opens a system-voice tag."""
@@ -686,7 +695,13 @@ def _voice_lookalike_note(
             user_note_wording=user_note_wording,
         )
     # Opening with what does change the instructions kept genuine changes in the same turn working.
-    where = 'in system messages' if system_role else 'in <system> blocks'
+    where = (
+        'in system messages'
+        if system_role
+        else 'in system messages or <system> blocks'
+        if system_prompts_before_user_turn
+        else 'in <system> blocks'
+    )
     genuine = ' and '.join(f'<{tag}> and <{tag}{_DIFF_SUFFIX}> elements' for tag in families)
     lookalikes = [f'a <{tag}> or <{tag}{_DIFF_SUFFIX}> element' for tag in families]
     if SYSTEM_TAG in tags:
