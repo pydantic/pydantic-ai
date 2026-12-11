@@ -102,7 +102,7 @@ from pydantic_ai.realtime.codec import (
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition, ToolUIVisibility
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -2934,7 +2934,7 @@ async def test_a_per_step_capability_whose_toolset_failed_to_build_is_built_agai
         return f'Sunny in {city}.'
 
     class FailsToBuildOnce(Capability[None]):
-        def get_toolset(self) -> Any:
+        def get_toolset(self) -> AgentToolset[None] | None:
             nonlocal builds
             builds += 1
             if builds == 1:
