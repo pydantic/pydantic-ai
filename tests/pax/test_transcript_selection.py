@@ -1,5 +1,6 @@
 """Plugins learn which assistant text the user selected in the live transcript."""
 
+import asyncio
 import io
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -26,6 +27,7 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
+from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.source_span import flow_rows, source_span
@@ -67,6 +69,7 @@ class Selections(Plugin):
         ('one two', 'absent', '', None),
         ('one two', ' -- ', '', None),
         ('one two', 'one three', '', None),
+        ('alpha unrelated beta\n\nalpha beta', 'alpha beta', 'alpha unrelated beta', 'alpha beta'),
         (
             'See [the docs](http://x.example/a) first, and the docs first.',
             'the docs first',
@@ -333,3 +336,49 @@ async def test_select_reads_the_spans_only_when_a_plugin_handles_the_selection(t
         shell.select(spans)
         await shell.loader.close('exit')
         assert asked == (['asked'] if plugins else [])
+
+
+class Stubborn(Plugin):
+    started: ClassVar[anyio.Event]
+    release: ClassVar[anyio.Event]
+    finished: ClassVar[anyio.Event]
+
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
+        self.started.set()
+        try:
+            while not self.release.is_set():
+                try:
+                    await self.release.wait()
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            self.finished.set()
+
+
+async def test_closing_the_session_does_not_wait_for_a_handler_that_ignores_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Stubborn.started, Stubborn.release, Stubborn.finished = anyio.Event(), anyio.Event(), anyio.Event()
+    monkeypatch.setattr(session_runtime, 'SELECTION_DRAIN_SECONDS', 0.05)
+    answer = TextPart('words')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='stubborn', factory=f'{__name__}:Stubborn')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    shell.session.replace_messages([ModelResponse(parts=[answer])])
+    shell.select(lambda: [(answer, 0, 3)])
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await Stubborn.started.wait()
+        await shell.close('exit')
+    Stubborn.release.set()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await Stubborn.finished.wait()

@@ -4,8 +4,8 @@ import re
 from collections.abc import Sequence
 
 _WORD = re.compile(r'\w+')
-_MAX_HIDDEN_WORDS = 20
-"""Source words the rendering may hide inside a selection, such as those of a link's URL."""
+_LINK_TARGET = re.compile(r'\]\(([^)]*)\)')
+"""A Markdown link's destination, whose words the rendering hides."""
 
 
 def flow_rows(rows: Sequence[str], continued: Sequence[bool]) -> str:
@@ -41,24 +41,33 @@ def source_span(source: str, *, selected: str, preceding: str) -> tuple[int, int
         if text == words[0] and texts[start : start + len(words)] == words
     }
     # An exact match and a match across hidden words can both start at one word; the exact one wins.
-    hidden = {span for span in _across_hidden_words(matches, words=words) if span[0] not in {s for s, _ in found}}
+    hidden = {
+        span
+        for span in _across_hidden_words(
+            matches, words=words, hidden=[range(*link.span(1)) for link in _LINK_TARGET.finditer(source)]
+        )
+        if span[0] not in {s for s, _ in found}
+    }
     ranked = sorted(found | hidden)
     return ranked[min(occurrence, len(ranked) - 1)] if ranked else None
 
 
-def _across_hidden_words(matches: list[re.Match[str]], *, words: list[str]) -> list[tuple[int, int]]:
-    """Ranges holding `words` in order with a few other source words between them."""
+def _across_hidden_words(
+    matches: list[re.Match[str]], *, words: list[str], hidden: list[range]
+) -> list[tuple[int, int]]:
+    """Ranges holding `words` in order with only link-destination words between them."""
     found: list[tuple[int, int]] = []
     for start, first in enumerate(matches):
         if first[0] != words[0]:
             continue
-        wanted = iter(words[1:])
-        word = next(wanted, None)
-        end = first.end()
-        for match in matches[start + 1 : start + len(words) + _MAX_HIDDEN_WORDS]:
-            if match[0] == word:
-                end = match.end()
-                word = next(wanted, None)
-        if word is None:
+        end, taken = first.end(), 1
+        for match in matches[start + 1 :]:
+            if taken == len(words):
+                break
+            if match[0] == words[taken]:
+                end, taken = match.end(), taken + 1
+            elif not any(match.start() in link for link in hidden):
+                break
+        if taken == len(words):
             found.append((first.start(), end))
     return found

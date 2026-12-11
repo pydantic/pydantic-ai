@@ -26,7 +26,6 @@ from anyio import (
     create_memory_object_stream,
     create_task_group,
     get_cancelled_exc_class,
-    move_on_after,
     to_thread,
 )
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
@@ -1024,6 +1023,10 @@ class Inbox:
         return self.texts.popleft()
 
 
+SELECTION_DRAIN_SECONDS = 5.0
+"""How long `SessionRuntime.close` waits for plugins' selection handlers to end once it cancels them."""
+
+
 @dataclass(kw_only=True)
 class SessionRuntime(Generic[DepsT, OutputT]):
     """One live session and its prompt loop; one turn is one `TurnStart`, one agent run, one `TurnEnd`.
@@ -1191,9 +1194,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Name the input this drops, end this session's plugins, and leave the process's live sessions."""
         for task in self._selections:
             task.cancel()
-        # Bounded: a handler that swallows its cancellation must not keep Pax from exiting.
-        with move_on_after(5, shield=True):
-            await asyncio.gather(*self._selections, return_exceptions=True)
+        if self._selections:
+            # Bounded, and not `gather`, which keeps waiting for a handler that swallows its cancellation.
+            with CancelScope(shield=True):
+                await asyncio.wait(self._selections, timeout=SELECTION_DRAIN_SECONDS)
         dropped = [
             *((text, ' (steering)') for text in self.session.unread_steering),
             *((entry.text, '') for entry in self._queued_prompts()),
