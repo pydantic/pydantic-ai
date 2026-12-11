@@ -176,10 +176,55 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  durable-exec-classify:
+    name: Classify durable-exec changes
+    needs: review-target
+    # Merge groups treat areas as admission-only.
+    if: needs.review-target.outputs.group == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # `scripts/durable_exec_contract.py` lives outside `.github/`; the maintainer-only gate covers it, but not the
+    # manifest it reads or the GitHub data it parses. It runs here, with no environment, no secret and only read
+    # permissions, so it can never read the status token. `area-statuses` uses the output only for the head it reads
+    # again, and fails the lane closed without it.
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      durable-exec: ${{ steps.classify.outputs.durable-exec }}
+    steps:
+      - name: Checkout trusted default-branch classifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/pr_gates.py
+            .github/scripts/review_gates.py
+            .github/scripts/publish_douwebot_review.py
+            .github/scripts/publish_pr_review_checks.py
+            .github/scripts/review_areas.py
+            .github/scripts/check_api_compatibility.py
+            .github/scripts/requirements.txt
+            scripts/durable_exec_contract.py
+            scripts/durable_exec_contract.json
+          sparse-checkout-cone-mode: false
+      - name: Install pinned script dependencies
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
+      - name: Classify the durable-exec changes
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.review-target.outputs.number }}
+          EXPECTED_HEAD_SHA: ${{ needs.review-target.outputs.head }}
+        run: python3 .github/scripts/review_gates.py classify
+
   review-statuses:
     name: Publish review gates
     needs: [review-target, merge-group-verify]
     # A skipped verification job is fine outside merge groups; inside one, a missing result fails the gate closed.
+    # Classification does not hold these gates back: `area-statuses` publishes the area lanes once it finishes.
     if: ${{ !cancelled() && needs.review-target.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -303,3 +348,119 @@ jobs:
           # A file can stay behind a failed download: the action checks the digest after it extracts.
           DOWNLOAD_OUTCOME: ${{ steps.download.outcome == 'success' && 'success' || steps.download-again.outcome }}
         run: python3 .github/scripts/review_gates.py
+
+  area-statuses:
+    name: Publish area statuses
+    needs: [review-target, durable-exec-classify]
+    # Merge groups treat areas as admission-only; `review-statuses` reports them there. A skipped or failed
+    # classification job fails the durable-exec lane closed.
+    if: ${{ !cancelled() && needs.review-target.result == 'success' && needs.review-target.outputs.group == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: area-statuses-${{ needs.review-target.outputs.number }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      pull-requests: read
+    # Holds the `pydantic-ai-review-gates` app key. It admits only `main`, where `workflow_run` runs.
+    environment:
+      name: review-gates
+      deployment: false
+    steps:
+      - name: Create the review gates status token
+        id: status-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.REVIEW_GATES_APP_CLIENT_ID }}
+          private-key: ${{ secrets.REVIEW_GATES_APP_PRIVATE_KEY }}
+          permission-statuses: write
+      # Fail closed even if checkout or dependency installation fails after an earlier success.
+      - name: Mark the area statuses pending
+        id: pending
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.review-target.outputs.number }}
+          EXPECTED_HEAD_SHA: ${{ needs.review-target.outputs.head }}
+          EXPECTED_HEAD_REPOSITORY_ID: ${{ needs.review-target.outputs.repository }}
+        with:
+          github-token: ${{ steps.status-token.outputs.token }}
+          script: |
+            const number = Number(process.env.PR_NUMBER);
+            if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid PR number');
+            const reader = getOctokit(process.env.GH_TOKEN);
+            const {data: pull} = await reader.rest.pulls.get({...context.repo, pull_number: number});
+            if (pull.state !== 'open' || pull.head.sha !== process.env.EXPECTED_HEAD_SHA ||
+                pull.head.repo?.id !== Number(process.env.EXPECTED_HEAD_REPOSITORY_ID)) {
+              core.notice('Observed PR head is no longer open/current; no statuses written.');
+              return;
+            }
+            const contexts = ['area: durable-exec'];
+            // Set before the loop: if a status POST fails partway, the cleanup step still resets the ones already pending.
+            core.setOutput('head', pull.head.sha);
+            core.setOutput('contexts', JSON.stringify(contexts));
+            core.setOutput('active', 'true');
+            for (const gate of contexts) {
+              await github.rest.repos.createCommitStatus({
+                ...context.repo, sha: pull.head.sha, context: gate,
+                state: 'pending', description: 'Reading the classification of this head.',
+                target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
+              });
+            }
+      - name: Checkout trusted default-branch gate
+        if: steps.pending.outputs.active == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/pr_gates.py
+            .github/scripts/review_gates.py
+            .github/scripts/publish_douwebot_review.py
+            .github/scripts/publish_pr_review_checks.py
+            .github/scripts/review_areas.py
+            .github/scripts/check_api_compatibility.py
+            .github/scripts/requirements.txt
+          sparse-checkout-cone-mode: false
+      - name: Install pinned script dependencies
+        if: steps.pending.outputs.active == 'true'
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
+      - name: Publish the area statuses
+        if: steps.pending.outputs.active == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATE_STATUS_TOKEN: ${{ steps.status-token.outputs.token }}
+          PR_NUMBER: ${{ needs.review-target.outputs.number }}
+          EXPECTED_HEAD_SHA: ${{ needs.review-target.outputs.head }}
+          EXPECTED_HEAD_REPOSITORY_ID: ${{ needs.review-target.outputs.repository }}
+          DURABLE_EXEC_CLASSIFICATION: ${{ needs.durable-exec-classify.outputs.durable-exec }}
+        run: python3 .github/scripts/review_gates.py areas
+      # A run that dies after marking the statuses pending would leave them pending for good, blocking every merge.
+      - name: Mark the area statuses this run left pending as error
+        if: failure() && steps.pending.outputs.active == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          HEAD_SHA: ${{ steps.pending.outputs.head }}
+          CONTEXTS: ${{ steps.pending.outputs.contexts }}
+        with:
+          github-token: ${{ steps.status-token.outputs.token }}
+          script: |
+            const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const contexts = JSON.parse(process.env.CONTEXTS);
+            const newest = new Map();
+            for await (const page of github.paginate.iterator(github.rest.repos.listCommitStatusesForRef,
+                                                              {...context.repo, ref: process.env.HEAD_SHA, per_page: 100})) {
+              for (const status of page.data) {
+                if (contexts.includes(status.context) && !newest.has(status.context)) newest.set(status.context, status);
+              }
+            }
+            for (const [name, status] of newest) {
+              if (status.state !== 'pending' || status.target_url !== url) continue;
+              await github.rest.repos.createCommitStatus({
+                ...context.repo, sha: process.env.HEAD_SHA, context: name,
+                state: 'error', description: 'The area gate run failed before its verdict; re-run PR Review Gates.',
+                target_url: url
+              });
+            }

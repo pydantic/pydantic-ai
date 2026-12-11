@@ -25,24 +25,50 @@ from publish_douwebot_review import (
 )
 from publish_pr_review_checks import MARKER as PR_REVIEW_CHECKS_MARKER
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from review_areas import AREA_LANES, AreaId, AreaLane
 
-ReviewGate = Literal['douwebot', 'github-dir', 'dispositions']
+# A head-level gate, or the id of an `AreaLane`.
+ReviewGate = Literal['douwebot', 'github-dir', 'dispositions'] | AreaId
 Size = Literal['size: S', 'size: M', 'size: L', 'size: XL']
 CommitStatus = Literal['pending', 'success', 'failure']
-REVIEW_CONTEXTS: dict[ReviewGate, str] = {
+
+
+def area_context(lane: AreaLane) -> str:
+    """The status that carries an area's verdict."""
+    return f'area: {lane.id}'
+
+
+# The gates the `review-statuses` job publishes. The area lanes have a job of their own, which waits for the
+# classifier, so that classifying never delays these.
+REVIEW_GATE_CONTEXTS: dict[ReviewGate, str] = {
     'douwebot': 'Gate: clean douwebot approval',
     'github-dir': 'Gate: .github changes by a maintainer',
     'dispositions': 'Gate: review findings dispositioned',
 }
-# The security policy and the threat model decide what counts as a vulnerability and how one is reported, so the
-# `.github/` gate guards them as well.
-PROTECTED_ROOT_FILES = frozenset({'SECURITY.md', 'THREAT_MODEL.md'})
-PROTECTED_DESCRIPTION = '`.github/`, `SECURITY.md` or `THREAT_MODEL.md`'
+# Declared so pyright keeps the `AreaId` literal keys instead of widening the comprehension to `dict[str, str]`.
+AREA_CONTEXTS: dict[ReviewGate, str] = {lane.id: area_context(lane) for lane in AREA_LANES}
+REVIEW_CONTEXTS: dict[ReviewGate, str] = {**REVIEW_GATE_CONTEXTS, **AREA_CONTEXTS}
+
+
+def admission_only_gates() -> list[ReviewGate]:
+    """Gates judged on a pull request's own head, so a merge group reports success without evaluating them again."""
+    return ['douwebot', 'dispositions', *(lane.id for lane in AREA_LANES)]
+
+
+# The security policy and the threat model decide what counts as a vulnerability and how one is reported, and the
+# durable-exec classifier decides what the `area: durable-exec` status requires, so the `.github/` gate guards them as
+# well. The classifier's manifest, `scripts/durable_exec_contract.json`, is not guarded: ordinary durable-exec pull
+# requests regenerate it, and CI checks that it matches the code. Each protected file sits at the root or one
+# directory below it, which `protected_files` relies on.
+PROTECTED_FILES = frozenset({'SECURITY.md', 'THREAT_MODEL.md', 'scripts/durable_exec_contract.py'})
+PROTECTED_DESCRIPTION = '`.github/`, `SECURITY.md`, `THREAT_MODEL.md` or the durable-exec classifier'
 # Dependabot owns the action-pin bumps in `.github/workflows/` and holds no repository permission of its own.
 # Exact logins, not a `*[bot]` glob: `pydanty[bot]` builds branches out of outside text.
 GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
 # The branch whose merge queue the gates judge.
 QUEUE_BASE = 'main'
+# The label that asks a durable-exec reviewer for a sign-off; removing it re-runs the `area: durable-exec` gate.
+DURABLE_EXEC_LABEL = 'needs-durable-exec-review'
 # The `before` of the push that created a branch.
 NO_COMMIT = '0' * 40
 # The douwebot prompt in `bots.yml` asks for this prefix on every optional finding.
@@ -297,7 +323,55 @@ class ReviewGitHub(Protocol):
     def head_pushes(self, repo: str, ref: str) -> list[Push]: ...
     def protected_files(self, sha: str) -> dict[str, str]: ...
     def issue_created_at(self, number: int) -> datetime | None: ...
+    def durable_exec_signoff(self, pull: ReviewPullRequest) -> DurableExecSignoff: ...
     def status(self, head: str, gate: ReviewGate, state: CommitStatus, description: str, url: str) -> None: ...
+
+
+class DurableExecSignoff(NamedTuple):
+    """What `scripts/durable_exec_contract.py` says about a pull request: the entries it touches, and the sign-off."""
+
+    touched: int
+    signed_off: bool
+    detail: str
+
+
+class DurableExecClassification(BaseModel):
+    """The `durable-exec-classify` job's output: `DurableExecSignoff` for the pull request head it ran on."""
+
+    head: str
+    touched: int
+    signed_off: bool
+    detail: str
+
+
+def area_verdict(github: ReviewGitHub, pull: ReviewPullRequest, lane: AreaLane) -> Verdict:
+    """The lane's status: a pull request that touches the lane needs a sign-off that covers its changes.
+
+    `scripts/durable_exec_contract.py` decides what the `durable-exec` lane's changes are and whether a sign-off
+    covers them; it is the only lane so far.
+    """
+    result = github.durable_exec_signoff(pull)
+    if not result.touched:
+        return Verdict(description='Not touched.')
+    if result.signed_off:
+        # The status description keeps only 140 characters, so the script's own words go to the summary.
+        return Verdict(summary=[result.detail], description=f'A {lane.id} sign-off covers these changes.')
+    # Removing the label wakes the gate: `PR Review Gates Events` fires on `unlabeled`, not on a comment.
+    next_step = (
+        f'A reviewer with write access comments the `--signoff-marker` line, then removes `{DURABLE_EXEC_LABEL}`.'
+    )
+    # The script's reason (which fingerprint, and the latest sign-off) tells a stale sign-off from a missing one.
+    return Verdict(
+        failures=[f'{lane.id} lacks a sign-off. {next_step}'], summary=[result.detail] if result.detail else []
+    )
+
+
+def _area_verdict(github: ReviewGitHub, pull: ReviewPullRequest, lane: AreaLane) -> tuple[Verdict, bool]:
+    """A lane that cannot be judged fails only its own status and the job, never open."""
+    try:
+        return area_verdict(github, pull, lane), False
+    except (GateError, ValidationError, OSError, subprocess.SubprocessError) as error:
+        return Verdict(failures=[f'{type(error).__name__}: {error}']), True
 
 
 def review_verdicts(
@@ -337,7 +411,7 @@ def review_verdicts(
 
 def is_protected(path: str) -> bool:
     """Whether only a maintainer may change `path`."""
-    return path.startswith('.github/') or path in PROTECTED_ROOT_FILES
+    return path.startswith('.github/') or path in PROTECTED_FILES
 
 
 def protected_paths(files: list[ChangedFile]) -> set[str]:
@@ -353,7 +427,7 @@ def protected_paths(files: list[ChangedFile]) -> set[str]:
 def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest, files: list[ChangedFile] | None = None) -> Verdict:
     """Files under `.github/` run with the repository's credentials, so only a maintainer may change them.
 
-    The same holds for `PROTECTED_ROOT_FILES`, which define the security boundary. A pull request runs its own copy
+    The same holds for `PROTECTED_FILES`, which define the security boundary. A pull request runs its own copy
     of `protect-github-dir.yml`, which a fork can edit; this verdict comes from default-branch code. It judges the
     author, then every account that pushed a change the head still carries. Resolved permission is the trust signal:
     an app pushes branches into this repository without holding write access, and `author_association` misreports
@@ -671,7 +745,7 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
             if shared := github.pulls_sharing_head(pull):
                 others = ', '.join(f'#{number}' for number in shared)
                 failure = f'Several open PRs share this head commit. Close all but one and rerun PR Review Gates, or push a new commit. Others: {others}'
-                verdicts = {gate: Verdict(failures=[failure]) for gate in REVIEW_CONTEXTS}
+                verdicts = {gate: Verdict(failures=[failure]) for gate in REVIEW_GATE_CONTEXTS}
                 break
             reviews = github.reviews()
             comments = github.review_comments()
@@ -697,7 +771,53 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
             # Never write to a caller-supplied SHA when no PR snapshot was read.
             print(f'Cannot read live PR: {type(error).__name__}: {error}')
             return 1
-        verdicts = {gate: Verdict(failures=[f'{type(error).__name__}: {error}']) for gate in REVIEW_CONTEXTS}
+        verdicts = {gate: Verdict(failures=[f'{type(error).__name__}: {error}']) for gate in REVIEW_GATE_CONTEXTS}
+    publish_verdicts(github, head, verdicts, env, url)
+    return int(failed)
+
+
+def reconcile_areas(github: ReviewGitHub, env: Mapping[str, str]) -> int:
+    """Publish each area lane's status on the pull request's exact head, from the classification of that head.
+
+    Merge groups treat areas as admission-only, and `reconcile_merge_group` reports them.
+    """
+    url = f'{env["GITHUB_SERVER_URL"]}/{env["GITHUB_REPOSITORY"]}/actions/runs/{env["GITHUB_RUN_ID"]}'
+    head = ''
+    failed = False
+    verdicts: dict[ReviewGate, Verdict] = {}
+    try:
+        pull = github.pull_request()
+        if (
+            pull.state != 'open'
+            or pull.head.sha != env['EXPECTED_HEAD_SHA']
+            or pull.head.repo.id != int(env['EXPECTED_HEAD_REPOSITORY_ID'])
+        ):
+            print('Observed PR head is no longer open/current; no new statuses written.')
+            return 0
+        head = pull.head.sha
+        if pull.base.ref != QUEUE_BASE:
+            # Commit statuses belong to the commit, not the target branch, so a success here could satisfy the
+            # required check for the same commit on a PR into `main`. The classifier judges against `main` only.
+            for lane in AREA_LANES:
+                github.status(
+                    head, lane.id, 'pending', f'The {area_context(lane)} check runs against {QUEUE_BASE}.', url
+                )
+            return 0
+        # Commit statuses belong to the head commit, so open PRs at one head share every area status too.
+        if shared := github.pulls_sharing_head(pull):
+            others = ', '.join(f'#{number}' for number in shared)
+            failure = f'Several open PRs share this head commit. Close all but one and rerun PR Review Gates, or push a new commit. Others: {others}'
+            verdicts = {lane.id: Verdict(failures=[failure]) for lane in AREA_LANES}
+        else:
+            for lane in AREA_LANES:
+                verdicts[lane.id], area_failed = _area_verdict(github, pull, lane)
+                failed = failed or area_failed
+    except (GateError, ValidationError, OSError) as error:
+        failed = True
+        if not head:
+            print(f'Cannot read live PR: {type(error).__name__}: {error}')
+            return 1
+        verdicts = {lane.id: Verdict(failures=[f'{type(error).__name__}: {error}']) for lane in AREA_LANES}
     publish_verdicts(github, head, verdicts, env, url)
     return int(failed)
 
@@ -801,7 +921,7 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
     except (GateError, ValidationError, OSError) as error:
         failed = True
         verdict.failures.append(f'{type(error).__name__}: {error}')
-    for gate in ('douwebot', 'dispositions'):
+    for gate in admission_only_gates():
         github.status(group, gate, 'success', 'Admission-only review gate; merge-group evaluation skipped.', url)
     publish_verdicts(github, group, {'github-dir': verdict}, env, url)
     return int(failed)
@@ -813,7 +933,9 @@ def publish_verdicts(
     """Post each verdict as its `Gate:` status, and report it in the log and the step summary."""
     for gate, verdict in verdicts.items():
         state = 'failure' if verdict.failures else 'success'
-        description = verdict.failures[0] if verdict.failures else 'Review requirement satisfied.'
+        description = (
+            verdict.failures[0] if verdict.failures else verdict.description or 'Review requirement satisfied.'
+        )
         github.status(head, gate, state, description[:140], url)
         report = '\n\n'.join([f'## {REVIEW_CONTEXTS[gate]}: {state}', *verdict.summary, *verdict.failures])
         # Paths in the report are repository-controlled; the runner must not read them as workflow commands.
@@ -822,6 +944,9 @@ def publish_verdicts(
         if summary_path := env.get('GITHUB_STEP_SUMMARY'):
             with open(summary_path, 'a', encoding='utf-8') as summary:
                 summary.write(report + '\n')
+
+
+_DURABLE_EXEC_MANIFEST = TypeAdapter(dict[str, dict[str, object]])
 
 
 class _Permission(BaseModel):
@@ -941,7 +1066,7 @@ def merge_protected_files(remote: str, number: int, head_sha: str, before: str, 
         if head != head_sha:
             raise GateError(f'The pull request head moved from {head_sha} to {head}.')
         tree = git('merge-tree', '--write-tree', f'--merge-base={merge_base}', before, head).splitlines()[0]
-        listing = git('ls-tree', '-r', '-z', tree, '--', '.github', *sorted(PROTECTED_ROOT_FILES))
+        listing = git('ls-tree', '-r', '-z', tree, '--', '.github', *sorted(PROTECTED_FILES))
         files: dict[str, str] = {}
         for line in listing.split('\0'):
             if line:
@@ -956,9 +1081,15 @@ class ReviewGhCli(GhCli):
     """Review metadata through `GH_TOKEN`, and commit statuses through `status_token`."""
 
     def __init__(
-        self, repo: str, number: int, status_token: str, verified: dict[int, VerifiedMerge] | None = None
+        self,
+        repo: str,
+        number: int,
+        status_token: str,
+        verified: dict[int, VerifiedMerge] | None = None,
+        durable_classification: str = '',
     ) -> None:
         super().__init__(repo, number)
+        self._durable_classification = durable_classification
         self._owner, self._name = repo.split('/')
         self._verified = verified
         self._number = number
@@ -983,7 +1114,9 @@ class ReviewGhCli(GhCli):
 
     def for_pull(self, number: int) -> ReviewGhCli:
         """The same reads and status token, for another pull request."""
-        return ReviewGhCli(f'{self._owner}/{self._name}', number, self._status_token, self._verified)
+        return ReviewGhCli(
+            f'{self._owner}/{self._name}', number, self._status_token, self._verified, self._durable_classification
+        )
 
     def merge_queue(self, branch: str) -> MergeQueue:
         """Read the queue's entries and the branch head in one query, so the chain is judged on one snapshot."""
@@ -1158,8 +1291,18 @@ class ReviewGhCli(GhCli):
         files = {
             entry.path: f'{entry.mode} {entry.sha}'
             for entry in root.tree
-            if entry.path in PROTECTED_ROOT_FILES and entry.type != 'tree'
+            if entry.path in PROTECTED_FILES and entry.type != 'tree'
         }
+        for directory in sorted({path.rpartition('/')[0] for path in PROTECTED_FILES} - {''}):
+            subtree = next((entry.sha for entry in root.tree if entry.path == directory and entry.type == 'tree'), None)
+            if subtree is None:
+                continue
+            listing = _Tree.model_validate_json(self._api(f'{self._repo}/git/trees/{subtree}'))
+            files |= {
+                f'{directory}/{entry.path}': f'{entry.mode} {entry.sha}'
+                for entry in listing.tree
+                if f'{directory}/{entry.path}' in PROTECTED_FILES and entry.type != 'tree'
+            }
         directory = next((entry.sha for entry in root.tree if entry.path == '.github' and entry.type == 'tree'), None)
         if directory is None:
             return files
@@ -1179,6 +1322,54 @@ class ReviewGhCli(GhCli):
                 return None
             raise
         return issue.created_at
+
+    def durable_exec_signoff(self, pull: ReviewPullRequest) -> DurableExecSignoff:
+        """The `durable-exec-classify` job's verdict for this head; a missing, unreadable or stale one raises.
+
+        The classifier reads a manifest and GitHub data that no maintainer reviews, so it runs in a job with no environment,
+        no secret and only read permissions (its `GH_TOKEN` can read the pull request, nothing more).
+        """
+        try:
+            result = DurableExecClassification.model_validate_json(self._durable_classification)
+        except ValidationError as error:
+            raise GateError('The durable-exec classification job did not succeed.') from error
+        if result.head != pull.head.sha:
+            raise GateError(f'The durable-exec classification is for {result.head}, not {pull.head.sha}.')
+        return DurableExecSignoff(result.touched, result.signed_off, result.detail)
+
+    def classify_durable_exec(self, pull: ReviewPullRequest) -> DurableExecSignoff:
+        """Run the default branch's classifier on the pull request; anything it cannot classify raises."""
+        script = Path(__file__).resolve().parents[2] / 'scripts' / 'durable_exec_contract.py'
+        arguments = [f'{self._owner}/{self._name}', str(self._number), pull.base.sha, pull.head.sha]
+
+        def classify(command: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, '-I', str(script), command, *arguments],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=300,
+            )
+
+        touched = classify('--touched')
+        if touched.returncode:
+            raise GateError(f'`durable_exec_contract.py --touched` failed: {touched.stderr.strip()}')
+        try:
+            manifest = _DURABLE_EXEC_MANIFEST.validate_json(touched.stdout)
+        except ValidationError as error:
+            raise GateError('`durable_exec_contract.py --touched` printed no manifest.') from error
+        count = sum(len(entries) for entries in manifest.values())
+        if not count:
+            return DurableExecSignoff(0, False, '')
+        signoff = classify('--signed-off')
+        reason = signoff.stderr.strip()
+        # `--signed-off` exits nonzero for a missing sign-off, but also when it cannot judge one: the head moved, no
+        # usable merge base, a failed API read (a traceback). Only "no sign-off covers fingerprint" means unsigned;
+        # anything else fails the lane with the real reason instead of asking a reviewer to sign off again.
+        if signoff.returncode and not reason.startswith('no sign-off covers fingerprint'):
+            detail = reason.splitlines()[-1] if reason else f'exited {signoff.returncode} with no message'
+            raise GateError(f'`durable_exec_contract.py --signed-off` {detail}')
+        return DurableExecSignoff(count, signoff.returncode == 0, signoff.stdout.strip() or reason)
 
     def status(self, head: str, gate: ReviewGate, state: CommitStatus, description: str, url: str) -> None:
         """Latest-per-context commit statuses replace a previous failing verdict."""
@@ -1243,6 +1434,32 @@ def main() -> int:
         )
         Path(env['MERGE_VERIFICATION']).write_bytes(_VERIFIED_MERGES.dump_json(verified))
         return 0
+    if sys.argv[1:] == ['classify']:
+        # Runs in a job with no secret: the classifier reads a manifest and GitHub data that no maintainer reviews.
+        github = ReviewGhCli(repo, int(env['PR_NUMBER']), '')
+        pull = github.pull_request()
+        if pull.state != 'open' or pull.head.sha != env['EXPECTED_HEAD_SHA']:
+            print('Observed PR head is no longer open/current; nothing classified.')
+            return 1
+        result = github.classify_durable_exec(pull)
+        # `--touched` lists the live head's files; reading the head again binds that listing to the head it names.
+        if github.pull_request().head.sha != pull.head.sha:
+            print('The PR head moved while it was classified; nothing classified.')
+            return 1
+        classification = DurableExecClassification(
+            head=pull.head.sha, touched=result.touched, signed_off=result.signed_off, detail=result.detail
+        )
+        with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+            output.write(f'durable-exec={classification.model_dump_json()}\n')
+        return 0
+    if sys.argv[1:] == ['areas']:
+        github = ReviewGhCli(
+            repo,
+            int(env['PR_NUMBER']),
+            env['GATE_STATUS_TOKEN'],
+            durable_classification=env.get('DURABLE_EXEC_CLASSIFICATION', ''),
+        )
+        return reconcile_areas(github, env)
     verified = None
     if (
         env.get('MERGE_GROUP_SHA')

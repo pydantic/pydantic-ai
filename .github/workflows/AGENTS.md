@@ -223,7 +223,8 @@ workflows have distinct job names because GitHub matches required checks by job 
 workflows and event types.
 
 `Gate: .github changes by a maintainer` fails a PR that changes a file under `.github/`, the root
-`SECURITY.md` or `THREAT_MODEL.md` (`PROTECTED_ROOT_FILES`), or renames one of them away, unless its
+`SECURITY.md` or `THREAT_MODEL.md`, or the durable-exec classifier `scripts/durable_exec_contract.py`
+(`PROTECTED_FILES`), or renames one of them away, unless its
 author is a `User` with `write` or `admin` permission, or `dependabot[bot]`.
 It also fails when the head still carries such a change from a push by any other account. The
 repository activity log names the account behind each push, whether it came from `git push` or the
@@ -236,6 +237,24 @@ fails while the head's copy of that file differs from its content before that pu
 change, move it to a branch a maintainer pushes, and restoring the file also clears the failure.
 The log must trace the branch back to its creation or to a commit on its base, or the
 gate fails. It applies at every size.
+`area: <id>` statuses from `PR Review Gates` are the area lanes, one per `AreaLane` in `AREA_LANES`
+(`.github/scripts/review_areas.py`). A lane that the pull request does not touch reports "Not touched."
+Otherwise the status fails until a sign-off covers the fingerprint of the pull request's own changes, at every size.
+`area: durable-exec` is the only lane so far: the `scripts/durable_exec_contract.json` entries `--touched` finds put a
+pull request in it, and the reviewer comments the `--signoff-marker` line and removes `needs-durable-exec-review`,
+which re-runs the gate. The classifier decides what the status requires, so the `.github` gate guards it; its
+generated manifest stays open, because ordinary durable-exec pull requests regenerate it. Area statuses are judged at
+admission only, like the douwebot and disposition statuses, and block a merge once they are required checks. To
+require an `area: <id>` check, add its context to the `main` ruleset with the `pydantic-ai-review-gates` app as its
+source, as for the other gates, so another integration with status-write access cannot satisfy it. A sign-off marker
+on a `>` quoted line is ignored, but a marker inside a fenced code block still counts until the classifier strips
+fences (tracked in #16560). The lane publishes `success` only for a pull request whose base branch is `main`, because
+a commit status belongs to the commit and would otherwise satisfy the check for the same commit on a PR into `main`;
+any other base stays `pending` with a description saying the check runs against `main`. `area-statuses` also posts
+`pending` on the head before it reads the classification, so an earlier success on the same commit cannot stand
+meanwhile. A final `failure()` step sets any of those statuses this run left `pending` to `error`, so a failed run
+never leaves one pending. A change to `scripts/durable_exec_contract.json` that drops a gating entry is not yet caught
+(tracked in #16560).
 `Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
 lower the computed bar. PR Bots recalculates on open, push and PR edits, including base-branch changes.
@@ -259,6 +278,14 @@ match the pull request's head in mode and blob; when it does not, update the pul
 change has merged. A pull request with no protected change in its own diff, or one that has already failed, needs no
 merge.
 
+`scripts/durable_exec_contract.py` lives outside `.github/`. The maintainer-only gate covers it, but not the manifest
+it reads or the GitHub data it parses. It runs only in the `durable-exec-classify` job, which has no environment, no
+secret and only read permissions, because a child process of a token-holding job could read the parent's environment.
+The `area-statuses` job publishes the area statuses and runs no classifier: it reads the job's
+`{head, touched, signed_off, detail}` output, and fails the `area: durable-exec` status when the output is missing,
+unreadable, or for another head. `review-statuses` does not wait for the classifier, so classifying never delays the
+`Gate:` statuses, a dismissed approval's included.
+
 Git runs on contributor-controlled objects only in the `merge-group-verify` job, which has no environment, no
 secret and only read permissions. It fetches objects into a bare repository with no checkout, takes no hooks, config,
 merge driver or attributes from fetched content, and passes git no token. It writes, for each carried pull request
@@ -281,10 +308,10 @@ when a path the pull request's own diff changes is not the pull request's head m
 or failed, or when any carried pull request fails the rule. A carried pull request that merged while the run read the
 queue counts as judged only when its group commit is in `main`, read fresh: it reached `main` through a merge group
 whose gate judged it. Otherwise the gate fails. A run for a group commit that `main` already holds and the queue no
-longer lists reports success on all three `Gate:` statuses with the description "Already in `main`; merge-group
+longer lists reports success on every review status with the description "Already in `main`; merge-group
 evaluation skipped.", because nothing waits on it and the pending statuses would otherwise stay; any other answer from
 the comparison fails the gate. No verdict trusts the name of a merge group's branch or of a pull request's branch. The
-other two `Gate:` statuses report success on the group commit, because their requirements are enforced before
+other review statuses report success on the group commit, because their requirements are enforced before
 admission.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or

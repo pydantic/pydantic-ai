@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Literal
 
 LABEL_PREFIX = 'area-review:'
 _SLIM = r'pydantic_ai_slim/pydantic_ai/'
@@ -204,6 +205,32 @@ AREAS: tuple[Area, ...] = (
 )
 
 AREA_IDS = frozenset(area.id for area in AREAS)
+
+# The ids of the areas that have a gate lane. A new lane adds its id here and its entry to `AREA_LANES`; pyright then
+# checks every gate key, and a test checks that each id is an area in `AREAS`.
+AreaId = Literal['durable-exec']
+
+
+@dataclass(frozen=True, kw_only=True)
+class AreaLane:
+    """An area whose changes need a sign-off, enforced by the `area: <id>` status of PR Review Gates.
+
+    `scripts/durable_exec_contract.py` decides what the only lane so far, `durable-exec`, covers and whether a
+    sign-off covers its changes.
+    """
+
+    id: AreaId
+    """Names the status, `area: <id>`, and must be the id of an area in `AREAS`.
+
+    The lane doesn't read the `area-review:<id>` label: `durable-exec` is decided by `scripts/durable_exec_contract.py`.
+    """
+
+
+# One entry per lane. A lane adds the status `area: <id>`; it becomes enforced when a maintainer makes that status a
+# required check. Adding or removing a lane also means changing the hardcoded `contexts` list in the
+# pending step of the `area-statuses` job in `.github/workflows/pr-review-gates.yml`; its cleanup step reads that list
+# from the step's output.
+AREA_LANES: tuple[AreaLane, ...] = (AreaLane(id='durable-exec'),)
 
 
 def floor_areas(paths: Iterable[str]) -> dict[str, str]:
