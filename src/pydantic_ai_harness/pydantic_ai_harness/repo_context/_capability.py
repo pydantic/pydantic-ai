@@ -741,6 +741,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 lowered=verdict == 'data',
                 git_states=git_states,
                 confined=confined,
+                real_working_dir=real_working_dir,
             )
 
     def _chain_until_excluded(self, directory: Path, working_dir: Path) -> list[Path]:
@@ -793,6 +794,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         *,
         git_states: dict[Path, _GitState],
         confined: bool,
+        real_working_dir: Path | None,
         written_file: Path | None = None,
         lowered: bool = False,
     ) -> None:
@@ -803,7 +805,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if context_file is None or source is None:
             return
         assert self._cached_working_dir is not None, 'a note is only rendered once the directory is resolved'
-        state = await self._file_state(ctx.workspace, context_file, git_states, confined=confined)
+        state = await self._file_state(
+            ctx.workspace, context_file, git_states, confined=confined, real_working_dir=real_working_dir
+        )
         if state == 'submodule':
             return
         label = context_file_label(context_file.path, self._cached_working_dir)
@@ -831,7 +835,13 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         )
 
     async def _file_state(
-        self, workspace: Workspace, context_file: ContextFile, git_states: dict[Path, _GitState], *, confined: bool
+        self,
+        workspace: Workspace,
+        context_file: ContextFile,
+        git_states: dict[Path, _GitState],
+        *,
+        confined: bool,
+        real_working_dir: Path | None,
     ) -> _GitState:
         """What the directory `context_file` was read from is: `'submodule'` also for one a `nested_exclude` pattern covers.
 
@@ -841,11 +851,15 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         skips the note, like one the traversal reaches directly, and a clone lowers it to data. The deprecated sniffer
         may name a directory outside the working directory on purpose, which has neither; any other file that resolves outside
         it, such as through a link retargeted after the directory was checked, is skipped.
+
+        `real_working_dir` is the working directory after symlinks, when the traversal already resolved it for a
+        confined directory; it's resolved here only for the unconfined target.
         """
         assert self._cached_working_dir is not None, 'a note is only rendered once the directory is resolved'
         file_directory = context_file.path.parent
         real_directory = (context_file.real_path or context_file.path).parent
-        real_working_dir = Path(await workspace.realpath(str(self._cached_working_dir)))
+        if real_working_dir is None:
+            real_working_dir = Path(await workspace.realpath(str(self._cached_working_dir)))
         if self._nested_excluded(real_directory, real_working_dir) or self._nested_excluded(
             file_directory, self._cached_working_dir
         ):
