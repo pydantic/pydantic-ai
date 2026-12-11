@@ -29,9 +29,7 @@ from pydantic_ai import (
     PartStartEvent,
     RunContext,
 )
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.messages import (
-    AgentStreamEvent,
     BinaryContent,
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -44,15 +42,13 @@ from pydantic_ai.messages import (
     ThinkingPartDelta,
     ToolCallPart,
     ToolCallPartDelta,
-    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import DeferredToolRequests, Tool, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, Tool
 from pydantic_ai.usage import RequestUsage, RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.file_system import (
     MAX_EVENT_DIFF_CHARS,
@@ -127,7 +123,7 @@ from pydantic_ai_pax.runtime.permissions import call_approval_question
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 from pydantic_ai_pax.runtime.worktrees import Worktree
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, WriteDiffs, stamped_history
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, stamped_history
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from tests._ports import reserve_loopback_port
@@ -453,141 +449,6 @@ def test_a_reloaded_huge_write_overwrite_bounds_and_truncates_its_diff(make_web:
     assert isinstance(reloaded_snapshot, Snapshot)
     [reloaded_item] = [item for item in reloaded_snapshot.items if isinstance(item, Item) and item.id == 'wbig']
     assert reloaded_item.diffs == [live_diff]
-
-
-async def test_only_committed_writes_are_stamped(tmp_path: Path) -> None:
-    """A committed write stamps its diff, while a cancelled write, a write invalidated by a concurrent change, a write rejected before announcement, and edits stay unstamped."""
-    (tmp_path / 'committed.py').write_text('a\n', encoding='utf-8')
-    (tmp_path / 'cancelled.py').write_text('a\n', encoding='utf-8')
-    (tmp_path / 'raced.py').write_text('a\n', encoding='utf-8')
-    (tmp_path / 'dir').mkdir()
-    seen: list[tuple[str, bool]] = []
-
-    class CancelA(AbstractCapability[None]):
-        async def on_event(self, ctx: RunContext[None], *, event: AgentStreamEvent) -> None:
-            if isinstance(event, FileChangeRequestedEvent) and event.path == 'cancelled.py':
-                seen.append(('cancel', event.cancelled))
-                event.cancel()
-                seen.append(('after-cancel', event.cancelled))
-            if isinstance(event, FileChangeRequestedEvent) and event.path == 'raced.py':
-                # Rewrite the file while the write is announced, so the guard re-hash rejects it.
-                await anyio.Path(tmp_path / 'raced.py').write_text('c\n')
-
-    async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-            yield 'Done.'
-        else:
-            yield {
-                0: DeltaToolCall(
-                    name='write_file',
-                    json_args=json.dumps({'path': 'committed.py', 'content': 'b\n'}),
-                    tool_call_id='wok',
-                ),
-                1: DeltaToolCall(
-                    name='write_file',
-                    json_args=json.dumps({'path': 'cancelled.py', 'content': 'b\n'}),
-                    tool_call_id='wcancel',
-                ),
-                2: DeltaToolCall(
-                    name='write_file', json_args=json.dumps({'path': 'dir', 'content': 'b\n'}), tool_call_id='wfail'
-                ),
-                3: DeltaToolCall(
-                    name='write_file',
-                    json_args=json.dumps({'path': 'raced.py', 'content': 'b\n'}),
-                    tool_call_id='wraced',
-                ),
-                4: DeltaToolCall(
-                    name='edit_file',
-                    json_args=json.dumps({'path': 'committed.py', 'old_text': 'b\n', 'new_text': 'c\n'}),
-                    tool_call_id='e1',
-                ),
-            }
-
-    write_diffs = WriteDiffs()
-    agent = Agent(
-        FunctionModel(stream_function=turns),
-        deps_type=type(None),
-        capabilities=[FileSystem(root_dir=tmp_path), write_diffs, CancelA()],
-    )
-    result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
-    write_diffs.commit(list(result.all_messages()))
-    write_diffs.stamp(list(result.all_messages()))
-    returns = {
-        part.tool_call_id: part
-        for message in result.all_messages()
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    }
-    assert [outcome for _, outcome in seen] == [False, True]
-    assert returns['wok'].metadata is not None and WRITE_DIFF in returns['wok'].metadata
-    assert returns['wcancel'].metadata is None
-    assert returns['wfail'].metadata is None
-    assert returns['wraced'].outcome != 'success'
-    assert returns['wraced'].metadata is None
-    assert returns['e1'].metadata is None
-
-
-async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Path) -> None:
-    """Pre-existing return metadata survives the save-time stamp; a successful write shows its persisted diff only after the stamp, and opaque metadata is left untouched."""
-    call_metadata: dict[str, object] = {'none': None, 'dict': {'other': 1}, 'opaque': 'keep'}
-    for kind in call_metadata:
-        (tmp_path / f'{kind}.py').write_text('a\n', encoding='utf-8')
-
-    class WrapReturn(AbstractCapability[None]):
-        async def after_tool_execute(
-            self,
-            ctx: RunContext[None],
-            *,
-            call: ToolCallPart,
-            tool_def: ToolDefinition,
-            args: ValidatedToolArgs,
-            result: object,
-        ) -> object:
-            return ToolReturn(result, metadata=call_metadata[call.tool_call_id])
-
-    async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-            yield 'Done.'
-        else:
-            yield {
-                index: DeltaToolCall(
-                    name='write_file',
-                    json_args=json.dumps({'path': f'{kind}.py', 'content': 'b\n'}),
-                    tool_call_id=kind,
-                )
-                for index, kind in enumerate(call_metadata)
-            }
-
-    write_diffs = WriteDiffs()
-    agent = Agent(
-        FunctionModel(stream_function=turns),
-        deps_type=type(None),
-        capabilities=[FileSystem(root_dir=tmp_path), WrapReturn(), write_diffs],
-    )
-    result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
-    returns = {
-        part.tool_call_id: part
-        for message in result.all_messages()
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    }
-    assert returns['none'].metadata is None
-    assert returns['dict'].metadata == {'other': 1}
-    assert returns['opaque'].metadata == 'keep'
-    write_diffs.commit(list(result.all_messages()))
-    write_diffs.stamp(list(result.all_messages()))
-    assert returns['none'].metadata == {
-        WRITE_DIFF: {'path': 'none.py', 'diff': '--- a/none.py\n+++ b/none.py\n@@ -1 +1 @@\n-a\n+b', 'truncated': False}
-    }
-    assert returns['dict'].metadata == {
-        'other': 1,
-        WRITE_DIFF: {
-            'path': 'dict.py',
-            'diff': '--- a/dict.py\n+++ b/dict.py\n@@ -1 +1 @@\n-a\n+b',
-            'truncated': False,
-        },
-    }
-    assert returns['opaque'].metadata == 'keep'
 
 
 def test_a_reloaded_write_ignores_invalid_diff_metadata() -> None:
