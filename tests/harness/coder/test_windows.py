@@ -277,3 +277,25 @@ class TestShellOnWindows:
         assert '[stdout]\nstarted' in checked and '[status: running]' in checked
         stopped = await call_tool([shell, workspace], 'stop_command', check)
         assert '[stdout]\nstarted' in stopped and '[stopped]' in stopped and '[exit code: 1]' in stopped
+
+
+@windows_only
+async def test_a_wider_root_keeps_its_windows_spelling_when_combined(tmp_path: Path) -> None:
+    r"""`..\../../..` is four levels up on Windows, so its default `**/.git` protection covers `.git/hooks`.
+
+    Spelled as POSIX normalizes it, the outer root would be `..`, which from `.git/hooks` is `.git` itself, and the
+    protection matching `.git` would not see the hook.
+    """
+    hooks = tmp_path / 'repo' / '.git' / 'hooks'
+    hooks.mkdir(parents=True)
+    result = await call_tool(
+        [
+            FileSystem[None](root_dir='..\\../../..', tools=['write_file']),
+            FileSystem[None](tools=['write_file']),
+            WindowsWorkspace[None](hooks),
+        ],
+        'write_file',
+        {'path': 'pre-commit', 'content': 'exit 0'},
+    )
+    assert 'is protected' in result
+    assert not (hooks / 'pre-commit').exists()

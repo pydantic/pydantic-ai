@@ -385,15 +385,18 @@ _PATHS = (
     '.env',
 )
 _COMMANDS = (
-    'pytest -q',
     'git status',
     'ls',
     'cat notes.txt',
     'echo hi | wc',
     'echo hi > out.txt',
-    'vim notes.txt',
     'rm -rf build',
 )
+"""Commands the `Shell` probes run, each quick and non-interactive, since an allowed one really runs."""
+_REFUSED_COMMAND = re.compile(
+    r'Interactive commands are not allowed|Shell operator .* is not allowed|Command .* is (denied|not in the allowed list)'
+)
+"""What a command tool answers for a command its policy refuses, as against one it was allowed to run."""
 
 
 def _offered_tools(capability: AbstractCapability[None]) -> list[str]:
@@ -423,12 +426,10 @@ def _file_system_allows(file_system: FileSystem[None]) -> frozenset[object]:
     """
     tools = _offered_tools(file_system)
     allowed: set[object] = {('tool', name) for name in tools}
-    probes: list[tuple[tuple[str, str], tuple[str, dict[str, object]]]] = []
-    for path in _PATHS:
-        if 'read_file' in tools:
-            probes.append((('read', path), ('read_file', {'path': path})))
-        if 'write_file' in tools:
-            probes.append((('write', path), ('write_file', {'path': path, 'content': 'probe\n'})))
+    # An unoffered tool's answer isn't a refusal, so it would read as allowed: the case's instances all offer both.
+    assert {'read_file', 'write_file'} <= set(tools)
+    probes = [(('read', path), ('read_file', {'path': path})) for path in _PATHS]
+    probes += [(('write', path), ('write_file', {'path': path, 'content': 'probe\n'})) for path in _PATHS]
     with tempfile.TemporaryDirectory() as directory:
         for path in _PATHS:
             (Path(directory) / path).parent.mkdir(parents=True, exist_ok=True)
@@ -445,19 +446,21 @@ def _file_system_allows(file_system: FileSystem[None]) -> frozenset[object]:
 def _shell_allows(shell: Shell[None]) -> frozenset[object]:
     """The tools, commands, and limits `shell` allows, out of fixed probes.
 
-    Commands are probed with the check every command tool runs before spawning, not by calling the tools: a policy that
-    allows `vim notes.txt` would start an interactive editor and wait on it. The public route is covered by
-    `test_a_shell_beside_coder_restricts_coders_shell`.
+    Commands are probed by running each through `run_command` on a workspace in a temporary directory, so an allowed
+    one runs there.
     """
-    allowed: set[object] = {('tool', name) for name in _offered_tools(shell)}
-    toolset = shell.get_toolset()
-    for command in _COMMANDS:
-        # The allow, deny, operator and interactive check every command tool runs before spawning.
-        try:
-            toolset._check_command(command)  # pyright: ignore[reportPrivateUsage]
-        except PermissionError:
-            continue
-        allowed.add(('command', command))
+    tools = _offered_tools(shell)
+    allowed: set[object] = {('tool', name) for name in tools}
+    # Any command tool runs the same check; an unoffered tool's answer isn't a refusal, so it would read as allowed.
+    tool = 'shell' if 'shell' in tools else 'run_command'
+    assert tool in tools
+    with tempfile.TemporaryDirectory() as directory:
+        (Path(directory) / 'notes.txt').write_text('probe\n')
+        workspace = LocalWorkspaceBackend(Path(directory))
+        for command in _COMMANDS:
+            output = asyncio.run(call_tool([shell], tool, {'command': command}, workspace=workspace))
+            if not _REFUSED_COMMAND.search(output):
+                allowed.add(('command', command))
     allowed |= {('timeout', t) for t in (10.0, 30.0, 120.0, 270.0) if t <= shell.default_timeout}
     allowed |= {('output_chars', n) for n in (1_000, 10_000, 50_000) if n <= shell.max_output_chars}
     return frozenset(allowed)

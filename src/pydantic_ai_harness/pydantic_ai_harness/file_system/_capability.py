@@ -441,7 +441,7 @@ def _innermost_root(roots: Sequence[str | Path | None]) -> str | Path | None:
         raise UserError(_ROOTS_NOT_COMPARABLE.format(roots=', '.join(map(repr, roots))))
     innermost = _innermost_as(roots, _spelling)
     for spell in (_posix_spelling, _nt_spelling):
-        # A POSIX and a Windows workspace can also disagree on which root is innermost, as on `..\\../..`.
+        # A POSIX and a Windows workspace can also disagree on which root is innermost, as on `..\../..`.
         if spell(_innermost_as(roots, spell)) != spell(innermost):
             raise UserError(_ROOTS_NOT_COMPARABLE.format(roots=', '.join(map(repr, roots))))
     return innermost
@@ -465,21 +465,24 @@ def _innermost_as(roots: Sequence[str | Path | None], spell: Callable[[str | Pat
 def _also_within(
     file_systems: Sequence[FileSystem[AgentDepsT]], root_dir: str | Path | None
 ) -> tuple[tuple[str, AccessPatterns], ...]:
-    """The root and patterns of each combined instance whose root is not `root_dir`, so each still applies.
+    r"""The root and patterns of each combined instance whose root is not `root_dir`, so each still applies.
 
     Patterns match paths relative to their own root, so the combined root's patterns cannot stand in for them:
     the default `**/.git` of `root_dir='..'` matches `.git/config` from `/repo`, which `.` calls `config`.
+
+    Each root keeps the spelling the workspace gets, which resolves it on its own platform: normalized for POSIX,
+    `..\../..` would be `.`, though Windows resolves it two levels up. Only the comparison is normalized.
     """
     combined_root = _spelling(root_dir)
     pairs = [
         (
-            _spelling(fs.root_dir),
+            '.' if fs.root_dir is None else workspace_path(Path(fs.root_dir)),
             AccessPatterns(*map(tuple, (fs.allowed_patterns, fs.denied_patterns, fs.read_only_patterns))),
         )
         for fs in file_systems
     ]
     pairs += [pair for fs in file_systems for pair in fs._also_within]  # pyright: ignore[reportPrivateUsage]
-    return tuple(dict.fromkeys(pair for pair in pairs if pair[0] != combined_root))
+    return tuple(dict.fromkeys(pair for pair in pairs if _spelling(pair[0]) != combined_root))
 
 
 def _require_patterns_on_their_root(roots: Sequence[str | Path | None], root_dir: str | Path | None) -> None:
