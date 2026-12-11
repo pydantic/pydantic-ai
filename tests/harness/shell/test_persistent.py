@@ -587,6 +587,11 @@ class TestAttachedLaunch:
         )
         assert 'hi' in output and output.endswith('"exit_code": null}')
 
+    async def test_a_foreground_command_exiting_122_reports_it(self, tmp_path: Path) -> None:
+        # 122 is also the status of a launcher that finds a required tool missing; that one prints tool names.
+        output = await shell(tmp_path, {'command': 'exit 122'})
+        assert output.endswith('"exit_code": 122}')
+
 
 class TestForgedExitCode:
     """A foreground call's exit code comes from the launcher's wait, not from a file the command can write."""

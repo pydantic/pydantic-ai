@@ -257,8 +257,10 @@ _DETACHED = 'detached'
 _DETACHED_STATUS = 124
 """What an attached launcher prints, and the status it exits with, when the wrapper outlives its wait.
 
-A job can write into the launcher's stdout, so the word only ever turns a result into "no exit code known": the exit
-code is read from the launcher's own status, which no job can set to `0` for a command that failed.
+A job can write into the launcher's stdout. The exact word `_DETACHED` after the handle makes the call report no exit
+code; any other extra output makes it fail as a launcher that printed something unexpected does. Neither reports a
+passing code: the exit code is read from the launcher's own status, which no job can set to `0` for a command that
+failed.
 """
 
 _LAUNCHER = f"""missing=
@@ -389,9 +391,10 @@ class Job:
             if wait and (job := await cls.attach(workspace, directory, combined=combined)):
                 return job
             raise
-        if result.exit_code == _MISSING_TOOLS:
+        if result.exit_code == _MISSING_TOOLS and not result.stdout.strip()[:1].isdigit():
             # Without these the launcher would wait out `CONTROL_TIMEOUT` for a status that is never
-            # published, or a log read would fail looking like the command's own output.
+            # published, or a log read would fail looking like the command's own output. It prints tool names, where
+            # an attached launch that exits `_MISSING_TOOLS` as its command did prints the handle, a PID, first.
             needed = ' and '.join(f'`{tool}`' for tool in _REQUIRED_TOOLS)
             lacking = ' and '.join(f'`{tool}`' for tool in result.stdout.split())
             raise WorkspaceError(f'Shell needs {needed} on PATH in the workspace; this image lacks {lacking}.')

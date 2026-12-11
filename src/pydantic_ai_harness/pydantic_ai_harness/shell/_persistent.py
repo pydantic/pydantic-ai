@@ -232,11 +232,17 @@ async def _emit_while_launching(
         await anyio.sleep(delay)
         delay = min(delay * 2, POLL_MAX)
     output = output_for(attached)
-    await output.start(tool_call_id=ctx.tool_call_id, command=command)
-    streamed.append(output)
+    # Shielded: the launch ending cancels this task, and a chunk read but not emitted, or a started event not noted,
+    # would be lost or sent twice.
+    with anyio.CancelScope(shield=True):
+        await output.start(tool_call_id=ctx.tool_call_id, command=command)
+        streamed.append(output)
     delay = POLL_MIN
     while True:
-        delay = POLL_MIN if await output.emit() else min(delay * 2, POLL_MAX)
+        emitted = False
+        with anyio.CancelScope(shield=True):
+            emitted = await output.emit()
+        delay = POLL_MIN if emitted else min(delay * 2, POLL_MAX)
         await anyio.sleep(delay)
 
 
