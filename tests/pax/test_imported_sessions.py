@@ -81,7 +81,7 @@ from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from pydantic_ai_pax.runtime.worktrees import Worktree
-from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
+from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser, SourceFilter
 
 AT = '2026-10-01T12:00:00Z'
 CLAUDE_ID = '1f6c7d2e-0b4a-4c1e-9d3f-5a2b8c9e7f10'
@@ -355,6 +355,8 @@ def test_claude_code_transcript_continues_the_last_branch(tmp_path: Path) -> Non
     assert response.parts[2] == ToolCallPart('Read', {'file_path': 'a.py'}, tool_call_id='t1')
     assert response.parts[3] == ThinkingPart('', id='redacted_thinking', signature='x', provider_name='anthropic')
     assert response.model_name == 'claude-sonnet-4-5' and response.provider_name == 'anthropic'
+    # The model Claude Code asked for, so `label_cross_model_history` tells the model Pax runs on whose turns these are.
+    assert response.model_id == 'claude-sonnet-4-5'
     assert response.usage == RequestUsage(
         input_tokens=115, cache_read_tokens=100, cache_write_tokens=5, output_tokens=7
     )
@@ -543,10 +545,12 @@ def test_claude_code_import_keeps_what_the_model_saw(tmp_path: Path) -> None:
     assert (report.task_id, report.agent_name, report.content) == (task_id, 'self', 'Looks good\n- one nit')
     assert context(unknown)[0] == 'meta'
     assert isinstance(done, ModelResponse) and done.parts == [TextPart('Done')]
+    child_id = claude_code_sessions.tasks(path, 'conversation')[1].id
     assert context(closing.parts[0])[1].endswith(
-        f'- Claude Code agent abc is task {task_id} (general-purpose: Review)\n'
-        f'- Claude Code agent child is task {claude_code_sessions.tasks(path, "conversation")[1].id} '
-        '(general-purpose: )'
+        "Claude Code's sub-agents were imported as tasks, by task ID.\n"
+        "These reported. A report that isn't above, such as one from before a compaction, is its task's "
+        f'output:\n- Claude Code agent abc is task {task_id} (general-purpose: Review)\n'
+        f'These stopped before they reported:\n- Claude Code agent child is task {child_id} (general-purpose: )'
     )
     assert claude_code_sessions.header(path) == Header(
         native_id=CLAUDE_ID, cwd=str(tmp_path), title='My name', named=True
@@ -607,6 +611,59 @@ def test_claude_code_import_starts_at_the_compaction_summary(tmp_path: Path, seg
         'file',
         'import_end',
     ]
+
+
+@pytest.mark.parametrize('present', [('done', 'cut'), ('done',), ('cut',)], ids=['both', 'reported', 'stopped'])
+def test_claude_code_closing_note_does_not_call_a_compacted_report_stopped(
+    tmp_path: Path, present: tuple[str, ...]
+) -> None:
+    """The note lists reported and stopped sub-agents under their own sentence, and leaves out an empty one."""
+    model = 'claude-opus-5'
+    path = write_jsonl(
+        Path.home() / '.claude' / 'projects' / '-work' / f'{CLAUDE_ID}.jsonl',
+        [
+            {**claude_entry('old', None, 'user', 'Delegate'), 'cwd': str(tmp_path)},
+            # The report arrived before the compaction, so it is not in the imported history.
+            claude_entry('hb', 'old', 'user', 'Reported', isMeta=True),
+            {'type': 'system', 'subtype': 'compact_boundary', 'uuid': 'boundary', 'parentUuid': None},
+            claude_entry('summary', 'boundary', 'user', 'Summary', isCompactSummary=True),
+            claude_entry('u1', 'summary', 'user', 'Next'),
+            claude_entry('a1', 'u1', 'assistant', [{'type': 'text', 'text': 'Done'}], model=model),
+        ],
+    )
+    agents = path.with_suffix('') / 'subagents'
+    if 'done' in present:
+        write_jsonl(
+            agents / 'agent-done.jsonl',
+            [
+                claude_entry('d1', None, 'user', 'Check', isSidechain=True),
+                claude_entry(
+                    'd2', 'd1', 'assistant', [{'type': 'text', 'text': 'All fine'}], model=model, isSidechain=True
+                ),
+            ],
+        )
+        (agents / 'agent-done.meta.json').write_text(json.dumps({'description': 'Check'}))
+    if 'cut' in present:
+        write_jsonl(agents / 'agent-cut.jsonl', [claude_entry('c1', None, 'user', 'Look deeper', isSidechain=True)])
+        (agents / 'agent-cut.meta.json').write_text(json.dumps({'description': 'Dig'}))
+    tasks = {
+        'done' if task.outcome == 'ok' else 'cut': task for task in claude_code_sessions.tasks(path, 'conversation')
+    }
+    expected = ' were imported as tasks, by task ID.'
+    if done := tasks.get('done'):
+        assert done.output == 'All fine'
+        expected += (
+            "\nThese reported. A report that isn't above, such as one from before a compaction, is its task's "
+            f'output:\n- Claude Code agent done is task {done.id} (general-purpose: Check)'
+        )
+    if cut := tasks.get('cut'):
+        assert cut.outcome == 'cancelled'
+        expected += (
+            f'\nThese stopped before they reported:\n- Claude Code agent cut is task {cut.id} (general-purpose: Dig)'
+        )
+    assert sorted(tasks) == sorted(present)
+    closing = context(claude_code_sessions.messages(path)[-1].parts[0])[1]
+    assert closing.split("Claude Code's sub-agents")[1] == expected
 
 
 async def test_claude_code_sub_agents_become_tasks(tmp_path: Path) -> None:
@@ -725,6 +782,8 @@ def test_claude_code_headers_and_files(tmp_path: Path, monkeypatch: pytest.Monke
         ],
     )
     write_jsonl(project / 'agent-1.jsonl', [])
+    # A sub-agent's transcript belongs to its session, never listed beside it.
+    write_jsonl(project / 'commands' / 'subagents' / 'agent-2.jsonl', [])
     no_prompt = write_jsonl(project / 'empty.jsonl', [{'type': 'user', 'cwd': '/w', 'message': {'content': []}}])
     assert claude_code_sessions.header(commands) == Header(native_id='commands', cwd='/w', title='Typed prompt')
     assert claude_code_sessions.header(no_prompt) is None
@@ -785,6 +844,7 @@ def test_codex_import_keeps_what_the_model_saw(tmp_path: Path) -> None:
         ToolCallPart('apply_patch', {'input': '*** Begin Patch'}, tool_call_id='c2', provider_name='openai-codex'),
     ]
     assert response.model_name == 'gpt-6-astra' and response.provider_name == 'openai-codex'
+    assert response.model_id == 'gpt-6-astra'
     # The OpenAI API reads Codex's encrypted reasoning too.
     assert openai_model().accepts_stateless_artifacts(response, response.parts[0])
     assert response.usage == RequestUsage(input_tokens=50, cache_read_tokens=40, output_tokens=3)
@@ -1192,14 +1252,22 @@ def test_catalog_lists_both_agents_newest_first(tmp_path: Path) -> None:
     lines = codex.read_text(encoding='utf-8').splitlines()
     meta = {'type': 'session_meta', 'payload': {'id': 'script', 'cwd': str(tmp_path), 'source': 'exec'}}
     write_jsonl(script, [meta, *lines[1:]])
+    # Neither is an Agent SDK script's or `claude -p` run: only those are not listed, but can be imported by ID.
+    for native_id, entrypoint in (('sdk', 'sdk-py'), ('print', 'sdk-cli'), ('cli', 'cli'), ('ide', 'claude-vscode')):
+        prompt = {**claude_entry('u', None, 'user', 'Scripted'), 'cwd': str(tmp_path), 'entrypoint': entrypoint}
+        os.utime(write_jsonl(claude.parent / f'{native_id}.jsonl', [prompt]), (500, 500))
     catalog = ImportCatalog(('claude', 'codex'))
-    first, second = catalog.listing()
+    first, second, *interactive = catalog.listing()
+    assert sorted(entry.subtitle for entry in interactive) == ['Claude Code session cli', 'Claude Code session ide']
+    assert find_import('claude', 'sdk').path.name == 'sdk.jsonl'
+    assert not find_import('claude', 'print').listed
     assert (first.title, first.title_source, first.tags) == ('Verbose flag', 'generated', ('codex',))
     assert first.subtitle == f'Codex session {CODEX_ID}'
     assert first.workspace == str((tmp_path / 'codex-project').resolve())
     assert (second.title, second.title_source, second.revision) == ('Fix the parser', 'generated', 0)
     assert catalog.listing(limit=1) == [first]
     assert catalog.listing('CLAUDE-PROJECT') == [second]
+    assert find_import('claude', 'cli').listed
     imported = catalog.get(second.id)
     assert imported is not None and imported.path == claude
     assert catalog.get('missing') is None
@@ -1299,6 +1367,24 @@ async def test_resume_command_imports_by_id_and_continues(tmp_path: Path) -> Non
     assert [entry.tags for entry in await store.listing()] == [('claude',)]
 
 
+async def test_the_resume_browser_refresh_keeps_only_the_newest_within_its_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = sessions_service(tmp_path)
+    await service.session.prompt('A Pax session')
+    await service.session.clear()
+    os.utime(claude_session(tmp_path), (2_000, 2_000))
+    listed: list[list[str]] = []
+
+    def refresh(browser: SessionBrowser) -> str:
+        listed.append([entry.title for entry in browser.refresh('', 1, False)])
+        return ''
+
+    monkeypatch.setattr(SessionBrowser, 'run', refresh)
+    assert await service.command([]) == ''
+    assert listed == [['A Pax session']]
+
+
 async def test_resume_browser_lists_imports_beside_saved_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1328,23 +1414,164 @@ async def test_resume_browser_lists_imports_beside_saved_sessions(
     imported_id = service.session.summary.id
     assert len(await store.listing()) == 2
 
+    # A Claude Code session not imported yet, which only the scan of every agent finds.
+    os.utime(claude_session(tmp_path, session_id=str(uuid4())), (500, 500))
+
     def only_codex(browser: SessionBrowser) -> str:
-        assert [entry.tags for entry in browser.entries] == [('codex',)]
+        # Naming an agent lists only its sessions at first; `f` still reaches the others.
+        assert (browser.source, [entry.tags for entry in browser.visible]) == ('codex', [('codex',)])
+        assert 'Source: Codex' in browser.frame(width=120, height=20)[0]
+        # The Codex session is in another project than this one, which has only Pax and Claude Code sessions.
+        assert [entry.tags for entry in browser.sessions] == [('codex',)]
+        browser.handle_key('f')
+        assert browser.notice == 'Listing all sessions.'
+        assert sorted(entry.tags for entry in browser.visible) == [(), ('claude',), ('claude',), ('codex',)]
+        assert [browser.importing(entry) for entry in browser.visible if entry.tags == ('claude',)] == [False, True]
+        browser.handle_key('f')
         browser.query = 'other'
         browser.reload()
-        assert len(browser.entries) == 1
+        assert len(browser.visible) == 1
         return ''
 
     monkeypatch.setattr(SessionBrowser, 'run', only_codex)
     assert await service.command(['codex']) == ''
 
     def copy_replaces_original(browser: SessionBrowser) -> str:
-        assert [entry.id for entry in browser.entries].count(imported_id) == 1
-        assert not browser.importing(next(entry for entry in browser.entries if entry.id == imported_id))
+        # Also when listing only Claude Code's sessions: the copy stands in for its original, saying it was imported.
+        browser.reload()
+        assert [entry.id for entry in browser.visible].count(imported_id) == 1
+        assert not browser.importing(next(entry for entry in browser.visible if entry.id == imported_id))
+        browser.mode = 'sessions'
+        assert 'Claude Code · imported ·' in '\n'.join(browser.frame(width=140, height=20))
+        # An import makes a Pax session, so the Pax filter lists the copy too, but not what is still to import.
+        browser.source = 'clai'
+        assert {entry.id for entry in browser.visible} == {native_id, imported_id}
         return imported_id
 
     monkeypatch.setattr(SessionBrowser, 'run', copy_replaces_original)
+    assert (await service.command(['claude'])).startswith('Resumed Fix the parser')
     assert (await service.command([])).startswith('Resumed Fix the parser')
+
+
+async def test_resume_browser_leaves_imports_out_when_turned_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`sessions.import_external` off: the browser lists Pax's own, and `/resume claude` still imports."""
+    service, _ = sessions_service(tmp_path)
+    service.context.settings = Settings(model=None, session_namer=False, session_import_external=False)
+    await service.session.prompt('A Pax session')
+    await service.session.clear()
+    claude_session(tmp_path)
+    seen: list[list[tuple[str, ...]]] = []
+
+    sources: list[SourceFilter] = []
+
+    def own_only(browser: SessionBrowser) -> str:
+        seen.append([entry.tags for entry in browser.entries])
+        browser.reload()
+        seen.append([entry.tags for entry in browser.entries])
+        # `f` cycles through every session and Pax's own, never to an empty `claude` or `codex` view.
+        for _ in range(2):
+            browser.handle_key('f')
+            sources.append(browser.source)
+        return ''
+
+    monkeypatch.setattr(SessionBrowser, 'run', own_only)
+    assert await service.command([]) == ''
+    assert seen == [[()], [()]]
+    assert sources == ['clai', None]
+
+    def claude_only(browser: SessionBrowser) -> str:
+        assert browser.filters == (None, 'clai', 'claude')
+        return next(entry.id for entry in browser.entries if entry.tags == ('claude',))
+
+    monkeypatch.setattr(SessionBrowser, 'run', claude_only)
+    assert (await service.command(['claude'])).startswith('Resumed Fix the parser')
+
+
+async def test_resume_with_a_source_lists_that_agents_sessions_past_newer_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = sessions_service(tmp_path)
+    os.utime(codex_session(tmp_path), (1_000, 1_000))
+    # More Claude Code sessions than the browser lists, all newer than the Codex one.
+    for index in range(201):
+        os.utime(claude_session(tmp_path, session_id=str(uuid4())), (2_000 + index, 2_000 + index))
+    seen: list[tuple[int, int]] = []
+
+    def check(browser: SessionBrowser) -> str:
+        seen.append((len(browser.visible), len(browser.entries)))
+        browser.reload()
+        seen.append((len(browser.visible), len(browser.entries)))
+        return ''
+
+    monkeypatch.setattr(SessionBrowser, 'run', check)
+    assert await service.command(['codex']) == ''
+    assert await service.command([]) == ''
+    # Naming Codex keeps its session, opening and reloading; listing all of them keeps only the newest.
+    assert seen == [(1, 201), (1, 201), (200, 200), (200, 200)]
+
+
+async def test_resume_with_a_source_lists_its_copy_past_newer_pax_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The copy takes its original's place even when more Pax sessions than the browser lists are newer than it."""
+    service, store = sessions_service(tmp_path)
+    os.utime(claude_session(tmp_path), (1_000, 1_000))
+    await service.command(['claude', CLAUDE_ID])
+    copy = service.session.conversation_id
+    await service.session.clear()
+    for _ in range(201):
+        await store.save(summary=ConversationSummary(id=str(uuid4()), workspace=str(tmp_path)), messages=[])
+    seen: list[list[bool]] = []
+
+    def check(browser: SessionBrowser) -> str:
+        for _ in range(2):
+            seen.append([browser.importing(entry) for entry in browser.visible if entry.id == copy])
+            browser.reload()
+        return ''
+
+    monkeypatch.setattr(SessionBrowser, 'run', check)
+    assert await service.command(['claude']) == ''
+    # Listed once, opening and reloading, as the copy rather than an original still to import.
+    assert seen == [[False], [False]]
+
+
+async def test_resume_browser_marks_a_copy_whose_original_moved_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, store = sessions_service(tmp_path)
+    path = claude_session(tmp_path)
+    os.utime(path, (1_000, 1_000))
+    await service.command(['claude', CLAUDE_ID])
+    copy = service.session.conversation_id
+    await service.session.prompt('Continue in Pax')
+    await service.session.clear()
+    await service.session.prompt('A Pax session')
+    await service.session.clear()
+    codex_session(tmp_path)
+    changed: list[bool] = []
+
+    def check(browser: SessionBrowser) -> str:
+        [entry] = [entry for entry in browser.entries if entry.id == copy]
+        changed.append(browser.changed_since_import(entry))
+        # A copy saved before `created_at` existed never shows as changed.
+        assert not browser.changed_since_import(replace(entry, created_at=None))
+        # Pax's own sessions and ones not imported yet have no import to compare with.
+        assert len(browser.entries) == 3 and not any(
+            browser.changed_since_import(other) for other in browser.entries if other.id != copy
+        )
+        return ''
+
+    monkeypatch.setattr(SessionBrowser, 'run', check)
+    assert await service.command([]) == ''
+    # Claude Code continued the session after Pax imported it.
+    saved = (await store.get(conversation_id=copy)).summary
+    assert saved.created_at is not None
+    later = saved.created_at.timestamp() + 60
+    os.utime(path, (later, later))
+    assert await service.command([]) == ''
+    assert changed == [False, True]
 
 
 async def test_an_archived_copy_keeps_its_original_out_of_resume(
@@ -1390,7 +1617,7 @@ def test_browser_marks_sessions_to_import() -> None:
         # Pax's own, with a topic tag that names a source.
         ConversationSummary(id=str(uuid4()), workspace='/w', title='About Claude', tags=('claude',)),
     ]
-    importing = [True]
+    importing, changed = [True], [False]
     keys = iter(['d', 'r', 'ctrl-c'])
     browser = SessionBrowser(
         entries=entries,
@@ -1402,6 +1629,7 @@ def test_browser_marks_sessions_to_import() -> None:
         rename=lambda entry, title: pytest.fail('not imported'),
         archive=lambda entry, archived: pytest.fail('not imported'),
         importing=lambda entry: importing[0],
+        changed_since_import=lambda entry: changed[0],
         output=StringIO(),
         key_source=lambda: next(keys),
         size=lambda: (100, 20),
@@ -1412,11 +1640,23 @@ def test_browser_marks_sessions_to_import() -> None:
     assert frame.count('Claude Code · to import') == 1 and frame.count('#claude') == 1
     assert imported_from(ConversationSummary(id='not-a-uuid', workspace='/w', tags=('claude',))) is None
     importing[0] = False
-    frame = '\n'.join(browser.frame(width=100, height=20))
-    assert frame.count('Claude Code · 123 msgs / 1,234,567 tok') == 1 and frame.count('#claude') == 1
-    # A narrower pane drops the tokens before the source, and the source before it squeezes out the title.
-    for width, counts in ((80, 'Claude Code · 123 msgs'), (22, '123 msgs'), (22, 'to import')):
+    frame = '\n'.join(browser.frame(width=140, height=20))
+    assert frame.count('Claude Code · imported · 123 msgs / 1,234,567 tok') == 1 and frame.count('#claude') == 1
+    # Once its original has moved on, the copy says so.
+    changed[0] = True
+    frame = '\n'.join(browser.frame(width=140, height=20))
+    assert frame.count('Claude Code · imported, changed since · 123 msgs / 1,234,567 tok') == 1
+    # A narrower pane drops the tokens, then that it was imported, then the source, before they squeeze out the title.
+    for width, counts, moved_on in (
+        (100, 'Claude Code · imported · 123 msgs', False),
+        (40, 'Claude Code · 123 msgs', False),
+        # That the original changed goes with the import marker, before the source label.
+        (40, 'Claude Code · 123 msgs', True),
+        (22, '123 msgs', False),
+        (22, 'to import', False),
+    ):
         importing[0] = counts == 'to import'
+        changed[0] = moved_on
         frame = ANSI_ESCAPE_RE.sub('', '\n'.join(browser.frame(width=width, height=20)))
         card = next((line for line in frame.splitlines() if '> ' in line and ' Fr' in line), frame)
         assert card.endswith(f' {counts}') and card.count('·') == counts.count('·'), frame
@@ -1643,7 +1883,12 @@ def test_update_restarts_where_the_terminal_session_moved(
     """
     project, other, native_id = imported_project(tmp_path, 'claude')
     monkeypatch.chdir(other)
-    for name in ('CLAI_RELAUNCH_WORKSPACE', 'CLAI_RELAUNCH_WORKTREE'):
+    for name in (
+        'PAX_RELAUNCH_WORKSPACE',
+        'PAX_RELAUNCH_WORKTREE',
+        'CLAI_RELAUNCH_WORKSPACE',
+        'CLAI_RELAUNCH_WORKTREE',
+    ):
         # Restored to unset once the test ends.
         monkeypatch.setenv(name, '')
         monkeypatch.delenv(name)
@@ -1681,7 +1926,10 @@ def test_update_restarts_where_the_terminal_session_moved(
     cli.run()
     [(cwd, argv)] = execs
     assert cwd == other
+    assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
     assert ('CLAI_RELAUNCH_WORKTREE' in os.environ) is not left
+    assert 'PAX_RELAUNCH_WORKSPACE' not in os.environ
+    assert os.environ['CLAI_RELAUNCH_WORKSPACE'] == str(project)
     assert ('Worktree kept at' in capsys.readouterr().err) is left
     monkeypatch.setattr(worktrees, 'current_worktree', lambda: None)
     monkeypatch.setattr('sys.argv', argv)
@@ -1788,3 +2036,31 @@ def test_resume_completes_import_sources(tmp_path: Path) -> None:
         'codex',
     ]
     assert list(shell.commands.get_completions(Document('/resume claude '), CompleteEvent())) == []
+
+
+def test_claude_code_blocks_pax_does_not_import(tmp_path: Path) -> None:
+    blocks = [
+        {'type': 'tool_reference', 'tool_name': 'Read'},
+        {'type': 'server_tool_use'},
+        {'type': 'document', 'source': {'type': 'text', 'data': 'notes'}},
+    ]
+    path = write_jsonl(
+        tmp_path / 'blocks.jsonl',
+        [
+            claude_entry('u1', None, 'user', blocks),
+            claude_entry('m1', 'u1', 'user', [], isMeta=True),
+            claude_entry('a1', 'm1', 'assistant', [{'type': 'server_tool_use'}], model='claude-opus-5'),
+        ],
+    )
+    messages = claude_code_sessions.messages(path)
+    # Between the import's opening and closing notes, the prompt keeps only the blocks Pax imports.
+    assert parts(messages) == [('ModelRequest', ['UserPromptPart', 'UserPromptPart', 'UserPromptPart'])]
+    prompt = messages[0].parts[1]
+    assert isinstance(prompt, UserPromptPart) and prompt.content == ['Tool loaded: Read', 'notes']
+
+
+def test_claude_code_titles_come_only_from_title_entries(tmp_path: Path) -> None:
+    """Only `custom-title` and `ai-title` entries name the session, though others can hold `-title"`."""
+    prompt = {**claude_entry('u1', None, 'user', 'Typed prompt'), 'cwd': '/w'}
+    path = write_jsonl(tmp_path / 'titled.jsonl', [prompt, {'type': 'summary', 'sub-title': 'x'}])
+    assert claude_code_sessions.header(path) == Header(native_id='titled', cwd='/w', title='Typed prompt')

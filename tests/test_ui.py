@@ -19,9 +19,12 @@ from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import RunCancelled, UserError
+from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
     BinaryImage,
     CompactionPart,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     DocumentUrl,
@@ -78,6 +81,7 @@ from .conftest import (
     IsDatetime,
     conversation_view,
     history_with_server_system_prompts,
+    legacy_retry_prompt_part,
     message,
     message_part,
     try_import,
@@ -1045,6 +1049,76 @@ async def test_event_stream_deferred_tool_hook_overrides():
             '<stream>',
             "<deferred-tool-requests approvals=['my_tool'] />",
             "<deferred-tool-results approvals=['approval_1'] />",
+            '</stream>',
+        ]
+    )
+
+
+async def test_run_stream_with_a_deferred_tool_call_wait_matches_one_answered_in_place():
+    """A run that waits for a resume token streams the same protocol output as one answered in place: the wait hooks are no-ops by default."""
+
+    async def answer_in_place(ctx: RunContext, requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+        return requests.build_results(approve_all=True)
+
+    async def hand_the_token_on(ctx: RunContext, requests: DeferredToolRequests, token: str) -> None:
+        # Resolved once the run has started waiting, so the wait start and end events do reach the stream.
+        asyncio.get_running_loop().call_soon(resolve_external_event, token, requests.build_results(approve_all=True))
+
+    outputs: list[list[str]] = []
+    for handler in (answer_in_place, hand_the_token_on):
+        agent = Agent(model=TestModel(), capabilities=[HandleDeferredToolCalls(handler=handler)])
+
+        @agent.tool_plain(requires_approval=True)
+        def my_tool(x: int) -> int:
+            return x + 1
+
+        request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Call a tool')])
+        outputs.append([event async for event in DummyUIAdapter(agent, request).run_stream()])
+
+    assert outputs[0] == outputs[1]
+
+    # The second run did wait: the same events reach a plain stream consumer.
+    async with agent.run_stream_events('Call a tool') as stream:
+        kinds = [event.event_kind async for event in stream]
+    assert [kind for kind in kinds if 'wait' in kind] == snapshot(
+        ['deferred_tool_calls_wait_start', 'deferred_tool_calls_wait_end']
+    )
+
+
+class DeferredWaitAwareUIEventStream(DummyUIEventStream[AgentDepsT, OutputDataT]):
+    async def handle_deferred_tool_calls_wait_start(self, event: DeferredToolCallsWaitStartEvent) -> AsyncIterator[str]:
+        yield f'<wait-start name={event.name!r} calls={[part.tool_call_id for part in event.requests.approvals]!r} />'
+
+    async def handle_deferred_tool_calls_wait_end(self, event: DeferredToolCallsWaitEndEvent) -> AsyncIterator[str]:
+        yield f'<wait-end calls={event.tool_call_ids!r} error={event.error!r} />'
+
+
+async def test_event_stream_deferred_tool_calls_wait_hook_overrides():
+    """Subclasses can override the wait hooks to show the waiting calls to the frontend and clear them again."""
+
+    async def event_generator():
+        yield DeferredToolCallsWaitStartEvent(
+            requests=DeferredToolRequests(
+                approvals=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id='approval_1')]
+            ),
+            name='deferred_tool_calls',
+        )
+        yield DeferredToolCallsWaitEndEvent(
+            name='deferred_tool_calls', tool_call_ids=['approval_1'], error='Timed out.'
+        )
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Call a tool')])
+    base_events = [event async for event in DummyUIEventStream(run_input=request).transform_stream(event_generator())]
+    assert base_events == snapshot(['<stream>', '</stream>'])
+
+    events = [
+        event async for event in DeferredWaitAwareUIEventStream(run_input=request).transform_stream(event_generator())
+    ]
+    assert events == snapshot(
+        [
+            '<stream>',
+            "<wait-start name='deferred_tool_calls' calls=['approval_1'] />",
+            "<wait-end calls=['approval_1'] error='Timed out.' />",
             '</stream>',
         ]
     )
@@ -2225,6 +2299,22 @@ async def test_reinject_system_prompt_replace_keeps_mid_run_system_prompts():
     assert _contents(result.all_messages()) == snapshot(['Server prompt', 'Hi', 'Go', 'Mid-run steering'])
 
 
+async def test_reinject_system_prompt_replace_strips_history_prompts_for_an_agent_without_one():
+    """An agent without a system prompt of its own still has the history's replaced, here by nothing.
+
+    The client's prompt sits after a user prompt, out of the head, where there's nothing to compare it with.
+    """
+    agent = Agent(TestModel(), capabilities=[ReinjectSystemPrompt(replace_existing=True)])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi'), SystemPromptPart('Client prompt')]),
+        ModelResponse(parts=[TextPart('Hello')]),
+    ]
+
+    result = await agent.run('Go', message_history=history)
+
+    assert _contents(result.all_messages()) == snapshot(['Hi', 'Go'])
+
+
 async def test_reinject_system_prompt_replace_keeps_summary_added_to_head_on_first_request():
     """A summary a compaction capability folds into the head request on the run's first step is kept."""
 
@@ -2845,6 +2935,28 @@ def test_server_message_history_cut_is_part_of_the_result():
 
     assert _take_new_turn([hi, hello, and_now, ok], [edited]) == _ServerHeldTurn([hi, hello], [edited], cut_at=2)
     assert _take_new_turn([hi, hello], [hi, hello, new]) == _ServerHeldTurn([hi, hello], [new], cut_at=None)
+
+
+async def test_server_message_history_keeps_a_legacy_tool_retry_for_a_pending_call():
+    """A deprecated tool-bound `RetryPromptPart` in the client's turn still answers its pending call, as it was sent.
+
+    No built-in adapter loads one, so only a custom adapter can send it, and it isn't rebuilt from the stored call as a
+    `ToolReturnPart` is: that would mean constructing the deprecated part again. A unit test because only a custom
+    adapter reaches it.
+    """
+    agent, _ = _recording_agent()
+    stored = [
+        ModelRequest.user_text_prompt('where am I?'),
+        ModelResponse(parts=[ToolCallPart('get_location', {}, tool_call_id='call-1')]),
+    ]
+    retry = legacy_retry_prompt_part('Ask the user first.', tool_name='get_location', tool_call_id='call-1')
+    adapter = DummyUIAdapter(
+        agent=agent, run_input=DummyUIRunInput(messages=[ModelRequest(parts=[retry])]), manage_message_history='server'
+    )
+
+    result = await _run(adapter, stored)
+
+    assert result.all_messages()[2].parts == [retry]
 
 
 async def test_server_message_history_cuts_only_at_a_user_message():

@@ -47,12 +47,13 @@ uv add pydantic-ai "pydantic-ai-harness[coder]"
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import WebSearch
+from pydantic_ai.capabilities import LocalWorkspace, WebSearch
 from pydantic_ai_harness import Advisor, Coder
 
 agent = Agent(
     'anthropic:claude-fable-5-2',
     capabilities=[
+        LocalWorkspace('.'),  # or a sandbox: DockerContainer(), E2BSandbox(), ModalSandbox(), ...
         Coder(),  # files, shell, repo context, sub-agents, context management
         WebSearch(),  # look up docs and error messages on the web
         Advisor('openai:gpt-6.1-sol'),  # a second opinion from another model when stuck
@@ -61,11 +62,17 @@ agent = Agent(
 agent.to_cli_sync()
 ```
 
+The agent needs a workspace: without one a run fails at its start. `LocalWorkspace` works in a directory on this
+machine; swap it for any of the [supported workspaces](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces),
+from a local Docker container or micro-VM to a Modal, E2B, Daytona or Render sandbox, and the agent's commands run
+there instead.
+
 [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) is a regular [combined capability](https://pydantic.dev/docs/ai/capabilities/custom/#composition-and-middleware-semantics), not a black box: use it whole, or use the blocks it bundles directly; the two are equivalent:
 
 ```python
 capabilities = [
-    FileSystem('.'), Shell(cwd='.'), RepoContext(), SubAgents(...),
+    LocalWorkspace('.'),
+    FileSystem(), Shell(), RepoContext(), SubAgents(...),
     ClearToolResults(), ToolOutputLimits(), RepairToolArguments(),
 ]
 ```
@@ -229,7 +236,7 @@ That [standalone image API](https://pydantic.dev/docs/ai/guides/image-generation
 
 ## Why Pydantic AI
 
-- **Any model, one Python API.** [Virtually every model and provider](https://pydantic.dev/docs/ai/models/overview/) (OpenAI, Anthropic, Google, Bedrock, Azure AI Foundry, Groq, Mistral, xAI, Ollama, and dozens more), swappable with a string, or through the [Pydantic AI Gateway](https://pydantic.dev/docs/ai/overview/gateway/): one key for all of them, with failover and cost monitoring built in. No flagship feature is locked to one vendor.
+- **Any model, one Python API.** [Virtually every model and provider](https://pydantic.dev/docs/ai/models/overview/) (OpenAI, Anthropic, Google, Bedrock, Azure AI Foundry, Groq, Mistral, xAI, Ollama, and dozens more), swappable with a string, or through the [Pydantic AI Gateway](https://pydantic.dev/docs/ai/overview/gateway/): one key for all of them, with failover and cost monitoring built in. No flagship feature is locked to one vendor. Choose a model with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not your coding agent's memory, which is months out of date and leans towards its own developer's models.
 
 - **Typed end to end.** [Structured outputs](https://pydantic.dev/docs/ai/core-concepts/output/), typed [dependency injection](https://pydantic.dev/docs/ai/core-concepts/dependencies/), [typed tools](https://pydantic.dev/docs/ai/tools-toolsets/tools/): your IDE, type checker, and coding agent all know what your agent returns, moving whole classes of errors from runtime to write-time. When plain control flow isn't enough, [Pydantic Graph](https://pydantic.dev/docs/ai/graph/graph/) brings the same typing to graph-based workflows.
 
@@ -361,7 +368,7 @@ For the annotated walkthrough and Logfire tracing, see the [same example in the 
 Everything you need to ship production-grade AI agents:
 
 - [Pydantic AI](https://pydantic.dev/pydantic-ai?utm_source=github&utm_medium=readme&utm_campaign=pydantic-ai): the type-safe AI SDK
-- [Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/): the official capability library and harness, from single capabilities to complete agents
+- [Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/): the Harness SDK of ready-made capabilities and complete agents
 - [Pydantic Logfire](https://pydantic.dev/logfire?utm_source=github&utm_medium=readme&utm_campaign=pydantic-ai): AI-first, full-stack observability
 - [Pydantic AI Gateway](https://pydantic.dev/ai-gateway?utm_source=github&utm_medium=readme&utm_campaign=pydantic-ai): one key for every model, with cost monitoring and spending limits
 - [Pydantic Evals](https://pydantic.dev/docs/ai/evals/evals/): evaluate any Python function, agents included, from final outputs to [tool-call trajectories](https://pydantic.dev/docs/ai/evals/evaluators/agentic/), on datasets or [live traffic](https://pydantic.dev/docs/ai/evals/online-evaluation/) (with [production evals on Logfire](https://pydantic.dev/logfire/evals?utm_source=github&utm_medium=readme&utm_campaign=pydantic-ai))

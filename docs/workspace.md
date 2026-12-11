@@ -55,6 +55,16 @@ You rarely write these tools yourself: [`Coder`](harness/coder.md), [`Shell`](ha
 [`FileSystem`](harness/filesystem.md) from the Pydantic AI Harness give the model file, search and shell
 tools that work in whatever workspace the run has.
 
+!!! warning "`LocalWorkspace(root)` does not confine commands to `root`"
+    With `capabilities=[LocalWorkspace(root), Coder()]`, only [`Coder`](harness/coder.md)'s file tools
+    (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) stay inside `root` (unless you pass
+    `unrestricted_filesystem=True`). `LocalWorkspace(root)` only sets where commands start and where
+    relative paths resolve, so `Coder`'s `shell` tool and any other commands can reach paths outside
+    `root`. When you need confinement, use a [sandbox workspace](#supported-workspaces) for isolation,
+    add [`Permissions`](harness/permissions.md) to require approval or rules for `shell` calls, or
+    compose [`FileSystem`](harness/filesystem.md) without [`Shell`](harness/shell.md) to limit the agent
+    to file tools scoped to `root`.
+
 ## Run it in a sandbox
 
 <span id="move-it-into-a-sandbox"></span>
@@ -62,7 +72,7 @@ tools that work in whatever workspace the run has.
 `LocalWorkspace` runs the model's commands on your machine, as you. To run them somewhere isolated, swap
 it for a sandbox. Your tools, such as the `execute` tool above or `Coder` here, now run there:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs an E2B API key" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.e2b_sandbox import E2BSandbox
@@ -79,6 +89,28 @@ The sandbox is created the first time the run uses it:
 
 The sandbox keeps running after the run until you delete it or its provider stops it. [Cleaning
 up](#cleaning-up) shows how to handle that.
+
+## Why the workspace is a separate capability {#why-the-workspace-is-a-separate-capability}
+
+Capabilities either provide `ctx.workspace` or use it. A workspace capability, such as `LocalWorkspace` or a
+sandbox, provides it. [`FileSystem`](harness/filesystem.md), [`Shell`](harness/shell.md),
+[`RepoContext`](harness/repo-context.md), [`Skills`](harness/skills.md) and your own tools use it, and none
+of them chooses a machine of its own. So where the agent works, its working directory and limits such as
+`read_only` are set in one place, and every capability that uses the workspace follows them. Moving the agent
+from your machine to a sandbox changes that one capability.
+
+Nothing falls back to your machine. A run without a workspace capability has no workspace: `FileSystem` and
+`Shell` fail at the run's start, and your own tools get `WorkspaceUnavailableError`. Many apps serve many
+users from one server, where the server's own filesystem is off limits. There, adding a capability must not
+start reading the server's files or give the model a way to run code on it, so a run reaches your machine
+only when you say so.
+
+To say so, add `LocalWorkspace`, or pass `working_dir=` to `FileSystem`, `Shell` or
+[`Coder`](harness/coder.md): `FileSystem(working_dir='./workspace')` is shorthand for adding
+`LocalWorkspace('./workspace')` (`WindowsWorkspace` on Windows) next to `FileSystem()`. It is still the
+run's one workspace, and every capability reaches it through `ctx.workspace`, so a run that has another
+workspace as well fails at its start. A capability you write follows the
+[same rule](capabilities/custom.md#files-and-commands-go-through-the-workspace).
 
 ## Supported workspaces {#supported-workspaces}
 
@@ -100,6 +132,7 @@ up](#cleaning-up) shows how to handle that.
 | [Render Sandbox](harness/render-sandbox.md) | A Render sandbox | Yes | A Render workspace with Sandboxes access |
 | [Sprites Sandbox](harness/sprites-sandbox.md) | A persistent Fly.io Sprite | Yes | A Sprites API token |
 | [boxd Sandbox](harness/boxd-sandbox.md) | A boxd cloud machine | Yes | A boxd account |
+| [Bedrock AgentCore Sandbox](harness/bedrock-agentcore-sandbox.md) | An Amazon Bedrock AgentCore Code Interpreter session | Yes | An AWS account with AgentCore access |
 | [SSH Workspace](harness/ssh-workspace.md) | Another machine, over your `ssh` client | Yes, on another host, but not sandboxed there: commands run as your SSH user | SSH access |
 | [Bubblewrapped Workspace](harness/bubblewrap-sandbox.md) | Wraps another workspace and runs its commands in Linux `bwrap` | Best effort, not a security boundary | Linux with `bwrap` on that host |
 
@@ -158,6 +191,8 @@ agent = Agent(
 - [`list_dir`][pydantic_ai.workspaces.Workspace.list_dir], [`stat`][pydantic_ai.workspaces.Workspace.stat],
   [`exists`][pydantic_ai.workspaces.Workspace.exists], [`make_dir`][pydantic_ai.workspaces.Workspace.make_dir]
   and [`remove`][pydantic_ai.workspaces.Workspace.remove] work with directories and entries.
+- [`move`][pydantic_ai.workspaces.Workspace.move] and [`copy`][pydantic_ai.workspaces.Workspace.copy] move
+  and copy files and directories, as [Moving and copying](#moving-and-copying) explains.
 
 ```python {title="file_tools.py" requires="workspace_agent.py"}
 from pydantic_ai import ModelRetry, RunContext
@@ -193,6 +228,32 @@ async def save_notes(ctx: RunContext, notes: str) -> str:
 - An environment that is gone, such as a sandbox deleted during a command, raises
   `WorkspaceUnavailableError` and ends the run. A command killed by a signal while its environment stays
   live returns its exit code instead.
+
+### Moving and copying
+
+`move(src, dst)` moves or renames a file or directory, and `copy(src, dst)` copies one, with everything in a
+directory. `dst` is the new path, not a directory to put `src` in:
+
+- A file at `dst` is replaced, and missing parent directories are created.
+- A directory at `dst` raises `IsADirectoryError`, and a file at `dst` when `src` is a directory raises
+  `NotADirectoryError`, so neither one deletes a directory.
+- A missing `src` raises `FileNotFoundError`. Moving or copying the working directory or one of its parents, or a
+  directory into itself, raises `ValueError`.
+
+How atomic they are depends on the backend:
+
+- `LocalWorkspace` renames with `os.replace`, so a move within one filesystem is atomic. It copies next to
+  `dst` and then renames the copy into place, so `dst` changes all at once. A symlink is moved or copied as
+  a symlink.
+- A backend that can copy but not move moves by copying with its own copy and then removing `src`, so the move
+  isn't atomic.
+- Any other backend, including a sandbox, copies by reading and writing each file through its file operations,
+  never by running a command. A move then copies and removes `src`, so it isn't atomic. File operations can't
+  make a symlink, so a symlink is replaced by a copy of what it leads to, and a symlink to a directory inside a
+  tree raises `OSError` before anything is written.
+- A [wrapper](workspace-custom.md#wrapping-a-workspace) that overrides file operations moves and copies
+  through them. It can't remove a symlink at `dst` and write the new file as one checked step, so a symlink there
+  raises `FileExistsError` before anything changes: remove it first.
 
 ## Pick up where you left off {#continuing-in-the-same-workspace}
 
@@ -408,8 +469,11 @@ workspace calls it makes are still recorded as activities, steps or tasks.
 
 - A durable run creates or attaches its environment when it starts, even if no tool uses it. Retries,
   replays and recovery reattach to it.
-- If a worker dies after creating a sandbox but before that is recorded, the retry can create a second one.
-  Delete the first with the provider's tools.
+- If a worker dies after creating a sandbox but before that is recorded, the retry on Temporal, DBOS or
+  Prefect finds that sandbox when its backend names what it creates, as `ModalSandbox` and `DaytonaSandbox`
+  do. On the other engines, and for a Temporal or DBOS run that started on an earlier release, the retry can
+  create a second one ([#16980](https://github.com/pydantic/pydantic-ai/issues/16980)). Delete the first with
+  the provider's tools.
 - Without an explicit `run_id`, a durable run takes its ID from the Temporal run ID, DBOS workflow ID or
   Prefect flow run ID, so workspace state such as a sticky `cd` or a background job survives a worker
   restart.
@@ -418,7 +482,11 @@ workspace calls it makes are still recorded as activities, steps or tasks.
 
 ### Retries and timeouts
 
-- A workspace call can run again if a worker dies during it.
+- A workspace call can run again if a worker dies during it. A `move` that finished before its result was
+  recorded then finds `src` gone, and the retry raises `FileNotFoundError` for a move that worked: check
+  whether `dst` exists before treating it as a failure. A directory `copy` or `move` on a backend without
+  its own removes the part of `dst` it wrote when it fails, but not when the worker dies first: the retry
+  then raises `IsADirectoryError` for the partial `dst`.
 - Timeouts, output-limit failures, read-only refusals and a lost environment are not retried.
 - Other errors, such as `FileNotFoundError`, follow the engine's retry policy. On Temporal that retries
   without limit by default. Raise `ModelRetry` from them, or set `maximum_attempts` on the
@@ -435,9 +503,14 @@ workspace calls it makes are still recorded as activities, steps or tasks.
 - A sticky `cd` is kept in the workspace under `.pydantic-ai-harness/shell/run-state/`, keyed by the run,
   so a new worker continues in the same directory. It is removed when the run ends.
 - Commands in one run that change directory at the same time can overwrite each other's state.
-- A retried `start_command` reattaches to its job instead of starting a second process.
-- If a launch failed partway, the retry reports a pending launch. Once the process has stopped, remove its
-  files under `.pydantic-ai-harness/shell/`.
+- A retried `start_command` or `shell` call reattaches to its job instead of starting a second process.
+- If a launch failed partway and recorded no handle, the retry waits briefly for one and then fails the call
+  with an error rather than asking the model to call the tool again. Temporal retries the activity under its
+  retry policy. Once the process has stopped, remove its files under `.pydantic-ai-harness/shell/`.
+- On Temporal, a `shell` call whose attempt timed out or whose worker shut down leaves its command running
+  while the retry policy has an attempt left, and the retry reattaches to it. Cancelling the run stops the
+  command, unless its workflow closes only after the attempt's start-to-close timeout has passed: Temporal
+  reports that as it does a timed-out attempt, so the command is left running with no retry to reattach to it.
 
 ### Settings belong on the capability
 
@@ -472,11 +545,12 @@ Anything you wrap around a workspace for one run would be dropped, so:
 [`WindowsWorkspace`][pydantic_ai.capabilities.WindowsWorkspace]. It takes the same options and isolates
 nothing either.
 
-- Commands run in `pwsh` when it is on `PATH`, and in Windows PowerShell otherwise.
+- Commands run in `pwsh` when it is on `PATH`, and in Windows PowerShell otherwise. Either way, errors reach
+  `stderr` as text.
 - Commands get only the variables Windows tools need to start, plus `env`.
 - A timeout or cancellation ends the processes a command started.
 
-```python {test="skip"}
+```python {test="skip - runs only on Windows"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import WindowsWorkspace
 

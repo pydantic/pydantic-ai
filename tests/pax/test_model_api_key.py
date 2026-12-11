@@ -126,6 +126,14 @@ def test_each_provider_names_its_key_variable(monkeypatch: pytest.MonkeyPatch) -
     assert key_profiles.key_variables('google-cloud') == key_profiles.key_variables('litellm') == ()
     assert key_profiles.key_variables('cloudflare') == ('CLOUDFLARE_API_TOKEN',)
     assert key_profiles.key_variables('cloudflare-decisions') == ('CLOUDFLARE_API_TOKEN',)
+    assert [key_profiles.key_variables(provider) for provider in ('orcarouter', 'refuseless')] == [
+        ('ORCAROUTER_API_KEY',),
+        ('REFUSELESS_API_KEY',),
+    ]
+    assert [key_profiles.key_variables(provider) for provider in ('synthetic', 'deepinfra')] == [
+        ('SYNTHETIC_API_KEY',),
+        ('DEEPINFRA_API_KEY',),
+    ]
     assert key_profiles.takes_key('gateway/openai')
 
     def missing_extra(provider: str) -> type[Provider[object]]:

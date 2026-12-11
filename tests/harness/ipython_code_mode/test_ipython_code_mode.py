@@ -24,7 +24,7 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext, Tool, ToolReturn
+from pydantic_ai import Agent, RunContext, Tool, ToolAnnotations, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ToolSearch
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
@@ -44,6 +44,12 @@ from pydantic_ai_harness import WorkLog
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
+from tests.harness._legacy_durable_wrappers import (
+    LEGACY_DURABLE_WRAPPERS,
+    LEGACY_WRAPPER_NOUNS,
+    LegacyDurableWrapper,
+    wrap_in_legacy_durable_agent,
+)
 from tests.harness.conftest import IsDatetime, IsStr
 
 from .._recording_durability import RecordingDurability
@@ -53,7 +59,7 @@ with try_import() as imports_successful:
     from jupyter_client.manager import AsyncKernelManager, KernelManager
 
     from pydantic_ai_harness import IPythonCodeMode
-    from pydantic_ai_harness.ipython_code_mode import IPythonKernel
+    from pydantic_ai_harness.ipython_code_mode import IPythonCodeModeToolset, IPythonKernel
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='jupyter-client not installed')
 
@@ -73,6 +79,14 @@ class _NewEachStep(WrapperToolset[None]):
 class Trip(BaseModel):
     city: str
     nights: int
+
+
+class _OutsideRecordingDurability(RecordingDurability):
+    """The recording engine's durability capability on a run outside its journal."""
+
+    @property
+    def in_durable_context(self) -> bool:
+        return False
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -481,6 +495,34 @@ def book(*, trip: Trip, travellers: int) -> str:
         assert sorted(tool.name for tool in seen[0].function_tools) == ['outside', 'run_code']
         assert 'def inside()' in (seen[0].function_tools[-1].description or '')
 
+    async def test_model_facing_tools_stay_native(self, kernel: IPythonKernel) -> None:
+        def inside() -> str:
+            return 'inside'  # pragma: no cover
+
+        def show_chart() -> str:
+            return 'chart'  # pragma: no cover
+
+        def not_model_facing() -> str:
+            return 'sandboxed'  # pragma: no cover
+
+        seen: list[AgentInfo] = []
+        agent = Agent(
+            _scripted(seen=seen),
+            capabilities=[IPythonCodeMode(kernel=kernel)],
+            tools=[
+                Tool(inside),
+                Tool(show_chart, annotations=ToolAnnotations(model_facing=True)),
+                Tool(not_model_facing, annotations=ToolAnnotations(model_facing=False)),
+            ],
+        )
+        await agent.run('Hi')
+        by_name = {tool.name: tool for tool in seen[0].function_tools}
+        assert sorted(by_name) == ['run_code', 'show_chart']
+        description = by_name['run_code'].description or ''
+        assert 'def inside()' in description
+        assert 'def not_model_facing()' in description
+        assert 'show_chart' not in description
+
     async def test_a_failed_tool_call_raises_in_the_kernel(self, kernel: IPythonKernel) -> None:
         def flaky() -> str:
             raise ModelRetry('try again later')
@@ -672,10 +714,51 @@ class TestIPythonCodeModeConfiguration:
         with pytest.raises(KeyError, match='no-such-kernel'):
             await IPythonKernel('no-such-kernel').start()
 
-    async def test_durable_execution_is_refused_before_any_code_runs(self) -> None:
-        agent = Agent(_scripted('1'), name='durable', capabilities=[IPythonCodeMode(), RecordingDurability()])
-        with pytest.raises(UserError, match='`IPythonCodeMode` is not supported under durable execution'):
+    def test_durable_execution_is_refused_when_the_agent_is_built(self) -> None:
+        with pytest.raises(
+            UserError,
+            match="`IPythonCodeMode` does not support durable execution with recording: a kernel's state cannot be "
+            'replayed',
+        ):
+            Agent(_scripted('1'), name='durable', capabilities=[IPythonCodeMode(), RecordingDurability()])
+
+    async def test_the_bare_toolset_is_refused_inside_a_durable_container(self) -> None:
+        agent = Agent(
+            _scripted('1'),
+            name='bare_durable',
+            toolsets=[IPythonCodeModeToolset(FunctionToolset[object](id='inner'))],
+            capabilities=[RecordingDurability()],
+        )
+        with pytest.raises(UserError) as exc_info:
             await agent.run('Hi')
+        assert str(exc_info.value) == snapshot(
+            "`IPythonCodeModeToolset` does not support durable execution with recording: a kernel's state cannot be replayed. Use it on an agent that runs outside the journal."
+        )
+
+    async def test_the_bare_toolset_runs_outside_a_durable_container(self, kernel: IPythonKernel) -> None:
+        agent = Agent(
+            _scripted('1 + 1'),
+            name='bare_outside',
+            toolsets=[IPythonCodeModeToolset(FunctionToolset[object](id='inner'), kernel=kernel)],
+            capabilities=[_OutsideRecordingDurability()],
+        )
+        result = await agent.run('Hi')
+        assert _returns(result.all_messages()) == [2]
+        assert result.output == 'done'
+
+    @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
+    def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper) -> None:
+        agent = Agent(_scripted('1'), name='ipython_legacy', capabilities=[IPythonCodeMode()])
+        engine, _, _ = LEGACY_WRAPPER_NOUNS[wrapper]
+        with pytest.raises(
+            UserError,
+            match=(
+                f'`IPythonCodeMode` does not support durable execution with {engine}, so the deprecated `{wrapper}` '
+                'cannot wrap '
+                "an agent that uses it: a kernel's state cannot be replayed"
+            ),
+        ):
+            wrap_in_legacy_durable_agent(wrapper, agent)
 
 
 @pytest.mark.subprocess(reason='checks the lifecycle of the kernel process the capability launches')
@@ -787,6 +870,25 @@ class TestIPythonCodeModeKernelLifecycle:
             await started.wait()
             await kernel.shutdown()
         _assert_process_gone(pids[0])
+
+    async def test_shutdown_finishes_stopping_a_kernel_it_got_late_in_its_wait(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The wait for the lock bounds only the wait: stopping the kernel once the lock is held runs to the end,
+        # even when it outlasts what's left of the wait, as when a cell finishes just before the deadline.
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._SHUTDOWN_WAIT_SECONDS', 0.2)
+        # jupyter-client leaves its methods untyped.
+        shutdown_kernel = AsyncKernelManager.shutdown_kernel  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+
+        async def slow_shutdown_kernel(manager: AsyncKernelManager, now: bool = False) -> None:
+            await anyio.sleep(0.5)  # real-wait: stopping must outlast the shutdown wait to show it isn't cut short
+            await shutdown_kernel(manager, now=now)
+
+        kernel = IPythonKernel()
+        [pid] = await _run(IPythonCodeMode(kernel=kernel), 'import os\nos.getpid()')
+        monkeypatch.setattr(AsyncKernelManager, 'shutdown_kernel', slow_shutdown_kernel)
+        await kernel.shutdown()
+        _assert_process_gone(pid)
 
     async def test_shutdown_returns_while_another_run_waits_on_a_tool(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._SHUTDOWN_WAIT_SECONDS', 0.2)
@@ -1011,4 +1113,24 @@ class TestIPythonCodeModeKernelLifecycle:
 
     async def test_the_kernel_runs_in_its_working_directory(self, tmp_path: Path) -> None:
         async with IPythonKernel(cwd=tmp_path) as kernel:
-            assert await _run(IPythonCodeMode(kernel=kernel), 'import os\nos.getcwd()') == [str(tmp_path)]
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                'import os\nos.getcwd()',
+                {'code': 'import os\nos.getcwd()', 'restart': True},
+            ) == [str(tmp_path), str(tmp_path)]
+
+    async def test_the_kernel_gets_only_the_environment_it_is_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv('IPYTHON_PARENT_ONLY', 'secret-value')
+        filtered_env = {key: value for key, value in os.environ.items() if key != 'IPYTHON_PARENT_ONLY'}
+        filtered_env['IPYTHON_CUSTOM_KEEP'] = 'from-env'
+        kernel = IPythonKernel(env=filtered_env)
+        assert 'from-env' not in repr(kernel)
+        async with kernel:
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                'import os\n(os.environ.get("IPYTHON_PARENT_ONLY"), os.environ.get("IPYTHON_CUSTOM_KEEP"))',
+                {
+                    'code': 'import os\n(os.environ.get("IPYTHON_PARENT_ONLY"), os.environ.get("IPYTHON_CUSTOM_KEEP"))',
+                    'restart': True,
+                },
+            ) == [[None, 'from-env'], [None, 'from-env']]

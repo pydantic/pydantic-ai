@@ -17,7 +17,7 @@ from .agent import (
     capture_run_conversation,
     capture_run_messages,
 )
-from .agent.spec import AgentSpec
+from .agent.spec import AgentSpec, CapabilityNamespace
 from .capabilities import AgentCapability, AgentInstructions, Capability, CapabilityFunc, SourcedInstruction
 from .concurrency import (
     AbstractConcurrencyLimiter,
@@ -92,6 +92,7 @@ from .images import (
     ImageGenerationSettings,
     ImageGenerator,
 )
+from .in_flight import InFlightWorkEvent
 from .messages import (
     AgentInstructionSource,
     AgentStreamEvent,
@@ -118,6 +119,7 @@ from .messages import (
     CitationAnchor,
     CitationSource,
     CompactionEndEvent,
+    CompactionKind,
     CompactionPart,
     CompactionReason,
     CompactionRecord,
@@ -125,6 +127,8 @@ from .messages import (
     ContentCitationAnchor,
     CustomEvent,
     DataCapabilityPart,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     DocumentCitationSource,
@@ -142,6 +146,7 @@ from .messages import (
     ImageFormat,
     ImageMediaType,
     ImageUrl,
+    ImportedSource,
     InstructionBaselinePart,
     InstructionCapabilityPart,
     InstructionChangePolicy,
@@ -259,6 +264,7 @@ from .tools import (
     DeferredToolResults,
     RunContext,
     Tool,
+    ToolAnnotations,
     ToolApproved,
     ToolDefinition,
     ToolDenied,
@@ -293,6 +299,7 @@ __all__: tuple[str, ...] = (
     'AgentRetries',
     'CompactionOptions',
     'AgentSpec',
+    'CapabilityNamespace',
     'EndStrategy',
     'CallToolsNode',
     'ModelRequestNode',
@@ -396,6 +403,7 @@ __all__: tuple[str, ...] = (
     'DocumentCitationSource',
     'MarkerCitationAnchor',
     'WebCitationSource',
+    'CompactionKind',
     'CompactionPart',
     'CompactionReason',
     'CompactionRecord',
@@ -408,6 +416,7 @@ __all__: tuple[str, ...] = (
     'CapabilitySource',
     'CapabilityPartVoice',
     'Authority',
+    'ImportedSource',
     'ModelSource',
     'DataCapabilityPart',
     'InstructionCapabilityPart',
@@ -424,9 +433,12 @@ __all__: tuple[str, ...] = (
     'DocumentMediaType',
     'DocumentUrl',
     'EnqueuedMessagesEvent',
+    'InFlightWorkEvent',
     'FileUrl',
     'FilePart',
     'DeferredToolRequestsEvent',
+    'DeferredToolCallsWaitEndEvent',
+    'DeferredToolCallsWaitStartEvent',
     'DeferredToolResultsEvent',
     'FinalResultEvent',
     'FinishReason',
@@ -503,6 +515,7 @@ __all__: tuple[str, ...] = (
     # tools
     'AgentNativeTool',
     'Tool',
+    'ToolAnnotations',
     'ToolDefinition',
     'RunContext',
     'DeferredToolRequests',
