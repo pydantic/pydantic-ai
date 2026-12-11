@@ -95,9 +95,14 @@ ROLE_SITES: dict[Site, str] = {
         '`model_request_parameters.instruction_parts`, the same prefix the request already sends, which holds only '
         "'operator' instructions, since a capability's instructions below 'operator' go into history as framed data"
     ),
-    (CORE + 'models/__init__.py', '_announce_tool_availability_delta_messages', SYSTEM_PART): (
-        'KNOWN: #15747: the announcement names newly available tools in system voice and only framing tags are '
-        'kept out of a name, so a tool name that reads as an instruction is restated there verbatim'
+    (CORE + 'models/__init__.py', '_tool_change_announcements', SYSTEM_PART): (
+        'KNOWN: #15747: the announcement names removed and newly available tools in system voice and only framing '
+        'tags are kept out of a name, so a tool name that reads as an instruction is restated there verbatim'
+    ),
+    (CORE + 'models/__init__.py', '_request_parts_without_load_deltas', SYSTEM_PART): (
+        "the framework's fixed note for an unload from application code (`capability_unload_notes`): fixed wording "
+        'and an id that must look like a capability id and be unchanged by `neutralize_tags`, never free text, '
+        "since a UI client's history can carry the record"
     ),
     (CORE + 'models/__init__.py', '_translate_retry_parts.translate', SYSTEM_PART): (
         "system voice only when `_retry_feedback_speaks_for_the_harness`: `'no_output'` feedback whose content is one "

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pickle
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -1566,6 +1567,6 @@ async def test_an_unloaded_capabilitys_tools_are_withdrawn_if_they_changed_since
 
 def test_an_unload_record_pickled_before_unloaded_existed_unpickles_without_it() -> None:
     """A durable engine's codec or a stored workflow input can hold a part pickled before the field was added."""
-    part = CapabilityLoadDeltaPart.__new__(CapabilityLoadDeltaPart)
-    part.__setstate__({'loaded': ['refunds'], 'tool_call_id': None, 'part_kind': 'capability-load-delta'})
-    assert part == CapabilityLoadDeltaPart(loaded=['refunds'])
+    old = CapabilityLoadDeltaPart.__new__(CapabilityLoadDeltaPart)
+    old.__dict__.update(loaded=['refunds'], tool_call_id=None, part_kind='capability-load-delta')
+    assert pickle.loads(pickle.dumps(old)) == CapabilityLoadDeltaPart(loaded=['refunds'])
