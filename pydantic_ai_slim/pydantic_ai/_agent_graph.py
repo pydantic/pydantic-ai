@@ -1491,10 +1491,10 @@ class GraphAgentState:
     ) -> None:
         """Record one unit of output-retry budget consumption.
 
-        Raises `UnexpectedModelBehavior` when `output_retries_used` would exceed
-        `max_output_retries`. Called for `ModelRetry`s from output validators (text path)
-        and for `ToolRetryError`s from output-tool dispatch / empty-or-non-actionable
-        responses; per-tool retry limits are still enforced separately by
+        This method handles text-output `ModelRetry`s and empty/non-actionable responses.
+        Counted output-tool retries are committed by `_ToolCallProcessor` against the same
+        run-wide maximum after response output processing settles, allowing a valid output
+        in that response to win. Per-tool limits remain enforced separately by
         `ToolManager._check_max_retries`.
 
         A `RetryFeedbackPart` passed as `feedback` is stamped with the attempt this consumed, so

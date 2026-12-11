@@ -2206,7 +2206,7 @@ This is one of [several layers that can retry](retries.md) during a run, each wi
 Pydantic AI enforces the output retry budget differently depending on how the model returns its final output:
 
 - **Text output path** (`output_type=str`, text-only outputs, empty or unusable model responses): a single global budget is shared across the whole run. Each invalid response consumes one unit of the budget; when it's exhausted, the run raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] with message `'Exceeded maximum output retries (N)'`.
-- **Tool output path** ([`output_type=ToolOutput(...)`](output.md#tool-output), structured outputs): the output retry budget is the *default per-tool limit*. See [Tool Output](output.md#tool-output) for per-tool overrides via [`ToolOutput(max_retries=N)`][pydantic_ai.output.ToolOutput.max_retries].
+- **Tool output path** ([`output_type=ToolOutput(...)`](output.md#tool-output), structured outputs): output-tool failures use the same run-wide retry budget as text-output and empty-response failures. [`ToolOutput(max_retries=N)`][pydantic_ai.output.ToolOutput.max_retries] adds a per-tool cap; whichever limit is reached first stops retries. See [Tool Output](output.md#tool-output) for per-tool overrides.
 
 For how the budget appears inside [output validators](output.md#output-validator-functions) — including what `ctx.max_retries` and `ctx.retry` reflect on each path — see the [Output validators](output.md#output-validator-functions) section.
 

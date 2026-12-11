@@ -55,7 +55,7 @@ Each rule names its source. A PR that changes one of these changes documented be
 
 ### Retries
 
-- Per-tool retries live in `ToolManager` (`_check_max_retries`). The run-wide output budget lives in `GraphAgentState.output_retries_used` and is enforced by `consume_output_retry` on the text and empty-response paths. Output-tool failures add to the same counter without checking it.
+- Counted output-tool failures share the run-wide output retry budget and are committed after response outputs settle so a valid sibling output can win; per-tool caps remain separately enforced by `ToolManager` (`_check_max_retries`).
 
 ### Deferred tools and pauses
 

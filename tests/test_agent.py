@@ -625,6 +625,78 @@ def test_output_validator_retries(end_strategy: EndStrategy):
     assert max_retries_log == [target_retries] * (target_retries + 1)
 
 
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
+def test_mixed_text_and_tool_output_retries_share_budget(end_strategy: EndStrategy):
+    model_request_count = 0
+
+    def return_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal model_request_count
+        model_request_count += 1
+        assert info.output_tools is not None
+        output_tool = info.output_tools[0].name
+        if model_request_count == 1:
+            return ModelResponse(parts=[TextPart('not JSON')])
+        if model_request_count == 2:
+            return ModelResponse(parts=[])
+        if model_request_count == 3:
+            return ModelResponse(parts=[ToolCallPart(output_tool, '{"a": "not an int", "b": "foo"}')])
+        return ModelResponse(parts=[ToolCallPart(output_tool, '{"a": 1, "b": "foo"}')])
+
+    agent = Agent(FunctionModel(return_model), output_type=Foo, retries={'output': 2}, end_strategy=end_strategy)
+    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+        agent.run_sync('Hello')
+    assert model_request_count == 3
+
+
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
+def test_valid_output_wins_over_mixed_retry_exhaustion(end_strategy: EndStrategy):
+    model_request_count = 0
+
+    def return_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal model_request_count
+        model_request_count += 1
+        assert info.output_tools is not None
+        output_tool = info.output_tools[0].name
+        if model_request_count == 1:
+            return ModelResponse(parts=[TextPart('not JSON')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart(output_tool, '{"a": "not an int", "b": "foo"}'),
+                ToolCallPart(output_tool, '{"a": 1, "b": "foo"}'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(return_model), output_type=Foo, retries={'output': 1}, end_strategy=end_strategy)
+    result = agent.run_sync('Hello')
+    assert result.output == Foo(a=1, b='foo')
+    assert model_request_count == 2
+
+
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
+def test_output_validator_retry_counter_across_mixed_paths(end_strategy: EndStrategy):
+    model_request_count = 0
+    retries_log: list[int] = []
+
+    def return_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal model_request_count
+        model_request_count += 1
+        if model_request_count == 1:
+            return ModelResponse(parts=[TextPart('not JSON')])
+        assert info.output_tools is not None
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, '{"a": 1, "b": "foo"}')])
+
+    agent = Agent(FunctionModel(return_model), output_type=Foo, retries={'output': 2}, end_strategy=end_strategy)
+
+    @agent.output_validator
+    def record_retry(ctx: RunContext, output: Foo) -> Foo:
+        retries_log.append(ctx.retry)
+        return output
+
+    result = agent.run_sync('Hello')
+    assert result.output == Foo(a=1, b='foo')
+    assert retries_log == [1]
+
+
 def test_output_function_retries():
     """Test that ctx.retry and ctx.max_retries are correctly tracked in RunContext for output functions."""
     retries_log: list[int] = []
@@ -945,14 +1017,14 @@ def test_tool_output_max_retries_per_tool():
             return ModelResponse(parts=[ToolCallPart(name_b, '{"value": "x"}')])
         return ModelResponse(parts=[ToolCallPart(name_a, '{"value": "hello"}')])
 
-    # output_a gets 3 retries, output_b gets 1 — agent default is 0
+    # Each failed output call uses the shared retry budget, so allow the 4 retries needed here.
     agent = Agent(
         FunctionModel(return_model),
         output_type=[
             ToolOutput(output_a, max_retries=3),
             ToolOutput(output_b, max_retries=1),
         ],
-        retries={'tools': 0, 'output': 0},
+        retries={'tools': 0, 'output': 4},
     )
 
     result = agent.run_sync('Hello')
@@ -16991,7 +17063,7 @@ def test_output_validator_retry_counter_with_tool_switch():
             ToolOutput(output_a, max_retries=3),
             ToolOutput(output_b, max_retries=1),
         ],
-        retries={'tools': 0, 'output': 0},
+        retries={'tools': 0, 'output': 2},
     )
 
     @agent.output_validator
@@ -17007,8 +17079,8 @@ def test_output_validator_retry_counter_with_tool_switch():
 
     # Global retry counter increments across tool switches
     assert validator_retries == [0, 1, 2]
-    # max_retries reflects the agent-level default (0) since output_retries not set
-    assert validator_max_retries == [0, 0, 0]
+    # max_retries reflects the configured agent-level output retry budget
+    assert validator_max_retries == [2, 2, 2]
 
 
 def test_output_tool_validation_vs_execution_retry_counting():

@@ -817,6 +817,16 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         if self.final_result is None and self.submission_exhausted is not None:
             raise self.submission_exhausted
 
+    def _commit_output_retry_increments(self) -> None:
+        """Commit this response's output retries and defer budget exhaustion until outputs are settled."""
+        self.ctx.state.output_retries_used += self.output_retries_increment
+        self.output_retries_increment = 0
+        max_output_retries = self.ctx.deps.max_output_retries
+        if self.ctx.state.output_retries_used > max_output_retries and self.submission_exhausted is None:
+            self.submission_exhausted = exceptions.UnexpectedModelBehavior(
+                f'Exceeded maximum output retries ({max_output_retries})'
+            )
+
     @abstractmethod
     def _run_strategy(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Execute this strategy's tool calls, building up `final_result` and `output_parts`."""
@@ -1903,7 +1913,7 @@ class _EarlyProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
             # `_run_output` always yields ≥1 event, so the empty-iterator branch can't happen.
             async for event in self._run_output(self.tool_calls[i]):  # pragma: no branch
                 yield event
-        self.ctx.state.output_retries_used += self.output_retries_increment
+        self._commit_output_retry_increments()
 
         function_calls = [self.tool_calls[i] for i in self.function_indices]
         if self.final_result is not None:
@@ -1938,7 +1948,7 @@ class _GracefulProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
         async with aclosing(self._run_function_calls(pending_functions)) as events:
             async for event in events:
                 yield event
-        self.ctx.state.output_retries_used += self.output_retries_increment
+        self._commit_output_retry_increments()
 
 
 @dataclasses.dataclass
@@ -2034,7 +2044,7 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
             deferred_metadata=self.deferred_metadata,
             deferred_validated_args=self.deferred_validated_args,
         )
-        self.ctx.state.output_retries_used += self.output_retries_increment
+        self._commit_output_retry_increments()
 
     def _committed_output_results(self) -> dict[int, _OutputCallResult[NodeRunEndT]]:
         """The result of the output tool matching a streamed-in `final_result`: it's committed, so it isn't re-executed."""
