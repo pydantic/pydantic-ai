@@ -428,7 +428,7 @@ async def test_url_valued_inline_model_stays_text(tmp_path: Path) -> None:
 
 
 async def _noop_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-    yield 'ok'  # pragma: no cover
+    yield 'ok'
 
 
 async def test_one_turn_model_override_leaves_session_unchanged(tmp_path: Path) -> None:
