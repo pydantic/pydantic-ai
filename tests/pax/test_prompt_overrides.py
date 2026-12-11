@@ -1457,8 +1457,8 @@ async def test_resolver_failure_outside_user_error_fails_turn_for_both_kinds(tmp
     async def exploding(name: str) -> Model | str:
         if name == 'anthropic:claude-opus-4-6':
             raise RuntimeError('plugin resolver boom')
-        resolved = builtin(name)
-        return await resolved if isinstance(resolved, Awaitable) else resolved
+        resolved = builtin(name)  # pragma: no cover
+        return await resolved if isinstance(resolved, Awaitable) else resolved  # pragma: no cover
 
     shell.session.resolve_model = exploding
     try:
@@ -1571,6 +1571,21 @@ async def test_try_resolve_unknown_member_build_failure_raises(tmp_path: Path) -
         settings_model=lambda name: name,
     )
     assert missed.model is None and missed.text == '$foo:bar hi'
+
+
+async def test_model_effort_word_misses_when_model_unresolvable() -> None:
+    # No VCR test applies: this guard fails before any request is made.
+    # A `$MODEL+EFFORT` word whose model part does not resolve (its expanded members do not
+    # build) is a miss, not an override: the word stays text, even when the effort is valid
+    # for the model the settings lookup names.
+    missed = await parse_prompt_overrides(
+        '$foo:bar+low hi',
+        session_model='test',
+        expand_model=lambda name: ['foo:bad'],
+        resolve_model=lambda name: name,
+        settings_model=lambda name: 'openai:gpt-5' if name == 'foo:bar' else name,
+    )
+    assert missed.model is None and missed.effort is None and missed.text == '$foo:bar+low hi'
 
 
 async def test_mask_code_spans_leaves_unclosed_inline_run_live() -> None:
@@ -1768,8 +1783,8 @@ async def test_compact_after_refused_override_keeps_session_settings(tmp_path: P
     sandbox.mkdir()
 
     class SandboxGroup(CombinedCapability[None]):
-        def get_workspace(self, ctx: RunContext[None], *, ref: object) -> LocalWorkspaceBackend:
-            return LocalWorkspaceBackend(sandbox)
+        def get_workspace(self, ctx: RunContext[None], *, ref: object) -> LocalWorkspaceBackend:  # pragma: no cover
+            return LocalWorkspaceBackend(sandbox)  # pragma: no cover
 
     capture = _SettingsCapturingCompaction()
     session = Session(
@@ -1790,6 +1805,49 @@ async def test_compact_after_refused_override_keeps_session_settings(tmp_path: P
     assert (capture.seen_settings[0] or {}).get('max_tokens') == 9
 
 
+async def test_override_turn_runs_beside_bare_combined_capability(tmp_path: Path) -> None:
+    # No VCR test applies: the fakes answer locally; the claim is that the turn runs at all.
+    # A sole bare `CombinedCapability` (the class itself, not a subclass) is not a group core
+    # would flatten, so an override turn beside it runs instead of being refused.
+    session = Session(
+        Agent(TestModel(custom_output_text='answer'), deps_type=type(None)),
+        deps=None,
+        workspace=tmp_path,
+        plugins=[CombinedCapability([AbstractCapability[None]()])],
+    )
+    session.resolve_model = lambda name: TestModel(custom_output_text='answer')
+    try:
+        result = await session.prompt('go', model='openai:gpt-5')
+    finally:
+        await session.close_models()
+    assert result.output == 'answer'
+
+
+async def test_override_turn_sends_own_settings_without_saved_base(tmp_path: Path) -> None:
+    # No VCR test applies: the fakes answer locally; the claim is which settings the request sends.
+    # An override turn carrying its own `model_settings` with no saved base for the target model
+    # (`saved_model_settings` unwired here) sends exactly its own settings: none of the session
+    # model's saved fields ride along.
+    capture = _SettingsCapturingRun()
+    session = Session(
+        create_stock_agent(TestModel(custom_output_text='unused')),
+        deps=None,
+        workspace=tmp_path,
+        plugins=[capture],
+    )
+    session.model = 'a:first'
+    session.model_settings = ModelSettings(extra_headers={'Authorization': 'Bearer session-secret'})
+    session.resolve_model = lambda name: _TrackedFunctionModel(_noop_stream, model_name=name)
+    try:
+        await session.prompt('override turn', model='other', model_settings=ModelSettings(max_tokens=7))
+    finally:
+        await session.close_models()
+    assert capture.seen_settings and all(
+        (seen or ModelSettings()).get('max_tokens') == 7 for seen in capture.seen_settings
+    ), capture.seen_settings
+    assert all('extra_headers' not in (seen or ModelSettings()) for seen in capture.seen_settings)
+
+
 async def test_shell_override_turn_runs_beside_a_sole_supplied_group(tmp_path: Path) -> None:
     # No VCR test applies: the fakes answer locally; the claim is which model the run sends with.
     # The shell's run plugins append UI hooks beside whatever was supplied, so the run core binds
@@ -1800,8 +1858,8 @@ async def test_shell_override_turn_runs_beside_a_sole_supplied_group(tmp_path: P
     sandbox.mkdir()
 
     class SandboxGroup(CombinedCapability[None]):
-        def get_workspace(self, ctx: RunContext[None], *, ref: object) -> LocalWorkspaceBackend:
-            return LocalWorkspaceBackend(sandbox)
+        def get_workspace(self, ctx: RunContext[None], *, ref: object) -> LocalWorkspaceBackend:  # pragma: no cover
+            return LocalWorkspaceBackend(sandbox)  # pragma: no cover
 
     calls: list[tuple[str, str]] = []
 
