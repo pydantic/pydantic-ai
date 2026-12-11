@@ -307,11 +307,18 @@ that owner on `PluginInfo.yielded_to` so settings menus can report when the opti
 is inactive.
 
 Compaction registers harness `FallbackCompaction` directly with `max_fraction`
-(or `max_tokens`, when `threshold_tokens` is set) and `context_window` for both strategies, and
-passes the same trigger to `RelevanceCompaction`. While `run.decision_model` is set, `prepare` reads it
-(`models/decision_model.py`) and harness `RelevanceCompaction`, judged by that model, leads the automatic
-chain; a model with no endpoint prints a notice and leaves the plain chain. `/compact` builds its chain
-without the judge, since `RelevanceCompaction` keeps a history that already fits its target. Because the
+(or `max_tokens`, when `threshold_tokens` is set) and `context_window` for every strategy, and
+passes the same trigger to `RelevanceCompaction`. Tag a saved `reset` strategy with `requirements(settings)` in
+`from_host` and `CompactionSource.save`, not with a class-level `requires`: a class-level tag would also drop a
+saved `truncation` in builds without `reset`. `reset`'s `SessionWorkLogStore` keeps a delegated task's log (an ID
+`host.tasks` lists or `TaskProgress` reported running) in a folder beside its conversation's log, since no
+`ConversationDeleted` names a task's ID and a saved task resumes after a restart. It copies a fork's log from its
+source's when the session shows the fork, before the source can be deleted, and in a `before_run` hook for a fork
+that runs unshown. With another strategy, `_work_log_after_a_reset` binds the same `WorkLog` for a run whose history
+holds a `ResetNoticePart`, since the notice keeps naming its tools. While `run.decision_model` is set, `prepare`
+reads it (`models/decision_model.py`) and harness `RelevanceCompaction`, judged by that model, leads the automatic
+chain; a model with no endpoint prints a notice and leaves the plain chain. `/compact` builds its chain without the
+judge, since `RelevanceCompaction` keeps a history that already fits its target. Because the
 plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeError`; use
 `await prepare_plugin(CompactionPlugin, ...)` in tests, or `collect(CompactionPlugin.from_host(...))` when
 skipping `prepare`. Harness owns the trigger; do not add
