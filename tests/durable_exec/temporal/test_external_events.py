@@ -964,7 +964,8 @@ async def test_approval_decisions_of_a_resumed_run_are_recorded_on_its_spans(
     monkeypatch.setattr(_resumed_instrumentation, 'tracer', tracer_provider.get_tracer('pydantic-ai'))
     client = temporal_env.client
     task_queue = f'approvals-{uuid.uuid4()}'
-    async with _worker(client, task_queue, ResumedApprovalsWorkflow, _resumed_approvals_agent):
+    # Caching nothing replays the history on every workflow task, so the denial is applied again on replay.
+    async with _worker(client, task_queue, ResumedApprovalsWorkflow, _resumed_approvals_agent, max_cached_workflows=0):
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             output = await client.execute_workflow(
                 ResumedApprovalsWorkflow.run, args=['clean up'], id=f'resumed-{uuid.uuid4()}', task_queue=task_queue
