@@ -62,9 +62,11 @@ from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
     ConversationSearchToolset,
     HistorySource,
+    SearchableHistorySource,
     SearchScope,
     SnapshotHistorySource,
     SnapshotStore,
+    SqliteIndexedHistorySource,
 )
 from pydantic_ai_harness.conversation_search._source import message_hash
 from pydantic_ai_harness.step_persistence import (
@@ -117,7 +119,7 @@ async def _seed_run(
 
 
 async def _search(
-    source: HistorySource,
+    source: HistorySource | SearchableHistorySource,
     query: str,
     *,
     run_id: str | None = None,
@@ -1689,6 +1691,62 @@ Found 2 match(es) for 'ORCHID' in 4 persisted messages:
         assert 'run: r1' in rendered
         assert 'run: r2' not in rendered
 
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    @pytest.mark.parametrize('indexed', [False, True], ids=['scan', 'sqlite-index'])
+    async def test_runs_continuing_a_reset_history_index_it_once(self, tmp_path: Path, indexed: bool) -> None:
+        """Continuing a reset history merges the requests the reset kept into one that no earlier run holds."""
+
+        def respond(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            turn, call = divmod(next(steps), 4)
+            if call == 3:
+                return _reply(f'REPLY{turn}')
+            return ModelResponse(parts=[ToolCallPart('lookup', {'key': f'{turn}{call}'}, tool_call_id=f'{turn}{call}')])
+
+        def lookup(key: str) -> str:
+            return f'RESULT{key}'
+
+        steps = iter(range(12))
+        work_log = WorkLog[None](InMemoryWorkLogStore())
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            tools=[lookup],
+            capabilities=[
+                CompactPastMessages(messages=6),
+                work_log,
+                ResetCompaction(work_log),
+                StepPersistence(store=store),
+            ],
+        )
+        history: list[ModelMessage] = []
+        for turn in range(3):
+            result = await agent.run(f'PROMPT{turn}', message_history=history, conversation_id='c1')
+            history = result.all_messages()
+
+        source = SnapshotHistorySource(store)
+        last_run = (await store.list_runs())[-1]
+        merged = (await source.run_history(run_id=last_run.run_id))[0]
+        assert [part.content for part in merged.parts if isinstance(part, UserPromptPart)] == ['PROMPT0', 'PROMPT1']
+
+        searched = SqliteIndexedHistorySource(store) if indexed else source
+        for turn in range(3):
+            for query in (f'PROMPT{turn}', *(f'RESULT{turn}{call}' for call in range(3)), f'REPLY{turn}'):
+                assert (await _search(searched, query)).startswith(f"Found 1 match(es) for '{query}'")
+
+    async def test_a_reply_that_repeats_an_inherited_one_is_not_inherited(self) -> None:
+        """A run that only answers the last prompt it inherited can repeat an inherited reply word for word."""
+        first_prompt, second_prompt = _user('build it'), _user('build it again')
+        first = ModelResponse(parts=[TextPart('the LOTUS build passed')], provider_response_id='resp-1')
+        second = replace(first, provider_response_id='resp-2')
+        inherited = [first_prompt, first, second_prompt]
+        source = _StubSource({'r1': inherited, 'r2': [*inherited, second]})
+
+        rendered = await _search(source, 'LOTUS', context_lines=0)
+
+        assert rendered.count('[score:') == 2
+        assert 'run: r2]\n[3] Assistant: the LOTUS build passed' in rendered
+
     async def test_fresh_runs_asking_the_same_question_stay_distinct(self) -> None:
         """Without `message_history`, a repeated prompt is new history, not an inherited copy.
 
@@ -1749,6 +1807,21 @@ status FINISHED
         assert (await _search(source, 'HERON')).count('[score:') == 1
         # The request that carries the change is indexed whole, so its tool return repeats once.
         assert (await _search(source, 'ok')).count('[score:') == 2
+
+    async def test_a_run_branching_from_before_an_instruction_change_does_not_repeat_it(self) -> None:
+        delta = InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='state'), content='status HERON')
+        prompt, reply = _user('start'), _reply('the LOTUS reply')
+        changed = replace(prompt, parts=[*prompt.parts, delta])
+        source = _StubSource(
+            {
+                'r1': [changed, reply],
+                'r2': [prompt, _reply('another reply')],
+                'r3': [changed, reply, _user('next step')],
+            }
+        )
+
+        for query in ('HERON', 'LOTUS'):
+            assert (await _search(source, query, context_lines=0)).count('[score:') == 1
 
 
 class TestExcerptRendering:

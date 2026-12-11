@@ -72,7 +72,7 @@ async def _seed_run(
 
 
 async def _seed(store: InMemoryStepStore | SqliteStepStore) -> None:
-    """Two conversations exercising dedup, instruction changes, clipping, and an empty run."""
+    """Two conversations exercising dedup, merged requests, instruction changes, clipping, and an empty run."""
     user = _user('the ZEBRA passphrase is 42, and snake_case names stay whole')
     call = ModelResponse(parts=[ToolCallPart(tool_name='finish', args={'task': 'zebra'}, tool_call_id='t1')])
     tool_return = ModelRequest(parts=[ToolReturnPart(tool_name='finish', content='ok', tool_call_id='t1')])
@@ -87,9 +87,11 @@ async def _seed(store: InMemoryStepStore | SqliteStepStore) -> None:
     await _seed_run(store, 'r1', [user, call], [user, call, tool_return], conversation_id='c1', minute=1)
     # `r2` continues `r1`: its inherited head stays out, its instruction change stays in.
     await _seed_run(store, 'r2', [user, call, changed, _reply(long_text)], conversation_id='c1', minute=2)
-    await _seed_run(
-        store, 'r3', [user, call, changed, _reply(long_text), _user('and zebra again')], conversation_id='c1', minute=3
-    )
+    again = _user('and zebra again')
+    await _seed_run(store, 'r3', [user, call, changed, _reply(long_text), again], conversation_id='c1', minute=3)
+    # `merged` continues `r3` after a compaction dropped its long reply, so core merged the requests around it.
+    merged = ModelRequest(parts=[*changed.parts, *again.parts])
+    await _seed_run(store, 'merged', [user, call, merged, _reply('zebra ok')], conversation_id='c1', minute=7)
     await _seed_run(store, 'empty', conversation_id='c1', minute=4)
     # Characters inside a word that FTS5's tokenizer keeps but the scan's splits on: a combining
     # accent, as macOS file names carry it, and a private-use character.
@@ -226,7 +228,7 @@ class TestSqliteIndexedHistorySource:
                     assert _excerpts(actual) == _excerpts(expected), (scope, conversation_id, run_id, query)
 
         indexed_runs = _rows(tmp_path / 'sessions.db', 'SELECT run_id FROM conversation_search_runs ORDER BY run_id')
-        assert indexed_runs == [('decomposed',), ('empty',), ('other',), ('r1',), ('r2',), ('r3',)]
+        assert indexed_runs == [('decomposed',), ('empty',), ('merged',), ('other',), ('r1',), ('r2',), ('r3',)]
 
     async def test_a_match_holds_the_original_messages(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'sessions.db')
