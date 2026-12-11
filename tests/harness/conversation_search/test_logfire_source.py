@@ -1,0 +1,234 @@
+"""Tests for `LogfireHistorySource`, with a fake query client: no Logfire calls.
+
+The fake records each SQL query and returns canned rows, so the tests check both the scope every query carries and
+how the returned run spans are turned into ranked matches.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import (
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.conversation_search import ConversationSearchToolset, LogfireHistorySource
+from pydantic_ai_harness.conversation_search._logfire import otel_to_messages
+
+from ...conftest import IsDatetime
+
+
+class FakeClient:
+    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
+        self.rows = rows or []
+        self.calls: list[tuple[str, int | None]] = []
+
+    async def query_json_rows(
+        self,
+        sql: str,
+        *,
+        min_timestamp: datetime,
+        max_timestamp: datetime | None = None,
+        limit: int | None = None,
+    ) -> Mapping[str, Any]:
+        assert min_timestamp.tzinfo is not None
+        self.calls.append((sql, limit))
+        return {'columns': [], 'rows': self.rows}
+
+
+def _user(text: str) -> dict[str, Any]:
+    return {'role': 'user', 'parts': [{'type': 'text', 'content': text}]}
+
+
+def _assistant(text: str) -> dict[str, Any]:
+    return {'role': 'assistant', 'parts': [{'type': 'text', 'content': text}]}
+
+
+def _run(span_id: str, conversation_id: str | None, messages: list[dict[str, Any]], *, as_text: bool = False):
+    return {
+        'span_id': span_id,
+        'conversation_id': conversation_id,
+        'messages': json.dumps(messages) if as_text else messages,
+    }
+
+
+def _ctx(conversation_id: str | None) -> RunContext[None]:
+    return RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        prompt=None,
+        messages=[],
+        run_step=0,
+        conversation_id=conversation_id,
+    )
+
+
+class TestOtelToMessages:
+    def test_rebuilds_every_part_kind(self) -> None:
+        messages = otel_to_messages(
+            [
+                {'role': 'system', 'parts': [{'type': 'text', 'content': 'be brief'}]},
+                {'role': 'user', 'parts': [{'type': 'text', 'content': 'ship it'}, {'type': 'image-url'}]},
+                {
+                    'role': 'assistant',
+                    'parts': [
+                        {'type': 'thinking', 'content': 'hmm'},
+                        {'type': 'text', 'content': {'not': 'a string'}},
+                        {'type': 'tool_call', 'id': 'c1', 'name': 'ship', 'arguments': {'weight': 31}},
+                        {'type': 'blob'},
+                    ],
+                },
+                {'role': 'user', 'parts': [{'type': 'tool_call_response', 'id': 'c1', 'name': 'ship', 'result': 'ok'}]},
+                {'role': 'assistant', 'parts': []},
+                {'role': 'user', 'parts': []},
+                'not a message',
+            ]
+        )
+        assert messages == [
+            ModelRequest(parts=[SystemPromptPart(content='be brief', timestamp=IsDatetime())]),
+            ModelRequest(
+                parts=[
+                    UserPromptPart(content='ship it', timestamp=IsDatetime()),
+                    UserPromptPart(content='[image-url]', timestamp=IsDatetime()),
+                ]
+            ),
+            ModelResponse(
+                parts=[
+                    ThinkingPart(content='hmm'),
+                    TextPart(content='{"not": "a string"}'),
+                    ToolCallPart(tool_name='ship', args={'weight': 31}, tool_call_id='c1'),
+                    TextPart(content='[blob]'),
+                ],
+                timestamp=IsDatetime(),
+            ),
+            ModelRequest(
+                parts=[ToolReturnPart(tool_name='ship', content='ok', tool_call_id='c1', timestamp=IsDatetime())]
+            ),
+        ]
+
+    def test_ignores_what_is_not_a_message_list(self) -> None:
+        assert otel_to_messages('not json') == []
+        assert otel_to_messages(None) == []
+
+
+class TestLogfireHistorySource:
+    def test_needs_a_service_and_positive_max_runs(self) -> None:
+        with pytest.raises(UserError, match='service_name'):
+            LogfireHistorySource(FakeClient(), service_name='')
+        with pytest.raises(UserError, match='max_runs'):
+            LogfireHistorySource(FakeClient(), service_name='svc', max_runs=0)
+
+    async def test_every_query_carries_the_scope(self) -> None:
+        client = FakeClient()
+        source = LogfireHistorySource(
+            client, service_name="o'svc", agent_name='support', conversation_ids=['c2', 'c1', 'c1'], max_runs=7
+        )
+        await source.search('Courier weight', conversation_id='c1', run_id='span-9', limit=3, context_lines=1)
+        await source.list_runs()
+        await source.run_history(run_id='span-9')
+        for sql, _ in client.calls:
+            assert "service_name = 'o''svc'" in sql
+            assert "attributes->>'gen_ai.agent.name' = 'support'" in sql
+            assert "attributes->>'gen_ai.conversation.id' IN ('c1', 'c2')" in sql
+        search_sql, search_limit = client.calls[0]
+        assert search_limit == 7
+        assert "attributes->>'gen_ai.conversation.id' = 'c1'" in search_sql
+        assert "span_id = 'span-9'" in search_sql
+        assert "strpos(lower(attributes->>'pydantic_ai.all_messages'), 'courier') > 0" in search_sql
+        assert "strpos(lower(attributes->>'pydantic_ai.all_messages'), 'weight') > 0" in search_sql
+        assert 'WHERE newest = 1' in search_sql
+
+    async def test_an_empty_allowlist_searches_nothing(self) -> None:
+        client = FakeClient()
+        await LogfireHistorySource(client, service_name='svc', conversation_ids=[]).list_runs()
+        assert 'AND FALSE' in client.calls[0][0]
+
+    async def test_a_query_without_terms_makes_no_call(self) -> None:
+        client = FakeClient()
+        source = LogfireHistorySource(client, service_name='svc')
+        assert await source.search('  !! ', conversation_id=None, run_id=None, limit=3, context_lines=1) == []
+        assert client.calls == []
+
+    async def test_ranks_messages_and_never_repeats_one(self) -> None:
+        client = FakeClient(
+            [
+                _run(
+                    'span-2',
+                    'c1',
+                    [
+                        _user('hello'),
+                        _assistant('orders over 30 kg use freight'),
+                        _user('freight freight'),
+                        _assistant('ok'),
+                    ],
+                    as_text=True,
+                ),
+                _run('span-3', None, [_user('unrelated'), _assistant('freight once')]),
+            ]
+        )
+        source = LogfireHistorySource(client, service_name='svc')
+        matches = await source.search('freight', conversation_id=None, run_id=None, limit=5, context_lines=1)
+        assert [(m.run_id, m.conversation_id, m.first_index, len(m.messages)) for m in matches] == [
+            ('span-2', 'c1', 1, 3),
+            ('span-3', None, 0, 2),
+        ]
+
+    async def test_stops_at_the_limit(self) -> None:
+        client = FakeClient([_run('span-1', 'c1', [_user('alpha'), _user('x'), _user('y'), _user('alpha alpha')])])
+        source = LogfireHistorySource(client, service_name='svc')
+        matches = await source.search('alpha', conversation_id=None, run_id=None, limit=1, context_lines=0)
+        assert len(matches) == 1
+
+    async def test_no_runs_no_matches(self) -> None:
+        source = LogfireHistorySource(
+            FakeClient(
+                [_run('span-1', 'c1', []), {'span_id': 'span-2', 'conversation_id': 'c2', 'messages': '{not json'}]
+            ),
+            service_name='svc',
+        )
+        assert await source.search('alpha', conversation_id=None, run_id=None, limit=3, context_lines=0) == []
+
+    async def test_list_runs(self) -> None:
+        client = FakeClient(
+            [{'span_id': 's1', 'conversation_id': 'c1', 'agent_name': 'a', 'start_timestamp': '2026-12-11T10:00:00Z'}]
+        )
+        runs = await LogfireHistorySource(client, service_name='svc').list_runs()
+        assert [(r.run_id, r.conversation_id, r.agent_name, r.started_at) for r in runs] == [
+            ('s1', 'c1', 'a', datetime(2026, 12, 11, 10, tzinfo=UTC))
+        ]
+
+    async def test_run_history_returns_the_runs_own_messages(self) -> None:
+        client = FakeClient([{'messages': [_user('old'), _user('new')], 'new_index': '1'}])
+        history = await LogfireHistorySource(client, service_name='svc').run_history(run_id='s1')
+        assert [m.parts[0].content for m in history] == ['new']  # pyright: ignore[reportAttributeAccessIssue]
+        assert await LogfireHistorySource(FakeClient(), service_name='svc').run_history(run_id='nope') == []
+
+    async def test_through_conversation_search(self) -> None:
+        client = FakeClient([_run('span-2', 'c1', [_user('which courier for 31 kg?'), _assistant('use freight')])])
+        toolset = ConversationSearchToolset(
+            LogfireHistorySource(client, service_name='svc'),
+            tool_id='conversation-search',
+            max_matches=5,
+            context_lines=1,
+            scope='conversation',
+        )
+        rendered = await toolset.search_conversation_history(_ctx('c1'), 'courier')
+        assert rendered.startswith('Found')
+        assert 'which courier for 31 kg?' in rendered
+        assert "attributes->>'gen_ai.conversation.id' = 'c1'" in client.calls[0][0]
