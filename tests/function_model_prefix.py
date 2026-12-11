@@ -127,19 +127,12 @@ def patch_models(monkeypatch: pytest.MonkeyPatch, recorder: RequestRecorder) -> 
         monkeypatch.setattr(model_class, 'request_stream', request_stream)
 
 
-class Captured(Exception):
+class _Captured(Exception):
     def __init__(self, body: dict[str, Any]) -> None:
         self.body = body
 
 
-class CapturingClient:
-    """Stands in for an SDK client at the one method that sends: it raises its keyword arguments."""
-
-    async def create(self, *_args: Any, **kwargs: Any) -> Any:
-        raise Captured(kwargs)
-
-
-class CapturingAnthropicClient:
+class _CapturingAnthropicClient:
     """Stands in for `AsyncAnthropic`: hands the request body back instead of sending it."""
 
     base_url = 'https://api.anthropic.com'
@@ -158,7 +151,7 @@ class CapturingAnthropicClient:
     # The retry count isn't part of the body, so the copy can be this same client.
     _client = None
 
-    def with_options(self, **_kwargs: Any) -> CapturingAnthropicClient:
+    def with_options(self, **_kwargs: Any) -> _CapturingAnthropicClient:
         return self
 
     @property
@@ -172,7 +165,7 @@ class CapturingAnthropicClient:
     async def create(self, *_args: Any, **kwargs: Any) -> Any:
         from anthropic import NOT_GIVEN, Omit
 
-        raise Captured(
+        raise _Captured(
             {key: value for key, value in kwargs.items() if value is not NOT_GIVEN and not isinstance(value, Omit)}
         )
 
@@ -189,7 +182,7 @@ def render_anthropic_bodies(requests: list[RecordedRequest]) -> list[dict[str, A
 
     model = AnthropicModel(
         'claude-opus-5-5',
-        provider=AnthropicProvider(anthropic_client=cast(AsyncAnthropic, CapturingAnthropicClient())),
+        provider=AnthropicProvider(anthropic_client=cast(AsyncAnthropic, _CapturingAnthropicClient())),
     )
     bodies: list[dict[str, Any] | None] = []
     for recorded in requests:
@@ -208,7 +201,7 @@ def _render_anthropic_body(model: Model, recorded: RecordedRequest) -> dict[str,
     coroutine = model.request(recorded.messages, recorded.model_settings, recorded.model_request_parameters)
     try:
         coroutine.send(None)
-    except Captured as captured:
+    except _Captured as captured:
         return _without_cache_control(json.loads(json.dumps(captured.body, default=str)))
     except (UserError, NotImplementedError, RuntimeError, ValueError):
         # What a request built for a test model can hold that Anthropic doesn't take: a setting, output mode or

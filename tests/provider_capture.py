@@ -1,8 +1,8 @@
 """What each provider model sends for a history, captured offline, and which voice each piece of text lands in.
 
 `capture` runs a history through a real provider model's `prepare_messages`, then its `request`, answers the HTTP
-request with a 400 (or, for Bedrock, stops before botocore builds one) so nothing leaves the process, and returns the
-request body as the model built it. It doesn't normalize the history first the way the agent graph does, so pass it a
+request with a 400 (or, for Bedrock, xAI and Hugging Face, stops at the SDK call that would build one) so nothing leaves
+the process, and returns the request body as the model built it. It doesn't normalize the history first the way the agent graph does, so pass it a
 history an agent run ended with. `voices_of` reads that body back, so a test can ask which voice a marker string
 reached the model in without knowing each provider's wire format.
 """
@@ -17,11 +17,13 @@ from typing import Any, Literal, TypeAlias, cast
 
 import httpx
 import httpx2
+import pydantic_core
 import pytest
 
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.profiles import ModelProfile
 
 from .conftest import try_import
 
@@ -35,6 +37,7 @@ with try_import() as openai_available:
 
 with try_import() as google_available:
     from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers.google import GoogleProvider
 
 with try_import() as mistral_available:
@@ -56,6 +59,23 @@ with try_import() as openrouter_available:
     from pydantic_ai.models.openrouter import OpenRouterModel
     from pydantic_ai.providers.openrouter import OpenRouterProvider
 
+with try_import() as groq_available:
+    from pydantic_ai.models.groq import GroqModel
+    from pydantic_ai.providers.groq import GroqProvider
+
+with try_import() as huggingface_available:
+    from huggingface_hub import AsyncInferenceClient
+
+    from pydantic_ai.models.huggingface import HuggingFaceModel
+    from pydantic_ai.providers.huggingface import HuggingFaceProvider
+
+with try_import() as xai_available:
+    from google.protobuf.json_format import MessageToDict
+    from xai_sdk import AsyncClient as XaiClient
+
+    from pydantic_ai.models.xai import XaiModel
+    from pydantic_ai.providers.xai import XaiProvider
+
 Voice: TypeAlias = Literal['system', 'developer', 'user', 'data', 'assistant', 'tool']
 """The voice a piece of text reaches the model in, normalized across providers.
 
@@ -64,7 +84,18 @@ is `'system'` whatever role carries it.
 """
 
 CapturedProvider: TypeAlias = Literal[
-    'anthropic', 'openai-chat', 'openai-responses', 'google', 'mistral', 'cohere', 'bedrock', 'openrouter'
+    'anthropic',
+    'openai-chat',
+    'openai-responses',
+    'google',
+    'google-interactions',
+    'mistral',
+    'cohere',
+    'bedrock',
+    'openrouter',
+    'groq',
+    'huggingface',
+    'xai',
 ]
 
 CAPTURED_PROVIDERS: tuple[CapturedProvider, ...] = (
@@ -72,12 +103,16 @@ CAPTURED_PROVIDERS: tuple[CapturedProvider, ...] = (
     'openai-chat',
     'openai-responses',
     'google',
+    'google-interactions',
     'mistral',
     'cohere',
     'bedrock',
     'openrouter',
+    'groq',
+    'huggingface',
+    'xai',
 )
-"""The providers `capture` can build offline. xAI (gRPC), Groq and Hugging Face aren't wired up yet."""
+"""The providers `capture` can build offline."""
 
 
 _INSTALLED: dict[CapturedProvider, Callable[[], bool]] = {
@@ -89,23 +124,27 @@ _INSTALLED: dict[CapturedProvider, Callable[[], bool]] = {
     'cohere': cohere_available,
     'bedrock': bedrock_available,
     'openrouter': openrouter_available,
+    'google-interactions': google_available,
+    'groq': groq_available,
+    'huggingface': huggingface_available,
+    'xai': xai_available,
 }
 
 
 class _Captured(Exception):
-    """Raised in place of sending a Bedrock request, once its parameters are recorded."""
+    """Raised in place of an SDK call that doesn't go through an HTTP client we can pass, once its body is recorded."""
 
 
 @dataclass
 class _Capture:
-    bodies: list[bytes] = field(default_factory=list[bytes])
+    bodies: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     clients: list[httpx.AsyncClient | httpx2.AsyncClient] = field(
         default_factory=list[httpx.AsyncClient | httpx2.AsyncClient]
     )
     """The HTTP clients built for this capture, closed once it's done."""
 
     def handle(self, request: httpx2.Request) -> httpx2.Response:
-        self.bodies.append(request.content)
+        self.bodies.append(json.loads(request.content))
         return httpx2.Response(400, json={'error': {'message': 'captured', 'type': 'captured'}}, request=request)
 
     def client(self) -> httpx2.AsyncClient:
@@ -114,7 +153,7 @@ class _Capture:
         return client
 
     def handle_legacy(self, request: httpx.Request) -> httpx.Response:
-        self.bodies.append(request.content)
+        self.bodies.append(json.loads(request.content))
         return httpx.Response(400, json={'error': {'message': 'captured', 'type': 'captured'}}, request=request)
 
     def legacy_client(self) -> httpx.AsyncClient:
@@ -128,7 +167,7 @@ class _Capture:
             await client.aclose()
 
     def handle_bedrock(self, params: dict[str, Any], **_: Any) -> None:
-        self.bodies.append(json.dumps(params, default=str).encode())
+        self.bodies.append(json.loads(json.dumps(params, default=str)))
         raise _Captured()
 
     def bedrock_client(self) -> BedrockRuntimeClient:
@@ -139,32 +178,101 @@ class _Capture:
         client.meta.events.register('before-parameter-build.bedrock-runtime', self.handle_bedrock)
         return client
 
+    async def handle_huggingface(self, **kwargs: Any) -> None:
+        self.bodies.append(pydantic_core.to_jsonable_python(kwargs, fallback=str))
+        raise _Captured()
 
-def _model(provider: CapturedProvider, capture: _Capture) -> Model:
+    def huggingface_client(self) -> AsyncInferenceClient:
+        """An `AsyncInferenceClient` that records each chat completion's arguments instead of sending them.
+
+        It takes no HTTP client of ours, so its sending method is the one replaced.
+        """
+        client = AsyncInferenceClient(api_key='test')
+        setattr(client, 'chat_completion', self.handle_huggingface)
+        return client
+
+    def xai_client(self) -> XaiClient:
+        """Stands in for xAI's gRPC `AsyncClient`: its `chat.create` records the messages and tools, as JSON."""
+        return cast(XaiClient, _XaiClient(self))
+
+
+class _XaiChat:
+    def __init__(self, capture: _Capture) -> None:
+        self.capture = capture
+
+    def create(self, *, messages: Sequence[Any], tools: Sequence[Any] | None = None, **_: Any) -> Any:
+        def dump(items: Sequence[Any] | None) -> list[dict[str, Any]]:
+            return [MessageToDict(item, preserving_proto_field_name=True) for item in items or ()]
+
+        self.capture.bodies.append({'messages': dump(messages), 'tools': dump(tools)})
+        raise _Captured()
+
+
+class _XaiClient:
+    def __init__(self, capture: _Capture) -> None:
+        self.chat = _XaiChat(capture)
+
+
+def _model(provider: CapturedProvider, capture: _Capture, profile: ModelProfile | None) -> Model:
     if provider == 'anthropic':
         return AnthropicModel(
-            'claude-sonnet-4-5', provider=AnthropicProvider(api_key='test', http_client=capture.client())
+            'claude-sonnet-4-5',
+            provider=AnthropicProvider(api_key='test', http_client=capture.client()),
+            profile=profile,
         )
     if provider == 'openai-chat':
-        return OpenAIChatModel('gpt-5', provider=OpenAIProvider(api_key='test', http_client=capture.client()))
+        return OpenAIChatModel(
+            'gpt-5', provider=OpenAIProvider(api_key='test', http_client=capture.client()), profile=profile
+        )
     if provider == 'openai-responses':
-        return OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key='test', http_client=capture.client()))
+        return OpenAIResponsesModel(
+            'gpt-5', provider=OpenAIProvider(api_key='test', http_client=capture.client()), profile=profile
+        )
     if provider == 'google':
-        return GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test', http_client=capture.client()))
+        return GoogleModel(
+            'gemini-2.5-flash', provider=GoogleProvider(api_key='test', http_client=capture.client()), profile=profile
+        )
+    if provider == 'google-interactions':
+        return GoogleInteractionsModel(
+            'gemini-3-flash-preview',
+            provider=GoogleProvider(api_key='test', http_client=capture.client()),
+            profile=profile,
+        )
     if provider == 'mistral':
         return MistralModel(
-            'mistral-large-latest', provider=MistralProvider(api_key='test', http_client=capture.client())
+            'mistral-large-latest',
+            provider=MistralProvider(api_key='test', http_client=capture.client()),
+            profile=profile,
         )
     if provider == 'bedrock':
         return BedrockConverseModel(
             'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
             provider=BedrockProvider(bedrock_client=capture.bedrock_client()),
+            profile=profile,
         )
     if provider == 'openrouter':
         return OpenRouterModel(
-            'anthropic/claude-sonnet-4.5', provider=OpenRouterProvider(api_key='test', http_client=capture.client())
+            'anthropic/claude-sonnet-4.5',
+            provider=OpenRouterProvider(api_key='test', http_client=capture.client()),
+            profile=profile,
         )
-    return CohereModel('command-r', provider=CohereProvider(api_key='test', http_client=capture.legacy_client()))
+    if provider == 'groq':
+        return GroqModel(
+            'openai/gpt-oss-120b',
+            provider=GroqProvider(api_key='test', http_client=capture.legacy_client()),
+            profile=profile,
+        )
+    if provider == 'huggingface':
+        return HuggingFaceModel(
+            'Qwen/Qwen3-235B-A22B',
+            provider=HuggingFaceProvider(hf_client=capture.huggingface_client(), api_key='test'),
+            profile=profile,
+        )
+    if provider == 'xai':
+        return XaiModel('grok-4', provider=XaiProvider(xai_client=capture.xai_client()), profile=profile)
+    return CohereModel(
+        'command-r', provider=CohereProvider(api_key='test', http_client=capture.legacy_client()), profile=profile
+    )
 
 
 @dataclass
@@ -231,17 +339,21 @@ class CapturedRequest:
 
 
 async def capture(
-    provider: CapturedProvider, messages: Sequence[ModelMessage], params: ModelRequestParameters | None = None
+    provider: CapturedProvider,
+    messages: Sequence[ModelMessage],
+    params: ModelRequestParameters | None = None,
+    profile: ModelProfile | None = None,
 ) -> CapturedRequest:
     """The request body `provider`'s model builds for `messages`, through its `prepare_messages` and `request`.
 
-    `params` are the request parameters a run sent, so the tools it offered are on the wire too.
+    `params` are the request parameters a run sent, so the tools it offered are on the wire too. `profile` replaces the
+    model's own, for instance to send it with or without `supports_inline_system_prompts`.
     """
     if not _INSTALLED[provider]():
         pytest.skip(f'the {provider} extra is not installed')
     recorder = _Capture()
     try:
-        model = _model(provider, recorder)
+        model = _model(provider, recorder, profile)
         params = model.customize_request_parameters(params or ModelRequestParameters())
         try:
             await model.request(model.prepare_messages(list(messages), params), None, params)
@@ -250,7 +362,7 @@ async def capture(
     finally:
         await recorder.aclose()
     assert len(recorder.bodies) == 1, f'{provider} sent {len(recorder.bodies)} requests'
-    return CapturedRequest(provider, json.loads(recorder.bodies[0]))
+    return CapturedRequest(provider, recorder.bodies[0])
 
 
 def _texts(content: Any) -> Iterator[str]:
@@ -372,6 +484,37 @@ def _bedrock_voices(body: dict[str, Any]) -> Iterator[tuple[Voice, str]]:
                     yield role, text
 
 
+def _interactions_voices(body: dict[str, Any]) -> Iterator[tuple[Voice, str]]:
+    for text in _texts(body.get('system_instruction')):
+        yield 'system', text
+    for step in body['input']:
+        if step['type'] == 'user_input':
+            for text in _texts(step.get('content')):
+                yield 'user', text
+        elif step['type'] == 'function_result':
+            for text in _texts(step.get('result')):
+                yield 'tool', text
+        else:
+            for text in _texts(step.get('content')):
+                yield 'assistant', text
+
+
+_XAI_ROLES: dict[str, Voice] = {
+    'ROLE_SYSTEM': 'system',
+    'ROLE_DEVELOPER': 'developer',
+    'ROLE_USER': 'user',
+    'ROLE_ASSISTANT': 'assistant',
+    'ROLE_TOOL': 'tool',
+    'ROLE_FUNCTION': 'tool',
+}
+
+
+def _xai_voices(body: dict[str, Any]) -> Iterator[tuple[Voice, str]]:
+    for message in body['messages']:
+        for text in _texts(message.get('content')):
+            yield _XAI_ROLES[message['role']], text
+
+
 _VOICE_READERS: dict[CapturedProvider, Callable[[dict[str, Any]], Iterator[tuple[Voice, str]]]] = {
     'anthropic': _anthropic_voices,
     'openai-chat': _chat_voices,
@@ -381,4 +524,8 @@ _VOICE_READERS: dict[CapturedProvider, Callable[[dict[str, Any]], Iterator[tuple
     'cohere': _chat_voices,
     'bedrock': _bedrock_voices,
     'openrouter': _chat_voices,
+    'google-interactions': _interactions_voices,
+    'groq': _chat_voices,
+    'huggingface': _chat_voices,
+    'xai': _xai_voices,
 }
