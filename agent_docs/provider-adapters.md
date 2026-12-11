@@ -25,7 +25,7 @@ Other guides own the neighbouring code. Read the one that matches the change:
 - How a durable engine ships a model request to another process: [`durable_exec/AGENTS.md`](../pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md).
 - File URL downloads (`safe_download`, `download_item`): the `url-fetch` review check in `.github/pr-review-checks/prompts/url-fetch.md`.
 
-last checked: 2026-12-11 @ db769a15eea59f12f78f28683dcbca018ce0b5d1
+last checked: 2026-12-11 @ 246a70db388b61ab98497ba44a030dbfae70fae7
 
 ### What it is for
 
