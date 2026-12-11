@@ -84,6 +84,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 
+from .._inline_snapshot import snapshot
 from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
@@ -140,6 +141,7 @@ with try_import() as imports_successful:
         _sort_sets,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.mcp import MCPToolset
+    from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
     from tests.mcp_server import mcp as test_mcp_server
 
 pytestmark = [
@@ -265,6 +267,7 @@ class App:
     run_failing_model: Standalone[Prompt, dict[str, str]]
     run_inline_tool: Standalone[Prompt, dict[str, bool]]
     inline_tool_contexts: list[str]
+    inline_in_flight_errors: list[str]
     after_run_durability: HatchetDurability[Any]
     run_after_run_failing: Standalone[Prompt, dict[str, str]]
     unserializable: Scenario
@@ -332,12 +335,16 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
 
     # `durable=False` runs a tool in the durable task itself instead of a child task.
     inline_tool_contexts: list[str] = []
+    inline_in_flight_errors: list[str] = []
     inline_durability = HatchetDurability[Any](hatchet)
     inline_agent = Agent(TestModel(), name='inline', capabilities=[inline_durability])
 
-    @inline_agent.tool_plain(durable=False)
-    async def where_am_i() -> str:
+    @inline_agent.tool(durable=False)
+    async def where_am_i(ctx: RunContext[Any]) -> str:
         inline_tool_contexts.append(type(hatchet.current_context).__name__)
+        with pytest.raises(UserError) as exc_info:
+            _ = ctx.in_flight
+        inline_in_flight_errors.append(str(exc_info.value))
         return 'here'
 
     @hatchet.durable_task(
@@ -376,6 +383,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         run_failing_model=run_failing_model,
         run_inline_tool=run_inline_tool,
         inline_tool_contexts=inline_tool_contexts,
+        inline_in_flight_errors=inline_in_flight_errors,
         after_run_durability=after_run_durability,
         run_after_run_failing=run_after_run_failing,
         unserializable=_build_unserializable(hatchet),
@@ -718,6 +726,13 @@ def _build_toolsets(hatchet: Hatchet) -> Scenario:
         toolsets=[mcp, DynamicToolset(_doubling_toolset, id='dynamic')],
         capabilities=[durability],
     )
+    return _scenario(hatchet, agent, durability)
+
+
+def _build_mcp_app(hatchet: Hatchet) -> Scenario:
+    """An MCP Apps tool, whose `tool_input` is built in its task."""
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(mcp_app_model(), name='mcp_app', toolsets=[mcp_app_toolset()], capabilities=[durability])
     return _scenario(hatchet, agent, durability)
 
 
@@ -1073,6 +1088,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
     CONTINUATION_MODELS.append(continuation_model)
     return {
         'toolsets': _build_toolsets(hatchet),
+        'mcp_app': _build_mcp_app(hatchet),
         'workspace': _build_workspace(hatchet, workspace_dir),
         'capability_operation': _build_capability_operation(hatchet),
         'reroute': _build_reroute(hatchet, 'reroute', 'rerouted'),
@@ -1218,16 +1234,12 @@ async def shared_event_loop(anyio_backend: str) -> AsyncIterator[None]:
 
 
 def test_hatchet_durability_engine_spec_declares_how_durable_task_code_runs() -> None:
-    """A replay re-runs durable task code on an ordinary loop, and nothing stops it when it blocks.
+    """A replay re-runs durable task code on an ordinary loop.
 
     Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
     """
     spec = HatchetDurability.engine_spec
-    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
-        True,
-        True,
-        False,
-    )
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
 
 
 async def test_agent_run_in_durable_task(app: App):
@@ -1482,9 +1494,15 @@ async def test_retry_on_model_errors_replaces_task_retries(app: App):
 
 
 async def test_non_durable_tool_runs_in_the_durable_task(app: App):
-    """A tool with `durable=False` runs in the durable task's own code, not in a child task."""
+    """A tool with `durable=False` runs in the durable task's own code, not in a child task, where `ctx.in_flight` is refused."""
     assert await _result(app.run_inline_tool) == {'ran': True}
     assert app.inline_tool_contexts == ['DurableContext']
+    # Hatchet identifies child tasks by spawn order, so work running alongside the run is refused (#14500).
+    assert app.inline_in_flight_errors == snapshot(
+        [
+            '`ctx.in_flight` is not supported in Hatchet runs yet: Hatchet identifies each recorded task by the order it starts in, so on recovery work running alongside the run could start its tasks in a different order and read the recorded result of another task (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+        ]
+    )
 
 
 async def test_outside_durable_task_is_transparent(app: App):
@@ -1556,6 +1574,11 @@ async def _run(app: App, name: str) -> dict[str, Any]:
 async def test_mcp_and_dynamic_toolset_tools_run_in_tasks(app: App):
     """Tools of an MCP server and of a `DynamicToolset` are listed and called from tasks, and their results return."""
     assert await _run(app, 'toolsets') == {'output': 'celsius_to_fahrenheit=212, double=42'}
+
+
+async def test_mcp_app_tool_input_crosses_into_its_task(app: App):
+    """The task has no message history, and `tool_input` still holds the model's arguments, not the hook's."""
+    assert await _run(app, 'mcp_app') == {'output': "{'city': 'a'}"}
 
 
 async def test_json_tool_argument_crosses_into_its_task(app: App):

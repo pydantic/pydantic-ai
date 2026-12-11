@@ -98,6 +98,7 @@ class InstrumentationSettings:
     include_binary_content: bool = True
     include_content: bool = True
     include_model_request_parameters: bool = True
+    include_message_history: bool = True
     version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION
     use_aggregated_usage_attribute_names: bool = True
 
@@ -109,6 +110,7 @@ class InstrumentationSettings:
         include_binary_content: bool = True,
         include_content: bool = True,
         include_model_request_parameters: bool = True,
+        include_message_history: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
     ):
@@ -137,6 +139,11 @@ class InstrumentationSettings:
                 omit it entirely, which is useful when large tool output schemas make the attribute big enough
                 to strain span export. The OpenTelemetry `gen_ai.tool.definitions` attribute (tool name,
                 description, and parameters) is always emitted regardless of this setting.
+            include_message_history: Whether each model request span's `gen_ai.input.messages` holds the whole
+                message history. Defaults to `True`. Set to `False` to record only the current request (the
+                messages sent since the previous response), so long conversations don't repeat their history on
+                every span. The agent run span's `pydantic_ai.all_messages` still holds the stored history, but if
+                history processors rewrite earlier messages, the history as sent is no longer recorded.
             version: Version of the data format. This is unrelated to the Pydantic AI package version.
                 Defaults to version 5. Versions 2, 3, and 4 are deprecated compatibility formats
                 and emit a `PydanticAIDeprecationWarning` when used.
@@ -175,6 +182,7 @@ class InstrumentationSettings:
         self.include_binary_content = include_binary_content
         self.include_content = include_content
         self.include_model_request_parameters = include_model_request_parameters
+        self.include_message_history = include_message_history
 
         if version not in (2, 3, 4, 5, 6):
             raise ValueError('Instrumentation version must be one of 2, 3, 4, 5, or 6.')
@@ -346,6 +354,9 @@ class InstrumentationSettings:
         withholds those names without rescanning every part on subsequent requests.
         """
         current_request_start = _current_request_start(input_messages)
+        if not self.include_message_history:
+            input_messages = input_messages[current_request_start:]
+            current_request_start = 0
         if message_json_cache is None:
             history_ids = mcp_telemetry_history_ids(input_messages, frozenset())
             return safe_to_json(
@@ -463,6 +474,9 @@ class InstrumentationSettings:
             self.cost_histogram.record(float(cost), attributes)
         if time_to_first_chunk is not None:
             self.time_to_first_chunk_histogram.record(time_to_first_chunk, attributes)
+
+
+_DEFAULT_MESSAGES_TO_OTEL_MESSAGES = InstrumentationSettings.messages_to_otel_messages
 
 
 @dataclass(init=False)

@@ -249,9 +249,14 @@ def test_bedrock_converse_accepts_gpt_5_6_and_gpt_6_models() -> None:
             'bedrock_thinking_variant': 'openai_responses',
             'supports_thinking': True,
             'thinking_always_enabled': base_name in ('gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra'),
+            # Converse rejects their `document` blocks and an `image` inside a `toolResult`.
+            'bedrock_supported_media_kinds_in_tool_returns': frozenset(),
+            'supports_document_input': False,
             # Converse takes video only on Nova.
             'supports_video_input': False,
             'default_cache_retention': timedelta(minutes=30),
+            # Converse has no mid-conversation system role; GPT-6.1 Sol's `<system>` blocks are sealed.
+            **({'needs_sealed_system_blocks': True} if base_name == 'gpt-6.1-sol' else {}),
         }
         model = BedrockConverseModel(f'us.openai.{base_name}', provider=BedrockProvider(region_name='us-west-2'))
         assert {

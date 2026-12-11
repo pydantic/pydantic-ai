@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ast
 import inspect
+import io
+import pickle
 import sys
 import textwrap
 from collections.abc import AsyncIterable, Awaitable, Callable
@@ -14,6 +16,7 @@ from pydantic import Discriminator, TypeAdapter, ValidationError
 
 from pydantic_ai import (
     Agent,
+    AgentRunResult,
     AgentStreamEvent,
     DeferredToolRequests,
     DeferredToolResults,
@@ -26,6 +29,7 @@ from pydantic_ai import (
     Tool,
     durable_exec,
 )
+from pydantic_ai._agent_graph import GraphAgentState
 from pydantic_ai._tool_execution import _ToolCallProcessor  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import get_union_args
 from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, durable_operation
@@ -87,6 +91,8 @@ from pydantic_ai.messages import (
     CompactionStartEvent,
     CustomEvent,
     DataCapabilityPart,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     DocumentUrl,
@@ -227,16 +233,12 @@ def test_public_engine_builder_exports() -> None:
 
 
 def test_engine_spec_orchestrator_code_defaults() -> None:
-    """An engine that declares nothing runs container code once, on an ordinary loop, with no engine bound on blocking.
+    """An engine that declares nothing is assumed to replay container code, on an ordinary loop.
 
     Not a VCR test: these are static declared defaults that involve no provider request for a cassette to cover.
     """
     spec = DurabilityEngineSpec(engine_name='Defaults', durable_unit_noun='unit', durable_container_noun='container')
-    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
-        False,
-        True,
-        False,
-    )
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
 
 
 def test_unwrap_model_removes_nested_wrappers() -> None:
@@ -1017,7 +1019,6 @@ def test_model_request_context_projection_payload_golden() -> None:
             'introduced_tool_names': [],
             'deferred_capability_ids': [],
             'deferred_capabilities': [],
-            'may_add_deferred_tools': False,
             'output_mode': 'text',
             'output_object': None,
             'output_tools': [],
@@ -1065,6 +1066,9 @@ def test_model_request_context_projection_is_exhaustive() -> None:
         # The request's messages as the hooks left them, set caller-side after every hook has run, for readers of
         # the request (such as `TrajectoryJudge`) in `after_model_request`; a durable hook never sees it.
         '_hooked_messages',
+        # Set by `ModelFallback.prepare_model_request` for the first attempt of a new pass and read by
+        # `RetryOnModelErrors.prepare_model_request` right after it, both caller-side; a durable hook never sees it.
+        '_new_fallback_pass',
     }
     projected = {field.name for field in fields(ModelRequestContextProjection)}
     context_fields = {field.name for field in fields(ModelRequestContext)}
@@ -1221,6 +1225,11 @@ def test_every_stream_event_and_message_part_round_trips_through_the_json_codec(
         OutputToolResultEvent(part=ToolReturnPart('final_result', 'done', tool_call_id='output')),
         DeferredToolRequestsEvent(requests=DeferredToolRequests(calls=[ToolCallPart('tool', tool_call_id='call')])),
         DeferredToolResultsEvent(results=DeferredToolResults(calls={'call': 'result'})),
+        DeferredToolCallsWaitStartEvent(
+            requests=DeferredToolRequests(calls=[ToolCallPart('tool', tool_call_id='call')]),
+            name='deferred_tool_calls',
+        ),
+        DeferredToolCallsWaitEndEvent(name='deferred_tool_calls', tool_call_ids=['call'], error='timed out'),
         ModelResponseRejectedEvent(
             response=ModelResponse(parts=[TextPart('rejected')]),
             reason=RetryFeedbackPart(content='try again', retry=RetryInfo(cause='model_retry')),
@@ -1776,3 +1785,50 @@ def test_the_json_codec_leaves_out_what_a_compaction_replaced() -> None:
     loaded = JSON_CODEC.load(AgentStreamEvent, JSON_CODEC.dump(AgentStreamEvent, event))
     assert isinstance(loaded, CompactionEndEvent)
     assert loaded.record == record and loaded.record.replaced is None
+
+
+def _legacy_pickle(obj: object, missing: dict[type, set[str]]) -> bytes:
+    """Pickle `obj` as a version from before the `missing` fields of each class existed."""
+
+    class Pickler(pickle.Pickler):
+        def reducer_override(self, o: object) -> Any:
+            if (names := missing.get(type(o))) is None:
+                return NotImplemented
+            return object.__new__, (type(o),), {k: v for k, v in o.__dict__.items() if k not in names}
+
+    buffer = io.BytesIO()
+    Pickler(buffer).dump(obj)
+    return buffer.getvalue()
+
+
+def test_agent_run_result_from_before_state_fields():
+    result = Agent(TestModel()).run_sync('Hello')
+    legacy: AgentRunResult[str] = pickle.loads(
+        _legacy_pickle(result, {GraphAgentState: {'appended_messages', 'compactions', 'conversation_id'}})
+    )
+
+    assert legacy.compactions == []
+    assert legacy.conversation.messages == result.all_messages()
+    assert legacy.conversation_id == legacy.conversation.conversation_id
+    assert TypeAdapter(AgentRunResult[str]).validate_json(TypeAdapter(AgentRunResult[str]).dump_json(legacy)).output
+    assert pickle.loads(pickle.dumps(legacy)).conversation.messages == result.all_messages()
+
+
+def test_deferred_tools_from_before_kinds_and_answered_by():
+    external = ToolCallPart('external', tool_call_id='external')
+    approval = ToolCallPart('approval', tool_call_id='approval')
+    requests: DeferredToolRequests = pickle.loads(
+        _legacy_pickle(DeferredToolRequests(calls=[external], approvals=[approval]), {DeferredToolRequests: {'_kinds'}})
+    )
+    results: DeferredToolResults = pickle.loads(
+        _legacy_pickle(DeferredToolResults(approvals={'approval': True}), {DeferredToolResults: {'answered_by'}})
+    )
+
+    assert requests.kind('external') == 'external'
+    assert requests.remaining(results) == DeferredToolRequests(calls=[external])
+    results.update(DeferredToolResults(calls={'external': 1}, answered_by={'external': 'bot'}))
+    assert results == DeferredToolResults(
+        calls={'external': 1}, approvals={'approval': True}, answered_by={'external': 'bot'}
+    )
+    assert pickle.loads(pickle.dumps(requests)) == requests
+    assert pickle.loads(pickle.dumps(results)) == results

@@ -25,8 +25,10 @@ import category_classify_opencode
 import douwebot_opencode_run
 from douwebot_opencode_run import (
     MISTRAL,
+    MISTRAL_2,
     MODEL_DECLARATIONS,
     OPENCODE_GO,
+    OPENCODE_GO_2,
     OPENCODE_ZEN_FREE,
     ZAI,
     Provider,
@@ -331,9 +333,11 @@ def assert_runs_on(launch: Launch, provider: Provider) -> None:
     assert launch.config.providers == (declared if provider.declares_model else {})
     secrets = {
         'OPENCODE_API_KEY': 'go-key',
+        'OPENCODE_API_KEY_2': 'go-key-2',
         'ZAI_API_KEY': 'zai-key',
         'SECOND_ZAI_KEY': 'second-zai-key',
         'MISTRAL_API_KEY': 'mistral-key',
+        'MISTRAL_API_KEY_2': 'mistral-key-2',
     }
     names = {*secrets, OPENCODE_GO.key_variable, ZAI.key_variable}
     assert {name: value for name, value in launch.env.items() if name in names} == (
@@ -553,6 +557,10 @@ def test_logfire_token_exports_a_span_per_run(
             'opencode_fallback.model': 'opencode-go/deepseek-v4.1-flash',
             'opencode_fallback.steps': '0',
             'opencode_fallback.tokens': '0',
+            'opencode_fallback.input_tokens': '0',
+            'opencode_fallback.output_tokens': '0',
+            'opencode_fallback.cache_read_tokens': '0',
+            'opencode_fallback.reasoning_tokens': '0',
             'opencode_fallback.error_type': 'provider.go-limit',
             'opencode_fallback.error_status': '429',
             'opencode_fallback.limit_name': '5 hour',
@@ -567,6 +575,10 @@ def test_logfire_token_exports_a_span_per_run(
             'opencode_fallback.model': 'zai-coding-plan/glm-5.4',
             'opencode_fallback.steps': '1',
             'opencode_fallback.tokens': '0',
+            'opencode_fallback.input_tokens': '0',
+            'opencode_fallback.output_tokens': '0',
+            'opencode_fallback.cache_read_tokens': '0',
+            'opencode_fallback.reasoning_tokens': '0',
             **failure,
         },
     ]
@@ -582,8 +594,17 @@ def test_run_span_counts_steps_and_tokens_past_lines_that_are_not_events(
     fake_opencode(monkeypatch, (REFUSED, subprocess.CalledProcessError(1, 'opencode')), (stream, None))
     douwebot_opencode_run.main()
     _, served = exported
-    usage = {key: value for key, value in span_attributes(served).items() if key.endswith(('.steps', '.tokens'))}
-    assert usage == {'opencode_fallback.steps': '2', 'opencode_fallback.tokens': '90'}
+    usage = {
+        key: value for key, value in span_attributes(served).items() if key.endswith(('.steps', '.tokens', '_tokens'))
+    }
+    assert usage == {
+        'opencode_fallback.steps': '2',
+        'opencode_fallback.tokens': '90',
+        'opencode_fallback.input_tokens': '60',
+        'opencode_fallback.output_tokens': '8',
+        'opencode_fallback.cache_read_tokens': '16',
+        'opencode_fallback.reasoning_tokens': '4',
+    }
 
 
 @pytest.mark.parametrize(
@@ -973,7 +994,7 @@ MISTRAL_THEN_GLM = json.dumps(
 )
 
 
-def assert_vibe_runs(launch: VibeLaunch, model: str) -> None:
+def assert_vibe_runs(launch: VibeLaunch, model: str, key: str = 'mistral-key') -> None:
     """The Vibe run names `model` in its own config, enables only `read_file`, approves nothing, loads nothing from the
     checkout, sends no telemetry, and holds only the Mistral key."""
     args = launch.args
@@ -1018,7 +1039,7 @@ def assert_vibe_runs(launch: VibeLaunch, model: str) -> None:
         'HOME': str(Path(launch.env['VIBE_HOME']).parent),
         'PATH': os.environ['PATH'],
         'VIBE_HOME': launch.env['VIBE_HOME'],
-        'MISTRAL_API_KEY': 'mistral-key',
+        'MISTRAL_API_KEY': key,
     }
 
 
@@ -1036,6 +1057,18 @@ def test_vibe_link_serves_a_configured_chain(
     assert_vibe_runs(vibe[0], 'mistral/devstral-3')
     assert (attempts[0].steps, attempts[0].tokens) == (2, 35)
     assert capsys.readouterr().out == f'Vibe run served by mistral/devstral-3 on {MISTRAL.plan}.\n'
+
+
+def test_configured_chain_runs_a_second_mistral_subscription_with_its_own_key(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vibe reads the second subscription's key as `MISTRAL_API_KEY`, in place of the first's."""
+    monkeypatch.setenv('MISTRAL_API_KEY_2', 'mistral-key-2')
+    vibe: list[VibeLaunch] = []
+    fake_opencode(monkeypatch, VibeRun([VIBE_READ, VIBE_ANSWER], vibe_export(2)), vibe=vibe)
+    chain = json.dumps([{'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY_2'}])
+    assert review_on(review_env, chain) == replace(MISTRAL_2, declares_model=True)
+    assert_vibe_runs(vibe[0], MISTRAL.model, 'mistral-key-2')
 
 
 @pytest.mark.parametrize(
@@ -1142,6 +1175,18 @@ def test_configured_chain_alternates_consecutive_links_on_one_model(
     invoked = fake_opencode(monkeypatch, (FINISHED, None))
     assert review_on(review_env, json.dumps(accounts), matrix_index) == replace(first, declares_model=True)
     assert_runs_on(invoked[0], replace(first, declares_model=True))
+
+
+def test_configured_chain_runs_a_second_go_subscription_with_its_own_key(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OpenCode reads the second subscription's key as `OPENCODE_API_KEY`, in place of the first's."""
+    monkeypatch.setenv('OPENCODE_API_KEY_2', 'go-key-2')
+    invoked = fake_opencode(monkeypatch, (FINISHED, None))
+    second = replace(OPENCODE_GO_2, declares_model=True)
+    chain = json.dumps([{'model': OPENCODE_GO.model, 'secret': 'OPENCODE_API_KEY_2'}])
+    assert review_on(review_env, chain) == second
+    assert_runs_on(invoked[0], second)
 
 
 INVALID_CHAIN_WARNING = (

@@ -78,6 +78,12 @@ AGENTS.override.md
 !.agents/skills/docs-parity-reviewer/
 .agents/skills/docs-parity-reviewer/*
 !.agents/skills/docs-parity-reviewer/SKILL.md
+!.agents/skills/driving-several-prs/
+.agents/skills/driving-several-prs/*
+!.agents/skills/driving-several-prs/SKILL.md
+!.agents/skills/driving-several-prs/claims.md
+!.agents/skills/driving-several-prs/decisions.md
+!.agents/skills/driving-several-prs/pr-agent.md
 .claude/*
 !.claude/plans/
 !.claude/skills/
@@ -106,6 +112,7 @@ AGENTS.override.md
 !.claude/skills/refresh-issue-brief
 !.claude/skills/pre-push-review
 !.claude/skills/docs-parity-reviewer
+!.claude/skills/driving-several-prs
 !.claude/skills/testing-skill/
 .claude/skills/testing-skill/*
 !.claude/skills/testing-skill/SKILL.md

@@ -174,7 +174,7 @@ agent = Agent('anthropic:claude-opus-5-5', capabilities=[BoxdSandbox(), Coder(),
 
 A machine you don't delete is suspended when it sits idle, then hibernated:
 
-- boxd uses your organization's idle time. Set `auto_suspend_timeout=` in seconds to change it, or `0` to never suspend.
+- boxd uses your organization's idle time. Set `idle_timeout=` in seconds to change it, or `0` to never suspend.
 - boxd deletes a machine only if your organization gives new machines a delete timer. `boxd machine get` shows a machine's timers.
 
 ### Find a lost machine
@@ -271,7 +271,7 @@ Destroy each machine when you are done. The copy isn't tied to the original, so 
 | `org` | boxd organization a new machine belongs to. Default: `None`, the API key's organization, or your default one for other credentials. |
 | `snapshot` | boxd snapshot a new machine starts from, by name or id. Default: `None`, boxd's default image. An unknown snapshot fails on first use. |
 | `vcpu` | Size of a new machine: `1`, `2`, `4` or `8` vCPUs, with 4 GiB of memory each. Default: `None`, the organization's default size. Can't be combined with `snapshot`, since a machine from a snapshot keeps the size it was saved at. |
-| `auto_suspend_timeout` | Seconds without network activity before boxd suspends a new machine. `0` disables it. Default: `None`, the organization's default. A command wakes a suspended machine. |
+| `idle_timeout` | Seconds without network activity before boxd suspends a new machine. `0` disables it. `auto_suspend_timeout` is its deprecated name and still works, with a warning. Default: `None`, the organization's default. A command wakes a suspended machine. |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against. Default: `None`, `/home/boxd`. Created on a new machine. On an attached one, it must already exist. |
 | `env` | Environment variables every command gets. Default: `None`. Nothing from your machine reaches the boxd machine. The agent's commands can read these, so leave out secrets it shouldn't see. |
 | `secrets` | Names of existing boxd secrets a new machine gets. Default: `None`. An attached machine keeps the ones it was created with. See [Keep a token out of the machine](#keep-a-token-out-of-the-machine). |

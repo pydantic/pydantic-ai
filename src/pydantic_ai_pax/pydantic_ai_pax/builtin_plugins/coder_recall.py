@@ -28,12 +28,16 @@ _SCAN_LIMIT = 5000
 _MAX_REPO_SESSIONS = 25
 """Maximum newest repository sessions included in one recall scan; the current conversation is always kept."""
 
+_STEP_CACHE_MAX_MESSAGES = 2_000
+"""Maximum messages held across cached step-run histories; runs past it reload on each read."""
+
 _SESSION_RUN_PREFIX = 'session:'
 """Synthetic `run_id` prefix for saved conversations supplementing step-store snapshots."""
 
 _ConvCacheKey = tuple[int, datetime, str, str | None]
 _StepCacheEntry = tuple[_ConvCacheKey | None, list[ModelMessage]]
 _SavedCacheEntry = tuple[_ConvCacheKey, list[ModelMessage]]
+_StepRunSpec = tuple[bool, _ConvCacheKey | None]
 
 REPO_RECALL_INSTRUCTIONS = (
     'A `search_conversation_history` tool searches earlier turns of this conversation '
@@ -127,7 +131,7 @@ def _step_cache_spec(
     entry: ConversationSummary | None,
     current_id: str,
     latest_current_run_id: str | None,
-) -> tuple[bool, _ConvCacheKey | None]:
+) -> _StepRunSpec:
     """Return `(cacheable, key)` for one step run.
 
     Finished earlier runs of the current conversation are immutable once a newer run starts (`key=None`).
@@ -147,10 +151,10 @@ class RepoHistorySource:
     """`HistorySource` scoped to the current conversation and saved sessions in the same repository.
 
     Prefers step-store snapshots so compaction-dropped messages and mid-run steps stay searchable,
-    caches rebuilt histories of finished runs and idle earlier sessions, and emits trailing
-    `session:<id>` runs from `SessionCatalog.saved()` so conversations without snapshots or with
-    dropped checkpoint writes stay searchable while Harness `ConversationSearch` deduplicates any
-    prefix already covered by earlier step runs.
+    loads step runs on read, caches rebuilt histories of finished runs up to `_STEP_CACHE_MAX_MESSAGES`
+    and of idle earlier sessions, and emits trailing `session:<id>` runs from `SessionCatalog.saved()`
+    so conversations without snapshots or with dropped checkpoint writes stay searchable while Harness
+    `ConversationSearch` deduplicates any prefix already covered by earlier step runs.
     """
 
     def __init__(
@@ -169,31 +173,21 @@ class RepoHistorySource:
         self._conversation_id = conversation_id
         self._active_model = active_model
         self._cross_model = cross_model
-        self._allowed_runs: dict[str, list[ModelMessage]] = {}
+        self._session_runs: dict[str, list[ModelMessage]] = {}
+        self._step_runs: dict[str, _StepRunSpec] = {}
         self._step_cache: dict[str, _StepCacheEntry] = {}
         self._saved_cache: dict[str, _SavedCacheEntry] = {}
 
-    async def _run_messages(
-        self,
-        *,
-        source: SnapshotHistorySource,
-        run: RunRecord,
-        entry: ConversationSummary | None,
-        current_id: str,
-        latest_current_run_id: str | None,
-        cached_run_ids: set[str],
-    ) -> list[ModelMessage]:
-        cacheable, key = _step_cache_spec(
-            run, entry=entry, current_id=current_id, latest_current_run_id=latest_current_run_id
-        )
-        if cacheable:
-            cached_run_ids.add(run.run_id)
-            cached = self._step_cache.get(run.run_id)
-            if cached is not None and cached[0] == key:
-                return cached[1]
-        messages = await source.run_history(run_id=run.run_id)
-        if cacheable:
-            self._step_cache[run.run_id] = (key, messages)
+    async def _step_messages(self, run_id: str, *, cacheable: bool, key: _ConvCacheKey | None) -> list[ModelMessage]:
+        assert self._snapshot_source is not None
+        cached = self._step_cache.get(run_id)
+        if cacheable and cached is not None and cached[0] == key:
+            return cached[1]
+        self._step_cache.pop(run_id, None)
+        messages = await self._snapshot_source.run_history(run_id=run_id)
+        cached_count = sum(len(entry[1]) for entry in self._step_cache.values())
+        if cacheable and messages and cached_count + len(messages) <= _STEP_CACHE_MAX_MESSAGES:
+            self._step_cache[run_id] = (key, messages)
         return messages
 
     async def _load_step_runs(
@@ -202,7 +196,7 @@ class RepoHistorySource:
         allowed_conversations: set[str],
         entries_by_id: dict[str, ConversationSummary],
         current_id: str,
-    ) -> tuple[list[RunRecord], dict[str, list[ModelMessage]], dict[str, datetime]]:
+    ) -> tuple[list[RunRecord], dict[str, _StepRunSpec], dict[str, datetime]]:
         if self._snapshot_source is None:
             return [], {}, {}
         scoped = [
@@ -215,28 +209,20 @@ class RepoHistorySource:
             (run.run_id for run in reversed(scoped) if run.conversation_id == current_id),
             None,
         )
-        runs: list[RunRecord] = []
-        step_runs: dict[str, list[ModelMessage]] = {}
+        specs: dict[str, _StepRunSpec] = {}
         latest_step_time: dict[str, datetime] = {}
-        cached_run_ids: set[str] = set()
         for run in scoped:
             assert run.conversation_id is not None
-            messages = await self._run_messages(
-                source=self._snapshot_source,
-                run=run,
+            specs[run.run_id] = _step_cache_spec(
+                run,
                 entry=entries_by_id.get(run.conversation_id),
                 current_id=current_id,
                 latest_current_run_id=latest_current_run_id,
-                cached_run_ids=cached_run_ids,
             )
-            if not messages:
-                continue
-            runs.append(run)
-            step_runs[run.run_id] = messages
             latest_step_time[run.conversation_id] = _utc(run.started_at)
-        for stale in self._step_cache.keys() - cached_run_ids:
+        for stale in self._step_cache.keys() - {run_id for run_id, spec in specs.items() if spec[0]}:
             del self._step_cache[stale]
-        return runs, step_runs, latest_step_time
+        return scoped, specs, latest_step_time
 
     async def _saved_messages(
         self,
@@ -319,15 +305,19 @@ class RepoHistorySource:
             latest_step_time=latest_step_time,
         )
 
-        self._allowed_runs = {**step_runs, **session_runs}
+        self._step_runs, self._session_runs = step_runs, session_runs
         runs = [*step_records, *saved_records]
         runs.sort(key=lambda run: _utc(run.started_at))
         return runs
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
         """Durable message record for an authorized run in scope; returns `[]` for anything else."""
-        messages = self._allowed_runs.get(run_id)
-        return list(messages) if messages is not None else []
+        if (messages := self._session_runs.get(run_id)) is None:
+            if (spec := self._step_runs.get(run_id)) is None:
+                return []
+            cacheable, key = spec
+            messages = await self._step_messages(run_id, cacheable=cacheable, key=key)
+        return list(messages)
 
 
 def recall_capabilities(host: PluginHost[DepsT], *, cross_model: bool = False) -> tuple[AgentCapability[DepsT], ...]:

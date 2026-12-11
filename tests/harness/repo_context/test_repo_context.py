@@ -16,7 +16,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, PrefixTools
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, PrefixTools
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
@@ -1737,7 +1737,8 @@ class TestNestedTraversal:
             capabilities=[
                 FileSystem(root_dir=tmp_path),
                 RepoContext(autoload_instructions=False, nested_traversal=True, nested_inject=nested_inject),
-                SummarizingCompaction(model=FunctionModel(summarize), max_messages=6, keep_messages=2),
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(model=FunctionModel(summarize), keep_messages=2),
             ],
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
 

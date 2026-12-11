@@ -211,7 +211,7 @@ Calling the `load_capability` tool reveals capability behavior between requests.
 | Function tools with provider-native reveal-item support (`tool_addition_mode='by_reference'` or `'with_definitions'`) | **Stable on Anthropic and OpenAI Responses** — deferred Anthropic entries are outside its cache key, and OpenAI Responses appends `additional_tools` without changing `tools[]`. |
 | Function tools without provider-native reveal-item support (`tool_addition_mode=None`, such as OpenAI Chat Completions) | **Breaks once per load** — the loaded tools are added to `tools[]`, which comes before the messages already sent, so the prefix moves on the request after the load and holds from then on. |
 | Native tools | **Always breaks the prefix on load** — native tool definitions are part of the request prefix on every provider. |
-| Function tools that appear without a load (a capability's dynamic toolset or MCP server adding a tool mid-run) | **Stable on first-party OpenAI Responses and on Anthropic models with tool search**, including the models that add a one-time preamble with a run's first deferred tool, as long as the run has a deferred capability: [it declares a placeholder deferred tool](../models/anthropic.md#deferred-tools-and-the-cache-prefix) from the first request. Elsewhere the tool is added to `tools[]`. The change is recorded as an availability delta; see [Tools that appear mid-run](../tools-advanced.md#mid-run-tool-additions). |
+| Function tools that appear without a load (a capability's dynamic toolset or MCP server adding a tool mid-run) | **Stable on first-party OpenAI Responses and on Anthropic models with tool search**, including the models that add a one-time preamble with a run's first deferred tool, as long as the run has a deferred capability with tools: [it declares a placeholder deferred tool](../models/anthropic.md#deferred-tools-and-the-cache-prefix) from the first request. Elsewhere the tool is added to `tools[]`. The change is recorded as an availability delta; see [Tools that appear mid-run](../tools-advanced.md#mid-run-tool-additions). |
 
 On OpenAI Responses models before GPT-5.6, a request whose `tool_choice` names a revealed tool declares it in `tools` and misses the cache; see [Prompt caching implications](../tools-advanced.md#tool-choice-caching). With `openai_previous_response_id` or `openai_conversation_id` set, the tool stays out of `tools` and the API rejects the request; see [Tool Choice](../tools-advanced.md#tool-choice).
 
@@ -592,7 +592,7 @@ Never issue refunds over $500 without manager approval.
 
 Load it into an agent as an on-demand capability:
 
-```python {title="skill_from_markdown.py" test="skip"}
+```python {title="skill_from_markdown.py"}
 from pathlib import Path
 
 import yaml

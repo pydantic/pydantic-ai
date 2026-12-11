@@ -1,4 +1,4 @@
-"""Tests for the `max_tokens` Anthropic receives when the request doesn't set one."""
+"""Tests for the `max_tokens` Anthropic receives, and the thinking budget that has to fit under it."""
 
 from __future__ import annotations as _annotations
 
@@ -8,15 +8,18 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, ModelHTTPError
+from pydantic_ai.profiles import ModelProfile
 
 from ...conftest import RequestCapture, try_import
 from ..test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as imports_successful:
+    from anthropic import AsyncAnthropic, AsyncAnthropicFoundry
     from anthropic.types.beta import BetaTextBlock, BetaUsage
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+    from pydantic_ai.profiles.anthropic import AnthropicModelProfile
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
 if TYPE_CHECKING:
@@ -158,3 +161,155 @@ async def test_max_tokens_is_left_alone_with_an_output_extending_beta(
     kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
     assert kwargs['max_tokens'] == 300_000
     assert 'output-300k-2026-03-24' in kwargs['betas']
+
+
+@pytest.mark.parametrize(
+    ('max_tokens', 'budget_tokens'),
+    [
+        pytest.param(16000, 11904, id='below-budget'),
+        pytest.param(3000, 1024, id='minimum-budget'),
+        # `high` maps to 16384. Anthropic accepts 16385 as is, so only a `max_tokens` it rejects lowers the budget,
+        # even though that gives 16384 a smaller budget than 16385 gets.
+        pytest.param(16384, 12288, id='equal-to-budget'),
+        pytest.param(16385, 16384, id='one-above-budget'),
+    ],
+)
+async def test_unified_thinking_budget_fits_explicit_max_tokens(
+    allow_model_requests: None,
+    anthropic_model: ANTHROPIC_MODEL_FIXTURE,
+    request_capture: RequestCapture,
+    max_tokens: int,
+    budget_tokens: int,
+) -> None:
+    """Anthropic rejects a `budget_tokens` that isn't below `max_tokens`, so the budget unified `thinking` picks fits."""
+    agent = Agent(anthropic_model('claude-haiku-4-5', capture=True))
+    result = await agent.run(
+        'What is 17 * 23? Answer with just the number.',
+        model_settings={'thinking': 'high', 'max_tokens': max_tokens},
+    )
+
+    assert '391' in result.output
+    body = request_capture.body('/v1/messages')
+    assert (body['thinking'], body['max_tokens']) == (
+        {'type': 'enabled', 'budget_tokens': budget_tokens, 'display': 'summarized'},
+        max_tokens,
+    )
+
+
+async def test_unified_thinking_budget_is_kept_with_interleaved_thinking(
+    allow_model_requests: None, anthropic_model: ANTHROPIC_MODEL_FIXTURE, request_capture: RequestCapture
+) -> None:
+    """With interleaved thinking, Anthropic accepts a budget above `max_tokens`, so it isn't lowered."""
+    agent = Agent(anthropic_model('claude-haiku-4-5', capture=True))
+    result = await agent.run(
+        'What is 17 * 23? Answer with just the number.',
+        model_settings=AnthropicModelSettings(
+            thinking='high', max_tokens=16000, anthropic_betas=['interleaved-thinking-2025-05-14']
+        ),
+    )
+
+    assert '391' in result.output
+    body = request_capture.body('/v1/messages')
+    assert (body['thinking'], body['max_tokens']) == (
+        {'type': 'enabled', 'budget_tokens': 16384, 'display': 'summarized'},
+        16000,
+    )
+    assert 'interleaved-thinking-2025-05-14' in request_capture.headers[0]['anthropic-beta']
+
+
+@pytest.mark.parametrize(
+    ('model_settings', 'thinking'),
+    [
+        pytest.param(
+            {'thinking': 'high', 'max_tokens': 1024},
+            {'type': 'enabled', 'budget_tokens': 16384, 'display': 'summarized'},
+            id='no-room-for-minimum',
+        ),
+        pytest.param(
+            {'anthropic_thinking': {'type': 'enabled', 'budget_tokens': 16384}, 'max_tokens': 16000},
+            {'type': 'enabled', 'budget_tokens': 16384},
+            id='explicit-budget',
+        ),
+    ],
+)
+async def test_thinking_budget_is_sent_as_is_and_rejected(
+    allow_model_requests: None,
+    anthropic_model: ANTHROPIC_MODEL_FIXTURE,
+    request_capture: RequestCapture,
+    model_settings: AnthropicModelSettings,
+    thinking: dict[str, object],
+) -> None:
+    """A `max_tokens` with no room for the minimum budget, or a budget the user set, is left for Anthropic to reject."""
+    agent = Agent(anthropic_model('claude-haiku-4-5', capture=True))
+    with pytest.raises(ModelHTTPError, match=r'must be greater than `thinking\.budget_tokens`'):
+        await agent.run('What is 17 * 23?', model_settings=model_settings)
+
+    assert request_capture.body('/v1/messages')['thinking'] == thinking
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'client_type', 'fits'),
+    [
+        pytest.param('claude-haiku-4-5', 'AsyncAnthropic', True, id='claude-api'),
+        pytest.param('claude-haiku-4-5', 'AsyncAnthropicFoundry', False, id='foundry'),
+        pytest.param('not-claude', 'AsyncAnthropic', False, id='other-model'),
+    ],
+)
+def test_thinking_budget_is_fitted_only_where_the_rejection_is_verified(
+    model_name: str, client_type: str, fits: bool
+) -> None:
+    """Other clients and models keep the budget unified `thinking` maps to, as the rejection is unverified there.
+
+    This reads the profile, since there are no Foundry credentials to record with.
+    """
+    client_class = AsyncAnthropicFoundry if client_type == 'AsyncAnthropicFoundry' else AsyncAnthropic
+    client = client_class(api_key='test', base_url='https://example.com')
+    model = AnthropicModel(model_name, provider=AnthropicProvider(anthropic_client=client))
+
+    assert model.profile.get('anthropic_fits_thinking_budget_to_max_tokens') is fits
+
+
+def test_thinking_budget_fitting_provider_profile_wins() -> None:
+    """A provider that sets the flag wins over the client-class default.
+
+    This reads the profile, as the request an unfitted budget produces is recorded below.
+    """
+
+    class UnfittedProvider(AnthropicProvider):
+        @staticmethod
+        def model_profile(model_name: str) -> ModelProfile | None:
+            return AnthropicModelProfile(anthropic_fits_thinking_budget_to_max_tokens=False)
+
+    client = AsyncAnthropic(api_key='test', base_url='https://example.com')
+    model = AnthropicModel('claude-haiku-4-5', provider=UnfittedProvider(anthropic_client=client))
+
+    assert model.profile.get('anthropic_fits_thinking_budget_to_max_tokens') is False
+
+
+async def test_thinking_budget_is_sent_as_is_when_not_fitted(
+    allow_model_requests: None, anthropic_model: ANTHROPIC_MODEL_FIXTURE, request_capture: RequestCapture
+) -> None:
+    """A model the rejection isn't verified on sends the budget unified `thinking` maps to."""
+    agent = Agent(anthropic_model('not-claude', capture=True))
+    with pytest.raises(ModelHTTPError):
+        await agent.run('What is 17 * 23?', model_settings={'thinking': 'high', 'max_tokens': 16000})
+
+    assert request_capture.body('/v1/messages')['thinking'] == {
+        'type': 'enabled',
+        'budget_tokens': 16384,
+        'display': 'summarized',
+    }
+
+
+async def test_adaptive_thinking_has_no_budget_to_fit(
+    allow_model_requests: None, anthropic_model: ANTHROPIC_MODEL_FIXTURE, request_capture: RequestCapture
+) -> None:
+    """Adaptive thinking has no `budget_tokens`, so an explicit `max_tokens` changes nothing about it."""
+    agent = Agent(anthropic_model('claude-sonnet-5-5', capture=True))
+    result = await agent.run(
+        'What is 17 * 23? Answer with just the number.', model_settings={'thinking': 'high', 'max_tokens': 16000}
+    )
+
+    assert '391' in result.output
+    body = request_capture.body('/v1/messages')
+    assert (body['thinking'], body['max_tokens']) == ({'type': 'adaptive', 'display': 'summarized'}, 16000)

@@ -66,8 +66,15 @@ requires_pax = pytest.mark.skipif(
     reason='running the launcher requires pydantic-ai-pax',
 )
 
-# The first `node` start on a runner is slow; `started_node` pays it outside every test's budget.
-pytestmark = pytest.mark.usefixtures('started_node')
+# The first `node` start on a runner is slow, and so is the first import of what the generated agent imports;
+# these fixtures pay both outside every test's budget.
+pytestmark = pytest.mark.usefixtures('started_node', 'imported_coder')
+
+
+@pytest.fixture(scope='module')
+def imported_coder() -> None:
+    """Import `Coder` once per worker, so no test is charged for being the first to import the generated agent."""
+    importlib.import_module('pydantic_ai_harness.coder')
 
 
 # Stands in for gh-aw's own helper module, which the harness script requires next to

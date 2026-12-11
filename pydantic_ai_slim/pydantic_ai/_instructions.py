@@ -742,6 +742,50 @@ def _loaded_instruction_changes(
     return changes, restored
 
 
+def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: list[ModelMessage]) -> list[ModelMessage]:
+    """State again in `compacted` the loaded capabilities' instructions a compaction of `original` dropped.
+
+    A load the compaction recorded again, or kept without the statement after it, is stated with the text the
+    model last received in `original`, on the request holding the load in `compacted`, as the request after a load
+    states it. The request then carries the instructions along with the tools, and the next one finds nothing to
+    state. A request is replaced with a copy, so a message the compaction kept isn't changed.
+
+    Only text an instruction change in `original` stated is restated: those are the framework's own records, which
+    `sanitize_messages` strips from a client's history. A legacy load result's `instructions` is tool data a client
+    can forge, so a load it alone states is left to the next request, which resolves the capability's instructions.
+    A load whose instructions an instruction change in `compacted` states, a withdrawal included, is left as the
+    compaction left it. Only those decide it: a legacy load result's `instructions` in `compacted` is ignored here.
+    """
+    before = LoadedInstructionValues.of(original)
+    trusted = set(before.stated_in_history)
+    after = LoadedInstructionValues()
+    holders: dict[str, int] = {}
+    for index, part in loaded_window_parts(compacted):
+        if after.tracks(part):
+            after.apply(part)
+        else:
+            holders.update(dict.fromkeys(after.observe(part), index))
+    stated = set(after.stated_in_history)
+    statements: dict[int, list[InstructionDeltaPart]] = {}
+    for capability_id in after.values:
+        if (
+            capability_id not in stated
+            and capability_id in trusted
+            and (text := before.values[capability_id]) is not None
+        ):
+            statements.setdefault(holders[capability_id], []).append(
+                _instruction_change(
+                    loaded_instruction_id(capability_id), None, text, authority=before.authority_of(capability_id)
+                )
+            )
+    if not statements:
+        return compacted
+    messages = list(compacted)
+    for index, restated in statements.items():
+        _restore_statements(messages, [], index, restated)
+    return messages
+
+
 def _holds_unstated_loads(message: ModelMessage) -> bool:
     """Whether `message` holds loads from a client's history, as `sanitize_messages` marked it."""
     namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
@@ -804,6 +848,26 @@ class LoweredInstructions:
         if change.content is not None:
             self.values[change.id] = (change.content, change.authority)
         return restated
+
+
+def restated_lowered_instructions(
+    original: Sequence[ModelMessage], compacted: Sequence[ModelMessage]
+) -> list[InstructionDeltaPart]:
+    """Statements of the blocks below `'operator'` authority a compaction of `original` dropped, for `compacted`.
+
+    Each with the text and authority the model last received in `original`, so the compacted request carries
+    them, and `update_lowered_instruction_history` then finds nothing to state. A block a load owns is left to
+    `restate_loaded_instructions`. Every statement comes from an instruction change, the framework's own record,
+    which `sanitize_messages` strips from a client's history. A block `compacted` states, a withdrawal included, is
+    left as the compaction left it.
+    """
+    loaded = {*LoadedInstructionValues.of(original).values, *LoadedInstructionValues.of(compacted).values}
+    kept = {part.id for _, part in loaded_window_parts(compacted) if is_lowered_statement(part)}
+    return [
+        InstructionDeltaPart(id=instruction_id, content=content, authority=authority)
+        for instruction_id, (content, authority) in LoweredInstructions.of(original).values.items()
+        if instruction_id not in kept and _loaded_block_capability_id(instruction_id) not in loaded
+    ]
 
 
 def lowered_block_id(capability: AbstractCapability[Any]) -> str:

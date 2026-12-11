@@ -24,6 +24,7 @@ from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import SignInCancelled
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
@@ -63,18 +64,23 @@ def _answered(messages: list[ModelMessage]) -> str | None:
     return str(returned[0].content) if returned else None
 
 
-@pytest.mark.parametrize('trusted', [True, False])
+@pytest.mark.parametrize(('trusted', 'opened_name'), [(True, 'opened'), (False, 'opened'), (False, 'launch')])
 async def test_a_session_works_in_the_folder_the_client_opens(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], trusted: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    trusted: bool,
+    opened_name: str,
 ) -> None:
     """Commands run in the session's folder after the client approves them, with the trust you gave it.
 
-    The launch directory, where the client started `pax acp`, is neither the command's directory nor where
-    the instructions come from. A folder you never trusted keeps its `AGENTS.md` out of the instructions,
-    and stderr, never stdout, says so, as it names the MCP servers the client offered, which are not connected.
+    The launch directory, where the client started `pax acp`, is the command's directory only when the client opens
+    it, and gives no instructions of its own. A folder you never trusted, even the launch directory itself, keeps its
+    `AGENTS.md` out of the instructions, and stderr, never stdout, says so, as it names the MCP servers the client
+    offered, which are not connected.
     """
-    launch, opened = tmp_path / 'launch', tmp_path / 'opened'
-    for folder in (launch, opened):
+    launch, opened = tmp_path / 'launch', tmp_path / opened_name
+    for folder in {launch, opened}:
         folder.mkdir()
         (folder / 'AGENTS.md').write_text(f'Rules from {folder.name}.')
     monkeypatch.chdir(launch)
@@ -99,9 +105,9 @@ async def test_a_session_works_in_the_folder_the_client_opens(
             response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('Where are you?')])
 
     assert response.stop_reason == 'end_turn'
-    assert client.asked == ['shell']
+    assert client.asked == ['pwd']
     assert client.text().splitlines()[0] == f'ran in {opened.resolve()}'
-    assert ('Rules from opened.' in instructions[0]) is trusted
+    assert (f'Rules from {opened_name}.' in instructions[0]) is trusted
     assert 'Rules from launch.' not in instructions[0]
     captured = capsys.readouterr()
     assert captured.out == ''
@@ -285,7 +291,12 @@ def test_login_signs_in_and_exits(
     'answer, error',
     [
         pytest.param('', 'Sign-in cancelled.', id='picker-dismissed'),
-        pytest.param('GitHub Copilot sign-in cancelled.', 'GitHub Copilot sign-in cancelled.', id='prompt-cancelled'),
+        pytest.param(
+            SignInCancelled('GitHub Copilot sign-in cancelled.'),
+            'GitHub Copilot sign-in cancelled.',
+            id='prompt-cancelled',
+        ),
+        pytest.param(SignInCancelled('Sign-in stopped. Run /login to try again.'), 'Sign-in stopped.', id='reworded'),
     ],
 )
 def test_a_cancelled_login_exits_1(
@@ -300,6 +311,21 @@ def test_a_cancelled_login_exits_1(
     result = run_cli('acp', '--login')
     assert (result.returncode, result.stdout) == (1, '')
     assert error in result.stderr
+
+
+def test_a_plain_login_message_ending_in_cancelled_exits_0(run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exit status comes from `SignInCancelled`, not message wording."""
+
+    async def login_command(args: list[str], **kwargs: object) -> str:
+        return 'Signed in; previous session cancelled.'
+
+    monkeypatch.setattr(pax_login, 'login_command', login_command)
+    result = run_cli('acp', '--login')
+    assert (result.returncode, result.stdout.strip(), result.stderr) == (
+        0,
+        'Signed in; previous session cancelled.',
+        '',
+    )
 
 
 def test_a_login_pax_cannot_run_exits_1(run_cli: CliRunner) -> None:
@@ -591,17 +617,53 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('inspect')])
 
     starts = {
-        update.tool_call_id: (update.kind, [loc.path for loc in update.locations or ()])
+        update.tool_call_id: (update.title, update.kind, [loc.path for loc in update.locations or ()])
         for update in client.updates
         if isinstance(update, schema.ToolCallStart)
     }
     assert starts == {
-        'c-shell': ('execute', []),
-        'c-grep': ('search', [str(opened / 'src')]),
-        'c-list-path': ('search', [str(opened / 'src')]),
-        'c-list-root': ('search', []),
-        'c-read': ('read', [str(opened / 'src' / 'app.py')]),
+        'c-shell': ('pwd', 'execute', []),
+        'c-grep': ("Search 'hello' in src", 'search', [str(opened / 'src')]),
+        'c-list-path': ('Find *.py in src', 'search', [str(opened / 'src')]),
+        'c-list-root': ('List files', 'search', []),
+        'c-read': ('Read src/app.py', 'read', [str(opened / 'src' / 'app.py')]),
     }
+
+
+async def test_a_session_reads_skills_from_its_own_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A session's skills come from its folder and its repository's root, never the launch folder's repository."""
+    for name in ('launch', 'opened'):
+        repository = tmp_path / name
+        (repository / '.git').mkdir(parents=True)
+        skill = repository / '.agents' / 'skills' / f'{name}-skill'
+        skill.mkdir(parents=True)
+        (skill / 'SKILL.md').write_text(f'---\ndescription: From {name}.\n---\n\nDo it.\n')
+        (repository / 'sub').mkdir()
+    monkeypatch.chdir(tmp_path / 'launch' / 'sub')
+    listed: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            listed.append(answer)
+            yield 'done'
+            return
+        yield {0: DeltaToolCall(name='list_skills', json_args='{}', tool_call_id='c-skills')}
+
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(
+        workspace=tmp_path / 'launch' / 'sub',
+        model=FunctionModel(stream_function=stream),
+        store=store,
+        usage_limits=UsageLimits(),
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path / 'opened' / 'sub'), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('skills?')])
+
+    [answer] = listed
+    assert 'opened-skill' in answer
+    assert 'launch-skill' not in answer
 
 
 async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_path: Path) -> None:
@@ -689,3 +751,11 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
     re_enabled_instructions = await prompt_acp(store)
     assert 'Global ACP rule.' in re_enabled_instructions
     assert 'Untrusted repo rule.' not in re_enabled_instructions
+
+
+async def test_a_client_without_capabilities_gets_no_terminal_auth(tmp_path: Path) -> None:
+    """The SDK passes defaults rather than `None` over the wire, so the adapter is initialized directly."""
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        response = await adapter.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=None)
+    assert not response.auth_methods

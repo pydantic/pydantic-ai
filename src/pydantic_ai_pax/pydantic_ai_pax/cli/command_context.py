@@ -7,16 +7,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic import JsonValue, ValidationError
 
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax.commands import Command, set_completions
 from pydantic_ai_pax.config import (
-    NULLABLE_STRING_SETTINGS,
     SETTING_FIELDS,
     SETTING_KEYS,
-    STRING_SETTINGS,
     Settings,
+    parse_setting_text,
     resolve_settings,
 )
 from pydantic_ai_pax.config.project_settings import ProjectSettings, repository_directories, with_current_approvals
@@ -185,12 +184,7 @@ class CommandContext:
 
         A model whose provider SDK is not installed raises `ValueError` here, not on the next turn.
         """
-        adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
-        value: JsonValue = (
-            raw
-            if key in STRING_SETTINGS or (key in NULLABLE_STRING_SETTINGS and raw != 'null')
-            else adapter.validate_json(raw)
-        )
+        value = parse_setting_text(key, raw)
         # Unset fields stay unset, so a field the user never chose keeps reading as Pax's default.
         updated = self.settings.model_dump(exclude_unset=True)
         updated[SETTING_FIELDS[key]] = value
@@ -206,12 +200,29 @@ class CommandContext:
                 raise ValueError(terminal_text(str(exc), keep='')) from exc
         return value, settings
 
+    def chains(self) -> dict[str, list[str]]:
+        """Saved fallback chains, with the `chains` setting's replacing any of the same name."""
+        from pydantic_ai_pax.models.chains import chains
+
+        return chains(self.store, self.settings)
+
+    def models(self) -> list[str]:
+        """The saved `/model` list, then the `chains` setting's chains it does not hold."""
+        names = self.store.models()
+        return [*names, *(name for chain in self.settings.chains if (name := f'chain:{chain}') not in names)]
+
+    def account_settings(self, model: str) -> dict[str, JsonValue]:
+        """The `accounts` setting's model settings for the one account `model` runs on."""
+        from pydantic_ai_pax.models.accounts import account_settings
+
+        return account_settings(self.settings.accounts, model)
+
     def model_settings(self, model: str) -> ModelSettings | None:
-        """Family defaults plus saved overrides: what Pax applies to a run with `model`."""
+        """Family defaults, account settings, then saved overrides: what Pax applies to a run with `model`."""
         from pydantic_ai_pax.models.model_settings import model_settings_from_json
 
-        form = model_settings_from_json(self.store.model_settings(model), model=self.settings_model(model))
-        return form.to_model_settings()
+        saved = {**self.account_settings(model), **self.store.model_settings(model)}
+        return model_settings_from_json(saved, model=self.settings_model(model)).to_model_settings()
 
     def model_overrides(self, model: str) -> ModelSettings | None:
         """The saved overrides alone, for `agent.run(model_settings=...)`, where they beat every other setting."""
@@ -237,16 +248,22 @@ class CommandContext:
         return resolve
 
     def model_defaults(self, model: str) -> 'FamilyDefaults':
-        """Family defaults for a model name; for `model`, only those its saved overrides leave unset.
+        """Family defaults and account settings for a model name; for `model`, only those its saved overrides leave unset.
 
-        Merged beneath `live_model_overrides(model)`, they make `model_settings(model)`. The saved
-        overrides are read again on each call, so a field saved or reset mid-turn moves between the two.
+        Each model a chain or pool runs gets its own account's settings. Merged beneath
+        `live_model_overrides(model)`, they make `model_settings(model)`. The saved overrides are
+        read again on each call, so a field saved or reset mid-turn moves between the two.
         """
-        from pydantic_ai_pax.models.model_settings import default_model_settings
+        from pydantic_ai.settings import merge_model_settings
+        from pydantic_ai_pax.models.model_settings import default_model_settings, model_settings_from_json
 
         def defaults(name: str) -> ModelSettings | None:
             saved = self.store.model_settings(model)
-            return default_model_settings(model=name, saved=saved if name == model else {}, selected=saved)
+            own = saved if name == model else {}
+            account = self.account_settings(name)
+            family = default_model_settings(model=name, saved={**account, **own}, selected={**account, **saved})
+            below = model_settings_from_json({key: value for key, value in account.items() if key not in own})
+            return merge_model_settings(family, below.to_model_settings())
 
         return defaults
 

@@ -108,7 +108,7 @@ With an output type to describe, the agent's `instructions` are no longer the qu
 
 ### Supported field types
 
-Every field is asked as one of a few kinds of question: a yes or no (`bool`), a pick-one (`Literal`, `Enum` or [`Choices`](#options-known-only-at-run-time), optionally `| None`), a probability (a bounded `float`), a score against a rubric (an `IntEnum` of described levels), or a yes or no per option (a `list` or `dict` of options). A nested model of these is a question per field. [What each field type does](#what-each-field-type-does) has the full table.
+Every field is asked as one of a few kinds of question: a yes or no (`bool`), a pick-one (`Literal`, `Enum` or [`Choices`](#options-known-only-at-run-time), optionally `| None`), a probability (a bounded `float`), a score against a rubric (an `IntEnum` of described levels, or `Choices` of them), or a yes or no per option (a `list` or `dict` of options). A nested model of these is a question per field. [What each field type does](#what-each-field-type-does) has the full table.
 
 A field of any other type is a [`UserError`][pydantic_ai.exceptions.UserError] before a request is sent, and the message names the field and lists what is supported. The ones to expect are a `str`, an unbounded `int` or `float`, a `datetime`, a `dict` of anything but options to yes/no, and a union of models as a field. That is about the fields of a type the model is asked to fill. An output type beside other [routes](#routes-which-thing-to-do), a [union member](#a-union-of-output-types) or a [tool](#tools-pick-then-fill) the model cannot fill is not an error — it is still offered as a route, and picking it [escalates](#escalating-to-a-language-model) the step to the model behind it.
 
@@ -341,7 +341,7 @@ Each field type is asked as one kind of question, and comes back as one kind of 
 | [`Choices(...)`][pydantic_ai.output.Choices] | pick one | the chosen option, or what it stands for | for options [known only at run time](#options-known-only-at-run-time), each with its meaning |
 | any pick-one in a union with `None` | pick one, or "None of these." | the option, or the field's default, or `None` | not for a rubric |
 | `float` with `ge=0` and an inclusive upper bound (`le=`) | the probability of yes | the probability, unrounded, in the field's own units | no confidence entry, since the probability is the answer |
-| an `IntEnum` of `0, 1, 2, …` with a description per level, from `UseEnumMemberDocstrings` | score against a rubric | the nearest level | at most the backend's `max_score_levels`; the unrounded position is in `provider_details['scores']` |
+| an `IntEnum` of `0, 1, 2, …` with a description per level, from `UseEnumMemberDocstrings`, or `Choices` with those keys | score against a rubric | the nearest level | at most the backend's `max_score_levels`; the unrounded position is in `provider_details['scores']` |
 | `list` of a `Literal` or `Enum` of strings | one yes or no per option | the options answered yes | word its question about one option; its confidence is the least sure option's |
 | `dict` from a `Literal` or `Enum` to `bool` | one yes or no per option | every option, with its answer | the same question as the `list` |
 | a nested model of these | its fields, asked as `outer.inner` | the model | each question carries the fields and models it sits in |
@@ -454,6 +454,8 @@ print(result.response.provider_details['probabilities'])
 ```
 
 `Choices()` returns a type, so the same set also works as a field of an output type or as a tool argument, in `Annotated` on the type of the value it gives back: `Annotated[str, Teams]`. An option can also stand for a value other than its own key, or for an action that runs when it is picked, as in [choosing from a set built at run time](#choose-from-a-set-built-at-run-time). [Choices known only at run time](../output.md#choices) covers the helper in full.
+
+The keys can be whole numbers instead of strings, and then the answer is the number: `Choices({200: 'It worked.', 404: 'There is nothing there.', 500: 'The server failed.'})` is a pick-one whose answer is an `int`. Keys running from 0 upwards with every one described, such as `Choices({0: 'It can wait.', 1: 'Handle it today.', 2: 'Money is at risk.'})`, are [scored as a rubric](#what-each-field-type-does) instead, the same as a described `IntEnum`.
 
 ## Routes: which thing to do
 

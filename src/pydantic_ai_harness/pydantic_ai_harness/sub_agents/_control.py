@@ -14,7 +14,6 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, TypeAlias
 from uuid import uuid4
@@ -69,11 +68,6 @@ _TASK_INSTRUCTIONS = (
     'You are working on a task another agent delegated to you. '
     'That agent may send you further messages about it while you work.'
 )
-
-RUN_OWNER: ContextVar[tuple[str, DelegationTasks] | None] = ContextVar(
-    'pydantic_ai_harness.sub_agents.run_owner', default=None
-)
-"""The run ID and owner of the run that opened a `DelegationTasks` of its own, for its task-control `SubAgents`."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -138,12 +132,6 @@ class TaskTelemetry:
         self.decision(
             'task backgrounded', agent_name=event.agent_name, task_id=event.task_id, attributes={'reason': event.reason}
         )
-
-
-def run_owned(owner: DelegationTasks) -> bool:
-    """Whether `owner` was opened by a run for itself, rather than bound by the application."""
-    entry = RUN_OWNER.get()
-    return entry is not None and entry[1] is owner
 
 
 def validate_agent_name(name: str) -> str | None:

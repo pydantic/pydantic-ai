@@ -2,7 +2,7 @@
 
 Capabilities that structure long or multi-part work: `Planning` (a model-owned task list),
 `SubAgents` (one `delegate_task` tool over named child agents), `Peers` (messages between
-independently run sessions), `DynamicWorkflow` (the model scripts sub-agent calls in a sandbox), `Advisor` (consult a second model mid-run), and
+independently run sessions), `DynamicWorkflow` (the model scripts sub-agent calls in a sandbox), `Advisor` (consult a second model mid-run), `AdaptiveReasoning` (thinking effort per model request), and
 `BackgroundTools` (slow tools run while the agent keeps going). All import from
 `pydantic_ai_harness`; only `DynamicWorkflow` needs an extra.
 
@@ -15,6 +15,7 @@ independently run sessions), `DynamicWorkflow` (the model scripts sub-agent call
 | Independently run sessions discover or message each other without controlling each other's runs | `Peers` |
 | Fan-out, chaining, voting, or retry loops over sub-agents, where intermediate results should not enter the parent context | `DynamicWorkflow` |
 | A second opinion from another (often stronger) model, not a task hand-off | `Advisor` |
+| High thinking effort when a turn starts or a tool fails, lower effort on routine steps | `AdaptiveReasoning` |
 | Keep a checklist across a long run, or hand a plan from a planner run to an executor run | `Planning` |
 | Explore and plan read-only until a person approves `exit_plan_mode`, then continue implementing in the same run | `PlanMode` |
 | A slow tool should not block the agent | `BackgroundTools` |
@@ -274,9 +275,13 @@ orchestrator = Agent(
   (`SubAgent(can_ask_questions=False)` removes it; `SubAgent(resumable=False)` makes one one-shot, as
   `DelegationTasks(one_shot=...)` does by name for an owner the application binds).
 - Without a bound `DelegationTasks`, each run opens its own owner: background reports arrive as
-  `<task_output>` data and questions as `<task_question>` data, the top-level run waits for its background tasks before it ends, and
-  tasks still running when it ends are cancelled. Bind a `DelegationTasks` to keep tasks across runs;
-  its observer then gets every task event as `DelegationTaskEvent(event=...)`.
+  `<task_output>` data and questions as `<task_question>` data, and tasks still running when it ends are cancelled.
+  Bind a `DelegationTasks` to keep tasks across runs; its observer then gets every task event as
+  `DelegationTaskEvent(event=...)`.
+- Each task is `kind='delegation'` work in the delegating run's `ctx.in_flight`. Run-owned and task runs wait for
+  it before ending (a `DeferredToolRequests` pause too), and an output tool call made while they run doesn't end
+  the run: it's refused with a free retry until their reports arrive. A top-level run of an app-bound owner only
+  lists it as `'detach'` work. A task waiting for an answer is only listed, so an unanswered question doesn't hold the run.
 - `TaskControl` fields `auto_background_after=None`, `max_running_tasks=None`, `forward_events=False`
   are opt-in.
 - Every step is a `SubAgentMessageEvent` capability event (`TaskAssignedEvent`, `TaskQuestionAskedEvent`,
@@ -291,6 +296,8 @@ orchestrator = Agent(
   wrapper agents (`TemporalAgent`, ...). On Temporal and DBOS, `dynamic_agents` and task control run each
   delegation other than to `self` in a durable unit of its own; a durable task can't ask questions, take messages
   or be resumed, `cancel_task` stops it right away, and its report arrives when the run would otherwise end.
+  On DBOS, `background=True` runs the task in the foreground with a `UserWarning` until #14500 lands, since
+  `ctx.in_flight` is unavailable there.
   `UserError` under durability: task control with `include_self`, `remote_agents` or `forward_events`,
   `auto_background_after` or `max_running_tasks` outside Temporal, other durable engines, and a bound
   `DelegationTasks` owner.
@@ -300,7 +307,8 @@ orchestrator = Agent(
   every delegate must be durable on that engine, and on Temporal registered with the worker (`AgentPlugin`).
   Combined with `include_self`, `inherit_tools`, `models`, `shared_capabilities`, `event_stream_handler`,
   `dynamic_agents`, `task_control`, or `max_calls`, a delegation raises `UserError`.
-  The delegate's usage isn't reliably counted in the parent's usage or bounded by its limits.
+  With `forward_usage=True`, the delegate's usage is added to the parent's when the child workflow returns;
+  inside the child, limits see the usage as of its start.
   Depth isn't carried across, so nested opt-ins reset `max_depth` per child workflow.
 - Under durable execution with `include_self=True`, `delegate_task` runs outside a durable unit on every
   engine: delegations to `self` record the child's requests as the parent's own units, and delegations to
@@ -430,6 +438,14 @@ Gotchas:
 - Agent `name` must be a valid Python identifier; `WorkflowAgent(agent, name=..., description=...)`
   (from `pydantic_ai_harness.dynamic_workflow`) renames without editing the agent.
 - `task` is keyword-only in the script. A structured `output_type` arrives as a `dict`: `r['field']`.
+- `WorkflowAgent(agent, allow_output_schema=True)` lets the script pass `output_schema=` (an object JSON
+  schema with inline nested objects; `$ref`, `$defs`, `pattern` and `uniqueItems` are rejected, as is
+  more than 1,000 values, 64,000 bytes, 32 nesting levels, 16 `anyOf`/`allOf`/`oneOf` options, 64 `enum`
+  entries, or 64 `properties`/`required` entries under `items` in total; after 8 rejected schemas in one
+  `run_workflow` call, further `output_schema` calls fail with `RuntimeError` and return an error result
+  without spending `max_agent_calls`) to replace the child's `output_type` for that call with
+  `StructuredDict(schema, validate=True)`. The `dict` result is validated against it, and a mismatch is
+  retried. A child with output validators fails such a call.
 - Without `sub_agent_usage_limits`, children sharing usage run under the parent `run(usage_limits=...)`;
   with `forward_usage=False` they get pydantic-ai's default `request_limit=50`. For an exact ceiling use
   `max_agent_calls`. With shared usage and concurrent fan-out, limits are best-effort.
@@ -518,6 +534,39 @@ Gotchas:
   deployed). Under Temporal and Prefect use `local=False`: their activity- or task-local usage doesn't merge
   back into the run, so local execution is unsupported there.
 
+## AdaptiveReasoning
+
+Sets the unified `thinking` setting per model request. By default a request that only returns
+successful tool results gets `routine` effort (`'medium'`), and any other request (a user prompt, a
+tool result that isn't successful, output retry feedback) gets `deliberate` effort (`'high'`).
+
+```python
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.settings import ThinkingLevel
+
+from pydantic_ai_harness import AdaptiveReasoning
+
+agent = Agent('test', capabilities=[AdaptiveReasoning(deliberate='high', routine='low')])
+
+
+def by_step(ctx: RunContext[object]) -> ThinkingLevel | None:
+    return 'high' if ctx.run_step <= 2 else 'low'
+
+
+custom = Agent('test', capabilities=[AdaptiveReasoning(select=by_step)])
+```
+
+Gotchas:
+
+- `select` replaces the default policy (`deliberate` and `routine` then don't apply); the last `ModelRequest` in `ctx.messages` is the one the step
+  answers (a resumed paused turn ends in a suspended `ModelResponse`), and returning `None` leaves `thinking` as other layers set it. Keep it deterministic for durable replay.
+- It overrides model-, agent- and earlier-capability `thinking`; a run's `model_settings` and
+  provider-specific settings (`anthropic_thinking`, `openai_reasoning_effort`) override it.
+- Each change is recorded as a `ModelSettingsDeltaPart`. Models with `supports_mid_conversation_effort`
+  send it in place and keep the prompt cache; on others a change can invalidate the cache.
+- Only OpenAI Responses (GPT-6) applies an in-place change within a run. Anthropic and OpenRouter Claude
+  apply it from the next user turn, so routine steps inside a turn keep the turn's opening effort.
+
 ## BackgroundTools
 
 Selected tools start, return a "running in background (task id)" message immediately, and deliver the
@@ -565,8 +614,9 @@ Gotchas:
 
 - `run_stream()`/`run_stream_sync()` wait for background tools but do not deliver results; use
   `run()`, `run_sync()`, `run_stream_events()`, or fully consume `agent.iter()`.
-- The run waits for pending tools; a pause or early stop cancels them. Async tools must honour
-  cancellation; sync tools cannot be interrupted.
+- The run waits for pending tools, also while it refuses an output tool call made as they run (a free retry), so a
+  background tool that waits for the run itself to end deadlocks it. A pause or early stop cancels them. Async tools must
+  honour cancellation; sync tools cannot be interrupted.
 - Delivered results skip tool-result/tool-error hooks; an unexpected tool failure shows the model only the error type.
 - Sequential tools and realtime sessions run normally. A tool's `ctx.enqueue()` inside its durable
   activity, step or task is queued when the tool finishes (on replay too), not while it runs.
@@ -575,6 +625,8 @@ Gotchas:
   gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.
   With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
   no warning.
+- DBOS runs refuse `ctx.in_flight` until https://github.com/pydantic/pydantic-ai/issues/14500, so background tools
+  run in the foreground there with the same warning and no instructions.
 - Inside an Absurd or pgtask task with `parallel_execution_mode='parallel_ordered_events'`, a run raises `UserError`
   as soon as it prepares a tool that would run in the background (usually before the first model request, later if
   the tool appears mid-run): suspending ends the run, which would cancel background tasks and lose their results.
@@ -592,12 +644,11 @@ from pydantic_ai_harness import Timers
 agent = Agent('test', capabilities=[Timers()])
 ```
 
-- Standalone (`registry=None`): timers live in the run's task group and `after_node_run` keeps the run
-  alive while timers are pending, delivering `TimerFiredPart` (`<scheduled_wakeup>`) via
-  `ctx.enqueue()`.
+- Standalone (`registry=None`): timers run as the run's `ctx.in_flight` work, which the run waits for,
+  delivering `TimerFiredPart` (`<scheduled_wakeup>`) via `ctx.enqueue()`; a pause cancels them.
 - Multi-turn hosts: pass an opened `TimerRegistry(on_wakeup=...)` with `conversation_id=...`;
-  `keep_run_alive` defaults to `False` so turns end normally and the host wakes idle sessions with
-  `agent.run(None, ...)`.
+  its timers are the run's `ctx.in_flight` work, detached by default so turns end normally and the host
+  wakes idle sessions with `agent.run(None, ...)`, or drained with `keep_run_alive=True`.
 - Does not support durable execution (`UserError` at `Agent(...)` construction).
 
 ## See also
@@ -607,6 +658,7 @@ agent = Agent('test', capabilities=[Timers()])
 - https://pydantic.dev/docs/ai/harness/peers/
 - https://pydantic.dev/docs/ai/harness/dynamic-workflow/
 - https://pydantic.dev/docs/ai/harness/advisor/
+- https://pydantic.dev/docs/ai/harness/adaptive-reasoning/
 - https://pydantic.dev/docs/ai/harness/background-tools/
 - https://pydantic.dev/docs/ai/harness/timers/
 - https://pydantic.dev/docs/ai/guides/multi-agent-applications/

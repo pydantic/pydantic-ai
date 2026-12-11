@@ -21,6 +21,7 @@ from pydantic_ai_pax.mcp.settings import OAUTH_TIMEOUT, Server, ServerName, Serv
 from pydantic_ai_pax.mcp.store import MCPStore
 from pydantic_ai_pax.mcp.tokens import TokenStore
 from pydantic_ai_pax.plugins.menus import Dialogs, Option
+from pydantic_ai_pax.runtime.processes import program_executable
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.text_editor import editor_command, run_editor
@@ -345,8 +346,9 @@ def _json_problem(text: str) -> str | None:
 def edit_in_editor(initial: str) -> str | None:
     """Open `$VISUAL` or `$EDITOR` (default `vi`) on the JSON; `None` when it could not run."""
     try:
-        return run_editor(editor_command(default='vi'), initial, prefix='mcp_server_', suffix='.json')
-    except (OSError, ValueError):  # ValueError: an unparsable $EDITOR; the text dialog takes over.
+        program, *args = editor_command(default='vi')
+        return run_editor([program_executable(program), *args], initial, prefix='mcp_server_', suffix='.json')
+    except (OSError, ValueError):  # ValueError: an unparsable or blank $EDITOR; the text dialog takes over.
         return None
 
 

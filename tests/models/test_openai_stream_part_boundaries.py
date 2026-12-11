@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, Citation, MarkerCitationAnchor, WebCitationSource
 from pydantic_ai.messages import (
     ModelRequest,
     ModelResponsePart,
@@ -36,7 +36,7 @@ with try_import() as imports_successful:
     from openai.types.chat import ChatCompletionChunk
     from openai.types.chat.chat_completion_chunk import ChoiceDelta
 
-    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
     from pydantic_ai.ui.vercel_ai.request_types import SubmitMessage, TextUIPart, UIMessage
@@ -163,6 +163,106 @@ async def test_closing_think_tag_after_tool_is_not_leaked_as_text(allow_model_re
         ToolCallPart(tool_name='lookup', args='{"value":1}', tool_call_id=IsStr()),
         TextPart(' Continued.'),
     ]
+
+
+@pytest.mark.parametrize(
+    'chunks, expected_parts',
+    [
+        pytest.param(
+            ['<th', 'ink>Check', 'ing</th', 'ink>Done'],
+            [ThinkingPart(content='Checking', id='content', provider_name='openai'), TextPart('Done')],
+            id='split-tags',
+        ),
+        pytest.param([' <thi'], [TextPart(' <thi')], id='held-back-at-the-end-of-the-stream'),
+        pytest.param(['<thi'], [TextPart('<thi')], id='held-back-from-the-start-at-the-end-of-the-stream'),
+    ],
+)
+async def test_thinking_tags_split_across_chunks(
+    allow_model_requests: None, chunks: list[str], expected_parts: list[ModelResponsePart]
+):
+    model = OpenAIChatModel(
+        'test',
+        provider=OpenAIProvider(
+            openai_client=MockOpenAI.create_mock_stream(
+                [*(text_chunk(text) for text in chunks[:-1]), text_chunk(chunks[-1], finish_reason='stop')]
+            )
+        ),
+        profile=OpenAIModelProfile(thinking_tags=('<think>', '</think>')),
+    )
+    async with model.request_stream(
+        [ModelRequest(parts=[UserPromptPart('Hi.')])], None, ModelRequestParameters()
+    ) as response:
+        async for _ in response:
+            pass
+
+    assert response.get().parts == expected_parts
+
+
+async def test_annotations_see_text_held_back_at_the_end_of_the_stream(allow_model_requests: None):
+    annotation = {
+        'type': 'url_citation',
+        'url_citation': {'url': 'https://example.com', 'title': 'Example', 'start_index': 0, 'end_index': 4},
+    }
+    model = OpenAIChatModel(
+        'test',
+        provider=OpenAIProvider(
+            openai_client=MockOpenAI.create_mock_stream(
+                [
+                    chunk(
+                        [ChoiceDelta.model_construct(content='<thi', role='assistant', annotations=[annotation])],
+                        finish_reason='stop',
+                    )
+                ]
+            )
+        ),
+        profile=OpenAIModelProfile(thinking_tags=('<think>', '</think>')),
+    )
+    async with model.request_stream(
+        [ModelRequest(parts=[UserPromptPart('Hi.')])],
+        OpenAIChatModelSettings(openai_include_raw_annotations=True),
+        ModelRequestParameters(),
+    ) as response:
+        async for _ in response:
+            pass
+
+    assert response.get().parts == snapshot(
+        [
+            TextPart(
+                content='<thi',
+                provider_name='openai',
+                provider_details={
+                    'annotations': [
+                        {
+                            'type': 'url_citation',
+                            'url_citation': {
+                                'end_index': 4,
+                                'start_index': 0,
+                                'title': 'Example',
+                                'url': 'https://example.com',
+                            },
+                        }
+                    ],
+                    'citations': [
+                        {
+                            'type': 'url_citation',
+                            'url_citation': {
+                                'end_index': 4,
+                                'start_index': 0,
+                                'title': 'Example',
+                                'url': 'https://example.com',
+                            },
+                        }
+                    ],
+                },
+                citations=[
+                    Citation(
+                        sources=[WebCitationSource(url='https://example.com', title='Example')],
+                        anchor=MarkerCitationAnchor(start=0, end=4),
+                    )
+                ],
+            )
+        ]
+    )
 
 
 @pytest.mark.skipif(not ag_ui_imports_successful(), reason='ag-ui-protocol not installed')
@@ -310,6 +410,42 @@ RESUMED_CONTENT_CASES = [
         ),
     ),
     ResumedContentCase(
+        id='reasoning-held-text-reasoning',
+        stream=lambda: [
+            _reasoning_chunk('A'),
+            text_chunk('<'),
+            _reasoning_chunk('B'),
+            text_chunk('done'),
+            chunk([ChoiceDelta()], finish_reason='stop'),
+        ],
+        expected_parts=snapshot(
+            [
+                ThinkingPart(content='A', id='reasoning_content', provider_name='openai'),
+                TextPart(content='<'),
+                ThinkingPart(content='B', id='reasoning_content', provider_name='openai'),
+                TextPart(content='done'),
+            ]
+        ),
+    ),
+    ResumedContentCase(
+        id='reasoning-held-text-tool',
+        stream=lambda: [
+            _reasoning_chunk('A'),
+            text_chunk('<'),
+            struc_chunk('lookup', '{}'),
+            _reasoning_chunk('B'),
+            chunk([ChoiceDelta()], finish_reason='tool_calls'),
+        ],
+        expected_parts=snapshot(
+            [
+                ThinkingPart(content='A', id='reasoning_content', provider_name='openai'),
+                TextPart(content='<'),
+                ToolCallPart(tool_name='lookup', args='{}', tool_call_id=IsStr()),
+                ThinkingPart(content='B', id='reasoning_content', provider_name='openai'),
+            ]
+        ),
+    ),
+    ResumedContentCase(
         id='text-reasoning-text',
         stream=lambda: [
             text_chunk('Answer.'),
@@ -359,6 +495,48 @@ RESUMED_CONTENT_CASES = [
                 TextPart(content='Answer.'),
                 ThinkingPart(content='Again.', id='reasoning_content', provider_name='openai'),
                 TextPart(content='\n\nMore.'),
+            ]
+        ),
+        profile=OpenAIModelProfile(ignore_streamed_leading_whitespace=True),
+    ),
+    ResumedContentCase(
+        id='whitespace-held-after-reasoning-is-prepended-to-held-text-released-by-a-tool-call',
+        stream=lambda: [
+            _reasoning_chunk('Think.'),
+            text_chunk('Answer.'),
+            _reasoning_chunk('Again.'),
+            text_chunk('\n\n'),
+            text_chunk('<'),
+            struc_chunk('lookup', '{}'),
+            chunk([ChoiceDelta()], finish_reason='tool_calls'),
+        ],
+        expected_parts=snapshot(
+            [
+                ThinkingPart(content='Think.', id='reasoning_content', provider_name='openai'),
+                TextPart(content='Answer.'),
+                ThinkingPart(content='Again.', id='reasoning_content', provider_name='openai'),
+                TextPart(content='\n\n<'),
+                ToolCallPart(tool_name='lookup', args='{}', tool_call_id=IsStr()),
+            ]
+        ),
+        profile=OpenAIModelProfile(ignore_streamed_leading_whitespace=True),
+    ),
+    ResumedContentCase(
+        id='whitespace-held-after-reasoning-is-prepended-to-held-text-flushed-at-the-end-of-the-stream',
+        stream=lambda: [
+            _reasoning_chunk('Think.'),
+            text_chunk('Answer.'),
+            _reasoning_chunk('Again.'),
+            text_chunk('\n\n'),
+            text_chunk('<'),
+            chunk([ChoiceDelta()], finish_reason='stop'),
+        ],
+        expected_parts=snapshot(
+            [
+                ThinkingPart(content='Think.', id='reasoning_content', provider_name='openai'),
+                TextPart(content='Answer.'),
+                ThinkingPart(content='Again.', id='reasoning_content', provider_name='openai'),
+                TextPart(content='\n\n<'),
             ]
         ),
         profile=OpenAIModelProfile(ignore_streamed_leading_whitespace=True),
@@ -493,6 +671,21 @@ RESUMED_CONTENT_CASES = [
             ]
         ),
         profile=OpenAIModelProfile(ignore_streamed_leading_whitespace=True),
+    ),
+    ResumedContentCase(
+        id='held-tag-prefix-is-released-into-the-text-before-a-tool-call',
+        stream=lambda: [
+            text_chunk(' <thi'),
+            struc_chunk('lookup', '{}'),
+            chunk([ChoiceDelta()], finish_reason='tool_calls'),
+        ],
+        expected_parts=snapshot(
+            [
+                TextPart(content=' <thi'),
+                ToolCallPart(tool_name='lookup', args='{}', tool_call_id=IsStr()),
+            ]
+        ),
+        profile=OpenAIModelProfile(),
     ),
     ResumedContentCase(
         id='leading-whitespace-before-tool-is-dropped',

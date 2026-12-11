@@ -48,6 +48,7 @@ VALUE_OPTIONS = {'-k', '-m', '-n', '-p'}
 class _Step(BaseModel):
     id: str = ''
     run: str = ''
+    inputs: dict[str, object] = Field(default_factory=dict[str, object], alias='with')
 
 
 class _Job(BaseModel):
@@ -223,6 +224,13 @@ def test_detect_line_covers_what_the_suite_imports(job: str, output: str, target
         if not any(path == entry or path.startswith(f'{entry.rstrip("/")}/') for entry in lines[output])
     }
     assert not missing, f'add these paths to `detect {output}` in `ci.yml`, path: importer: {missing}'
+
+
+def test_detect_needs_no_file_contents() -> None:
+    """The checkout omits file contents, so `detect` compares tree entries with `diff-tree`."""
+    checkout, detect = _jobs()[CHANGES_JOB].steps
+    assert checkout.inputs.get('filter') == 'blob:none'
+    assert 'git diff-tree -r --quiet' in detect.run
 
 
 def test_exempt_paths_exist() -> None:

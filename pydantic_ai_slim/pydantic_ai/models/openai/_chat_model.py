@@ -1518,7 +1518,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
     def _is_inlined_as_text(item: BinaryContent) -> bool:
         """Whether `item` is inlined as a text block.
 
-        An `image/*+yaml` type is an image, and a `+yaml` type the OS mime table knows an extension for is a
+        An `image/*+yaml` type is an image, and a `+yaml` type Pydantic AI's media type table has an extension for is a
         document: both keep their own part.
         """
         return _is_text_like_media_type(item.media_type) or (

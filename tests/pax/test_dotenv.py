@@ -10,6 +10,7 @@ import pytest
 import pydantic_ai_pax.cli.cli
 from pydantic_ai_pax.__main__ import main
 from pydantic_ai_pax.ui.rendering.splash import Splash
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 @pytest.fixture(autouse=True)
@@ -129,7 +130,7 @@ main()
         capture_output=True,
         text=True,
         check=False,
-        timeout=15,
+        timeout=READINESS_WAIT_TIMEOUT,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'loaded before import'

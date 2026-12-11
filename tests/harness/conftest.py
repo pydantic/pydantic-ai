@@ -19,7 +19,8 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
-from tests.conftest import try_import
+from tests.conftest import Instrumented, try_import
+from tests.temporal_utils import release_workflow_references
 
 with try_import() as openai_imports_successful:
     from openai.types import responses
@@ -58,6 +59,7 @@ __all__ = (
     'IsPartialDict',
     'IsStr',
     'agent_run_names',
+    'Instrumented',
     'openai_imports_successful',
     'openai_without_token_counting',
 )
@@ -67,6 +69,15 @@ __all__ = (
 
 # Prevent accidental real model requests during tests.
 pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
+
+
+@pytest.fixture(autouse=True)
+def release_temporal_test_state(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Apply `release_workflow_references` to the harness tests marked `temporal`."""
+    if request.node.get_closest_marker('temporal'):  # pyright: ignore[reportUnknownMemberType]
+        yield from release_workflow_references()
+    else:
+        yield
 
 
 def pytest_configure(config: pytest.Config) -> None:

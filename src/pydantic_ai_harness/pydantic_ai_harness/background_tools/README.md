@@ -160,18 +160,24 @@ When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
   application text. Text imitating `<tool_result>` or an application frame such as `<system>` is
   left in place with the same authorship note, so it cannot close the frame or spoof the
   application.
-  `ToolReturn.metadata` is discarded.
+  `ToolReturn.metadata` is kept in the follow-up part's `metadata`, which isn't sent to the model.
 - **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, and `CallDeferred` (from
   the tool or a `before_tool_execute` or `after_tool_execute` hook), plus a `ValidationError` from
   those hooks, are delivered as failed follow-ups. `ModelRetry` and `ValidationError` count toward
   `retries` on delivery, and a result resets the count (the started message does neither, so
-  `ctx.retry` and `ctx.last_attempt` match sequential tools). Other tool exceptions and
-  `CancelledError` end the run with the original exception, as for a sequential tool; exhausted
-  retries end it with `UnexpectedModelBehavior`. Either way, the run ends at its next step after
+  `ctx.retry` and `ctx.last_attempt` match sequential tools). Other tool exceptions end the run with the original
+  exception, as for a sequential tool; raising `CancelledError` ends it as `RunCancelled`, like
+  `ctx.cancel()`; exhausted retries end it with `UnexpectedModelBehavior`. Either way, the run ends at its next step after
   any in-flight model request finishes. A tool can call `ctx.cancel()` to stop the run and its
   other background tasks.
 
-A run waits for its background tools to finish, also when it pauses for deferred tools. A pending call
+Each background call is tracked as work of kind `background_tool` in the run's [in-flight registry](https://pydantic.dev/docs/ai/capabilities/custom/#in-flight-work),
+so the run emits an `InFlightWorkEvent` when it starts and settles, and a UI can show that the agent is
+still working.
+
+A run waits for its background tools to finish, also when it pauses for deferred tools. An output tool call
+made while one runs doesn't end the run: it's [refused](https://pydantic.dev/docs/ai/core-concepts/output/#output-while-work-is-pending) with a free retry, and the run
+keeps waiting, so a background tool that waits for the run itself to end deadlocks it. A pending call
 counts toward `tool_calls_limit`. At a deferred-tool pause, the results are added to the message history
 after the paused step, in the order the calls were made, so a resumed run sees them, even after a restart.
 A failed tool still ends the run.
@@ -244,10 +250,14 @@ and lose its result. So inside an Absurd or pgtask task with
 tools and one would run in the background: usually before its first model request, or later if a
 background tool only becomes available mid-run, for example through `defer_loading` or a dynamic toolset.
 
-With DBOS, put durable work in an explicit DBOS step and call that step from the background tool.
-DBOS runs tools sequentially when a workspace is attached and no toolset runs in a child workflow, so
-background tools run in the foreground there too. With child-workflow toolsets, DBOS instead marks every
-other tool `sequential`, so those background tools run in the foreground without the warning.
+With DBOS, `ctx.in_flight` is unavailable until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500), so
+background tools run in the foreground there, with one `UserWarning` per run and no background instructions for the
+model. Put durable work in an explicit DBOS step and call that step from the tool. A DBOS workflow that started on
+`pydantic-ai-harness` 0.80 or earlier, which ran such tools in the background, records its steps in a different
+order, so let it finish on workers still running 0.80 or earlier, for example by deploying the newer version under a
+new DBOS `application_version`. Recovered on the newer version, it could match its recorded steps to the wrong calls. DBOS also runs tools
+sequentially when a workspace is attached and no toolset runs in a child workflow, and with child-workflow
+toolsets it marks every other tool `sequential`, which runs those tools in the foreground without the warning.
 
 A background tool's `ctx.enqueue()` inside its durable activity, step or task is carried in that unit's
 recorded result and queued when the tool finishes, on replay too, not while it runs. Other durable units,

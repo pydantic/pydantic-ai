@@ -16,12 +16,13 @@ import pytest
 from pydantic import JsonValue, TypeAdapter
 from rich.console import Console
 
-from pydantic_ai import Agent, ToolDefinition
+from pydantic_ai import Agent, Tool, ToolDefinition
 from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.compaction import ReportContextUsage
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins import herdr, herdr_client
@@ -37,9 +38,11 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     load_plugin,
 )
+from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests.conftest import no_leaked_tasks
+from tests.pax.function_models import run_command_model, streamed
 
 
 class RecordingClient:
@@ -358,7 +361,8 @@ class Server:
     path: str
     requests: list[dict[str, JsonValue]] = field(default_factory=list[dict[str, JsonValue]])
     condition: threading.Condition = field(default_factory=threading.Condition)
-    label: str = 'original'
+    number: JsonValue = 1
+    label: str = '1'
     panes: int = 1
     error: bool = False
     empty_reply: bool = False
@@ -397,14 +401,13 @@ def server() -> Iterator[Server]:
                     params = request['params']
                     assert isinstance(params, dict)
                     if request['method'] == 'tab.get':
-                        response: dict[str, JsonValue] = {
-                            'result': {
-                                'tab': {
-                                    'pane_count': state.panes,
-                                    'label': None if state.missing_label else state.label,
-                                }
-                            }
+                        tab: dict[str, JsonValue] = {
+                            'pane_count': state.panes,
+                            'label': None if state.missing_label else state.label,
                         }
+                        if state.number is not None:
+                            tab['number'] = state.number
+                        response: dict[str, JsonValue] = {'result': {'tab': tab}}
                     else:
                         if request['method'] == 'tab.rename' and not state.error:
                             label = params['label']
@@ -531,11 +534,117 @@ def test_tab_ownership_and_restore(server: Server, manual: bool) -> None:
         if manual:
             server.label = 'User title'
         client.submit('title', 'tab.rename', {'label': 'Next conversation'})
-        server.wait('tab.get', 2)
+        if manual:
+            server.wait('tab.get', 2)
+        else:
+            server.wait('tab.rename', 2)
+            assert server.label == 'Next conversation'
     finally:
         client.close()
-    assert server.label == ('User title' if manual else 'original')
+    assert server.label == ('User title' if manual else '1')
     assert server.requests[-1]['method'] == 'pane.release_agent'
+
+
+def test_pre_named_tab_untouched(server: Server) -> None:
+    """A tab that already has a custom name before Pax starts is never renamed or restored."""
+    server.number = 2
+    server.label = 'my-feature'
+    client = HerdrClient(socket_path=server.path, pane_id='w1:p1', tab_id='w1:t1')
+    try:
+        client.submit('title', 'tab.rename', {'label': 'First conversation'})
+        server.wait('tab.get')
+        client.submit('title', 'tab.rename', {'label': 'Second conversation'})
+        server.wait('tab.get', 2)
+        client.submit('title', 'tab.rename', {'label': None})
+        # A state request is a barrier behind any in-flight tab rename.
+        client.submit('state', 'pane.report_agent', {'state': 'idle'})
+        server.wait('pane.report_agent')
+    finally:
+        client.close()
+    assert server.label == 'my-feature'
+    assert not any(request['method'] == 'tab.rename' for request in server.requests)
+    assert sum(request['method'] == 'tab.get' for request in server.requests) == 2
+    assert server.requests[-1]['method'] == 'pane.release_agent'
+
+
+@pytest.mark.parametrize(
+    ('number', 'label'),
+    [
+        (None, '1'),
+        ('1', '1'),
+        (True, 'True'),
+        (False, 'False'),
+    ],
+)
+def test_invalid_tab_number_untouched(server: Server, number: JsonValue, label: str) -> None:
+    """Missing, non-int, or boolean tab numbers never authorize an initial rename."""
+    server.number = number
+    server.label = label
+    client = HerdrClient(socket_path=server.path, pane_id='w1:p1', tab_id='w1:t1')
+    try:
+        client.submit('title', 'tab.rename', {'label': 'Conversation'})
+        server.wait('tab.get')
+        client.submit('state', 'pane.report_agent', {'state': 'idle'})
+        server.wait('pane.report_agent')
+    finally:
+        client.close()
+    assert server.label == label
+    assert not any(request['method'] == 'tab.rename' for request in server.requests)
+
+
+def test_close_and_clear_without_ownership_skips_restore(server: Server) -> None:
+    """Clear and close skip tab lookups and renames when Pax never owned the tab."""
+    client = HerdrClient(socket_path=server.path, pane_id='w1:p1', tab_id='w1:t1')
+    try:
+        client.submit('title', 'tab.rename', {'label': None})
+        client.submit('state', 'pane.report_agent', {'state': 'idle'})
+        server.wait('pane.report_agent')
+    finally:
+        client.close()
+    assert server.label == '1'
+    assert [request['method'] for request in server.requests] == ['pane.report_agent', 'pane.release_agent']
+
+
+async def test_pre_named_tab_keeps_metadata_title(
+    server: Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pre-named tab keeps its label while pane metadata still tracks conversation titles."""
+    server.number = 3
+    server.label = 'custom-tab'
+    monkeypatch.setenv('HERDR_ENV', '1')
+    monkeypatch.setenv('HERDR_SOCKET_PATH', server.path)
+    monkeypatch.setenv('HERDR_PANE_ID', 'w1:p1')
+    monkeypatch.setenv('HERDR_TAB_ID', 'w1:t1')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    session = Session(Agent(TestModel()), deps=None, conversations=store)
+    host = PluginHost(
+        name='herdr',
+        console=Console(file=io.StringIO(), force_terminal=True),
+        settings={},
+        conversation=session,
+        settings_database=tmp_path / 'config.db',
+    )
+    loaded = load_plugin(herdr.HerdrPlugin, host)
+    session.on_change = loaded.dispatch
+    session.plugins = loaded.capabilities
+    try:
+        await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
+        await session.prompt('hello')
+        await anyio.to_thread.run_sync(server.wait, 'tab.get', 1)
+        await session.renamed(conversation_id=session.conversation_id, title='My conversation')
+        await anyio.to_thread.run_sync(server.wait, 'tab.get', 2)
+        metadata = [request['params'] for request in server.requests if request['method'] == 'pane.report_metadata']
+        assert any(isinstance(params, dict) and params.get('title') == 'My conversation' for params in metadata)
+        await session.clear()
+        await anyio.to_thread.run_sync(server.wait, 'pane.report_metadata', len(metadata) + 1)
+    finally:
+        await loaded.dispatch(SessionEnd(reason='exit'))
+    assert server.label == 'custom-tab'
+    assert not any(request['method'] == 'tab.rename' for request in server.requests)
+    last_metadata = [request['params'] for request in server.requests if request['method'] == 'pane.report_metadata'][
+        -1
+    ]
+    assert isinstance(last_metadata, dict) and last_metadata.get('clear_title') is True
 
 
 @pytest.mark.parametrize('shared', [False, True])
@@ -551,7 +660,7 @@ def test_shared_or_rejected_tab_untouched(server: Server, shared: bool) -> None:
         server.wait('pane.report_agent')
     finally:
         client.close()
-    assert server.label == 'original'
+    assert server.label == '1'
 
 
 @pytest.mark.parametrize('missing_label', [False, True])
@@ -559,8 +668,12 @@ def test_empty_reply_and_missing_label(server: Server, missing_label: bool) -> N
     server.empty_reply = not missing_label
     server.missing_label = missing_label
     client = HerdrClient(socket_path=server.path, pane_id='w1:p1', tab_id='w1:t1')
-    client.close()
-    assert server.label == 'original'
+    try:
+        client.submit('title', 'tab.rename', {'label': 'Conversation'})
+        server.wait('tab.get')
+    finally:
+        client.close()
+    assert server.label == '1'
     assert server.requests[-1]['method'] == 'pane.release_agent'
 
 
@@ -604,6 +717,83 @@ async def test_cancelled_question_returns_idle(recorded: RecordingClient) -> Non
         tasks.start_soon(agent.run, 'hello')
         await started.wait()
         assert recorded.reports[-1][1]['state'] == 'blocked'
+        tasks.cancel_scope.cancel()
+    assert recorded.reports[-1] == ('pane.report_agent', {'state': 'idle', 'message': 'ready'})
+    await loaded.dispatch(SessionEnd(reason='exit'))
+    assert recorded.closed
+
+
+@pytest.mark.parametrize('approve_error', [False, True])
+async def test_approval_state_and_cleanup(recorded: RecordingClient, approve_error: bool) -> None:
+    host = make_host()
+    loaded = load_plugin(herdr.HerdrPlugin, host)
+
+    def run_command(command: str) -> str:
+        assert recorded.reports[-1] == ('pane.report_agent', {'state': 'working', 'message': 'running run_command'})
+        return f'ran {command}'
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        assert recorded.reports[-1] == ('pane.report_agent', {'state': 'blocked', 'message': 'awaiting approval'})
+        if approve_error:
+            raise ValueError('approver failed')
+        return PermissionDecision(approved=True)
+
+    tool = Tool(
+        run_command,
+        name='run_command',
+        metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
+    )
+    agent = Agent(
+        streamed(run_command_model),
+        deps_type=type(None),
+        tools=[tool],
+        capabilities=[*session_permissions(lambda: 'auto'), approval_handler(approve), *loaded.capabilities],
+    )
+    with no_leaked_tasks():
+        await loaded.dispatch(SessionStart(agent=agent))
+        try:
+            if approve_error:
+                with pytest.raises(ValueError, match='approver failed'):
+                    await agent.run('hello')
+            else:
+                await agent.run('hello')
+            states = [params['state'] for method, params in recorded.reports if method == 'pane.report_agent']
+            assert states[0] == 'idle'
+            assert 'working' in states
+            assert 'blocked' in states
+            assert states[-1] == 'idle'
+            if approve_error:
+                assert states[-2:] == ['blocked', 'idle']
+        finally:
+            await loaded.dispatch(SessionEnd(reason='exit'))
+        assert recorded.closed
+
+
+async def test_cancelled_approval_returns_idle(recorded: RecordingClient) -> None:
+    host = make_host()
+    loaded = load_plugin(herdr.HerdrPlugin, host)
+    started = anyio.Event()
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        started.set()
+        await anyio.sleep_forever()
+        return PermissionDecision(approved=False)  # pragma: no cover
+
+    tool = Tool(
+        lambda command: f'ran {command}',
+        name='run_command',
+        metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
+    )
+    agent = Agent(
+        streamed(run_command_model),
+        deps_type=type(None),
+        tools=[tool],
+        capabilities=[*session_permissions(lambda: 'auto'), approval_handler(approve), *loaded.capabilities],
+    )
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(agent.run, 'hello')
+        await started.wait()
+        assert recorded.reports[-1] == ('pane.report_agent', {'state': 'blocked', 'message': 'awaiting approval'})
         tasks.cancel_scope.cancel()
     assert recorded.reports[-1] == ('pane.report_agent', {'state': 'idle', 'message': 'ready'})
     await loaded.dispatch(SessionEnd(reason='exit'))
