@@ -31,6 +31,7 @@ from pydantic_ai import (
     VideoUrl,
 )
 from pydantic_ai.capabilities import FileUnderstanding
+from pydantic_ai.messages import DocumentMediaType
 from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -47,6 +48,7 @@ with try_import() as openai_available:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.models.openrouter import OpenRouterModel
     from pydantic_ai.profiles.openai import OpenAIModelProfile
+    from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
 
@@ -464,6 +466,33 @@ def _openai_chat_without_documents() -> Model:
     )
 
 
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+def test_openai_chat_on_another_server_keeps_office_documents():
+    """A server with a provider of its own, like Ollama, keeps Office files; only the `openai` provider narrows them."""
+    model = OpenAIChatModel('llama3.2', provider=OllamaProvider(base_url='http://localhost:11434/v1'))
+
+    assert sorted(model.profile.get('supported_document_media_types', ())) == ALL_DOCUMENTS
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+def test_openai_chat_user_profile_can_keep_office_documents():
+    """A user's `profile=` can opt back in, for a server behind `OpenAIProvider(base_url=...)` that reads Office files."""
+    office: frozenset[DocumentMediaType] = frozenset(
+        {
+            'application/pdf',
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        }
+    )
+    model = OpenAIChatModel(
+        'gpt-5',
+        provider=OpenAIProvider(api_key='test'),
+        profile=OpenAIModelProfile(supported_document_media_types=office),
+    )
+
+    assert model.profile.get('supported_document_media_types') == office
+
+
 def _openai_responses() -> Model:
     return OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key='test'))
 
@@ -558,7 +587,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': ALL_DOCUMENTS,
+                    'document_media_types': DOCUMENTS_BUT_OFFICE,
                     'audio': False,
                     'video': False,
                     'audio_media_types': ['audio/mpeg', 'audio/wav'],
@@ -574,7 +603,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': ALL_DOCUMENTS,
+                    'document_media_types': DOCUMENTS_BUT_OFFICE,
                     'audio': True,
                     'video': False,
                     'audio_media_types': ['audio/mpeg', 'audio/wav'],
@@ -767,7 +796,12 @@ GEMINI_IMAGES = [
     ],
 )
 def test_adapter_file_input_flags(make_model: Callable[[], Model], expected: dict[str, object]):
-    """Each adapter turns off the kinds of file its message mapping refuses, so a tool's file of that kind is noted."""
+    """The resolved profile's file-input flags, so a tool's file the model can't read is noted.
+
+    They are narrowed by what each adapter's message mapping can't encode and, for Chat Completions on
+    `OpenAIProvider`, by what OpenAI's API rejects: Office documents, which a user's `profile=` can opt back into
+    (`test_openai_chat_user_profile_can_keep_office_documents`, `test_openai_chat_on_another_server_keeps_office_documents`).
+    """
     assert file_input_flags(make_model()) == expected
 
 

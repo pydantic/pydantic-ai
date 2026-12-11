@@ -366,6 +366,7 @@ jobs:
           .github/scripts/test_pr_guard_sweep.py
           .github/scripts/test_lint_exemptions.py
           .github/scripts/test_pr_gates.py
+          .github/scripts/test_pr_readiness.py
           .github/scripts/test_douwebot_config_approval.py
           .github/scripts/test_douwebot_usage_limit.py
           .github/scripts/test_douwebot_opencode_run.py
@@ -1586,6 +1587,41 @@ jobs:
           pg_isready
           sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'postgres'" -c 'CREATE DATABASE hatchet'
 
+      # `tests/durable_exec/test_hatchet.py` starts the embedded Hatchet engine from a binary on GitHub
+      # releases. Cache it, and download a missing one here, with a timeout and retries, instead of in
+      # the test fixture, where one failed request fails every test in the module (#17181, #17182). The key
+      # covers the pinned version and checksums.
+      - name: cache the embedded Hatchet engine
+        if: matrix.suite == 'durable-exec' && needs.classify.outputs.harness_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.hatchet/embedded
+          key: hatchet-embedded-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/hatchet_utils.py') }}
+
+      - name: download the embedded Hatchet engine
+        if: matrix.suite == 'durable-exec' && needs.classify.outputs.harness_only != 'true'
+        shell: bash
+        run: |
+          script='
+          from hatchet_sdk import embedded
+          from tests.hatchet_utils import EMBEDDED_ENGINE_CHECKSUMS, EMBEDDED_ENGINE_VERSION
+
+          checksum = EMBEDDED_ENGINE_CHECKSUMS[embedded._sidecar_asset_name()]
+          embedded._ensure_sidecar_binary(EMBEDDED_ENGINE_VERSION, checksum)
+          '
+          for i in 1 2 3; do
+            (( i == 1 )) || sleep 15
+            rm -f ~/.hatchet/embedded/*/*.download
+            if uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
+              timeout 60 python -c "$script"; then
+              exit 0
+            fi
+            echo "::warning::Hatchet engine download attempt $i failed."
+          done
+          exit 1
+        env:
+          COVERAGE_PROCESS_START: ""
+
       # `--all-extras` matches the all-extras matrix cell these tests used to run in, so
       # the module-level `try_import` skip-gating (logfire, mcp, openai, anthropic, ...)
       # behaves identically and coverage combination stays complete. The lowest leg was
@@ -2187,6 +2223,41 @@ jobs:
           pg_isready
           sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'postgres'" -c 'CREATE DATABASE hatchet'
 
+      # `tests/durable_exec/test_hatchet.py` starts the embedded Hatchet engine from a binary on GitHub
+      # releases. Cache it, and download a missing one here, with a timeout and retries, instead of in
+      # the test fixture, where one failed request fails every test in the module (#17181, #17182). The key
+      # covers the pinned version and checksums.
+      - name: cache the embedded Hatchet engine
+        if: needs.classify.outputs.harness_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.hatchet/embedded
+          key: hatchet-embedded-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/hatchet_utils.py') }}
+
+      - name: download the embedded Hatchet engine
+        if: needs.classify.outputs.harness_only != 'true'
+        shell: bash
+        run: |
+          script='
+          from hatchet_sdk import embedded
+          from tests.hatchet_utils import EMBEDDED_ENGINE_CHECKSUMS, EMBEDDED_ENGINE_VERSION
+
+          checksum = EMBEDDED_ENGINE_CHECKSUMS[embedded._sidecar_asset_name()]
+          embedded._ensure_sidecar_binary(EMBEDDED_ENGINE_VERSION, checksum)
+          '
+          for i in 1 2 3; do
+            (( i == 1 )) || sleep 15
+            rm -f ~/.hatchet/embedded/*/*.download
+            if uv run --all-extras --no-extra mcp-tasks --no-extra sentence-transformers --all-packages \
+              timeout 60 python -c "$script"; then
+              exit 0
+            fi
+            echo "::warning::Hatchet engine download attempt $i failed."
+          done
+          exit 1
+        env:
+          COVERAGE_PROCESS_START: ""
+
       # `--with` layers FastMCP 3 and the MCP SDK v1 it pins over the locked environment without
       # mutating it. `--no-extra mcp-tasks`: that extra is FastMCP 4's tasks extension, which FastMCP 3
       # doesn't use (it serves task-augmented tools itself).
@@ -2313,15 +2384,15 @@ jobs:
           detect localstack "$H/pydantic_ai_harness/localstack" tests/harness/localstack "$H/integration_tests/localstack"
           # `.github/scripts/test_harness_integration_paths.py` checks each line against the packages and
           # `tests/` helpers its suite imports. The modules a store or backend imports, such as
-          # `_history.py`, are listed by hand.
+          # `_mongo_driver_info.py`, are listed by hand.
           detect mongodb "$H/pydantic_ai_harness/step_persistence" "$H/pydantic_ai_harness/media" \
-            "$H/pydantic_ai_harness/conversation_store" "$H/pydantic_ai_harness/_history.py" \
-            "$H/pydantic_ai_harness/_mongo_driver_info.py" tests/harness/step_persistence tests/harness/media \
+            "$H/pydantic_ai_harness/conversation_store" "$H/pydantic_ai_harness/_mongo_driver_info.py" \
+            tests/harness/step_persistence tests/harness/media \
             tests/harness/conversation_store "$H/integration_tests/mongodb"
           detect postgres "$H/pydantic_ai_harness/step_persistence" "$H/pydantic_ai_harness/media" \
             "$H/pydantic_ai_harness/spend_limits" "$H/pydantic_ai_harness/conversation_store" \
             "$H/pydantic_ai_harness/conversation_search" "$H/pydantic_ai_harness/memory" "$H/pydantic_ai_harness/planning" \
-            "$H/pydantic_ai_harness/_history.py" tests/harness/step_persistence tests/harness/media tests/harness/spend_limits \
+            tests/harness/step_persistence tests/harness/media tests/harness/spend_limits \
             tests/harness/conversation_store tests/harness/conversation_search tests/harness/memory tests/harness/planning \
             tests/harness/_postgres_sqlite.py tests/harness/_postgres_live.py "$H/integration_tests/postgres"
           detect redis "$H/pydantic_ai_harness/spend_limits" tests/harness/spend_limits "$H/integration_tests/redis"
