@@ -109,7 +109,10 @@ def _assert_kept(engine: Engine, verdicts: Sequence[str]) -> None:
 
 
 def test_the_verdict_names_a_file_part() -> None:
-    """A request holding a file part, however deep in a tool's result, gets a verdict naming it."""
+    """A request holding a file part, however deep in a tool's result, gets a verdict naming it.
+
+    It checks the scenario's own helper, with no provider exchange to record, so it isn't a VCR test.
+    """
     image = ImageUrl('https://files.example.test/chart.png')
     messages: list[ModelMessage] = [
         ModelRequest(parts=[ToolReturnPart('work', {'files': (image,)}, tool_call_id='work-call')])
@@ -120,7 +123,10 @@ def test_the_verdict_names_a_file_part() -> None:
 
 
 async def test_a_download_is_refused_and_recorded() -> None:
-    """`refusing_file_downloads` stops a file download at the transport and records its URL."""
+    """`refusing_file_downloads` stops a file download at the transport and records its URL.
+
+    It checks the scenario's own helper, whose transport answers no request, so it isn't a VCR test.
+    """
     with refusing_file_downloads() as attempted, pytest.raises(AssertionError, match='no file may be downloaded'):
         await download_item(ImageUrl('https://files.example.test/chart.png'), data_format='bytes')
     assert attempted == ['https://files.example.test/chart.png']
