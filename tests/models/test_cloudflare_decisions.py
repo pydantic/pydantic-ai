@@ -128,6 +128,8 @@ Impact = Annotated[
     WithJsonSchema(
         {
             'type': 'integer',
+            'minimum': 0,
+            'maximum': 2,
             'anyOf': [
                 {'const': 0, 'description': 'No service impact'},
                 {'const': 1, 'description': 'Some users affected'},

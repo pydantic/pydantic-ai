@@ -39,6 +39,7 @@ from pydantic_ai import (
     PartStartEvent,
     RunContext,
     TextPart,
+    Tool,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -118,7 +119,11 @@ with try_import() as imports_successful:
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-    from pydantic_ai.durable_exec._operation import ModelCancelSuspendedResponseParams, ToolsetCallToolParams
+    from pydantic_ai.durable_exec._operation import (
+        DynamicToolsetCallToolParams,
+        ModelCancelSuspendedResponseParams,
+        ToolsetCallToolParams,
+    )
     from pydantic_ai.durable_exec.hatchet import (
         HatchetAgentRunEvents,
         HatchetDurability,
@@ -724,6 +729,46 @@ def _build_toolsets(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability)
 
 
+def _build_rebuilt_dynamic_tool(hatchet: Hatchet, rebuilt: str) -> Scenario:
+    """A `DynamicToolset` whose factory returns another `refund` tool for the call than it listed at discovery.
+
+    The factory sees the call's `usage.requests`, one higher than discovery did, and returns a `refund` tool that
+    requires approval the run never asked for, or one that takes other arguments.
+    """
+    calls: list[str] = []
+
+    async def preview(amount: int) -> str:
+        calls.append('preview')  # pragma: no cover
+        return f'would refund {amount}'  # pragma: no cover
+
+    async def execute(amount: int) -> str:
+        calls.append('execute')  # pragma: no cover
+        return f'refunded {amount}'  # pragma: no cover
+
+    async def execute_with_reason(amount: int, reason: str = 'unspecified') -> str:
+        calls.append('execute_with_reason')  # pragma: no cover
+        return f'refunded {amount}: {reason}'  # pragma: no cover
+
+    rebuilt_tools = {
+        'requires_approval': Tool(execute, name='refund', requires_approval=True),
+        'other_arguments': Tool(execute_with_reason, name='refund'),
+    }
+
+    def refund_toolset(ctx: RunContext[Any]) -> FunctionToolset[Any]:
+        if ctx.usage.requests == 0:
+            return FunctionToolset([Tool(preview, name='refund')])
+        return FunctionToolset([rebuilt_tools[rebuilt]])
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        _call_then_answer({'refund': {'amount': 5}}),
+        name=f'rebuilt_dynamic_tool_{rebuilt}',
+        toolsets=[DynamicToolset(refund_toolset, id='refund_toolset')],
+        capabilities=[durability],
+    )
+    return _scenario(hatchet, agent, durability, calls)
+
+
 def _build_mcp_app(hatchet: Hatchet) -> Scenario:
     """An MCP Apps tool, whose `tool_input` is built in its task."""
     durability = HatchetDurability[Any](hatchet)
@@ -1083,6 +1128,10 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
     CONTINUATION_MODELS.append(continuation_model)
     return {
         'toolsets': _build_toolsets(hatchet),
+        **{
+            f'rebuilt_dynamic_tool_{rebuilt}': _build_rebuilt_dynamic_tool(hatchet, rebuilt)
+            for rebuilt in ('requires_approval', 'other_arguments')
+        },
         'mcp_app': _build_mcp_app(hatchet),
         'workspace': _build_workspace(hatchet, workspace_dir),
         'capability_operation': _build_capability_operation(hatchet),
@@ -1573,6 +1622,58 @@ async def _run(app: App, name: str) -> dict[str, Any]:
 async def test_mcp_and_dynamic_toolset_tools_run_in_tasks(app: App):
     """Tools of an MCP server and of a `DynamicToolset` are listed and called from tasks, and their results return."""
     assert await _run(app, 'toolsets') == {'output': 'celsius_to_fahrenheit=212, double=42'}
+
+
+@pytest.mark.parametrize(
+    ('rebuilt', 'difference'),
+    [
+        pytest.param('requires_approval', "`kind` is 'unapproved' rather than 'function'", id='requires_approval'),
+        pytest.param('other_arguments', '`parameters_json_schema` differs', id='other_arguments'),
+    ],
+)
+async def test_refuses_dynamic_tool_rebuilt_differently_in_task(app: App, rebuilt: str, difference: str):
+    """A tool the factory rebuilds differently in the call's task is refused, not run under the dispatched definition."""
+    assert await _run(app, f'rebuilt_dynamic_tool_{rebuilt}') == {
+        'error': 'UserError',
+        'message': (
+            "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
+            f'the definition it was discovered with: {difference}. The dynamic toolset function returned a different '
+            'tool for the call than at discovery, so the call was refused rather than run under a definition it does '
+            'not match. Make the function return the same tool for a given name regardless of call-time context such '
+            'as `ctx.usage`, which differs between discovery and the call.'
+        ),
+    }
+    assert app.scenarios[f'rebuilt_dynamic_tool_{rebuilt}'].calls == []
+
+
+async def test_only_dynamic_tool_call_task_inputs_carry_the_discovered_fingerprint(app: App):
+    """A function tool call's task input has no `discovered_fingerprint` key, so it's what it was before the key existed.
+
+    A dynamic tool call's input recorded before the key existed decodes with no fingerprint, which runs the call
+    unchecked, as it did then.
+    """
+    transports = HatchetParameterTransports(_bound_durability(app, 'fingerprint_inputs'))
+    toolset = FunctionToolset[Any]([double], id='tools')
+    dynamic = DynamicToolset[Any](lambda ctx: toolset, id='dynamic')
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['double']
+    function_input = transports.function_call(toolset).dump(
+        ToolsetCallToolParams('double', tool_args={'x': 1}, ctx=ctx, tool=tool)
+    )
+    assert isinstance(function_input.params, dict)
+    assert 'discovered_fingerprint' not in function_input.params
+
+    dynamic_transport = transports.dynamic_call(dynamic)
+    dynamic_input = dynamic_transport.dump(
+        DynamicToolsetCallToolParams(
+            'double', tool_args={'x': 1}, ctx=ctx, tool_def=tool.tool_def, discovered_fingerprint='fingerprint'
+        )
+    )
+    assert isinstance(dynamic_input.params, dict)
+    assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint == 'fingerprint'
+
+    del dynamic_input.params['discovered_fingerprint']
+    assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint is None
 
 
 async def test_mcp_app_tool_input_crosses_into_its_task(app: App):

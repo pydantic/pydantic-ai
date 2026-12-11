@@ -2965,13 +2965,17 @@ def test_cache_policy_key_for_an_operator_instruction_change_is_pinned():
 
     def key_for(authority: Authority) -> str | None:
         change = InstructionDeltaPart(
-            id=InstructionId(CapabilityInstructionSource('notes')), content='Keep notes short.', authority=authority
+            id=InstructionId(CapabilityInstructionSource('notes')),
+            content='Keep notes short.',
+            source=OperatorSource()
+            if authority == 'operator'
+            else CapabilitySource(capability_id='notes', authority=authority),
         )
         return cache_policy.compute_key(
             task_ctx=mock_task_ctx, inputs={'messages': [ModelRequest(parts=[change])]}, flow_parameters={}
         )
 
-    # The digest the part had before `authority` existed: it changes if an operator authority is keyed.
+    # The digest the part had before `authority` existed: it changes if an operator source is keyed.
     assert key_for('operator') == snapshot('b490880dd502839ab7a05e30c97de020')
     assert key_for('none') != key_for('operator')
     assert key_for('user') not in {key_for('operator'), key_for('none')}
@@ -3016,6 +3020,24 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
         ),
     ]
     assert key_for(stamped_history) != key_for(history)
+
+
+def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
+    """An empty `CapabilityLoadDeltaPart.unloaded` stays out of the key, so a flow retried across the upgrade that added it hits.
+
+    The digests were computed before the field existed. An unload stays in the key.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    load = CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='load')
+    history: list[ModelMessage] = [ModelResponse(parts=[TextPart('hi')]), ModelRequest(parts=[load])]
+
+    def key_for(value: CapabilityLoadDeltaPart | list[ModelMessage]) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    assert key_for(load) == snapshot('9ae38b6fa104f2d29261acaeba06bfd4')
+    assert key_for(history) == snapshot('7ea0fd75bd622bad710f9378c64e65fe')
+    assert key_for(replace(load, unloaded=['refunds'])) != key_for(load)
 
 
 def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
@@ -3194,7 +3216,11 @@ def test_cache_policy_keys_combine_the_framework_field_and_authority_rules():
 
     def key_for(*, authority: Authority, duration: timedelta, run_id: str) -> str | None:
         change = InstructionDeltaPart(
-            id=InstructionId(CapabilityInstructionSource('notes')), content='Keep notes short.', authority=authority
+            id=InstructionId(CapabilityInstructionSource('notes')),
+            content='Keep notes short.',
+            source=OperatorSource()
+            if authority == 'operator'
+            else CapabilitySource(capability_id='notes', authority=authority),
         )
         history: list[ModelMessage] = [
             ModelRequest(parts=[change]),
@@ -3861,6 +3887,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         # input the task's own resolution wouldn't reach, so they must not fork the key.
         '_run_held_toolsets',
         '_dispatched_tool_name',  # only read by `emit` to resolve attribution via the live `tool_manager`
+        '_dispatched_capability',  # the live capability that owned the tool, a fallback for that attribution
         '_answered_by',  # read only by the `Instrumentation` span opened by the run's hooks; no input to a task
         # Span ids for parenting and linking spans; they differ on every attempt, so in the key every retry would miss
         # the cache and run the task's work again.
@@ -3873,6 +3900,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
     projected_only_when_set = {
         '_tool_name_path',  # so keys of toolsets listed outside a name-changing wrapper don't change
         'deadline',  # so keys of runs without a `timeout=` don't change
+        'user_id',  # so keys of runs without one don't change
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     projected = set(_replace_run_context({'ctx': ctx})['ctx'])
@@ -3918,6 +3946,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
             discovered_tool_names=frozenset({'anchored-tool'}), loaded_capability_ids=frozenset({'anchored-cap'})
         ),
         _tool_name_path=('prefix_',),
+        user_id='u-1',
     )
     assert projected_cache_inputs({'ctx': populated}) == snapshot(
         {
@@ -3963,6 +3992,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
                 'workspace': {'provider': 'fake', 'id': 'ws'},
                 '_tool_name_path': ('prefix_',),
                 'deadline': datetime(2030, 1, 1, tzinfo=UTC),
+                'user_id': 'u-1',
             }
         }
     )
@@ -5306,6 +5336,50 @@ async def test_prefect_durability_dynamic_capability_tool_runs_as_task() -> None
     assert calls == ['called']
     assert len(task_run_names) == 1
     assert task_run_names[0].startswith('Call Tool: dynamic_tool')
+
+
+async def test_prefect_durability_per_step_dynamic_capability_appearing_mid_run() -> None:
+    """An on-demand capability a per-step factory first returns mid-run loads, and its tool runs as a Prefect task."""
+    task_run_names: list[str] = []
+
+    def refund_status() -> str:
+        task_run_context = TaskRunContext.get()
+        assert task_run_context is not None
+        task_run_names.append(task_run_context.task_run.name)
+        return 'refund issued'
+
+    def factory(ctx: RunContext[object]) -> Capability[object] | None:
+        if ctx.run_step < 2:
+            return None
+        return Capability[object](id='refunds', description='Refund tools.', tools=[refund_status], defer_loading=True)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('ping', {}, tool_call_id='ping')])
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+        if step == 2:
+            return ModelResponse(parts=[ToolCallPart('refund_status', {}, tool_call_id='status')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def ping() -> str:
+        return 'pong'
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        name='prefect_per_step_capability',
+        tools=[ping],
+        capabilities=[DynamicCapability(factory, id='dyn_per_step', per_run_step=True), PrefectDurability()],
+    )
+
+    @flow
+    async def run_agent() -> str:
+        return (await agent.run('Refund my order')).output
+
+    assert await run_agent() == 'done'
+    assert len(task_run_names) == 1
+    assert task_run_names[0].startswith('Call Tool: refund_status')
 
 
 @pytest.mark.parametrize('variant', VARIANTS)
