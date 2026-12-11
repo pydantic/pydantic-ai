@@ -1,7 +1,7 @@
 """Tests for the unified thinking/reasoning feature.
 
-Tests the base Model.prepare_request() thinking resolution, per-provider translation,
-the Thinking capability, and end-to-end integration via FunctionModel.
+Tests the `thinking` a model receives from settings and the `Thinking` capability, what each provider sends for
+it and for `thinking_summary`, and the cross-scope override warnings.
 """
 
 # pyright: reportPrivateUsage=false, reportArgumentType=false
@@ -121,12 +121,15 @@ def _echo(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 
 
 # ---------------------------------------------------------------------------
-# 1. Base class thinking resolution tests (in prepare_request())
+# 1. What a model receives
 # ---------------------------------------------------------------------------
 
 
 async def test_thinking_gate():
-    """The `thinking` and settings a model receives, per profile and per way of setting `thinking`."""
+    """The `thinking` and settings a model receives, per profile and per way of setting `thinking`.
+
+    Not a VCR test: this is what the model is handed, before any provider request exists.
+    """
     seen: list[tuple[ThinkingLevel | None, ModelSettings | None]] = []
 
     def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -210,7 +213,10 @@ async def test_thinking_gate():
 
 
 async def test_direct_request_leaves_settings_alone():
-    """A settings dict reused across direct requests keeps its `thinking`, and no request leaks into the next."""
+    """A settings dict reused across direct requests keeps its `thinking`, and no request leaks into the next.
+
+    Not a VCR test: no provider is involved.
+    """
     seen: list[ThinkingLevel | None] = []
 
     def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -226,7 +232,7 @@ async def test_direct_request_leaves_settings_alone():
 
 
 # ---------------------------------------------------------------------------
-# 2. Per-provider translation tests
+# 2. What each provider sends
 # ---------------------------------------------------------------------------
 
 
@@ -241,7 +247,8 @@ def _rejecting_client(capture: RequestCapture) -> httpx2.AsyncClient:
     """Answers every request with an error, for tests that only read the request.
 
     Not VCR tests: cassettes match on method and URI only, so a request body that changed would still replay. These
-    assert on the request the code builds, which is decided before any response.
+    assert on the request the code builds, which is decided before any response. The explicit `timeout` is there
+    because `GoogleProvider` warns about a client left on HTTPX's 5-second default.
     """
     reject = httpx2.MockTransport(lambda _: httpx2.Response(400, json={'error': {'message': 'no'}}))
     return capture.http_client(timeout=600, transport=reject)
@@ -558,6 +565,9 @@ async def test_openrouter_reasoning(allow_model_requests: None, request_capture:
     for route in routes:
         body = await _sent(request_capture, OpenRouterModel(route, provider=provider), ModelSettings(thinking=False))
         sent[f'{route} False'] = _request_fields(body)
+    for route in ('openai/o3', 'openai/gpt-5', 'mistralai/magistral-medium-2509', 'deepseek/deepseek-r1'):
+        body = await _sent(request_capture, OpenRouterModel(route, provider=provider), ModelSettings(thinking='high'))
+        sent[f"{route} 'high'"] = _request_fields(body)
 
     cases: dict[str, ModelSettings] = {
         'summary false, no thinking': ModelSettings(thinking_summary=False),
@@ -593,6 +603,10 @@ async def test_openrouter_reasoning(allow_model_requests: None, request_capture:
             'mistralai/magistral-medium-2509 False': {'reasoning': {'effort': 'low'}},
             'deepseek/deepseek-r1 False': {'reasoning': {'effort': 'low'}},
             'openai/gpt-oss-120b False': {'reasoning': {'effort': 'minimal'}},
+            "openai/o3 'high'": {'reasoning': {'effort': 'high', 'enabled': True}},
+            "openai/gpt-5 'high'": {'reasoning': {'effort': 'high', 'enabled': True}},
+            "mistralai/magistral-medium-2509 'high'": {'reasoning': {'effort': 'high', 'enabled': True}},
+            "deepseek/deepseek-r1 'high'": {'reasoning': {'effort': 'high', 'enabled': True}},
             'summary false, no thinking': {'reasoning': {'exclude': True}},
             'summary false, high': {'reasoning': {'effort': 'high', 'enabled': True, 'exclude': True}},
             'summary true': {},
