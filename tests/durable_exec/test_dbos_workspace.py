@@ -595,7 +595,7 @@ async def background_unit_workflow() -> str:
 
 
 async def test_dbos_background_calls_in_a_workspace_run_get_one_unit_each(dbos: DBOS) -> None:
-    """A call `BackgroundTools` dispatched isn't dispatched again with the response's other calls."""
+    """`BackgroundTools` runs its calls in the foreground on DBOS, where each still gets a unit of its own."""
     body_runs.clear()
     seen_by_model.clear()
     provider.reset()

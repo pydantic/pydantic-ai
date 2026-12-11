@@ -88,8 +88,7 @@ def _unit_body(unit_id: str) -> asyncio.Future[Callable[[], Awaitable[Any]]]:
 async def run_handed_over_unit(run_workflow_id: str) -> Any:
     """Run the body the run handed over for this unit's workflow, waiting for it if DBOS recovered the unit first.
 
-    A unit whose run's workflow has ended won't be handed over again, such as a background call the run cancelled as
-    it ended, so it fails instead of waiting forever.
+    A unit whose run's workflow has ended won't be handed over again, so it fails instead of waiting forever.
     """
     unit_id = DBOS.workflow_id
     assert unit_id is not None

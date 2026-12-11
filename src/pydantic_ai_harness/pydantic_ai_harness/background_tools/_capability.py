@@ -15,7 +15,6 @@ import anyio.lowlevel
 import pydantic_core
 from pydantic import ValidationError
 
-from pydantic_ai import CallToolsNode
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -25,7 +24,6 @@ from pydantic_ai.capabilities import (
     RawToolArgs,
     SetToolMetadata,
 )
-from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -744,16 +742,6 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     ) -> AgentNode[AgentDepsT]:
         self._release_settled(ctx)
         self._settle(ctx)
-        if (
-            isinstance(node, CallToolsNode)
-            and (durability := BaseDurabilityCapability.from_run_context(ctx)) is not None
-        ):
-            # A background call runs alongside the run, so in a durable run its units are named now, in call order
-            # before any tool starts, and keep their recorded results on recovery.
-            for call in node.model_response.tool_calls:
-                mode = self._prepared_modes.get(call.tool_name)
-                if mode == 'always' or (mode == 'optional' and call.args_as_dict().get(_RUN_IN_BACKGROUND) is True):
-                    await durability.dispatch_tool_call(ctx, call)
         # Keep only the results a pause could still take back, so a long run doesn't hold every delivered one.
         still_queued = {message.enqueue_id for message in ctx.pending_messages or ()}
         self._queued = {enqueue_id: c for enqueue_id, c in self._queued.items() if enqueue_id in still_queued}

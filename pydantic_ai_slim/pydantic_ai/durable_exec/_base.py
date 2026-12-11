@@ -1920,13 +1920,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     ) -> None:
         """Dispatch the calls of a response that run alongside each other, in call order.
 
-        A tool that already has units of its own runs as it is. Each occurrence of a call ID gets a runner of its own,
-        counting one `BackgroundTools` already dispatched.
+        A tool that already has units of its own runs as it is. Each occurrence of a call ID gets a runner of its own.
         """
         occurrences: Counter[str] = Counter()
+        runners = self._dispatched_tool_calls.setdefault(ctx.run_id, {})
         for call, tool_def in concurrent:
             occurrences[call.tool_call_id] += 1
-            dispatched = self._dispatched(ctx, call)
+            dispatched = runners.setdefault((ctx.run_step, call.tool_call_id), deque())
             if self._has_own_units(tool_def) or len(dispatched) >= occurrences[call.tool_call_id]:
                 continue
             if (runner := await self.dispatch_concurrent_unit(ctx, self._tool_call_key(ctx, call))) is not None:
@@ -1963,17 +1963,6 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """
         return False
 
-    async def dispatch_tool_call(self, ctx: RunContext[AgentDepsT], call: ToolCallPart) -> None:
-        """Dispatch `call`'s next execution as a unit running alongside the run, unless it already is.
-
-        Called by a capability that runs a call alongside the run, such as `BackgroundTools`, from the run's own code
-        before the call starts.
-        """
-        if not self.in_durable_context or (dispatched := self._dispatched(ctx, call)):
-            return
-        if (runner := await self.dispatch_concurrent_unit(ctx, self._tool_call_key(ctx, call))) is not None:
-            dispatched.append(runner)
-
     async def wrap_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],
@@ -2006,12 +1995,6 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         """Run a dispatched tool call's `body`, with `ctx` the call's own; an engine that records results wraps it."""
         return await run(body)
-
-    def _dispatched(self, ctx: RunContext[AgentDepsT], call: ToolCallPart) -> deque[UnitRunner]:
-        """The runners dispatched for `call` in this run step, one per execution, in dispatch order."""
-        return self._dispatched_tool_calls.setdefault(ctx.run_id, {}).setdefault(
-            (ctx.run_step, call.tool_call_id), deque()
-        )
 
     def _has_own_units(self, tool_def: ToolDefinition) -> bool:
         """Whether the engine already scopes the units of the tool's calls to each call."""
