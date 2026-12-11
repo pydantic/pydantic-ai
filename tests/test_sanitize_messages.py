@@ -2073,6 +2073,35 @@ def test_rewrites_and_drops_apply(sentinel: Sentinel):
         assert sanitize_messages(sentinel.before, **sentinel.kept_with) == sentinel.before
 
 
+@pytest.mark.parametrize('strip_system_prompts', [None, True, False])
+@pytest.mark.parametrize('max_authority', ['operator', 'user', 'none'])
+def test_client_capability_unload_is_reset_at_every_ceiling(
+    max_authority: Authority, strip_system_prompts: bool | None
+):
+    """Who may change the active capabilities isn't a question of voice: a client's unload is never taken, at any ceiling."""
+    messages: list[ModelMessage] = [
+        _request(CapabilityLoadDeltaPart(loaded=['skills'], unloaded=['styles'])),
+        _request(CapabilityLoadDeltaPart(unloaded=['styles']), _prompt('Hi.')),
+        _LAST,
+    ]
+    sanitized, _ = _sanitize_messages(
+        messages,
+        max_authority=max_authority,
+        strip_system_prompts=strip_system_prompts,
+        strip_instructions=True,
+        allowed_file_url_schemes=('http', 'https'),
+        allowed_file_url_force_download=(),
+        allow_uploaded_files=False,
+        strip_workspace_refs=True,
+        resolved_tool_call_ids=(),
+    )
+    assert sanitized == [
+        _request(CapabilityLoadDeltaPart(loaded=['skills']), metadata=_UNSTATED_LOADS),
+        _request(_prompt('Hi.')),
+        _LAST,
+    ]
+
+
 def test_kept_fields_survive_sanitizing():
     """Every field `POLICY` keeps comes out of `sanitize_messages` as it went in, with options a client may opt into."""
     covered: set[tuple[type, str]] = set()
