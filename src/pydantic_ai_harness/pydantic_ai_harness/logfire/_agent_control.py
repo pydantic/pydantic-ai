@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 import logfire
 from logfire.variables import Variable
 from logfire.variables.abstract import NoOpVariableProvider
+from opentelemetry.trace import NoOpTracer
 
 from pydantic_ai import AbstractToolset, RunContext, TemplateStr, ToolDefinition, WrapperToolset
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
@@ -470,6 +471,11 @@ def _baseline_sha256(baseline: AgentConfig) -> str:
     carry: a consumer compares it with another hint's, and verifies it against `agent_control.baseline`
     only when `agent_control.baseline_content` is `'text'` and `agent_control.baseline_reduction` is
     `'none'`.
+
+    The one exception is a run traced with content capture off, where the caller passes the
+    structure-only baseline instead. A digest of the text is a fingerprint of it: next to a span
+    that lists everything else in the document, a short or guessable prompt could be confirmed
+    against it offline. So there, a change to a block's text alone does not change the digest.
 
     What makes that verification hold is that the hint's attributes are exempt from Logfire's
     scrubbing, which is on by default and matches substrings: an instruction block reading "Order
@@ -924,8 +930,15 @@ class AgentControl(AbstractCapability[AgentDepsT]):
     - `'off'` reports no baseline. The span still names the agent and the variable its config belongs
       in, so the agent is still listed in Logfire.
 
+    When the run is traced with content capture off -- `InstrumentationSettings(include_content=False)`,
+    however the agent or the run arrives at it -- `'text'` is reported as `'structure'`, so the hint
+    holds no instruction text and no descriptions, like the rest of that run's trace. `'off'` stays
+    `'off'`. An untraced run, which has no content setting to follow, reports what this says.
+
     `agent_control.baseline_sha256` is the digest of the baseline with its text in every mode, so a
-    change to the code still shows as one; see `_baseline_sha256` for why.
+    change to the code still shows as one; see `_baseline_sha256` for why. With content capture off it
+    is the digest of the structure-only baseline instead, since a digest of the text could confirm a
+    guess at it.
     """
 
     label: str | None = field(default=None, kw_only=True)
@@ -1428,7 +1441,8 @@ class AgentControl(AbstractCapability[AgentDepsT]):
           consumer stores the matching JSON schema on the variable rather than guessing, and can tell
           a baseline from an older SDK from one it wrote the schema for.
         - `agent_control.baseline_content` -- `'text'`, `'structure'`, or `'off'`: the capability's
-          [`baseline`][pydantic_ai_harness.logfire.AgentControl.baseline], which says whether
+          [`baseline`][pydantic_ai_harness.logfire.AgentControl.baseline] as applied -- `'structure'`
+          for `'text'` when the run's content capture is off -- which says whether
           `agent_control.baseline` quotes the agent's text, lists its structure without it, or is
           not reported at all.
         - `agent_control.baseline` -- the `AgentConfig` snapshot, as the JSON a variable's `example`
@@ -1440,8 +1454,8 @@ class AgentControl(AbstractCapability[AgentDepsT]):
           partial on the record rather than by inference.
         - `agent_control.baseline_bytes` -- the reported baseline's UTF-8 size before any reduction.
           Absent when `agent_control.baseline_content` is `'off'`.
-        - `agent_control.baseline_sha256` -- the digest of the whole baseline, with its text; see
-          `_baseline_sha256`. Present whatever `agent_control.baseline_content` and
+        - `agent_control.baseline_sha256` -- the digest of the whole baseline, with its text unless the
+          run's content capture is off; see `_baseline_sha256`. Present whatever `agent_control.baseline_content` and
           `agent_control.baseline_reduction` say, and taken before any reduction, so two reports of
           the same code agree and two oversize reports of different code do not.
         - `agent_control.service_name`, `agent_control.environment`, `agent_control.service_version`
@@ -1467,10 +1481,12 @@ class AgentControl(AbstractCapability[AgentDepsT]):
         the platform contract depends on cannot be something a logging setting silently withholds.
 
         The baseline quotes the agent's own instructions and tool descriptions unless `baseline` says
-        otherwise, and is *not* held back by `trace_include_content`. What that flag governs is run
-        content -- prompts, tool arguments, outputs -- and a dynamic instruction block contributes its
-        seam and never its rendering. Tool definitions come from the assembled request, however, so a dynamic toolset's
-        model-facing names and descriptions must not contain request data or secrets. Settings are
+        otherwise or the run is traced with `trace_include_content` off, which reports a `'text'`
+        baseline as `'structure'`: a deployment that keeps content out of its traces keeps it out of
+        this span too. An untraced run has no such setting to follow, and reports what `baseline` says.
+        A dynamic instruction block contributes its seam and never its rendering. Tool definitions come
+        from the assembled request, however, so a dynamic toolset's model-facing names and descriptions
+        must not contain request data or secrets. Settings are
         reduced to the canonical keys, which keeps `extra_headers` and `extra_body` out. What remains
         is the model-facing agent definition, and an agent wired to Agent Control is one whose author
         asked for that text to be editable in this Logfire project.
@@ -1494,23 +1510,26 @@ class AgentControl(AbstractCapability[AgentDepsT]):
         # block past the length bound, a setting it has no word for -- is left out of the baseline and
         # warned about, so an agent whose own prompt is too big to describe keeps making requests.
         code_baseline = self._code_baseline(request_context)
+        # Content capture off on a traced run holds the text back here as it does everywhere else in
+        # the trace. An untraced run (a no-op tracer) has no content setting, so `baseline` stands.
+        withhold_content = not ctx.trace_include_content and not isinstance(ctx.tracer, NoOpTracer)
+        content = 'structure' if withhold_content and self.baseline == 'text' else self.baseline
+        structure = _structure_only(code_baseline)
         attributes: dict[str, Any] = {
             'agent_control.variable_name': variable.name,
             'agent_control.framework': _FRAMEWORK,
             'agent_control.baseline_source': 'code',
             'agent_control.schema_sha256': SCHEMA_SHA256,
-            'agent_control.baseline_sha256': _baseline_sha256(code_baseline),
-            'agent_control.baseline_content': self.baseline,
+            'agent_control.baseline_sha256': _baseline_sha256(structure if withhold_content else code_baseline),
+            'agent_control.baseline_content': content,
             'agent_control.baseline_reduction': 'omitted',
             'agent_control.resolution_reason': _resolution_reason(resolved),
             **_deployment_attributes(variable.logfire_instance),
         }
         if agent_name is not None:
             attributes['agent_control.agent_name'] = agent_name
-        if self.baseline != 'off':
-            baseline, reduction, size = _serialize_baseline(
-                code_baseline if self.baseline == 'text' else _structure_only(code_baseline)
-            )
+        if content != 'off':
+            baseline, reduction, size = _serialize_baseline(code_baseline if content == 'text' else structure)
             attributes['agent_control.baseline_reduction'] = reduction
             attributes['agent_control.baseline_bytes'] = size
             if baseline is not None:

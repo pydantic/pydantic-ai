@@ -557,7 +557,8 @@ changes only what the model sees and calls; the implementation and parameter str
 code. A renamed tool keeps its code-side name everywhere but the request sent to the model, so
 `ctx.tool_name`, name-keyed policies and hooks, streamed events, and stored history still match it. The
 code baseline reported to Logfire quotes instruction text and tool descriptions; pass
-`baseline='structure'` to report only block ids and tool names, or `baseline='off'` to report none. The resolved configuration is fixed for the run and falls back to the code-defined agent when
+`baseline='structure'` to report only block ids and tool names, or `baseline='off'` to report none. A traced run with
+`include_content=False` reports a `'text'` baseline as `'structure'`. The resolved configuration is fixed for the run and falls back to the code-defined agent when
 Logfire is unavailable or no value is published.
 
 ## ManagedPrompt

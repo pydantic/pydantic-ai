@@ -358,6 +358,12 @@ has no code text to show you or diff against. `AgentControl(baseline='off')` sen
 the agent is still listed in Logfire. Either way `agent_control.baseline_sha256` is still the digest of
 your code's whole baseline, so Logfire can tell when it changed.
 
+If your agent's instrumentation already keeps content out of traces
+([`InstrumentationSettings(include_content=False)`](../logfire.md#excluding-prompts-and-completions)),
+you don't need to do anything: a `'text'` baseline is then sent as `'structure'`, and
+`agent_control.baseline_sha256` is the digest of that structure, since a digest of the text could
+confirm a guess at a short prompt. `baseline='off'` stays off.
+
 ## Which agent in Logfire it controls
 
 The agent's `name`, which you have to **set explicitly** -- `AgentControl` refuses an agent that has

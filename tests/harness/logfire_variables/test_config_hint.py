@@ -25,7 +25,9 @@ from logfire.variables.local import LocalVariableProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
 from pydantic_ai import Agent, RunContext, Tool
+from pydantic_ai.capabilities import Instrumentation
 from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import ExternalToolset, FunctionToolset
@@ -321,6 +323,117 @@ async def test_the_baseline_digest_is_the_codes_whatever_the_span_carries(capfir
     assert len(digests) == 1
     text = next(attributes for attributes in hints(capfire) if attributes['agent_control.baseline_content'] == 'text')
     assert digests == {hashlib.sha256(canonical_json(baseline(text))).hexdigest()}
+
+
+def traced_agent(name: str, mode: Literal['text', 'structure', 'off'], *, include_content: bool) -> Agent[None, str]:
+    """An agent with a sentinel in every place a baseline can quote text from, traced with `include_content`."""
+
+    def lookup(city: str) -> str:
+        """SENTINEL_TOOL_DESCRIPTION: look up a city.
+
+        Args:
+            city: SENTINEL_PARAMETER_DESCRIPTION: the city to look up.
+        """
+        # Advertised only; the test model's call is not checked.
+        return city  # pragma: no cover
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        name=name,
+        instructions='SENTINEL_INSTRUCTIONS: you are a checkout assistant.',
+        tools=[lookup],
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(include_content=include_content)),
+            AgentControl(baseline=mode),
+        ],
+    )
+
+    @agent.instructions(name='policy')
+    def policy() -> str:
+        return 'SENTINEL_NAMED_INSTRUCTIONS: refunds need a receipt.'
+
+    return agent
+
+
+_SENTINELS = (
+    'SENTINEL_INSTRUCTIONS',
+    'SENTINEL_NAMED_INSTRUCTIONS',
+    'SENTINEL_TOOL_DESCRIPTION',
+    'SENTINEL_PARAMETER_DESCRIPTION',
+    'SENTINEL_RUN_INSTRUCTIONS',
+)
+
+
+@pytest.mark.parametrize('mode', ['text', 'structure'])
+async def test_content_capture_off_keeps_every_text_out_of_the_hint(
+    capfire: CaptureLogfire, mode: Literal['text', 'structure']
+) -> None:
+    """A deployment that keeps content out of its traces keeps it out of the hint, even with `baseline='text'`.
+
+    Every attribute is swept, not only `agent_control.baseline`: the digest is a fingerprint of what
+    it was taken over, so it is checked to be the structure's, not the text's.
+    """
+    with variables_provider(capfire, VariablesConfig(variables={})):
+        await traced_agent(f'content_off_{mode}', mode, include_content=False).run(
+            'hello', instructions='SENTINEL_RUN_INSTRUCTIONS: an unnamed run block.'
+        )
+
+    attributes = hints(capfire)[0]
+    leaks = {key: value for key, value in attributes.items() if any(s in str(value) for s in _SENTINELS)}
+    assert leaks == {}
+    assert attributes['agent_control.baseline_content'] == 'structure'
+    assert baseline(attributes) == snapshot(
+        {
+            'instructions': [{'id': 'agent', 'dynamic': False}, {'id': 'agent:policy', 'dynamic': True}],
+            'model': 'test:test',
+            'tool_definitions': [{'name': 'lookup', 'parameters': {'city': {}}, 'toolset': '<agent>'}],
+        }
+    )
+    assert (
+        attributes['agent_control.baseline_sha256'] == hashlib.sha256(canonical_json(baseline(attributes))).hexdigest()
+    )
+
+
+async def test_content_capture_off_leaves_an_off_baseline_off(capfire: CaptureLogfire) -> None:
+    with variables_provider(capfire, VariablesConfig(variables={})):
+        await traced_agent('content_off_off', 'off', include_content=False).run('hello')
+
+    attributes = hints(capfire)[0]
+    assert attributes['agent_control.baseline_content'] == 'off'
+    assert attributes['agent_control.baseline_reduction'] == 'omitted'
+    assert 'agent_control.baseline' not in attributes
+
+
+async def test_content_capture_on_reports_the_text_baseline(capfire: CaptureLogfire) -> None:
+    with variables_provider(capfire, VariablesConfig(variables={})):
+        await traced_agent('content_on_text', 'text', include_content=True).run('hello')
+
+    attributes = hints(capfire)[0]
+    assert attributes['agent_control.baseline_content'] == 'text'
+    assert baseline(attributes) == snapshot(
+        {
+            'instructions': [
+                {
+                    'id': 'agent',
+                    'instructions': 'SENTINEL_INSTRUCTIONS: you are a checkout assistant.',
+                    'dynamic': False,
+                },
+                {'id': 'agent:policy', 'dynamic': True},
+            ],
+            'model': 'test:test',
+            'tool_definitions': [
+                {
+                    'name': 'lookup',
+                    'description': 'SENTINEL_TOOL_DESCRIPTION: look up a city.',
+                    'parameters': {'city': {'description': 'SENTINEL_PARAMETER_DESCRIPTION: the city to look up.'}},
+                    'toolset': '<agent>',
+                }
+            ],
+        }
+    )
+    assert (
+        attributes['agent_control.baseline_sha256'] == hashlib.sha256(canonical_json(baseline(attributes))).hexdigest()
+    )
 
 
 async def test_a_dynamic_blocks_rendered_text_never_reaches_the_hint(capfire: CaptureLogfire) -> None:

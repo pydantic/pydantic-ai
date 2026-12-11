@@ -134,8 +134,15 @@ How much of the baseline the span carries is `AgentControl(baseline=...)`, and
   `agent_control.baseline_bytes` is absent). The span still names the agent and its variable, so the
   agent is still listed.
 
+When the run is traced with content capture off (`InstrumentationSettings(include_content=False)`),
+`'text'` is applied as `'structure'` and `agent_control.baseline_content` says `'structure'`, so the
+hint carries no instruction text and no descriptions, like the rest of the trace. `'off'` stays
+`'off'`. An untraced run has no content setting to follow and carries what `baseline` says.
+
 `agent_control.baseline_sha256` is the digest of the baseline *with* its text in every mode, so one
 agent's code reports one digest whatever the span carries, and a change to a prompt is still a change.
+With content capture off it is the digest of the structure-only baseline instead: a digest of the text
+could confirm a guess at a short prompt, so there a change to text alone does not change it.
 It can be checked against `agent_control.baseline` only when the content is `'text'` and nothing was
 reduced. `agent_control.baseline_bytes` is the size of the baseline the span reports, before any
 reduction.
