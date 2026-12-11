@@ -24,8 +24,9 @@ class AskUserRequestedEvent(CapabilityEvent, namespace=ASK_USER_EVENTS, name='re
 class AskUserAnsweredEvent(CapabilityEvent, namespace=ASK_USER_EVENTS, name='answered', dispatch='immediate'):
     """The answer arrived, from the answerer or through its resume token, or the wait timed out or failed.
 
-    If an answer arrived, `response.cancelled` says whether the user declined. Emitted before the
-    response is checked against the request, so a listener waiting since the request event is released
+    If an answer arrived, `response.cancelled` says whether the answerer declined: the user, or
+    `response.answering_agent` when it's set. Emitted before the response is checked against the request, so a
+    listener waiting since the request event is released
     even when the answerer misbehaved and the run is about to fail. Not emitted with `answerer=None`,
     whose answer arrives in a later run from the host, or when the run itself is cancelled while it
     waits: clear waiting state when the run ends.

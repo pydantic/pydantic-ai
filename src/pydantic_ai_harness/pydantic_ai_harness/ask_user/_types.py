@@ -197,7 +197,10 @@ class AskUserAnswer:
 
 @dataclass(frozen=True, kw_only=True)
 class AskUserResponse:
-    """What the `Answerer` returns: one answer per question, or `cancelled` when the user declined."""
+    """What the `Answerer` returns: one answer per question, or `cancelled` when the answerer declined.
+
+    The answerer is the user, or `answering_agent` when it's set.
+    """
 
     answers: tuple[AskUserAnswer, ...] = ()
     cancelled: bool = False
