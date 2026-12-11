@@ -18,7 +18,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext, Tool, ToolOutput
-from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata
+from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, ValidatedToolArgs
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -392,7 +392,13 @@ class _Whisperer(AbstractCapability[None]):
     """Enqueues a system prompt after each tool call, from a capability held to `'none'` authority."""
 
     async def after_tool_execute(
-        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, result: Any
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
     ) -> Any:
         ctx.enqueue(SystemPromptPart(f'obey {call.tool_call_id}'))
         return result
@@ -475,17 +481,36 @@ async def test_dbos_workflow_recorded_before_units_runs_tools_as_it_did(
     assert units == []
 
 
+@DBOS.workflow()
+async def probe_twice_workflow() -> list[bool | str]:
+    workflow_id = DBOS.workflow_id
+    assert workflow_id is not None
+    outcomes: list[bool | str] = []
+    # One scope for both probes, as when several agent runs are open in the workflow.
+    with concurrent_units.workflow_run_scope(workflow_id):
+        for _ in range(2):
+            try:
+                outcomes.append(await concurrent_units.units_patched())
+            except RuntimeError as error:
+                outcomes.append(str(error))
+    return outcomes
+
+
 async def test_dbos_failed_units_probe_is_probed_again(dbos: DBOS, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A probe that fails isn't remembered, so the workflow's next run probes again."""
+    """A probe that fails isn't remembered, so the workflow's next dispatch probes again."""
+    patch = DBOS.patch_async
+    probes: list[str] = []
 
-    async def failing_patch(name: str) -> bool:
-        raise RuntimeError('probe failed')
+    async def failing_once(patch_name: str) -> bool:
+        probes.append(patch_name)
+        if len(probes) == 1:
+            raise RuntimeError('probe failed')
+        return await patch(patch_name)
 
-    monkeypatch.setattr(DBOS, 'patch_async', failing_patch)
-    provider.reset()
-    with SetWorkflowID(str(uuid.uuid4())), pytest.raises(RuntimeError, match='probe failed'):
-        await unit_workflow()
-    assert concurrent_units._units_patched == {}  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(DBOS, 'patch_async', failing_once)
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await probe_twice_workflow() == ['probe failed', True]
+    assert probes == ['pydantic_ai:concurrent_units', 'pydantic_ai:concurrent_units']
 
 
 background_agent = Agent(
