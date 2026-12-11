@@ -3,8 +3,12 @@
 import io
 import json
 import os
+import stat
 import subprocess
+import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import NoReturn
 
 import anyio
 import pytest
@@ -14,18 +18,28 @@ from rich.console import Console
 from rich.text import Text
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WrapperCapability
-from pydantic_ai.messages import Authority
+from pydantic_ai.agent.wrapper import WrapperAgent
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    CombinedCapability,
+    LocalWorkspace,
+    WrapperCapability,
+)
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import Authority, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces.workspace import workspace_layers
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
+from pydantic_ai_pax.app import _decide_trust, create_stock_agent  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.cli import cli, headless, web
 from pydantic_ai_pax.commands import config_command
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.process import ClaiProcess
-from pydantic_ai_pax.runtime.session import Session, folder_authority, run_folder_authority
+from pydantic_ai_pax.runtime.session import ConversationWorkspace, Session, folder_authority, run_folder_authority
 from pydantic_ai_pax.runtime.session_runtime import PINNED_TRUST_NOTE, SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -324,6 +338,485 @@ async def test_the_answer_applies_to_an_agents_own_workspace(
         assert workspace.authority == 'operator', "the agent's own instance is left alone"
     finally:
         await shell.close('exit')
+
+
+@pytest.fixture
+def fake_bwrap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A fake `bwrap` on `PATH` and an existing `HOME`, so `BubblewrapWorkspace` can resolve paths in tests."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    fake = bin_dir / 'bwrap'
+    fake.write_text('#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n', encoding='utf-8')
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv('PATH', f'{bin_dir}:/usr/bin:/bin')
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    return fake
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='bubblewrap needs a POSIX shell')
+@pytest.mark.parametrize(
+    'wrap',
+    ['direct', 'own-id', 'bubblewrap', 'bubblewrap-grouped'],
+)
+async def test_an_agents_wrapped_launch_workspace_gets_the_trust_answer_and_keeps_its_wrapper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_bwrap: Path, wrap: str
+) -> None:
+    """A launch-folder `LocalWorkspace` inside an agent wrapper gets the folder's trust without losing its wrapper."""
+    launch = tmp_path / 'launch'
+    launch.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(launch.resolve(), trusted=False)
+    monkeypatch.chdir(launch)
+    own = LocalWorkspace[None]('.')
+    wrapped: AbstractCapability[None]
+    if wrap == 'direct':
+        wrapped = WrapperCapability[None](own)
+    elif wrap == 'own-id':
+        wrapped = WrapperCapability[None](own, id='wrapped')
+    elif wrap == 'bubblewrap':
+        wrapped = BubblewrappedWorkspace[None](own)
+    else:
+        wrapped = BubblewrappedWorkspace[None](CombinedCapability([own]))
+
+    layers: list[list[type[object]]] = []
+
+    class LayerProbe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            layers.append(workspace_layers(ctx.workspace))
+
+    shell, probe = agent_shell(launch, store, wrapped, LayerProbe(), agent_folder=launch.resolve())
+    try:
+        await shell.session.prompt('untrusted')
+        await shell.commands.execute_async('/trust yes')
+        await shell.session.prompt('trusted')
+        await shell.commands.execute_async('/trust no')
+        await shell.session.prompt('revoked')
+        assert probe.seen == ['none', 'operator', 'none']
+        if wrap.startswith('bubblewrap'):
+            assert all(BubblewrapWorkspace in seen for seen in layers)
+        assert own.authority == 'operator', "the agent's own instance is left alone"
+    finally:
+        await shell.close('exit')
+
+
+async def test_a_launch_workspace_behind_an_agent_sandbox_gets_the_trust_answer_without_hijacking_the_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An agent sandbox listed first keeps the run; when it declines, the launch workspace behind it gets the trust answer."""
+    launch, other = tmp_path / 'launch', tmp_path / 'other'
+    launch.mkdir()
+    other.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(launch.resolve(), trusted=False)
+    monkeypatch.chdir(launch)
+
+    active = [True]
+
+    class ConditionalSandbox(AbstractCapability[None]):
+        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+            return LocalWorkspaceBackend(other) if active[0] else None
+
+    refs: list[WorkspaceRef | None] = []
+
+    class RefProbe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            refs.append(ctx.workspace.ref)
+
+    shell, probe = agent_shell(
+        launch,
+        store,
+        ConditionalSandbox(),
+        LocalWorkspace[None]('.', id='local'),
+        RefProbe(),
+        agent_folder=launch.resolve(),
+    )
+    try:
+        await shell.session.prompt('sandbox-run')
+        active[0] = False
+        await shell.session.prompt('local-untrusted')
+        await shell.commands.execute_async('/trust yes')
+        await shell.session.prompt('local-trusted')
+        assert refs == [
+            WorkspaceRef(provider='local', id=str(other.resolve())),
+            WorkspaceRef(provider='local', id=str(launch.resolve())),
+            WorkspaceRef(provider='local', id=str(launch.resolve())),
+        ]
+        assert probe.seen == ['operator', 'none', 'operator']
+    finally:
+        await shell.close('exit')
+
+
+async def test_an_agents_launch_workspace_without_an_id_gets_the_trust_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A launch-folder `LocalWorkspace(id=None)` gets the folder's trust while keeping `read_only`."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path.resolve(), trusted=False)
+    monkeypatch.chdir(tmp_path)
+    own = LocalWorkspace[None]('.', id=None, read_only=True)
+    read_only_seen: list[bool] = []
+
+    class ReadOnlyProbe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            read_only_seen.append(ctx.workspace.read_only)
+
+    shell, probe = agent_shell(tmp_path, store, own, ReadOnlyProbe(), agent_folder=tmp_path.resolve())
+    try:
+        await shell.session.prompt('untrusted')
+        await shell.commands.execute_async('/trust yes')
+        await shell.session.prompt('trusted')
+        assert probe.seen == ['none', 'operator']
+        assert read_only_seen == [True, True]
+        assert own.authority == 'operator'
+    finally:
+        await shell.close('exit')
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='bubblewrap needs a POSIX shell')
+@pytest.mark.parametrize('shape', ['bare-ro', 'id-none', 'bubblewrap'])
+async def test_a_caller_plugin_launch_workspace_gets_the_trust_answer(
+    tmp_path: Path, fake_bwrap: Path, shape: str
+) -> None:
+    """A launch-folder `LocalWorkspace` passed in `plugins` (`chat()` launchers) gets the folder's trust too."""
+    launch = tmp_path / 'launch'
+    launch.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(launch.resolve(), trusted=False)
+    if shape == 'bare-ro':
+        own = LocalWorkspace[None](launch, read_only=True)
+        plugin: AbstractCapability[None] = own
+    elif shape == 'id-none':
+        own = LocalWorkspace[None](launch, id=None)
+        plugin = own
+    else:
+        own = LocalWorkspace[None](launch)
+        plugin = BubblewrappedWorkspace[None](own)
+
+    probe = AuthorityProbe()
+    read_only_seen: list[bool] = []
+    layers: list[list[type[object]]] = []
+
+    class DetailsProbe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            read_only_seen.append(ctx.workspace.read_only)
+            layers.append(workspace_layers(ctx.workspace))
+
+    shell = shell_in(launch, store, plugin, probe, DetailsProbe())
+    try:
+        await shell.session.prompt('untrusted')
+        await shell.commands.execute_async('/trust yes')
+        await shell.session.prompt('trusted')
+        assert probe.seen == ['none', 'operator']
+        if shape == 'bare-ro':
+            assert read_only_seen == [True, True]
+        if shape == 'bubblewrap':
+            assert all(BubblewrapWorkspace in seen for seen in layers)
+        assert own.authority == 'operator'
+    finally:
+        await shell.close('exit')
+
+
+async def test_caller_same_id_read_only_workspace_keeps_precedence_and_gets_lowered(tmp_path: Path) -> None:
+    """A caller's read-only same-id launch workspace overrides the agent's writable one and still gets the trust answer."""
+    launch = tmp_path / 'launch'
+    launch.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(launch.resolve(), trusted=False)
+
+    probe = AuthorityProbe()
+    read_only_seen: list[bool] = []
+
+    class ReadOnlyProbe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            read_only_seen.append(ctx.workspace.read_only)
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        output_type=str,
+        capabilities=[LocalWorkspace[None](launch)],
+    )
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(LocalWorkspace[None](launch, read_only=True), probe, ReadOnlyProbe()),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=launch,
+    )
+    try:
+        await shell.session.prompt('go')
+        assert probe.seen == ['none']
+        assert read_only_seen == [True]
+    finally:
+        await shell.close('exit')
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='bubblewrap needs a POSIX shell')
+async def test_read_only_sibling_precedence_is_kept_when_lowering_wrapped_launch_workspace(
+    tmp_path: Path, fake_bwrap: Path
+) -> None:
+    """A writable sibling in an agent wrapper is not promoted over a caller's read-only override while the launch sibling is lowered."""
+    launch, other = tmp_path / 'launch', tmp_path / 'other'
+    launch.mkdir()
+    other.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(launch.resolve(), trusted=False)
+
+    probe = AuthorityProbe()
+    read_only_seen: list[bool] = []
+    layers: list[list[type[object]]] = []
+    refs: list[WorkspaceRef | None] = []
+
+    class SiblingProbe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            read_only_seen.append(ctx.workspace.read_only)
+            layers.append(workspace_layers(ctx.workspace))
+            refs.append(ctx.workspace.ref)
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        output_type=str,
+        capabilities=[
+            BubblewrappedWorkspace[None](
+                CombinedCapability([LocalWorkspace[None](other, id='other'), LocalWorkspace[None](launch, id='local')])
+            )
+        ],
+    )
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(LocalWorkspace[None](other, id='other', read_only=True), probe, SiblingProbe()),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=launch,
+    )
+    try:
+        await shell.session.prompt('other-first')
+        # Resume in the launch folder's workspace ref so `'other'` declines and `'local'` runs.
+        launch_ref = WorkspaceRef(provider='local', id=str(launch.resolve()))
+        shell.session.replace_messages([ModelResponse(parts=[TextPart('ok')], workspace_ref=launch_ref)])
+        await shell.session.prompt('launch-second')
+        assert refs == [WorkspaceRef(provider='local', id=str(other.resolve())), launch_ref]
+        assert read_only_seen == [True, False]
+        assert probe.seen == ['operator', 'none']
+        assert BubblewrapWorkspace in layers[1]
+    finally:
+        await shell.close('exit')
+
+
+async def test_untrusted_launch_workspace_caps_per_path_grants_and_keeps_none_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Per-path grants (relative, symlink, `~`, ancestor) cannot elevate an untrusted folder; `'none'` and outside grants stay."""
+    home = tmp_path / 'home'
+    launch = home / 'project'
+    (launch / 'sub').mkdir(parents=True)
+    (launch / 'vendor').mkdir()
+    outside = home / 'global_rules'
+    outside.mkdir()
+    link_to_sub = tmp_path / 'link_to_sub'
+    link_to_sub.symlink_to(launch / 'sub')
+
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.chdir(launch)
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(launch.resolve(), trusted=False)
+
+    own = LocalWorkspace[None](
+        '.',
+        path_authority={
+            'sub': 'operator',
+            '../project/sub': 'user',
+            str(link_to_sub): 'operator',
+            '~/project/sub': 'operator',
+            '~': 'operator',
+            'vendor': 'none',
+            '~/global_rules/AGENTS.md': 'operator',
+        },
+    )
+    seen: list[dict[str, Authority]] = []
+
+    class PathProbe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(
+                {
+                    'root': await ctx.workspace.authority_of('AGENTS.md'),
+                    'sub': await ctx.workspace.authority_of('sub/AGENTS.md'),
+                    'link': await ctx.workspace.authority_of(str(link_to_sub / 'AGENTS.md')),
+                    'vendor': await ctx.workspace.authority_of('vendor/AGENTS.md'),
+                    'outside': await ctx.workspace.authority_of(str(outside / 'AGENTS.md')),
+                }
+            )
+
+    shell, _ = agent_shell(launch, store, own, PathProbe(), agent_folder=launch.resolve())
+    try:
+        await shell.session.prompt('untrusted')
+        await shell.commands.execute_async('/trust yes')
+        await shell.session.prompt('trusted')
+        assert seen == [
+            {'root': 'none', 'sub': 'none', 'link': 'none', 'vendor': 'none', 'outside': 'operator'},
+            {'root': 'operator', 'sub': 'user', 'link': 'user', 'vendor': 'none', 'outside': 'operator'},
+        ]
+    finally:
+        await shell.close('exit')
+
+
+async def test_stock_agent_deferred_and_unrelated_wrappers_compose_with_trust(tmp_path: Path) -> None:
+    """`StockAgent` rebinding, capability functions, deferred groups, and unrelated wrappers compose with trust lowering."""
+    launch, other = tmp_path / 'launch', tmp_path / 'other'
+    launch.mkdir()
+    other.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(launch.resolve(), trusted=False)
+
+    probe = AuthorityProbe()
+    vendor_seen: list[Authority] = []
+
+    class VendorProbe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            vendor_seen.append(await ctx.workspace.authority_of('vendor/AGENTS.md'))
+
+    own = LocalWorkspace[None](launch, read_only=True, path_authority={'vendor': 'none'})
+    deferred_cap = Capability[None](id='deferred_cap', defer_loading=True)
+    unrelated_wrapper = WrapperCapability[None](LocalWorkspace[None](other, id='other'))
+    shell = create_shell(
+        create_stock_agent(TestModel(call_tools=[])),
+        deps=None,
+        plugins=(
+            own,
+            lambda ctx: None,
+            unrelated_wrapper,
+            deferred_cap,
+            probe,
+            VendorProbe(),
+        ),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=launch,
+    )
+    try:
+        await shell.session.prompt('untrusted')
+        await shell.commands.execute_async('/trust yes')
+        await shell.session.prompt('trusted')
+        assert probe.seen == ['none', 'operator']
+        assert vendor_seen == ['none', 'none']
+        assert own.authority == 'operator'
+    finally:
+        await shell.close('exit')
+
+
+async def test_override_unavailable_falls_back_for_promotable_and_fails_closed_otherwise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When `agent.override` is unavailable, bare promotable workspaces fall back to append-a-copy; wrapped ones fail closed."""
+    launch = tmp_path / 'launch'
+    launch.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(launch.resolve(), trusted=False)
+
+    def reject_override(*, capabilities: object = None) -> NoReturn:
+        raise UserError('cannot override capabilities')
+
+    bare_own = LocalWorkspace[None](launch)
+    shell, probe = agent_shell(launch, store, bare_own, agent_folder=launch.resolve())
+    monkeypatch.setattr(shell.session.agent, 'override', reject_override)
+    try:
+        await shell.session.prompt('fallback-bare')
+        assert probe.seen == ['none']
+        assert bare_own.authority == 'operator'
+    finally:
+        await shell.close('exit')
+
+    wrapped_shell, _ = agent_shell(launch, store, WrapperCapability[None](LocalWorkspace[None](launch)))
+    monkeypatch.setattr(wrapped_shell.session.agent, 'override', reject_override)
+    try:
+        with pytest.raises(UserError, match='cannot override capabilities'):
+            await wrapped_shell.session.prompt('wrapped-fails-closed')
+    finally:
+        await wrapped_shell.close('exit')
+
+
+async def test_opaque_agent_still_lowers_caller_plugin_and_conversation_workspace_short_circuits(
+    tmp_path: Path,
+) -> None:
+    """An `AbstractAgent` without `root_capability` still lowers caller plugins; a supplying `ConversationWorkspace` short-circuits."""
+    launch, other = tmp_path / 'launch', tmp_path / 'other'
+    launch.mkdir()
+    other.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(launch.resolve(), trusted=False)
+
+    class OpaqueAgent(WrapperAgent[None, str]):
+        @property
+        def root_capability(self) -> CombinedCapability[None]:
+            raise NotImplementedError
+
+    probe = AuthorityProbe()
+    opaque = OpaqueAgent(Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str))
+    shell = create_shell(
+        opaque,
+        deps=None,
+        plugins=(LocalWorkspace[None](launch), lambda ctx: None, probe),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=launch,
+    )
+    try:
+        await shell.session.prompt('opaque-untrusted')
+        assert probe.seen == ['none']
+    finally:
+        await shell.close('exit')
+
+    class ActiveSandbox(ConversationWorkspace[None]):
+        def supplies(self, messages: Sequence[ModelMessage]) -> bool:
+            return True
+
+        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+            return LocalWorkspaceBackend(other)
+
+    sandbox_probe = AuthorityProbe()
+    sandbox_shell = create_shell(
+        Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str, capabilities=[LocalWorkspace(launch)]),
+        deps=None,
+        plugins=(ActiveSandbox(), sandbox_probe),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=launch,
+    )
+    try:
+        await sandbox_shell.session.prompt('sandbox-active')
+        assert sandbox_probe.seen == ['operator']
+    finally:
+        await sandbox_shell.close('exit')
 
 
 async def test_a_live_move_keeps_the_answer_about_the_folder_the_agent_is_pinned_to(

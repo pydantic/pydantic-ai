@@ -8,7 +8,7 @@ import sys
 import threading
 import weakref
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, AsyncExitStack, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
@@ -908,18 +908,195 @@ def agent_workspace(
     """
     if _conversation_supplies(configured, messages) or (own := _promotable(configured, folder, run_level)) is None:
         return None
-    set_up: AbstractCapability[DepsT] = own
-    if own.authority == 'operator':
-        own_paths = _absolute(own.path_authority, Path(own.working_dir))
-        paths: dict[str, Authority] = {**_capped(_absolute(path_authority, folder), own_paths), **own_paths}
-        # A copy, not `replace`, which would drop a `with_authority` ceiling.
-        set_up = promoted = shallow_copy(own)
-        promoted.authority = authority
-        promoted.path_authority = paths or None
-        promoted.__post_init__()
+    set_up: AbstractCapability[DepsT] = (
+        _lower_local_workspace(own, folder, authority=authority, path_authority=path_authority, apply_pax_paths=True)
+        if own.authority == 'operator'
+        else own
+    )
     for wrapper in _local_wrappers(configured):
         set_up = wrapper(set_up)
     return None if set_up is own else set_up
+
+
+def _lower_local_workspace(
+    own: LocalWorkspace[DepsT],
+    folder: Path,
+    *,
+    authority: Authority,
+    path_authority: Mapping[str, Authority] | None = None,
+    apply_pax_paths: bool = False,
+) -> LocalWorkspace[DepsT]:
+    """A copy of `own` at `authority` with its folder grants capped, leaving `own` untouched."""
+    own_root = Path(os.path.normpath(own.working_dir))
+    own_paths = _absolute(own.path_authority, own_root)
+    capped_own = _cap_own_path_authority(own_paths, own_root=own_root, folder=folder, authority=authority)
+    paths: dict[str, Authority] = (
+        {**_capped(_absolute(path_authority, folder), capped_own), **capped_own} if apply_pax_paths else capped_own
+    )
+    # A copy, not `replace`, which would drop a `with_authority` ceiling.
+    promoted = shallow_copy(own)
+    promoted.authority = authority
+    promoted.path_authority = paths or None
+    promoted.__post_init__()
+    return promoted
+
+
+def _within_folder(
+    written: Path, target: Path | None, own_real: Path, folder_real: Path, roots: Sequence[Path]
+) -> bool:
+    return (
+        target is None
+        or target.is_relative_to(own_real)
+        or target.is_relative_to(folder_real)
+        or any(written.is_relative_to(root) for root in roots)
+    )
+
+
+def _contains_folder(written: Path, target: Path, own_real: Path, folder_real: Path, roots: Sequence[Path]) -> bool:
+    return (
+        own_real.is_relative_to(target)
+        or folder_real.is_relative_to(target)
+        or any(root.is_relative_to(written) for root in roots)
+    )
+
+
+def _cap_own_path_authority(
+    own_paths: Mapping[str, Authority], *, own_root: Path, folder: Path, authority: Authority
+) -> dict[str, Authority]:
+    """Cap `own_paths` entries inside or containing the untrusted folder at `authority`, keeping `'none'` and outside grants."""
+    if not own_paths or authority == 'operator':
+        return dict(own_paths)
+    folder_norm = Path(os.path.normpath(folder))
+    own_real = _resolved(own_root) or own_root
+    folder_real = _resolved(folder_norm) or folder_norm
+    roots = tuple(dict.fromkeys((own_root, own_real, folder_norm, folder_real)))
+    capped: dict[str, Authority] = {}
+    has_elevating_ancestor = False
+    for path, level in own_paths.items():
+        written = Path(path)
+        target = _resolved(written)
+        if _within_folder(written, target, own_real, folder_real, roots):
+            capped[path] = min(level, authority, key=_RANK.__getitem__)
+            continue
+        capped[path] = level
+        if (
+            target is not None
+            and _RANK[level] > _RANK[authority]
+            and _contains_folder(written, target, own_real, folder_real, roots)
+        ):
+            has_elevating_ancestor = True
+    if has_elevating_ancestor:
+        # Cap each root spelling so an ancestor grant such as `'~'` cannot elevate the untrusted folder,
+        # without raising a folder already lowered by a closer ancestor.
+        root_levels = _capped({str(root): authority for root in roots}, capped)
+        for root, level in root_levels.items():
+            capped[root] = min(level, capped.get(root, level), key=_RANK.__getitem__)
+    return capped
+
+
+@dataclass(kw_only=True)
+class _WorkspaceRewriter(Generic[DepsT]):
+    """In-place `LocalWorkspace` rewriter for one run."""
+
+    folder: Path
+    authority: Authority
+    promotable: tuple[LocalWorkspace[DepsT], AbstractCapability[DepsT]] | None = None
+    lowered_non_promotable: bool = field(default=False, init=False)
+
+    def rewrite_leaf(self, workspace: LocalWorkspace[DepsT]) -> AbstractCapability[DepsT]:
+        if self.promotable is not None and workspace is self.promotable[0]:
+            return self.promotable[1]
+        if self.authority != 'operator' and workspace.authority == 'operator' and works_in(workspace, self.folder):
+            self.lowered_non_promotable = True
+            return _lower_local_workspace(workspace, self.folder, authority=self.authority)
+        return workspace
+
+
+@dataclass(frozen=True, kw_only=True)
+class _WorkspacePlan(Generic[DepsT]):
+    """In-place workspace rewrites computed off the event loop for one run."""
+
+    agent_capabilities: list[AbstractCapability[DepsT]] | None
+    run_capabilities: list[AgentCapability[DepsT]]
+    fallback: AbstractCapability[DepsT] | None
+    set_up_root: tuple[Path, str] | None
+
+
+def _rewrite_capability(
+    capability: AbstractCapability[DepsT],
+    transform: Callable[[LocalWorkspace[DepsT]], AbstractCapability[DepsT]],
+) -> AbstractCapability[DepsT]:
+    """Rewrite matching non-deferred `LocalWorkspace`s inside `capability`, keeping wrappers and groups in place."""
+    if capability.defer_loading is True:
+        return capability
+    if isinstance(capability, LocalWorkspace):
+        return transform(capability)
+    if isinstance(capability, WrapperCapability):
+        new_wrapped = _rewrite_capability(capability.wrapped, transform)
+        if new_wrapped is capability.wrapped:
+            return capability
+        copied = shallow_copy(capability)
+        copied.wrapped = new_wrapped
+        return copied
+    if isinstance(capability, CombinedCapability):
+        replaced = capability.visit_and_replace(lambda child: _rewrite_capability(child, transform))
+        assert replaced is not None
+        return replaced
+    return capability
+
+
+def _rewrite_agent_capabilities(
+    agent_caps: Sequence[AbstractCapability[DepsT]] | None, rewriter: _WorkspaceRewriter[DepsT]
+) -> list[AbstractCapability[DepsT]] | None:
+    if agent_caps is None:
+        return None
+    candidate = [_rewrite_capability(cap, rewriter.rewrite_leaf) for cap in agent_caps]
+    return candidate if any(new is not old for new, old in zip(candidate, agent_caps)) else None
+
+
+def _rewrite_run_capabilities(
+    run_caps: Sequence[AgentCapability[DepsT]], folder: Path, authority: Authority
+) -> list[AgentCapability[DepsT]]:
+    if authority == 'operator':
+        return list(run_caps)
+    rewriter = _WorkspaceRewriter[DepsT](folder=folder, authority=authority)
+    return [
+        _rewrite_capability(cast('AbstractCapability[DepsT]', cap), rewriter.rewrite_leaf)
+        if isinstance(cap, AbstractCapability)
+        else cap
+        for cap in run_caps
+    ]
+
+
+def _plan_workspace_overrides(
+    agent_caps: Sequence[AbstractCapability[DepsT]] | None,
+    run_caps: Sequence[AgentCapability[DepsT]],
+    configured: Sequence[AgentCapability[DepsT]],
+    folder: Path,
+    messages: Sequence[ModelMessage],
+    *,
+    run_level: Sequence[AgentCapability[DepsT]],
+    authority: Authority,
+    path_authority: Mapping[str, Authority] | None,
+) -> _WorkspacePlan[DepsT]:
+    """Compute in-place agent and run-level `LocalWorkspace` rewrites; resolves links, so call off the event loop."""
+    if _conversation_supplies(configured, messages):
+        return _WorkspacePlan(agent_capabilities=None, run_capabilities=list(run_caps), fallback=None, set_up_root=None)
+    promotable_set_up = agent_workspace(
+        configured, folder, messages, run_level=run_level, authority=authority, path_authority=path_authority
+    )
+    if promotable_set_up is None and authority == 'operator':
+        return _WorkspacePlan(agent_capabilities=None, run_capabilities=list(run_caps), fallback=None, set_up_root=None)
+    promotable = _promotable(configured, folder, run_level) if promotable_set_up is not None else None
+    paired = (promotable, promotable_set_up) if promotable is not None and promotable_set_up is not None else None
+    set_up_root = (folder, os.path.normpath(promotable.working_dir)) if promotable is not None else None
+    agent_rewriter = _WorkspaceRewriter(folder=folder, authority=authority, promotable=paired)
+    return _WorkspacePlan(
+        agent_capabilities=_rewrite_agent_capabilities(agent_caps, agent_rewriter),
+        run_capabilities=_rewrite_run_capabilities(run_caps, folder, authority),
+        fallback=None if agent_rewriter.lowered_non_promotable else promotable_set_up,
+        set_up_root=set_up_root,
+    )
 
 
 _RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
@@ -1898,18 +2075,19 @@ class Session(Generic[DepsT, OutputT]):
         try:
             with session_context(self.summary.id), self._folder_authority():
                 _, capabilities = self._bind(await self._models())
-                await self._add_local_workspace(capabilities)
-                await self.agent.run(
-                    "Run the user's Monty cell.",
-                    output_type=str,
-                    deps=self.deps,
-                    model=cell.model(),
-                    message_history=[],
-                    conversation_id=self.summary.id,
-                    capabilities=capabilities,
-                    metadata={MONTY_CELL: True},
-                    event_stream_handler=self._stream,
-                )
+                agent_override, _ = await self._add_local_workspace(capabilities)
+                with agent_override:
+                    await self.agent.run(
+                        "Run the user's Monty cell.",
+                        output_type=str,
+                        deps=self.deps,
+                        model=cell.model(),
+                        message_history=[],
+                        conversation_id=self.summary.id,
+                        capabilities=capabilities,
+                        metadata={MONTY_CELL: True},
+                        event_stream_handler=self._stream,
+                    )
         finally:
             self._run_context = self._last_context = None
             self._running = False
@@ -1933,19 +2111,20 @@ class Session(Generic[DepsT, OutputT]):
             with session_context(self.summary.id), self._folder_authority(), self.delegations.bind():
                 run_model, capabilities = self._bind(await self._models())
                 capabilities.append(script)
-                await self._add_local_workspace(capabilities)
-                await self.agent.run(
-                    "Resume the user's task.",
-                    output_type=str,
-                    deps=self.deps,
-                    # The session's model, which a task that inherits its parent's runs on.
-                    model=run_model,
-                    message_history=[],
-                    conversation_id=self.summary.id,
-                    capabilities=capabilities,
-                    usage_limits=self.usage_limits,
-                    metadata={TASK_PROMPT: True},
-                )
+                agent_override, _ = await self._add_local_workspace(capabilities)
+                with agent_override:
+                    await self.agent.run(
+                        "Resume the user's task.",
+                        output_type=str,
+                        deps=self.deps,
+                        # The session's model, which a task that inherits its parent's runs on.
+                        model=run_model,
+                        message_history=[],
+                        conversation_id=self.summary.id,
+                        capabilities=capabilities,
+                        usage_limits=self.usage_limits,
+                        metadata={TASK_PROMPT: True},
+                    )
         finally:
             _TASK_MODELS.reset(token)
             await self._settle_models(models, known)
@@ -1977,12 +2156,38 @@ class Session(Generic[DepsT, OutputT]):
         trust = self.trust or self.folder_trust
         return 'operator' if trust is None else trust.authority
 
-    async def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
-        """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
+    def _agent_root_capabilities(self) -> Sequence[AbstractCapability[DepsT]] | None:
+        try:
+            return self.agent.root_capability.capabilities
+        except NotImplementedError:
+            return None
 
-        The agent's own `LocalWorkspace` in the folder Pax picked gets the same setup (`agent_workspace`). With
-        `agent_folder` set (`--agent`), Pax adds none of its own and returns `False`. It reads `trust` once: its
-        authority goes to the run's `folder_authority`, the agent's own workspace and Pax's.
+    @contextmanager
+    def _override_agent_capabilities(
+        self,
+        agent_caps: Sequence[AbstractCapability[DepsT]],
+        run_capabilities: list[AgentCapability[DepsT]],
+        fallback: AbstractCapability[DepsT] | None,
+    ) -> Generator[None]:
+        """Install `agent_caps` via `agent.override`, falling back to run-level append only when `fallback` covers it."""
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(self.agent.override(capabilities=agent_caps))
+            except (NotImplementedError, UserError):
+                if fallback is None:
+                    raise
+                run_capabilities.append(fallback)
+            yield
+
+    async def _add_local_workspace(
+        self, capabilities: list[AgentCapability[DepsT]]
+    ) -> tuple[AbstractContextManager[None], bool]:
+        """Set up launch-folder `LocalWorkspace`s in place and add Pax's own unless a configured one supplies it.
+
+        Returns `(agent_override, added_local)`: `agent_override` installs any rewritten agent capabilities via
+        `agent.override(capabilities=...)` for the run, and `added_local` is whether Pax appended its own workspace.
+        With `agent_folder` set (`--agent`), Pax adds none of its own and returns `False`. It reads `trust` once:
+        its authority goes to the run's `folder_authority`, configured launch workspaces, and Pax's own.
         """
         configured = self.configured_capabilities
         authority = self._authority()
@@ -2002,9 +2207,11 @@ class Session(Generic[DepsT, OutputT]):
         set_folder_authority(self.workspace, authority, session_paths)
         folder = folder_pax_picked(Path(self.workspace), agent_folder=self.agent_folder)
         path_authority = session_paths if folder == Path(self.workspace) else await path_authority_in(folder)
-        own = await to_thread.run_sync(
+        plan = await to_thread.run_sync(
             partial(
-                agent_workspace,
+                _plan_workspace_overrides,
+                self._agent_root_capabilities(),
+                capabilities,
                 configured,
                 folder,
                 self._messages,
@@ -2013,23 +2220,23 @@ class Session(Generic[DepsT, OutputT]):
                 path_authority=path_authority,
             )
         )
-        self._set_up_root = None
-        if own is not None:
-            capabilities.append(own)
-            inner = own
-            while isinstance(inner, WrapperCapability):
-                inner = inner.wrapped
-            self._set_up_root = folder, os.path.normpath(cast('LocalWorkspace[DepsT]', inner).working_dir)
+        capabilities[:] = plan.run_capabilities
+        self._set_up_root = plan.set_up_root
+        agent_override: AbstractContextManager[None] = (
+            self._override_agent_capabilities(plan.agent_capabilities, capabilities, plan.fallback)
+            if plan.agent_capabilities is not None
+            else nullcontext()
+        )
         if self.agent_folder is not None:
-            return False
+            return agent_override, False
         if (
             local := local_workspace(
                 configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
             )
         ) is None:
-            return False
+            return agent_override, False
         capabilities.append(local)
-        return True
+        return agent_override, True
 
     def linked_root(self, folder: Path) -> str | None:
         """The root of the agent's own workspace the last run set up for `folder`, which the footer can't resolve."""
@@ -2051,7 +2258,7 @@ class Session(Generic[DepsT, OutputT]):
 
     async def _bind_prompt(
         self, text: str | None, previous: Sequence[ModelMessage], models: Sequence[str]
-    ) -> tuple[str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
+    ) -> tuple[str | None, list[AgentCapability[DepsT]], Literal['new'] | None, AbstractContextManager[None]]:
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
@@ -2070,7 +2277,8 @@ class Session(Generic[DepsT, OutputT]):
             )
         workspace: Literal['new'] | None = None
         roots: set[str] | None = None
-        if await self._add_local_workspace(capabilities):
+        agent_override, added = await self._add_local_workspace(capabilities)
+        if added:
             roots = {self.workspace}
         elif self.agent_folder is not None and supplies_workspace(self.configured_capabilities):
             roots = local_workspace_roots(self.configured_capabilities)
@@ -2079,7 +2287,7 @@ class Session(Generic[DepsT, OutputT]):
             workspace = 'new'
         if self.usage_limits is not None and not _would_flatten_group(capabilities):
             capabilities.append(_FallbackWrapUp[DepsT]())
-        return run_model, capabilities, workspace
+        return run_model, capabilities, workspace, agent_override
 
     async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:
         """Execute the complete native agent loop, including tool calls."""
@@ -2113,24 +2321,27 @@ class Session(Generic[DepsT, OutputT]):
                         # failed or cancelled observer still finalizes the `running` head saved above.
                         await self._publish()
                         models = await self._models()
-                        run_model, capabilities, workspace = await self._bind_prompt(text, previous, models)
-                        result = await self.agent.run(
-                            content,
-                            deps=self.deps,
-                            model=run_model,
-                            model_settings=self._run_settings(models),
-                            # Run-level, not a capability: composing one more would split a plugin group that
-                            # supplies the workspace into its members. A rebuilt stock agent has them bound already.
-                            instructions=self._user_instructions if self.agent is self._base_agent else None,
-                            retries={'tools': self.tool_retries} if self.tool_retries is not None else None,
-                            message_history=previous,
-                            conversation_id=self.summary.id,
-                            run_id=run_id,
-                            capabilities=capabilities,
-                            workspace=workspace,
-                            usage_limits=self.usage_limits,
-                            event_stream_handler=self._stream,
+                        run_model, capabilities, workspace, agent_override = await self._bind_prompt(
+                            text, previous, models
                         )
+                        with agent_override:
+                            result = await self.agent.run(
+                                content,
+                                deps=self.deps,
+                                model=run_model,
+                                model_settings=self._run_settings(models),
+                                # Run-level, not a capability: composing one more would split a plugin group that
+                                # supplies the workspace into its members. A rebuilt stock agent has them bound already.
+                                instructions=self._user_instructions if self.agent is self._base_agent else None,
+                                retries={'tools': self.tool_retries} if self.tool_retries is not None else None,
+                                message_history=previous,
+                                conversation_id=self.summary.id,
+                                run_id=run_id,
+                                capabilities=capabilities,
+                                workspace=workspace,
+                                usage_limits=self.usage_limits,
+                                event_stream_handler=self._stream,
+                            )
                         self._accepting_steering = False
                         self._messages = result.all_messages()
                         await self._save_completed_turn()
