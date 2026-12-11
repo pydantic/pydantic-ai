@@ -1,4 +1,9 @@
-"""Plugins learn which assistant text the user selected in the live transcript."""
+"""Plugins learn which assistant text the user selected in the live transcript.
+
+Not VCR tests: no model request is involved. The pure helpers (`source_span`, `flow_rows`, `transcript_block`) are
+unit tests of edge cases the painted-screen tests cannot place on purpose, and the rest drive the live prompt and
+shell in process.
+"""
 
 import asyncio
 import io
@@ -69,6 +74,10 @@ class Selections(Plugin):
         ('one two', 'absent', '', None),
         ('one two', ' -- ', '', None),
         ('one two', 'one three', '', None),
+        ('[go](go) go', 'go', 'go ', 'go'),
+        ('See [docs](first) first now', 'first now', 'See docs ', 'first now'),
+        ('a [b](c) d [e](f) b', 'b', 'a b d e ', 'b'),
+        ('a [b](c d', 'c', '', 'c'),
         ('alpha unrelated beta\n\nalpha beta', 'alpha beta', 'alpha unrelated beta', 'alpha beta'),
         (
             'See [the docs](http://x.example/a) first, and the docs first.',

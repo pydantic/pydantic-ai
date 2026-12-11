@@ -4,8 +4,6 @@ import re
 from collections.abc import Sequence
 
 _WORD = re.compile(r'\w+')
-_LINK_TARGET = re.compile(r'\]\(([^)]*)\)')
-"""A Markdown link's destination, whose words the rendering hides."""
 
 
 def flow_rows(rows: Sequence[str], continued: Sequence[bool]) -> str:
@@ -19,11 +17,29 @@ def flow_rows(rows: Sequence[str], continued: Sequence[bool]) -> str:
     return text
 
 
+def _visible_words(source: str) -> list[re.Match[str]]:
+    """The words of `source` the rendering shows: those outside a Markdown link's destination, `](...)`."""
+    hidden: list[range] = []
+    at = source.find('](')
+    while at != -1 and (close := source.find(')', at + 2)) != -1:
+        hidden.append(range(at + 2, close))
+        at = source.find('](', close)
+    words: list[re.Match[str]] = []
+    pending = iter(hidden)
+    current = next(pending, None)
+    for match in _WORD.finditer(source):
+        while current is not None and match.start() >= current.stop:
+            current = next(pending, None)
+        if current is None or match.start() < current.start:
+            words.append(match)
+    return words
+
+
 def source_span(source: str, *, selected: str, preceding: str) -> tuple[int, int] | None:
     """The range of `source` whose words show as `selected`, or `None` when they are not in it.
 
     `preceding` is the rendering above the selection, which tells repeated phrases apart. The range
-    snaps to whole words.
+    snaps to whole words, and spans a link's hidden destination when the selection spans the link.
     """
     words = _WORD.findall(selected)
     if not words:
@@ -33,41 +49,11 @@ def source_span(source: str, *, selected: str, preceding: str) -> tuple[int, int
     occurrence = sum(
         rendered[start : start + len(words)] == words for start in range(len(above)) if above[start] == words[0]
     )
-    matches = list(_WORD.finditer(source))
+    matches = _visible_words(source)
     texts = [match[0] for match in matches]
-    found = {
+    found = [
         (matches[start].start(), matches[start + len(words) - 1].end())
         for start, text in enumerate(texts)
         if text == words[0] and texts[start : start + len(words)] == words
-    }
-    # An exact match and a match across hidden words can both start at one word; the exact one wins.
-    hidden = {
-        span
-        for span in _across_hidden_words(
-            matches, words=words, hidden=[range(*link.span(1)) for link in _LINK_TARGET.finditer(source)]
-        )
-        if span[0] not in {s for s, _ in found}
-    }
-    ranked = sorted(found | hidden)
-    return ranked[min(occurrence, len(ranked) - 1)] if ranked else None
-
-
-def _across_hidden_words(
-    matches: list[re.Match[str]], *, words: list[str], hidden: list[range]
-) -> list[tuple[int, int]]:
-    """Ranges holding `words` in order with only link-destination words between them."""
-    found: list[tuple[int, int]] = []
-    for start, first in enumerate(matches):
-        if first[0] != words[0]:
-            continue
-        end, taken = first.end(), 1
-        for match in matches[start + 1 :]:
-            if taken == len(words):
-                break
-            if match[0] == words[taken]:
-                end, taken = match.end(), taken + 1
-            elif not any(match.start() in link for link in hidden):
-                break
-        if taken == len(words):
-            found.append((first.start(), end))
-    return found
+    ]
+    return found[min(occurrence, len(found) - 1)] if found else None
