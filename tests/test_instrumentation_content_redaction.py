@@ -173,6 +173,8 @@ def _span_text(span: ReadableSpan) -> str:
     for event in span.events:
         parts.append(event.name)
         parts += [f'{key}={value}' for key, value in (event.attributes or {}).items()]
+    for link in span.links:
+        parts += [f'{key}={value}' for key, value in (link.attributes or {}).items()]
     return '\n'.join(parts)
 
 
@@ -1486,6 +1488,10 @@ def _record_with_a_context(ctx: RunContext[None]) -> str:
         pass
     ctx.instrumentation.annotate_tool_call({}, content={'example.later': SECRETS['helper_content']})
     ctx.instrumentation.record_decision('example decision', content={'example.reason': SECRETS['decision_content']})
+    with ctx.instrumentation.open_span(
+        'example linked', parent='run', link_tool_call=True, content={'example.linked': SECRETS['helper_content']}
+    ):
+        pass
     return 'done'
 
 
@@ -1529,6 +1535,12 @@ async def test_no_content_reaches_telemetry_from_the_ctx_helpers(
     assert attributes['execute_tool lookup'].get('example.later') == helper_content
     decision_content = SECRETS['decision_content'] if include_content else None
     assert attributes['example decision'].get('example.reason') == decision_content
+    assert attributes['example linked'].get('example.linked') == helper_content
+    # The link the library adds carries only the call's id, which the `execute_tool` span records whatever the setting.
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert [dict(link.attributes or {}) for link in spans['example linked'].links] == [
+        {'gen_ai.tool.call.id': attributes['execute_tool lookup']['gen_ai.tool.call.id']}
+    ]
 
 
 @dataclass(frozen=True)
