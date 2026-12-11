@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -2724,3 +2725,32 @@ async def test_saved_report_stale_files_loads_in_builds_with_and_without_the_fea
     )
     assert store.plugins() == saved
     await second.close('exit')
+
+
+def test_settings_store_creates_owner_only_directory_and_database(tmp_path: Path) -> None:
+    path = tmp_path / 'nested' / 'pax' / 'config.db'
+    previous_umask = os.umask(0o022)
+    try:
+        store = SettingsStore(path)
+    finally:
+        os.umask(previous_umask)
+    assert store.load() == Settings()
+    if os.name != 'nt':  # pragma: no branch
+        assert path.parent.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_settings_store_tightens_existing_permissions_without_losing_data(tmp_path: Path) -> None:
+    path = tmp_path / 'pax' / 'config.db'
+    store = SettingsStore(path)
+    store.set('model', 'test')
+    store.save_model_settings('test', {'max_tokens': 64})
+    path.parent.chmod(0o755)
+    path.chmod(0o644)
+
+    reopened = SettingsStore(path)
+    assert reopened.load().model == 'test'
+    assert reopened.model_settings('test') == {'max_tokens': 64}
+    if os.name != 'nt':  # pragma: no branch
+        assert path.parent.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600
