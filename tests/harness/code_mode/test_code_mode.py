@@ -4149,6 +4149,62 @@ class TestCodeMode:
         for tc_id in calls:
             assert returns[tc_id].content in (3, 'Hello, World!')
 
+    async def test_sequential_tool_runs_at_its_call_and_delivers_at_the_await(self) -> None:
+        """A sequential tool finishes before the next call starts, but its result and error arrive at the `await`."""
+        log: list[str] = []
+
+        async def first() -> str:
+            """Runs alone."""
+            log.append('first:start')
+            await asyncio.sleep(0)
+            log.append('first:end')
+            return 'one'
+
+        async def second() -> str:
+            """Starts after `first` finished."""
+            log.append('second:start')
+            return 'two'
+
+        async def broken() -> str:
+            """Fails."""
+            raise ValueError('boom')
+
+        wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(
+            FunctionToolset[object](tools=[Tool(first, sequential=True), Tool(second), Tool(broken, sequential=True)])
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        run_code = (await wrapper.get_tools(ctx))['run_code']
+
+        result = await wrapper.call_tool(
+            'run_code',
+            {'code': 'pending = first()\nother = await second()\n[await pending, other]'},
+            ctx,
+            run_code,
+        )
+
+        assert result.return_value == ['one', 'two']
+        assert log == ['first:start', 'first:end', 'second:start']
+
+        result = await wrapper.call_tool(
+            'run_code',
+            {
+                'code': (
+                    'pending = broken()\n'
+                    'where = "at the call"\n'
+                    'try:\n'
+                    '    await pending\n'
+                    'except ValueError:\n'
+                    '    where = "at the await"\n'
+                    'where'
+                )
+            },
+            ctx,
+            run_code,
+        )
+
+        assert result.return_value == 'at the await'
+
     async def test_sequential_tool_error_surfaces_as_model_retry(self) -> None:
         """An error from an awaited sequential tool surfaces as ModelRetry."""
 

@@ -738,22 +738,20 @@ def _base_description(*, has_os: bool, has_mount: bool, has_clock: bool, host_mo
     return f'{_RUN_CODE_DESCRIPTION_HEAD}\n{restriction}\n{_RUN_CODE_DESCRIPTION_TAIL}'
 
 
-def _functions_header() -> str:
-    """Build the functions-header paragraph for the `run_code` tool description."""
-    return (
-        '\nThe following functions are available inside the sandbox. These functions are already defined'
-        ' in the sandbox; call them by name without redefining or importing them.'
-        ' All parameters are keyword-only.'
-        ' All tool functions are async: invoke them with `await`,'
-        ' e.g. `await tool_name(arg=value)`.'
-        ' Calling without `await` returns an unresolved future, not the value.'
-        # A separate paragraph that leads with the import: next to "without importing them",
-        # models drop `import asyncio` and the first snippet fails the type check.
-        '\n\nTo run calls concurrently, first `import asyncio`, then use `await asyncio.gather(...)`'
-        ' with positional awaitables.'
-        ' Monty does not support `asyncio.gather` keyword arguments or other task creation'
-        ' and wait APIs.'
-    )
+_FUNCTIONS_HEADER = (
+    '\nThe following functions are available inside the sandbox. These functions are already defined'
+    ' in the sandbox; call them by name without redefining or importing them.'
+    ' All parameters are keyword-only.'
+    ' All tool functions are async: invoke them with `await`,'
+    ' e.g. `await tool_name(arg=value)`.'
+    ' Calling without `await` returns an unresolved future, not the value.'
+    # A separate paragraph that leads with the import: next to "without importing them",
+    # models drop `import asyncio` and the first snippet fails the type check.
+    '\n\nTo run calls concurrently, first `import asyncio`, then use `await asyncio.gather(...)`'
+    ' with positional awaitables.'
+    ' Monty does not support `asyncio.gather` keyword arguments or other task creation'
+    ' and wait APIs.'
+)
 
 
 _OUTPUT_FUNCTION_NOTE = (
@@ -2062,7 +2060,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             for td in callable_defs.values()
         ]
 
-        sections = [_functions_header()]
+        sections = [_FUNCTIONS_HEADER]
         if type_blocks:
             sections.append('```python\n' + '\n\n'.join(type_blocks) + '\n```')
         sections.append('```python\n' + '\n\n'.join(function_blocks) + '\n```')

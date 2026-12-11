@@ -705,7 +705,8 @@ class MontyExecutor:
     _slept_seconds: float = field(default=0.0, init=False)
     # Parallel calls deferred but not yet resolved, keyed by Monty call id.
     _pending: dict[int, PendingCall] = field(default_factory=dict[int, PendingCall], init=False)
-    # Parallel results awaited early at a sequential barrier, before their FutureSnapshot is reached.
+    # Outcomes settled before their FutureSnapshot is reached: parallel calls awaited at a sequential
+    # barrier, and the sequential calls themselves.
     _pre_resolved: dict[int, ExternalSettledResult] = field(
         default_factory=dict[int, ExternalSettledResult], init=False
     )

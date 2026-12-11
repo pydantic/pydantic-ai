@@ -385,8 +385,8 @@ _CALL_SITE_SNIPPETS = [
     # into. Going over it resets the session, as running out of memory does.
     'import time\nfor _ in range(3):\n    print("x" * 80)\n    time.sleep(0)',
     'n = await add(a=1, b=1)\nn',
-    # A sequential tool, an error raised at a call site, an undefined name, and a mounted file read
-    # each settle the paused call where it is made instead of deferring it to the await.
+    # An error raised at a call site, an undefined name, and a mounted file read each resume the paused
+    # call directly instead of deferring it. A sequential tool settles at its call but resumes with a future.
     'from pathlib import Path\n'
     'try:\n    add(3, 4)\nexcept TypeError as e:\n    error = str(e)\n'
     'try:\n    missing_name\nexcept NameError:\n    error += " / NameError"\n'
@@ -1467,6 +1467,9 @@ async def test_remote_turns_resume_calls_in_place(
 ) -> None:
     """Calls resolved at the call site resume the stored snapshot with their result, errors included.
 
+    A sequential tool is the exception: it settles at its call and resumes with a future, so its result
+    arrives at the `await`, one turn later.
+
     Every snippet returns what it returns on the workflow-side path, which a `CodeMode` without `id`
     takes, except for an argument with no JSON form, which raises `TypeError` at the call site.
     """
@@ -1515,15 +1518,16 @@ async def test_remote_turns_resume_calls_in_place(
         # Each sleep ends a turn; the third turn's print goes over the cap.
         *['model_request', 'monty_turn', 'monty_turn', 'monty_turn'],
         *['model_request', 'monty_turn', 'monty_turn', 'call_tool', 'monty_turn'],
-        *['model_request', 'monty_turn', 'monty_turn', 'call_tool', 'monty_turn'],
+        # `double` is sequential: it resumes with a settled future, whose `await` takes one more turn.
+        *['model_request', 'monty_turn', 'monty_turn', 'call_tool', 'monty_turn', 'monty_turn'],
         *['model_request', 'monty_turn'],
         *['model_request', 'monty_turn'],
         *['model_request', 'monty_turn', 'monty_turn', 'call_tool', 'monty_turn'],
         *['monty_turn', 'call_tool', 'monty_turn'],
         # The non-UTF-8 argument fails before the tool's activity starts.
         *['model_request', 'monty_turn', 'monty_turn', 'monty_turn'],
-        # Three sleeps use the session's last pauses, and the fourth goes over `max_suspensions`.
-        *['model_request', 'monty_turn', 'monty_turn', 'monty_turn', 'monty_turn', 'model_request'],
+        # Two sleeps use the session's last pauses, and the third goes over `max_suspensions`.
+        *['model_request', 'monty_turn', 'monty_turn', 'monty_turn', 'model_request'],
     ]
 
 
