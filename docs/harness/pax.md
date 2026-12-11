@@ -460,6 +460,12 @@ Each model keeps its own settings. Change them later with `/model settings`, or 
 shortcuts: `/effort high` sets reasoning effort, and `/fast` picks the speed of Codex
 models, ultrafast by default on the models that offer it.
 
+Pax also includes `orcarouter`, `refuseless`, `synthetic` (synthetic.new), and
+`deepinfra`. Use `/login PROVIDER` for an API key, then `/model PROVIDER:MODEL_ID`,
+or set the service's `PROVIDER_API_KEY` environment variable. See the
+[hosted provider reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#orcarouter-refuseless-synthetic-and-deepinfra)
+for endpoints, named accounts, and per-model overrides.
+
 ### Sign in: `/login` and `/accounts`
 
 `/login openai-codex` signs in with your ChatGPT subscription. `/login github-copilot`
@@ -546,7 +552,7 @@ You can also skip Pax and use what it is built on. [`Coder`](coder.md) is a capa
 other, so adding it to an agent of your own gives that agent the same file, shell and context
 tools Pax drives, with no terminal involved:
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import Coder
