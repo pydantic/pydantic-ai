@@ -41,7 +41,7 @@ from ._enqueue import (
     stamp_capability_parts,
 )
 from ._run_durability import RunDurability
-from ._telemetry import RunInstrumentation
+from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
 
@@ -596,6 +596,20 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     Who approved the current tool call, from `DeferredToolResults.answered_by`, set when a resumed call is
     approved. The `Instrumentation` capability records it on the call's `execute_tool` span.
+    """
+
+    _run_span: SpanReference | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The run's span, stored when the context is built so it travels with the context, also into a durable unit.
+    Read through `RunInstrumentation.run_span`. Excluded from equality because span ids differ on every attempt.
+    """
+
+    _tool_call_span: SpanReference | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The `execute_tool` span of the tool call a durable unit's context belongs to, carried in from the dispatching
+    process, where the span is bound for the call instead. Read through `RunInstrumentation.tool_call_span`.
     """
 
     _tool_name_path: ToolNamePath = field(default=(), repr=False, compare=False)

@@ -220,7 +220,10 @@ With the default dynamic toolset transports, a unit gets the run's own `RunConte
 once per run and held for the units, as a non-durable run holds it. An engine whose
 [`dynamic_get_tools`][pydantic_ai.durable_exec.ParameterTransports.dynamic_get_tools] or
 [`dynamic_call`][pydantic_ai.durable_exec.ParameterTransports.dynamic_call] returns a transport of its
-own resolves the toolset again in each unit.
+own resolves the toolset again in each unit. Such a transport should carry
+[`DynamicToolsetCallToolParams.discovered_fingerprint`][pydantic_ai.durable_exec.DynamicToolsetCallToolParams.discovered_fingerprint]
+to the unit, which refuses a call whose rebuilt tool doesn't match the one the run discovered; without it, the unit
+runs the rebuilt tool unchecked.
 
 Every parameter type carries the run's `RunContext` (as `run_context`, or `ctx` on the toolset
 parameters; it is `None` when a suspended response is cancelled outside a run), and that context
