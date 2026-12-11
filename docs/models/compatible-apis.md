@@ -545,6 +545,27 @@ The [API key documentation](https://docs.oracle.com/en-us/iaas/Content/generativ
 !!! note "Allow API keys in an IAM policy"
     An API key works only once an IAM policy lets API keys use Generative AI. To authorize every key in a compartment, create the policy before the key. To limit the policy to one key, create the key first and use its OCID. See [Adding Key Permissions](https://docs.oracle.com/en-us/iaas/Content/generative-ai/add-api-permission.htm) for the policy statements.
 
+### Phase Router {#phase-router}
+
+[Phase Router](https://ai.phase.xyz/) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://ai.phase.xyz/docs) at `https://ai.phase.xyz/v1`. Pass your Phase API key as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'phase',
+    base_url='https://ai.phase.xyz/v1',
+    api_key='your-phase-api-key',
+)
+model = OpenAIChatModel('deepseek-v3.2', provider=provider)
+agent = Agent(model)
+...
+```
+
+Phase names models without a vendor prefix, such as `deepseek-v3.2` or `qwen3-235b`, so every model gets the profile OpenAI-compatible APIs share, as [Other endpoints](#other-endpoints) explains; configure the [model profile](#model-profile) if a model needs more. The model id `auto` lets the gateway choose the model for each request. `GET https://ai.phase.xyz/v1/models` [lists the current model IDs](https://ai.phase.xyz/models) without an API key.
+
 ### WaveSpeed AI {#wavespeed-ai}
 
 [WaveSpeed AI](https://wavespeed.ai/llm) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://wavespeed.ai/docs/llm-service-quick-start) at `https://llm.wavespeed.ai/v1`. Pass your WaveSpeed API key as `api_key`:
