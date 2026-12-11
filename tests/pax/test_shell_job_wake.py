@@ -347,7 +347,10 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
     assert 'build-ok' not in notices[0].content
     # `shell`'s tool description stays static; automatic notification guidance arrives via `ShellJobReports` instructions.
     assert 'No notification arrives when a background job finishes.' in shell_description
-    assert 'notified automatically when a background shell job finishes' in turn_instructions
+    assert (
+        'Background shell jobs you start in this session notify you automatically when they finish' in turn_instructions
+    )
+    assert 'Jobs started before a restart' in turn_instructions
 
     shell_returns = _tool_returns(shell.session.messages, 'shell')
     assert len(shell_returns) == 2

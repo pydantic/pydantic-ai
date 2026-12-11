@@ -45,7 +45,9 @@ _LOGGER = logging.getLogger(__name__)
 
 
 _AUTOMATIC_NOTIFICATION_HINT = (
-    'You are notified automatically when a background shell job finishes; do not poll in a loop waiting for it.'
+    'Background shell jobs you start in this session notify you automatically when they finish; do not poll '
+    'in a loop waiting for one. Jobs started before a restart, or whose supervisor was killed, give no notice — '
+    'check those yourself.'
 )
 
 _DeliverCompletion = Callable[['_CompletedJob', PendingMessagePriority], str | None]

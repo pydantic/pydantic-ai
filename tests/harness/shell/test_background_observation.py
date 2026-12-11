@@ -582,7 +582,11 @@ class TestShellBackgroundEvents:
         assert len(descriptions) == 2
         assert descriptions[0] == descriptions[1]
         assert 'No notification arrives when a background job finishes.' in descriptions[0]
-        assert 'notified automatically when a background shell job finishes' in instructions[0]
+        assert (
+            'Background shell jobs you start in this session notify you automatically when they finish'
+            in instructions[0]
+        )
+        assert 'Jobs started before a restart' in instructions[0]
 
         # Without `Shell` on the run, `ShellJobReports` adds no shell notification instruction.
         no_shell_instructions: list[str] = []
@@ -598,6 +602,25 @@ class TestShellBackgroundEvents:
                 capabilities=[watcher.reports(conversation_id='conv-1')],
             ).run('plain', conversation_id='conv-1')
         assert no_shell_instructions == ['']
+
+        # After a restart the fresh watcher has no watch on a job launched by the earlier run,
+        # so the instruction must still tell the model to check such jobs itself.
+        resumed_instructions: list[str] = []
+
+        def resumed_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            resumed_instructions.append(info.instructions or '')
+            return ModelResponse(parts=[TextPart('ok')])
+
+        fresh = ShellJobWatcher(conversation_id=lambda: 'conv-1', can_wake=lambda: True, wake=lambda: None)
+        async with fresh.opened():
+            await Agent(
+                _streamed(resumed_respond),
+                capabilities=[
+                    Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']),
+                    fresh.reports(conversation_id='conv-1'),
+                ],
+            ).run('resumed', conversation_id='conv-1')
+        assert 'Jobs started before a restart' in resumed_instructions[0]
 
     async def test_failed_stop_or_check_does_not_emit_collected_event(self, tmp_path: Path) -> None:
         """If `stop_command`'s kill or `check_command`'s read fails, `CommandCollectedEvent` is not emitted."""
