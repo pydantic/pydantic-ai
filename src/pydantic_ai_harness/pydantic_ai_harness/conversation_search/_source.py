@@ -267,23 +267,23 @@ def _without_held_parts(messages: Sequence[ModelMessage], held: Counter[str]) ->
     """
     unmatched = Counter(held)
 
-    def is_new(message: ModelMessage) -> bool:
-        key = message_hash(message)
+    def is_new(key: str) -> bool:
         unmatched[key] -= 1
         return unmatched[key] < 0
 
     out: list[ModelMessage] = []
     for message in messages:
+        # `part_hashes` skips the instruction bookkeeping, so its hashes line up with the other parts.
+        keys = iter(part_hashes(message))
         if isinstance(message, ModelRequest):
             kept = [
                 part
                 for part in message.parts
-                if isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
-                or is_new(ModelRequest(parts=[part]))
+                if isinstance(part, InstructionDeltaPart | InstructionBaselinePart) or is_new(next(keys))
             ]
             if not all(isinstance(part, InstructionDeltaPart | InstructionBaselinePart) for part in kept):
                 out.append(replace(message, parts=kept))
-        elif kept := [part for part in message.parts if is_new(replace(message, parts=[part]))]:
+        elif kept := [part for part in message.parts if is_new(next(keys))]:
             out.append(replace(message, parts=kept))
     return out
 
@@ -310,6 +310,11 @@ def without_compaction_artifacts(messages: Sequence[ModelMessage]) -> list[Model
 
 
 def _is_compaction_artifact(part: ModelRequestPart) -> bool:
+    """Whether *part* is one of the parts `without_compaction_artifacts` removes.
+
+    A `CompactionPart` of kind `'summary'` counts only when `SummarizingCompaction` marked it, since an application
+    writes summaries too.
+    """
     if isinstance(part, CompactionPart):
         return part.kind == 'truncation' or is_summary_part(part)
     return is_legacy_summary(part) or is_reset_part(part) or is_receipt_part(part)
