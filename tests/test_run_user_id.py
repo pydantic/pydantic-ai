@@ -215,7 +215,7 @@ async def test_user_id_never_reaches_the_model_request():
     await Agent(FunctionModel(model)).run('hi', user_id='user-42')
 
     assert seen
-    # Not the ID, nor anything derived from it, such as a hash.
+    # Neither the raw ID, nor an end-user setting that could carry a value derived from it.
     assert all('user-42' not in request for request in seen)
     end_user_settings = {'openai_safety_identifier', 'openai_user', 'anthropic_metadata'}
     assert all(not (end_user_settings & (s or {}).keys()) for s in settings)
@@ -233,6 +233,7 @@ def _anthropic_stream(request: httpx2.Request) -> httpx2.Response:
         'role': 'assistant',
         'model': 'claude-sonnet-5-5',
         'content': [],
+        'stop_reason': None,
     }
     start: dict[str, object] = {**message, 'usage': {'input_tokens': 1, 'output_tokens': 1}}
     return _sse(
@@ -309,11 +310,11 @@ def _openai_responses_stream(request: httpx2.Request) -> httpx2.Response:
             ),
             (
                 'response.output_text.delta',
-                {'type': 'response.output_text.delta', 'sequence_number': 3, **ids, 'delta': 'done'},
+                {'type': 'response.output_text.delta', 'sequence_number': 3, **ids, 'delta': 'done', 'logprobs': []},
             ),
             (
                 'response.output_text.done',
-                {'type': 'response.output_text.done', 'sequence_number': 4, **ids, 'text': 'done'},
+                {'type': 'response.output_text.done', 'sequence_number': 4, **ids, 'text': 'done', 'logprobs': []},
             ),
             (
                 'response.output_item.done',
