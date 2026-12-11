@@ -21,7 +21,7 @@ from uuid import uuid4
 import anyio
 import anyio.abc
 from opentelemetry import propagate
-from opentelemetry.trace import Tracer
+from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent import AbstractAgent
@@ -72,65 +72,72 @@ _TASK_INSTRUCTIONS = (
 
 @dataclass(frozen=True, kw_only=True)
 class TaskTelemetry:
-    """Records task control's own decisions as zero-duration spans on the delegating run's tracer.
+    """Records `SubAgents`' own decisions, which core's spans don't show, on the delegating run's trace.
 
-    Core's spans show the tool calls; these show what a listener or a limit decided about them. Text
-    that can quote a prompt, such as a veto reason, a question, or an answer, is attached only when the
-    run's instrumentation includes content.
+    Core's spans show the tool calls; these show what a listener or a limit decided about them. Text that can quote
+    a prompt, such as a veto reason, a question, an answer, or an agent name the model chose, is recorded only as
+    content.
     """
 
-    tracer: Tracer
-    include_content: bool
-    model_named: frozenset[str] = frozenset()
-    """Agent names the model chose, by creating those agents, which are recorded only as content."""
+    ctx: RunContext[Any] | None
+    """The delegating run's context, or `None` when no capability owns the toolset, so nothing is recorded."""
+    configured_names: frozenset[str] = frozenset()
+    """Agent names the application configured. Any other name was chosen by the model, by creating that agent, so it
+    is recorded only as content."""
 
-    @classmethod
-    def of(cls, ctx: RunContext[AgentDepsT], *, model_named: frozenset[str] = frozenset()) -> TaskTelemetry:
-        return cls(tracer=ctx.tracer, include_content=ctx.trace_include_content, model_named=model_named)
+    def agent_name_attributes(self, agent_name: str) -> tuple[dict[str, str], dict[str, str]]:
+        """`pydantic_ai.sub_agents.agent_name` as `(attributes, content)`: an attribute only for a configured agent."""
+        name = {'pydantic_ai.sub_agents.agent_name': agent_name}
+        return (name, {}) if agent_name in self.configured_names else ({}, name)
 
     def decision(
         self,
         name: str,
         *,
-        agent_name: str | None,
+        agent_name: str,
         task_id: str | None = None,
-        attributes: Mapping[str, str | float] | None = None,
-        content: Mapping[str, str] | None = None,
+        attributes: Mapping[str, AttributeValue] | None = None,
+        content: Mapping[str, AttributeValue] | None = None,
+        after_tool_call: bool = False,
     ) -> None:
-        """Record the span `sub_agents {name}`, with `sub_agents.`-prefixed attributes."""
-        span = self.tracer.start_span(f'sub_agents {name}')
-        if span.is_recording():
-            if agent_name is not None and (self.include_content or agent_name not in self.model_named):
-                span.set_attribute('sub_agents.agent_name', agent_name)
-            if task_id is not None:
-                span.set_attribute('sub_agents.task_id', task_id)
-            for key, value in (attributes or {}).items():
-                span.set_attribute(f'sub_agents.{key}', value)
-            if self.include_content:
-                for key, value in (content or {}).items():
-                    span.set_attribute(f'sub_agents.{key}', value)
-        span.end()
+        """Record the decision `sub_agents {name}`, with the agent's name and the task's ID.
+
+        `after_tool_call` is for a decision made after the tool call that led to it returned, such as a background
+        task settling: it goes under the run's span, linked to that call's span, not under the ended call's span.
+        """
+        if self.ctx is None:
+            return
+        name_attributes, name_content = self.agent_name_attributes(agent_name)
+        recorded = {**name_attributes, **(attributes or {})}
+        if task_id is not None:
+            recorded['pydantic_ai.sub_agents.task_id'] = task_id
+        content = {**name_content, **(content or {})}
+        instrumentation = self.ctx.instrumentation
+        if after_tool_call:
+            with instrumentation.open_span(
+                f'sub_agents {name}', attributes=recorded, content=content, parent='run', link_tool_call=True
+            ):
+                pass
+        else:
+            instrumentation.record_decision(f'sub_agents {name}', attributes=recorded, content=content)
 
     def vetoed(self, event: ParentMessageEvent | AgentCreatedEvent) -> None:
-        """Record that a listener vetoed `event`."""
-        reason = {'veto_reason': event.veto_reason} if event.veto_reason is not None else None
-        if isinstance(event, AgentCreatedEvent):
-            # The model chose this name, so it is content.
-            content = {'agent_name': event.agent_name, **(reason or {})}
-            self.decision('vetoed', agent_name=None, attributes={'event': event.kind}, content=content)
-        else:
-            self.decision(
-                'vetoed',
-                agent_name=event.agent_name,
-                task_id=event.task_id,
-                attributes={'event': event.kind},
-                content=reason,
-            )
+        """Record that a listener vetoed `event`, with its reason as content: it can quote what was vetoed."""
+        self.decision(
+            'vetoed',
+            agent_name=event.agent_name,
+            task_id=event.task_id if isinstance(event, ParentMessageEvent) else None,
+            attributes={'pydantic_ai.sub_agents.event': event.kind},
+            content=None if event.veto_reason is None else {'pydantic_ai.sub_agents.veto_reason': event.veto_reason},
+        )
 
     def backgrounded(self, event: TaskBackgroundedEvent) -> None:
         """Record that a task moved to the background, and why."""
         self.decision(
-            'task backgrounded', agent_name=event.agent_name, task_id=event.task_id, attributes={'reason': event.reason}
+            'task backgrounded',
+            agent_name=event.agent_name,
+            task_id=event.task_id,
+            attributes={'pydantic_ai.sub_agents.reason': event.reason},
         )
 
 
@@ -372,7 +379,10 @@ async def put_question(
                 'question answered',
                 agent_name=record.agent_name,
                 task_id=record.id,
-                content={'question': event.question, 'answer': answer.answer},
+                content={
+                    'pydantic_ai.sub_agents.question': event.question,
+                    'pydantic_ai.sub_agents.answer': answer.answer,
+                },
             )
             return answer
         telemetry.vetoed(answer)
@@ -431,7 +441,7 @@ async def run_remote(
                 'task not accepted',
                 agent_name=record.agent_name,
                 task_id=record.id,
-                attributes={'accept_timeout': accept_timeout},
+                attributes={'pydantic_ai.sub_agents.accept_timeout': accept_timeout},
             )
             error = (
                 f'No worker picked up the task within {accept_timeout}s, so sub-agent {record.agent_name!r} '
