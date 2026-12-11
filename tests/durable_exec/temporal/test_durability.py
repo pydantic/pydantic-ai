@@ -3678,7 +3678,7 @@ async def test_a_wrapped_hook_recorded_inline_replays(monkeypatch: pytest.Monkey
     replay = await _wrapped_hook_replayer(MainRecordedWrappedHookWorkflow).replay_workflow(history)
     assert replay.replay_failure is None
 
-    def ungated(self: TemporalDurability[Any], ctx: RunContext[Any]) -> bool:
+    def ungated(self: TemporalDurability[None], ctx: RunContext[None]) -> bool:
         return True
 
     monkeypatch.setattr(TemporalDurability, '_dispatches_wrapped_capability_operations_in_run', ungated)
@@ -3720,7 +3720,8 @@ async def test_a_wrapped_hook_dispatches_to_its_activity_and_replays(client: Cli
 _unwrapped_hook_agent = Agent(
     FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
     name='unwrapped_hook',
-    capabilities=[HouseStyleReminder(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+    deps_type=type(None),
+    capabilities=[HouseStyleReminder(), TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG)],
 )
 
 

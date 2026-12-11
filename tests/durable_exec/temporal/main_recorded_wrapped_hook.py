@@ -14,7 +14,6 @@ import asyncio
 import uuid
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
@@ -31,14 +30,14 @@ MAIN_RECORDED_WRAPPED_HOOK_HISTORY = Path(__file__).parent / 'histories' / 'main
 MAIN_RECORDED_WRAPPED_HOOK_WORKFLOW_ID = 'main-recorded-wrapped-hook'
 
 
-class HouseStyleReminder(AbstractCapability[Any]):
+class HouseStyleReminder(AbstractCapability[None]):
     """Reminds the model of the house style before each request, as a durable operation."""
 
     id = 'house_style_reminder'
 
     @durable_operation('before_model_request')
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         ctx.enqueue('Remember the house style.')
         return request_context
@@ -52,9 +51,10 @@ def _count_prompts(messages: list[ModelMessage], info: AgentInfo) -> ModelRespon
 main_recorded_wrapped_hook_agent = Agent(
     FunctionModel(_count_prompts),
     name='temporal_main_recorded_wrapped_hook',
+    deps_type=type(None),
     capabilities=[
-        WrapperCapability(HouseStyleReminder()),
-        TemporalDurability(
+        WrapperCapability[None](HouseStyleReminder()),
+        TemporalDurability[None](
             activity_config=ActivityConfig(
                 start_to_close_timeout=timedelta(seconds=60), retry_policy=RetryPolicy(maximum_attempts=1)
             )

@@ -1910,7 +1910,7 @@ async def test_a_same_id_capability_in_a_field_runs_inline_wherever_the_register
     assert _capability_units(agent) == case.expected_units
 
 
-class Reminder(AbstractCapability[Any]):
+class Reminder(AbstractCapability[None]):
     """A durable model request hook that says where it ran and enqueues a reminder."""
 
     id = 'reminder'
@@ -1920,31 +1920,31 @@ class Reminder(AbstractCapability[Any]):
 
     @durable_operation('before_model_request')
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.ran_in_unit.append(in_durable_unit())
         ctx.enqueue('Remember the house style.')
         return request_context
 
 
-def _wrapped(reminder: Reminder) -> AbstractCapability[Any]:
-    return WrapperCapability[Any](reminder)
+def _wrapped(reminder: Reminder) -> AbstractCapability[None]:
+    return WrapperCapability[None](reminder)
 
 
-def _nested_wrappers(reminder: Reminder) -> AbstractCapability[Any]:
-    return WrapperCapability[Any](WrapperCapability[Any](reminder))
+def _nested_wrappers(reminder: Reminder) -> AbstractCapability[None]:
+    return WrapperCapability[None](WrapperCapability[None](reminder))
 
 
-def _wrapped_lowered(reminder: Reminder) -> AbstractCapability[Any]:
-    return WrapperCapability[Any](reminder).with_authority('none')
+def _wrapped_lowered(reminder: Reminder) -> AbstractCapability[None]:
+    return WrapperCapability[None](reminder).with_authority('none')
 
 
-def _combined(reminder: Reminder) -> AbstractCapability[Any]:
-    return CombinedCapability[Any]([WrapperCapability[Any](reminder)])
+def _combined(reminder: Reminder) -> AbstractCapability[None]:
+    return CombinedCapability[None]([WrapperCapability[None](reminder)])
 
 
-def _combined_lowered(reminder: Reminder) -> AbstractCapability[Any]:
-    return CombinedCapability[Any]([WrapperCapability[Any](reminder)]).with_authority('none')
+def _combined_lowered(reminder: Reminder) -> AbstractCapability[None]:
+    return CombinedCapability[None]([WrapperCapability[None](reminder)]).with_authority('none')
 
 
 @pytest.mark.parametrize(
@@ -1958,7 +1958,7 @@ def _combined_lowered(reminder: Reminder) -> AbstractCapability[Any]:
     ],
 )
 async def test_a_wrapped_capabilitys_durable_hook_dispatches(
-    wrap: Callable[[Reminder], AbstractCapability[Any]],
+    wrap: Callable[[Reminder], AbstractCapability[None]],
 ) -> None:
     """A wrapper sharing the wrapped capability's `id` stands in for it, so the wrapped hook dispatches to its unit.
 
@@ -1966,7 +1966,12 @@ async def test_a_wrapped_capabilitys_durable_hook_dispatches(
     in-process `RecordingDurability` exposes, and no model API is involved.
     """
     reminder = Reminder()
-    agent = Agent(TestModel(call_tools=[]), name='wrapped', capabilities=[wrap(reminder), RecordingDurability()])
+    agent = Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        name='wrapped',
+        capabilities=[wrap(reminder), RecordingDurability()],
+    )
 
     await agent.run('test')
 
@@ -1984,8 +1989,10 @@ async def test_an_explicitly_renamed_wrappers_wrapped_durable_hook_runs_inline()
     in-process `RecordingDurability` exposes, and no model API is involved.
     """
     reminder = Reminder()
-    wrapper = WrapperCapability[Any](reminder, id='renamed')
-    agent = Agent(TestModel(call_tools=[]), name='wrapped', capabilities=[wrapper, RecordingDurability()])
+    wrapper = WrapperCapability[None](reminder, id='renamed')
+    agent = Agent(
+        TestModel(call_tools=[]), deps_type=type(None), name='wrapped', capabilities=[wrapper, RecordingDurability()]
+    )
 
     await agent.run('test')
 
@@ -2027,19 +2034,19 @@ async def test_a_field_equal_copy_of_the_registered_capability_runs_inline(wrapp
     assert _capability_units(agent) == []
 
 
-def _no_durability() -> list[AbstractCapability[Any]]:
+def _no_durability() -> list[AbstractCapability[None]]:
     return []
 
 
-def _transparent_durability() -> list[AbstractCapability[Any]]:
+def _transparent_durability() -> list[AbstractCapability[None]]:
     return [TransparentDurability()]
 
 
-def _recording_durability() -> list[AbstractCapability[Any]]:
+def _recording_durability() -> list[AbstractCapability[None]]:
     return [RecordingDurability()]
 
 
-class AuthorityReporter(AbstractCapability[Any]):
+class AuthorityReporter(AbstractCapability[None]):
     """A durable hook that reports which capability its context names, and with how much authority."""
 
     id = 'authority_reporter'
@@ -2049,7 +2056,7 @@ class AuthorityReporter(AbstractCapability[Any]):
 
     @durable_operation('before_model_request')
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         named = ctx._capability  # pyright: ignore[reportPrivateUsage]
         assert named is not None
@@ -2066,7 +2073,7 @@ class AuthorityReporter(AbstractCapability[Any]):
     ],
 )
 async def test_a_wrapped_durable_hook_runs_as_the_wrapper(
-    durability: Callable[[], list[AbstractCapability[Any]]],
+    durability: Callable[[], list[AbstractCapability[None]]],
 ) -> None:
     """The hook's context names the lowered wrapper wherever the hook runs, so nothing in it gains authority.
 
@@ -2076,6 +2083,7 @@ async def test_a_wrapped_durable_hook_runs_as_the_wrapper(
     reporter = AuthorityReporter()
     agent = Agent(
         TestModel(call_tools=[]),
+        deps_type=type(None),
         name='reporter',
         capabilities=[WrapperCapability(reporter).with_authority('none'), *durability()],
     )
@@ -2109,6 +2117,7 @@ async def test_a_wrapped_capabilitys_durable_hook_dispatches_only_when_the_engin
     asked: list[bool] = []
     agent = Agent(
         TestModel(call_tools=[]),
+        deps_type=type(None),
         name='wrapped',
         capabilities=[WrapperCapability(reminder), GatedDurability(dispatches=dispatches, asked=asked)],
     )
@@ -2128,6 +2137,7 @@ async def test_a_run_without_a_wrapped_capability_with_operations_is_not_asked()
     asked: list[bool] = []
     agent = Agent(
         TestModel(call_tools=[]),
+        deps_type=type(None),
         name='unwrapped',
         capabilities=[Reminder(), GatedDurability(dispatches=False, asked=asked)],
     )
@@ -2158,11 +2168,15 @@ async def test_a_wrapped_durable_hook_enqueues_at_the_wrappers_authority() -> No
     is involved.
     """
     plain = await Agent(
-        TestModel(call_tools=[]), name='wrapped', capabilities=[WrapperCapability(Reminder()).with_authority('none')]
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        name='wrapped',
+        capabilities=[WrapperCapability(Reminder()).with_authority('none')],
     ).run('test')
     reminder = Reminder()
     agent = Agent(
         TestModel(call_tools=[]),
+        deps_type=type(None),
         name='wrapped',
         capabilities=[WrapperCapability(reminder).with_authority('none'), RecordingDurability()],
     )
@@ -2175,14 +2189,14 @@ async def test_a_wrapped_durable_hook_enqueues_at_the_wrappers_authority() -> No
 
 
 @dataclass
-class NotingWrapper(WrapperCapability[Any]):
+class NotingWrapper(WrapperCapability[None]):
     """Overrides the hook, noting where it ran, and delegates to the wrapped capability only if told to."""
 
     delegate: bool = True
     notes: list[bool] = field(default_factory=list[bool])
 
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.notes.append(in_durable_unit())
         if self.delegate:
@@ -2199,7 +2213,9 @@ async def test_a_wrappers_own_override_of_a_durable_hook_runs_in_the_container(d
     """
     reminder = Reminder()
     wrapper = NotingWrapper(reminder, delegate=delegate)
-    agent = Agent(TestModel(call_tools=[]), name='wrapped', capabilities=[wrapper, RecordingDurability()])
+    agent = Agent(
+        TestModel(call_tools=[]), deps_type=type(None), name='wrapped', capabilities=[wrapper, RecordingDurability()]
+    )
 
     await agent.run('test')
 
@@ -2208,12 +2224,12 @@ async def test_a_wrappers_own_override_of_a_durable_hook_runs_in_the_container(d
     assert _capability_units(agent) == (['wrapped__capability__reminder.before_model_request'] if delegate else [])
 
 
-class WrapperWithOperation(WrapperCapability[Any]):
+class WrapperWithOperation(WrapperCapability[None]):
     """A wrapper that declares the hook as a durable operation of its own."""
 
     @durable_operation('before_model_request')
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         return await super().before_model_request(ctx, request_context)
 
@@ -2226,7 +2242,10 @@ async def test_a_wrapper_with_durable_operations_of_its_own_stays_the_bound_capa
     """
     reminder = Reminder()
     agent = Agent(
-        TestModel(call_tools=[]), name='wrapped', capabilities=[WrapperWithOperation(reminder), RecordingDurability()]
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        name='wrapped',
+        capabilities=[WrapperWithOperation(reminder), RecordingDurability()],
     )
 
     await agent.run('test')
