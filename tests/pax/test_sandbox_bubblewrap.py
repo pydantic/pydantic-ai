@@ -28,7 +28,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Text
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
-from pydantic_ai_harness import SSHWorkspace
+from pydantic_ai_harness import Coder, Shell, SSHWorkspace
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session
 from pydantic_ai_pax.app import create_stock_agent
@@ -524,6 +524,22 @@ async def test_a_capability_function_first_does_not_let_a_shell_line_run_here(fo
         in output.getvalue()
     )
     assert not (folder / 'ran').exists()
+
+
+@pytest.mark.parametrize('make', [Coder, Shell], ids=['coder', 'shell'])
+async def test_a_shell_line_runs_here_when_a_harness_capability_has_a_working_dir(
+    folder: Path, tmp_path: Path, make: type[Coder[None]] | type[Shell[None]]
+) -> None:
+    """`working_dir=` gives the agent a workspace on this machine, so its `!` lines run here as before."""
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[make(working_dir=folder)])
+    shell, output = bang_shell(load(folder), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert 'Shell command and output saved for the next prompt' in output.getvalue()
+    assert (folder / 'ran').exists()
 
 
 async def test_a_shell_line_runs_here_in_the_agents_own_local_workspace(folder: Path, tmp_path: Path) -> None:
