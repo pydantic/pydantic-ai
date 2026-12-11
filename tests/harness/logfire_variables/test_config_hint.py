@@ -257,7 +257,8 @@ def documented_agent(name: str, mode: Literal['text', 'structure', 'off']) -> Ag
         Args:
             city: INTERNAL: the city to look up.
         """
-        return city  # pragma: no cover - advertised only; the test model's call is not checked
+        # Advertised only; the test model's call is not checked.
+        return city  # pragma: no cover
 
     return Agent(
         TestModel(call_tools=[]),
@@ -609,7 +610,8 @@ async def test_client_defined_tools_are_left_out_of_the_baseline(capfire: Captur
 
 
 def _noop() -> str:
-    return 'ok'  # pragma: no cover - advertised only
+    # Advertised only.
+    return 'ok'  # pragma: no cover
 
 
 def _wordy_tools(count: int) -> list[Tool[object]]:

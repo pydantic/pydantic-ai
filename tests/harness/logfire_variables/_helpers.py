@@ -28,7 +28,8 @@ def get_weather(city: str) -> str:
 
 
 def get_forecast(city: str) -> str:
-    return f'forecast for {city}'  # pragma: no cover - advertised only; the test models never call it
+    # Advertised only; the test models never call it.
+    return f'forecast for {city}'  # pragma: no cover
 
 
 def weather_toolset() -> FunctionToolset[object]:

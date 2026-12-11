@@ -801,7 +801,8 @@ async def test_rename_collision_warns_and_keeps_other_patches(publish: Publish) 
     def first() -> str:
         return 'first'
 
-    def second() -> str:  # pragma: no cover - advertised only
+    # Advertised only.
+    def second() -> str:  # pragma: no cover
         return 'second'
 
     def model(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -880,7 +881,8 @@ async def test_an_override_narrowed_to_a_toolset_matches_only_that_toolsets_tool
     """
     seen: list[ToolDefinition] = []
 
-    def search(query: str) -> str:  # pragma: no cover - advertised only
+    # Advertised only.
+    def search(query: str) -> str:  # pragma: no cover
         return query
 
     crm = FunctionToolset[object]([search], id='crm')
@@ -1118,7 +1120,8 @@ async def test_every_section_is_reported_together_for_the_whole_request(capfire:
 async def test_schema_without_properties_is_tolerated(publish: Publish) -> None:
     seen: list[ToolDefinition] = []
 
-    def raw_tool() -> str:  # pragma: no cover - advertised only
+    # Advertised only.
+    def raw_tool() -> str:  # pragma: no cover
         return 'ok'
 
     tool = Tool.from_schema(raw_tool, name='raw_tool', description='Original.', json_schema={'type': 'object'})
@@ -1333,7 +1336,8 @@ async def test_rename_routes_to_the_tool_the_model_was_handed(capfire: CaptureLo
     def first() -> str:
         return 'ran first'
 
-    def second() -> str:  # pragma: no cover - advertised on the second listing only
+    # Advertised on the second listing only.
+    def second() -> str:  # pragma: no cover
         return 'ran second'
 
     calls = 0
