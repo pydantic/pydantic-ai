@@ -1189,6 +1189,7 @@ def _count_prompts(messages: list[ModelMessage], info: AgentInfo) -> ModelRespon
 wrapped_reminder_agent = Agent(
     FunctionModel(_count_prompts),
     name='wrapped_reminder_agent',
+    deps_type=type(None),
     capabilities=[WrapperCapability(_HouseStyleReminder()), DBOSDurability()],
 )
 

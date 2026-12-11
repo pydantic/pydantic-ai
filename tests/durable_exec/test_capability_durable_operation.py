@@ -1927,17 +1927,34 @@ class Reminder(AbstractCapability[Any]):
         return request_context
 
 
+def _wrapped(reminder: Reminder) -> AbstractCapability[Any]:
+    return WrapperCapability[Any](reminder)
+
+
+def _nested_wrappers(reminder: Reminder) -> AbstractCapability[Any]:
+    return WrapperCapability[Any](WrapperCapability[Any](reminder))
+
+
+def _wrapped_lowered(reminder: Reminder) -> AbstractCapability[Any]:
+    return WrapperCapability[Any](reminder).with_authority('none')
+
+
+def _combined(reminder: Reminder) -> AbstractCapability[Any]:
+    return CombinedCapability[Any]([WrapperCapability[Any](reminder)])
+
+
+def _combined_lowered(reminder: Reminder) -> AbstractCapability[Any]:
+    return CombinedCapability[Any]([WrapperCapability[Any](reminder)]).with_authority('none')
+
+
 @pytest.mark.parametrize(
     'wrap',
     [
-        pytest.param(lambda reminder: WrapperCapability(reminder), id='wrapper'),
-        pytest.param(lambda reminder: WrapperCapability(WrapperCapability(reminder)), id='nested_wrappers'),
-        pytest.param(lambda reminder: WrapperCapability(reminder).with_authority('none'), id='wrapper_lowered'),
-        pytest.param(lambda reminder: CombinedCapability([WrapperCapability(reminder)]), id='combined'),
-        pytest.param(
-            lambda reminder: CombinedCapability([WrapperCapability(reminder)]).with_authority('none'),
-            id='combined_lowered',
-        ),
+        pytest.param(_wrapped, id='wrapper'),
+        pytest.param(_nested_wrappers, id='nested_wrappers'),
+        pytest.param(_wrapped_lowered, id='wrapper_lowered'),
+        pytest.param(_combined, id='combined'),
+        pytest.param(_combined_lowered, id='combined_lowered'),
     ],
 )
 async def test_a_wrapped_capabilitys_durable_hook_dispatches(
@@ -1988,6 +2005,18 @@ async def test_a_field_equal_copy_of_the_registered_capability_runs_inline(wrapp
     assert _capability_units(agent) == []
 
 
+def _no_durability() -> list[AbstractCapability[Any]]:
+    return []
+
+
+def _transparent_durability() -> list[AbstractCapability[Any]]:
+    return [TransparentDurability()]
+
+
+def _recording_durability() -> list[AbstractCapability[Any]]:
+    return [RecordingDurability()]
+
+
 class AuthorityReporter(AbstractCapability[Any]):
     """A durable hook that reports which capability its context names, and with how much authority."""
 
@@ -2002,16 +2031,16 @@ class AuthorityReporter(AbstractCapability[Any]):
     ) -> ModelRequestContext:
         named = ctx._capability  # pyright: ignore[reportPrivateUsage]
         assert named is not None
-        self.seen.append((type(named).__name__, named._effective_authority))  # pyright: ignore[reportPrivateUsage]
+        self.seen.append((type(named).__name__, named._effective_authority))
         return request_context
 
 
 @pytest.mark.parametrize(
     'durability',
     [
-        pytest.param(lambda: [], id='plain'),
-        pytest.param(lambda: [TransparentDurability()], id='outside_durable_context'),
-        pytest.param(lambda: [RecordingDurability()], id='dispatched'),
+        pytest.param(_no_durability, id='plain'),
+        pytest.param(_transparent_durability, id='outside_durable_context'),
+        pytest.param(_recording_durability, id='dispatched'),
     ],
 )
 async def test_a_wrapped_durable_hook_runs_as_the_wrapper(
