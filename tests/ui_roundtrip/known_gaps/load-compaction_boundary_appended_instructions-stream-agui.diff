@@ -1,12 +1,13 @@
 --- expected
 +++ actual
-@@ -35,20 +35,7 @@
+@@ -35,21 +35,7 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",
 -     "tools_added": [
 -      "secret"
 -     ],
+-     "tools_removed": [],
 -     "tool_call_id": "unlock-0"
 -    }
 -   ]
@@ -28,19 +29,21 @@
 +   "response",
 +   {},
 +   [
-@@ -140,7 +126,0 @@
+@@ -141,8 +126,0 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",
 -     "tools_added": [
 -      "secret"
 -     ],
+-     "tools_removed": [],
 -     "tool_call_id": "unlock-5"
-@@ -334,7 +313,0 @@
+@@ -336,8 +313,0 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",
 -     "tools_added": [
 -      "secret"
 -     ],
+-     "tools_removed": [],
 -     "tool_call_id": "unlock-11"

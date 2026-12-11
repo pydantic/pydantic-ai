@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from ._run_context import RunContext
     from .messages import UserContent
     from .models import ModelRequestContext
+    from .tools import ToolDefinition
 
 
 PendingMessagePriority: TypeAlias = Literal['asap', 'when_idle']
@@ -433,6 +434,10 @@ class PendingMessageQueue(list[PendingMessage]):
         # but must never make the run continue, and code that checks whether messages are pending
         # (e.g. to decide whether the run will continue) must not see it.
         self._capability_loads: list[CapabilityLoadRecord] = list(capability_loads)
+        # The tool definitions the model was last given for each queued unload's capability, as its `prepare_tools`
+        # left them, until the unload records what that hook changed in them. Not pickled: an unload without them
+        # resolves them again.
+        self._unload_tool_defs: list[tuple[CapabilityLoadDeltaPart, list[ToolDefinition]]] = []
         self._closed = False
         self._lock = threading.Lock()
         self._on_append: list[Callable[[], None]] = []
@@ -531,22 +536,111 @@ class PendingMessageQueue(list[PendingMessage]):
             self._capability_loads.extend(records)
             return True
 
+    def append_capability_unload(
+        self, capability_id: str, *, loaded: bool, reloadable: bool, tool_defs: Sequence[ToolDefinition] = ()
+    ) -> bool:
+        """Queue an unload of `capability_id`, delivered together with the next model request.
+
+        It's recorded as a `CapabilityLoadDeltaPart` with `reloadable`, followed by a `ToolAvailabilityDeltaPart`
+        removing the capability's tools, if it has any. `tool_defs` are the definitions the model was last
+        given for those tools, from which the record's `prepared_tools` is made before it reaches history (see
+        `take_unload_tool_defs`). `loaded` is whether history already loads it. A capability it doesn't load can only
+        have a load queued, which the unload cancels: the queued records are dropped, so the load never reaches
+        history. Returns `False`, queueing nothing, if there's nothing to unload: it isn't loaded and has no load
+        queued, or its unload is already queued.
+        """
+        with self._lock:
+            if self._closed:
+                raise UserError('`ctx.unload_capability()` is not available because the agent run has ended.')
+            if self._queued_record(capability_id, unload=True) is not None:
+                return False
+            if (index := self._queued_record(capability_id, unload=False)) is not None:
+                # The load's reveal follows it, if it has one.
+                reveal = self._capability_loads[index + 1 : index + 2]
+                del self._capability_loads[
+                    index : index + 1 + sum(isinstance(r, ToolAvailabilityDeltaPart) for r in reveal)
+                ]
+                return True
+            if not loaded:
+                return False
+            record = CapabilityLoadDeltaPart(unloaded=[capability_id], reloadable=reloadable)
+            self._capability_loads.append(record)
+            if tool_defs:
+                self._unload_tool_defs.append((record, list(tool_defs)))
+                self._capability_loads.append(
+                    ToolAvailabilityDeltaPart(tools_removed=sorted(tool_def.name for tool_def in tool_defs))
+                )
+            return True
+
+    def take_unload_tool_defs(self, record: CapabilityLoadDeltaPart) -> list[ToolDefinition] | None:
+        """The tool definitions `append_capability_unload` was given for the unload `record`, once, if it was given any."""
+        with self._lock:
+            index = next((i for i, (queued, _) in enumerate(self._unload_tool_defs) if queued is record), None)
+            return None if index is None else self._unload_tool_defs.pop(index)[1]
+
+    def queued_capability_unloads(self) -> list[CapabilityLoadDeltaPart]:
+        """The unloads queued, without taking them off the queue."""
+        with self._lock:
+            return [
+                record
+                for record in self._capability_loads
+                if isinstance(record, CapabilityLoadDeltaPart) and record.unloaded
+            ]
+
+    def cancel_capability_unload(self, capability_id: str) -> bool:
+        """Drop the queued unload of `capability_id`, so a load of it that follows leaves it loaded, or return `False` if none is queued."""
+        with self._lock:
+            if (index := self._queued_record(capability_id, unload=True)) is None:
+                return False
+            # The removal of its tools follows it, if it has one.
+            record = self._capability_loads[index]
+            self._unload_tool_defs = [entry for entry in self._unload_tool_defs if entry[0] is not record]
+            following = self._capability_loads[index + 1 : index + 2]
+            del self._capability_loads[
+                index : index + 1 + sum(isinstance(r, ToolAvailabilityDeltaPart) for r in following)
+            ]
+            return True
+
+    def _queued_record(self, capability_id: str, *, unload: bool) -> int | None:
+        """The index of the queued record that unloads (or else loads) `capability_id`. The caller holds the lock."""
+        return next(
+            (
+                index
+                for index, record in enumerate(self._capability_loads)
+                if isinstance(record, CapabilityLoadDeltaPart)
+                and capability_id in (record.unloaded if unload else record.loaded)
+            ),
+            None,
+        )
+
     def pop_capability_loads(self) -> list[CapabilityLoadRecord]:
         with self._lock:
             loads, self._capability_loads = self._capability_loads, []
             return loads
 
+    def pop_capability_unloads(self) -> list[CapabilityLoadRecord]:
+        """Pop the queued unloads, each with the removal of its tools that follows it, leaving the loads queued."""
+        with self._lock:
+            unloads: list[CapabilityLoadRecord] = []
+            loads: list[CapabilityLoadRecord] = []
+            target = loads
+            for record in self._capability_loads:
+                if isinstance(record, CapabilityLoadDeltaPart):
+                    target = unloads if record.unloaded else loads
+                target.append(record)
+            self._capability_loads = loads
+            return unloads
+
     def drain_at_end(self) -> tuple[list[PendingMessage], list[PendingMessage]]:
         """Drain both priorities, or atomically close a queue with nothing that continues the run.
 
         Queued capability loads stay queued for the request the drained messages continue the run with,
-        or are dropped with the run: a load alone never continues it.
+        or, as a load alone never continues it, for the caller to record the unloads among them as the run ends.
         """
         with self._lock:
             asap = self._pop_priority('asap')
             when_idle = self._pop_priority('when_idle')
             if not asap and not when_idle:
-                self._capability_loads.clear()
                 self._closed = True
             return asap, when_idle
 

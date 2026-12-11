@@ -68,7 +68,7 @@ from .._capability_parts import (
     render_capability_part,
     render_capability_parts,
 )
-from .._deferred_capabilities import unloaded_reveals
+from .._deferred_capabilities import capability_unload_notes, unloaded_reveals
 from .._file_input import (
     KNOWN_DOCUMENT_MEDIA_TYPES,
     FileInputKind,
@@ -6058,6 +6058,9 @@ def _drop_capability_load_deltas(messages: list[ModelMessage]) -> list[ModelMess
 
     The reveals an unload among them ended go too: the capability's tools are no longer available, and a later load
     reveals them afresh. A request left with no parts is kept, as it is when every other part of it is dropped.
+
+    An unload from application code is told to the model in its place, as a `SystemPromptPart` note where the record
+    sits: what the catalog it was offered says is never rewritten, so the change is appended.
     """
     if not any(
         isinstance(part, CapabilityLoadDeltaPart)
@@ -6068,18 +6071,23 @@ def _drop_capability_load_deltas(messages: list[ModelMessage]) -> list[ModelMess
         return messages
     ended = unloaded_reveals(post_compaction_window(messages))
     return [
-        replace(
-            message,
-            parts=[
-                part
-                for part in message.parts
-                if not isinstance(part, CapabilityLoadDeltaPart) and id(part) not in ended
-            ],
-        )
+        replace(message, parts=_request_parts_without_load_deltas(message.parts, ended))
         if isinstance(message, ModelRequest)
         else message
         for message in messages
     ]
+
+
+def _request_parts_without_load_deltas(parts: Sequence[ModelRequestPart], ended: set[int]) -> list[ModelRequestPart]:
+    """`parts` without their `CapabilityLoadDeltaPart`s, each unload note in its place, and the reveals in `ended`."""
+    result: list[ModelRequestPart] = []
+    for part in parts:
+        if isinstance(part, CapabilityLoadDeltaPart):
+            if notes := capability_unload_notes(part):
+                result.append(SystemPromptPart(content='\n'.join(notes)))
+        elif id(part) not in ended:
+            result.append(part)
+    return result
 
 
 def _project_model_settings_deltas(messages: list[ModelMessage], *, keep: bool) -> list[ModelMessage]:
@@ -6479,6 +6487,7 @@ def _unconverted_speech_part_error() -> UserError:  # pyright: ignore[reportUnus
 
 
 TOOL_AVAILABILITY_ANNOUNCEMENT = 'The following tool(s) are now available: {names}'
+TOOL_REMOVAL_ANNOUNCEMENT = 'The following tool(s) are no longer available: {names}'
 """What a tool-availability change says to a model whose API can't express one itself.
 
 Deliberately states only the fact. The tools appear in the request's `tools` list on this path, so
@@ -6677,6 +6686,26 @@ def _replace_tool_search_exchanges_with_deltas(
     return transformed
 
 
+def _tool_change_announcements(
+    part: ToolAvailabilityDeltaPart, deferred_tool_names: set[str] | None
+) -> list[SystemPromptPart]:
+    """What `part` says to a model whose API can't express a tool change itself: its removals, then its reveals."""
+    announcements: list[SystemPromptPart] = []
+    for announcement, announced in (
+        (TOOL_REMOVAL_ANNOUNCEMENT, part.tools_removed),
+        (TOOL_AVAILABILITY_ANNOUNCEMENT, part.tools_added),
+    ):
+        named = [
+            name
+            for name in announced
+            if (deferred_tool_names is None or name in deferred_tool_names) and neutralize_tags(name) == name
+        ]
+        if named:
+            names = ', '.join(f'`{name}`' for name in named)
+            announcements.append(SystemPromptPart(content=announcement.format(names=names)))
+    return announcements
+
+
 def _announce_tool_availability_delta_messages(
     messages: list[ModelMessage], deferred_tool_names: set[str] | None
 ) -> list[ModelMessage]:
@@ -6721,19 +6750,12 @@ def _announce_tool_availability_delta_messages(
             if not isinstance(part, ToolAvailabilityDeltaPart):
                 replacement_parts.append(part)
                 continue
-            # A delta that adds nothing has nothing to announce, so it drops out entirely. A name can come
+            # A delta that adds or removes nothing has nothing to announce, so it drops out entirely. A name can come
             # from a remote MCP server, so one that carries a framing tag (which could end the `<system>`
             # wrap on a fallback model, or open a frame of its own) isn't named. Its content gains nothing
             # otherwise: the model sees the same name in the request's tool definitions. The tool itself
             # still goes on the wire; it just isn't announced.
-            added = [
-                name
-                for name in part.tools_added
-                if (deferred_tool_names is None or name in deferred_tool_names) and neutralize_tags(name) == name
-            ]
-            if added:
-                names = ', '.join(f'`{name}`' for name in added)
-                replacement_parts.append(SystemPromptPart(content=TOOL_AVAILABILITY_ANNOUNCEMENT.format(names=names)))
+            replacement_parts.extend(_tool_change_announcements(part, deferred_tool_names))
         # A request whose only part was an empty delta would otherwise reach the adapter with no
         # parts at all, which providers reject.
         if replacement_parts:

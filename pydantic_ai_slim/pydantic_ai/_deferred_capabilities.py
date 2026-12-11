@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from collections.abc import Collection, Sequence
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
+from functools import cache
 from typing import TYPE_CHECKING, Annotated, Literal, NotRequired
 
 import pydantic
 from typing_extensions import TypedDict
 
 # Imported late by `messages.py`; avoid imports that would re-enter it.
+from ._framing import neutralize_tags
 from .messages import (
     _TYPED_PART_TAGS,  # pyright: ignore[reportPrivateUsage]
     _TYPED_PART_TAGS_BY_TYPE,  # pyright: ignore[reportPrivateUsage]
     CapabilityLoadDeltaPart,
+    PreparedToolsRecord,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolKind,
@@ -22,6 +28,7 @@ from .messages import (
 
 if TYPE_CHECKING:
     from .messages import ModelMessage, ModelRequestPart, ModelResponsePart
+    from .tools import ToolDefinition
 
 
 @pydantic.with_config(extra='allow')
@@ -242,7 +249,8 @@ def unloaded_reveals(messages: Sequence[ModelMessage]) -> set[int]:
     `load_capability` call's ID, and after a load from code, the one right after its `CapabilityLoadDeltaPart`.
     A [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] that unloads the capability ends
     the reveals of its loads before it, so its tools are no longer revealed or announced, and a later load
-    reveals them afresh.
+    reveals them afresh, unless the application unloaded it (`reloadable` is set): its tools stay revealed, though calls to them are
+    refused.
     """
     if not any(
         isinstance(part, CapabilityLoadDeltaPart) and part.unloaded for message in messages for part in message.parts
@@ -276,6 +284,8 @@ class _LoadReveals:
     def fold(self, part: ModelRequestPart | ModelResponsePart) -> None:
         """Fold in `part`: the reveals its unloads end, the reveal it is of a load, and the load it is."""
         for capability_id in self._exchanges.unloads(part):
+            if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None:
+                continue
             self.ended.update(self._by_capability.pop(capability_id, []))
         if isinstance(part, ToolAvailabilityDeltaPart):
             for capability_id in self._owners(part):
@@ -294,3 +304,166 @@ class _LoadReveals:
         if part.tool_call_id is not None and (owner := self._owner_by_call_id.pop(part.tool_call_id, None)):
             return [owner]
         return []
+
+
+def code_unloaded_capability_ids(messages: Sequence[ModelMessage]) -> dict[str, bool]:
+    """The capabilities [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability] unloaded in `messages`, and nothing has loaded again, each with whether the model can load it.
+
+    Their tools stay in what the model was given, so the cached prefix holds, and calls to them are refused until the
+    capability is loaded again. A load, by the model for a reloadable capability or by the application for any, ends
+    this and makes it reloadable again. A capability a `DynamicCapability` stopped returning isn't one.
+
+    Read from the whole history rather than the [`post_compaction_window`][pydantic_ai.messages.post_compaction_window]:
+    compaction ends a reloadable unload along with everything else loaded, but not one the application made
+    non-reloadable, which is a revocation the model must not be able to undo by compacting.
+    """
+    # Imported here for the reason `parse_loaded_capabilities` does.
+    from .messages import (
+        _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
+        post_compaction_window,
+    )
+
+    # Read on every refused tool call and `load_capability` call, so the history without an unload from code, the
+    # common case, is a single scan.
+    if not any(
+        isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None
+        for message in messages
+        for part in message.parts
+    ):
+        return {}
+    start_message, start_part = _post_compaction_window_start(messages)
+    history = list(messages)
+    # Compaction resets what was loaded, so a reloadable unload before it ended with it: the capability is simply
+    # unloaded, and the model may load it. One the application made non-reloadable is a revocation, which outlives
+    # the history that carried it, so only an application load can end it.
+    before: list[ModelMessage] = []
+    if (start_message, start_part) != (0, 0):
+        before = [
+            *history[:start_message],
+            replace(history[start_message], parts=history[start_message].parts[:start_part]),
+        ]
+    revoked = {
+        capability_id: False for capability_id, reloadable in _fold_unloads(before, {}).items() if not reloadable
+    }
+    return _fold_unloads(post_compaction_window(messages), revoked)
+
+
+def code_unloaded_prepared_tools(messages: Sequence[ModelMessage]) -> dict[str, PreparedToolsRecord | None]:
+    """What the latest unload of each capability `code_unloaded_capability_ids` finds recorded of its tools.
+
+    That's [`prepared_tools`][pydantic_ai.messages.CapabilityLoadDeltaPart.prepared_tools]: what the capability's
+    `prepare_tools`, which no longer runs, last made of them, which `rebuild_prepared_tools` applies. An unload from
+    code names a single capability.
+    """
+    unloaded = code_unloaded_capability_ids(messages)
+    if not unloaded:
+        return {}
+    # The latest unload of each capability is the one in effect.
+    return {
+        capability_id: part.prepared_tools
+        for message in messages
+        for part in message.parts
+        if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None
+        for capability_id in part.unloaded
+        if capability_id in unloaded
+    }
+
+
+def prepared_tools_record(
+    raw: Sequence[ToolDefinition], prepared: Sequence[ToolDefinition]
+) -> PreparedToolsRecord | None:
+    """What a capability's `prepare_tools` made of its tools' `raw` definitions to give the model `prepared`.
+
+    `None` if it has no tools. The fields of each tool it changed, the tools it hid, and a hash of `prepared`, which
+    `rebuild_prepared_tools` checks what it rebuilds against.
+    """
+    if not raw and not prepared:
+        return None
+    raw_by_name = {tool_def.name: _tool_def_json(tool_def) for tool_def in raw}
+    changed: dict[str, dict[str, pydantic.JsonValue]] = {}
+    for tool_def in prepared:
+        before = raw_by_name.get(tool_def.name, {})
+        if fields := {key: value for key, value in _tool_def_json(tool_def).items() if before.get(key) != value}:
+            changed[tool_def.name] = fields
+    kept = {tool_def.name for tool_def in prepared}
+    return PreparedToolsRecord(
+        changed=changed,
+        hidden=[name for name in raw_by_name if name not in kept],
+        hash=_tool_defs_hash(prepared),
+    )
+
+
+def rebuild_prepared_tools(raw: Sequence[ToolDefinition], record: PreparedToolsRecord) -> list[ToolDefinition] | None:
+    """The definitions `record` was made from, rebuilt from the tools' `raw` definitions now, or `None` if they differ.
+
+    They differ if the tools changed since, as when a deploy changed one, or if the change the record holds can't
+    express what `prepare_tools` did, as when it reordered them.
+    """
+    hidden = set(record.hidden)
+    rebuilt = [
+        tool_def if (fields := record.changed.get(tool_def.name)) is None else _with_fields(tool_def, fields)
+        for tool_def in raw
+        if tool_def.name not in hidden
+    ]
+    return rebuilt if _tool_defs_hash(rebuilt) == record.hash else None
+
+
+@cache
+def _tool_def_adapter() -> pydantic.TypeAdapter[ToolDefinition]:
+    # Imported here: `tools` imports `messages`, which imports this module.
+    from .tools import ToolDefinition
+
+    return pydantic.TypeAdapter(ToolDefinition)
+
+
+def _tool_def_json(tool_def: ToolDefinition) -> dict[str, pydantic.JsonValue]:
+    return _tool_def_adapter().dump_python(tool_def, mode='json')
+
+
+def _with_fields(tool_def: ToolDefinition, fields: dict[str, pydantic.JsonValue]) -> ToolDefinition:
+    return _tool_def_adapter().validate_python({**_tool_def_json(tool_def), **fields})
+
+
+def _tool_defs_hash(tool_defs: Sequence[ToolDefinition]) -> str:
+    dumped = json.dumps([_tool_def_json(tool_def) for tool_def in tool_defs], sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(dumped.encode()).hexdigest()[:16]
+
+
+def _fold_unloads(messages: Sequence[ModelMessage], unloaded: dict[str, bool]) -> dict[str, bool]:
+    """Fold the unloads and loads in `messages` into `unloaded`, as `code_unloaded_capability_ids` does for the history."""
+    exchanges = LoadExchanges()
+    for message in messages:
+        for part in message.parts:
+            ended = exchanges.unloads(part)
+            if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None:
+                unloaded.update(dict.fromkeys(ended, part.reloadable))
+                # A revocation holds even if the load it ended is no longer in these messages (compacted away or
+                # trimmed by a history processor), where `exchanges` never saw the capability loaded.
+                if not part.reloadable:
+                    unloaded.update(dict.fromkeys(part.unloaded, False))
+            for capability_id in exchanges.loads(part):
+                unloaded.pop(capability_id, None)
+    return unloaded
+
+
+_NOTE_CAPABILITY_ID = re.compile(r'[A-Za-z0-9_.:<>/-]{1,128}')
+CAPABILITY_UNLOADED_NOTE = "Capability {capability_id!r} was unloaded; it's available again via `load_capability`."
+CAPABILITY_UNLOADED_UNAVAILABLE_NOTE = 'Capability {capability_id!r} was unloaded and is no longer available.'
+
+
+def capability_unload_notes(part: CapabilityLoadDeltaPart) -> list[str]:
+    """What the model is told about each capability `part` unloads from application code, one note per capability.
+
+    Appended where the record sits, since the catalog it was offered in is never rewritten. Empty for a capability a
+    `DynamicCapability` stopped returning, which has no note yet.
+    """
+    if part.reloadable is None:
+        return []
+    template = CAPABILITY_UNLOADED_NOTE if part.reloadable else CAPABILITY_UNLOADED_UNAVAILABLE_NOTE
+    # The note is a system-role message built from a record a UI client can supply, so it carries nothing but the
+    # fixed wording and an id shaped like one, never free text.
+    return [
+        template.format(capability_id=capability_id)
+        for capability_id in dict.fromkeys(part.unloaded)
+        if _NOTE_CAPABILITY_ID.fullmatch(capability_id) and neutralize_tags(capability_id) == capability_id
+    ]

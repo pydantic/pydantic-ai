@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, Self, cast
 from pydantic import ValidationError
 from typing_extensions import TypeIs
 
+from pydantic_ai._deferred_capabilities import code_unloaded_capability_ids
+from pydantic_ai._enqueue import PendingMessageQueue
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
@@ -554,22 +556,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 native_tools.extend(cap_native_tools)
                 continue
 
-            for native_tool in cap_native_tools:
-
-                def deferred_native_tool(
-                    ctx: RunContext[AgentDepsT],
-                    *,
-                    capability: AbstractCapability[AgentDepsT] = capability,
-                    native_tool: AgentNativeTool[AgentDepsT] = native_tool,
-                ) -> Any:
-                    cap_ctx = _ctx_for_active_cap(capability, ctx)
-                    if cap_ctx is None:
-                        return None
-                    if callable(native_tool):
-                        return native_tool(cap_ctx)
-                    return native_tool
-
-                native_tools.append(deferred_native_tool)
+            native_tools.extend(_DeferredNativeTool(capability, native_tool) for native_tool in cap_native_tools)
         return native_tools
 
     @property
@@ -622,7 +609,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 if enclosing_inactive:
                     cap_ctx = _replace_capability_context(ctx, capability=capability, capability_active=False)
                 tool_defs = await capability.prepare_tools(cap_ctx, tool_defs)
-            else:
+            elif not _unloaded_from_code(capability, ctx):
                 tool_defs = await _prepare_unloaded_capability_tools(capability, ctx, tool_defs)
         return tool_defs
 
@@ -1458,6 +1445,25 @@ def _ctx_for_cap(capability: AbstractCapability[AgentDepsT], ctx: RunContext[Age
     )
 
 
+@dataclass(frozen=True)
+class _DeferredNativeTool:
+    """A native tool of a deferred capability, resolved to the tool only while the capability is active.
+
+    Keeps the capability it belongs to, so a request that unloads the capability can drop the tool it had resolved.
+    """
+
+    capability: AbstractCapability[Any]
+    native_tool: AgentNativeTool[Any]
+
+    def __call__(self, ctx: RunContext[Any]) -> Any:
+        cap_ctx = _ctx_for_active_cap(self.capability, ctx)
+        if cap_ctx is None:
+            return None
+        if callable(self.native_tool):
+            return self.native_tool(cap_ctx)
+        return self.native_tool
+
+
 def _ctx_for_active_cap(
     capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]
 ) -> RunContext[AgentDepsT] | None:
@@ -1465,6 +1471,22 @@ def _ctx_for_active_cap(
     if capability.defer_loading is True and not capability_active:
         return None
     return _replace_capability_context(ctx, capability=capability, capability_active=capability_active)
+
+
+def _unloaded_from_code(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> bool:
+    """Whether the application unloaded `capability` from code, as history records or as queued for the next request.
+
+    Its `prepare_tools` then doesn't run before a load, as it does for a capability that was never loaded: its tools
+    are offered as the hook last left them while it was loaded, rebuilt from the definitions its toolset gives without
+    the hook, so they stay the same bytes even if the hook would now shape them differently.
+    """
+    if capability.id in code_unloaded_capability_ids(ctx.messages):
+        return True
+    queue = ctx.pending_messages
+    return isinstance(queue, PendingMessageQueue) and any(
+        capability.id in record.unloaded and record.reloadable is not None
+        for record in queue.queued_capability_unloads()
+    )
 
 
 async def _prepare_unloaded_capability_tools(

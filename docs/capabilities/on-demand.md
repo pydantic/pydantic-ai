@@ -85,7 +85,7 @@ Every part of a capability bundle activates together as a single unit:
 | Lifecycle [hooks](custom.md#hooking-into-the-lifecycle) | Do not fire, except `prepare_tools` (below) | Fire after the capability is loaded |
 | [Native tools](../native-tools.md) | Not exposed | Exposed on the next request — see [Cache implications](#cache-implications) |
 
-A capability's [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools] shapes its own tools before the load too. Where the deferred definitions are offered before the load (Anthropic, see [Cross-provider behavior](#cross-provider-behavior)), they're the ones the capability exposes once loaded: a tool its `prepare_tools` hides isn't offered and a description it rewrites is the one sent, so nothing it withholds leaks before the load and the definitions don't change when it loads. Before the load, the hook receives only the capability's own tools, with `ctx.capability_active` set to `False`; once loaded, it receives every function tool.
+A capability's [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools] shapes its own tools before the load too. Where the deferred definitions are offered before the load (Anthropic, see [Cross-provider behavior](#cross-provider-behavior)), they're the ones the capability exposes once loaded: a tool its `prepare_tools` hides isn't offered and a description it rewrites is the one sent, so nothing it withholds leaks before the load and the definitions don't change when it loads. Before the load, the hook receives only the capability's own tools, with `ctx.capability_active` set to `False`; once loaded, it receives every function tool. A capability [unloaded from code](#unloading-from-code) is the exception: its tools keep the definitions the hook last gave them while it was loaded, and the hook doesn't run over them again until it's loaded again.
 
 ## When to use it
 
@@ -559,6 +559,81 @@ async def load_refunds(
 ```
 
 Register `hooks` on the agent alongside the `refunds` capability. The hook runs for every tool call, including the model's own `load_capability` calls, so check which tool it's handling.
+
+## Unloading a capability from code {#unloading-from-code}
+
+When the work a capability was loaded for is done, or your application decides the model shouldn't have it any more, call [`ctx.unload_capability()`][pydantic_ai.tools.RunContext.unload_capability], passing the capability's `id` or the capability instance, and `reloadable=False` if the model shouldn't be able to load it again. It mirrors [`ctx.load_capability()`](#loading-from-code) and works in the same places: from a tool or tool hook, from a `before_run` or `before_model_request` hook, and from `after_model_request` on a response with tool calls the run executes. It's a plain method, not a coroutine:
+
+```python {title="unload_capability_from_code.py"}
+from pydantic_ai import Agent, RunContext, ToolCallPart, ToolReturnPart
+from pydantic_ai.capabilities import Capability
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+refunds = Capability(
+    id='refunds',
+    description='Use for refund eligibility, refund status, or processing a refund.',
+    instructions='Always confirm the order ID before issuing a refund.',
+    defer_loading=True,
+)
+
+
+@refunds.tool_plain
+def refund_status(order_id: str) -> str:
+    """Look up the refund status for an order."""
+    return f'Order {order_id}: refund issued on 2026-05-01.'
+
+
+def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # Stands in for an LLM: open the ticket, close it, then try the refund tool once more.
+    step = sum(isinstance(message, ModelResponse) for message in messages)
+    if step == 0:
+        return ModelResponse(parts=[ToolCallPart('open_ticket', {})])
+    if step == 1:
+        return ModelResponse(parts=[ToolCallPart('close_ticket', {})])
+    if step == 2:
+        return ModelResponse(parts=[ToolCallPart('refund_status', {'order_id': 'ABC-123'})])
+    last_part = messages[-1].parts[-1]
+    assert isinstance(last_part, ToolReturnPart)
+    return ModelResponse(parts=[TextPart(str(last_part.content))])
+
+
+agent = Agent(FunctionModel(model_fn), capabilities=[refunds])
+
+
+@agent.tool
+async def open_ticket(ctx: RunContext) -> str:
+    """Open the customer's support ticket, with the refund workflow."""
+    ctx.load_capability(refunds)
+    return 'Ticket opened.'
+
+
+@agent.tool
+async def close_ticket(ctx: RunContext) -> str:
+    """Close the customer's support ticket."""
+    ctx.unload_capability(refunds)
+    return 'Ticket closed.'
+
+
+result = agent.run_sync('Where is my refund?')
+print(result.output)
+"""
+Tool 'refund_status' is not available yet: it belongs to capability 'refunds'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions.
+"""
+```
+
+How an unload from code behaves:
+
+- **It takes effect on the model request that follows,** like a load: from a tool or tool hook, the request after the tool results; from `before_run`, the run's first request, or, on a run resumed with [`deferred_tool_results`](../deferred-tools.md), ahead of the calls it runs, so an approved call to the capability's tools is refused rather than run; from `after_model_request`, the request after the tool results, or the next attempt if a hook asks for one with [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest], so the calls the retried response makes to its tools are refused. If the run ends first, as when the model called its output tool in the same response, or pauses for deferred tools, the unload is recorded at the end of the history the run ends with, so the next run starts without the capability. Nothing already in history is edited, so the unload [survives resuming the conversation](#resumable-across-runs), and nothing it records is retroactive: the model's earlier requests were made with the capability.
+- **Its instructions are withdrawn,** not removed. The request records an [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] with `content=None` for the capability's block, at the authority it was stated with, so the model keeps the record of what it was told and stops following it. The model is told in an appended note, "Capability 'refunds' was unloaded; it's available again via `load_capability`." (or, for `reloadable=False`, "Capability 'refunds' was unloaded and is no longer available."), so nothing it was shown earlier, the catalog included, is rewritten.
+- **Its tools are refused.** A call to one of the capability's tools gets a tool error, which says to load the capability first, or that it's no longer available if it isn't reloadable. The tool definitions stay in what the model was offered, which keeps the [cached prefix](#cache-implications) intact; only calls are refused. Its hooks and model settings stop applying from the request the unload is recorded on, [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools] included, so its tools keep the definitions the model was last given while it was loaded, as that hook left them: a description it redacted stays redacted, and a tool it hid stays hidden. Its [native tools](../native-tools.md) can't be refused the same way, since the provider runs them on its side, so they're left out of the request the unload is recorded on and every one after it, which changes that part of the cached prefix.
+- **The model can load it again, unless you said it can't.** With the default `reloadable=True`, the capability stays in the catalog of loadable capabilities, and a `load_capability` call loads it again, as does `ctx.load_capability()` in your code. With `reloadable=False`, it leaves the catalog and a `load_capability` call for it is refused; only your code can load it again, which makes it reloadable again. That holds after the history is compacted, and a load recorded in a UI client's messages doesn't undo it: the adapter drops client-supplied loads of a capability you made non-reloadable. A load states its instructions afresh and records its tools as added again.
+- **It's enforced from the history your server holds.** A client never unloads or revokes a capability: [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], which the [UI adapters](../ui/overview.md) apply to client-submitted messages, resets `unloaded`, `reloadable` and `prepared_tools` on every `CapabilityLoadDeltaPart` a client sends. So an unload lasts across turns when the server keeps the history, as with `manage_message_history='server'` or `message_history` you pass in, not when the client sends the whole history back.
+- **It's recorded in message history** as a [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] naming the capability in `unloaded`, with `reloadable` set, preceded by the withdrawal and followed by a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] naming its tools in `tools_removed`, a field that's left out of serialized history while empty. The record doesn't store its tools' definitions, only what the capability's `prepare_tools` changed in them and a hash of the result, in [`prepared_tools`][pydantic_ai.messages.CapabilityLoadDeltaPart.prepared_tools], which serializes to something like `{"changed": {"refund_status": {"description": "Check a refund."}}, "hidden": ["refund_override"], "hash": "e7a296f23f4c8944"}`. Each later request, including those of a run restarted from that history, rebuilds the definitions from the ones the capability's toolset defines then, and offers them only if they match the hash: if the tools changed since, as after a deploy, they're left out of the request instead, so the model is never offered definitions it wasn't given under the record of the old ones. Calls to them are refused either way. The note is what the model sees of the record, and a model whose API can't express a tool change itself is told "The following tool(s) are no longer available: ..." too. Providers that could drop the tool from the request, such as Anthropic's `tool_removal`, aren't used for this yet ([#6985](https://github.com/pydantic/pydantic-ai/issues/6985)): the definition stays declared and calls are refused. A [`DynamicCapability`](#per-step) that stops returning a capability records a `CapabilityLoadDeltaPart` without `reloadable`, because its tools are gone.
+- **It reads from history, like any state there.** Regenerating from an earlier turn starts from that point's history, so an unload recorded in a later turn is dropped, and `reloadable=False` revokes nothing in the regenerated run.
+- **It never causes a model request,** and it returns `True` if it queued the unload. It returns `False`, queuing nothing, if the capability isn't loaded, if its unload is already queued, or if the model's own `load_capability` call in the response being handled is loading it (a call for a capability that's already loaded doesn't count). Unloading a capability whose load from code is still queued, because no request has recorded it yet, cancels the load, and so does loading one whose unload is still queued: nothing reaches history.
+
+Only on-demand capabilities can be unloaded. `ctx.unload_capability()` raises a [`UserError`][pydantic_ai.exceptions.UserError] if the capability isn't registered in the run, if it isn't deferred (an always-on capability stays active), if it's a member of a [deferred group](#deferring-several-capabilities-as-one) (unload the group instead), or if it's called where `ctx.load_capability()` can't be: where no model request follows, from an output tool, in a realtime session, or inside a durable execution activity, step, or task (see [durable execution](#loading-from-code-durable); unload from a tool hook such as `after_tool_execute` there). It also raises from `before_model_request` while the request only continues a suspended response, which an unload can't take effect on: unload it from the next step.
 
 ## Loading skills from Markdown files
 

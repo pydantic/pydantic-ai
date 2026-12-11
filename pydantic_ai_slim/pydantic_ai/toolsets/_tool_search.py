@@ -235,6 +235,21 @@ def parse_discovered_tools(messages: Sequence[ModelMessage]) -> set[str]:
     return set(discovered_tool_names_in_order(messages))
 
 
+def removed_tool_names(messages: Sequence[ModelMessage]) -> set[str]:
+    """The tool names the post-compaction window's [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]s withdraw and nothing has revealed again.
+
+    Kept apart from `parse_discovered_tools`, which is what the model was *shown*: a removed tool stays declared
+    to the model, so the cached prefix holds, and calls to it are refused instead.
+    """
+    removed: set[str] = set()
+    for message in post_compaction_window(messages):
+        for part in message.parts:
+            if isinstance(part, ToolAvailabilityDeltaPart):
+                removed.update(part.tools_removed)
+                removed.difference_update(part.tools_added)
+    return removed
+
+
 def discovered_tool_names_in_order(messages: Sequence[ModelMessage]) -> tuple[str, ...]:
     """Return discovered names in first-appearance order for byte-stable provider tool segments.
 

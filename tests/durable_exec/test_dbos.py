@@ -3672,6 +3672,28 @@ async def test_dbos_durability_load_capability_from_step_tool_raises(dbos: DBOS)
         await run_workflow()
 
 
+async def test_dbos_durability_unload_capability_from_step_tool_raises(dbos: DBOS) -> None:
+    """A dynamic-toolset tool runs as a step, whose recorded output replays without re-running it, so it can't unload."""
+
+    async def open_case(ctx: RunContext[object]) -> str:
+        ctx.unload_capability('billing')
+        return 'Case opened.'  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(_load_capability_model),
+        name='dbos_unload_capability_step_tool',
+        toolsets=[DynamicToolset(lambda ctx: FunctionToolset([open_case]), id='cases')],
+        capabilities=[_billing_capability(), DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def run_workflow() -> str:
+        return (await agent.run('Open a billing case.')).output
+
+    with pytest.raises(UserError, match=r'`ctx.unload_capability\(\)` is not supported inside a durable execution'):
+        await run_workflow()
+
+
 async def test_dbos_durability_model_error_reaches_workflow_with_its_type(dbos: DBOS) -> None:
     """A model step's `ModelHTTPError` reaches workflow code as itself, so error hooks can match on it."""
 

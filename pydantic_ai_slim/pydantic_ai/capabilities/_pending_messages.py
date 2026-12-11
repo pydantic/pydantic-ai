@@ -4,18 +4,24 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from pydantic_ai._agent_graph import ModelRequestNode, mark_deferred_pause
+from pydantic_ai._agent_graph import (
+    ModelRequestNode,
+    _with_unload_withdrawals,  # pyright: ignore[reportPrivateUsage]
+    mark_deferred_pause,
+)
 from pydantic_ai._appended_messages import append_to_history
 from pydantic_ai._enqueue import (
+    CapabilityLoadRecord,
     PendingMessage,
     deliver_asap_messages,
     resumes_suspended_response,
     run_queue,
     stamped_messages,
 )
+from pydantic_ai._utils import now_utc
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import EnqueuedMessagesEvent, ModelRequest
+from pydantic_ai.messages import CapabilityLoadDeltaPart, EnqueuedMessagesEvent, ModelRequest, ToolAvailabilityDeltaPart
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import DeferredToolRequests, RunContext
 from pydantic_graph import End
@@ -97,6 +103,35 @@ def _record_at_pause(ctx: RunContext[Any], recorded: list[PendingMessage]) -> No
         )
 
 
+def _record_capability_unloads_at_end(
+    ctx: RunContext[Any], records: list[CapabilityLoadRecord], *, pause: bool
+) -> None:
+    """Append the capability unloads queued during the step to the history of a run that ends, or pauses for deferred tools.
+
+    A queued unload is otherwise lost with the closed queue, and a later or resumed run would call the capability's
+    tools again, or load it again after a revocation. Recorded as the request that follows a model's would be, marked
+    as part of the pause if `pause`, with the withdrawal of the instructions it takes out of scope. Queued loads
+    aren't: they only reach history on the next model request, which an ended run never makes.
+    """
+    unloads = [
+        record
+        for record in records
+        if (isinstance(record, CapabilityLoadDeltaPart) and record.unloaded)
+        or (isinstance(record, ToolAvailabilityDeltaPart) and record.tools_removed)
+    ]
+    if not unloads:
+        return
+    request = ModelRequest(
+        parts=_with_unload_withdrawals(ctx.messages, unloads),
+        run_id=ctx.run_id,
+        conversation_id=ctx.conversation_id,
+        timestamp=now_utc(),
+    )
+    if pause:
+        mark_deferred_pause(request)
+    append_to_history(ctx, request)
+
+
 def drain_pending_messages_at_end(
     ctx: RunContext[Any],
     result: _agent_graph.AgentNode[Any, Any] | End[FinalResult[Any]],
@@ -135,15 +170,21 @@ def drain_pending_messages_at_end(
         run_queue(ctx).close()
         return result
     if isinstance(result.data.output, DeferredToolRequests):
-        _record_at_pause(ctx, run_queue(ctx).drain_at_pause() or [])
+        queue = run_queue(ctx)
+        recorded = queue.drain_at_pause() or []
+        _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=True)
+        _record_at_pause(ctx, recorded)
         return result
 
     # Pi-mono parity: drain `'asap'` first so anything that arrived during the
     # final step (e.g. a background task completing while the model produced
     # its final response) gets delivered before `'when_idle'` messages, and the
     # agent gets another turn rather than terminating with the message lost.
-    leftover_asap, when_idle = run_queue(ctx).drain_at_end()
+    queue = run_queue(ctx)
+    leftover_asap, when_idle = queue.drain_at_end()
     if not leftover_asap and not when_idle:
+        # Such as from a tool the model called next to its output tool: the run ends, so it's recorded now.
+        _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
         return result
 
     return _redirect_with(ctx, [*leftover_asap, *when_idle])

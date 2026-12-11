@@ -25,6 +25,7 @@ from pydantic_ai.messages import (
     ModelRequestAttempt,
     ModelResponse,
     RunInstructionSource,
+    ToolAvailabilityDeltaPart,
     ToolReturnPart,
     ToolsetInstructionSource,
 )
@@ -274,6 +275,21 @@ def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework:
     return value
 
 
+def _unset_delta_fields(obj: CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart) -> set[str]:
+    """The fields of a load or reveal left out of its key while empty or unset, so a key stays what it was before they were added."""
+    if isinstance(obj, CapabilityLoadDeltaPart):
+        return {
+            name
+            for name, unset in (
+                ('unloaded', not obj.unloaded),
+                ('reloadable', obj.reloadable is None),
+                ('prepared_tools', obj.prepared_tools is None),
+            )
+            if unset
+        }
+    return set() if obj.tools_removed else {'tools_removed'}
+
+
 def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozenset[str]:
     """The fields of dataclass `obj` left out of its key."""
     excluded_fields = _CACHE_EXCLUDED_FIELDS & framework_fields
@@ -304,8 +320,8 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
     if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
         # A set stamp stays in the key, since the model task's cached response carries it.
         unset.add('ui_visibility')
-    if isinstance(obj, CapabilityLoadDeltaPart) and not obj.unloaded:
-        unset.add('unloaded')
+    if isinstance(obj, CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart):
+        unset |= _unset_delta_fields(obj)
     if isinstance(obj, WorkspaceCall) and not obj.destination:
         # Only `move` and `copy` set it.
         unset.add('destination')

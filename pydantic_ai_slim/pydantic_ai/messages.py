@@ -4011,11 +4011,11 @@ def _prefix_rank(part: InstructionPart) -> int:
 class ToolAvailabilityDeltaPart:
     """Records that the set of tools available to the model changed at this point.
 
-    Additions only. Withdrawing a tool is not supported yet, because no provider can be told about one
-    without also invalidating the prompt cache this part exists to protect: Anthropic rejects a
-    reference to a tool the request doesn't declare, so a withdrawn tool has to leave the `tools`
-    array, and that is itself the invalidation. The name says *availability* rather than *addition* so
-    removals can join once they can be done cache-safely — see
+    A removal, in `tools_removed`, is only a record for now: no provider can be told about one without also
+    invalidating the prompt cache this part exists to protect (Anthropic rejects a reference to a tool the request
+    doesn't declare, so a withdrawn tool would have to leave the `tools` array, and that is itself the
+    invalidation), so a model's adapter keeps the tool's definition declared and the framework refuses calls to it.
+    A model whose API can't express one itself is told in text. Rendering a removal natively is
     https://github.com/pydantic/pydantic-ai/issues/6985.
     """
 
@@ -4027,6 +4027,19 @@ class ToolAvailabilityDeltaPart:
     A reveal is what the model has been *shown*; whether the tool is callable is the broader
     availability question, which for a capability-owned tool also asks whether its owning
     capability is loaded.
+    """
+
+    tools_removed: Annotated[
+        list[str],
+        pydantic.Field(
+            validation_alias=pydantic.AliasChoices('tools_removed', 'removed'),
+            exclude_if=lambda removed: not removed,
+        ),
+    ] = field(default_factory=lambda: [])
+    """Names of tools this point in history withdraws, which a later reveal in `tools_added` makes available again.
+
+    [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability] records its capability's tools
+    here. Left out of the serialized part while empty, so histories recorded before it existed are unchanged.
     """
 
     tool_call_id: str | None = None
@@ -4042,10 +4055,43 @@ class ToolAvailabilityDeltaPart:
         already visible in the request's tool definitions, and a run where the model suddenly can
         call something is unreadable without them.
         """
-        changes = ', '.join(f'+{name}' for name in self.tools_added)
+        changes = ', '.join([*(f'+{name}' for name in self.tools_added), *(f'-{name}' for name in self.tools_removed)])
         return [
             _otel_messages.TextPart(type='text', content=f'Tool availability changed: {changes}', kind=self.part_kind)
         ]
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # A part pickled before `tools_removed` existed, as a durable engine's codec or a stored workflow input holds
+        # it, has no entry for it, and a `default_factory` field has no class default to fall back on.
+        self.__dict__.update({'tools_removed': [], **state})
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+@dataclass(repr=False, kw_only=True)
+class PreparedToolsRecord:
+    """What an unloaded capability's [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools] hook last made of its tools, recorded as a change to their definitions.
+
+    Recorded on the [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] of an unload from
+    application code, in [`prepared_tools`][pydantic_ai.messages.CapabilityLoadDeltaPart.prepared_tools]. The hook
+    stops running with the unload, so each later request rebuilds the definitions the model was last given from the
+    ones the capability's toolset defines then: it applies `changed` and leaves out `hidden`. If the rebuilt
+    definitions don't hash to `hash`, as when a deploy changed a tool, the capability's tools are left out of the
+    request instead of being offered with different definitions.
+    """
+
+    changed: Annotated[
+        dict[str, dict[str, pydantic.JsonValue]], pydantic.Field(exclude_if=lambda changed: not changed)
+    ] = field(default_factory=lambda: {})
+    """For each tool the hook changed, by name, the fields it changed and their values, as JSON. Left out of the serialized record while empty."""
+
+    hidden: Annotated[list[str], pydantic.Field(exclude_if=lambda hidden: not hidden)] = field(
+        default_factory=lambda: []
+    )
+    """The names of the tools the hook hid. Left out of the serialized record while empty."""
+
+    hash: str
+    """A hash of the definitions the model was last given, which the rebuilt ones are checked against."""
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -4057,6 +4103,11 @@ class CapabilityLoadDeltaPart:
     Loads are in `loaded`, and unloads in `unloaded`: a capability a
     [`DynamicCapability(per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability] stops returning is unloaded
     by one on the request of the step it left at, so if it's returned again later, it has to be loaded again.
+
+    [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability] records one with `unloaded` and
+    `reloadable` set, after an [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] withdrawing the
+    capability's instructions and followed by a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]
+    recording its tools as removed, if it has any.
 
     [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability] records one on the request after the
     tool call that loaded the capability, followed by a
@@ -4076,6 +4127,30 @@ class CapabilityLoadDeltaPart:
     unloaded: list[str] = field(default_factory=lambda: [])
     """IDs of the capabilities unloaded at this point in history, ahead of any in `loaded`."""
 
+    reloadable: Annotated[bool | None, pydantic.Field(exclude_if=lambda reloadable: reloadable is None)] = None
+    """Whether the model can load the capabilities in `unloaded` again, for an unload from application code.
+
+    `None` for a capability a `DynamicCapability` stops returning, which the application didn't unload: its tools are
+    gone from the run, and the reveals of its loads end. Set by
+    [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability], whose capabilities keep their
+    tools in what the model was given, so the cached prefix holds, though calls to them are refused. `True` leaves them
+    in the catalog for the model's `load_capability`; `False` takes them out and refuses it. Only the application can
+    load one again, which makes it reloadable again. Left out of the serialized part while `None`.
+    """
+
+    prepared_tools: Annotated[
+        PreparedToolsRecord | None, pydantic.Field(exclude_if=lambda prepared_tools: prepared_tools is None)
+    ] = None
+    """For an unload from application code, what the unloaded capabilities' own [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools] hook last made of their tools.
+
+    The hook stops running once the capability is unloaded, and while it stays unloaded the model keeps being offered
+    the definitions it was last given, so the cached prefix holds, nothing the hook redacted or hid comes back, and
+    calls to them are refused. Those definitions aren't stored: only what the hook changed in them and a hash, from
+    which each request, a run restarted from history's included, rebuilds them. If the capability's tools have changed
+    since, so the rebuilt definitions don't match the hash, they're left out of the request instead. `None` for a
+    capability without tools; left out of the serialized part while `None`.
+    """
+
     tool_call_id: str | None = None
     """The tool call being handled when the capabilities were loaded, if any."""
 
@@ -4093,6 +4168,11 @@ class CapabilityLoadDeltaPart:
         return [
             _otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}', kind=self.part_kind)
         ]
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # A part pickled before `unloaded` existed, as a durable engine's codec or a stored workflow input holds it, has
+        # no entry for it, and a `default_factory` field has no class default to fall back on.
+        self.__dict__.update({'unloaded': [], **state})
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -7381,9 +7461,10 @@ def sanitize_messages(
       override the agent's behavior. [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]s are always
       dropped: the UI adapters never send one to a client, one can speak in the system voice, and its content
       isn't checked like a user prompt's. A [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]
-      always has `unloaded` reset, and is dropped if it loads nothing: the server enforces an unload from the history
-      it holds, so a client can't unload a capability. If stripping leaves a `ModelRequest` with no parts, the
-      request is dropped from history entirely.
+      always has `unloaded`, `reloadable` and `prepared_tools` reset, and is dropped if it loads nothing: only the
+      application [unloads a capability](../capabilities/on-demand.md#unloading-from-code), and the server enforces
+      that from the history it holds, so a client can't unload or revoke one. If stripping leaves a `ModelRequest`
+      with no parts, the request is dropped from history entirely.
       [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart]s are kept, so the model still
       sees why it corrected itself: feedback that reaches the model in the user voice is kept as
       sent, since a client can write user text anyway, and `'no_output'` feedback, the one cause
@@ -7391,6 +7472,9 @@ def sanitize_messages(
       the part, so it can't earn the system voice, whatever it says. A
       tool-less legacy [`RetryPromptPart`][pydantic_ai.messages.RetryPromptPart] is translated into
       the feedback part it always meant and takes the same rule.
+      [`ToolAvailabilityDeltaPart.tools_removed`][pydantic_ai.messages.ToolAvailabilityDeltaPart.tools_removed] is
+      reset too: only the server records a removal, when it [unloads a capability](../capabilities/on-demand.md#unloading-from-code),
+      and it can be rendered as a system-voice notice.
     - [`ModelRequest.instructions`][pydantic_ai.messages.ModelRequest.instructions], resetting it to
       `None` (disable with `strip_instructions=False`). An agent run sends the agent's own
       instructions instead, but a direct [`Model.request`][pydantic_ai.models.Model.request] call
@@ -7889,7 +7973,7 @@ def _sanitize_request_parts(
             stripped_system_prompt = True
             continue
         if strip_system_prompts:
-            part = _client_safe_retry_feedback(part)
+            part = _without_tool_removals(_client_safe_retry_feedback(part))
         if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
             filtered_content = _filter_user_content(
                 part.content,
@@ -7925,12 +8009,25 @@ def _sanitize_request_parts(
 def _without_client_unload(part: ModelRequestPart) -> ModelRequestPart | None:
     """`part` without the unload a client-supplied `CapabilityLoadDeltaPart` records, or `None` if it loads nothing.
 
-    The server enforces an unload from the history it holds, so a client's record of one is never taken, whatever the
-    options: it could otherwise deactivate a capability the server loaded, a guardrail included.
+    Only the application unloads a capability, and the server enforces it from the history it holds, so a client's
+    record of an unload, a revocation with it, is never taken, whatever the options.
     """
-    if not isinstance(part, CapabilityLoadDeltaPart) or not part.unloaded:
+    if not isinstance(part, CapabilityLoadDeltaPart) or not (
+        part.unloaded or part.reloadable is not None or part.prepared_tools is not None
+    ):
         return part
-    return replace(part, unloaded=[]) if part.loaded else None
+    return replace(part, unloaded=[], reloadable=None, prepared_tools=None) if part.loaded else None
+
+
+def _without_tool_removals(part: ModelRequestPart) -> ModelRequestPart:
+    """`part` without the tools a `ToolAvailabilityDeltaPart` records as removed.
+
+    Only the server records a removal, as part of an unload it made, and it renders to the model as a system-voice
+    notice naming the tools.
+    """
+    if isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed:
+        return replace(part, tools_removed=[])
+    return part
 
 
 def _filter_user_content(

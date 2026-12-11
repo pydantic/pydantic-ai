@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import KW_ONLY, Field, dataclass, field, replace
@@ -29,6 +29,11 @@ from typing_extensions import TypeVar
 
 from pydantic_ai import CancellationToken, DeferredToolRequests, DeferredToolResults, _instructions
 from pydantic_ai._conversation_marks import mark_stored
+from pydantic_ai._deferred_capabilities import (
+    LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
+    code_unloaded_capability_ids,
+)
 from pydantic_ai._instrumentation import record_exception
 from pydantic_ai._utils import copy_dataclass_fields, is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -406,7 +411,10 @@ def is_request_compaction_part(part: CompactionPart) -> bool:
 
 def tool_availability_delta_payload(part: ToolAvailabilityDeltaPart) -> dict[str, Any]:
     """Serialize a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] for a UI data channel."""
-    return {'added': part.tools_added, 'tool_call_id': part.tool_call_id}
+    payload: dict[str, Any] = {'added': part.tools_added, 'tool_call_id': part.tool_call_id}
+    if part.tools_removed:
+        payload['removed'] = part.tools_removed
+    return payload
 
 
 def tool_availability_delta_from_payload(payload: Mapping[str, Any]) -> ToolAvailabilityDeltaPart:
@@ -421,6 +429,7 @@ def tool_availability_delta_from_payload(payload: Mapping[str, Any]) -> ToolAvai
     except ValidationError:
         return ToolAvailabilityDeltaPart()
     part.tools_added = [name for name in part.tools_added if _TOOL_NAME_PATTERN.fullmatch(name)]
+    part.tools_removed = [name for name in part.tools_removed if _TOOL_NAME_PATTERN.fullmatch(name)]
     if part.tool_call_id is not None and not part.tool_call_id.strip():
         part.tool_call_id = None
     return part
@@ -461,6 +470,8 @@ def capability_load_delta_payload(part: CapabilityLoadDeltaPart) -> dict[str, An
     payload: dict[str, Any] = {'loaded': part.loaded, 'tool_call_id': part.tool_call_id}
     if part.unloaded:
         payload['unloaded'] = part.unloaded
+        if part.reloadable is not None:
+            payload['reloadable'] = part.reloadable
     return payload
 
 
@@ -477,6 +488,7 @@ def capability_load_delta_from_payload(payload: Mapping[str, Any]) -> Capability
             {
                 'loaded': payload.get('loaded'),
                 'unloaded': payload.get('unloaded') or [],
+                'reloadable': reloadable if isinstance(reloadable := payload.get('reloadable'), bool) else None,
                 'tool_call_id': payload.get('tool_call_id'),
             }
         )
@@ -620,6 +632,67 @@ class _ServerHeldTurn:
     """
 
 
+def _drop_tool_removals(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """Drop `tools_removed` from client-supplied `ToolAvailabilityDeltaPart`s.
+
+    Only the server records a removal, as part of an unload it made, and a removal renders to the model as a
+    system-role notice that a tool is unavailable, which a client mustn't be able to forge. The part keeps its reveals.
+    """
+    result: list[ModelMessage] = []
+    for message in messages:
+        if isinstance(message, ModelRequest) and any(
+            isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed for part in message.parts
+        ):
+            message = replace(
+                message,
+                parts=[
+                    replace(part, tools_removed=[])
+                    if isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed
+                    else part
+                    for part in message.parts
+                ],
+            )
+        result.append(message)
+    return result
+
+
+def _drop_revoked_capability_loads(
+    messages: Sequence[ModelMessage], revoked: set[str], trusted_history: Sequence[ModelMessage] = ()
+) -> list[ModelMessage]:
+    """Drop the loads of the `revoked` capabilities from client-supplied messages: `CapabilityLoadDeltaPart`s and `load_capability` exchanges.
+
+    A capability the application unloaded for good can't be loaded again by the model, so a client-supplied record
+    of a load, which would end the unload, mustn't either. The exchanges dropped are those of the calls that name a
+    revoked capability, whether the client supplied the call or `trusted_history` holds it, so a client can't answer a
+    trusted load call with a return of its own. A part left with no loads and no unloads is dropped, and so is a
+    message left with no parts.
+    """
+    if not revoked:
+        return list(messages)
+    dropped_calls = {
+        part.tool_call_id
+        for message in (*trusted_history, *messages)
+        for part in message.parts
+        if isinstance(part, LoadCapabilityCallPart) and part.capability_id in revoked
+    }
+    result: list[ModelMessage] = []
+    for message in messages:
+        parts = [kept for part in message.parts if (kept := _without_revoked_load(part, revoked, dropped_calls))]
+        if parts:
+            result.append(replace(message, parts=parts))
+    return result
+
+
+def _without_revoked_load(part: Any, revoked: set[str], dropped_calls: Collection[str]) -> Any | None:
+    """`part` without the loads of the `revoked` capabilities, or `None` if nothing is left of it."""
+    if isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart)):
+        return None if part.tool_call_id in dropped_calls else part
+    if not isinstance(part, CapabilityLoadDeltaPart) or revoked.isdisjoint(part.loaded):
+        return part
+    loaded = [capability_id for capability_id in part.loaded if capability_id not in revoked]
+    return replace(part, loaded=loaded) if loaded or part.unloaded else None
+
+
 def _take_new_turn(
     message_history: Sequence[ModelMessage],
     client_messages: Sequence[ModelMessage],
@@ -737,6 +810,8 @@ def _answering_parts(
     for part in message.parts:
         if isinstance(part, CapabilityLoadDeltaPart):
             continue
+        if isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed:
+            part = replace(part, tools_removed=[])
         if _is_tool_result_part(part):
             if part.tool_call_id not in answerable:
                 dropped += part.tool_call_id not in resubmitted_results
@@ -1427,7 +1502,21 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 # A client-supplied compaction part would trim the trusted server-side history off the
                 # wire, so only the server's own boundaries are honored. See `_drop_compaction_parts`.
                 frontend_messages = _drop_compaction_parts(frontend_messages)
-                # A client-supplied unload is never taken either: `sanitize_messages` below resets it.
+                # A client-supplied unload is never taken: `sanitize_messages` below resets it. Its loads stay, except
+                # those of a capability the application unloaded for good, which the model can't undo either: a
+                # client can already load a capability it was offered.
+                frontend_messages = _drop_revoked_capability_loads(
+                    frontend_messages,
+                    {
+                        id_
+                        for id_, reloadable in code_unloaded_capability_ids(message_history).items()
+                        if not reloadable
+                    },
+                    message_history,
+                )
+            # A tool removal is the server's record of an unload, so a client-supplied one is forged, with or without
+            # trusted history, as it renders to the model as a system-role notice.
+            frontend_messages = _drop_tool_removals(frontend_messages)
         # `sanitize_messages` must be the last step that drops or merges client messages. Its final step
         # strips unresolved tool calls from the end of the history, and a run without a new prompt
         # executes the tool calls of whatever response ends up last. Dropping or merging a message after

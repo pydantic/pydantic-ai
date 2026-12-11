@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from pydantic_ai._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID
+from pydantic_ai._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID, code_unloaded_capability_ids
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, append_on_change_by_default
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._system_prompt import SystemPromptRunner
@@ -99,9 +99,15 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
         if step == self._step:
             return self._catalog
         active = ctx.active_capability_ids
+        # A capability the application unloaded as not reloadable isn't offered again until the application loads it.
+        unloaded = {
+            capability_id
+            for capability_id, reloadable in code_unloaded_capability_ids(ctx.messages).items()
+            if not reloadable
+        }
         catalog: list[DeferredCapabilityEntry] = []
         for capability_id, capability in ctx.capabilities.items():
-            if capability.defer_loading is not True:
+            if capability.defer_loading is not True or capability_id in unloaded:
                 continue
             description = capability.get_description()
             if description is not None and not isinstance(description, str):

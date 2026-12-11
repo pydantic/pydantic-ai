@@ -793,6 +793,23 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
     return messages
 
 
+def loaded_instruction_withdrawal(messages: Sequence[ModelMessage], capability_id: str) -> InstructionDeltaPart | None:
+    """The change withdrawing `capability_id`'s loaded block, at the authority it was stated with, if it states anything.
+
+    Recorded ahead of an unload of the capability, which takes the block out of scope: after it, nothing could
+    withdraw it, and the model would keep following what it had been told.
+    """
+    loaded = LoadedInstructionValues.of(messages)
+    if loaded.values.get(capability_id) is None:
+        return None
+    return _instruction_change(
+        loaded_instruction_id(capability_id),
+        loaded.values[capability_id],
+        None,
+        authority=loaded.authority_of(capability_id),
+    )
+
+
 def _holds_unstated_loads(message: ModelMessage) -> bool:
     """Whether `message` holds loads from a client's history, as `sanitize_messages` marked it."""
     namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)

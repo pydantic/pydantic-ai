@@ -592,6 +592,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         pre_hook_result = result
         result = await cap.after_node_run(run_context, node=node, result=result)
         result = await self.ctx.deps.in_flight._after_step(run_context, result)  # pyright: ignore[reportPrivateUsage]
+        if isinstance(result, End):
+            # An ending run records the unloads still queued at the end of its history.
+            await _agent_graph.record_queued_unload_tools(self.ctx)
         result = drain_pending_messages_at_end(run_context, result)
 
         # If a capability hook or the pending-message drain changed the result, sync the graph
@@ -686,6 +689,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             # the run was ending still gets its turn instead of being lost. In-flight work the run waits for
             # before it ends queues its results first.
             result = await self.ctx.deps.in_flight._after_step(run_context, result)  # pyright: ignore[reportPrivateUsage]
+            if isinstance(result, End):
+                # An ending run records the unloads still queued at the end of its history.
+                await _agent_graph.record_queued_unload_tools(self.ctx)
             result = drain_pending_messages_at_end(run_context, result)
             if not self._graph_reflects(result):
                 self._sync_graph_state(result)

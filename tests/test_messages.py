@@ -4350,10 +4350,78 @@ def test_capability_load_delta_round_trips_and_leaves_tool_deltas_unchanged():
     assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
     assert ModelMessagesTypeAdapter.dump_python(messages, mode='json')[0]['parts'] == snapshot(
         [
-            {'loaded': ['refunds'], 'unloaded': [], 'tool_call_id': 'open', 'part_kind': 'capability-load-delta'},
+            {
+                'loaded': ['refunds'],
+                'unloaded': [],
+                'tool_call_id': 'open',
+                'part_kind': 'capability-load-delta',
+            },
             {'tools_added': ['refund_status'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'},
             {'loaded': [], 'unloaded': ['policy'], 'tool_call_id': None, 'part_kind': 'capability-load-delta'},
         ]
+    )
+
+
+def test_a_reveal_pickled_before_removals_existed_loads_with_no_removals():
+    """A durable engine's codec pickles parts, so a reveal a workflow stored before the upgrade has no `tools_removed`."""
+    old = object.__new__(ToolAvailabilityDeltaPart)
+    old.__dict__.update({'tools_added': ['look'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'})
+
+    loaded = pickle.loads(pickle.dumps(old))
+
+    assert loaded == ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='open')
+    assert loaded.tools_removed == []
+    assert repr(loaded) == repr(ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='open'))
+    request = ModelRequest(parts=[loaded])
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([request])) == [request]
+    # A part pickled after the upgrade round-trips as it is.
+    removal = ToolAvailabilityDeltaPart(tools_removed=['look'])
+    assert pickle.loads(pickle.dumps(removal)) == removal
+
+
+def test_tool_removal_is_left_out_of_a_serialized_delta_while_empty():
+    """A delta recorded before removals existed serializes byte for byte as it did, and a removal round trips."""
+    old = [
+        {
+            'parts': [{'tools_added': ['look'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'}],
+            'kind': 'request',
+        }
+    ]
+    loaded = ModelMessagesTypeAdapter.validate_python(old)
+    request = loaded[0]
+    assert isinstance(request, ModelRequest)
+    assert request.parts == [ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='open')]
+    dumped = ModelMessagesTypeAdapter.dump_python(loaded, mode='json')
+    assert dumped[0]['parts'] == old[0]['parts']
+
+    removal: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False),
+                ToolAvailabilityDeltaPart(tools_removed=['look']),
+            ]
+        )
+    ]
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(removal)) == removal
+    assert ModelMessagesTypeAdapter.dump_python(removal, mode='json')[0]['parts'] == snapshot(
+        [
+            {
+                'loaded': [],
+                'unloaded': ['refunds'],
+                'reloadable': False,
+                'tool_call_id': None,
+                'part_kind': 'capability-load-delta',
+            },
+            {
+                'tools_added': [],
+                'tools_removed': ['look'],
+                'tool_call_id': None,
+                'part_kind': 'tool-availability-delta',
+            },
+        ]
+    )
+    assert ToolAvailabilityDeltaPart(tools_removed=['look']).otel_message_parts(InstrumentationSettings()) == snapshot(
+        [{'type': 'text', 'content': 'Tool availability changed: -look', 'kind': 'tool-availability-delta'}]
     )
 
 
