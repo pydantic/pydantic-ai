@@ -88,6 +88,13 @@ The public description is [Composition and middleware semantics](../../../docs/c
 - A wrapper with no `id` of its own adopts the wrapped capability's `id` and `defer_loading`, and adopts it again after binding and resolving. (#16997)
 - A container is rebuilt with `_rebound()` or `replace_no_init()`, so a subclass's `__init__` and `__post_init__` don't run again.
 
+### Configuration has to reach what runs
+
+- A restriction set on a capability, such as `allowed_domains`, must be carried by the tool that actually runs, native or local. One that can't be is a `UserError`, never dropped. (#15684)
+- Every parameter a spec can set appears in the spec schema, and every published form loads. A parameter left out on purpose is listed as a known exception in the conformance test. (#13982)
+- A capability that can't run durably says so in `durable_unsupported_reason()`. Core checks the whole tree in one place, before anything binds, wherever a capability enters a durable run. (#15976)
+- A toolset that `get_wrapper_toolset()` adds is recorded by Temporal and Prefect only under an explicit `id`. (#16077)
+
 ### Authority
 
 - `with_authority()` only lowers. It covers what the capability says mid-conversation and its instructions. It doesn't cover tool names, tool descriptions or tool return values. (#11935, #14457)
@@ -96,24 +103,26 @@ The public description is [Composition and middleware semantics](../../../docs/c
 ### Deferred capabilities, and restarting from any point
 
 - **What is loaded is read from the history**, never from memory in the process. A new run from any prefix of the history must offer the same catalog, the same loaded capabilities, the same instructions and the same tools. Anything else a capability has told the model belongs in the history or the conversation's state too. Run-scoped caches may reset.
-- A compaction that removes a load records it again, whether it runs as a capability, in the provider, or inside a model request. (#11394, #16752, #17171)
+- A compaction that removes a load records it again, and states the capability's instructions on that same request, whether it runs as a capability, in the provider, or inside a model request. (#11394, #16752, #17171) One made inside a model request restores loads only for responses a run produced: a history rebuilt without `run_id`, as a UI adapter does, resets them. (#17171)
 - A capability-owned tool can be called only once its capability is loaded, and a deferred tool only once it has been revealed. (#7271)
 - The catalog lists every deferred capability whether or not it's loaded, so loading one doesn't move the cached prefix. (#11103, #15774)
 - Before the load, a deferred capability's `prepare_tools` runs on its own tools only, and its other hooks don't run. (#16829)
 - A deferred group loads as one. A deferred capability inside another, a deferred one without an explicit `id`, and a deferred one that supplies the workspace are refused. (#10321)
-- A per-step factory may return only deferred capabilities. (#13342)
+- A per-step factory may return only deferred capabilities. One it stops returning is unloaded with an appended record, never by rewriting earlier messages, and has to be loaded again if it comes back. The factory has to give the same answer for the same run context, since durable engines run it again. (#13342)
 
 ## Known failure classes
 
 Past bugs cluster in these classes. A PR in the area should say which ones it could touch.
 
-- **A wrapper or container that isn't transparent**: something reads the outer object and misses what it holds. #17518 (ordering dropped), #16997 (`id` lost), #17049 and #15347 (durable operations run as the wrong capability).
+- **A wrapper or container that isn't transparent**: something reads the outer object and misses what it holds. #17518 (ordering dropped), #14427 and #16997 (`id` not adopted again after a rebind), #17049 and #15347 (durable operations run as the wrong capability).
 - **A load or reveal lost when history is rewritten**: #11394, #11773 (tool search discoveries), #16752, #17171.
 - **A deferred capability acting before its load**: #16829, #7271, #16731.
 - **A copy that loses state**: a merge, `for_run()` or `dataclasses.replace()` that drops a field with `init=False`, or keeps one derived from the old configuration. #9477, #16888.
 - **A hook result ignored or misread**: #16051, #15402 (history changes of a durable hook lost).
-- **A streaming path that skips a hook the plain path runs**: #15582.
-- **A capability operation that silently runs outside its durable unit**: #8395, #9700.
+- **An entry point that skips a hook or a check the others run**: #15582 (`run_stream()` skipped deferred call handlers), #15736 (deprecated durable agents skipped a refusal).
+- **Configuration dropped without an error**: #15684, #13982.
+- **Capability work that runs outside its durable unit, or on the wrong copy of the capability**: #8395, #9700, #15567, #16077.
+- **Work per hook that grows with the number of capabilities**: #13812 (the active set rebuilt for every deferred capability on every hook).
 
 ## Guardrail tests
 
@@ -124,8 +133,9 @@ Past bugs cluster in these classes. A PR in the area should say which ones it co
 - Wrappers: `tests/test_capability_combine.py::test_wrapper_readopts_identity_when_the_agent_copy_is_a_container`, `tests/test_capability_visit_and_replace.py`.
 - Authority: `tests/test_capability_parts.py::test_with_authority_never_raises_authority`, `::test_with_authority_survives_a_fresh_instance_from_for_run`.
 - Deferred loading: `tests/test_capability_deferred_loading.py`, including `::test_deferred_capability_catalog_bytes_stable_across_turns`; `tests/test_loaded_capability_instructions.py`; `tests/test_capability_per_step.py::test_capability_a_resumed_run_lacks_is_unloaded_even_if_no_factory_returned_it`.
-- Loads across compaction: `tests/test_capability_compaction.py::test_capability_loads_survive_an_in_request_provider_compaction`, `::test_resuming_on_an_in_request_compaction_response_restores_the_load`.
-- Specs: `tests/test_capability_spec.py`. Realtime: `tests/realtime/test_capabilities.py::test_capability_with_uncalled_hook_warns`.
+- Loads across compaction: `tests/test_capability_compaction.py::test_capability_loads_survive_an_in_request_provider_compaction`, `::test_resuming_on_an_in_request_compaction_response_restores_the_load`, `::test_a_history_rebuilt_without_run_id_keeps_the_reset`.
+- Configuration: `tests/test_capability_native_or_local.py::test_restricted_instance_replaced_by_merge_raises`.
+- Specs: `tests/test_capability_spec.py`, `tests/harness/test_spec_conformance.py::test_schema_publishes_spec_parameters`. Realtime: `tests/realtime/test_capabilities.py::test_capability_with_uncalled_hook_warns`.
 - One engine: `tests/durable_exec/test_capability_durable_operation.py::test_two_durable_engines_for_one_run_are_refused_before_either_binds`.
 
 ## This check
