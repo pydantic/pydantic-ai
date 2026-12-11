@@ -374,12 +374,11 @@ class TestCommandValidation:
             ts._check_command('echo hello >> file.txt')  # pyright: ignore[reportPrivateUsage]
 
     async def test_unparsable_command_is_refused_with_a_command_filter(self, shell_dir: Path) -> None:
-        for kwargs in (
-            {'allowed_commands': ['ls'], 'denied_commands': []},
-            {'allowed_commands': [], 'denied_commands': ['rm']},
-        ):
+        cases: list[tuple[list[str], list[str]]] = [(['ls'], []), ([], ['rm'])]
+        for allowed_commands, denied_commands in cases:
             ts = ShellToolset(
-                **kwargs,
+                allowed_commands=allowed_commands,
+                denied_commands=denied_commands,
                 denied_operators=[],
                 default_timeout=10.0,
                 max_output_chars=50_000,
