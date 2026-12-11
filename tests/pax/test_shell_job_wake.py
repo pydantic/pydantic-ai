@@ -558,7 +558,9 @@ async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp
         nonlocal turn_step
         turn_step += 1
         if turn_step == 1:
-            return ModelResponse(parts=[_MARKER])
+            return ModelResponse(
+                parts=[ToolCallPart('shell', {'command': 'true', 'mode': 'foreground'}, tool_call_id='c1')]
+            )
         if turn_step == 2:
             first_done.set()
             return ModelResponse(parts=[TextPart('Quick finished.')])
@@ -585,7 +587,7 @@ async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp
 
     async def drive() -> None:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            # No job merges this turn, so the fake's advance comes from the drive task alone.
+            # A fast foreground `shell` emits no background event, so no watch and no wake turn merge.
             shell.send_input('run fast')
             await first_done.wait()
             await _wait_until_idle(shell)

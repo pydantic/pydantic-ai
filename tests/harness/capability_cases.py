@@ -707,7 +707,12 @@ _SHELL_JOB_WATCHER_SECOND = ShellJobWatcher(conversation_id=lambda: 'c2', can_wa
 
 
 def _check_shell_job_reports(merged: ShellJobReports) -> None:
-    # The last watcher wins: the merged surface is the second watcher's reports.
+    # The last watcher wins. `ShellJobReports` is a plain capability whose every delivery call goes
+    # through `merged.watcher` (`_receiving`/`_drain_when_idle`/`_acknowledge`/`on_job_collected`/
+    # `on_job_started` in `wrap_run`/`after_node_run`/`delivered`/`job_collected`/`job_backgrounded`),
+    # so the watcher identity IS the delivery surface: a merge keeping the first watcher fails here.
+    # `merged.watcher` is the capability's own public owner attribute (the `DelegationReports.owner`
+    # pattern), not watcher internals.
     assert merged.watcher is _SHELL_JOB_WATCHER_SECOND
 
 

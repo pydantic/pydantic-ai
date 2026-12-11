@@ -41,10 +41,14 @@ from pydantic_ai_harness.shell import (
     ShellJobWatcher,
     ShellToolset,
 )
-from tests.pax.function_models import streamed
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
-from ._context import fake_job as _fake_job, job_notices as _job_notices, tool_return_text as _tool_return_text
+from ._context import (
+    fake_job as _fake_job,
+    job_notices as _job_notices,
+    streamed,
+    tool_return_text as _tool_return_text,
+)
 
 _requires_posix = pytest.mark.skipif(sys.platform == 'win32', reason='FIFO test gate requires POSIX')
 
@@ -189,6 +193,7 @@ class TestShellBackgroundEvents:
         gate = tmp_path / 'gate'
         os.mkfifo(gate)
         bg_cmd = f'cat {shlex.quote(str(gate))}; printf "hello\\n"'
+
         step = 0
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -420,13 +425,18 @@ class TestShellBackgroundEvents:
         finally:
             _release_fifo(gate)
 
-    async def test_windows_job_watcher_throttles_liveness_checks(self) -> None:
+    async def test_windows_job_watcher_throttles_liveness_checks(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """`ShellJobWatcher` throttles `'windows'` `Get-Process` liveness checks to `liveness_check_interval`.
 
         Not a VCR test: the poll loop runs on the watcher's real intervals against a fake `'windows'` backend,
-        so the run makes no provider request and there is no exchange to record. Status reads (one per poll) mark
-        each poll; liveness commands must stay flat until the interval elapses, then follow the window resets.
+        so the run makes no provider request and there is no exchange to record. The liveness window reads a
+        fake clock this test steps deliberately; status reads (one per poll) mark each poll.
         """
+
+        # The liveness window reads `anyio.current_time()` in the watcher module; patch it with a fake
+        # clock the test advances per poll, so the throttle asserts in poll counts, never wall time.
+        clock = [0.0]
+        monkeypatch.setattr('pydantic_ai_harness.shell._watcher.anyio.current_time', lambda: clock[0])
 
         step = 0
 
@@ -468,33 +478,38 @@ class TestShellBackgroundEvents:
         def _status_reads() -> int:
             return backend.status_reads
 
-        async def _wait_polls(target: int) -> None:
+        async def _wait_polls_and_step(target: int, step_clock: float) -> None:
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                # real-wait: watcher polls on its real clock against the fake backend; status reads are the poll marker
+                # real-wait: watcher polls against the fake backend on real sleeps; status reads are the poll marker
                 while _status_reads() < target:
+                    clock[0] += step_clock
                     await anyio.sleep(0.005)
 
         async with watcher.opened():
             await agent.run('start windows job', workspace=backend, conversation_id='conv-win')
-            await _wait_polls(6)
-            # Polls inside the first liveness window read only `status.json` (no process spawns): many status
-            # reads happen before any liveness command, and the first liveness check has not run yet.
+            await _wait_polls_and_step(6, 0.02)
+            # Six polls inside the first liveness window (fake clock 0.0 -> 0.12 < 0.2) read only
+            # `status.json`: no liveness command runs, however long the run took on the wall clock.
             assert _liveness_calls() == 0
             assert _status_reads() >= 6
 
-            # Once the interval elapses, exactly one liveness check runs and resets the window.
+            # Advancing the clock past the window lets exactly one liveness check run and resets it.
+            clock[0] += 0.2
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                # real-wait: liveness throttling is measured in real time against the fake backend
+                # real-wait: the poll loop runs on real sleeps; the fake clock above gates the liveness window
                 while _liveness_calls() < 1:
                     await anyio.sleep(0.005)
             after_first = _status_reads()
-            await _wait_polls(after_first + 3)
+            # Three more polls inside the reset window stay throttled.
+            clock[0] += 0.1
+            await _wait_polls_and_step(after_first + 3, 0.01)
             assert _liveness_calls() == 1
 
             # Once the supervisor is gone and the next window elapses, the watch drops cleanly.
             backend.alive = False
+            clock[0] += 0.2
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                # real-wait: liveness throttling is measured in real time against the fake backend
+                # real-wait: the poll loop runs on real sleeps; the fake clock above gates the liveness window
                 while _liveness_calls() < 2:
                     await anyio.sleep(0.005)
             assert _liveness_calls() == 2

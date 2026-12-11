@@ -2,16 +2,38 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from inspect import isawaitable
 from pathlib import Path
 
-from pydantic_ai import ModelMessage, ModelRequest, RunContext
+from pydantic_ai import ModelMessage, ModelRequest, RunContext, TextPart, ToolCallPart
 from pydantic_ai.messages import ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionDef, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.shell import BackgroundShellJob, ShellJobFinishedPart, ShellLaunchTool
+
+
+def streamed(respond: FunctionDef) -> FunctionModel:
+    """A `FunctionModel` that streams `respond`'s reply as one delta per part, like a speculative run."""
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        result = respond(messages, info)
+        response = await result if isawaitable(result) else result
+        for index, part in enumerate(response.parts):
+            if isinstance(part, TextPart):
+                yield part.content
+            else:
+                assert isinstance(part, ToolCallPart)
+                yield {
+                    index: DeltaToolCall(
+                        name=part.tool_name, json_args=part.args_as_json_str(), tool_call_id=part.tool_call_id
+                    )
+                }
+
+    return FunctionModel(respond, stream_function=stream)
 
 
 def run_context(working_dir: Path) -> RunContext[None]:

@@ -260,35 +260,6 @@ class ShellJobWatcher:
         return bool(self._pending.get(conversation_id))
 
     @contextmanager
-    def receiving(
-        self,
-        *,
-        conversation_id: str,
-        deliver: _DeliverCompletion,
-        dequeue: Callable[[str], bool],
-    ) -> Generator[None]:
-        """Attach an active run to drain pending notices (what `ShellJobReports.wrap_run` calls)."""
-        with self._receiving(conversation_id=conversation_id, deliver=deliver, dequeue=dequeue):
-            yield
-
-    def drain_when_idle(self, conversation_id: str | None) -> None:
-        """Drain pending notices as `'when_idle'` before a run ends (what `ShellJobReports.after_node_run` calls)."""
-        self._drain_when_idle(conversation_id)
-
-    def acknowledge(self, enqueue_id: str) -> None:
-        """Mark an enqueued notice delivered into history (what `ShellJobReports.delivered` calls)."""
-        self._acknowledge(enqueue_id)
-
-    def note_observed(self, conversation_id: str | None, call: ToolCallPart, result: object) -> None:
-        """Record jobs whose finished status a tool result showed (what `ShellJobReports.after_tool_execute` calls)."""
-        self._note_shell_observed(conversation_id, call, result)
-
-    @property
-    def current_conversation_id(self) -> str:
-        """The conversation this watcher is bound to, for runs that carry no conversation id."""
-        return self._conversation_id()
-
-    @contextmanager
     def _receiving(
         self,
         *,
@@ -520,12 +491,12 @@ class ShellJobReports(AbstractCapability[object]):
     ) -> NodeResult[object]:
         """Enqueue uncollected mid-turn completion notices as `'when_idle'` right before the run ends."""
         if isinstance(result, End) and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
-            self.watcher.drain_when_idle(ctx.conversation_id)
+            self.watcher._drain_when_idle(ctx.conversation_id)
         return result
 
     @on_event(EnqueuedMessagesEvent)
     async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
-        self.watcher.acknowledge(event.enqueue_id)
+        self.watcher._acknowledge(event.enqueue_id)
 
     @on_event(CommandCollectedEvent)
     async def job_collected(self, ctx: RunContext[object], event: CommandCollectedEvent) -> None:
@@ -548,7 +519,7 @@ class ShellJobReports(AbstractCapability[object]):
         result: Any,
     ) -> Any:
         """Settle jobs a tool result in this run already showed finished, before the end-of-run drain."""
-        self.watcher.note_observed(ctx.conversation_id, call, result)
+        self.watcher._note_shell_observed(ctx.conversation_id, call, result)
         return result
 
     def get_instructions(self) -> Callable[[RunContext[object]], InstructionPart]:
@@ -581,8 +552,8 @@ class ShellJobReports(AbstractCapability[object]):
         def deliver(completion: _CompletedJob, priority: PendingMessagePriority) -> str | None:
             return enqueue_while_open(ctx, _completion_part(completion), priority=priority)
 
-        with self.watcher.receiving(
-            conversation_id=ctx.conversation_id or self.watcher.current_conversation_id,
+        with self.watcher._receiving(
+            conversation_id=ctx.conversation_id or self.watcher._conversation_id(),
             deliver=deliver,
             dequeue=ctx.dequeue,
         ):
