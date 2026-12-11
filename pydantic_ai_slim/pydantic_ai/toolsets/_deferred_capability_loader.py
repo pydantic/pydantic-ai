@@ -27,7 +27,7 @@ from pydantic_ai.messages import (
     ToolAvailabilityDeltaPart,
     ToolReturn,
 )
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import ToolAnnotations, ToolDefinition
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
 from pydantic_ai.toolsets._instruction_collection import (
     collect_toolset_instructions,
@@ -39,6 +39,8 @@ if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import AbstractCapability
 
 LOAD_CAPABILITY_TOOL_NAME = 'load_capability'
+DEFERRED_TOOLS_PLACEHOLDER_NAME = 'pydantic_ai_deferred_tools'
+"""The wire-only placeholder deferred tool some models declare in runs with a deferred capability."""
 LOAD_CAPABILITY_TOOL_DESCRIPTION = (
     'Load a listed capability whenever it is plausibly relevant to the task.'
     ' Loading makes the capability instructions and any tools it provides available.'
@@ -77,12 +79,18 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                 f"Tool name '{LOAD_CAPABILITY_TOOL_NAME}' is reserved for deferred capability loading. "
                 'Rename your tool to avoid conflicts.'
             )
+        if DEFERRED_TOOLS_PLACEHOLDER_NAME in all_tools:
+            raise UserError(
+                f"Tool name '{DEFERRED_TOOLS_PLACEHOLDER_NAME}' is reserved for the placeholder some models declare "
+                'in runs with a deferred capability. Rename your tool to avoid conflicts.'
+            )
 
         load_tool_def = ToolDefinition(
             name=LOAD_CAPABILITY_TOOL_NAME,
             description=LOAD_CAPABILITY_TOOL_DESCRIPTION,
             parameters_json_schema=_LOAD_CAPABILITY_SCHEMA,
             tool_kind=CAPABILITY_LOAD_KIND,
+            annotations=ToolAnnotations(model_facing=True),
         )
 
         load_tool = ToolsetTool(
@@ -166,8 +174,25 @@ async def resolve_loaded_capability_instructions(
     part is re-keyed beneath that block, keeping its `name`. The `load_capability` return and every later
     request resolve the same parts, so the block only changes when the instructions do.
     """
-    capability = ctx.capabilities[capability_id]
-    sourced = capability._collect_instructions()  # pyright: ignore[reportPrivateUsage]
+    return await resolve_capability_block_instructions(ctx.capabilities[capability_id], capability_id, toolset, ctx)
+
+
+async def resolve_capability_block_instructions(
+    capability: AbstractCapability[AgentDepsT],
+    block_id: str,
+    toolset: AbstractToolset[AgentDepsT],
+    ctx: RunContext[AgentDepsT],
+    *,
+    own: bool = True,
+) -> list[InstructionPart]:
+    """Resolve everything `capability` tells the model as one block, each part addressed beneath `capability:<block_id>`.
+
+    That's the capability's own instructions, sourced through `_collect_instructions`, followed by those of the
+    toolsets it owns in `toolset`, keeping each part's `name`. A loaded capability's block and that of a capability
+    below operator authority are both delivered through history this way.
+    """
+    # Without `own`, an overriding wrapper or container replaced the capability's own instructions: only its toolsets'.
+    sourced = capability._collect_instructions() if own else []  # pyright: ignore[reportPrivateUsage]
     parts = await resolve_sourced_instructions(sourced, ctx)
 
     owned: list[CapabilityOwnedToolset[AgentDepsT]] = []
@@ -178,9 +203,11 @@ async def resolve_loaded_capability_instructions(
 
     toolset.apply(collect)
     for ts in owned:
-        parts.extend(await collect_toolset_instructions(ts.wrapped, ctx))
+        # Attributed to the capability, as `CapabilityOwnedToolset.get_instructions` would: what the toolset enqueues
+        # while resolving them is held to the capability's authority.
+        parts.extend(await collect_toolset_instructions(ts.wrapped, ctx._attributed_to(capability)))  # pyright: ignore[reportPrivateUsage]
 
-    source = CapabilityInstructionSource(capability_id)
+    source = CapabilityInstructionSource(block_id)
     return [replace(part, id=InstructionId(source, name=part.name)) for part in parts]
 
 

@@ -28,7 +28,7 @@ flowchart LR
 pip/uv-add pydantic-ai-harness
 ```
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import DetectLoops
 
@@ -121,9 +121,9 @@ Output can repeat on purpose, so the defaults trade how early a loop is caught f
 
 ### A model judge
 
-`LoopJudge` asks a model whether a part is looping. Use a "System 1" model for it: a small, fast, cheap model suited to a quick, intuitive read of the text, not a large reasoning model. The stream waits for each answer, and the question doesn't need reasoning.
+`LoopJudge` asks a model whether a part is looping. Use a small, fast model for it, not a large reasoning model: the stream waits for each answer, and the question doesn't need reasoning.
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import DetectLoops
 from pydantic_ai_harness.detect_loops import LoopJudge
@@ -136,11 +136,15 @@ agent = Agent(
 
 The judge is asked sparingly. Each check runs `heuristic` (a `RepetitionDetector()` by default) first, and the judge is asked when the heuristic suspects a loop, to confirm or overrule it, and, with `every` set, each time a part passes another `every` characters, to find loops the heuristic misses. Without `every`, it's only asked on suspicion. It's shown the part's last `max_chars` (default `4000`) characters, framed in a `<streamed_output>` tag.
 
-If the judge raises, or doesn't answer within `timeout` (default `5.0`) seconds, the heuristic's answer is used and a `loop judge failed` span records the error's type, so a judge failure doesn't break the run. Pass `agent=` instead of `model=` to use your own judge agent, with its own instructions, settings or fallback models; it's run with the judge's instructions added and its own output type, so it can't have output validators. The judge's usage is added to the run's usage, and it runs within the run's [`UsageLimits`](../agent.md#usage-limits), with the run's pending request reserved: a judge request that would exceed them raises `UsageLimitExceeded` and ends the run, as the run's next request would, instead of falling back to the heuristic.
+If the judge raises, or doesn't answer within `timeout` (default `5.0`) seconds, the heuristic's answer is used, so a judge failure doesn't break the run.
+
+Pass `agent=` instead of `model=` to use your own judge agent, with its own instructions, settings or fallback models. It runs with the judge's instructions added and its own output type, so it can't have output validators.
+
+The judge's usage is added to the run's usage and counts toward the run's [`UsageLimits`](../agent.md#usage-limits). A judge request that would exceed them, or leave no room for the run's pending request, raises `UsageLimitExceeded` and ends the run, instead of falling back to the heuristic.
 
 ### Your own detector
 
-Subclass `LoopDetector` to use another methodology. `detect` is given a `StreamSample`: the `channel`, the part's latest `text` (its last `sample_chars` characters, `8000` unless you override the property), how many characters it has had in total and since the last check, and the `tool_name` for tool call arguments. Return a `Repetition` with the passage that repeats and how many times, or `None`. One instance serves every run of the agent, concurrent ones included, so keep it stateless or key any state off the `RunContext`:
+Subclass `LoopDetector` to detect loops another way. `detect` is given a `StreamSample`: the `channel`, the part's latest `text` (its last `sample_chars` characters, `8000` unless you override the property), how many characters it has had in total and since the last check, and the `tool_name` for tool call arguments. Return a `Repetition` with the passage that repeats and how many times, or `None`. One instance serves every run of the agent, concurrent ones included, so keep it stateless or key any state off the `RunContext`:
 
 ```python
 from dataclasses import dataclass
@@ -180,13 +184,17 @@ Your last 3 calls to `read_file` used the same arguments and returned the same r
 
 The text names tools using only letters, digits, and `_`; any other character becomes `_`. The part's `pattern` and `tool_names` fields hold the pattern and the real names, and never reach the model. Find nudges in history by their type, not by their text:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: messages is a run's message history" lint="skip"}
 from pydantic_ai_harness.detect_loops import LoopNudgePart
 
 nudges = [part for message in messages for part in message.parts if isinstance(part, LoopNudgePart)]
 ```
 
-For a [loop within a response](#loops-within-a-response), the stream is also stopped and the request made again, with the nudge. The nudge is request-scoped there: the response that looped is gone, so it's sent with that one request instead of staying in the conversation. The capability raises `ModelRetry`, so the model also sees `Your previous response was rejected because it kept repeating itself.` as retry feedback, and each such retry counts against the agent's [output retries](../agent.md#how-output-retries-are-enforced): a model that keeps looping ends the run with `UnexpectedModelBehavior` once they run out. A streamed response that was stopped isn't kept in history, and the tokens it used aren't added to the run's usage. A response that arrived whole stays in history ahead of the retry, as any rejected response does.
+For a [loop within a response](#loops-within-a-response), the stream is also stopped and the request made again, with the nudge. Because the response that looped is gone, the nudge is sent with that one request only instead of staying in the conversation.
+
+The capability raises `ModelRetry`, so the model also gets `Your previous response was rejected because it kept repeating itself.` as retry feedback. Each such retry counts against the agent's [output retries](../agent.md#how-output-retries-are-enforced): a model that keeps looping ends the run with `UnexpectedModelBehavior` once they run out.
+
+A streamed response that was stopped isn't kept in history, and the tokens it used aren't added to the run's usage. A response that arrived whole stays in history ahead of the retry, as any rejected response does.
 
 `run_stream()` can't make a request again once the run's output has started streaming, as output text or an output tool call. A loop found from then on ends the run with `UnexpectedModelBehavior`, after the output streamed so far. A loop found before that, in thinking or in a function tool call's arguments, is retried as usual. Use `agent.run()` with an `event_stream_handler`, or `agent.iter()`, to have loops in the output retried too.
 
@@ -227,7 +235,7 @@ except LoopDetectedError as error:
 
 Pass a sync or async function to decide yourself. It's called with the run context and a `DetectedLoop`: raise from it to stop the run, or call `ctx.enqueue(...)` to steer the model your own way. For a loop within a response, the response keeps streaming when the handler returns; raise `ModelRetry` from it to stop the stream and make the request again, rejecting the response as a nudge does.
 
-```python
+```python {run_agent="agent"}
 import logging
 
 from pydantic_ai import Agent, RunContext
@@ -282,6 +290,7 @@ When a `LoopJudge` fails or times out, a zero-duration `loop judge failed` span 
 
 ## Composition
 
+- [`Coder`](coder.md) already bundles `DetectLoops(repeated_call_threshold=None)`. Pass `Coder(detect_loops=...)` to configure it or `Coder(detect_loops=False)` if you bind your own, rather than listing a second copy next to `Coder`.
 - Several `DetectLoops` on one agent run independently. Each reports the loops its own settings describe, so you can, for example, nudge at the defaults and add a second one with higher thresholds and `action='error'` to stop a run that ignores the nudge.
 - [System Reminders](system-reminders.md) re-inject guidance on a cadence or condition, and [Trajectory Judge](trajectory-judge.md) asks a second model whether the run is on track. By default `DetectLoops` needs no second model and only acts on exact repetition; a [`LoopJudge`](#a-model-judge) adds a small model for loops within a response that aren't exact.
 - A loop found within a response while an [`InputGuardrail(parallel=True)`](guardrails.md#parallel-input-guards) is still deciding waits for its verdict, whatever the action. If the guard allows the prompt, the action runs as usual. If it blocks, the run ends with the guard's outcome instead of the action.

@@ -8,7 +8,7 @@ import re
 import threading
 from collections.abc import Iterator, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from importlib.util import find_spec
 from pathlib import Path
@@ -37,13 +37,25 @@ from pydantic_ai.embeddings import (
     WrapperEmbeddingModel,
     infer_embedding_model,
 )
-from pydantic_ai.exceptions import ModelAPIError, ModelConnectionError, ModelHTTPError, UserError
+from pydantic_ai.exceptions import ModelAPIError, ModelConnectionError, ModelHTTPError, ModelRateLimitError, UserError
 from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.usage import RequestUsage
 
 from ._inline_snapshot import snapshot
-from .conftest import IsDatetime, IsFloat, IsInt, IsList, IsStr, TestEnv, try_import
+from ._timeouts import READINESS_WAIT_TIMEOUT
+from .conftest import (
+    IsDatetime,
+    IsFloat,
+    IsInt,
+    IsList,
+    IsStr,
+    RequestCapture,
+    TestEnv,
+    caller_client_api_version,
+    try_import,
+)
 
 pytestmark = [
     pytest.mark.usefixtures('allow_model_requests'),
@@ -55,6 +67,7 @@ with try_import() as logfire_imports_successful:
 with try_import() as openai_imports_successful:
     from openai import AsyncOpenAI
 
+    from pydantic_ai.embeddings.cloudflare import CloudflareEmbeddingModel, CloudflareEmbeddingModelName
     from pydantic_ai.embeddings.openai import LatestOpenAIEmbeddingModelNames, OpenAIEmbeddingModel
     from pydantic_ai.providers.openai import OpenAIProvider
 
@@ -85,7 +98,8 @@ with try_import() as bedrock_imports_successful:
     from pydantic_ai.providers.bedrock import BedrockProvider
 
 with try_import() as google_imports_successful:
-    from google.genai.types import ContentEmbedding, ContentEmbeddingStatistics, EmbedContentResponse
+    from google.genai import Client, __version__ as google_genai_version
+    from google.genai.types import ContentEmbedding, ContentEmbeddingStatistics, EmbedContentResponse, HttpOptions
 
     from pydantic_ai.embeddings import google as google_embeddings
     from pydantic_ai.embeddings.google import (
@@ -831,6 +845,41 @@ class TestVoyageAI:
         )
 
 
+@dataclass
+class BedrockCohereStub:
+    """Answers `invoke_model` like Bedrock does for a Cohere model, and records each request.
+
+    It fails the test on a request with more than 96 texts, which Bedrock rejects. It embeds `'text <i>'` as
+    `[float(i)]` and reports one input token per text.
+    """
+
+    barrier: threading.Barrier | None = None
+    bodies: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    in_flight: int = 0
+    max_in_flight: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def __call__(self, **kwargs: Any) -> dict[str, Any]:
+        body = json.loads(kwargs['body'])
+        texts: list[str] = body['texts']
+        with self.lock:
+            self.bodies.append(body)
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            assert len(texts) <= 96, f'Bedrock rejects a Cohere request with {len(texts)} texts'
+            if self.barrier is not None:
+                self.barrier.wait()
+            response_body = {'id': 'resp-id', 'embeddings': [[float(text.split()[-1])] for text in texts]}
+            return {
+                'body': io.BytesIO(json.dumps(response_body).encode()),
+                'ResponseMetadata': {'HTTPHeaders': {'x-amzn-bedrock-input-token-count': str(len(texts))}},
+            }
+        finally:
+            with self.lock:
+                self.in_flight -= 1
+
+
 @pytest.mark.skipif(not bedrock_imports_successful(), reason='Bedrock not installed')
 @pytest.mark.vcr
 class TestBedrock:
@@ -1194,6 +1243,50 @@ class TestBedrock:
             )
         )
 
+    @pytest.mark.parametrize(('count', 'response_id'), [(96, 'resp-id'), (97, None), (192, None)])
+    async def test_cohere_splits_inputs_above_96_texts(
+        self, bedrock_provider: BedrockProvider, count: int, response_id: str | None
+    ):
+        """Bedrock rejects a Cohere request with more than 96 texts, so a longer input goes out as requests of 96 texts.
+
+        The client is stubbed because the claim is which texts each request carries: a cassette replays by method and
+        URL, so it can't show how the input was split. Each slice is an ordinary Cohere request, the kind
+        `test_cohere_v4_batch_documents` records.
+        """
+        model = BedrockEmbeddingModel('cohere.embed-english-v3', provider=bedrock_provider)
+        texts = [f'text {i}' for i in range(count)]
+        stub = BedrockCohereStub()
+
+        with patch.object(model.client, 'invoke_model', side_effect=stub):
+            result = await Embedder(model).embed_documents(texts)
+
+        assert sorted(stub.bodies, key=lambda body: texts.index(body['texts'][0])) == [
+            {'texts': texts[start : start + 96], 'input_type': 'search_document', 'truncate': 'NONE'}
+            for start in range(0, count, 96)
+        ]
+        assert result.embeddings == [[float(i)] for i in range(count)]
+        assert result.inputs == texts
+        assert result.usage == RequestUsage(input_tokens=count)
+        assert result.provider_response_id == response_id
+
+    async def test_cohere_split_requests_respect_max_concurrency(self, bedrock_provider: BedrockProvider):
+        """The requests of a split Cohere input run concurrently under `bedrock_max_concurrency`.
+
+        The client is stubbed, since what the test measures is how many requests are in flight at once.
+        """
+        model = BedrockEmbeddingModel('cohere.embed-v4:0', provider=bedrock_provider)
+        # Each request waits for a second one, so two are in flight at once whenever the limit allows it.
+        stub = BedrockCohereStub(barrier=threading.Barrier(2, timeout=READINESS_WAIT_TIMEOUT))
+        texts = [f'text {i}' for i in range(4 * 96)]
+        embedder = Embedder(model, settings=BedrockEmbeddingSettings(bedrock_max_concurrency=2))
+
+        with patch.object(model.client, 'invoke_model', side_effect=stub):
+            result = await embedder.embed_documents(texts)
+
+        assert [len(body['texts']) for body in stub.bodies] == [96, 96, 96, 96]
+        assert stub.max_in_flight == 2
+        assert result.embeddings == [[float(i)] for i in range(len(texts))]
+
     async def test_nova_minimal(self, bedrock_provider: BedrockProvider):
         """Test Nova with default settings (3072 dimensions, truncate=NONE)."""
         model = BedrockEmbeddingModel('amazon.nova-2-multimodal-embeddings-v1:0', provider=bedrock_provider)
@@ -1533,6 +1626,71 @@ class TestBedrock:
                     await model.embed(['a', 'b', 'c'], input_type='document')
                 exceptions: tuple[BaseException, ...] = group_info.value.exceptions
                 assert all(isinstance(e, ValueError) for e in exceptions)
+
+    async def test_failed_request_waits_for_requests_already_sent(self, bedrock_provider: BedrockProvider):
+        """A failed request doesn't give up on the requests already sent, so their errors are raised with its own.
+
+        A recording can't order the requests, so this test fails the first while the second is still in its thread,
+        and lets the event loop act on that failure before the second returns.
+        """
+        model = BedrockEmbeddingModel('amazon.titan-embed-text-v2:0', provider=bedrock_provider)
+        error_response = {
+            'Error': {'Code': 'ThrottlingException', 'Message': 'Too many requests'},
+            'ResponseMetadata': {'HTTPStatusCode': 429},
+        }
+        second_sent = threading.Event()
+        release_second = threading.Event()
+        first_failing = anyio.Event()
+
+        class UndecodableBody:
+            def read(self) -> bytes:
+                first_failing.set()
+                return b'not json'
+
+        def invoke_model(**kwargs: Any) -> Any:
+            if json.loads(kwargs['body'])['inputText'] == 'first':
+                second_sent.wait(READINESS_WAIT_TIMEOUT)
+                return {'body': UndecodableBody(), 'ResponseMetadata': {}}
+            second_sent.set()
+            release_second.wait(READINESS_WAIT_TIMEOUT)
+            raise ClientError(error_response, 'InvokeModel')  # pyright: ignore[reportArgumentType]
+
+        async def release_second_once_first_failed() -> None:
+            await first_failing.wait()
+            # The first request fails in the step that read its body: let the event loop act on that failure.
+            await anyio.wait_all_tasks_blocked()
+            release_second.set()
+
+        with patch.object(model.client, 'invoke_model', side_effect=invoke_model):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(release_second_once_first_failed)
+                with pytest.raises(ModelAPIError, match='Failed to decode response as JSON') as exc_info:
+                    await model.embed(['first', 'second'], input_type='document')
+                assert pytest.RaisesGroup(ModelAPIError, ModelRateLimitError).matches(exc_info.value.__context__)
+
+    async def test_failed_request_stops_requests_not_yet_sent(self, bedrock_provider: BedrockProvider):
+        """Once a request fails, the requests still waiting for a `bedrock_max_concurrency` slot aren't sent.
+
+        The client is stubbed because the claim is how many requests go out: a cassette replays by method and URL, and
+        every `InvokeModel` request to one model has the same URL, so it can't show which requests were sent. The error
+        is stubbed as `test_client_error_on_every_concurrent_request` stubs it.
+        """
+        model = BedrockEmbeddingModel('amazon.titan-embed-text-v2:0', provider=bedrock_provider)
+        error_response = {
+            'Error': {'Code': 'ValidationException', 'Message': 'Invalid input'},
+            'ResponseMetadata': {'HTTPStatusCode': 400},
+        }
+        settings = BedrockEmbeddingSettings(bedrock_max_concurrency=1)
+
+        with patch.object(
+            model.client,
+            'invoke_model',
+            side_effect=ClientError(error_response, 'InvokeModel'),  # pyright: ignore[reportArgumentType]
+        ) as invoke_model:
+            with pytest.raises(ModelHTTPError) as exc_info:
+                await model.embed(['a', 'b', 'c'], input_type='document', settings=settings)
+        assert exc_info.value.status_code == 400
+        assert invoke_model.call_count == 1
 
     @pytest.mark.parametrize('error_type', ['read-timeout', 'endpoint-connection'])
     async def test_transport_error(self, bedrock_provider: BedrockProvider, error_type: str):
@@ -1923,6 +2081,33 @@ class TestGoogle:
         assert exc_info.value.message == 'connection refused'
         assert isinstance(exc_info.value.__cause__, httpx2.ConnectError)
 
+    async def test_caller_built_client_api_version(self):
+        """A client the caller built without a version embeds and counts tokens on `v1beta`, as the provider's own does.
+
+        Not recorded: the claim is about the request path. See `caller_client_api_version`.
+        """
+        paths: list[str] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            paths.append(request.url.path)
+            if request.url.path.endswith(':countTokens'):
+                return httpx2.Response(200, json={'totalTokens': 4})
+            return httpx2.Response(200, json={'embeddings': [{'values': [0.1]}]})
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+            # A local base URL keeps the cassette engine off the mock transport.
+            http_options = HttpOptions(base_url='http://localhost', httpx_async_client=http_client)
+            client = Client(api_key='test-key', http_options=http_options)
+            embedder = Embedder(GoogleEmbeddingModel('gemini-embedding-2', provider=GoogleProvider(client=client)))
+            await embedder.embed_documents(['Hello, world!'])
+            assert await embedder.count_tokens('Hello, world!') == 4
+
+        api_version = caller_client_api_version()
+        assert paths == [
+            f'/{api_version}/models/gemini-embedding-2:batchEmbedContents',
+            f'/{api_version}/models/gemini-embedding-2:countTokens',
+        ]
+
     async def test_count_tokens_error(self, gemini_api_key: str):
         model = GoogleEmbeddingModel('nonexistent-model', provider=GoogleProvider(api_key=gemini_api_key))
         embedder = Embedder(model)
@@ -2043,7 +2228,7 @@ class TestGoogle:
     async def test_vertex_query(
         self, allow_model_requests: None, vertex_provider: GoogleProvider
     ):  # pragma: lax no cover
-        model = GoogleEmbeddingModel('gemini-embedding-001', provider=vertex_provider)
+        model = GoogleEmbeddingModel('gemini-embedding-2', provider=vertex_provider)
         embedder = Embedder(model)
         result = await embedder.embed_query('Hello, world!')
         assert result == snapshot(
@@ -2051,8 +2236,40 @@ class TestGoogle:
                 embeddings=IsList(IsList(IsFloat(), length=3072), length=1),
                 inputs=['Hello, world!'],
                 input_type='query',
-                usage=RequestUsage(input_tokens=4),
-                model_name='gemini-embedding-001',
+                usage=RequestUsage(input_tokens=11),
+                model_name='gemini-embedding-2',
+                timestamp=IsDatetime(),
+                provider_name='google-cloud',
+            )
+        )
+
+    @pytest.mark.skipif(
+        not os.getenv('CI', False), reason='Requires properly configured local google vertex config to pass'
+    )
+    @pytest.mark.skipif(
+        google_imports_successful() and int(google_genai_version.split('.', 1)[0]) < 3,
+        reason='google-genai 2.x refuses several texts for `gemini-embedding-2` on Google Cloud',
+    )
+    @pytest.mark.vcr()
+    async def test_vertex_documents(
+        self, allow_model_requests: None, vertex_provider: GoogleProvider
+    ):  # pragma: lax no cover
+        """Several documents on Google Cloud report their input tokens.
+
+        google-genai 3 sends them to `:batchEmbedContents`, which reports the tokens once for the request. Few
+        `dimensions` keep the recording short.
+        """
+        model = GoogleEmbeddingModel('gemini-embedding-2', provider=vertex_provider)
+        result = await Embedder(model).embed_documents(
+            ['Hello, world!', 'Goodbye, world!'], settings={'dimensions': 128}
+        )
+        assert result == snapshot(
+            EmbeddingResult(
+                embeddings=IsList(IsList(IsFloat(), length=128), length=2),
+                inputs=['Hello, world!', 'Goodbye, world!'],
+                input_type='document',
+                usage=RequestUsage(input_tokens=20),
+                model_name='gemini-embedding-2',
                 timestamp=IsDatetime(),
                 provider_name='google-cloud',
             )
@@ -2101,6 +2318,27 @@ class TestGoogle:
                 },
             }
         )
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI not installed')
+@pytest.mark.vcr
+class TestCloudflare:
+    @pytest.mark.parametrize('model_name', ['@cf/baai/bge-small-en-v1.5', '@cf/baai/bge-m3'])
+    async def test_embed(self, model_name: str, request_capture: RequestCapture):
+        expected_dimensions = {'@cf/baai/bge-small-en-v1.5': 384, '@cf/baai/bge-m3': 1024}
+        provider = CloudflareProvider(
+            api_key=os.getenv('CLOUDFLARE_API_TOKEN', 'test-token'),
+            account_id=os.getenv('CLOUDFLARE_ACCOUNT_ID', 'test-account'),
+            http_client=request_capture.client,
+        )
+        model = infer_embedding_model(f'cloudflare:{model_name}', provider_factory=lambda _: provider)
+        assert isinstance(model, CloudflareEmbeddingModel)
+        result = await Embedder(model).embed_documents(['An order has shipped.', 'A customer requested a refund.'])
+        assert [len(embedding) for embedding in result.embeddings] == [expected_dimensions[model_name]] * 2
+        assert (result.provider_name, result.model_name) == ('cloudflare', model_name)
+        body = request_capture.body('/embeddings')
+        assert body['input'] == ['An order has shipped.', 'A customer requested a refund.']
+        assert body['model'] == model_name
 
 
 @pytest.mark.skipif(not sentence_transformers_installed, reason='SentenceTransformers not installed')
@@ -2316,6 +2554,7 @@ def test_known_embedding_model_names():  # pragma: lax no cover
             else:
                 yield from get_model_names(arg)
 
+    cloudflare_names = [f'cloudflare:{n}' for n in get_model_names(CloudflareEmbeddingModelName)]
     openai_names = [f'openai:{n}' for n in get_model_names(LatestOpenAIEmbeddingModelNames)]
     cohere_names = [f'cohere:{n}' for n in get_model_names(LatestCohereEmbeddingModelNames)]
     google_names = [f'google:{n}' for n in get_model_names(LatestGoogleGLAEmbeddingModelNames)]
@@ -2324,7 +2563,13 @@ def test_known_embedding_model_names():  # pragma: lax no cover
     bedrock_names = [f'bedrock:{n}' for n in get_model_names(LatestBedrockEmbeddingModelNames)]
 
     generated_names = sorted(
-        openai_names + cohere_names + google_names + google_cloud_names + voyageai_names + bedrock_names
+        cloudflare_names
+        + openai_names
+        + cohere_names
+        + google_names
+        + google_cloud_names
+        + voyageai_names
+        + bedrock_names
     )
 
     known_model_names = sorted(get_args(KnownEmbeddingModelName.__value__))

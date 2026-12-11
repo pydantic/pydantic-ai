@@ -11,7 +11,7 @@ Harness capabilities are real code (they write files, run commands, call answere
 model with a `FunctionModel` and let the capabilities execute against temp directories and in-memory
 stores. `Agent.override(model=..., workspace=...)` swaps both without touching the production agent;
 `workspace=` takes a backend such as `LocalWorkspaceBackend(tmp_dir)`. This also works on an agent
-with `ModalSandbox`/`E2BSandbox`/`RenderSandbox`/`SpritesSandbox`/`DaytonaSandbox`/`BoxdSandbox`/`KubernetesSandbox`/`OpenSandbox` attached: no sandbox is created, no factory needed.
+with `ModalSandbox`/`E2BSandbox`/`RenderSandbox`/`SpritesSandbox`/`DaytonaSandbox`/`BoxdSandbox`/`BedrockAgentCoreSandbox`/`KubernetesSandbox`/`OpenSandbox` attached: no sandbox is created, no factory needed.
 
 - `FunctionModel`: return a `ToolCallPart` on the first request and a `TextPart` once results are in.
 - `TestModel(call_tools=[])`: smoke test that the agent builds and runs. Plain `TestModel()` calls every
@@ -173,7 +173,7 @@ print(asked[0].questions[0].header)
 `Memory()` defaults to `InMemoryMemoryStore`. Seed it with `InMemoryMemoryStore({'<scope>/<file>': text})`, where
 scope is `agent_name` (default `'main'`), prefixed by `namespace/` when one is set, and read `store.files`
 afterwards. The snapshot is a `MemorySnapshotPart` kept in message history, which the model gets
-as data in a `<memory>` tag on the user channel. It's added on a run's first request only when
+as data in a `<memory>` tag on the user channel, before the prompt. It's added on a run's first request only when
 memory changed since the last one.
 
 ```python
@@ -190,8 +190,8 @@ injected: list[str] = []
 
 def script(messages, info):
     if len(messages) == 1:
-        # The model gets the snapshot framed: its last user part's text is the `<memory>` element.
-        injected.append(''.join(item.content for item in messages[0].parts[-1].content))
+        # The model gets the snapshot framed, before the prompt: the user part ahead of `hi` is the `<memory>` element.
+        injected.append(''.join(item.content for item in messages[0].parts[-2].content))
         return ModelResponse(parts=[ToolCallPart('write_memory', {'content': '- uses uv'})])
     return ModelResponse(parts=[TextPart('ok')])
 
@@ -343,14 +343,16 @@ text, rendered in `<generated_reminder model="...">` on the user channel with a 
 voice, re-sent on every later request. `interval` counts model requests from 1; `LLMReminder` fires only every
 `interval` requests (10 by default), so a short scripted run needs `LLMReminder(..., interval=1)`.
 
-**Looks like it never fires.** Context-window-driven capabilities (the compaction family) cannot
-resolve a window for `TestModel`, so thresholds default high; pass `context_window=` or
-`fallback_context_window=` in the test.
+**Looks like it never fires.** `TestModel` and `FunctionModel` have no known context window, so
+`CompactionThreshold(fraction=...)` warns once and never compacts: pass `tokens=` or `context_window=` in
+the test, or compact directly with `agent.compact_history(messages)` or `compact=True` on the run.
+Window-driven harness capabilities (`ReportContextUsage`, a `target_fraction`) fall back to a
+200,000-token window; pass `context_window=` there.
 
 **Token thresholds under a scripted model.** `FunctionModel` and `TestModel` estimate usage by counting
 words (splitting on whitespace and `",.:`), and the compaction family anchors its token count on the
 latest response's `input_tokens`. A payload with no separators, such as `'x' * 4000`, counts as about one
-token once a response follows it, so `max_tokens`/`max_fraction` may never fire. Use real words, or set
+token once a response follows it, so a `CompactionThreshold` may never fire. Use real words, or set
 the count from the script with `ModelResponse(..., usage=RequestUsage(input_tokens=...))`
 (`from pydantic_ai.usage import RequestUsage`); `tokenizer=` measures only the messages after that
 anchor. `ToolOutputLimits` measures characters (or the compaction text estimate, or `tokenizer=`, with

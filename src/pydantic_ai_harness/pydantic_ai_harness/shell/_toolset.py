@@ -14,21 +14,25 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import anyio
 
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ModelRetry, ToolFailed
+from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
-from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspaceTimeoutError
+from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspaceTimeoutError
 from pydantic_ai_harness._output import truncate_tail
+from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
-from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans
+from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans, settle_job, track_job
 from pydantic_ai_harness.shell._limits import (
-    file_limit_status,
+    JOB_DIR_CLEANUP_DENIED,
+    format_exit_code,
+    format_timeout,
     limited_script,
     validate_byte_limit,
     validate_file_limit,
@@ -51,6 +55,70 @@ _OUTPUT_BYTES_PER_CHAR = 4
 
 _COMMAND_ID = re.compile(r'[0-9a-f]{32}')
 """A background command's ID: the name of its job directory."""
+
+# The `persist_cwd` wrapper around a `run_command` command, run as `/bin/sh -c _PERSIST_CWD sh STATE STAGED START MARKER
+# LOST COMMAND`. The command runs through `eval` in this shell, as it would run on its own: `$$`, traps, `cd -` and
+# `exit` behave as without `persist_cwd`, and `eval` keeps an unterminated heredoc inside the command. The save runs in
+# a function defined before the command, so aliases the command defines can't change it. The two paths it writes are
+# readonly, so the command can't point it elsewhere, and it only runs `ln` or `mv`, so calling it runs nothing new.
+# The command can still redefine that function or write the state file itself, which only affects its own run's
+# directory, as it could with `cd`.
+_PERSIST_CWD = r"""__harness_state=$1 __harness_staged=$2 __harness_cwd=$3 __harness_marker=$4 __harness_lost=$5
+__harness_cmd=$6
+set --
+readonly __harness_state __harness_staged
+__harness_save() {
+  [ ! -d "$__harness_state" ] && {
+    command printf %s "$2" >"$__harness_staged" ||
+      { command -p mkdir -p -- "${__harness_state%/*}" && command printf %s "$2" >"$__harness_staged"; }
+  } 2>/dev/null && if [ "$1" = mv ]; then
+    command -p mv -- "$__harness_staged" "$__harness_state"
+  else
+    command -p ln -- "$__harness_staged" "$__harness_state"
+  fi 2>/dev/null
+  __harness_ok=$?
+  [ ! -e "$__harness_staged" ] || command -p rm -f -- "$__harness_staged"
+  return $__harness_ok
+}
+__harness_finish() {
+  { __harness_ec=$?; set +eux; } 2>/dev/null
+  if [ "$__harness_ec" -eq 0 ] && [ -d "${PWD-}" ]; then
+    case $PWD in
+    "$__harness_cwd") [ -e "$__harness_state" ] || __harness_save ln "$PWD" ;;
+    *'
+'*) ;;
+    /*) __harness_save mv "$PWD" ;;
+    esac
+  fi
+  exit $__harness_ec
+}
+if [ -e "$__harness_state" ]; then
+  __harness_cwd=
+  [ -f "$__harness_state" ] && { IFS= read -r __harness_cwd <"$__harness_state" || :; }
+  case $__harness_cwd in /*) [ -d "$__harness_cwd" ] ;; *) false ;; esac || {
+    command -p rm -f -- "$__harness_state" 2>/dev/null
+    printf %s "${__harness_marker}removed"
+    exit 1
+  }
+elif __harness_save ln "$__harness_cwd" && $__harness_lost; then
+  printf %s "${__harness_marker}lost"
+  exit 1
+fi
+cd -- "$__harness_cwd" || exit
+__harness_cwd=$PWD
+readonly __harness_cwd
+eval " $__harness_cmd"
+__harness_finish"""
+"""The `persist_cwd` script: start in the run's saved directory, run the command, save its final directory on exit `0`.
+
+A missing state file is created with `ln`, which never replaces a directory a parallel call saved. A saved
+directory that is gone, or a state entry that isn't a file holding an absolute path, is removed and reported as
+`removed`; a missing file this toolset saved before is reported as `lost`, but only when saving works, so a
+workspace that can't save runs on. The command's new directory replaces the saved one with `mv` when it finishes
+with status `0` (before any `EXIT` trap it set) somewhere else that still exists; a path with a newline in it
+isn't saved, and neither is the directory of a command that ends with `exit`. A command that stays put but removes
+the state folder (`git clean -fdx`) has its directory saved again.
+"""
 
 _POSIX_JOB_HINT = '(e.g.\n`tail` in a later shell call) and stop the process with `kill` and the\nreturned PID.'
 """How the `shell` description says to read a job's log and stop it; on a `'windows'` workspace it is replaced."""
@@ -99,9 +167,10 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         super().__init__(id=id)
         if cwd is not None:
             warn_argument_ignored('ShellToolset', 'cwd', SET_WORKING_DIR_ON_THE_WORKSPACE, stacklevel=3)
-        # The absolute workspace path `persist_cwd` last recorded; `None` means the working directory.
-        self._cwd: str | None = None
-        self._cwd_run_id: str | None = None
+        # Names this instance's saved directory when the run context has no run ID.
+        self._instance_key = uuid.uuid4().hex
+        # The run whose directory this instance last saved, to tell a lost state file from a fresh run.
+        self._saved_cwd_run: str | None = None
         self._allowed_commands = list(allowed_commands)
         self._denied_commands = list(denied_commands)
         self._denied_operators = list(denied_operators)
@@ -133,7 +202,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
 
     def _register_tools(self) -> None:
         command_metadata = {'code_arg_name': 'command', 'code_arg_language': 'shell'}
-        registrations: dict[str, Callable[..., Awaitable[str]]] = {
+        registrations: dict[str, Callable[..., Awaitable[str | ToolReturn[str]]]] = {
             'run_command': self.run_command,
             'start_command': self.start_command,
             'check_command': self.check_command,
@@ -166,9 +235,9 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         """Return a fresh instance per run when `persist_cwd` tracks a cwd, so each run has its own.
 
         `get_toolset` builds one shared instance at agent construction (see
-        `AbstractToolset.for_run`, which defaults to returning `self`). The tracked
-        `_cwd` is per-run state, so without a copy two concurrent runs would corrupt
-        each other's cwd. Without `persist_cwd` there is no per-run state and every run
+        `AbstractToolset.for_run`, which defaults to returning `self`). Which run last
+        saved a directory is per-run state, so without a copy two concurrent runs would
+        mistake each other's saves. Without `persist_cwd` there is no per-run state and every run
         shares this instance, which durable execution requires of the toolset it registered.
         """
         if not self._persist_cwd:
@@ -198,7 +267,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             return {}
         tools = await super().get_tools(ctx)
         if ctx.workspace.platform == 'windows':
-            # `run_command` and `persist_cwd` wrap a command in `sh` (`cd ... || exit`, `pwd`).
+            # `run_command` and `persist_cwd` wrap a command in `sh` (`cd ... || exit`, the saved-directory script).
             tools.pop('run_command', None)
             if (shell := tools.get('shell')) is not None and shell.tool_def.description is not None:
                 description = shell.tool_def.description.replace(_POSIX_JOB_HINT, _WINDOWS_JOB_HINT)
@@ -216,21 +285,24 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
 
         Tools place control metadata (status, exit code, `start_command`'s ID
         line) at the end of their responses, so keeping the tail preserves it
-        without any per-tool cases here. Only `str` results, `ModelRetry` and
-        `ToolFailed` messages are masked and capped; a future tool returning rich
-        content (e.g. `ToolReturn`) needs this seam extended.
+        without any per-tool cases here. `str` results, `ToolReturn` string
+        `return_value`s, and `ModelRetry`/`ToolFailed` messages are masked and
+        capped; a future tool returning rich `ToolReturn.content` needs this
+        seam extended.
         """
         try:
-            result = await super().call_tool(name, tool_args, ctx, tool)
+            result: object = await super().call_tool(name, tool_args, ctx, tool)
         except (ModelRetry, ToolFailed) as exc:
             if (masked := self._redact(exc.message)) == exc.message:
                 raise
             raise type(exc)(masked) from None
-        if not isinstance(result, str):
+        text = result.return_value if is_tool_return(result) else result
+        if not isinstance(text, str):
             return result
         if self._secret_values:
-            result = self._redact_tail(result)
-        return truncate_tail(result, self._max_output_chars)
+            text = self._redact_tail(text)
+        text = truncate_tail(text, self._max_output_chars)
+        return replace(result, return_value=text) if is_tool_return(result) else text
 
     def _redact_tail(self, text: str) -> str:
         """`text` masked, or as much of its end as the output cap needs, so masking a large output costs little.
@@ -276,57 +348,88 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         } | (self._secret_env or {})
 
     async def _cwd_for(self, ctx: RunContext[AgentDepsT]) -> str:
-        """The absolute workspace directory the next `run_command` or `start_command` command starts in."""
-        state: str | None = None
-        recorded: str | None
-        if self._persist_cwd and ctx.run_id is not None:
-            state = await self._cwd_state_path(ctx)
-            recorded = await self._read_cwd_state(ctx, state)
-        else:
-            recorded = self._cwd
-        if recorded is not None:
-            try:
-                entry = await ctx.workspace.stat(recorded) if posixpath.isabs(recorded) else None
-            except (FileNotFoundError, NotADirectoryError):
-                entry = None
-            if entry is None or not entry.is_dir:
-                # Remote shells may report a missing cwd as an exit code; tell the model to retry elsewhere.
-                if state is not None:
-                    await ctx.workspace.remove(state)
-                self._cwd = None
-                raise ModelRetry(f'The previous directory was removed; now in {await ctx.workspace.working_dir()}.')
-            return recorded
-        return await ctx.workspace.working_dir()
-
-    async def _read_cwd_state(self, ctx: RunContext[AgentDepsT], state: str) -> str | None:
-        """The directory the run's state file at `state` holds, or `None` when it holds none."""
+        """The absolute workspace directory the next `start_command` command starts in."""
+        if not self._persist_cwd:
+            return await ctx.workspace.working_dir()
+        state = await self._cwd_state_path(ctx)
         try:
-            return (await ctx.workspace.read_bytes(state)).decode('utf-8')
+            recorded = (await ctx.workspace.read_bytes(state)).decode('utf-8')
         except FileNotFoundError:
-            if self._cwd is not None and self._cwd_run_id == ctx.run_id:
-                # This worker saw a saved cwd for this run; a missing file now is lost state.
-                self._cwd = None
-                raise ModelRetry('The saved working directory was lost; now in the workspace working directory.')
+            if self._saved_cwd_run == self._run_key(ctx):
+                self._lost_cwd()
+            return await ctx.workspace.working_dir()
         except UnicodeDecodeError:
-            pass
-        return None
+            # `run_command` can `cd` into a non-UTF-8 path, which a background command can't be given.
+            recorded = ''
+        try:
+            entry = await ctx.workspace.stat(recorded) if posixpath.isabs(recorded) else None
+        except (FileNotFoundError, NotADirectoryError):
+            entry = None
+        if entry is None or not entry.is_dir:
+            await ctx.workspace.remove(state)
+            await self._removed_cwd(ctx)
+        return recorded
+
+    def _lost_cwd(self) -> NoReturn:
+        self._saved_cwd_run = None
+        raise ModelRetry('The saved working directory was lost; now in the workspace working directory.')
+
+    async def _removed_cwd(self, ctx: RunContext[AgentDepsT]) -> NoReturn:
+        # Remote shells may report a missing cwd as an exit code; tell the model to retry elsewhere.
+        self._saved_cwd_run = None
+        raise ModelRetry(f'The previous directory was removed; now in {await ctx.workspace.working_dir()}.')
+
+    def _run_key(self, ctx: RunContext[AgentDepsT]) -> str:
+        return self._instance_key if ctx.run_id is None else ctx.run_id
 
     async def _cwd_state_path(self, ctx: RunContext[AgentDepsT]) -> str:
         # A run ID can contain path separators; hash it rather than letting it choose a filename.
-        assert ctx.run_id is not None
-        run_key = hashlib.sha256(ctx.run_id.encode('utf-8')).hexdigest()
+        run_key = hashlib.sha256(self._run_key(ctx).encode('utf-8')).hexdigest()
         return ctx.workspace.paths.join(await self._jobs_base(ctx), 'run-state', run_key)
 
-    async def clear_run_cwd(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Remove the run's saved directory once its agent run ends."""
-        if ctx.run_id is not None:
+    async def _staged_cwd_path(self, ctx: RunContext[AgentDepsT], marker: str) -> str:
+        return f'{await self._cwd_state_path(ctx)}.{marker}'
+
+    async def _remove_staged_cwd(self, ctx: RunContext[AgentDepsT], marker: str) -> None:
+        """Remove the directory a stopped `run_command` staged: a timeout or cancellation can stop the wrapper first."""
+        if not self._persist_cwd:
+            return
+        with anyio.move_on_after(CONTROL_TIMEOUT, shield=True):
             try:
-                await ctx.workspace.remove(await self._cwd_state_path(ctx))
+                await ctx.workspace.remove(await self._staged_cwd_path(ctx, marker))
             except FileNotFoundError:
                 pass
 
+    async def _apply_persist_cwd_result(self, ctx: RunContext[AgentDepsT], result: CommandResult, marker: str) -> None:
+        """Turn the wrapper's `removed` or `lost` report into a retry, or note that this run saved a directory."""
+        if not self._persist_cwd:
+            return
+        # The marker is random per call and the command never ran, so stray output (an SSH banner, a profile) is fine.
+        reported = result.exit_code == 1
+        if reported and result.stdout.endswith(f'{marker}removed'):
+            await self._removed_cwd(ctx)
+        if reported and result.stdout.endswith(f'{marker}lost'):
+            self._lost_cwd()
+        # Only a run that left a state file saved a directory: the wrapper carries on when it can't write one. Once
+        # a save landed, the wrapper only replaces the file, so the check costs one round trip per run, not per call.
+        run_key = self._run_key(ctx)
+        if (
+            result.exit_code == 0
+            and self._saved_cwd_run != run_key
+            and await ctx.workspace.exists(await self._cwd_state_path(ctx))
+        ):
+            self._saved_cwd_run = run_key
+
+    async def clear_run_cwd(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Remove the run's saved directory once its agent run ends."""
+        self._saved_cwd_run = None
+        try:
+            await ctx.workspace.remove(await self._cwd_state_path(ctx))
+        except FileNotFoundError:
+            pass
+
     async def _jobs_base(self, ctx: RunContext[AgentDepsT]) -> str:
-        """The workspace directory holding job and capture files, looked up once per workspace."""
+        """The workspace directory holding job directories and `run-state/`, looked up once per workspace."""
         if (jobs_dir := self._jobs_dirs.get(ctx.workspace)) is None:
             jobs_dir = self._jobs_dirs[ctx.workspace] = await metadata_dir(ctx.workspace, 'shell', temp_fallback=True)
         return jobs_dir
@@ -388,57 +491,28 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         if self._allowed_commands and executable not in self._allowed_commands:
             raise PermissionError(f'Command {executable!r} is not in the allowed list.')
 
-    async def _build_cwd_capture(self, ctx: RunContext[AgentDepsT], command: str) -> tuple[str, str | None]:
-        """Wrap a command to record its final working directory out-of-band.
+    async def _command_script(self, ctx: RunContext[AgentDepsT], marker: str) -> Callable[[str], WorkspaceCommand]:
+        """Wrap a `run_command` command to start in the working directory, or with `persist_cwd` in the run's saved one.
 
-        `pwd` is written to a file inside the workspace, so command output can
-        never spoof the tracked cwd -- unlike parsing a sentinel out of stdout,
-        where any command that prints the sentinel string (or one using `;` to
-        skip success-gating) could redirect the cwd. The random file name keeps
-        concurrent commands from colliding. Returns the wrapped command plus the
-        capture path, or the command unchanged and `None` when cwd tracking is off.
+        With `persist_cwd` one workspace command reads the saved directory, runs the command there, and saves its
+        final directory when it exits `0` somewhere else that still exists (see `_PERSIST_CWD`). The wrapper writes
+        the file itself, so command output cannot spoof it, and replaces it with `mv`, so a parallel call never reads
+        it half-written; of parallel calls that moved, the last to finish wins. A saved directory that is gone, or a
+        saved file that is lost, prints `marker` (random per call) instead of running the command.
         """
+        working_dir = await ctx.workspace.working_dir()
         if not self._persist_cwd:
-            return command, None
-        name = posixpath.join(await self._jobs_base(ctx), f'cwd-{uuid.uuid4().hex}')
-        wrapped = f'{command}\n__harness_ec=$?\npwd > {shlex.quote(name)}\nexit $__harness_ec'
-        return wrapped, name
-
-    async def _apply_captured_cwd(self, ctx: RunContext[AgentDepsT], cwd_file: str) -> None:
-        """Update the persistent cwd from the capture file, ignoring junk.
-
-        The whole read-and-check is guarded, not just the read: the command it
-        belongs to already succeeded, so a capture that isn't UTF-8 (a
-        `UnicodeDecodeError`, which is a `ValueError` rather than an `OSError`)
-        or a recorded path the workspace refuses to stat (`ENAMETOOLONG`) is
-        bookkeeping the toolset can drop, not a tool failure to report.
-        """
-        try:
-            recorded = (await ctx.workspace.read_bytes(cwd_file)).decode('utf-8').removesuffix('\n')
-            if not posixpath.isabs(recorded):
-                return
-            if (await ctx.workspace.stat(recorded)).is_dir:
-                if ctx.run_id is None:
-                    self._cwd = posixpath.normpath(recorded)
-                else:
-                    state = await self._cwd_state_path(ctx)
-                    await ctx.workspace.make_dir(posixpath.dirname(state))
-                    # Parallel calls in one run each use their starting cwd; last completion wins.
-                    # Workspace backends do not provide a cross-worker compare-and-swap for this state.
-                    await ctx.workspace.write_bytes(state, posixpath.normpath(recorded).encode('utf-8'))
-                    self._cwd = posixpath.normpath(recorded)
-                    self._cwd_run_id = ctx.run_id
-        except (OSError, ValueError):
-            return
-
-    async def _remove_capture(self, ctx: RunContext[AgentDepsT], cwd_file: str | None) -> None:
-        if cwd_file is None:
-            return
-        with anyio.move_on_after(CONTROL_TIMEOUT, shield=True):
-            try:
-                await ctx.workspace.remove(cwd_file)
-            except FileNotFoundError:
-                pass
+            return lambda command: (
+                f'cd {shlex.quote(working_dir)} || exit\n{limited_script(command, self._max_file_bytes)}'
+            )
+        args = [
+            await self._cwd_state_path(ctx),
+            await self._staged_cwd_path(ctx, marker),
+            working_dir,
+            marker,
+            'true' if self._saved_cwd_run == self._run_key(ctx) else 'false',
+        ]
+        return lambda command: ['/bin/sh', '-c', _PERSIST_CWD, 'sh', *args, command]
 
     @recoverable
     async def run_command(
@@ -457,32 +531,31 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         self._check_command(command)
         timeout = timeout_seconds if timeout_seconds is not None else self._default_timeout
 
-        actual_command, cwd_file = await self._build_cwd_capture(ctx, command)
+        marker = f'__harness_cwd_{uuid.uuid4().hex}_'
+        interrupted = False
         try:
-            try:
-                cwd = shlex.quote(await self._cwd_for(ctx))
-                result = await run_model_command(
-                    ctx.workspace,
-                    lambda cmd: f'cd {cwd} || exit\n{limited_script(cmd, self._max_file_bytes)}',
-                    actual_command,
-                    env=self._resolve_env(),
-                    timeout=timeout,
-                )
-            except WorkspaceTimeoutError as exc:
-                return _labelled(exc.stdout, exc.stderr, empty=None, trailer=f'[Command timed out after {timeout}s]')
-
-            output = _labelled(result.stdout, result.stderr, empty='(no output)')
-            exit_code = result.exit_code
-
-            if cwd_file is not None and exit_code == 0:
-                await self._apply_captured_cwd(ctx, cwd_file)
-
-            if exit_code != 0:
-                output = f'{output}\n[exit code: {exit_code}]'
-                output += file_limit_status(exit_code, self._max_file_bytes)
-            return output
+            script = await self._command_script(ctx, marker)
+            interrupted = True
+            result = await run_model_command(
+                ctx.workspace,
+                script,
+                command,
+                env=self._resolve_env(),
+                timeout=timeout,
+            )
+            interrupted = False
+        except WorkspaceTimeoutError as exc:
+            return _labelled(exc.stdout, exc.stderr, empty=None, trailer=format_timeout(timeout))
         finally:
-            await self._remove_capture(ctx, cwd_file)
+            if interrupted:
+                await self._remove_staged_cwd(ctx, marker)
+
+        exit_code = result.exit_code
+        await self._apply_persist_cwd_result(ctx, result, marker)
+        output = _labelled(result.stdout, result.stderr, empty='(no output)')
+        if exit_code != 0:
+            output = f'{output}\n{format_exit_code(exit_code, self._max_file_bytes)}'
+        return output
 
     @recoverable
     async def shell(
@@ -492,7 +565,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         *,
         mode: CommandMode = 'foreground',
         timeout: float | None = None,
-    ) -> str:
+    ) -> ToolReturn[str]:
         """Run a shell command and return its output.
 
         Foreground (the default) waits up to `timeout` seconds (at most 270) and
@@ -525,6 +598,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             timeout=self._default_timeout if timeout is None else timeout,
             log_limit=self._max_log_bytes,
             secrets=self._secret_bytes,
+            redact=self._redact,
         )
 
     @recoverable
@@ -554,7 +628,9 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             log_limit=self._max_log_bytes,
             job_id=_job_id(ctx),
         )
-        return f'Started background command: {command!r}\nID: {ctx.workspace.paths.basename(job.directory)}'
+        command_id = ctx.workspace.paths.basename(job.directory)
+        track_job(ctx, command_id, command)
+        return f'Started background command: {command!r}\nID: {command_id}'
 
     async def _read_bg_output(self, job: Job) -> tuple[str, str]:
         """The retained tail of a background command's stdout and stderr logs."""
@@ -579,6 +655,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             return f'[Error: unknown command ID {command_id!r}]'
 
         running, exit_code = await job.status()
+        if not running:
+            settle_job(ctx, command_id)
         stdout, stderr = await self._read_bg_output(job)
 
         parts = [
@@ -586,7 +664,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             f'[status: {"running" if running else "finished"}]',
         ]
         if exit_code is not None:
-            parts.append(f'[exit code: {exit_code}]' + file_limit_status(exit_code, self._max_file_bytes))
+            parts.append(format_exit_code(exit_code, self._max_file_bytes))
         return '\n'.join(parts)
 
     @recoverable
@@ -612,11 +690,12 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                 # A group that ignored SIGTERM is killed with SIGKILL, which its wrapper cannot
                 # outlive to publish a status: the command is stopped, with no exit code to report.
                 _, exit_code = await job.status()
+        settle_job(ctx, command_id)
 
         stdout, stderr = await self._read_bg_output(job)
         parts = [_labelled(stdout, stderr, empty='(no output)'), '[stopped]']
         if exit_code is not None:
-            parts.append(f'[exit code: {exit_code}]' + file_limit_status(exit_code, self._max_file_bytes))
+            parts.append(format_exit_code(exit_code, self._max_file_bytes))
         try:
             await job.cleanup()
         # Before `PermissionError`: a read-only workspace's `WorkspaceReadOnlyError` is one too.
@@ -624,7 +703,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             raise
         except PermissionError:
             # The wrapper makes only the job directory writable again, not a jobs directory the command made read-only.
-            parts.append('[job directory not removed: permission denied]')
+            parts.append(JOB_DIR_CLEANUP_DENIED)
         return '\n'.join(parts)
 
 

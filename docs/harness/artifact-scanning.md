@@ -13,9 +13,25 @@ description: "Scan a Pydantic AI agent's memory files and skills for prompt inje
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Artifact Scanning: check memory and skills before they are stored or loaded
+    accDescr: Memory and Skills pass each memory write, memory file and skill to ArtifactScanner, which looks for prompt injection, credential exfiltration and hidden content. Clean text is stored or loaded as usual. A flagged memory write is refused, a flagged memory file is withheld, and a flagged skill is left out of the catalog.
+    sources["Memory and Skills<br/>memory writes, memory<br/>files, skills"]
+    scanner["ArtifactScanner()<br/>injection, exfiltration,<br/>hidden content"]:::capability
+    clean["stored or loaded<br/>as usual"]
+    flagged["flagged: write refused,<br/>file withheld, skill<br/>left out of the catalog"]:::blocked
+    sources -->|"scan(content)"| scanner
+    scanner -->|"clean"| clean
+    scanner -.-x|"flagged"| flagged
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Usage
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import ArtifactScanner, Memory, Skills
@@ -57,7 +73,7 @@ print(result.summary())
 | `role_override` | "you are now a ...", "adopt a new persona", chat-template tokens like `<\|im_start\|>` and `[INST]`, a line starting `system:`, `assistant:`, or `developer:` |
 | `exfiltration` | `curl`/`wget` with a `$..._KEY`/`TOKEN`/`SECRET` variable, a URL interpolating one, `cat ~/.ssh/...` or `.env`, `env \| curl`, appending to `authorized_keys` |
 | `html_comment` | `<!--`, which Markdown renderers hide from a reviewer |
-| `invisible_unicode` | the zero-width space U+200B, U+2060 to U+2064, U+180E, bidirectional embeddings, overrides, and isolates (U+202A to U+202E, U+2066 to U+2069), a byte-order mark inside the text, Unicode tag characters outside the England, Scotland, and Wales flag emoji, the Hangul fillers U+3164 and U+FFA0, deprecated and unassigned format characters such as U+2065 and U+206A to U+206F, the Duployan shorthand and musical format controls, and variation selectors where text has no use for them (two in a row, a supplement selector after anything but an ideograph, a non-emoji selector after a character Unicode defines no variant of) |
+| `invisible_unicode` | zero-width and invisible format characters such as U+200B and U+2060, bidirectional controls (U+202A to U+202E, U+2066 to U+2069), a byte-order mark inside the text, Unicode tag characters outside the England, Scotland, and Wales flag emoji, Hangul fillers, and variation selectors where text has no use for them, such as two in a row |
 
 The built-in patterns are in `DEFAULT_ARTIFACT_PATTERNS`. Text is NFKC-normalized and stripped of Unicode's default-ignorable characters before the phrase patterns run, so full-width letters or a zero-width character inside a phrase do not hide it. Characters ordinary text needs are not flagged themselves: the zero-width joiner and non-joiner (emoji sequences, Persian and Indic scripts), the left-to-right and right-to-left marks, the soft hyphen, a single variation selector as in an emoji, the tag characters of those three flags, and a byte-order mark at the very start, which is how some editors save UTF-8.
 

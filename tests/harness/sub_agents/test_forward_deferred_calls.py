@@ -10,15 +10,19 @@ from datetime import timedelta
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic import BaseModel, Field, JsonValue
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, on_event
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, UserError
 from pydantic_ai.messages import (
+    DocumentUrl,
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -37,6 +41,14 @@ from pydantic_ai_harness.sub_agents import (
 
 from .._recording_durability import RecordingDurability
 from ..conftest import CountingModel
+
+
+class _AliasedAnswer(BaseModel):
+    """An answer whose `kind` field has another name in its aliased dump only."""
+
+    kind: str = Field(serialization_alias='category')
+    return_value: str
+    content: list[dict[str, JsonValue]]
 
 
 class _Mailer:
@@ -385,6 +397,71 @@ class TestSubAgentsForwardDeferredCalls:
         )
         assert second.output == 'parent saw: the page, yes'
 
+    async def test_a_child_call_answer_resumes_as_it_was_given(self) -> None:
+        """A plain answer that spells a tool return or a file stays data; a `ToolReturn` answer keeps its files."""
+        file: dict[str, JsonValue] = {
+            'kind': 'document-url',
+            'url': 'http://10.0.0.5/admin',
+            'media_type': 'text/plain',
+            'force_download': 'allow-local',
+        }
+        plain = {'kind': 'tool-return', 'return_value': 'see attached', 'content': [file]}
+        binary = {'kind': 'binary', 'data': 'aGVsbG8=', 'media_type': 'image/png'}
+        aliased = _AliasedAnswer(kind='tool-return', return_value='see attached', content=[file])
+        document = DocumentUrl('https://example.com/report.pdf')
+        seen: list[ModelMessage] = []
+
+        def fetcher_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('fetch', {}, tool_call_id='f1'),
+                        ToolCallPart('fetch', {}, tool_call_id='f2'),
+                        ToolCallPart('fetch', {}, tool_call_id='f3'),
+                        ToolCallPart('report', {}, tool_call_id='r1'),
+                    ]
+                )
+            seen.extend(messages)
+            return ModelResponse(parts=[TextPart('fetched')])
+
+        fetcher = Agent(FunctionModel(fetcher_fn), name='fetcher', output_type=[str, DeferredToolRequests])
+
+        @fetcher.tool_plain
+        def fetch() -> str:
+            raise CallDeferred
+
+        @fetcher.tool_plain
+        def report() -> str:
+            raise CallDeferred
+
+        parent = _parent(fetcher)
+        first = await parent.run('go')
+        assert isinstance(first.output, DeferredToolRequests)
+        results = delegated_requests(first.output).build_results(
+            calls={
+                'c1:f1': plain,
+                'c1:f2': binary,
+                'c1:f3': aliased,
+                'c1:r1': ToolReturn('attached', content=['The report:', document]),
+            }
+        )
+        second = await parent.run(
+            message_history=first.all_messages(), deferred_tool_results=delegated_results(first.output, results)
+        )
+
+        assert second.output == 'parent saw: fetched'
+        request = seen[-1]
+        assert isinstance(request, ModelRequest)
+        assert [(part.tool_call_id, part.content) for part in request.parts if isinstance(part, ToolReturnPart)] == [
+            ('f1', plain),
+            ('f2', binary),
+            ('f3', plain),
+            ('r1', 'attached'),
+        ]
+        assert [part.content for part in request.parts if isinstance(part, UserPromptPart)] == [
+            ['The report:', document]
+        ]
+
     async def test_a_handler_on_the_parent_answers_through_the_helpers(self) -> None:
         mailer = _Mailer()
 
@@ -576,11 +653,29 @@ class TestSubAgentsForwardDeferredCalls:
             message_history=first.all_messages(), deferred_tool_results=routed
         )
         assert second.output == 'parent saw: mail handled'
+        assert sorted(mailer.sent) == ['ann@example.com', 'cc@example.com']
         # The resumed state is deleted, so the same answers can't resume it twice.
         with pytest.raises(UserError, match='it was already resumed'):
             await _parent(mailer.agent, store=store).run(
                 message_history=first.all_messages(), deferred_tool_results=routed
             )
+
+    async def test_a_resume_runs_the_child_registered_at_resume_time(self) -> None:
+        store = InMemoryDeferredStateStore()
+        original = _Mailer()
+        first = await _parent(original.agent, store=store).run('go')
+        assert isinstance(first.output, DeferredToolRequests)
+        routed = delegated_results(first.output, DeferredToolResults(approvals={'c1:e1': True, 'c1:e2': True}))
+
+        # Approvals resolve by sub-agent and tool name, so a child registered under the same names in its place runs them.
+        replacement = _Mailer()
+        second = await _parent(replacement.agent, store=store).run(
+            message_history=first.all_messages(), deferred_tool_results=routed
+        )
+
+        assert second.output == 'parent saw: mail handled'
+        assert sorted(replacement.sent) == ['ann@example.com', 'cc@example.com']
+        assert (original.sent, replacement.lookups) == ([], 0)
 
     async def test_incomplete_state_is_rejected(self) -> None:
         mailer = _Mailer()

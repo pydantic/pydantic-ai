@@ -5,7 +5,8 @@ import re
 import sys
 import uuid
 import warnings
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from typing import Annotated, Any, cast
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, Json, SecretStr, computed_field
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import (
@@ -21,9 +22,12 @@ from pydantic_ai import (
     Agent,
     AgentStreamEvent,
     BinaryImage,
+    CombinedToolset,
     DocumentUrl,
     ExternalToolset,
     FunctionToolset,
+    ImageUrl,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -41,12 +45,15 @@ from pydantic_ai import (
     ToolsetTool,
     UserPromptPart,
 )
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     MCP,
+    AbstractCapability,
     Capability,
     PrefixTools,
     Toolset,
+    ValidatedToolArgs,
 )
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -55,6 +62,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.models import (
     ModelRequestContext,
     ModelRequestParameters,
+    StreamedResponse,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -63,6 +71,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN, TOOLS_CHANGE_MID_RUN
 
 from ..._inline_snapshot import snapshot
@@ -76,7 +85,7 @@ try:
     from temporalio.contrib.pydantic import pydantic_data_converter
     from temporalio.testing import ActivityEnvironment
     from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
-    from temporalio.workflow import ActivityCancellationType, ActivityConfig
+    from temporalio.workflow import ActivityCancellationType, ActivityConfig, NondeterminismError
 
     from pydantic_ai.durable_exec._toolset import (
         CallToolResult,
@@ -135,6 +144,7 @@ try:
 
     from pydantic_ai._mcp_compat import MCP_SDK_V2
     from pydantic_ai.mcp import MCPToolset
+    from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
     from tests.mcp_task_server import TASK_SERVER_UNAVAILABLE
 except ImportError:  # pragma: lax no cover
     pytest.skip('mcp not installed', allow_module_level=True)
@@ -346,6 +356,46 @@ async def test_temporal_mcp_get_tools_replay_deterministic(allow_model_requests:
         mcp_replay_holder['agent'] = warm
 
 
+class _AddUnits(AbstractCapability[Any]):
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        return {**args, 'units': 'metric'}
+
+
+mcp_app_agent = Agent(
+    mcp_app_model(),
+    name='mcp_app',
+    toolsets=[mcp_app_toolset()],
+    capabilities=[_AddUnits(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class McpAppWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await mcp_app_agent.run(prompt)).output
+
+
+async def test_mcp_app_tool_input_crosses_into_its_activity(client: Client):
+    """`tool_input` holds the model's arguments, not those a capability or `process_tool_call` added."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[McpAppWorkflow],
+        plugins=[AgentPlugin(mcp_app_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        output = await client.execute_workflow(
+            McpAppWorkflow.run,
+            args=['Weather?'],
+            id=f'{McpAppWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+    assert output == "{'city': 'a'}"
+
+
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_temporal_mcp_get_tools_not_cached_when_disabled(allow_model_requests: None, client: Client):
     """With `cache_tools=False`, `get_tools` is scheduled for every model request (no run cache).
@@ -502,6 +552,72 @@ async def test_dynamic_toolset_outside_workflow():
         'Get the weather for Paris', deps=DynamicToolsetDeps(user_name='Bob')
     )
     assert result.output == snapshot('{"get_dynamic_weather":"Weather in a for Bob: sunny."}')
+
+
+# --- A `per_run_step=False` dynamic toolset's result is prepared in activities, not in the workflow ---
+
+
+class _PreparedOffThreadToolset(FunctionToolset[None]):
+    """Prepares itself with off-thread work in `for_run`, which Temporal's workflow event loop refuses."""
+
+    async def for_run(self, ctx: RunContext[None]) -> _PreparedOffThreadToolset:
+        await asyncio.get_running_loop().run_in_executor(None, lambda: None)
+        return self
+
+
+def _prepared_greet(name: str) -> str:
+    return f'hi {name}'
+
+
+def _call_greet_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('_prepared_greet', {'name': 'x'})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+prepared_in_activity_agent = Agent(
+    FunctionModel(_call_greet_then_finish),
+    deps_type=type(None),
+    name='prepared_in_activity_agent',
+    toolsets=[
+        DynamicToolset(
+            lambda ctx: _PreparedOffThreadToolset([_prepared_greet], id='prepared-inner'),
+            per_run_step=False,
+            id='prepared_in_activity',
+        )
+    ],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class PreparedInActivityWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await prepared_in_activity_agent.run(prompt)).output
+
+
+async def test_per_run_step_false_dynamic_toolset_result_is_prepared_in_activities(client: Client):
+    """The toolset a `per_run_step=False` factory returns is prepared inside activities, never in the workflow.
+
+    Temporal activities can run in another process, so no activity can reach a toolset the workflow
+    resolved: each one resolves its own. The workflow must not resolve one too, or the result's
+    `for_run` runs in workflow code, where off-thread work like an `auth` function's I/O fails.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[PreparedInActivityWorkflow],
+        plugins=[AgentPlugin(prepared_in_activity_agent)],
+    ):
+        output = await client.execute_workflow(
+            PreparedInActivityWorkflow.run,
+            args=['go'],
+            id='test_per_run_step_false_dynamic_toolset_result_is_prepared_in_activities',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=30),
+        )
+    assert output == 'done'
 
 
 # --- DynamicToolset.get_instructions test (issue #5282) ---
@@ -1027,6 +1143,7 @@ mcptoolset_instructions_agent = Agent(
             StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
             include_instructions=True,
             id='mcp',
+            init_timeout=READINESS_WAIT_TIMEOUT,
         )
     ],
 )
@@ -1349,6 +1466,182 @@ async def test_aliased_args_reach_the_activity(client: Client, path: str):
     assert _received_bookings == [('Ada', Place(cityName='Paris'), Revision(draftNumber=0, draft=7))]
 
 
+class Batch(BaseModel):
+    nums: Json[list[int]]
+
+
+class Line(BaseModel):
+    image: ImageUrl
+    nums: Json[list[int]] | None = None
+
+    @computed_field
+    @property
+    def count(self) -> int:
+        return len(self.nums or [])
+
+
+_received_json_args: list[tuple[str, object]] = []
+"""The arguments `sum_nums`, `sum_batch` and `tally` ran with, recorded in the activity."""
+
+
+def sum_nums(nums: Json[list[int]]) -> int:
+    """Sum numbers."""
+    _received_json_args.append(('sum_nums', nums))
+    return sum(nums)
+
+
+def sum_batch(batch: Batch) -> int:
+    """Sum a batch."""
+    _received_json_args.append(('sum_batch', batch.nums))
+    return sum(batch.nums)
+
+
+def tally(lines: list[Line], label: str) -> int:
+    """Tally lines."""
+    _received_json_args.append(('tally', ([(line.image.media_type, line.nums) for line in lines], label)))
+    return len(lines)
+
+
+def _json_args_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('sum_nums', {'nums': '[1, 2]'}, tool_call_id='c1'),
+                ToolCallPart('sum_batch', {'nums': '[3, 4]'}, tool_call_id='c2'),
+                ToolCallPart(
+                    'tally',
+                    {
+                        'lines': [
+                            {'image': {'url': 'https://example.com/a', 'media_type': 'image/png'}, 'nums': '[7]'},
+                            {'image': {'url': 'https://example.com/b', 'media_type': 'image/gif'}},
+                        ],
+                        'label': 'images',
+                    },
+                    tool_call_id='c3',
+                ),
+            ]
+        )
+    return ModelResponse(parts=[TextPart('Done.')])
+
+
+_json_args_durable_agent = Agent(
+    FunctionModel(_json_args_model),
+    name='json_args_durable',
+    tools=[sum_nums, sum_batch, tally],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+_json_args_wrapped_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+    Agent(FunctionModel(_json_args_model), name='json_args_wrapped', tools=[sum_nums, sum_batch, tally]),
+    activity_config=BASE_ACTIVITY_CONFIG,
+)
+
+
+@workflow.defn
+class JsonArgsWorkflow:
+    @workflow.run
+    async def run(self, path: str) -> str:
+        agent = _json_args_durable_agent if path == 'durability' else _json_args_wrapped_agent
+        result = await agent.run('Sum the numbers.')
+        return result.output
+
+
+@pytest.mark.parametrize('path', ['durability', 'temporal_agent'])
+async def test_json_args_reach_the_activity(client: Client, path: str):
+    """`Json` arguments run in the activity with the values the workflow validated.
+
+    A validated `Json` value is the parsed list, which the tool's schema rejects with `json_type` when the
+    activity validates it again, so the workflow ships it as a JSON string again, at the top level and nested in
+    a model. The rest of the argument ships as before, so the `ImageUrl` media types, computed fields that
+    `round_trip=True` would leave out, still reach the tool.
+    """
+    _received_json_args.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[JsonArgsWorkflow],
+        plugins=[AgentPlugin(_json_args_durable_agent if path == 'durability' else _json_args_wrapped_agent)],
+    ):
+        output = await client.execute_workflow(
+            JsonArgsWorkflow.run,
+            args=[path],
+            id=f'{JsonArgsWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+
+    assert output == 'Done.'
+    assert sorted(_received_json_args, key=lambda call: call[0]) == [
+        ('sum_batch', [3, 4]),
+        ('sum_nums', [1, 2]),
+        ('tally', ([('image/png', [7]), ('image/gif', None)], 'images')),
+    ]
+
+
+class Creds(BaseModel):
+    token: SecretStr = Field(alias='apiToken')
+
+
+_received_secrets: list[tuple[str, str]] = []
+"""The secret values `login` ran with, recorded in the activity."""
+
+
+def login(token: SecretStr, creds: Creds) -> str:
+    """Log in."""
+    _received_secrets.append((token.get_secret_value(), creds.token.get_secret_value()))
+    return 'Logged in.'
+
+
+def _secret_args_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('login', {'token': 'hunter2', 'creds': {'apiToken': 'swordfish'}})])
+    return ModelResponse(parts=[TextPart('Done.')])
+
+
+_secret_args_durable_agent = Agent(
+    FunctionModel(_secret_args_model),
+    name='secret_args_durable',
+    tools=[login],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+_secret_args_wrapped_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+    Agent(FunctionModel(_secret_args_model), name='secret_args_wrapped', tools=[login]),
+    activity_config=BASE_ACTIVITY_CONFIG,
+)
+
+
+@workflow.defn
+class SecretArgsWorkflow:
+    @workflow.run
+    async def run(self, path: str) -> str:
+        agent = _secret_args_durable_agent if path == 'durability' else _secret_args_wrapped_agent
+        result = await agent.run('Log in.')
+        return result.output
+
+
+@pytest.mark.parametrize('path', ['durability', 'temporal_agent'])
+async def test_secret_args_reach_the_activity(client: Client, path: str):
+    """`SecretStr` arguments run in the activity with the secret, not the `'**********'` JSON mode dumps them as.
+
+    At the top level, and nested in a model under an alias, which the activity reads back only when the workflow
+    ships the model by alias, as `PydanticAIPayloadConverter` ships every other model.
+    """
+    _received_secrets.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[SecretArgsWorkflow],
+        plugins=[AgentPlugin(_secret_args_durable_agent if path == 'durability' else _secret_args_wrapped_agent)],
+    ):
+        output = await client.execute_workflow(
+            SecretArgsWorkflow.run,
+            args=[path],
+            id=f'{SecretArgsWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+
+    assert output == 'Done.'
+    assert _received_secrets == [('hunter2', 'swordfish')]
+
+
 def _tool_return_metadata_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     if len(messages) == 1:
         return ModelResponse(parts=[ToolCallPart('analyze_data', {})])
@@ -1633,7 +1926,8 @@ def test_resolve_tool_activity_config_reads_metadata():
         'UserError',
         'PydanticUserError',
         'UnexpectedModelBehavior',
-        'FallbackExceptionGroup',
+        'UsageLimitExceeded',
+        'SuspendedResponseExpired',
         'WorkspaceTimeoutError',
         'WorkspaceOutputLimitError',
         'WorkspaceReadOnlyError',
@@ -1711,7 +2005,8 @@ def test_resolve_tool_activity_config_restores_round_tripped_types():
         'UserError',
         'PydanticUserError',
         'UnexpectedModelBehavior',
-        'FallbackExceptionGroup',
+        'UsageLimitExceeded',
+        'SuspendedResponseExpired',
         'WorkspaceTimeoutError',
         'WorkspaceOutputLimitError',
         'WorkspaceReadOnlyError',
@@ -1795,6 +2090,85 @@ async def test_legacy_structured_tool_return_payload_decodes() -> None:
     )
     decoded = await pydantic_data_converter.decode(payloads, [CallToolResult])  # pyright: ignore[reportArgumentType]
     assert unwrap_tool_call_result(decoded[0]) == ToolReturn('legacy')
+
+
+async def _non_user_content_tool() -> ToolReturn:
+    return ToolReturn('ok', content=[cast(Any, {'kind': 'image-url', 'url': 'https://example.com/a.png'})])
+
+
+class _RepairToolReturnContent(AbstractCapability[Any]):
+    async def after_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, result: Any
+    ) -> Any:
+        assert isinstance(result, ToolReturn)
+        tool_return = cast(ToolReturn[Any], result)
+        content = cast(list[ImageUrl | dict[str, str]], tool_return.content)
+        return replace(
+            tool_return, content=[ImageUrl(item['url']) if isinstance(item, dict) else item for item in content]
+        )
+
+
+_non_user_content_agent = Agent(
+    TestModel(), name='non_user_content_agent', tools=[_non_user_content_tool], capabilities=[TemporalDurability()]
+)
+_repaired_content_agent = Agent(
+    TestModel(),
+    name='repaired_content_agent',
+    tools=[_non_user_content_tool],
+    capabilities=[_RepairToolReturnContent(), TemporalDurability()],
+)
+
+
+@workflow.defn
+class ToolReturnContentWorkflow:
+    @workflow.run
+    async def run(self, repaired: bool) -> str:
+        agent = _repaired_content_agent if repaired else _non_user_content_agent
+        try:
+            return (await agent.run('go')).output
+        except ValueError as error:
+            return f'{type(error).__name__}: {error}'
+
+
+async def test_tool_return_content_in_workflow_matches_plain_run(client: Client) -> None:
+    """A workflow sees a tool's `ToolReturn.content` as the tool returned it, as a run outside one does.
+
+    So `content` that isn't `UserContent` is rejected in workflow code after the tool-execution hooks, which
+    can still repair it, and the tool's activity completes on its first attempt.
+    """
+    with pytest.raises(ValueError) as plain:
+        await _non_user_content_agent.run('go')
+    plain_repaired = (await _repaired_content_agent.run('go')).output
+
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ToolReturnContentWorkflow],
+        plugins=[AgentPlugin(_non_user_content_agent), AgentPlugin(_repaired_content_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        rejected_handle = client.get_workflow_handle(f'tool_return_content_{uuid.uuid4()}')
+        rejected = await client.execute_workflow(
+            ToolReturnContentWorkflow.run, args=[False], id=rejected_handle.id, task_queue=TASK_QUEUE
+        )
+        rejected_history = await rejected_handle.fetch_history()
+        repaired_handle = client.get_workflow_handle(f'tool_return_content_repaired_{uuid.uuid4()}')
+        repaired = await client.execute_workflow(
+            ToolReturnContentWorkflow.run, args=[True], id=repaired_handle.id, task_queue=TASK_QUEUE
+        )
+        repaired_history = await repaired_handle.fetch_history()
+
+    assert rejected == f'ValueError: {plain.value}'
+    assert str(plain.value).startswith('`UserPromptPart.content[0]` must be a `UserContent` item, got `dict`.')
+    assert repaired == plain_repaired
+    for name, history in (('non_user_content_agent', rejected_history), ('repaired_content_agent', repaired_history)):
+        scheduled = [
+            event.activity_task_scheduled_event_attributes.activity_type.name
+            for event in history.events
+            if event.HasField('activity_task_scheduled_event_attributes')
+        ]
+        assert scheduled.count(f'agent__{name}__toolset__<agent>__call_tool') == 1
+        assert not [event for event in history.events if event.HasField('activity_task_failed_event_attributes')]
 
 
 # --- Heartbeat supervision ---
@@ -2080,6 +2454,8 @@ async def test_every_registered_activity_heartbeats(allow_model_requests: None):
             activity_name = ActivityDefinition.must_from_callable(activity_fn).name  # pyright: ignore[reportUnknownMemberType]
             assert activity_name is not None
             activities_by_name[activity_name] = activity_fn
+        # Temporal runs it as a local activity, which doesn't heartbeat.
+        del activities_by_name[f'{prefix}__external_event_ask']
         assert activities_by_name.keys() == args_by_activity_name.keys()
 
         for name, activity_fn in activities_by_name.items():
@@ -2542,3 +2918,398 @@ async def test_function_toolset_defaults_on_tool_instances_replay(
     )
     for history in (unpatched_history, patched_history):
         assert (await replayer.replay_workflow(history)).replay_failure is None
+
+
+# The run IDs each activity site saw as the current run context, by site.
+ambient_sites: dict[str, list[str]] = {}
+
+
+def _record_ambient(site: str) -> None:
+    ctx = get_current_run_context()
+    ambient_sites.setdefault(site, []).append(
+        ctx.run_id if ctx is not None and ctx.run_id is not None else '<no current run context>'
+    )
+
+
+def _ambient_context_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _record_ambient('model request')
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(
+        parts=[
+            ToolCallPart('ambient_run_id', {}, tool_call_id='ambient-1'),
+            ToolCallPart('ambient_run_id_dynamic', {}, tool_call_id='ambient-2'),
+        ]
+    )
+
+
+async def ambient_run_id() -> str:
+    """Read the run context the way code without a `RunContext` argument (a workspace backend) does."""
+    ctx = get_current_run_context()
+    return ctx.run_id if ctx is not None and ctx.run_id is not None else '<no current run context>'
+
+
+def _record_ambient_validation(ctx: RunContext[None]) -> None:
+    _record_ambient('dynamic tool validation')
+
+
+def ambient_dynamic_toolset(ctx: RunContext[None]) -> AbstractToolset[None]:
+    _record_ambient('dynamic toolset')
+    toolset = FunctionToolset[None](id='ambient_dynamic_tools')
+    toolset.tool_plain(name='ambient_run_id_dynamic', args_validator=_record_ambient_validation)(ambient_run_id)
+    return toolset
+
+
+ambient_context_agent = Agent(
+    FunctionModel(_ambient_context_model),
+    deps_type=type(None),
+    name='ambient_run_context',
+    # A dynamic toolset has to be registered at construction to run under Temporal.
+    toolsets=[DynamicToolset(ambient_dynamic_toolset, id='ambient_dynamic')],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+ambient_context_agent.tool_plain(ambient_run_id)
+
+
+@workflow.defn
+class AmbientRunContextWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> list[str]:
+        result = await ambient_context_agent.run(prompt)
+        return [str(result.run_id)] + [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+
+
+async def test_a_tool_running_in_an_activity_sees_the_current_run_context(client: Client):
+    """Model and tool activities, a dynamic toolset's included, install the rebuilt run context as the ambient one.
+
+    So code without a `RunContext` argument finds the run it belongs to, not just some run.
+    """
+    ambient_sites.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[AmbientRunContextWorkflow],
+        plugins=[AgentPlugin(ambient_context_agent)],
+    ):
+        returned = await client.execute_workflow(
+            AmbientRunContextWorkflow.run,
+            args=['hi'],
+            id=f'ambient-run-context-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+
+    run_id, *tool_returns = returned
+    assert tool_returns == [run_id, run_id]
+    assert set(ambient_sites['model request']) == {run_id}
+    assert set(ambient_sites['dynamic toolset']) == {run_id}
+    assert set(ambient_sites['dynamic tool validation']) == {run_id}
+
+
+ambient_mcp_server = FastMCP('ambient', instructions='Ambient instructions.')
+
+
+@ambient_mcp_server.tool
+def ambient_mcp_tool() -> str:
+    return 'mcp'
+
+
+class AmbientRecordingMCPToolset(MCPToolset[None]):
+    """Records the current run context in each method a `TemporalMCPToolset` activity calls."""
+
+    async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+        _record_ambient('mcp get_tools')
+        return await super().get_tools(ctx)
+
+    async def get_instructions(self, ctx: RunContext[None]) -> InstructionPart | None:
+        _record_ambient('mcp get_instructions')
+        return await super().get_instructions(ctx)
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[Any], tool: ToolsetTool[Any]
+    ) -> Any:
+        _record_ambient('mcp call_tool')
+        return await super().call_tool(name, tool_args, ctx, tool)
+
+
+class AmbientRecordingTestModel(TestModel):
+    """Records the current run context in the model activity that sends its request, streamed or not."""
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        _record_ambient('model request (legacy)')
+        return await super().request(messages, model_settings, model_request_parameters)
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        _record_ambient('model request_stream')
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
+            yield stream
+
+
+async def _ambient_event_stream_handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    _record_ambient('event_stream_handler')
+    async for _ in stream:
+        pass
+
+
+ambient_legacy_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+    Agent(
+        AmbientRecordingTestModel(call_tools=['ambient_run_id', 'ambient_run_id_dynamic', 'ambient_mcp_tool']),
+        deps_type=type(None),
+        name='ambient_run_context_legacy',
+        tools=[ambient_run_id],
+        toolsets=[
+            AmbientRecordingMCPToolset(ambient_mcp_server, id='ambient_mcp', include_instructions=True),
+            # A dynamic toolset has to be registered at construction to run under Temporal.
+            DynamicToolset(ambient_dynamic_toolset, id='ambient_dynamic_legacy'),
+        ],
+    ),
+    activity_config=BASE_ACTIVITY_CONFIG,
+    event_stream_handler=_ambient_event_stream_handler,
+)
+
+
+@workflow.defn
+class AmbientRunContextLegacyWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> list[str]:
+        result = await ambient_legacy_agent.run(prompt)
+        return [str(result.run_id)] + [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name in ('ambient_run_id', 'ambient_run_id_dynamic')
+        ]
+
+
+async def test_every_activity_of_a_temporal_agent_sees_the_current_run_context(client: Client):
+    """The deprecated `TemporalAgent`'s tool, dynamic toolset, MCP and event stream handler activities install the run
+    context too."""
+    ambient_sites.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[AmbientRunContextLegacyWorkflow],
+        plugins=[AgentPlugin(ambient_legacy_agent)],
+    ):
+        run_id, *tool_returns = await client.execute_workflow(
+            AmbientRunContextLegacyWorkflow.run,
+            args=['hi'],
+            id=f'ambient-run-context-legacy-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+
+    assert tool_returns == [run_id, run_id]
+    assert {site: set(run_ids) for site, run_ids in ambient_sites.items()} == {
+        'dynamic toolset': {run_id},
+        'dynamic tool validation': {run_id},
+        'mcp get_tools': {run_id},
+        'mcp get_instructions': {run_id},
+        'mcp call_tool': {run_id},
+        'event_stream_handler': {run_id},
+        'model request_stream': {run_id},
+    }
+
+
+# Without an event stream handler, the deprecated `TemporalAgent` sends its requests through the non-streaming activity.
+ambient_legacy_unstreamed_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+    Agent(AmbientRecordingTestModel(), deps_type=type(None), name='ambient_run_context_legacy_unstreamed'),
+    activity_config=BASE_ACTIVITY_CONFIG,
+)
+
+
+@workflow.defn
+class AmbientRunContextLegacyUnstreamedWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return str((await ambient_legacy_unstreamed_agent.run(prompt)).run_id)
+
+
+async def test_a_temporal_agents_model_request_activity_sees_the_current_run_context(client: Client):
+    ambient_sites.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[AmbientRunContextLegacyUnstreamedWorkflow],
+        plugins=[AgentPlugin(ambient_legacy_unstreamed_agent)],
+    ):
+        run_id = await client.execute_workflow(
+            AmbientRunContextLegacyUnstreamedWorkflow.run,
+            args=['hi'],
+            id=f'ambient-run-context-legacy-unstreamed-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+
+    assert set(ambient_sites['model request (legacy)']) == {run_id}
+
+
+# --- Leaf toolsets a capability's `get_wrapper_toolset` adds run in activities (#14508) ---
+
+
+def _where_wrapper_tool_ran() -> str:
+    return 'activity' if activity.in_activity() else 'workflow'
+
+
+def _call_wrapper_and_agent_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(' '.join(f'{part.tool_name}={part.content}' for part in returns))])
+    return ModelResponse(
+        parts=[
+            ToolCallPart('wrapper_tool', {}, tool_call_id='call-wrapper'),
+            ToolCallPart('agent_tool', {}, tool_call_id='call-agent'),
+        ]
+    )
+
+
+class _AddsWrapperTool(AbstractCapability[None]):
+    """Adds a tool next to the agent's in `get_wrapper_toolset`, in a toolset it builds anew each call."""
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        added = FunctionToolset([Tool(_where_wrapper_tool_ran, name='wrapper_tool')], id='wrapper-tool')
+        return CombinedToolset([toolset, added])
+
+
+wrapper_tool_agent = Agent(
+    FunctionModel(_call_wrapper_and_agent_tools),
+    name='wrapper_tool_agent',
+    deps_type=type(None),
+    toolsets=[FunctionToolset([Tool(_where_wrapper_tool_ran, name='agent_tool')], id='agent-tools')],
+    capabilities=[_AddsWrapperTool(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class WrapperToolWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await wrapper_tool_agent.run('go')).output
+
+
+def _scheduled_tool_activities(history: WorkflowHistory) -> list[str]:
+    return [
+        event.activity_task_scheduled_event_attributes.activity_type.name
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+        and 'call_tool' in event.activity_task_scheduled_event_attributes.activity_type.name
+    ]
+
+
+async def test_wrapper_toolset_leaf_runs_in_an_activity(client: Client, monkeypatch: pytest.MonkeyPatch):
+    """A tool a capability's wrapper adds runs in an activity of its own, behind a patch marker.
+
+    A history recorded before, with the tool run in the workflow, replays with it run there again: replaying it with the
+    activity scheduled instead fails, so the patch marker is what keeps in-flight workflows replaying.
+    """
+
+    async def run_workflow() -> tuple[str, WorkflowHistory]:
+        async with Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[WrapperToolWorkflow],
+            plugins=[AgentPlugin(wrapper_tool_agent)],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            handle = await client.start_workflow(
+                WrapperToolWorkflow.run, id=f'wrapper-tool-{uuid.uuid4()}', task_queue=TASK_QUEUE
+            )
+            output = await handle.result()
+        return output, await handle.fetch_history()
+
+    output, history = await run_workflow()
+    assert output == snapshot('wrapper_tool=activity agent_tool=activity')
+    assert _scheduled_tool_activities(history) == snapshot(
+        [
+            'agent__wrapper_tool_agent__toolset__wrapper-tool__call_tool',
+            'agent__wrapper_tool_agent__toolset__agent-tools__call_tool',
+        ]
+    )
+
+    def unpatched(patch_id: str) -> bool:
+        return False
+
+    with monkeypatch.context() as earlier:
+        earlier.setattr(workflow, 'patched', unpatched)
+        earlier_output, earlier_history = await run_workflow()
+    assert earlier_output == snapshot('wrapper_tool=workflow agent_tool=activity')
+    assert _scheduled_tool_activities(earlier_history) == snapshot(
+        ['agent__wrapper_tool_agent__toolset__agent-tools__call_tool']
+    )
+
+    replayer = Replayer(
+        workflows=[WrapperToolWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    )
+    for recorded in (history, earlier_history):
+        assert (await replayer.replay_workflow(recorded)).replay_failure is None
+
+    def always_records(self: TemporalDurability[None]) -> bool:
+        return True
+
+    monkeypatch.setattr(TemporalDurability, '_record_wrapper_toolset_leaves_in_run', always_records)
+    replay = await replayer.replay_workflow(earlier_history, raise_on_replay_failure=False)
+    assert isinstance(replay.replay_failure, NondeterminismError)
+
+
+class _AddsPerRunClosureTool(AbstractCapability[None]):
+    """Adds a tool built as a new closure each call, like one bound to the run's tenant."""
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        def wrapper_tool() -> str:
+            return 'closure'  # pragma: no cover
+
+        return CombinedToolset([toolset, FunctionToolset([wrapper_tool], id='wrapper-tool')])
+
+
+rebuilt_wrapper_tool_agent = Agent(
+    FunctionModel(_call_wrapper_and_agent_tools),
+    name='rebuilt_wrapper_tool_agent',
+    deps_type=type(None),
+    toolsets=[FunctionToolset([Tool(_where_wrapper_tool_ran, name='agent_tool')], id='agent-tools')],
+    capabilities=[_AddsPerRunClosureTool(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class RebuiltWrapperToolWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await rebuilt_wrapper_tool_agent.run('go')).output
+
+
+async def test_wrapper_toolset_leaf_rebuilt_per_run_fails_the_workflow(client: Client):
+    """A leaf rebuilt per run isn't swapped for the registered one, whose tools the activity would run instead."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[RebuiltWrapperToolWorkflow],
+        plugins=[AgentPlugin(rebuilt_wrapper_tool_agent)],
+    ):
+        with workflow_raises(
+            UserError,
+            "A toolset a capability's `get_wrapper_toolset` added under the `id` 'wrapper-tool' isn't the one it "
+            "added when the agent was constructed. The `id` identifies which registered toolset's activity a tool "
+            'call is dispatched to inside the workflow, so this run would have called the construction-time '
+            "toolset's tools instead. Under durable execution, a toolset a wrapper adds under an `id` must not change "
+            'per run: rebuild a `FunctionToolset` with the same functions (or methods of the same object) and the '
+            'same settings each time, or return a toolset the capability holds. Or give it no `id`.',
+        ):
+            await client.execute_workflow(
+                RebuiltWrapperToolWorkflow.run,
+                id=f'rebuilt-wrapper-tool-{uuid.uuid4()}',
+                task_queue=TASK_QUEUE,
+            )

@@ -32,6 +32,7 @@ from pydantic_ai import (
     ThinkingPart,
 )
 from pydantic_ai.messages import BinaryContent, ToolCallPart, ToolReturnPart
+from pydantic_ai_harness.ask_user import AskUserRequest, Question, QuestionOption
 from pydantic_ai_harness.shell import CommandFinishedEvent
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.commands import Command, Commands
@@ -39,8 +40,10 @@ from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import IDLE_REPAINT, LivePrompt, PromptWakeup
 from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
+from pydantic_ai_pax.ui.prompt.prompt_selection import LINK_END, LINK_START, hyperlink
 from pydantic_ai_pax.ui.prompt.prompt_surface import ENTER, KEYS_ON, LEAVE, MODES_OFF, WHEEL_ROWS
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.status import Status, StatusLink
 from tests.conftest import no_leaked_tasks
 from tests.pax.surface_terminal import SurfaceTerminal
 
@@ -54,6 +57,7 @@ async def editor(
     panel: Callable[[str], Sequence[str]] = lambda _: (),
     key_wait_limit: float = 5,
     inline: bool = False,
+    width: int = 80,
 ) -> AsyncGenerator[tuple[LivePrompt, PipeInput, io.StringIO]]:
     """An opened editor on a pipe; `key_wait_limit` fails a test left waiting for keys that never come.
 
@@ -62,7 +66,7 @@ async def editor(
     A test that feeds no keys and writes to a real store passes a limit no stall reaches: a slow disk is no hang.
     """
     output = output if output is not None else io.StringIO()
-    console = Console(file=output, force_terminal=True, width=80, height=24)
+    console = Console(file=output, force_terminal=True, width=width, height=24)
     commands = Commands()
     commands.register(Command(name='help', description='Help', handler=lambda args: 'help'))
     with (
@@ -273,6 +277,17 @@ async def test_working_rule_counts_the_turn_and_names_esc() -> None:
             live.console.width = 50
             rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Working' in row)
             assert rule == '─ Working ⠋ Enter to queue · Alt+Enter to steer ──'
+            # With room, a queued prompt adds Ctrl+N, the first hint to give way when the row is full.
+            live.console.width = 100
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Working' in row)
+            assert (
+                rule
+                == '─ Working ⠋ 1m 12s · Esc to interrupt · Enter to queue · Alt+Enter to steer · Ctrl+N to steer next ─'
+            )
+            live.console.width = 90
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Working' in row)
+            # One hint too many for the row: Ctrl+N gives way and the rest of the row is unchanged.
+            assert rule == '─ Working ⠋ 1m 12s · Esc to interrupt · Enter to queue · Alt+Enter to steer ──────────────'
             pipe.send_text('\x1b')
             await done.wait()
         assert not live.interrupts.exit_requested
@@ -348,6 +363,24 @@ async def test_image_paste_and_failure_notice(monkeypatch: pytest.MonkeyPatch) -
         assert 'clipboard unavailable' in live.images.notice
         live.feed('paste', 'plain\r\ntext')
         assert live.buffer.text.endswith('plain\ntext')
+
+
+async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows Terminal sends an empty bracketed paste when its clipboard holds only an image."""
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [image])
+        live.feed('paste', '')
+        assert live.images.resolve(live.buffer.text) == ('', [image])
+
+        def fail() -> list[BinaryContent]:
+            raise ValueError('No image in the clipboard')
+
+        live.buffer.replace('')
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', fail)
+        live.feed('paste', '')
+        assert live.buffer.text == ''
+        assert 'No image in the clipboard' in live.images.notice
 
 
 @pytest.mark.parametrize('replacement', ['none', 'error', 'success', 'unrelated'])
@@ -436,6 +469,52 @@ async def test_draft_rows_follow_a_prompt_marker() -> None:
         live.buffer.replace('\n'.join(f'line {index}' for index in range(20)))
         plain = [Text.from_ansi(row).plain for row in live.frame()[1:-2]]
         assert plain == ['❯ line 12', *(f'  line {index}' for index in range(13, 19)), '  line 19 ']
+
+
+async def test_shell_draft_shows_bang_prompt_marker() -> None:
+    async with editor() as (live, _, _):
+        accent = theme.sgr(theme.ACCENT)
+        cases = [
+            ('', '❯'),
+            ('hello', '❯'),
+            ('/help', '❯'),
+            ('!', '❯'),
+            ('!!', '❯'),
+            ('!ls', '!'),
+            ('!!ls', '!'),
+            ('! ls', '!'),
+            ('  !ls', '!'),
+        ]
+        for text, marker in cases:
+            live.buffer.replace(text)
+            row = live.frame()[1]
+            assert row.startswith(f'{accent}{marker}\x1b[0m '), f'draft {text!r}: got {row!r}'
+            assert Text.from_ansi(row).plain == f'{marker} {text} '
+
+        # Typing a shell command and deleting back flips the marker both ways with no sticky state.
+        live.buffer.replace('')
+        for key, marker in [
+            ('!', '❯'),
+            ('l', '!'),
+            ('s', '!'),
+            ('backspace', '!'),
+            ('backspace', '❯'),
+            ('backspace', '❯'),
+        ]:
+            live.feed(key)
+            assert live.frame()[1].startswith(f'{accent}{marker}\x1b[0m ')
+
+        # Multi-line and wrapped shell drafts keep the two-space continuation indent.
+        live.buffer.replace('!' + 'a' * 78 + '\nxy')
+        draft = live.frame()[1:-2]
+        assert draft[0].startswith(f'{accent}!\x1b[0m ')
+        assert [Text.from_ansi(row).plain for row in draft] == ['! !' + 'a' * 77, '  a', '  xy ']
+
+        # Narrow terminals keep the markerless single-row fallback.
+        live.console.size = (5, 24)
+        narrow = live.frame()
+        assert len(narrow) == 1
+        assert not Text.from_ansi(narrow[0]).plain.startswith('! ')
 
 
 async def test_completion_acceptance_and_cycling() -> None:
@@ -555,7 +634,7 @@ async def test_completion_refresh_keeps_popup_without_selecting_stale_results(
         live.feed('tab')
         live.feed('down')
         assert live.buffer.text == '/h'
-        assert all('\x1b[7m' not in row for row in live.frame()[-3:-1])
+        assert highlighted(live) == []
         if dismiss:
             live.feed('escape')
         release.set()
@@ -593,9 +672,7 @@ async def test_suggestions_expand_the_prompt_box() -> None:
         assert all('help' not in row for row in plain[bottom + 1 :])
         assert highlighted(live) == ['/help Help']
         live.feed('down')
-        frame = live.frame()
-        selected = next(row for row in frame if 'hello' in row and '\x1b[7m' in row)
-        assert selected.startswith('\x1b[7m') and selected.endswith('\x1b[0m')
+        assert highlighted(live) == ['/hello Hello command']
 
 
 async def test_completion_iteration_is_bounded_before_materializing() -> None:
@@ -625,7 +702,7 @@ async def test_completion_iteration_is_bounded_before_materializing() -> None:
             assert live.buffer.text == '/many '
 
 
-async def test_recalled_history_gets_completions_and_completed_draft_survives_navigation() -> None:
+async def test_recalled_completion_preserves_the_nonempty_draft_and_is_undoable() -> None:
     ready = anyio.Event()
 
     class Output(io.StringIO):
@@ -642,10 +719,12 @@ async def test_recalled_history_gets_completions_and_completed_draft_survives_na
         live.feed('tab')
         assert live.buffer.text == '/help'
         live.feed('escape')
-        live.feed('up')
-        assert live.buffer.text == '/he'
         live.feed('down')
+        assert live.buffer.text == 'original draft'
+        live.feed('ctrl-z')
         assert live.buffer.text == '/help'
+        live.feed('ctrl-y')
+        assert live.buffer.text == 'original draft'
 
 
 async def popup_shows(live: LivePrompt, text: str) -> None:
@@ -654,9 +733,66 @@ async def popup_shows(live: LivePrompt, text: str) -> None:
         await anyio.sleep(0.01)
 
 
+def _suggestion_rows(live: LivePrompt) -> tuple[str, ...]:
+    """The completion popup rows between the draft and the bottom rule."""
+    frame = live.frame()
+    prompt = f'{theme.sgr(theme.ACCENT)}❯\x1b[0m '
+    bottom = next(
+        index
+        for index in range(len(frame) - 1, -1, -1)
+        if (plain := Text.from_ansi(frame[index]).plain) and set(plain) == {'─'}
+    )
+    prompt_index = next(index for index in range(bottom - 1, -1, -1) if frame[index].startswith(prompt))
+    return frame[prompt_index + 1 : bottom]
+
+
+@pytest.mark.parametrize(
+    ('theme_name', 'background'),
+    [
+        ('default', None),
+        ('default', '#FFFFFF'),
+        ('tokyo_night', None),
+        ('github_light', None),
+    ],
+    ids=['default-dark', 'default-light', 'tokyo-night', 'github-light'],
+)
+@pytest.mark.parametrize('colorterm', ['', 'truecolor'])
+async def test_selected_autocomplete_suggestion_uses_theme_accent_color(
+    monkeypatch: pytest.MonkeyPatch, theme_name: str, background: str | None, colorterm: str
+) -> None:
+    monkeypatch.setenv('COLORTERM', colorterm)
+    with theme.use(lambda: theme_name, background=background):
+        async with editor() as (live, pipe, _):
+            live.commands.register(Command(name='diff', description='Show diff', handler=lambda args: ''))
+            live.commands.register(Command(name='debug', description='Show debug', handler=lambda args: ''))
+            pipe.send_text('/d')
+            await popup_shows(live, 'Show debug')
+            accent, muted = theme.sgr(theme.ACCENT), theme.sgr(theme.MUTED)
+            rows = _suggestion_rows(live)
+            assert len(rows) == 2
+            selected, unselected = rows
+            selected_text, unselected_text = Text.from_ansi(selected), Text.from_ansi(unselected)
+            assert selected_text.plain.startswith('/diff Show diff')
+            assert unselected_text.plain.startswith('/debug Show debug')
+            assert selected == f'{accent}{selected_text.plain}\x1b[0m'
+            assert unselected == f'{muted}{unselected_text.plain}\x1b[0m'
+            assert '\x1b[7m' not in selected
+            selected_style = selected_text.get_style_at_offset(live.console, 0)
+            unselected_style = unselected_text.get_style_at_offset(live.console, 0)
+            assert not selected_style.reverse and selected_style.bgcolor is None
+            assert selected_style.color is not None and selected_style != unselected_style
+            assert not unselected_style.reverse and unselected_style.bgcolor is None
+
+            live.feed('down')
+            moved_first, moved_second = _suggestion_rows(live)
+            assert moved_first == f'{muted}{selected_text.plain}\x1b[0m'
+            assert moved_second == f'{accent}{unselected_text.plain}\x1b[0m'
+
+
 def highlighted(live: LivePrompt) -> list[str]:
     """The plain text of highlighted suggestion rows."""
-    return [Text.from_ansi(row).plain.strip() for row in live.frame() if row.startswith('\x1b[7m')]
+    accent = theme.sgr(theme.ACCENT)
+    return [Text.from_ansi(row).plain.strip() for row in _suggestion_rows(live) if row.startswith(accent)]
 
 
 async def best_match_shows(live: LivePrompt, text: str) -> None:
@@ -712,6 +848,66 @@ async def test_history_walk_keeps_arrows_through_recalled_commands() -> None:
         assert live.buffer.text == 'newest'
         live.feed('down')
         assert live.buffer.text == 'draft'
+
+
+async def test_edited_recalled_command_keeps_history_arrows_until_tab_selects() -> None:
+    async with editor() as (live, _, _):
+        live.commands.register(Command(name='hello', description='Hello command', handler=lambda args: 'hi'))
+        live.buffer.history = ['oldest', '/h']
+        live.buffer.insert('draft')
+        live.feed('up')
+        live.feed('e')
+        await popup_shows(live, 'Hello command')
+        assert highlighted(live) == []
+        live.feed('up')
+        assert live.buffer.text == 'oldest'
+        live.feed('down')
+        live.feed('down')
+        assert live.buffer.text == 'draft'
+
+    async with editor() as (live, _, _):
+        live.commands.register(Command(name='hello', description='Hello command', handler=lambda args: 'hi'))
+        live.buffer.history = ['/h']
+        live.buffer.insert('draft')
+        live.feed('up')
+        live.feed('e')
+        await popup_shows(live, 'Hello command')
+        live.feed('tab')
+        assert highlighted(live)[0].startswith('/help ')
+        live.feed('down')
+        assert live.buffer.text == '/he'
+        assert highlighted(live)[0].startswith('/hello ')
+        live.feed('escape')
+        live.feed('down')
+        assert live.buffer.text == 'draft'
+        live.feed('ctrl-z')
+        assert live.buffer.text == '/he'
+
+
+async def test_edited_multiline_recall_restores_draft_only_at_the_boundary() -> None:
+    async with editor() as (live, _, _):
+        live.buffer.history = ['first\nsecond']
+        live.buffer.insert('draft')
+        live.feed('up')
+        live.feed('x')
+        live.feed('up')
+        assert (live.buffer.text, live.buffer.cursor) == ('first\nsecondx', 5)
+        live.feed('down')
+        assert live.buffer.text == 'first\nsecondx'
+        live.feed('down')
+        assert live.buffer.text == 'draft'
+        live.feed('ctrl-z')
+        assert live.buffer.text == 'first\nsecondx'
+        live.feed('ctrl-y')
+        live.feed('enter')
+        assert await live.read() == 'draft'
+        for key in ('ctrl-z', 'ctrl-y'):
+            live.feed(key)
+            assert live.buffer.text == ''
+        live.feed('up')
+        live.feed('x')
+        live.feed('down')
+        assert live.buffer.text == 'draftx'
 
 
 async def test_tab_hands_arrows_to_popup_during_history_walk() -> None:
@@ -916,6 +1112,47 @@ async def test_wheel_reports_arrive_through_the_decoder() -> None:
                 await anyio.sleep(0.01)
 
 
+@pytest.mark.parametrize('inline', [False, True])
+async def test_clicking_a_status_row_link_opens_it(inline: bool) -> None:
+    """Full screen, a click opens it; inline, the mouse is the terminal's, so the row carries an OSC 8 hyperlink."""
+    url = 'https://desktop.example/vnc.html?token=t'
+    status = Status(
+        model='m',
+        fields=lambda: ('plugins',),
+        status_segments=(lambda: 'docker sandbox', lambda: StatusLink(text='watch live', url=url)),
+    )
+    terminal = SurfaceTerminal(width=80, height=24)
+    async with editor(output=terminal, toolbar=status.toolbar, inline=inline) as (live, _, _):
+        opened: list[str] = []
+        live.output.open_url = opened.append
+        live.paint()
+        if inline:
+            assert hyperlink('watch live ↗', url=url) in terminal.getvalue()
+            return
+        footer = terminal.lines()[-1]
+        assert footer.strip() == 'docker sandbox | watch live ↗'
+        column = footer.index('watch') + 1
+        live.feed('mouse', f'\x1b[<0;{column};24M')
+        live.feed('mouse', f'\x1b[<0;{column};24m')
+        assert opened == [url]
+
+
+async def test_a_footer_cut_inside_a_link_closes_it() -> None:
+    """Otherwise the terminal would link everything printed after the footer."""
+    url = 'https://desktop.example/vnc.html'
+    status = Status(
+        model='m',
+        fields=lambda: ('plugins',),
+        status_segments=(lambda: 'docker sandbox', lambda: StatusLink(text='watch live', url=url)),
+    )
+    terminal = SurfaceTerminal(width=24, height=24)
+    async with editor(output=terminal, toolbar=status.toolbar, inline=True, width=24) as (live, _, _):
+        live.paint()
+    cut = terminal.getvalue().rpartition(f'{LINK_START};{url}\x1b\\')[2]
+    row = cut.partition('\r')[0]
+    assert row.startswith('watch …') and LINK_END in row
+
+
 async def test_a_mouse_drag_copies_the_transcript_without_touching_the_draft() -> None:
     terminal = SurfaceTerminal(width=80, height=24)
     async with editor(output=terminal) as (live, pipe, _):
@@ -1004,7 +1241,7 @@ async def test_windows_ctrl_enter_steers_and_shift_enter_inserts_a_newline(shift
         if windows:
             assert await live.read() == 'one\ntwo'
         else:
-            # Ctrl+Enter is Enter and Ctrl-J a newline, as before.
+            # Ctrl+Enter is Enter and Ctrl+J a newline, as before.
             assert await live.read() == 'steer'
             assert await live.read() == 'LF\none\ntwo'
     assert steered == (['steer', 'LF'] if windows else [])
@@ -1222,3 +1459,70 @@ async def test_ctrl_o_shows_output_already_printed_to_scrollback_on_the_alternat
         live.feed('ctrl-o')
         assert live.output.full_screen
         assert '    src/util.py' in terminal.lines()
+
+
+async def test_idle_descriptions_and_queue_actions_without_a_turn() -> None:
+    async with editor() as (live, _, _):
+        assert [live.calibration.input_action(key) for key in ('ctrl-l', 'ctrl-v', 'ctrl-r')] == [
+            'clear transcript',
+            'paste image',
+            'search history',
+        ]
+        assert live.calibration.input_action(live.bindings().key('steer')) == 'no active steering target'
+        live.calibration.unrecognized('\x1b[99~')  # No key test open: nothing to report.
+        live.busy_delivery = lambda: 'next-checkpoint'
+        # Idle (not editing, nothing queued): checkpoint delivery must not consume the draft.
+        assert not live.delivery.checkpoint(
+            'steer me', draft=live.buffer, active_turn=False, editing=False, has_queued=False
+        )
+        assert live.buffer.text == '' and live.queued_prompts() == []
+        live.submit('first')
+        live.submit('second')
+        live.buffer.replace('steer me')
+        assert live.send_route() == 'choose'
+        first, second = live.queued_prompts()
+        live.edit_queue_entry(first)
+        assert live.send_route() == 'choose-save'
+        live.busy_delivery = lambda: 'after-turn'
+        assert live.send_route() == 'save'
+        live.edit_queue_entry(second)  # Editing another ends the first edit.
+        live.stop_editing()
+        # Keys typed before the queue panel arms go to the composer, not to its actions.
+        live.buffer.reset()
+        live.feed('f4')
+        live.feed('x')
+        live.feed('paste', 'y')
+        live.feed('up')
+        assert live.buffer.text == 'xy'
+        await anyio.lowlevel.checkpoint()
+        live.feed('s')  # No turn runs, so nothing steers.
+        assert live.notice == 'Cannot steer this input now. Commands and shell lines never steer.'
+        # A delivery choice ignores keys that are not its own, and holds the draft through a wakeup.
+        live.delivery.choose()
+        await anyio.lowlevel.checkpoint()
+        live.feed('x')
+        live.take_queued()
+        live.wake()
+        with pytest.raises(PromptWakeup):
+            await live.read()
+        assert live.buffer.text == 'xy'
+
+
+async def test_send_describes_answering_a_question_and_a_checkpoint_delivery() -> None:
+    async with editor() as (live, _, _):
+        release = anyio.Event()
+        question = Question(
+            header='Pick', question='Which?', options=(QuestionOption(label='A'), QuestionOption(label='B'))
+        )
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(live.questions.ask, AskUserRequest(id='request', questions=(question,)))
+            await anyio.wait_all_tasks_blocked()
+            assert live.send_route() == 'question'
+            live.questions.submit(None)
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(live.interrupts.run, release.wait())
+            await anyio.wait_all_tasks_blocked()
+            live.busy_delivery = lambda: 'next-checkpoint'
+            live.buffer.replace('steer me')
+            assert live.send_route() == 'next-checkpoint'
+            release.set()

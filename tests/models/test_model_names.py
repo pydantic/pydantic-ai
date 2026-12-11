@@ -15,6 +15,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.models import KnownModelName, infer_model_profile, known_model_names
+from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModelName
 from pydantic_ai.providers.gateway import ModelProvider as GatewayModelProvider
 
 from ..conftest import try_import
@@ -33,10 +34,12 @@ with try_import() as imports_successful:
     from pydantic_ai.models.bedrock import BedrockModelName
     from pydantic_ai.models.bedrock_mantle import BedrockMantleModelName
     from pydantic_ai.models.cerebras import CerebrasModelName
+    from pydantic_ai.models.cloudflare import CloudflareChatModelName
     from pydantic_ai.models.cohere import CohereModelName
     from pydantic_ai.models.crusoe import CrusoeModelName
     from pydantic_ai.models.google import GoogleModelName
     from pydantic_ai.models.google_decisions import GoogleDecisionsModelName
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModelName
     from pydantic_ai.models.groq import GroqModelName
     from pydantic_ai.models.huggingface import HuggingFaceModelName
     from pydantic_ai.models.mistral import MistralModelName
@@ -51,12 +54,14 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.moonshotai import MoonshotAIModelName
 
 if not imports_successful():  # pragma: lax no cover
+    CloudflareChatModelName = str
     # Define placeholders so the module can be loaded for test collection
     ModelParam = AllModels = EmbeddingModel = ImageModel = ImageGenerationModel = ChatModel = None
     LatestOpenAIEmbeddingModelNames = LatestOpenAIImageModelNames = LatestXaiImageGenerationModelNames = None
     AnthropicModelName = BedrockModelName = BedrockMantleModelName = CerebrasModelName = CohereModelName = None
     GoogleModelName = GroqModelName = HuggingFaceModelName = MistralModelName = OpenAIModelName = None
     OpenAIDecisionsModelName = GoogleDecisionsModelName = None
+    GoogleInteractionsModelName = None
     DEPRECATED_OPENAI_MODELS: frozenset[str] = frozenset()  # pyright: ignore[reportConstantRedefinition]
     CrusoeModelName = None
     DeepSeekModelName = XaiModelName = MoonshotAIModelName = ZaiModelName = SnowflakeModelName = None
@@ -83,11 +88,14 @@ _PROVIDER_TO_MODEL_NAMES = {
     'bedrock-mantle': BedrockMantleModelName,
     'cerebras': CerebrasModelName,
     'cohere': CohereModelName,
+    'cloudflare': CloudflareChatModelName,
+    'cloudflare-decisions': CloudflareDecisionsModelName,
     'crusoe': CrusoeModelName,
     'deepseek': DeepSeekModelName,
     'google': GoogleModelName,
     'google-cloud': GoogleModelName,
     'google-decisions': GoogleDecisionsModelName,
+    'google-interactions': GoogleInteractionsModelName,
     'xai': XaiModelName,
     'groq': GroqModelName,
     'huggingface': HuggingFaceModelName,

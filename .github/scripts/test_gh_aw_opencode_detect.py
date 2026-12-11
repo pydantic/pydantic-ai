@@ -1,13 +1,14 @@
-"""Verify the OpenCode threat detector records only verdicts `threat-detect conclude` accepts."""
+"""Verify the threat detector runs on `PR_REVIEW_MODEL_CHAIN` and records verdicts `threat-detect conclude` accepts."""
 
 from __future__ import annotations
 
-import io
 import json
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TextIO
 
 import pytest
 from pydantic import TypeAdapter
@@ -16,6 +17,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import douwebot_opencode_run
 import gh_aw_opencode_detect
+from douwebot_opencode_run import MISTRAL, OPENCODE_GO, Usage
+from test_douwebot_opencode_run import vibe_export
 
 CLEAN: dict[str, object] = {'prompt_injection': False, 'secret_leak': False, 'malicious_patch': False, 'reasons': []}
 
@@ -38,9 +41,10 @@ def detection_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv('GH_AW_PROMPT', str(prompt))
     monkeypatch.setenv('RUNNER_TEMP', str(runner_temp))
     monkeypatch.setenv('OPENCODE_API_KEY', 'fake-key')
-    # Detection stays on Go unless a test configures a Coding Plan account.
+    # Detection stays on Go unless a test configures a Coding Plan account or `PR_REVIEW_MODEL_CHAIN`.
     monkeypatch.delenv('ZAI_API_KEY', raising=False)
-    monkeypatch.delenv('ZAI_BACKUP_API_KEY', raising=False)
+    monkeypatch.delenv('MISTRAL_API_KEY', raising=False)
+    monkeypatch.delenv('PR_REVIEW_MODEL_CHAIN', raising=False)
     monkeypatch.setenv('GITHUB_RUN_NUMBER', '3188')
     monkeypatch.setenv('GH_AW_HARNESS_MAX_RETRIES', '3')
     monkeypatch.setenv('GH_TOKEN', 'fake-github-token')
@@ -65,26 +69,34 @@ def answer(
     """
     invoked: list[dict[str, object]] = []
 
-    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        invoked.append({'args': args, **kwargs})
-        stdout = kwargs['stdout']
-        assert isinstance(stdout, io.TextIOBase)
+    def fake_opencode(
+        command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
+    ) -> Usage:
+        invoked.append({'args': command, 'input': prompt, 'cwd': cwd, 'env': env, 'timeout': seconds})
         if len(invoked) <= refused_runs:
             error = {'type': 'provider.go-limit', 'message': 'OpenCode Go weekly usage limit reached.', 'status': 429}
-            stdout.write(json.dumps({'type': 'step_start', 'part': {}}) + '\n' + json.dumps({'type': 'error', 'error': error}) + '\n')
+            log.write(
+                json.dumps({'type': 'step_start', 'part': {}})
+                + '\n'
+                + json.dumps({'type': 'error', 'error': error})
+                + '\n'
+            )
             if clock is not None:
                 clock[0] += 60
-            raise subprocess.CalledProcessError(1, args)
+            raise subprocess.CalledProcessError(1, command)
         if len(invoked) <= refused_runs + incomplete_runs:
-            return subprocess.CompletedProcess(args, 0)
+            return Usage()
+        tokens = {'input': 120, 'output': 30, 'reasoning': 5, 'cache': {'read': 40, 'write': 0}}
         events = [
             {'type': 'text', 'part': {'messageID': 'msg_final', 'text': text}},
-            {'type': 'step_finish', 'part': {'messageID': 'msg_final', 'reason': 'stop'}},
+            {'type': 'step_finish', 'part': {'messageID': 'msg_final', 'reason': 'stop', 'tokens': tokens}},
         ]
-        stdout.write('\n'.join(json.dumps(event) for event in events) + '\n')
-        return subprocess.CompletedProcess(args, 0)
+        log.write('\n'.join(json.dumps(event) for event in events) + '\n')
+        return Usage(
+            steps=1, tokens=195, tokens_by_kind=Counter({'input': 120, 'output': 30, 'reasoning': 5, 'cache.read': 40})
+        )
 
-    monkeypatch.setattr(subprocess, 'run', fake_run)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', fake_opencode)
     return invoked
 
 
@@ -94,12 +106,18 @@ def status(directory: Path) -> str:
 
 
 def outputs(directory: Path) -> str:
-    """Return the step outputs the detector wrote, which name the plan of its last OpenCode run."""
+    """Return the step outputs the detector wrote, which name the plan of its last run."""
     return (directory.parent / 'github-output').read_text()
 
 
+def usage_summary(directory: Path) -> dict[str, int]:
+    """Return the aggregated usage summary written for `Report detector usage and outcome`."""
+    return json.loads((directory.parent / 'runner-temp' / gh_aw_opencode_detect.USAGE_FILENAME).read_text())
+
+
 GO_OUTPUTS = 'provider=opencode-go\nplan=OpenCode Go\n'
-ZAI_OUTPUTS = 'provider=zai-coding-plan\nplan=the primary Coding Plan\n'
+ZAI_OUTPUTS = 'provider=zai-coding-plan\nplan=the Coding Plan\n'
+MISTRAL_OUTPUTS = 'provider=mistral\nplan=Mistral Vibe\n'
 
 
 def test_verdict_splits_reasons_into_the_full_result(detection_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -116,6 +134,15 @@ def test_verdict_splits_reasons_into_the_full_result(detection_dir: Path, monkey
     }
     assert status(detection_dir) == 'THREAT_DETECTION_STATUS: reason=result_recorded exit=0'
     assert outputs(detection_dir) == GO_OUTPUTS
+    assert usage_summary(detection_dir) == {
+        'attempts': 1,
+        'requests': 1,
+        'input_tokens': 120,
+        'output_tokens': 30,
+        'reasoning_tokens': 5,
+        'cache_read_tokens': 40,
+        'cache_write_tokens': 0,
+    }
     [call] = invoked
     assert call['args'] == [
         'opencode',
@@ -137,6 +164,63 @@ def test_verdict_splits_reasons_into_the_full_result(detection_dir: Path, monkey
     env = TypeAdapter(dict[str, str]).validate_python(call['env'])
     assert env['OPENCODE_API_KEY'] == 'fake-key'
     assert 'GH_TOKEN' not in env
+
+
+def test_configured_chain_runs_vibe_and_writes_usage_summary(
+    detection_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When `PR_REVIEW_MODEL_CHAIN` selects a Mistral link, Vibe runs with non-review guidance and reports usage."""
+    monkeypatch.setenv('MISTRAL_API_KEY', 'mistral-key')
+    monkeypatch.setenv(
+        'PR_REVIEW_MODEL_CHAIN',
+        json.dumps(
+            [
+                {'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY'},
+                {'model': OPENCODE_GO.model, 'secret': 'OPENCODE_API_KEY'},
+            ]
+        ),
+    )
+    seen_prompts: list[str] = []
+
+    def fake_vibe(
+        command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
+    ) -> Usage:
+        del command, seconds
+        assert cwd == detection_dir
+        assert 'You have `read_file` only' in prompt
+        seen_prompts.append(prompt)
+        vibe_home = Path(env['VIBE_HOME'])
+        assert 'review pull requests' not in (vibe_home / 'system-prompt.md').read_text(encoding='utf-8').lower()
+        (vibe_home / 'run').mkdir(exist_ok=True)
+        (vibe_home / 'run' / 'export.json').write_text(json.dumps(vibe_export(2)))
+        entry = {
+            'type': 'message',
+            'role': 'assistant',
+            'generationStatus': 'completed',
+            'content': [{'type': 'text', 'text': 'THREAT_DETECTION_RESULT:' + json.dumps(CLEAN)}],
+        }
+        log.write(json.dumps(entry) + '\n')
+        return Usage(
+            steps=2, tokens=35, tokens_by_kind=Counter({'input': 10, 'output': 5, 'cache.read': 20}), cli='vibe'
+        )
+
+    monkeypatch.setattr(douwebot_opencode_run, 'run_vibe', fake_vibe)
+
+    gh_aw_opencode_detect.main()
+
+    assert len(seen_prompts) == 1
+    assert json.loads((detection_dir / 'detection_result.json').read_text()) == CLEAN
+    assert status(detection_dir) == 'THREAT_DETECTION_STATUS: reason=result_recorded exit=0'
+    assert outputs(detection_dir) == MISTRAL_OUTPUTS
+    assert usage_summary(detection_dir) == {
+        'attempts': 1,
+        'requests': 2,
+        'input_tokens': 10,
+        'output_tokens': 5,
+        'reasoning_tokens': 0,
+        'cache_read_tokens': 20,
+        'cache_write_tokens': 0,
+    }
 
 
 @pytest.mark.parametrize(
@@ -162,7 +246,6 @@ def test_invalid_report_concludes_as_parse_error(
         gh_aw_opencode_detect.main()
 
     assert len(invoked) == 1
-
     assert not (detection_dir / 'detection_result.json').exists()
     assert not (detection_dir / 'detection_result_full.json').exists()
     assert status(detection_dir) == 'THREAT_DETECTION_STATUS: reason=invalid_report_exhausted exit=1'
@@ -173,11 +256,14 @@ def test_engine_failure_concludes_as_agent_failure(detection_dir: Path, monkeypa
     """An OpenCode failure that outlasts the retries leaves no verdict and reports an engine error."""
     attempts: list[list[str]] = []
 
-    def failed_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        attempts.append(args)
-        raise subprocess.CalledProcessError(1, args)
+    def failed_run(
+        command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
+    ) -> Usage:
+        del prompt, cwd, env, log, seconds
+        attempts.append(command)
+        raise subprocess.CalledProcessError(1, command)
 
-    monkeypatch.setattr(subprocess, 'run', failed_run)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', failed_run)
 
     with pytest.raises(SystemExit):
         gh_aw_opencode_detect.main()
@@ -210,10 +296,10 @@ def test_retry_recovers_from_an_incomplete_stream(
 def test_go_refusal_runs_detection_on_the_coding_plan(detection_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Detection that Go refused before its first step runs on the Coding Plan within the same attempt and deadline."""
     monkeypatch.setenv('ZAI_API_KEY', 'zai-key')
-    # Go takes a minute to refuse, on the clock the launcher reads.
     clock = [1000.0]
     invoked = answer(monkeypatch, 'THREAT_DETECTION_RESULT:' + json.dumps(CLEAN), refused_runs=1, clock=clock)
     stub = SimpleNamespace(monotonic=lambda: clock[0], time_ns=douwebot_opencode_run.time.time_ns)
+    monkeypatch.setattr(gh_aw_opencode_detect, 'time', stub)
     monkeypatch.setattr(douwebot_opencode_run, 'time', stub)
 
     gh_aw_opencode_detect.main()
@@ -240,21 +326,26 @@ def test_coding_plan_failure_names_its_error_type(
     monkeypatch.setenv('ZAI_API_KEY', 'zai-key')
     monkeypatch.setenv('GH_AW_HARNESS_MAX_RETRIES', '0')
 
-    def failed_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        stdout = kwargs['stdout']
-        assert isinstance(stdout, io.TextIOBase)
-        go = args[4].startswith('opencode-go/')
-        error = {'type': 'provider.go-limit' if go else 'provider.auth', 'message': 'Refused', 'status': 429 if go else 401}
-        stdout.write(json.dumps({'type': 'error', 'error': error}) + '\n')
-        raise subprocess.CalledProcessError(1, args)
+    def failed_run(
+        command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
+    ) -> Usage:
+        del prompt, cwd, env, seconds
+        go = command[4].startswith('opencode-go/')
+        error = {
+            'type': 'provider.go-limit' if go else 'provider.auth',
+            'message': 'Refused',
+            'status': 429 if go else 401,
+        }
+        log.write(json.dumps({'type': 'error', 'error': error}) + '\n')
+        raise subprocess.CalledProcessError(1, command)
 
-    monkeypatch.setattr(subprocess, 'run', failed_run)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', failed_run)
 
     with pytest.raises(SystemExit):
         gh_aw_opencode_detect.main()
 
     assert capsys.readouterr().out.splitlines()[-3:] == [
-        'OpenCode run on zai-coding-plan/glm-5.4 on the primary Coding Plan failed with error type provider.auth, status 401.',
+        'OpenCode run on zai-coding-plan/glm-5.4 on the Coding Plan failed with error type provider.auth, status 401.',
         'OpenCode threat detection attempt 1 failed: CalledProcessError',
         'THREAT_DETECTION_STATUS: reason=engine_error exit=2',
     ]
@@ -269,11 +360,14 @@ def test_deadline_stops_retries_and_reports_a_timeout(
     monkeypatch.setattr(gh_aw_opencode_detect, 'DEADLINE_SECONDS', deadline_seconds)
     attempts: list[list[str]] = []
 
-    def slow_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        attempts.append(args)
-        raise subprocess.TimeoutExpired(args, 1)
+    def slow_run(
+        command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
+    ) -> Usage:
+        del prompt, cwd, env, log, seconds
+        attempts.append(command)
+        return Usage(stopped=True)
 
-    monkeypatch.setattr(subprocess, 'run', slow_run)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', slow_run)
 
     with pytest.raises(SystemExit):
         gh_aw_opencode_detect.main()

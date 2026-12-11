@@ -16,11 +16,12 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.github_copilot import GitHubCopilotModel
 from pydantic_ai.providers.github_copilot import GitHubCopilotCredentials, GitHubCopilotOAuthFlow, GitHubCopilotProvider
 from pydantic_ai_pax.config.credential_store import credentials_path, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.models import SignInCancelled
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins.menus import Dialogs
 
 ACCOUNT = 'github-copilot'
-CANCELLED = 'GitHub Copilot sign-in cancelled.'
+CANCELLED = SignInCancelled('GitHub Copilot sign-in cancelled.')
 _PREFERRED = (
     r'claude-opus-5\.5',
     r'gemini-4-argon',
@@ -51,7 +52,7 @@ async def login(*, console: Console, account: str = ACCOUNT, dialogs: Dialogs | 
         authorization = await flow.start()
         console.print(f'Open {authorization.verification_uri}', markup=False, highlight=False)
         console.print(f'Enter code: {authorization.user_code}', markup=False, highlight=False)
-        console.print('Approve only the code shown here. Ctrl-C cancels. You can open the link on another device.')
+        console.print('Approve only the code shown here. Ctrl+C cancels. You can open the link on another device.')
         credentials = await flow.wait_for_authorization()
     else:
         authorized: list[GitHubCopilotCredentials] = []

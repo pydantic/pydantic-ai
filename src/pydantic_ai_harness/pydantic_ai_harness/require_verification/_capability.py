@@ -26,9 +26,12 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
+from pydantic_ai_harness._typeguards import is_mapping, is_tool_return
 from pydantic_ai_harness.file_system._tool_kinds import EDIT_FILE_KIND, WRITE_FILE_KIND
 from pydantic_ai_harness.require_verification._events import CompletionUnverifiedEvent
+from pydantic_ai_harness.shell._jobs import EXIT_CODE_METADATA_KEY, metadata_exit_code
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpPart
 from pydantic_graph import End
 
 DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS = (
@@ -40,10 +43,17 @@ DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS = (
 """What `RequireVerification` tells the agent each time it sends the run back, unless `instructions` is set."""
 
 DEFAULT_VERIFICATION_COMMANDS: tuple[str, ...] = (
-    r'(?<!\S)(?:(?:uv|poetry|pipenv|hatch|pdm)\s+run(?:\s+-\S+)*\s+)?(?:(?<!\S)(?:\S*/)?python3?\s+-m\s+)?'
-    r'(?<!\S)(?:\S*/)?'
-    r'(?:pytest|py\.test|unittest|tox|nox|mypy|pyright|basedpyright|ty\s+check|ruff\s+check'
-    r'|(?:ruff\s+format|black|isort)(?=[^;&|\n]*\s--(?:check|diff)))\b',
+    # `ruff format`, `black` and `isort` count only with `--check` or `--diff` later in the step. `_verifies` matches
+    # only steps without `;`, `&`, `|` or a newline, so the first place one of them appears decides, and the atomic
+    # group commits to it, so the lookahead runs once per match attempt. Folded into one alternative with the other
+    # tools, the lookahead would re-read the rest of the step for each way `(?:\S*/)?` and `(?:\s+-\S+)*` can split
+    # it at a `/` or a flag, which takes quadratic time on a long step such as `black/black/.../black x`.
+    r'\A(?<!\S)(?:'
+    r'(?:(?:uv|poetry|pipenv|hatch|pdm)\s+run(?:\s+-\S+)*\s+)?(?:(?<!\S)(?:\S*/)?python3?\s+-m\s+)?(?<!\S)(?:\S*/)?'
+    r'(?:pytest|py\.test|unittest|tox|nox|mypy|pyright|basedpyright|ty\s+check|ruff\s+check)\b'
+    r'|(?>(?:(?:uv|poetry|pipenv|hatch|pdm)\s+run(?:\s+-\S+)*?\s+)??(?:(?<!\S)(?:\S*?/)??python3?\s+-m\s+)??'
+    r'(?<!\S)(?:\S*?/)??(?:ruff\s+format|black|isort)\b)'
+    r'(?=[^;&|\n]*\s--(?:check|diff)))',
     r'(?:npm|pnpm|yarn|bun)'
     r'(?:\s+(?>workspace\s+\S+|-\S+(?:\s+(?!(?:run|test|lint|typecheck|check|build|workspace)\b)[^-\s]\S*)?))*'
     r'\s+(?:run\s+)?(?:test|lint|typecheck|check|build)\b',
@@ -282,7 +292,12 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         ):
             return result
         # A model that answers a redirect without calling a tool has explained a blocker: asking again repeats it.
-        if self._attempts < self.max_attempts and (not self._attempts or self._calls > self._calls_at_redirect):
+        # A response to a `WrapUpAtLimits` request cannot take another turn or call tools.
+        if (
+            self._attempts < self.max_attempts
+            and (not self._attempts or self._calls > self._calls_at_redirect)
+            and not _wrapped_up(ctx.messages)
+        ):
             self._attempts += 1
             self._calls_at_redirect = self._calls
             ctx.tracer.start_span(
@@ -327,27 +342,41 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         return any(not _PROBE.search(step) and pattern.match(step) for step in steps for pattern in self._verification)
 
 
-def _passed(result: object) -> bool | None:
-    """Whether a shell tool's result reports a command that passed; `None` while it is still running.
+def _wrapped_up(messages: Sequence[ModelMessage]) -> bool:
+    """Whether the request answered by the latest model response carried a `WrapUpPart`."""
+    responses = [index for index, message in enumerate(messages) if isinstance(message, ModelResponse)]
+    start = responses[-2] + 1 if len(responses) >= 2 else 0
+    end = responses[-1] if responses else 0
+    return any(isinstance(part, WrapUpPart) for message in messages[start:end] for part in message.parts)
 
-    The `shell` tool's result ends with its handles and, once the command finished, its JSON status;
-    `start_command` only reports that it started. Any other result is read by its last line, in the formats
-    of `run_command` and ACP's `run_command`: a failure trailer, or a pass.
-    """
-    if not isinstance(result, str):
-        return None
+
+def _passed_from_text(result: str) -> bool | None:
+    """Whether plain shell output reports a command that passed; `None` while it is still running."""
     # The last four lines, each one whole: the command's own output comes before the `shell` tool's handles.
     lines = result.rstrip().rsplit('\n', 4)[-4:]
     if len(lines) == 4 and _SUPERVISOR.match(lines[0]):
         try:
-            status = json.loads(lines[3])
+            status: object = json.loads(lines[3])
         except ValueError:
             return None
-        match status:
-            case {'exit_code': int(exit_code)}:
-                return exit_code == 0
-            case _:
-                return None
+        exit_code = metadata_exit_code(status)
+        return exit_code == 0 if exit_code is not None else None
     if len(lines) >= 3 and _SUPERVISOR.match(lines[-3]) or result.startswith('Started background command:'):
         return None
     return not lines[-1].startswith(_FAILED)
+
+
+def _passed(result: object) -> bool | None:
+    """Whether a shell tool's result reports a command that passed; `None` while it is still running.
+
+    A `ToolReturn` carrying an `exit_code` key in its `metadata` (as the `shell` tool returns) is
+    decided from that value without parsing text. Otherwise a `ToolReturn` unwraps to its
+    `return_value` and falls back to `_passed_from_text`.
+    """
+    if is_tool_return(result):
+        metadata: object = result.metadata
+        if is_mapping(metadata) and EXIT_CODE_METADATA_KEY in metadata:
+            exit_code = metadata_exit_code(metadata)
+            return exit_code == 0 if exit_code is not None else None
+        result = result.return_value
+    return _passed_from_text(result) if isinstance(result, str) else None

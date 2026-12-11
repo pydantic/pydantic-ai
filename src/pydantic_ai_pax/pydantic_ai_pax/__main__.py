@@ -36,6 +36,9 @@ def quiet_telemetry_logs() -> Generator[None]:
 
 def main() -> None:
     """Load the project environment, then cover heavyweight imports with the splash."""
+    from pydantic_ai_pax.cli.config_env import launcher_env_vars
+
+    launcher_env = launcher_env_vars()
     dotenv_path = '.env'
     try:
         dotenv_path = find_dotenv(usecwd=True)
@@ -46,11 +49,12 @@ def main() -> None:
         print(f'Ignoring `.env` at {dotenv_path!r}: {exc}', file=sys.stderr)
 
     # Splash imports configuration, which must see the loaded environment.
+    from pydantic_ai_pax.paths import config_dir
     from pydantic_ai_pax.ui.rendering.splash import Splash
 
     os.environ['PYDANTIC_AI_NO_BANNER'] = '1'
-    enabled = len(sys.argv) == 1 and not os.getenv('CLAI_NO_SPLASH')
-    database = Path(os.getenv('XDG_CONFIG_HOME', str(Path.home() / '.config'))) / 'pydantic-clai2/config.db'
+    enabled = len(sys.argv) == 1 and not (os.getenv('PAX_NO_SPLASH') or os.getenv('CLAI_NO_SPLASH'))
+    database = config_dir() / 'config.db'
     if enabled and database.exists():
         try:
             connection = sqlite3.connect(f'{database.as_uri()}?mode=ro', uri=True)
@@ -73,7 +77,7 @@ def main() -> None:
                 # (Logfire's `InspectArgumentsFailedWarning` subclasses `Warning`). `-W` or `PYTHONWARNINGS`
                 # restores them.
                 warnings.simplefilter('ignore', Warning)
-            run(splash=splash)
+            run(splash=splash, launcher_env=launcher_env)
     finally:
         splash.stop()
 

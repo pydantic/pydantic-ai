@@ -30,6 +30,10 @@ class AgentContextInventory(BaseModel):
     """A map of where a repo's CE assets live, for an orchestrator to inspect."""
 
     roots: list[AssetRoot] = Field(default_factory=list[AssetRoot], description='One entry per scanned root directory.')
+    loaded_files: list[str] = Field(
+        default_factory=list,
+        description='Display paths of instruction files autoloaded at run start, in precedence order.',
+    )
 
 
 async def scan_assets(workspace: Workspace, workspace_dir: Path, asset_roots: Sequence[str]) -> AgentContextInventory:

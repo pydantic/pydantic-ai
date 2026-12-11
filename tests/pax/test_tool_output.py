@@ -31,7 +31,7 @@ from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
-from tests.pax.test_speculative_mode import streamed
+from tests.pax.function_models import streamed
 
 
 async def test_shell_header_includes_argument_once() -> None:
@@ -92,8 +92,8 @@ async def test_shell_sgr_colors_across_chunks_and_lines() -> None:
         ('list_files', {'path': '/tmp', 'glob': '*.cpp', 'limit': 10}, '● list_files /tmp *.cpp first 10'),
         ('list_files', {'recursive': False}, '● list_files . not recursive'),
         ('read_file', {'path': '/tmp/example.cpp'}, '● read_file /tmp/example.cpp'),
-        ('read_file', {'path': 'main.py', 'offset': 20, 'limit': 15}, '● read_file main.py lines 21-35'),
-        ('read_file', {'path': 'main.py', 'offset': 20}, '● read_file main.py from line 21'),
+        ('read_file', {'path': 'main.py', 'offset': 20, 'limit': 15}, '● read_file main.py lines 20-34'),
+        ('read_file', {'path': 'main.py', 'offset': 20}, '● read_file main.py from line 20'),
         ('read_file', {'path': 'main.py', 'limit': 5000}, '● read_file main.py lines 1-2000'),
     ],
 )

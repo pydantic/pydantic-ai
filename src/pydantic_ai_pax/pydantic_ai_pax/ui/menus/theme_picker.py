@@ -17,7 +17,7 @@ from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.rendering import markdown_style
+from pydantic_ai_pax.ui.rendering.rendering import markdown_style, prompt_line
 from pydantic_ai_pax.ui.rendering.tool_output import print_tool_header
 
 
@@ -27,7 +27,7 @@ def theme_preview(name: str, *, width: int) -> str:
     console = Console(file=output, width=width - 2, force_terminal=True, color_system='truecolor', highlight=False)
     with theme.use(lambda: name):
         console.print('Pax', style=theme.LOGO)
-        console.print('> Summarize this change')
+        console.print(prompt_line('Summarize this change'))
         console.print('Thinking Checking the files...', style=theme.color(theme.THINKING))
         print_tool_header(console, name='read_file', argument='src/app.py')
         parser = Parser()
@@ -36,8 +36,8 @@ def theme_preview(name: str, *, width: int) -> str:
             for event in parser.parse_line(line):
                 renderer.render(event)
         palette = theme.current()
-        # Over another palette, the default's colours still need the terminal's own light background.
-        canvas = palette.bg if palette else theme.light_background()
+        # Over another palette, the default's colours still need the terminal's own background.
+        canvas = palette.bg if palette else (theme.reported_background() or theme.light_background())
         console.print(
             Syntax('return "ready"', 'python', theme=theme.syntax_theme(), background_color=canvas or 'default')
         )
@@ -49,8 +49,10 @@ def theme_preview(name: str, *, width: int) -> str:
         console.print('test | context: 2.4k | ready', style=theme.color(theme.MUTED))
         if palette is not None:
             background = Style(color=palette.fg, bgcolor=palette.bg)
+        elif canvas is not None:
+            background = Style(color='#000000' if theme.light_background() else '#FFFFFF', bgcolor=canvas)
         else:
-            background = Style(color='#000000', bgcolor=canvas) if canvas else Style()
+            background = Style()
     sample = Text.from_ansi(output.getvalue().rstrip('\n'))
     preview = Console(file=StringIO(), width=width, force_terminal=True, color_system='truecolor')
     with preview.capture() as capture:

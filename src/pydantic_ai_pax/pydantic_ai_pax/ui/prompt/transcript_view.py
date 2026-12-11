@@ -74,6 +74,10 @@ class TranscriptView(Widget):
 
     def scroll(self, rows: int) -> None:
         """Move back (positive) or forward (negative) by `rows`; reaching the end follows again."""
+        with self.transcript.painting():
+            self._scroll(rows)
+
+    def _scroll(self, rows: int) -> None:
         self._memo = {}
         position: _Position | None = self._bottom()
         step = self._before if rows > 0 else self._after
@@ -95,6 +99,10 @@ class TranscriptView(Widget):
 
     def window(self, *, width: int, height: int) -> list[str]:
         """The rows to show, top-aligned when the transcript is shorter than `height`."""
+        with self.transcript.painting():
+            return self._window(width=width, height=height)
+
+    def _window(self, *, width: int, height: int) -> list[str]:
         if (width, height) != (self._width, self._height):
             self._width, self._height = width, height
         self._memo = {}
@@ -115,16 +123,23 @@ class TranscriptView(Widget):
         One more entry follows: whether the row after the last one, off screen, wraps on from it.
         The first entry says whether the top row wraps on from a row scrolled out above.
         """
+        with self.transcript.painting():
+            return self._joins()
+
+    def _joins(self) -> tuple[bool, ...]:
         if not self._shown:
             return (False,)
         after = self._after(self._shown[-1])
+        positions = (*self._shown, *((after,) if after is not None else ()))
+        # Once per item, not per row: the panel reads them every paint, and an unfinished line wraps again each time.
+        flags = {
+            item: self.transcript.continued(item, width=self._width) for item in dict.fromkeys(i for i, _ in positions)
+        }
         # A part can change its rows between a paint and a click (one that ends renders again),
         # so a shown row may no longer exist; it joins nothing until the next paint.
-        return tuple(
-            row < len(flags) and flags[row]
-            for item, row in (*self._shown, *((after,) if after is not None else ()))
-            for flags in (self.transcript.continued(item, width=self._width),)
-        ) + ((False,) if after is None else ())
+        return tuple(row < len(flags[item]) and flags[item][row] for item, row in positions) + (
+            (False,) if after is None else ()
+        )
 
     def draw(self, region: Region, focused: bool) -> None:
         """Paint into `region`; `PromptSurface` shows `SCROLLED_HINT` while scrolled away from the newest output."""

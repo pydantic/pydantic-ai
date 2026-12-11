@@ -7,30 +7,28 @@ within a run or across the runs that continue it.
 
 Prompt caching pays off only while the cacheable prefix (tools, then system
 instructions, then message history) stays byte-stable across a run's consecutive
-requests. When something moves that prefix -- reordered tools, a timestamp injected
-into instructions, a serialization-level block hop -- the provider re-charges tokens
-it could have served from cache. `WarnOnCacheBusts` makes that collapse visible.
+requests. When something moves that prefix, such as reordered tools or a timestamp
+injected into instructions, the provider re-charges tokens it could have served from
+cache. `WarnOnCacheBusts` makes that collapse visible.
 
-This is the **observe** signal: it reads the provider's own verdict rather than
-guessing from the structured request. On each response it reads
-`usage.cache_read_tokens` and tracks the cacheable prefix the conversation has
-established (`cache_read_tokens + cache_write_tokens`; it grows with the prefix and
-re-baselines after a collapse), keyed by the response's
+The monitor works from the cache usage the provider reports, not from inspecting the
+request. On each response it reads `usage.cache_read_tokens` and tracks the cacheable
+prefix the conversation has established (`cache_read_tokens + cache_write_tokens`; it
+grows with the prefix and re-baselines after a collapse), keyed by the response's
 `(provider_name, provider_url, model_name)`. Because message history is append-only,
 a stable prefix means each request for that model reads back at least what the
-previous one cached, so any real shortfall is the observable signature of a
-collapse -- including a partial one, where a change deep in the history moves only
-the tail of the prefix.
+previous one cached, so any real shortfall is the observable signature of a collapse,
+including a partial one, where a change deep in the history moves only the tail of
+the prefix.
 
 When a request falls short of the established prefix by more than `min_missed_ratio`
-of it (5%) and by at least `min_missed_tokens` (2,000), the thresholds Claude Code
-uses for a prompt-cache miss, the monitor classifies the collapse against the
-provider's cache retention window (see below) and emits a `CacheBustWarning` unless
-the window explains it. The mark then re-baselines to what the collapsing request
-established, so an intentional bust is judged once rather than against a stale
-high-water mark, and the monitor stays quiet about the collapse until a healthy
-read-back re-stabilizes the cache. A prefix that moves on every request, so the
-provider keeps writing a cache nothing reads back, therefore warns once, not on
+of it (5%) and by at least `min_missed_tokens` (2,000), the monitor classifies the
+collapse against the provider's cache retention window (see below) and emits a
+`CacheBustWarning` unless the window explains it. The mark then re-baselines to what
+the collapsing request established, so an intentional bust is judged once rather than
+against a stale high-water mark, and the monitor stays quiet about the collapse until
+a healthy read-back re-stabilizes the cache. A prefix that moves on every request, so
+the provider keeps writing a cache nothing reads back, therefore warns once, not on
 every request.
 
 Providers report cache reads and writes in `RequestUsage.cache_read_tokens` and
@@ -111,15 +109,14 @@ health attributes treat these responses the same way.
 ## Conversations
 
 Marks are kept per conversation (`RunContext.conversation_id`), not per run. A run
-that continues an earlier one via `message_history` -- including history that was
-serialized and loaded back, which carries the conversation id with it -- is judged
-against the prefix the earlier run established, so the first request of the next
-turn is checked against what the previous turn cached. That is where a moved prefix
-most often hides: history rewritten between turns, or a tool or instruction that
-differs from one turn to the next. A run that starts a new conversation (no history,
-or `conversation_id='new'`) starts from a clean mark. The warning says whether the
-mark it compared against came from this run or from an earlier run of the
-conversation.
+that continues an earlier one via `message_history` (including history that was
+serialized and loaded back, which carries the conversation id with it) is judged
+against the prefix the earlier run established, so the first request of the next turn
+is checked against what the previous turn cached. That is where a moved prefix most
+often hides: history rewritten between turns, or a tool or instruction that differs
+from one turn to the next. A run that starts a new conversation (no history, or
+`conversation_id='new'`) starts from a clean mark. The warning says whether the mark
+it compared against came from this run or from an earlier run of the conversation.
 
 A continuation that comes back after the retention window has elapsed is classified
 `ttl_expired` and doesn't warn. A conversation's marks are forgotten once it has
@@ -153,12 +150,17 @@ that does).
 
 - `min_missed_ratio` (default `0.05`): only warn when a request falls short of the
   established prefix by more than this fraction of it. The default only keeps
-  provider rounding out. It must be at least `0.0` and less than `1.0` -- a request
+  provider rounding out. It must be at least `0.0` and less than `1.0`, since a request
   can't miss more than the whole prefix.
 - `min_missed_tokens` (default `2000`): only warn when a request falls short of the
   established prefix by at least this many tokens, which keeps small partial misses
   on small prefixes out. Lower both to catch smaller regressions, such as in a test
   with a small prompt.
+- `warn` (default `True`): emit `CacheBustWarning` and `CacheNotEnabledWarning` via
+  `warnings.warn`. Set `False` in host applications (such as terminal UIs) that
+  consume `CacheBustDetectedEvent` and `CacheNotEnabledEvent` from the run's event
+  stream instead of printing Python warnings to stderr; `warn=False` only suppresses
+  `warnings.warn` and still emits both events.
 - `collapse_ratio`: deprecated, with a `HarnessDeprecationWarning`. It warned when a
   request read back less than this fraction of the established prefix, and is still
   honored as `min_missed_ratio=1 - collapse_ratio`; pass that instead.
@@ -170,10 +172,23 @@ that does).
   argument. To classify against a longer window, request it through the model's
   settings (such as `anthropic_cache='1h'`) or a `CachePoint(ttl='1h')`.
 
+## Events
+
+`WarnOnCacheBusts` emits structured events into the run's event stream (exported from
+`pydantic_ai_harness.warn_on_cache_busts`), even when `warn=False`:
+
+- `CacheBustDetectedEvent` (`warn_on_cache_busts.cache_bust_detected`): emitted on every
+  alerting collapse (`unexpected` or `unknown`) with `step`, `reason`,
+  `established_tokens`, `cache_read_tokens`, `missed_tokens`, `earlier_run`,
+  `idle_seconds`, `retention_seconds`, `provider_name`, and `model_name`.
+- `CacheNotEnabledEvent` (`warn_on_cache_busts.cache_not_enabled`): emitted once per
+  conversation and model when a long request reaches a model that needs prompt caching
+  configured and has none, with `step`, `input_tokens`, `provider_name`, and
+  `model_name`.
+
 ## Silencing and escalation
 
-There is no bespoke suppression API. Use the stdlib `warnings` machinery, exactly as
-you would manage any other `UserWarning`:
+Use the stdlib `warnings` filters, as for any other `UserWarning`:
 
 ```python
 import warnings
@@ -207,9 +222,6 @@ import logging
 logging.captureWarnings(True)  # warnings.warn(...) -> the 'py.warnings' logger -> Logfire
 ```
 
-The monitor's signal is the `CacheBustWarning`; routing it through `logging` is how
-it reaches Logfire.
-
 ## Composition
 
 - The monitor only implements `for_run` and `after_model_request`; it adds no tools,
@@ -240,3 +252,7 @@ it reaches Logfire.
 - **Marks are in-process memory.** They are held on the capability instance, so a
   conversation continued through a different instance, a different process, or a
   different worker starts from a clean mark; nothing is persisted or shared.
+
+## Telemetry
+
+`WarnOnCacheBusts` emits no spans of its own. It reads each response's cache usage, which core records on the model request span, and reports a collapse as a Python warning: `CacheBustWarning` for an unexpected or unknown reason, and `CacheNotEnabledWarning` when a request long enough to cache goes to a model whose prompt caching isn't configured. It adds no events or callbacks, and makes no model or network calls.

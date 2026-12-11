@@ -19,7 +19,7 @@ const stepFinish = (input, output, cacheRead, cost) => JSON.stringify({
 });
 
 // The step outputs the detector writes for the plan of its last OpenCode run.
-const servedPlan = { DETECTOR_PROVIDER: 'zai-coding-plan', DETECTOR_PLAN: 'the backup Coding Plan' };
+const servedPlan = { DETECTOR_PROVIDER: 'zai-coding-plan', DETECTOR_PLAN: 'the Coding Plan' };
 
 async function report(files, outcome = 'success', cancelled = false, plan = servedPlan) {
   const spans = [];
@@ -59,7 +59,7 @@ test('OpenCode step usage is summed without model-authored text', async () => {
     'gh-aw.detector.reason': 'result_recorded',
     'gh-aw.detector.verdict': 'clean',
     'gh-aw.detector.provider': 'zai-coding-plan',
-    'gh-aw.detector.plan': 'the backup Coding Plan',
+    'gh-aw.detector.plan': 'the Coding Plan',
     'gh-aw.detector.attempts': 1,
     'gh-aw.detector.requests': 2,
     'gh-aw.detector.usage_available': true,
@@ -162,4 +162,41 @@ test('cancellation wins over a prior success step outcome', async () => {
 
 test('malformed usage is visible as a reporting-step error', async () => {
   await assert.rejects(report({ [streamPath]: '{"type":"step_finish",\n' }), SyntaxError);
+});
+
+test('usage summary file reports Vibe requests and tokens when stream has no step_finish events', async () => {
+  const spans = await report({
+    [streamPath]: JSON.stringify({ type: 'message', role: 'assistant', content: [{ type: 'text', text: 'private' }] }) + '\n',
+    '/runner/gh-aw-opencode-detector-usage.json': JSON.stringify({
+      attempts: 2,
+      requests: 3,
+      input_tokens: 450,
+      output_tokens: 90,
+      reasoning_tokens: 0,
+      cache_read_tokens: 1200,
+      cache_write_tokens: 0,
+    }),
+    [directory + '/detection_result.json']: JSON.stringify(cleanVerdict),
+    [directory + '/detection.log']: 'THREAT_DETECTION_STATUS: reason=result_recorded exit=0\n',
+  }, 'success', false, { DETECTOR_PROVIDER: 'mistral', DETECTOR_PLAN: 'Mistral Vibe' });
+  assert.equal(spans.length, 1);
+  assert.deepEqual(spans[0].attributes, {
+    'gh-aw.telemetry.source': 'detector-evidence',
+    'gh-aw.detector.outcome': 'success',
+    'gh-aw.detector.reason': 'result_recorded',
+    'gh-aw.detector.verdict': 'clean',
+    'gh-aw.detector.provider': 'mistral',
+    'gh-aw.detector.plan': 'Mistral Vibe',
+    'gh-aw.detector.attempts': 2,
+    'gh-aw.detector.requests': 3,
+    'gh-aw.detector.usage_available': true,
+    'gh-aw.detector.usage.input_tokens': 450,
+    'gh-aw.detector.usage.output_tokens': 90,
+    'gh-aw.detector.usage.reasoning_tokens': 0,
+    'gh-aw.detector.usage.cache_read_tokens': 1200,
+    'gh-aw.detector.usage.cache_write_tokens': 0,
+    'gh-aw.detector.cost': 0,
+    'gh-aw.detector.log_available': true,
+  });
+  assert.equal(JSON.stringify(spans).includes('private'), false);
 });

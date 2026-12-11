@@ -9,11 +9,18 @@ from pydantic_ai_harness.permissions._capability import (
     PermissionRequest,
     Permissions,
     RememberedApproval,
+    approval_ask,
     ask_permissions,
     denial_message,
     permission_requests,
 )
-from pydantic_ai_harness.permissions._rules import PermissionRule, PermissionRuleSpec, PermissionVerdict
+from pydantic_ai_harness.permissions._rules import (
+    PermissionRule,
+    PermissionRuleSpec,
+    PermissionVerdict,
+    parse_permission_rule,
+    parse_permission_rules,
+)
 
 __all__ = (
     'DEFAULT_ASK_COMMANDS',
@@ -27,7 +34,10 @@ __all__ = (
     'PermissionVerdict',
     'Permissions',
     'RememberedApproval',
+    'approval_ask',
     'ask_permissions',
     'denial_message',
+    'parse_permission_rule',
+    'parse_permission_rules',
     'permission_requests',
 )

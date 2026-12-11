@@ -27,6 +27,27 @@ agent = Agent(
 
 ## How it works
 
+```mermaid
+flowchart TB
+    accTitle: Report Stale Files: name files that changed since the model saw them
+    accDescr: FileSystem tools emit read and write events, and ReportStaleFiles records each file's content hash. The user, another agent, or a build step changes or deletes a file in the workspace. Before the next model request, ReportStaleFiles reads the recorded files through the workspace. A file whose hash no longer matches, or that was deleted, is named in a StaleFilesPart sent to the model with the request.
+    fs["FileSystem tools<br/>read and write files"]
+    rec["ReportStaleFiles()<br/>records content hashes"]:::capability
+    other["user, another agent,<br/>or a build step"]:::external
+    ws[("workspace")]:::external
+    check["ReportStaleFiles()<br/>re-reads recorded files<br/>before each request"]:::capability
+    part["StaleFilesPart names<br/>changed and deleted files"]
+    model["model"]:::external
+    fs -->|"FileReadEvent,<br/>FileWrittenEvent"| rec
+    other -->|"changes or<br/>deletes a file"| ws
+    rec --> check
+    ws --> check
+    check -->|"changed or deleted"| part --> model
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 - It records the content hash of every file a [`FileSystem`](../file_system/) tool reads or writes, from the
   `FileReadEvent` and `FileWrittenEvent` it emits. A file tool of your own takes part by emitting the same events.
   The model's own writes and edits refresh the record, so they are not reported.
@@ -73,16 +94,16 @@ the bytes read; lower `max_tracked_files` if requests slow down.
 
 ## Scope
 
-- **Observations are in-process memory, per conversation.** They are held on the instance the agent was built
+- Records are kept in process memory, per conversation. They are held on the instance the agent was built
   with and keyed by the run's `conversation_id`, so a run continued from an earlier run's `message_history` is told
   about changes made between the runs. A conversation continued through another instance, process, or worker
   starts with no records, and a run in another workspace than the one a file was read in doesn't check that file.
   An instance keeps the 1,024 most recently used conversations.
-- **It sees only files reported through the events.** A file the model read with a shell command is not recorded.
-- **A check doesn't follow a path that now leads elsewhere.** A recorded file whose real path changed since it was
+- Only files reported through the events are recorded. A file the model read with a shell command is not.
+- A check doesn't follow a path that now leads elsewhere. A recorded file whose real path changed since it was
   read, such as one replaced by a symlink to a file the file tools would refuse, is forgotten rather than read,
   until the model reads it again.
-- **Durable execution is refused.** Under a durability capability such as `TemporalDurability`, the run fails at its
+- Durable execution is refused. Under a durability capability such as `TemporalDurability`, the run fails at its
   start: the records are process memory, which a replay or another worker does not have.
 
 ## Telemetry

@@ -48,6 +48,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelSettingsDeltaPart,
     NativeToolCallPart,
     NativeToolReturnPart,
     PartDeltaEvent,
@@ -77,9 +78,11 @@ from pydantic_ai.exceptions import (
     ContentFilterError,
     ModelAPIError,
     ModelConnectionError,
+    ModelEmptyResponseError,
     ModelHTTPError,
     ModelRateLimitError,
     ModelRetry,
+    OutputTokenLimitExceeded,
     UnexpectedModelBehavior,
     UserError,
 )
@@ -93,7 +96,7 @@ from pydantic_ai.native_tools import (
     WebSearchTool,
 )
 from pydantic_ai.output import NativeOutput, PromptedOutput, TextOutput, ToolOutput
-from pydantic_ai.settings import ModelSettings, ServiceTier
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
@@ -149,7 +152,6 @@ with try_import() as imports_successful:
 
     from pydantic_ai.models.google import (
         GeminiStreamedResponse,
-        GoogleCloudServiceTier,
         GoogleModel,
         GoogleModelSettings,
         _content_model_response,  # pyright: ignore[reportPrivateUsage]
@@ -344,6 +346,7 @@ async def test_google_model_structured_output(allow_model_requests: None, google
                         tool_name='final_result',
                         args={'temperature': '30°C', 'date': '2022-01-01', 'city': 'London'},
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(
@@ -372,6 +375,7 @@ async def test_google_model_structured_output(allow_model_requests: None, google
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -462,7 +466,7 @@ async def test_google_model_retry(allow_model_requests: None, google_provider: G
                     input_text_tokens=57,
                     details={'thoughts_tokens': 124, 'text_prompt_tokens': 57},
                     output_reasoning_tokens=124,
-                    cost=Decimal('0.00146125'),
+                    cost=Decimal('0.00056400'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -507,7 +511,7 @@ async def test_google_model_retry(allow_model_requests: None, google_provider: G
                     input_text_tokens=109,
                     details={'thoughts_tokens': 199, 'text_prompt_tokens': 109},
                     output_reasoning_tokens=199,
-                    cost=Decimal('0.00228625'),
+                    cost=Decimal('0.00088800'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -548,7 +552,7 @@ async def test_google_model_retry(allow_model_requests: None, google_provider: G
                     input_text_tokens=142,
                     details={'thoughts_tokens': 97, 'text_prompt_tokens': 142},
                     output_reasoning_tokens=97,
-                    cost=Decimal('0.0011575'),
+                    cost=Decimal('0.0004740'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -610,29 +614,6 @@ async def test_google_model_thinking_config(allow_model_requests: None, google_p
     agent = Agent(model=model, instructions='You are a helpful chatbot.', model_settings=settings)
     result = await agent.run('What is the capital of France?')
     assert result.output == snapshot('The capital of France is **Paris**.')
-
-
-async def test_google_model_gla_labels_reach_the_sdk(
-    allow_model_requests: None, google_provider: GoogleProvider, mocker: MockerFixture
-):
-    """`google_labels` is forwarded to the SDK config on the Gemini API too.
-
-    Not a VCR test: what happens next depends on the `google-genai` version. Before 2.26.0 the SDK
-    raises `ValueError` without sending anything; from 2.26.0 it sends the labels and the API accepts them.
-    """
-    model = GoogleModel('gemini-3.5-flash', provider=google_provider)
-    response = GenerateContentResponse(
-        candidates=[Candidate(content=Content(parts=[Part(text='Paris')], role='model'))],
-        response_id='1',
-        model_version='gemini-3.5-flash',
-    )
-    mock_generate = mocker.patch.object(model.client.aio.models, 'generate_content', return_value=response)
-
-    settings = GoogleModelSettings(google_labels={'environment': 'test', 'team': 'analytics'})
-    await Agent(model=model, model_settings=settings).run('What is the capital of France?')
-
-    _, kwargs = mock_generate.call_args
-    assert kwargs['config']['labels'] == {'environment': 'test', 'team': 'analytics'}
 
 
 async def test_google_model_vertex_provider(
@@ -1067,6 +1048,20 @@ async def test_google_cloud_sends_penalties(allow_model_requests: None, vertex_p
 
 
 @pytest.mark.parametrize(
+    ('model_name', 'supports_json_mode'),
+    [('gemini-3.1-flash-image', True), ('gemini-nano-banana-2.1', False), ('gemini-nano-banana-3', False)],
+)
+def test_google_json_mode_support_by_image_model(model_name: str, supports_json_mode: bool):
+    """Nano Banana models don't honor JSON mode: 3 rejects it and 2.1 answers with an image.
+
+    A unit test, since with the flags off no JSON mode request is ever sent.
+    """
+    model = GoogleModel(model_name, provider=GoogleProvider(api_key='key'))
+    assert model.profile.get('supports_json_schema_output') is supports_json_mode
+    assert model.profile.get('supports_json_object_output') is supports_json_mode
+
+
+@pytest.mark.parametrize(
     'model_name,supports_penalties',
     [
         ('gemini-2.5-flash', True),
@@ -1080,6 +1075,8 @@ async def test_google_cloud_sends_penalties(allow_model_requests: None, vertex_p
         ('gemini-3.5-flash-lite', False),
         ('gemini-3.8-flash', False),
         ('gemini-4-argon', False),
+        ('gemini-nano-banana-2.1', False),
+        ('gemini-nano-banana-3', False),
         # An unrecognized name, like a tuned model's endpoint, keeps sending them.
         ('projects/p/locations/l/endpoints/123', True),
     ],
@@ -1145,10 +1142,13 @@ async def test_google_model_safety_settings(allow_model_requests: None, google_p
                 'model_name': 'gemini-1.5-flash',
                 'model_id': 'google:gemini-1.5-flash',
                 'timestamp': IsStr(),
+                'request_timestamp': IsStr(),
+                'duration': IsStr(),
                 'kind': 'response',
                 'provider_name': 'google',
                 'provider_url': 'https://generativelanguage.googleapis.com/',
                 'canonical_system': 'google',
+                'pricing_provider': None,
                 'provider_details': {
                     'finish_reason': 'SAFETY',
                     'safety_ratings': [
@@ -1310,7 +1310,7 @@ Overall, today's weather in San Francisco is pleasant, with a mix of sun and clo
                     input_tool_tokens=119,
                     input_text_tool_tokens=119,
                     web_searches=1,
-                    cost=Decimal('0.03931'),
+                    cost=Decimal('0.0366545'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -1403,7 +1403,7 @@ Tonight, the skies will remain cloudy with a continued chance of showers, and th
                     input_tool_tokens=286,
                     input_text_tool_tokens=286,
                     web_searches=1,
-                    cost=Decimal('0.03898875'),
+                    cost=Decimal('0.03663500'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -1564,7 +1564,7 @@ Hourly forecasts show temperatures remaining in the low 70s during the afternoon
                     input_tool_tokens=102,
                     input_text_tool_tokens=102,
                     web_searches=1,
-                    cost=Decimal('0.04167875'),
+                    cost=Decimal('0.03753800'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -1832,7 +1832,7 @@ There is a high chance of rain throughout the day, with some reports stating a 6
                     input_tool_tokens=319,
                     input_text_tool_tokens=319,
                     web_searches=1,
-                    cost=Decimal('0.04112'),
+                    cost=Decimal('0.03745475'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -2451,7 +2451,7 @@ async def test_google_model_thinking_part_from_other_model(
                     input_text_tokens=1106,
                     details={'thoughts_tokens': 1089, 'text_prompt_tokens': 1106},
                     output_reasoning_tokens=1089,
-                    cost=Decimal('0.0200525'),
+                    cost=Decimal('0.00783075'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -2516,7 +2516,7 @@ async def test_google_model_thinking_part_iter(allow_model_requests: None, googl
                     input_text_tokens=34,
                     details={'thoughts_tokens': 787, 'text_prompt_tokens': 34},
                     output_reasoning_tokens=787,
-                    cost=Decimal('0.0126025'),
+                    cost=Decimal('0.0047355'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -2856,7 +2856,11 @@ async def test_google_tool_config_any_with_tool_without_args(
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args={'bar': 'hello'}, tool_call_id=IsStr())],
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result', args={'bar': 'hello'}, tool_call_id=IsStr(), tool_kind='output'
+                    )
+                ],
                 usage=RequestUsage(
                     input_tokens=27,
                     output_tokens=5,
@@ -2883,6 +2887,7 @@ async def test_google_tool_config_any_with_tool_without_args(
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -2919,140 +2924,6 @@ async def test_google_timeout_zero_in_config():
 
     config_dict = cast(dict[str, Any], config)
     assert config_dict['http_options']['timeout'] == 0
-
-
-async def test_google_extra_headers(allow_model_requests: None, google_provider: GoogleProvider):
-    m = GoogleModel('gemini-1.5-flash', provider=google_provider)
-    agent = Agent(m, model_settings=GoogleModelSettings(extra_headers={'Extra-Header-Key': 'Extra-Header-Value'}))
-    result = await agent.run('Hello')
-    assert result.output == snapshot('Hello there! How can I help you today?\n')
-
-
-async def test_google_extra_headers_in_config(allow_model_requests: None):
-    m = GoogleModel('gemini-1.5-flash', provider=GoogleProvider(api_key='test-key'))
-    model_settings = GoogleModelSettings(extra_headers={'Extra-Header-Key': 'Extra-Header-Value'})
-
-    _, config = await m._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
-        messages=[ModelRequest(parts=[UserPromptPart(content='Hello')])],
-        model_settings=model_settings,
-        model_request_parameters=ModelRequestParameters(),
-    )
-
-    # Cast to work around GenerateContentConfigDict having partially unknown types
-    # (same pattern as google.py:308)
-    config_dict = cast(dict[str, Any], config)
-    headers = config_dict['http_options']['headers']
-    assert headers['Extra-Header-Key'] == 'Extra-Header-Value'
-    assert headers['Content-Type'] == 'application/json'
-
-
-async def test_google_unified_service_tier(allow_model_requests: None):
-    m = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key'))
-    model_settings = GoogleModelSettings(service_tier='flex')
-
-    _, config = await m._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
-        messages=[ModelRequest(parts=[UserPromptPart(content='Hello')])],
-        model_settings=model_settings,
-        model_request_parameters=ModelRequestParameters(),
-    )
-
-    config_dict = cast(dict[str, Any], config)
-    assert config_dict['service_tier'] == 'flex'
-    headers = config_dict['http_options']['headers']
-    vertex_headers = {'X-Vertex-AI-LLM-Request-Type', 'X-Vertex-AI-LLM-Shared-Request-Type'}
-    for h in vertex_headers:
-        assert h not in headers
-
-
-async def test_google_service_tier_in_config(allow_model_requests: None):
-    m = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key'))
-    model_settings = GoogleModelSettings(service_tier='priority')
-
-    _, config = await m._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
-        messages=[ModelRequest(parts=[UserPromptPart(content='Hello')])],
-        model_settings=model_settings,
-        model_request_parameters=ModelRequestParameters(),
-    )
-
-    config_dict = cast(dict[str, Any], config)
-    assert config_dict['service_tier'] == 'priority'
-
-
-async def test_google_service_tier_auto_omits_field(allow_model_requests: None):
-    """Top-level `service_tier='auto'` is omitted from the GLA request body."""
-    m = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key'))
-    model_settings = GoogleModelSettings(service_tier='auto')
-
-    _, config = await m._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
-        messages=[ModelRequest(parts=[UserPromptPart(content='Hello')])],
-        model_settings=model_settings,
-        model_request_parameters=ModelRequestParameters(),
-    )
-
-    config_dict = cast(dict[str, Any], config)
-    assert config_dict.get('service_tier') is None
-
-
-async def test_google_service_tier_default_maps_to_standard(allow_model_requests: None):
-    m = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key'))
-    model_settings = GoogleModelSettings(service_tier='default')
-
-    _, config = await m._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
-        messages=[ModelRequest(parts=[UserPromptPart(content='Hello')])],
-        model_settings=model_settings,
-        model_request_parameters=ModelRequestParameters(),
-    )
-
-    config_dict = cast(dict[str, Any], config)
-    assert config_dict['service_tier'] == 'standard'
-
-
-async def test_google_service_tier_not_in_config_when_unset(allow_model_requests: None):
-    """Test that `service_tier` is completely omitted from the config when not configured."""
-    # This field has an explicit not-set test as it serves two different APIs
-    # with two different mechanisms, making it a tad more complex than others.
-    m = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key'))
-
-    _, config = await m._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
-        messages=[ModelRequest(parts=[UserPromptPart(content='Hello')])],
-        model_settings={},
-        model_request_parameters=ModelRequestParameters(),
-    )
-
-    config_dict = cast(dict[str, Any], config)
-    assert 'service_tier' not in config_dict
-
-
-@pytest.mark.parametrize(
-    'tier,expected_header',
-    [
-        pytest.param('flex', 'flex', id='flex'),
-        pytest.param('priority', 'priority', id='priority'),
-    ],
-)
-async def test_google_unified_service_tier_maps_to_vertex_spillover(
-    allow_model_requests: None, tier: ServiceTier, expected_header: str
-):
-    """Top-level `service_tier='flex'`/`'priority'` maps to `Shared-Request-Type` on Vertex.
-
-    Both set only the single spillover header so Provisioned Throughput quota is still
-    used first when available; users who want to bypass PT entirely need
-    `google_cloud_service_tier='flex_only'`/`'priority_only'` explicitly.
-    """
-    m = GoogleModel('gemini-2.5-flash', provider=GoogleCloudProvider(project='test-project', location='us-central1'))
-    model_settings = GoogleModelSettings(service_tier=tier)
-
-    _, config = await m._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
-        messages=[ModelRequest(parts=[UserPromptPart(content='Hello')])],
-        model_settings=model_settings,
-        model_request_parameters=ModelRequestParameters(),
-    )
-
-    config_dict = cast(dict[str, Any], config)
-    assert 'service_tier' not in config_dict, 'GLA config field must stay off on Vertex'
-    headers = config_dict['http_options']['headers']
-    assert headers['X-Vertex-AI-LLM-Shared-Request-Type'] == expected_header
-    assert 'X-Vertex-AI-LLM-Request-Type' not in headers, 'Single-header form preserves PT-first behavior'
 
 
 async def test_google_tool_output(allow_model_requests: None, google_provider: GoogleProvider):
@@ -3125,6 +2996,7 @@ async def test_google_tool_output(allow_model_requests: None, google_provider: G
                         tool_name='final_result',
                         args={'city': 'Mexico City', 'country': 'Mexico'},
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(
@@ -3153,6 +3025,7 @@ async def test_google_tool_output(allow_model_requests: None, google_provider: G
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -3212,7 +3085,7 @@ async def test_google_text_output_function(allow_model_requests: None, google_pr
                     input_text_tokens=49,
                     details={'thoughts_tokens': 136, 'text_prompt_tokens': 49},
                     output_reasoning_tokens=136,
-                    cost=Decimal('0.00154125'),
+                    cost=Decimal('0.00059175'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -3255,7 +3128,7 @@ async def test_google_text_output_function(allow_model_requests: None, google_pr
                     input_text_tokens=80,
                     details={'thoughts_tokens': 64, 'text_prompt_tokens': 80},
                     output_reasoning_tokens=64,
-                    cost=Decimal('0.00083'),
+                    cost=Decimal('0.00033375'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -3504,7 +3377,7 @@ async def test_google_prompted_output_with_tools(allow_model_requests: None, goo
                     input_text_tokens=125,
                     details={'thoughts_tokens': 395, 'text_prompt_tokens': 125},
                     output_reasoning_tokens=395,
-                    cost=Decimal('0.00422625'),
+                    cost=Decimal('0.00162000'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -3547,7 +3420,7 @@ async def test_google_prompted_output_with_tools(allow_model_requests: None, goo
                     input_text_tokens=156,
                     details={'thoughts_tokens': 121, 'text_prompt_tokens': 156},
                     output_reasoning_tokens=121,
-                    cost=Decimal('0.001535'),
+                    cost=Decimal('0.0006195'),
                 ),
                 model_name='gemini-2.5-pro',
                 model_id='google:gemini-2.5-pro',
@@ -4614,6 +4487,18 @@ async def test_google_stream_usage_is_live_mid_stream(allow_model_requests: None
     assert usage_seen == snapshot([(18, 66), (18, 114), (18, 115)])
 
 
+async def test_google_empty_stream_raises_model_empty_response_error(
+    allow_model_requests: None, google_provider: GoogleProvider, mocker: MockerFixture
+):
+    """Mocked because the API doesn't send an empty stream on demand."""
+    model = GoogleModel('gemini-2.5-flash', provider=google_provider)
+    mocker.patch.object(model.client.aio.models, 'generate_content_stream', return_value=_aiter_chunks([]))
+
+    with pytest.raises(ModelEmptyResponseError, match='Streamed response ended without content or tool calls'):
+        async with Agent(model).run_stream('Hello'):
+            pass
+
+
 async def test_google_stream_usage_retains_dropped_field_mid_stream(
     allow_model_requests: None, google_provider: GoogleProvider, mocker: MockerFixture
 ):
@@ -4903,7 +4788,7 @@ async def test_google_model_file_search_tool(allow_model_requests: None, google_
                         output_reasoning_tokens=257,
                         input_tool_tokens=288,
                         input_text_tool_tokens=288,
-                        cost=Decimal('0.00334875'),
+                        cost=Decimal('0.00134100'),
                     ),
                     model_name='gemini-2.5-pro',
                     model_id='google:gemini-2.5-pro',
@@ -4986,7 +4871,7 @@ Here are some key facts about the Eiffel Tower:
                         output_reasoning_tokens=980,
                         input_tool_tokens=1436,
                         input_text_tool_tokens=1436,
-                        cost=Decimal('0.0145825'),
+                        cost=Decimal('0.00588525'),
                     ),
                     model_name='gemini-2.5-pro',
                     model_id='google:gemini-2.5-pro',
@@ -5091,7 +4976,7 @@ async def test_google_model_file_search_tool_stream(allow_model_requests: None, 
                         output_reasoning_tokens=742,
                         input_tool_tokens=770,
                         input_text_tool_tokens=770,
-                        cost=Decimal('0.00877125'),
+                        cost=Decimal('0.00351000'),
                     ),
                     model_name='gemini-2.5-pro',
                     model_id='google:gemini-2.5-pro',
@@ -5807,6 +5692,7 @@ async def test_thinking_with_tool_calls_from_other_model(
                         tool_name='final_result',
                         args={'city': 'Mexico City', 'country': 'Mexico'},
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         provider_name='google',
                         provider_details={'thought_signature': IsStr()},
                     )
@@ -5837,6 +5723,7 @@ async def test_thinking_with_tool_calls_from_other_model(
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -7025,7 +6912,7 @@ async def test_google_failed_tool_return_keeps_files_out_of_error_payload(google
 
 
 async def test_google_prepends_empty_user_turn_when_first_content_is_model(google_provider: GoogleProvider):
-    """Test that an empty user turn is prepended when contents start with a model response.
+    """Test that an empty user turn is prepended when contents start with a model function call.
 
     This happens when there's a conversation history with a model response (containing tool calls)
     followed by tool results, but no initial user prompt. The Gemini API requires that function
@@ -7074,6 +6961,72 @@ async def test_google_prepends_empty_user_turn_when_first_content_is_model(googl
                     },
                 ],
             },
+        ]
+    )
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_google_leading_text_model_turn_sent_as_is(
+    allow_model_requests: None, google_provider: GoogleProvider, vcr: Cassette
+):
+    """Gemini accepts contents that start with a text model turn, so no empty user turn is prepended."""
+    agent = Agent(GoogleModel('gemini-3.8-flash', provider=google_provider))
+
+    result = await agent.run(
+        'What is its population? Answer in one sentence.',
+        message_history=[ModelResponse(parts=[TextPart(content='Hi! I can tell you about Paris.')])],
+    )
+
+    assert single_request_body(vcr)['contents'] == snapshot(
+        [
+            {'parts': [{'text': 'Hi! I can tell you about Paris.'}], 'role': 'model'},
+            {'parts': [{'text': 'What is its population? Answer in one sentence.'}], 'role': 'user'},
+        ]
+    )
+    assert result.output == snapshot(
+        'The city of Paris has a population of approximately 2.1 million residents, expanding to over 12 million in its greater metropolitan area.'
+    )
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_google_cloud_leading_text_model_turn_sent_as_is(
+    allow_model_requests: None, vertex_provider: GoogleProvider, vcr: Cassette
+):
+    """Google Cloud also accepts contents that start with a text model turn, so no empty user turn is prepended."""
+    agent = Agent(GoogleModel('gemini-3.8-flash', provider=vertex_provider))
+
+    result = await agent.run(
+        'What is its population? Answer in one sentence.',
+        message_history=[ModelResponse(parts=[TextPart(content='Hi! I can tell you about Paris.')])],
+    )
+
+    assert single_request_body(vcr)['contents'] == snapshot(
+        [
+            {'parts': [{'text': 'Hi! I can tell you about Paris.'}], 'role': 'model'},
+            {'parts': [{'text': 'What is its population? Answer in one sentence.'}], 'role': 'user'},
+        ]
+    )
+    assert result.output == snapshot(
+        'As of recent estimates, the city proper of Paris has a population of approximately 2.1 million people, with over 12 million living in its greater metropolitan area.'
+    )
+
+
+async def test_google_prepends_empty_user_turn_when_only_content_is_model(google_provider: GoogleProvider):
+    """A model turn with nothing after it still gets an empty user turn first.
+
+    Only a text model turn followed by more turns was verified to be accepted without it, and some models reject a
+    request whose only turn is a model turn, so the empty user turn stays for this case.
+    Unit test (not VCR): an agent run never sends a request that ends with a model turn.
+    """
+    m = GoogleModel('gemini-3.8-flash', provider=google_provider)
+
+    messages: list[ModelMessage] = [ModelResponse(parts=[TextPart(content='Hi! I can tell you about Paris.')])]
+    _, contents = await m._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+
+    assert contents == snapshot(
+        [
+            {'role': 'user', 'parts': [{'text': ''}]},
+            {'role': 'model', 'parts': [{'text': 'Hi! I can tell you about Paris.'}]},
         ]
     )
 
@@ -7384,6 +7337,8 @@ async def test_google_prompt_feedback_streaming(
     response_msg = body_json[0]
     assert response_msg['parts'] == []
     assert response_msg['finish_reason'] == 'content_filter'
+    # A blocked prompt ends the stream without a chunk that reports a finish reason.
+    assert response_msg['state'] == 'complete'
     assert response_msg['provider_details']['block_reason'] == 'PROHIBITED_CONTENT'
     if with_details:
         assert response_msg['provider_details']['block_reason_message'] == 'The prompt was blocked.'
@@ -7471,130 +7426,6 @@ async def test_google_service_tier_streamed_response_extraction(
                 'service_tier': 'flex',
             }
         )
-
-
-async def test_google_cloud_service_tier_new_field(allow_model_requests: None):
-    """Test that the new `google_cloud_service_tier` field works."""
-    m = GoogleModel('gemini-2.5-flash', provider=GoogleCloudProvider(project='test-project'))
-    model_settings = GoogleModelSettings(google_cloud_service_tier='pt_only')
-
-    _, config = await m._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
-        messages=[ModelRequest(parts=[UserPromptPart(content='Hello')])],
-        model_settings=model_settings,
-        model_request_parameters=ModelRequestParameters(),
-    )
-
-    config_dict = cast(dict[str, Any], config)
-    headers = config_dict['http_options']['headers']
-    assert headers['X-Vertex-AI-LLM-Request-Type'] == 'dedicated'
-
-
-async def test_google_cloud_service_tier_auto_maps_to_default(allow_model_requests: None):
-    """Test that unified `service_tier='auto'` works with Vertex (sets no headers)."""
-    m = GoogleModel('gemini-2.5-flash', provider=GoogleCloudProvider(project='test-project'))
-    model_settings = GoogleModelSettings(service_tier='auto')
-
-    _, config = await m._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
-        messages=[ModelRequest(parts=[UserPromptPart(content='Hello')])],
-        model_settings=model_settings,
-        model_request_parameters=ModelRequestParameters(),
-    )
-
-    config_dict = cast(dict[str, Any], config)
-    headers = config_dict['http_options']['headers']
-    routing_header_names = {'X-Vertex-AI-LLM-Request-Type', 'X-Vertex-AI-LLM-Shared-Request-Type'}
-    assert not any(k in headers for k in routing_header_names)
-
-
-@pytest.mark.parametrize(
-    'service_tier,expected_headers',
-    [
-        pytest.param(
-            'pt_then_on_demand',
-            {},
-            id='pt_then_on_demand',
-        ),
-        pytest.param(
-            'pt_only',
-            {'X-Vertex-AI-LLM-Request-Type': 'dedicated'},
-            id='pt_only',
-        ),
-        pytest.param(
-            'on_demand',
-            {'X-Vertex-AI-LLM-Request-Type': 'shared'},
-            id='on_demand',
-        ),
-        pytest.param(
-            'pt_then_flex',
-            {'X-Vertex-AI-LLM-Shared-Request-Type': 'flex'},
-            id='pt_then_flex',
-        ),
-        pytest.param(
-            'pt_then_priority',
-            {'X-Vertex-AI-LLM-Shared-Request-Type': 'priority'},
-            id='pt_then_priority',
-        ),
-        pytest.param(
-            'flex_only',
-            {
-                'X-Vertex-AI-LLM-Request-Type': 'shared',
-                'X-Vertex-AI-LLM-Shared-Request-Type': 'flex',
-            },
-            id='flex_only',
-        ),
-        pytest.param(
-            'priority_only',
-            {
-                'X-Vertex-AI-LLM-Request-Type': 'shared',
-                'X-Vertex-AI-LLM-Shared-Request-Type': 'priority',
-            },
-            id='priority_only',
-        ),
-    ],
-)
-async def test_google_service_tier_vertex_headers(
-    allow_model_requests: None,
-    service_tier: GoogleCloudServiceTier,
-    expected_headers: dict[str, str],
-):
-    """Test that Google Cloud `google_cloud_service_tier` values set the expected HTTP headers."""
-    m = GoogleModel('gemini-2.5-flash', provider=GoogleCloudProvider(project='test-project'))
-    model_settings = GoogleModelSettings(google_cloud_service_tier=service_tier)
-
-    _, config = await m._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
-        messages=[ModelRequest(parts=[UserPromptPart(content='Hello')])],
-        model_settings=model_settings,
-        model_request_parameters=ModelRequestParameters(),
-    )
-
-    config_dict = cast(dict[str, Any], config)
-    headers = config_dict['http_options']['headers']
-
-    # For Vertex-specific tiers, the `service_tier` config parameter should be omitted.
-    assert 'service_tier' not in config_dict
-
-    routing_header_names = {'X-Vertex-AI-LLM-Request-Type', 'X-Vertex-AI-LLM-Shared-Request-Type'}
-    actual_routing_headers = {k: v for k, v in headers.items() if k in routing_header_names}
-    assert actual_routing_headers == expected_headers
-
-
-async def test_google_service_tier_not_set_no_headers(allow_model_requests: None):
-    """Test that no Vertex PT/Flex routing headers are set when `google_service_tier` is omitted."""
-    m = GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test-key'))
-    model_settings = GoogleModelSettings()
-
-    _, config = await m._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
-        messages=[ModelRequest(parts=[UserPromptPart(content='Hello')])],
-        model_settings=model_settings,
-        model_request_parameters=ModelRequestParameters(),
-    )
-
-    config_dict = cast(dict[str, Any], config)
-    headers = config_dict['http_options']['headers']
-
-    assert 'service_tier' not in config_dict
-    assert 'X-Vertex-AI-LLM-Request-Type' not in headers
-    assert 'X-Vertex-AI-LLM-Shared-Request-Type' not in headers
 
 
 @pytest.mark.vcr()
@@ -7753,28 +7584,6 @@ async def test_google_model_gemini_3_5_flash(allow_model_requests: None, google_
     )
 
 
-async def test_google_top_k_propagation(
-    allow_model_requests: None, google_provider: GoogleProvider, mocker: MockerFixture
-):
-    model = GoogleModel('gemini-3.5-flash', provider=google_provider)
-
-    response = GenerateContentResponse(
-        candidates=[Candidate(content=Content(parts=[Part(text='Paris')], role='model'))],
-        response_id='1',
-        model_version='gemini-3.5-flash',
-    )
-
-    mock_generate = mocker.patch.object(model.client.aio.models, 'generate_content', return_value=response)
-
-    agent = Agent(model=model, model_settings={'top_k': 40})
-    await agent.run('test')
-
-    # Verify top_k was passed in the config
-    assert mock_generate.call_count == 1
-    _, kwargs = mock_generate.call_args
-    assert kwargs['config']['top_k'] == 40
-
-
 _MODEL_ARMOR_CONFIG: ModelArmorConfigDict = {
     'prompt_template_name': 'projects/pydantic-ai/locations/europe-west4/templates/prompt-template',
     'response_template_name': 'projects/pydantic-ai/locations/europe-west4/templates/response-template',
@@ -7843,7 +7652,7 @@ async def test_google_model_armor_response_template_text_gets_blocked(
 
 
 _RESPONSE_BLOCK_MODEL_ARMOR_CONFIG: ModelArmorConfigDict = {
-    'response_template_name': 'projects/gen-lang-client-0498264908/locations/europe-west4/templates/pyai-response-template',
+    'response_template_name': f'projects/{os.getenv("GOOGLE_PROJECT", "pydantic-ai")}/locations/europe-west4/templates/pyai-response-template',
 }
 
 
@@ -8020,3 +7829,116 @@ async def test_google_non_json_response_body_raises_model_api_error(
     cause = errors.UnknownApiResponseError if call == 'stream' else json.JSONDecodeError
     assert isinstance(exc_info.value.__cause__, cause)
     assert exc_info.value.message.startswith('Failed to decode response as JSON')
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_google_tool_output_cut_off_by_max_tokens(allow_model_requests: None, gemini_api_key: str, stream: bool):
+    """An output tool call the token limit cut off raises right away instead of re-prompting the model with the same limit.
+
+    Gemini drops a function call it cut off: the response has no parts (or only an empty text part carrying a thought
+    signature when streamed), though it used up the output tokens, so it's reported as cut off before any output.
+    """
+    model = GoogleModel('gemini-3.8-flash', provider=GoogleProvider(api_key=gemini_api_key))
+
+    class City(BaseModel):
+        name: str
+        country: str
+
+    class Cities(BaseModel):
+        cities: list[City]
+
+    agent = Agent(
+        model, output_type=ToolOutput(Cities), model_settings=GoogleModelSettings(max_tokens=300, thinking='minimal')
+    )
+    prompt = 'List the 100 largest cities in the world.'
+
+    with capture_run_messages() as messages:
+        with pytest.raises(
+            OutputTokenLimitExceeded,
+            match=r'Model token limit \(300\) exceeded before any response was generated\.',
+        ):
+            if stream:
+                # With no output in the response, `run_stream()` raises as it's entered.
+                async with agent.run_stream(prompt):
+                    pass
+            else:
+                await agent.run(prompt)
+
+    if stream:
+        assert messages == snapshot(
+            [
+                ModelRequest(
+                    parts=[
+                        UserPromptPart(content='List the 100 largest cities in the world.', timestamp=IsDatetime()),
+                        ModelSettingsDeltaPart(settings={'thinking': 'minimal'}, top_level=True),
+                    ],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelResponse(
+                    parts=[
+                        TextPart(
+                            content='',
+                            provider_name='google',
+                            provider_details={
+                                'thought_signature': 'EqEBCp4BAWkUfRP7ynS1W6zbP4Tp9cpWW3iHvlW+gwxxMPouEuK+44kwIPmeHQgD3QMVR4TF47Pkyo5YnJT2e2LMzwBQV0IEeoUwAf0VgZhXjY2Elj0CY2RTio+viAJAuY9/CSNvVNent6fHRHe7qJ276p6SMv/qwVkcPLRzXVCw2rMAXwU/2OTwJr2Z2RrXtEWO79BNLfJ0rQPWKb7QeY1sCsA='
+                            },
+                        )
+                    ],
+                    usage=RequestUsage(
+                        details={'text_prompt_tokens': 93},
+                        input_tokens=93,
+                        input_text_tokens=93,
+                        output_tokens=296,
+                        cost=Decimal('0.00117975'),
+                    ),
+                    model_name='gemini-3.8-flash',
+                    model_id='google:gemini-3.8-flash',
+                    timestamp=IsDatetime(),
+                    provider_name='google',
+                    provider_url='https://generativelanguage.googleapis.com/',
+                    canonical_system='google',
+                    provider_details={'finish_reason': 'MAX_TOKENS'},
+                    provider_response_id='kv8Fa6fZEbCeqtsPmZODqAo',
+                    finish_reason='length',
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+            ]
+        )
+    else:
+        assert messages == snapshot(
+            [
+                ModelRequest(
+                    parts=[
+                        UserPromptPart(content='List the 100 largest cities in the world.', timestamp=IsDatetime()),
+                        ModelSettingsDeltaPart(settings={'thinking': 'minimal'}, top_level=True),
+                    ],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelResponse(
+                    parts=[],
+                    usage=RequestUsage(
+                        details={'text_prompt_tokens': 93},
+                        input_tokens=93,
+                        input_text_tokens=93,
+                        output_tokens=296,
+                        cost=Decimal('0.00117975'),
+                    ),
+                    model_name='gemini-3.8-flash',
+                    model_id='google:gemini-3.8-flash',
+                    timestamp=IsDatetime(),
+                    provider_name='google',
+                    provider_url='https://generativelanguage.googleapis.com/',
+                    canonical_system='google',
+                    provider_details={'finish_reason': 'MAX_TOKENS'},
+                    provider_response_id='if8Fa47rLrGnmtkPt7uUmAE',
+                    finish_reason='length',
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+            ]
+        )

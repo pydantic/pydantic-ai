@@ -477,7 +477,7 @@ async def test_selected_name_clai_translates(tmp_path: Path) -> None:
         tmp_path,
         settings=resolve_settings({'model': 'fast'}),
         # Without the customization guide, which `TestModel` would load with a made-up id.
-        agent=StockAgent[None, str](None, deps_type=type(None), output_type=str, capabilities=[], name='clai2'),
+        agent=StockAgent[None, str](None, deps_type=type(None), output_type=str, capabilities=[], name='pax'),
         resolve=lambda name: 'test' if name == 'fast' else name,
     )
     assert recorder.calls == []

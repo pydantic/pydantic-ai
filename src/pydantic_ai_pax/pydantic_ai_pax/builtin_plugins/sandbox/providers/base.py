@@ -1,11 +1,11 @@
-"""What every `/sandbox` provider implements, and the GitHub credential it gives the sandbox's `git` and `gh`."""
+"""What every `/workspace` provider implements, and the GitHub credential it gives the sandbox's `git` and `gh`."""
 
 import base64
 import os
 import posixpath
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
@@ -50,11 +50,11 @@ def ref_provider(name: str) -> str:
 
 
 class SandboxProvider(Protocol):
-    """A sandbox service, on this machine or in the cloud, that `/sandbox` can make, reopen, and delete sandboxes on."""
+    """A sandbox service, here or in the cloud, that `/workspace` can make, reopen, and delete sandboxes on."""
 
     @property
     def name(self) -> str:
-        """The name `/sandbox` takes, such as `e2b` or `local smol`; its refs' `provider` is `ref_provider(name)`."""
+        """The name `/workspace` takes, such as `e2b` or `local smol`; its refs' `provider` is `ref_provider(name)`."""
         ...
 
     @property
@@ -72,21 +72,29 @@ class SandboxProvider(Protocol):
         """Whether the GitHub token is written into the sandbox, as it is where no proxy can sign requests."""
         ...
 
-    def missing(self) -> str | None:
+    @property
+    def desktop_at_create(self) -> bool:
+        """Whether only `create` can give a sandbox a desktop; otherwise `reopen(ref, desktop=True)` adds one."""
+        ...
+
+    def missing(self, *, desktop: bool = False) -> str | None:
         """What to do before a sandbox can be made, such as a key to add; `None` when nothing is missing."""
         ...
 
-    async def create(self, *, github: GitHubCredential | None) -> tuple[WorkspaceRef, SandboxBackend]:
+    async def create(
+        self, *, github: GitHubCredential | None, desktop: bool = False
+    ) -> tuple[WorkspaceRef, SandboxBackend]:
         """A new, running sandbox whose commands get `SANDBOX_ENV`, and its reference.
 
         With `github`, a provider whose proxy can sign requests gives the proxy the token for this sandbox only,
-        and the sandbox holds a stand-in the proxy replaces. Where it cannot (`token_in_sandbox`), `/sandbox`
+        and the sandbox holds a stand-in the proxy replaces. Where it cannot (`token_in_sandbox`), `/workspace`
         writes the token in afterwards with `give_github_login`. Before raising, `create` deletes whatever it
-        made, as no caller has its reference to delete it later.
+        made, as no caller has its reference to delete it later. `desktop=True` gives the sandbox a screen
+        for `ComputerUse`.
         """
         ...
 
-    def reopen(self, ref: WorkspaceRef) -> SandboxBackend:
+    def reopen(self, ref: WorkspaceRef, *, desktop: bool = False) -> SandboxBackend:
         """The sandbox `ref` names, attached on first use; its commands get `SANDBOX_ENV`."""
         ...
 
@@ -103,11 +111,23 @@ class SandboxProvider(Protocol):
         ...
 
 
+@runtime_checkable
+class SupportsDesktopUrl(Protocol):
+    """A provider whose own website shows a sandbox's desktop, which the status row's `watch live ↗` opens."""
+
+    desktop_link_seconds: int | None
+    """How long a link from `desktop_url` opens the desktop; `None` when it does not expire."""
+
+    async def desktop_url(self, backend: SandboxBackend) -> str | None:
+        """A new link to the desktop of the sandbox `backend` is attached to; `None` when there is none."""
+        ...
+
+
 def saved_key(name: str) -> str | None:
     """The key saved in `/keys` as `name`, else the environment variable `name`, without surrounding whitespace.
 
     A key with a space or control character inside is refused: the provider's SDK would send it in a header, and
-    the HTTP library refusing that header quotes the key in its error, which `/sandbox` then shows.
+    the HTTP library refusing that header quotes the key in its error, which `/workspace` then shows.
     """
     saved = load_keys().get(name)
     key = (saved.get_secret_value() if saved is not None else os.environ.get(name) or '').strip()

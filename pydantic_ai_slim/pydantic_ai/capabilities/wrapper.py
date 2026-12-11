@@ -13,6 +13,7 @@ from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import (
     AgentStreamEvent,
     Authority,
+    ModelMessage,
     ModelResponse,
     ToolCallPart,
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
@@ -45,11 +46,16 @@ from .abstract import (
     WrapRunHandler,
     WrapToolExecuteHandler,
     WrapToolValidateHandler,
+    _history_processed,  # pyright: ignore[reportPrivateUsage]
+    _history_processing,  # pyright: ignore[reportPrivateUsage]
+    _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
 )
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent, AgentModelSettings
+    from pydantic_ai.capabilities.compaction import CompactionRequest, CompactionResult
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
     from pydantic_ai.models import KnownModelName, Model, ModelRequestContext, ModelResolutionContext
     from pydantic_ai.output import OutputContext
     from pydantic_ai.run import AgentRunResult
@@ -90,6 +96,14 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     # Name-mangled deliberately: this upholds a base-class invariant on rebinds, so a
     # subclass attribute of the same name must not be able to override it.
+    def __readopt_wrapped_identity(self) -> None:
+        # An adopted `id` belongs to the instance it was adopted from. The new wrapped capability
+        # can be a container holding that instance, which keeps the `id` itself, so adopt afresh.
+        if self._adopted_wrapped_id:
+            self.id = None
+            self._adopted_wrapped_id = False
+        self.__adopt_wrapped_identity()
+
     def __adopt_wrapped_identity(self) -> None:
         # A wrapper is transparent by default: with no explicit `id` of its own, it adopts
         # the wrapped capability's `id` and `defer_loading`. This is what lets a wrapper sit
@@ -212,6 +226,36 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         )
 
     @property
+    def _has_process_history(self) -> bool:
+        return type(self).process_history is not WrapperCapability.process_history or self.wrapped._has_process_history
+
+    @property
+    def _has_after_model_request(self) -> bool:
+        return (
+            type(self).after_model_request is not WrapperCapability.after_model_request
+            or self.wrapped._has_after_model_request
+        )
+
+    @property
+    def _has_compact_history(self) -> bool:
+        return type(self).compact_history is not WrapperCapability.compact_history or self.wrapped._has_compact_history
+
+    def _handles_compact_history(self, ctx: RunContext[AgentDepsT]) -> bool:
+        if type(self).compact_history is not WrapperCapability.compact_history:
+            return True
+        return self.wrapped._handles_compact_history(ctx)
+
+    def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        overridden = type(self).handle_deferred_tool_calls is not WrapperCapability.handle_deferred_tool_calls
+        return overridden or self.wrapped._handles_deferred_tool_calls(ctx)
+
+    async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return await self.wrapped._hands_streamed_deferred_calls_to_handlers(ctx)
+
+    async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return await self.wrapped._refuses_output_while_pending(ctx)
+
+    @property
     def has_wrap_run_event_stream(self) -> bool:
         return (
             type(self).wrap_run_event_stream is not WrapperCapability.wrap_run_event_stream
@@ -251,7 +295,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         if new_wrapped is self.wrapped:
             return self
         new_self = replace_no_init(self, wrapped=new_wrapped)
-        new_self.__adopt_wrapped_identity()
+        new_self.__readopt_wrapped_identity()
         return new_self
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
@@ -259,7 +303,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         if new_wrapped is self.wrapped:
             return self
         new_self = replace_no_init(self, wrapped=new_wrapped)
-        new_self.__adopt_wrapped_identity()
+        new_self.__readopt_wrapped_identity()
         return new_self
 
     def _prepare_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
@@ -276,6 +320,12 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _validate_override_capabilities(self, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> None:
         self.wrapped._validate_override_capabilities(capabilities)
 
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        return self.wrapped.durable_unsupported_reason(spec)
+
+    def _durable_container_spec(self) -> DurabilityEngineSpec | None:
+        return self.wrapped._durable_container_spec()
+
     # --- Get methods ---
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
@@ -289,6 +339,17 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # capability it wraps, but a wrapper over a container has none to adopt and would
         # otherwise flatten every leaf's contribution into one unaddressable part.
         return self.wrapped._collect_instructions()
+
+    def _lowered_instruction_sources(self) -> list[_LoweredInstructionSource[AgentDepsT]]:
+        # A wrapper at operator authority passes its wrapped capability's instructions along, so any below it are the
+        # wrapped tree's. One that took `get_instructions` over decides what they say instead, but not what their
+        # toolsets say, which is still stated.
+        if self.defer_loading is True or self._effective_authority != 'operator':
+            return super()._lowered_instruction_sources()
+        sources = self.wrapped._lowered_instruction_sources()
+        if type(self).get_instructions is WrapperCapability.get_instructions:
+            return sources
+        return self._replace_lowered_instructions(sources)
 
     def get_model_settings(self) -> AgentModelSettings[AgentDepsT] | None:
         return self.wrapped.get_model_settings()
@@ -463,11 +524,27 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     # --- Model request lifecycle hooks ---
 
+    async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
+        return await self.wrapped.process_history(ctx, messages)
+
+    async def _before_model_request_step(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if type(self).process_history is WrapperCapability.process_history:
+            # The wrapped capabilities' steps run where `before_model_request` delegates to them, so a wrapper that
+            # overrides only `before_model_request` keeps their processing where its `super()` call is.
+            with _history_processing(done=False):
+                return await self.before_model_request(ctx, request_context)
+        # A wrapper that processes the history itself runs its own `process_history`, then `before_model_request`.
+        return await super()._before_model_request_step(ctx, request_context)
+
     async def before_model_request(
         self,
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
+        if type(self).process_history is WrapperCapability.process_history and not _history_processed.get():
+            return await self.wrapped._before_model_request_step(ctx, request_context)
         return await self.wrapped.before_model_request(ctx, request_context)
 
     async def prepare_model_request(
@@ -494,6 +571,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         handler: WrapModelRequestHandler,
     ) -> ModelResponse:
         return await self.wrapped.wrap_model_request(ctx, request_context=request_context, handler=handler)
+
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        return await self.wrapped.compact_history(ctx, request)
 
     async def on_model_request_error(
         self,
