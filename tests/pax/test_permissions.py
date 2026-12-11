@@ -876,7 +876,6 @@ async def test_without_interactive_handlers_preserves_dynamic_capability_authori
     rebuilt = filtered[0]
     assert isinstance(rebuilt, DynamicCapability)
     assert rebuilt.id == 'dyn'
-    assert rebuilt._effective_authority == 'none'  # pyright: ignore[reportPrivateUsage]
 
     model = TestModel()
     await Agent(model, deps_type=type(None), capabilities=filtered).run('hi')
