@@ -20,10 +20,11 @@ from pydantic_ai_harness.ask_user._types import (
     check_response,
 )
 
-_CONTINUE_WITHOUT = 'Continue without the answer, or ask differently if it is essential.'
-
-DECLINED = f'The user declined to answer. {_CONTINUE_WITHOUT}'
+DECLINED = 'The user declined to answer. Continue without the answer, or ask differently if it is essential.'
 """The tool result when the answerer reports a cancelled response."""
+
+_CONTINUE_WITHOUT = 'Continue without the answer, or ask differently if it is essential.'
+"""`DECLINED`'s guidance, which an agent's decline gets too."""
 
 TIMED_OUT = (
     'The user did not answer in time. Continue without the answer: make a reasonable choice and say which one you made.'
