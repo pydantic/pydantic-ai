@@ -2464,16 +2464,18 @@ class Session(Generic[DepsT, OutputT]):
             self._checkpoint_ids = frozenset(pending_ids)
 
     async def _settle_saved_checkpoint(self, event: DeferredToolResultsEvent) -> None:
-        """Delete the saved checkpoint once its inline answer settles every saved call.
+        """Delete the saved checkpoint once its inline answer settles any saved call.
 
         Core yields the `DeferredToolResultsEvent` (and this observer awaits the delete) before
         running the settled calls, so a strict delete here is the pre-execution barrier for
         approved calls and removes the row for denied ones that would never reach the handler.
-        A partial settle leaves the row for the still-pending calls.
+        A partial settle deletes too: the row still lists a call that is about to execute, and a
+        crash after it runs must not re-ask (and possibly re-run) it. The still-pending calls fall
+        back to interrupted history, as mixed batches already do.
         """
         if not self._pending_checkpoint:
             return
         settled = {*event.results.approvals, *event.results.calls}
-        if self._checkpoint_ids and self._checkpoint_ids <= settled:
+        if self._checkpoint_ids & settled:
             await self._delete_checkpoint_row()
             self._checkpoint_ids = frozenset()

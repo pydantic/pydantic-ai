@@ -17,7 +17,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenied, ToolFailed
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, ValidatedToolArgs
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
     ModelMessage,
@@ -31,7 +31,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import DeferredToolResults, ToolApproved, ToolDefinition
 from pydantic_ai_harness.ask_user import (
     AskUser,
     AskUserAnswer,
@@ -240,6 +240,28 @@ async def _crash_while_waiting_question(
         shell.send_input('/exit')
     await shell.close('exit')
     return conversation_id
+
+
+def _two_command_agent(ran: list[str]) -> Agent[None, str]:
+    """An agent emitting two approval-gated shell calls in one model response."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if returned:
+            return ModelResponse(parts=[TextPart(f'Tool said: {returned[0].content}')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('run_command', {'command': 'first doomed'}, tool_call_id='cmd-1'),
+                ToolCallPart('run_command', {'command': 'second doomed'}, tool_call_id='cmd-2'),
+            ]
+        )
+
+    def run_command(command: str) -> str:
+        ran.append(command)
+        return f'ran {command}'
+
+    tool = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
+    return Agent(streamed(respond), deps_type=type(None), tools=[tool])
 
 
 @pytest.mark.parametrize('approved', [True, False], ids=['approved', 'denied'])
@@ -673,7 +695,6 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
     deleter_store = deleter.session.pending_deferred_store
     assert deleter_store is not None
     assert await deleter_store.settle(settled_row_id) is True
-    deleter.session._pending_checkpoint = True  # pyright: ignore[reportPrivateUsage]
     real_delete = deleter_store.delete
     delete_attempts: list[str] = []
     lock_deletes = True
@@ -799,16 +820,20 @@ async def test_fork_delete_clear_commit_and_headless_handle_pending_safely(
     await deleter.sessions.delete(conversation_id_2)
     assert await store.get(conversation_id_2) is None
 
-    # `commit_messages` and `clear(explicit_id)` also drop any saved pending state.
-    await store.save(
-        deleter.session.summary.id,
-        run_id='r-commit',
-        requests=DeferredToolRequests(approvals=[ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='c1')]),
-        messages=[ModelRequest(parts=[UserPromptPart('hi')])],
+    # `commit_messages` and `clear(explicit_id)` also drop any saved pending state. The
+    # `commit_messages` case reaches the flagged state through public paths: crash while waiting,
+    # resume it (which flags the live row), then commit.
+    commit_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'commit_before', tmp_path / 'commit_after', _removing_agent(ran)
     )
-    deleter.session._pending_checkpoint = True  # pyright: ignore[reportPrivateUsage]
-    await deleter.session.commit_messages([ModelRequest(parts=[UserPromptPart('committed')])])
-    assert await store.get(deleter.session.summary.id) is None
+    committer, _ = _shell(workspace, tmp_path / 'commit_after', _removing_agent(ran))
+    committer_store = committer.session.pending_deferred_store
+    assert committer_store is not None
+    await committer.sessions.resume(commit_id)
+    assert await committer_store.get(commit_id) is not None
+    await committer.session.commit_messages([ModelRequest(parts=[UserPromptPart('committed')])])
+    assert await committer_store.get(commit_id) is None
+    await committer.close('exit')
 
     explicit_id = '11111111-1111-1111-1111-111111111111'
     await store.save(
@@ -1267,6 +1292,87 @@ async def test_cancelled_resume_before_deferred_event_removes_pending_checkpoint
     assert asked == []
     assert ran == []
     assert f'Tool said: ran {COMMAND}' not in output.getvalue()
+
+
+async def test_partial_settle_deletes_checkpoint_before_approved_call_runs(tmp_path: Path) -> None:
+    """A handler settling only one of two held calls still deletes the row before it executes.
+
+    A custom `HandleDeferredToolCalls` that answers one of two held approvals leaves the other
+    for the run's `DeferredToolRequests` output (reachable when `approval_handler` is supplied:
+    `unattended_only` drops `DenyUnansweredInSession`). Core yields the results event before
+    running the approved call and the observer awaits the delete, so the row is already gone
+    while that call executes; a crash then cannot re-ask (and possibly re-run) a call that ran.
+    The unanswered second call is left pending instead of executing blind.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    executed = anyio.Event()
+    release = anyio.Event()
+    seen: list[list[str]] = []
+    asked: list[PermissionRequest] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if returned:
+            return ModelResponse(parts=[TextPart(f'Tool said: {returned[0].content}')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('run_command', {'command': 'rm -rf first'}, tool_call_id='cmd-1'),
+                ToolCallPart('run_command', {'command': 'rm -rf second'}, tool_call_id='cmd-2'),
+            ]
+        )
+
+    async def run_command(command: str) -> str:
+        ran.append(command)
+        if command == 'rm -rf first':
+            executed.set()
+            await release.wait()
+        return f'ran {command}'
+
+    tool = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
+
+    async def answer_one(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        del ctx
+        seen.append([c.tool_call_id for c in requests.approvals])
+        first = requests.approvals[0]
+        return DeferredToolResults(approvals={first.tool_call_id: ToolApproved()})
+
+    async def approve_second(held: PermissionRequest) -> PermissionDecision:
+        asked.append(held)
+        return PermissionDecision(approved=False)
+
+    agent = Agent(
+        streamed(respond),
+        deps_type=type(None),
+        tools=[tool],
+        capabilities=[HandleDeferredToolCalls(answer_one)],
+    )
+    shell, _output = _shell(
+        workspace,
+        tmp_path / 'partial_after',
+        agent,
+        plugins=(approval_handler(approve_second),),
+    )
+    store = shell.session.pending_deferred_store
+    assert store is not None
+    conversation_id = shell.session.summary.id
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(shell.run)
+        shell.send_input('clean up')
+        shell.send_input('/exit')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await executed.wait()
+        # The approved call is executing now; the strict delete must already have removed the row
+        # the run saved when both calls were held.
+        assert await store.get(conversation_id) is None
+        release.set()
+    await shell.close('exit')
+    # The agent-bound partial handler saw both held calls and settled exactly one; the second
+    # reached the approver, which denied it, so only the first call ran.
+    assert len(seen) == 1 and len(seen[0]) == 2
+    assert [req.subject for req in asked] == ['rm -rf second']
+    assert ran == ['rm -rf first']
 
 
 async def test_locked_observer_delete_blocks_executing_approved_call(
