@@ -993,6 +993,8 @@ class TestEgressConstruction:
         assert 'egress_proxy' in proj_a
         assert 'secret' not in proj_a['egress_proxy']
         assert proj_a['egress_proxy'] != proj_b['egress_proxy']
+
+    def test_egress_proxy_repr_redacts_secrets_and_explicit_header_overrides_userinfo(self) -> None:
         assert repr(EgressProxy('http://proxy.internal:3128')) == (
             "EgressProxy(url='http://proxy.internal:3128', headers=None, verify=True)"
         )
