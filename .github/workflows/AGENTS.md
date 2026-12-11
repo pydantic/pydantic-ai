@@ -282,9 +282,16 @@ queue counts as judged only when its group commit is in `main`, read fresh: it r
 whose gate judged it. Otherwise the gate fails. A run for a group commit that `main` already holds and the queue no
 longer lists reports success on all three `Gate:` statuses with the description "Already in `main`; merge-group
 evaluation skipped.", because nothing waits on it and the pending statuses would otherwise stay; any other answer from
-the comparison fails the gate. No verdict trusts the name of a merge group's branch or of a pull request's branch. The
-other two `Gate:` statuses report success on the group commit, because their requirements are enforced before
-admission.
+the comparison fails the gate. No verdict trusts the name of a merge group's branch or of a pull request's branch.
+
+The other two `Gate:` statuses are judged live too, for each carried pull request that is still open, because a status
+from admission can be stale by the time the pull request enters the queue: a wake-up cancelled by a newer event never
+re-evaluates it. As at admission, the run reads each pull request's reviews, review comments and resolved threads, and
+re-reads them with the pull request after evaluating, retrying up to three times and failing every gate when they keep
+changing. It applies the admission rules to the pull request's current head: the size label checks and the clean
+douwebot approval below, and the finding dispositions. A lookup that fails fails the status. `Gate: review findings
+dispositioned` is not a required check, so its merge-group status only reports. A carried pull request that merged or
+closed adds nothing to these two statuses.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the
@@ -335,7 +342,10 @@ groups, whatever its conclusion, reports the merge group's statuses on that run'
 
 The `Gate: …` commit statuses carry the review verdict. The publisher job succeeds after publishing
 those statuses, including a failing verdict for an unmet requirement. The job fails on publisher errors.
-Publication is serialized per PR or merge group and marks the `Gate:` statuses pending before setup. API errors or
+Publication is serialized per PR or merge group and marks the `Gate:` statuses pending before setup. A status POST
+retries twice on a transient failure (an empty reply, a 5xx, a dropped connection or a timeout), and a final
+step that runs on failure or cancellation sets any gate this run left pending to `error`, so a failed run never
+leaves a gate pending. API errors or
 incomplete data fail closed. After the requirements are met, a new evaluation replaces the previous
 failure through GitHub's latest-per-context commit statuses. Rerun an existing current-head,
 default-branch `PR Review Gates` run to recover from an API failure or delayed observer; do not add
