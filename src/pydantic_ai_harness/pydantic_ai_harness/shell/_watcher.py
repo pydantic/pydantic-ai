@@ -296,11 +296,11 @@ class ShellJobWatcher:
                 self._wake_if_active(conversation_id)
 
     def _drain_when_idle(self, conversation_id: str | None) -> None:
-        """Settle jobs this run observed finished, then enqueue the rest as `'when_idle'` before a run ends.
+        """Settle jobs this run's tool results showed finished, then enqueue the rest as `'when_idle'` before a run ends.
 
-        Only jobs a tool call in this run reported as finished (`_observed`) are settled undelivered.
-        A completion the run never observed (a build that finished while the model worked elsewhere in
-        the turn) still drains as `'when_idle'`.
+        Only jobs whose own finished status a tool result in this run showed the model (`_observed`) are settled
+        undelivered. A completion the run never saw (a build that finished while the model worked elsewhere in the
+        turn, or one it only tailed the log of) still drains as `'when_idle'`.
         """
         cid = conversation_id or self._conversation_id()
         for job_id in self._observed.pop(cid, set()):
@@ -310,22 +310,20 @@ class ShellJobWatcher:
             return
         self._drain_pending(cid, receiver, priority='when_idle')
 
-    async def _note_shell_observed(
-        self, conversation_id: str | None, tool_name: str, call: ToolCallPart, result: object
-    ) -> None:
-        """Record jobs this run observed finished, so only those settle at run end.
+    def _note_shell_observed(self, conversation_id: str | None, call: ToolCallPart, result: object) -> None:
+        """Record jobs whose finished status this run's tool result itself showed, so only those settle at run end.
 
         Only `CommandCollectedEvent` settles a job, and only `check_command` and `stop_command` emit it, so a
-        job the model killed or read the published status of through `shell`/`read_file` in this run would
-        otherwise extend the turn with a notice for something the model already acted on. A tool call that
-        names a job (its output/status paths or its job directory) is only recorded once the job's published
-        status reports it finished; a still-running job the model merely checked keeps its watch and its
-        pending completion, and still drains as `'when_idle'` and wakes an idle host when it finishes.
+        job whose finished status a `shell` result or a `read_file` of its `status.json` already showed the
+        model in this run would otherwise extend the turn with a notice for something it already knows. A job
+        is recorded only when the result carries that job's own finished status line
+        (`{"pid": N, "exit_code": C}` with a non-null `C`): merely naming the job, or the watcher finding it
+        finished, does not count, because the model may never have seen the exit code (e.g. it tailed the output
+        log just after the job exited). A job the run never saw finished keeps its watch and its pending
+        completion, and still drains as `'when_idle'` and wakes an idle host when it finishes.
         """
         if conversation_id is None:
             return
-        # The call's arguments name the job the model acted on (a status-file path, a kill's status wait);
-        # the result's return text carries the job directory's paths when it reported its own finished job.
         content = (
             result.return_value
             if isinstance(result, ToolReturn)
@@ -333,26 +331,15 @@ class ShellJobWatcher:
             if isinstance(result, ToolReturnPart)
             else result
         )
-        finished_content = (
-            content
-            if isinstance(content, str) and '"exit_code":' in content and '"exit_code": null' not in content
-            else None
-        )
-        for job in self._named_jobs(conversation_id, call, finished_content):
-            running = True
-            try:
-                # Bound the read so a status read parked by a test gate cannot hang the run: on timeout
-                # `running` stays True and the job simply keeps its watch.
-                with anyio.move_on_after(2.0):
-                    running, _exit_code = await job.status()
-            except (WorkspaceError, OSError):
-                continue
-            if not running:
+        if not isinstance(content, str):
+            return
+        for job in self._named_jobs(conversation_id, call, content):
+            marker = f'"pid": {job.pid}, "exit_code": '
+            at = content.find(marker)
+            if at >= 0 and content[at + len(marker)] not in 'n}':
                 self._observed.setdefault(conversation_id, set()).add(job.job_id)
 
-    def _named_jobs(
-        self, conversation_id: str, call: ToolCallPart, finished_content: str | None
-    ) -> list[BackgroundShellJob]:
+    def _named_jobs(self, conversation_id: str, call: ToolCallPart, content: str) -> list[BackgroundShellJob]:
         """Jobs for `conversation_id` a tool call's arguments (or its finished result) name."""
         call_args = str(call.args_as_dict())
         candidates = {w.job.job_id: w.job for w in self._watched.values() if w.conversation_id == conversation_id}
@@ -361,8 +348,7 @@ class ShellJobWatcher:
             job
             for job in candidates.values()
             if any(
-                name in call_args or (finished_content is not None and name in finished_content)
-                for name in (job.output_path, job.status_path, f'/{job.job_id}/')
+                name in call_args or name in content for name in (job.output_path, job.status_path, f'/{job.job_id}/')
             )
         ]
 
@@ -536,8 +522,8 @@ class ShellJobReports(AbstractCapability[object]):
         args: ValidatedToolArgs,
         result: Any,
     ) -> Any:
-        """Settle jobs a tool call in this run already observed finished, before the end-of-run drain."""
-        await self.watcher._note_shell_observed(ctx.conversation_id, call.tool_name, call, result)  # pyright: ignore[reportPrivateUsage]
+        """Settle jobs a tool result in this run already showed finished, before the end-of-run drain."""
+        self.watcher._note_shell_observed(ctx.conversation_id, call, result)  # pyright: ignore[reportPrivateUsage]
         return result
 
     def get_instructions(self) -> Callable[[RunContext[object]], InstructionPart]:

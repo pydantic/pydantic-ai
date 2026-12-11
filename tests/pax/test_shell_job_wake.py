@@ -264,6 +264,75 @@ async def test_turn_ending_with_job_still_running_keeps_watch_until_finish(tmp_p
 
 
 @_requires_posix
+async def test_turn_ending_after_tailing_finished_job_log_still_delivers_completion(tmp_path: Path) -> None:
+    """Tailing the log just after a job exits does not settle it: the model never saw the exit code, so the pending completion still wakes the turn."""
+    gate = tmp_path / 'gate'
+    os.mkfifo(gate)
+    command = f'cat {shlex.quote(str(gate))}; printf "build-done\n"'
+    turn_step = 0
+    first_turn_done = anyio.Event()
+    woken_done = anyio.Event()
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal turn_step
+        turn_step += 1
+        if turn_step == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('shell', {'command': command, 'mode': 'background'}, tool_call_id='bg_tail')]
+            )
+        if turn_step == 2:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        'shell',
+                        {'command': f'tail -n 20 {shlex.quote(_extract_output_path(messages))}', 'mode': 'foreground'},
+                        tool_call_id='tail_after_exit',
+                    )
+                ]
+            )
+        if turn_step == 3:
+            first_turn_done.set()
+            return ModelResponse(parts=[TextPart('Build looks done.')])
+        woken_done.set()
+        return ModelResponse(parts=[TextPart('Build finished.')])
+
+    agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
+    shell = _make_shell(tmp_path, agent)
+    await shell.loader.load_all()
+
+    async def drive() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            shell.send_input('run build, tail it after it exits, end turn')
+            # The job finishes while the model is mid-turn; the tail shows the log but not the exit code.
+            await _open_gate(gate)
+            await _wait_until_waiting(shell.shell_jobs, shell.session.summary.id)
+            await first_turn_done.wait()
+            await _wait_until_idle(shell)
+            # Run end drained the pending completion as one notice (not settled), so the wake turn follows.
+            notices = _job_notices(shell.session.messages)
+            assert len(notices) == 1 and notices[0].exit_code == 0
+            await woken_done.wait()
+            await _wait_until_idle(shell)
+            shell.send_input('/exit')
+
+    reason = None
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drive)
+            reason = await shell.loop()
+    finally:
+        _release_fifo(gate)
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert turn_step == 4
+    notices = _job_notices(shell.session.messages)
+    assert len(notices) == 1
+    assert notices[0].tool_call_id == 'bg_tail'
+    assert notices[0].exit_code == 0
+
+
+@_requires_posix
 async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_path: Path) -> None:
     """When a background `shell` job finishes while Pax is idle, one automated turn notifies the model to read its log."""
     gate = tmp_path / 'gate'
@@ -1033,13 +1102,14 @@ async def test_woken_check_command_runs_all_after_tool_execute_hooks(tmp_path: P
 
 
 @_requires_posix
-async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notice(tmp_path: Path) -> None:
-    """Killing a `shell` job mid-turn settles it without a spurious notice; `kill -0` does not settle a running job."""
+async def test_persistent_shell_kill_in_same_turn_delivers_completion_once(tmp_path: Path) -> None:
+    """Killing a `shell` job mid-turn delivers its completion exactly once; `kill -0` does not settle a running job."""
     gate = tmp_path / 'gate'
     os.mkfifo(gate)
     command = f'cat {shlex.quote(str(gate))}; printf "never-reported\\n"'
     turn_step = 0
     turn_done = anyio.Event()
+    woken_done = anyio.Event()
     status_path = ''
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1065,8 +1135,11 @@ async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notic
             return ModelResponse(
                 parts=[ToolCallPart('shell', {'command': wait_stop, 'mode': 'foreground'}, tool_call_id='stop_it')]
             )
-        turn_done.set()
-        return ModelResponse(parts=[TextPart('Killed the job.')])
+        if turn_step == 4:
+            turn_done.set()
+            return ModelResponse(parts=[TextPart('Killed the job.')])
+        woken_done.set()
+        return ModelResponse(parts=[TextPart('Job killed.')])
 
     agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
     shell = _make_shell(tmp_path, agent)
@@ -1077,8 +1150,9 @@ async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notic
             shell.send_input('start and kill')
             await turn_done.wait()
             await _wait_until_idle(shell)
-            for _ in range(5):
-                await anyio.lowlevel.checkpoint()
+            # The kill wait-loop showed only its own call's status, so the target's completion drains as one notice.
+            await woken_done.wait()
+            await _wait_until_idle(shell)
             assert not shell.shell_jobs.watched_job_ids(shell.session.summary.id)
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
             shell.send_input('/exit')
@@ -1093,8 +1167,10 @@ async def test_persistent_shell_kill_in_same_turn_settles_without_spurious_notic
 
     assert reason == 'exit'
     await shell.close(reason)
-    assert turn_step == 4
-    assert _job_notices(shell.session.messages) == []
+    assert turn_step == 5
+    notices = _job_notices(shell.session.messages)
+    assert len(notices) == 1
+    assert notices[0].tool_call_id == 'bg_1'
 
 
 @_requires_posix
