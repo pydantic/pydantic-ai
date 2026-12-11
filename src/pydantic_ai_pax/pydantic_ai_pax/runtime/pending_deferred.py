@@ -79,8 +79,8 @@ def unanswered_deferred_results(requests: DeferredToolRequests) -> DeferredToolR
 class PendingDeferredStore:
     """Per-conversation pending deferred requests stored in `sessions.db`'s `pending_deferred` table.
 
-    Connections are short-lived and all SQL runs off the caller's event loop. A locked save or settle
-    degrades (logged and skipped) so checkpointing never breaks a turn; deletes raise, because a
+    Connections are short-lived and all SQL runs off the caller's event loop. A locked save, settle or
+    get degrades (logged and skipped) so checkpointing never breaks a turn; deletes raise, because a
     surviving row would re-ask an already-answered call after a crash.
     """
 
@@ -135,13 +135,21 @@ class PendingDeferredStore:
         return PendingDeferred(run_id=run_id, requests=requests, messages=messages, cancelled=state == 'cancelled')
 
     def _get(self, conversation_id: str) -> tuple[str, str, str, str] | None:
-        with self._connection(create=False) as conn:
-            if conn is None or not SessionsDb.has_table(conn, 'pending_deferred'):
-                return None
-            row = conn.execute(
-                'SELECT run_id, requests_json, messages_json, state FROM pending_deferred WHERE conversation_id = ?',
-                (conversation_id,),
-            ).fetchone()
+        # Like `_save`/`_settle`, a locked get only degrades: callers fall back to interrupted history
+        # rather than failing the turn (see `_clear_pending_deferred`).
+        try:
+            with self._connection(create=False) as conn:
+                if conn is None or not SessionsDb.has_table(conn, 'pending_deferred'):
+                    return None
+                row = conn.execute(
+                    'SELECT run_id, requests_json, messages_json, state FROM pending_deferred WHERE conversation_id = ?',
+                    (conversation_id,),
+                ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if not is_lock_error(exc):
+                raise
+            logging.getLogger(__name__).info('Skipped loading pending deferred requests: %s', exc)
+            return None
         if row is None:
             return None
         return str(row[0]), str(row[1]), str(row[2]), str(row[3])

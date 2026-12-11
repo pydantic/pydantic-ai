@@ -900,9 +900,9 @@ async def test_cancelled_turn_start_dismisses_pending_without_looping(tmp_path: 
 async def test_pending_deferred_store_and_notice_edges(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Store-level edges no shell path reaches: a locked SQLite handle (`delete` must fail loud, `save`/`settle`
-    degrade), a missing or table-less `sessions.db`, and a lone surrogate that only `_dump_json`'s escaped-ASCII
-    fallback survives all need a directly constructed `PendingDeferredStore`."""
+    """Store-level edges no shell path reaches: a locked SQLite handle (`delete` must fail loud, `save`/`get`/
+    `settle` degrade), a missing or table-less `sessions.db`, and a lone surrogate that only `_dump_json`'s
+    escaped-ASCII fallback survives all need a directly constructed `PendingDeferredStore`."""
     call_a = ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='a1')
     call_a2 = ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='a2')
     call_q = ToolCallPart(
@@ -970,16 +970,20 @@ async def test_pending_deferred_store_and_notice_edges(
     with monkeypatch.context() as mp:
         mp.setattr(sqlite3, 'connect', raise_lock)
         await store.save('x', run_id='r', requests=DeferredToolRequests(), messages=[])
-        # Deletes fail loud on locks (a surviving row could re-run an answered call); saves and settles degrade.
+        # Deletes fail loud on locks (a surviving row could re-run an answered call); saves, gets and settles degrade.
         with pytest.raises(sqlite3.OperationalError, match='database is locked'):
             await store.delete('x')
         with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.pending_deferred'):
+            assert await store.get('x') is None
             assert await store.settle('x') is False
+        assert 'Skipped loading pending deferred requests' in caplog.text
         assert 'Skipped settling cancelled pending deferred requests' in caplog.text
     with monkeypatch.context() as mp:
         mp.setattr(sqlite3, 'connect', raise_other)
         with pytest.raises(sqlite3.OperationalError, match='disk I/O'):
             await store.save('x', run_id='r', requests=DeferredToolRequests(), messages=[])
+        with pytest.raises(sqlite3.OperationalError, match='disk I/O'):
+            await store.get('x')
         with pytest.raises(sqlite3.OperationalError, match='disk I/O'):
             await store.delete('x')
         with pytest.raises(sqlite3.OperationalError, match='disk I/O'):
@@ -1418,10 +1422,10 @@ async def test_cancel_after_tool_executes_keeps_gate_deleted_checkpoint_gone(tmp
 async def test_concurrent_restored_calls_share_one_checkpoint_delete() -> None:
     """Two restored calls executing concurrently share one checkpoint delete.
 
-    Neither handler runs before the delete completes, and the delete coroutine is awaited once:
-    a slow delete cannot let a second call slip past while the first is still deleting. This drives
-    the gate directly because the shell path cannot hold a delete open across two concurrent
-    restored calls or observe the single shared delete.
+    Neither handler runs before the delete completes, and the delete runs once: concurrent callers
+    serialize on the gate's lock, so a slow delete cannot let a second call slip past while the first
+    is still deleting. This drives the gate directly because the shell path cannot hold a delete open
+    across two concurrent restored calls or observe the single shared delete.
     """
 
     order: list[str] = []
@@ -1469,27 +1473,31 @@ async def test_concurrent_restored_calls_share_one_checkpoint_delete() -> None:
 
 
 async def test_gate_delete_cancelled_while_waiting_cancels_delete_and_skips_handler() -> None:
-    """Cancelling a caller awaiting the shared checkpoint delete cancels the delete and never runs the handler.
+    """Cancelling the caller inside the checkpoint delete cancels the delete and never runs the handler.
 
-    Drives the gate directly because the shell path cancels whole turns, not one gated call mid-delete.
+    Drives the gate directly because the shell path cancels whole turns, not one gated call
+    mid-delete. A second caller still retries the delete afterwards, since the lock is released
+    only by its holder and `_deleted` stays unset.
     """
     order: list[str] = []
     delete_started = anyio.Event()
     delete_cancelled = anyio.Event()
+    allow_delete = anyio.Event()
 
     async def slow_delete() -> None:
         order.append('delete-start')
         delete_started.set()
         try:
-            await anyio.sleep_forever()
+            await allow_delete.wait()
         except BaseException:
             order.append('delete-cancelled')
             delete_cancelled.set()
             raise
+        order.append('delete-done')
 
-    async def handler(args: ValidatedToolArgs) -> str:  # pragma: no cover
-        order.append('handler')  # pragma: no cover
-        return 'ok'  # pragma: no cover
+    async def handler(args: ValidatedToolArgs) -> str:
+        order.append('handler')
+        return 'ok'
 
     gate = _PendingCheckpointGate[object](slow_delete, frozenset({'a'}))
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
@@ -1512,6 +1520,12 @@ async def test_gate_delete_cancelled_while_waiting_cancels_delete_and_skips_hand
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await delete_cancelled.wait()
     assert order == ['delete-start', 'delete-cancelled']
+
+    # The cancelled caller released the lock and left the gate armed, so a later call retries the
+    # delete instead of running its handler against a surviving row.
+    allow_delete.set()
+    assert await call_once() == 'ok'
+    assert order == ['delete-start', 'delete-cancelled', 'delete-start', 'delete-done', 'handler']
 
 
 async def test_gate_around_group_runs_wrapped_hooks_after_delete() -> None:

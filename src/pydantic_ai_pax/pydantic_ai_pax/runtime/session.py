@@ -1,6 +1,5 @@
 """Conversation state and run-scoped capability plugins."""
 
-import asyncio
 import logging
 import os
 import sqlite3
@@ -250,15 +249,15 @@ class _PendingCheckpointGate(AbstractCapability[DepsT]):
     propagates and no call runs. Keyed on the restored call IDs, so a fresh approval in the same run
     is never gated.
 
-    Concurrent restored calls share one delete: the first caller starts it, the rest await the same
-    task, so a second call can never run its handler while the delete is still in flight. One that
-    defers or fails validation leaves the gate armed for the retry; one that succeeds disarms it.
+    Concurrent restored calls serialize on a lock: the first deletes inside it, the rest wait, so a
+    second call can never run its handler while the delete is still in flight. One that defers or fails
+    validation leaves the gate armed for the retry; one that succeeds disarms it.
     """
 
     def __init__(self, delete_checkpoint: Callable[[], Awaitable[None]], call_ids: frozenset[str]) -> None:
         self._delete_checkpoint = delete_checkpoint
         self._call_ids = call_ids
-        self._deleting: asyncio.Task[None] | None = None
+        self._deleting_lock = Lock()
         self._deleted = False
 
     def get_ordering(self) -> CapabilityOrdering:
@@ -275,24 +274,15 @@ class _PendingCheckpointGate(AbstractCapability[DepsT]):
     ) -> Any:
         if not self._call_ids or self._deleted or call.tool_call_id not in self._call_ids:
             return await handler(args)
-        delete = self._delete_checkpoint
-        assert delete is not None
-        if self._deleting is None:
-            self._deleting = asyncio.ensure_future(delete())
-        deleting = self._deleting
-        try:
-            await deleting
-        except BaseException:
-            if self._deleting is deleting and not deleting.done():
-                deleting.cancel()
-            raise
-        # Delete committed: disarm regardless of handler outcome. A deferral/validation failure here
-        # means the call did not run, but the row is already gone (barrier awaited above, which also
-        # cleared `_pending_checkpoint`), so cancel/settle are no-ops and nothing resurrects the row.
-        # The retry path re-checkpoints on its own `DeferredToolRequestsEvent` if it pauses again.
-        self._deleted = True
-        self._delete_checkpoint = None
-        self._deleting = None
+        async with self._deleting_lock:
+            if not self._deleted:
+                await self._delete_checkpoint()
+                # Delete committed: disarm regardless of handler outcome. A deferral/validation failure
+                # here means the call did not run, but the row is already gone (barrier awaited above,
+                # which also cleared `_pending_checkpoint`), so cancel/settle are no-ops and nothing
+                # resurrects the row. The retry path re-checkpoints on its own
+                # `DeferredToolRequestsEvent` if it pauses again.
+                self._deleted = True
         return await handler(args)
 
 
