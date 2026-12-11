@@ -23,7 +23,14 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
-from pydantic_ai_harness.planning import InMemoryPlanStore, PlanCreatedEvent, PlanItem, Planning
+from pydantic_ai_harness.planning import (
+    InMemoryPlanStore,
+    PlanCreatedEvent,
+    PlanItem,
+    Planning,
+    SqlitePlanStore,
+    TaskStatus,
+)
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.terminal_status import TerminalStatusPlugin
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -816,3 +823,86 @@ async def test_conversation_switch_resets_failed_status_and_progress(
     assert reports(output)[-1] == IDLE
     assert progresses(output)[-1] == '0'
     await shell.loader.close('exit')
+
+
+async def test_second_turn_seeds_progress_and_title_from_existing_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('TERM', 'xterm-ghostty')
+    output = _Tty()
+    conversation = Transcript(title='Auth refactor')
+    plugin = load_plugin(
+        TerminalStatusPlugin,
+        PluginHost(name='terminal_status', console=Console(file=output), conversation=conversation, settings={}),
+    )
+    store = InMemoryPlanStore()
+    await store.set_items(
+        [
+            PlanItem(id='1', content='Step 1', status=TaskStatus.completed),
+            PlanItem(id='2', content='Step 2', status=TaskStatus.completed),
+            PlanItem(id='3', content='Step 3', status=TaskStatus.completed),
+            PlanItem(
+                id='4', content='Audit endpoints', active_form='Auditing endpoints', status=TaskStatus.in_progress
+            ),
+            PlanItem(id='5', content='Step 5', status=TaskStatus.pending),
+        ]
+    )
+    planning = Planning[None](store=store)
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[planning, *plugin.capabilities])
+
+    # End a prior turn (clearing in-memory `plan_items`), then run a second turn with no plan tool calls.
+    await plugin.dispatch(SessionStart(agent=agent))
+    await plugin.dispatch(TurnStart(text='turn 1'))
+    await plugin.dispatch(TurnEnd(text='turn 1', outcome='completed'))
+    before_progress = len(progresses(output))
+    before_titles = len(titles(output))
+
+    await plugin.dispatch(TurnStart(text='turn 2'))
+    await agent.run('turn 2', conversation_id=conversation.conversation_id)
+    await plugin.dispatch(TurnEnd(text='turn 2', outcome='completed'))
+
+    assert progresses(output)[before_progress:] == ['3', '1;60', '0']
+    assert titles(output)[before_titles:] == ['Auditing endpoints', 'Auth refactor']
+
+
+async def test_resumed_conversation_seeds_progress_and_title_from_saved_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('TERM', 'xterm-ghostty')
+    output = _Tty()
+    db_path = str(tmp_path / 'plan.db')
+    await SqlitePlanStore(db_path, session='conv-a').set_items(
+        [
+            PlanItem(id='1', content='Step 1', status=TaskStatus.completed),
+            PlanItem(id='2', content='Step 2', status=TaskStatus.completed),
+            PlanItem(id='3', content='Step 3', status=TaskStatus.completed),
+            PlanItem(id='4', content='Migrate tokens', active_form='Migrating tokens', status=TaskStatus.in_progress),
+            PlanItem(id='5', content='Step 5', status=TaskStatus.pending),
+        ]
+    )
+    conversation = Transcript(conversation_id='conv-b', title='Other')
+    plugin = load_plugin(
+        TerminalStatusPlugin,
+        PluginHost(name='terminal_status', console=Console(file=output), conversation=conversation, settings={}),
+    )
+    planning = Planning[None](store_resolver=lambda ctx: SqlitePlanStore(db_path, session=ctx.conversation_id or ''))
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[planning, *plugin.capabilities])
+    await plugin.dispatch(SessionStart(agent=agent))
+
+    # Switch to `conv-a` (as `/resume` does) and run a turn with no plan tool calls.
+    await plugin.dispatch(ConversationChanged(conversation_id='conv-a', title='Auth refactor'))
+    before_progress = len(progresses(output))
+    before_titles = len(titles(output))
+
+    await plugin.dispatch(TurnStart(text='continue'))
+    await agent.run('continue', conversation_id='conv-a')
+    # A delegated run for another conversation must not seed or overwrite `conv-a`'s plan state.
+    await SqlitePlanStore(db_path, session='conv-other').set_items(
+        [
+            PlanItem(id='x', content='Done', status=TaskStatus.completed),
+            PlanItem(id='y', content='Other task', active_form='Other running', status=TaskStatus.in_progress),
+        ]
+    )
+    await agent.run('subtask', conversation_id='conv-other')
+    await plugin.dispatch(TurnEnd(text='continue', outcome='completed'))
+
+    assert progresses(output)[before_progress:] == ['3', '1;60', '0']
+    assert titles(output)[before_titles:] == ['Migrating tokens', 'Auth refactor']

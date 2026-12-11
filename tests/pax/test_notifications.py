@@ -221,7 +221,10 @@ async def test_ssh_sends_osc9_notifications_on_tty(
     await plugin.dispatch(TurnEnd(text='secret prompt', outcome='failed', error=ValueError('secret error')))
     await plugin.dispatch(TurnEnd(text='secret prompt', outcome='cancelled'))
     assert sent == []
-    assert output.getvalue() == '\x1b]9;Task finished.\x07\x1b]9;Task failed. Check the terminal for details.\x07'
+    assert (
+        output.getvalue()
+        == '\x1b]9;Pax: Task finished.\x07\x1b]9;Pax: Task failed. Check the terminal for details.\x07'
+    )
     assert 'secret' not in output.getvalue()
 
 
@@ -237,7 +240,7 @@ async def test_ssh_question_notifies_with_osc9_and_tmux_passthrough(
     )
 
     async def answer(request: AskUserRequest) -> AskUserResponse:
-        assert output.getvalue() == '\x1bPtmux;\x1b\x1b]9;Your input is needed.\x07\x1b\\'
+        assert output.getvalue() == '\x1bPtmux;\x1b\x1b]9;Pax: Your input is needed.\x07\x1b\\'
         return AskUserResponse(cancelled=True)
 
     class QuestionModel(TestModel):
@@ -255,7 +258,7 @@ async def test_ssh_question_notifies_with_osc9_and_tmux_passthrough(
     )
     await agent.run('private prompt')
     assert sent == []
-    assert output.getvalue() == '\x1bPtmux;\x1b\x1b]9;Your input is needed.\x07\x1b\\'
+    assert output.getvalue() == '\x1bPtmux;\x1b\x1b]9;Pax: Your input is needed.\x07\x1b\\'
 
 
 @pytest.mark.parametrize(
@@ -280,7 +283,7 @@ async def test_local_falls_back_to_osc9_only_when_native_unavailable(
         PluginHost(name='notifications', console=Console(file=output), settings={}),
     )
     await plugin.dispatch(TurnEnd(text='prompt', outcome='completed'))
-    expected = '\x1b]9;Task finished.\x07' if expect_osc9 else ''
+    expected = '\x1b]9;Pax: Task finished.\x07' if expect_osc9 else ''
     assert output.getvalue() == expected
 
 

@@ -10,7 +10,6 @@ from rich.console import Console
 
 _CONTROL = re.compile(r'[\x00-\x1f\x7f-\x9f]')
 _DIGITS = re.compile(r'\d+')
-_LEADING_DIGIT = re.compile(r'[0-9]')
 _TERM_FEATURE = re.compile(r'[A-Z][a-z0-9]*')
 # Kitty is left to explicit `progress='on'`: older versions show notifications or ignore it, and it exports no version.
 _PROGRESS_TERMINALS = frozenset({'ghostty', 'wezterm', 'vscode', 'mintty', 'warpterminal'})
@@ -161,12 +160,10 @@ def tmux_passthrough(sequence: str) -> str:
 
 
 def osc_notification(text: str, *, env: Mapping[str, str] | None = None) -> str:
-    """Format an OSC 9 terminal notification, wrapped in tmux passthrough inside tmux."""
+    """Format an OSC 9 terminal notification prefixed with `Pax: `, wrapped in tmux passthrough inside tmux."""
     body = sanitize_osc_text(text, limit=200)
-    # ConEmu OSC 9 subcommands start with a digit (`4;...`, `7;...`, etc.); prefix any numeric-leading body.
-    if _LEADING_DIGIT.match(body):
-        body = f'Pax: {body}'
-    sequence = f'\x1b]9;{body}\x07'
+    # Always prefixing `Pax: ` identifies Pax in multi-tab terminals and keeps ConEmu numeric subcommands inert.
+    sequence = f'\x1b]9;Pax: {body}\x07'
     environ = os.environ if env is None else env
     return tmux_passthrough(sequence) if environ.get('TMUX') else sequence
 

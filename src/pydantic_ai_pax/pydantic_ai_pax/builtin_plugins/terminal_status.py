@@ -261,6 +261,14 @@ class _PlanProgress(AbstractCapability[None]):
 
     status: _Status
 
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        if ctx.conversation_id is not None and ctx.conversation_id != self.status.conversation_id:
+            return
+        owner = next((cap for cap in ctx.capabilities.values() if isinstance(cap, Planning)), None)
+        if owner is not None and (items := tuple(await owner.resolve_store(ctx).get_items())):
+            self.status.plan_items = items
+            self.status.report(include_status=False)
+
     @on_event(PlanCreatedEvent, PlanUpdatedEvent, PlanDeletedEvent)
     async def _plan_changed(
         self, ctx: RunContext[None], event: PlanCreatedEvent | PlanUpdatedEvent | PlanDeletedEvent
