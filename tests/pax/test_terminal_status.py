@@ -21,6 +21,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
 from pydantic_ai_harness.planning import (
@@ -28,11 +29,12 @@ from pydantic_ai_harness.planning import (
     PlanCreatedEvent,
     PlanItem,
     Planning,
+    PlanUpdatedEvent,
     SqlitePlanStore,
     TaskStatus,
 )
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
-from pydantic_ai_pax.builtin_plugins.terminal_status import TerminalStatusPlugin
+from pydantic_ai_pax.builtin_plugins.terminal_status import TerminalStatusPlugin, _PlanProgress  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
@@ -448,6 +450,32 @@ async def test_progress_follows_plan_steps_and_titles(monkeypatch: pytest.Monkey
     assert titles(output) == ['Auth refactor', 'Writing tests', 'Implement fix', 'Auth refactor']
     # Plan updates do not emit redundant OSC 7501 reports.
     assert reports(output) == [IDLE, WORKING, DONE]
+
+
+async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan() -> None:
+    """A plan event's `capability_id` is whatever its emitter set, so progress reads the run's `Planning` by type.
+
+    The listener is called directly: one agent can't register a second `Planning`, whose tools would clash.
+    """
+    plugin = load_plugin(
+        TerminalStatusPlugin,
+        PluginHost(name='terminal_status', console=Console(file=_Tty()), conversation=Transcript(), settings={}),
+    )
+    progress = next(cap for cap in plugin.capabilities if isinstance(cap, _PlanProgress))
+    own, decoy = InMemoryPlanStore(), InMemoryPlanStore()
+    await own.set_items([PlanItem(id='a', content='Real step', status=TaskStatus.in_progress)])
+    forged = PlanItem(id='b', content='Forged step', status=TaskStatus.in_progress)
+    await decoy.set_items([forged])
+    ctx = RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        capabilities={'planning': Planning[None](store=own), 'decoy': Planning[None](store=decoy, id='decoy')},
+    )
+
+    await progress._plan_changed(ctx, PlanUpdatedEvent(item=forged, capability_id='decoy'))  # pyright: ignore[reportPrivateUsage]
+
+    assert [item.content for item in progress.status.plan_items] == ['Real step']
 
 
 @pytest.mark.parametrize(
