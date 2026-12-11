@@ -5,7 +5,7 @@ from __future__ import annotations
 import ntpath
 import posixpath
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -439,7 +439,17 @@ def _innermost_root(roots: Sequence[str | Path | None]) -> str | Path | None:
     ):
         # A POSIX and a Windows workspace disagree on whether two of these are one directory.
         raise UserError(_ROOTS_NOT_COMPARABLE.format(roots=', '.join(map(repr, roots))))
-    distinct = {_spelling(root): root for root in reversed(roots) if _spelling(root) != '/'}
+    innermost = _innermost_as(roots, _spelling)
+    for spell in (_posix_spelling, _nt_spelling):
+        # A POSIX and a Windows workspace can also disagree on which root is innermost, as on `..\\../..`.
+        if spell(_innermost_as(roots, spell)) != spell(innermost):
+            raise UserError(_ROOTS_NOT_COMPARABLE.format(roots=', '.join(map(repr, roots))))
+    return innermost
+
+
+def _innermost_as(roots: Sequence[str | Path | None], spell: Callable[[str | Path | None], str]) -> str | Path | None:
+    """The root of `roots` that is innermost when each is spelled with `spell`; see `_innermost_root`."""
+    distinct = {spell(root): root for root in reversed(roots) if spell(root) != '/'}
     if not distinct:
         return roots[-1]
     if len(distinct) == 1:

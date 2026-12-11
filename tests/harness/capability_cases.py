@@ -32,6 +32,7 @@ import ast
 import asyncio
 import importlib.util
 import io
+import re
 import tempfile
 import threading
 import warnings
@@ -58,6 +59,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import (
     AdaptiveReasoning,
     Advisor,
@@ -189,7 +191,7 @@ from .computer_use.display_fakes import ScreenProvider
 if TYPE_CHECKING:
     from pydantic_ai_harness.convert_files import ConvertFiles
     from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandbox
-
+from ._tool_calls import call_tool
 
 HARNESS_CAPABILITY_PACKAGES = ('pydantic_ai_harness',)
 """The package whose capability classes `CASES` covers."""
@@ -409,23 +411,32 @@ def _offered_tools(capability: AbstractCapability[None]) -> list[str]:
     return offered
 
 
+_REFUSED_PATH = re.compile(r"^Path '.*' (is protected|is denied by pattern|does not match any allowed pattern)")
+"""What a file tool answers for a path its patterns refuse, as against one it was allowed to try."""
+
+
 def _file_system_allows(file_system: FileSystem[None]) -> frozenset[object]:
     """The tools, path accesses, and limits `file_system` allows, out of fixed probes.
 
-    Path accesses are probed with the check every file tool runs before touching a path, not by calling the tools:
-    a probe the policy allows, like a write to `.env`, would otherwise be carried out. The public route is covered by
-    `test_a_file_system_beside_coder_restricts_coders_file_tools`.
+    Path accesses are probed by calling the tools an agent with it offers, on a workspace in a temporary directory
+    that holds every probed path, so an allowed write lands there.
     """
-    allowed: set[object] = {('tool', name) for name in _offered_tools(file_system)}
-    toolset = file_system._file_system_toolset()  # pyright: ignore[reportPrivateUsage]
+    tools = _offered_tools(file_system)
+    allowed: set[object] = {('tool', name) for name in tools}
+    probes: list[tuple[tuple[str, str], tuple[str, dict[str, object]]]] = []
     for path in _PATHS:
-        for write in (False, True):
-            # The allow, deny and read-only check every file tool runs before touching a path.
-            try:
-                toolset._patterns.check(path, write=write)  # pyright: ignore[reportPrivateUsage]
-            except PermissionError:
-                continue
-            allowed.add(('write' if write else 'read', path))
+        if 'read_file' in tools:
+            probes.append((('read', path), ('read_file', {'path': path})))
+        if 'write_file' in tools:
+            probes.append((('write', path), ('write_file', {'path': path, 'content': 'probe\n'})))
+    with tempfile.TemporaryDirectory() as directory:
+        for path in _PATHS:
+            (Path(directory) / path).parent.mkdir(parents=True, exist_ok=True)
+            (Path(directory) / path).write_text('probe\n')
+        workspace = LocalWorkspaceBackend(Path(directory))
+        # One run per call: refused calls count as retries, and enough in one run would end it.
+        outputs = [asyncio.run(call_tool([file_system], *call, workspace=workspace)) for _, call in probes]
+    allowed |= {access for (access, _), output in zip(probes, outputs, strict=True) if not _REFUSED_PATH.match(output)}
     allowed |= {('read_lines', n) for n in (100, 500, 2000) if n <= file_system.max_read_lines}
     allowed |= {('list_results', n) for n in (10, 100, 1000) if n <= file_system.max_list_results}
     return frozenset(allowed)
@@ -434,8 +445,8 @@ def _file_system_allows(file_system: FileSystem[None]) -> frozenset[object]:
 def _shell_allows(shell: Shell[None]) -> frozenset[object]:
     """The tools, commands, and limits `shell` allows, out of fixed probes.
 
-    Commands are probed with the check every command tool runs before spawning, not by calling the tools: a probe the
-    policy allows, like `rm -rf build`, would otherwise run. The public route is covered by
+    Commands are probed with the check every command tool runs before spawning, not by calling the tools: a policy that
+    allows `vim notes.txt` would start an interactive editor and wait on it. The public route is covered by
     `test_a_shell_beside_coder_restricts_coders_shell`.
     """
     allowed: set[object] = {('tool', name) for name in _offered_tools(shell)}

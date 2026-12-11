@@ -19,7 +19,6 @@ from functools import partial
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import anyio
 import anyio.lowlevel
@@ -3614,6 +3613,8 @@ def test_the_innermost_root_dir_wins(roots: tuple[str | None, ...], innermost: s
         (FileSystem(root_dir='C:'), FileSystem(root_dir='C:/'), 'only be compared'),
         # `Path` drops the `./` of `./C:/..`, so the workspace gets `C:/..`, which Windows reads as the drive's root.
         (FileSystem(root_dir='./C:/..'), FileSystem(root_dir='..'), 'only be compared'),
+        # `..\\../..` is `.` for POSIX, where `\\` is part of a name, but three levels up for Windows.
+        (FileSystem(root_dir='..\\../..'), FileSystem(root_dir='..'), 'only be compared'),
         (FileSystem(root_dir='/', denied_patterns=['etc/**']), FileSystem(), 'relative to their own `root_dir`'),
         (FileSystem(tools=['read_file']), FileSystem(tools=['write_file']), 'no entry is in all of them'),
         (FileSystem(max_retries=1), FileSystem(max_retries=2), 'disagree on `max_retries`'),
@@ -3633,13 +3634,13 @@ class _ToolsByPosition(FileSystem[None]):
 
 def test_a_subclass_that_takes_tools_positionally_keeps_its_tool_selection_when_combined() -> None:
     """Tools passed positionally to a subclass's own `__init__` are recorded as stated, so combining keeps them."""
-    merged = _combined_file_system(_ToolsByPosition(), _ToolsByPosition(None, ['read_file']))  # pyright: ignore[reportCallIssue]
+    merged = _combined_file_system(_ToolsByPosition(), _ToolsByPosition(None, ['read_file']))
     assert list(merged.tools) == ['read_file']
 
 
 class _ForwardsItsArguments(FileSystem[None]):
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)  # pyright: ignore[reportArgumentType]
 
 
 def test_positional_arguments_that_cannot_be_traced_to_fields_count_every_field_as_stated() -> None:
