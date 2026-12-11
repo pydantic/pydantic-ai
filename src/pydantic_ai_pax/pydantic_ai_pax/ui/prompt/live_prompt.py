@@ -17,6 +17,7 @@ from termflow.ansi.utils import visible_length
 from termflow.tui.completion import CompleteEvent, Completion, Document
 from termflow.tui.layout import truncate
 
+from pydantic_ai.messages import TextPart
 from pydantic_ai_pax.commands import Commands, expand_bare_command, is_command_input
 from pydantic_ai_pax.config.input_bindings import (
     BusyDelivery,
@@ -102,6 +103,7 @@ class LivePrompt:
         input_changed: Callable[[], bool] = lambda: False,
         queue_in_toolbar: Callable[[], bool] | None = None,
         full_screen: bool = False,
+        selected: Callable[[Callable[[], Sequence[tuple[TextPart, int, int]]]], None] = lambda _: None,
     ) -> None:
         """Bind editing state, terminal ownership and per-session services.
 
@@ -125,6 +127,7 @@ class LivePrompt:
         self.steer = steer
         self.run_now = run_now
         self.clock = clock
+        self.selected = selected
         self.chords = {'ctrl-o': self.toggle_details, **(chords or {})}
         self.toggle_plan_mode = toggle_plan_mode
         self.pinned = pinned
@@ -455,6 +458,7 @@ class LivePrompt:
             # Leave the draft alone, and the notice unless a drag copied text.
             if self.output.transcript_key(key, data):
                 self.notice = 'Copied the selection to the clipboard.'
+                self.selected(self.output.selected_spans)
                 self.paint()
             return
         if self.delivery.feed(key, data, draft=self.buffer):

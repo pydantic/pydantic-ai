@@ -1,0 +1,258 @@
+"""Plugins learn which assistant text the user selected in the live transcript."""
+
+import io
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import IO, ClassVar
+
+import anyio
+import pytest
+from rich.console import Console
+
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, PartEndEvent, PartStartEvent, TextPart
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import (
+    Plugin,
+    PluginHost,
+    SessionStart,
+    Transcript,
+    TranscriptSelection,
+    transcript_block,
+)
+from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
+from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
+from pydantic_ai_pax.ui.prompt.source_span import source_span
+from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
+from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.surface_terminal import SurfaceTerminal
+from tests.pax.test_live_prompt import editor
+from tests.pax.test_prompt_surface import drag, release
+
+pytestmark = pytest.mark.anyio
+
+
+class Selections(Plugin):
+    """Keeps its host and every selection it hears of."""
+
+    hosts: ClassVar[list[PluginHost[None]]] = []
+    heard: ClassVar[list[TranscriptSelection]] = []
+    selected: ClassVar[anyio.Event]
+
+    async def on_session_start(self, event: SessionStart) -> None:
+        self.hosts.append(self.host)
+
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
+        self.heard.append(event)
+        self.selected.set()
+
+
+def press(column: int, row: int) -> str:
+    return f'\x1b[<0;{column};{row}M'
+
+
+@pytest.mark.parametrize(
+    ('source', 'selected', 'preceding', 'expected'),
+    [
+        ('Run the **migration** behind a flag.', 'the migration behind', 'Run ', 'the **migration** behind'),
+        (
+            'See [the docs](https://example.com/a) first',
+            'the docs first',
+            'See ',
+            'the docs](https://example.com/a) first',
+        ),
+        ('go on, then go on', 'go on', '', 'go on'),
+        ('go on, then go on', 'go on', 'go on, then ', 'go on'),
+        ('one two', 'absent', '', None),
+        ('one two', ' -- ', '', None),
+    ],
+)
+def test_source_span(source: str, selected: str, preceding: str, expected: str | None) -> None:
+    found = source_span(source, selected=selected, preceding=preceding)
+    assert (None if found is None else source[found[0] : found[1]]) == expected
+
+
+def test_source_span_tells_repeats_apart() -> None:
+    assert source_span('go on, then go on', selected='go on', preceding='go on, then') == (12, 17)
+
+
+def test_transcript_block_prefers_the_part_itself() -> None:
+    first, second = TextPart('same'), TextPart('same')
+    messages: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('hi'),
+        ModelResponse(parts=[first]),
+        ModelResponse(parts=[second]),
+    ]
+    itself = transcript_block(first, messages)
+    assert itself is not None and itself.response is messages[1] and itself.part_index == 0
+    equal = transcript_block(TextPart('same'), messages)
+    assert equal is not None and equal.response is messages[2]
+    assert transcript_block(TextPart('other'), messages) is None
+
+
+@pytest.mark.parametrize('renderer_type', [StreamRenderer, CompactStreamRenderer])
+async def test_a_drag_over_an_answer_reaches_the_plugin(tmp_path: Path, renderer_type: type[StreamRenderer]) -> None:
+    Selections.hosts.clear()
+    Selections.heard.clear()
+    Selections.selected = anyio.Event()
+    terminal = SurfaceTerminal(width=80, height=12)
+    surface = PromptSurface(output=terminal, size=lambda: (80, 12))
+    surface.full_screen = True
+    console = Console(file=surface, force_terminal=True, width=80)
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=console,
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='selections', factory=f'{__name__}:Selections')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    [host] = Selections.hosts
+
+    answer = TextPart('Run the **migration** behind a flag.')
+    shell.session.replace_messages([ModelResponse(parts=[answer])])
+    renderer = renderer_type(console, stop_loading=lambda: None, smooth=False)
+    await renderer.on_stream_event(PartStartEvent(index=0, part=answer))
+    assert host.transcript_blocks() == [], 'a part still streaming is not listed'
+    await renderer.on_stream_event(PartEndEvent(index=0, part=answer))
+    await renderer.finish()
+    surface.paint(('> ',))
+
+    [block] = host.transcript_blocks()
+    assert block.part is answer and block.part_index == 0
+
+    row = next(index for index, line in enumerate(terminal.lines()) if 'migration' in line)
+    line = terminal.lines()[row]
+    surface.transcript_key('mouse', press(line.index('the') + 1, row + 1))
+    surface.transcript_key('mouse', drag(line.index('behind') + 3, row + 1))
+    assert surface.transcript_key('mouse', release(line.index('behind') + 3, row + 1))
+    shell.select(surface.selected_spans)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await Selections.selected.wait()
+    [selection] = Selections.heard
+    assert selection.block == block
+    assert selection.text == 'the **migration** behind'
+    await shell.loader.close('exit')
+
+
+def markdown_rows(*, source: str, width: int) -> str:
+    return f'{source}\n'
+
+
+async def test_the_editor_reports_a_selection() -> None:
+    reported: list[Sequence[tuple[TextPart, int, int]]] = []
+    done = anyio.Event()
+
+    def hear(spans: Callable[[], Sequence[tuple[TextPart, int, int]]]) -> None:
+        reported.append(spans())
+        done.set()
+
+    terminal = SurfaceTerminal(width=80, height=24)
+    async with editor(output=terminal) as (live, pipe, _):
+        live.selected = hear
+        answer = TextPart('alpha beta')
+        block = live.output.transcript.markdown(render=markdown_rows, width=80)
+        block.write('alpha beta\n')
+        block.extend('alpha beta')
+        block.part = answer
+        live.paint()
+        pipe.send_text(press(1, 1) + drag(4, 1) + release(4, 1))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await done.wait()
+    assert reported == [[(answer, 0, 5)]]
+
+
+def test_a_host_without_a_live_transcript_lists_no_blocks() -> None:
+    assert (
+        PluginHost[None](name='selections', console=Console(file=io.StringIO()), settings={}).transcript_blocks() == ()
+    )
+
+
+def test_selections_that_name_no_part_report_nothing() -> None:
+    terminal = SurfaceTerminal(width=80, height=12)
+    surface = PromptSurface(output=terminal, size=lambda: (80, 12))
+    surface.full_screen = True
+    assert surface.selected_spans() == [], 'nothing is painted yet'
+    surface.write('plain output\n')
+    block = surface.markdown(render=markdown_rows, width=80)
+    block.write('rendered words\n')
+    block.extend('rendered words')
+    block.part = TextPart('something else')
+    surface.paint(('> ',))
+    assert surface.selected_spans() == [], 'nothing is selected'
+    for row in (1, 2):
+        surface.transcript_key('mouse', press(1, row))
+        surface.transcript_key('mouse', drag(8, row))
+        surface.transcript_key('mouse', release(8, row))
+        assert surface.selected_spans() == [], 'plain output has no part, and the words are not in the source'
+
+
+@pytest.mark.parametrize('plugins', [[], [PluginSettings(id='selections', factory=f'{__name__}:Selections')]])
+async def test_select_ignores_what_no_plugin_can_act_on(tmp_path: Path, plugins: list[PluginSettings]) -> None:
+    Selections.heard.clear()
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=plugins,
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    shell.select(lambda: [(TextPart('not in the history'), 0, 3)])
+    assert Selections.heard == []
+    await shell.loader.close('exit')
+
+
+class SharedSelections(Selections):
+    scope = 'process'
+
+
+async def test_a_process_scoped_plugin_lists_the_handled_sessions_blocks(tmp_path: Path) -> None:
+    Selections.hosts.clear()
+    store = SettingsStore(tmp_path / 'config.db')
+    process = ProcessPlugins[None](
+        store=store, builtin=(PluginSettings(id='shared', factory=f'{__name__}:SharedSelections'),)
+    )
+    surface = PromptSurface(output=SurfaceTerminal(width=80, height=12), size=lambda: (80, 12))
+    answer = TextPart('words')
+
+    def session(output: IO[str], conversation: Transcript) -> PluginLoader[None]:
+        return PluginLoader[None](
+            process=process,
+            console=Console(file=output, force_terminal=True, width=80),
+            conversation=conversation,
+            commands=Commands(),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        )
+
+    loading = session(io.StringIO(), Transcript())
+    shown = session(surface, Transcript(messages=[ModelResponse(parts=[answer])]))
+    await loading.load_all()
+    await shown.load_all()
+    [host] = Selections.hosts
+    block = surface.markdown(render=markdown_rows, width=80)
+    block.extend('words')
+    block.part = answer
+
+    assert host.transcript_blocks() == (), 'the loading session shows no transcript'
+    with handling(shown.live_session):
+        assert [listed.part for listed in host.transcript_blocks()] == [answer]
+    await shown.close('exit')
+    await loading.close('exit')

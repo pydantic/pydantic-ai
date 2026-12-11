@@ -21,7 +21,7 @@ from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, CompactionRunRe
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
-from pydantic_ai.messages import BinaryContent, CompactionReason, ModelMessage
+from pydantic_ai.messages import BinaryContent, CompactionReason, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import Model
 from pydantic_ai.providers import infer_provider_class
 from pydantic_ai.settings import ModelSettings
@@ -50,6 +50,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     merge_auxiliary_usage,
     usage_from_messages,
 )
+from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
@@ -142,6 +143,8 @@ __all__ = (
     'TaskProgress',
     'TaskRenderer',
     'Transcript',
+    'TranscriptBlock',
+    'TranscriptSelection',
     'TurnEnd',
     'TurnOutcome',
     'TurnStart',
@@ -957,6 +960,53 @@ class PluginLoadFailed:
     error: BaseException
 
 
+@dataclass(frozen=True, kw_only=True)
+class TranscriptBlock:
+    """One assistant text part the transcript shows."""
+
+    response: ModelResponse
+    """The response in the conversation that holds the part."""
+    part_index: int
+    """The part's index in `response.parts`."""
+
+    @property
+    def part(self) -> TextPart:
+        """The part, whose `content` is the Markdown source the block renders."""
+        part = self.response.parts[self.part_index]
+        assert isinstance(part, TextPart)
+        return part
+
+
+@dataclass(frozen=True, kw_only=True)
+class TranscriptSelection:
+    """The user selected words of an assistant text part in the transcript."""
+
+    block: TranscriptBlock
+    start: int
+    """Where the selection starts in `block.part.content`, snapped to a word."""
+    end: int
+    """Where it ends, exclusive."""
+
+    @property
+    def text(self) -> str:
+        """The selected Markdown source."""
+        return self.block.part.content[self.start : self.end]
+
+
+def transcript_block(part: TextPart, messages: Sequence[ModelMessage]) -> TranscriptBlock | None:
+    """The latest block of `messages` holding `part`, or `None` when none does."""
+    parts = [
+        (response, index, other)
+        for response in reversed(messages)
+        if isinstance(response, ModelResponse)
+        for index, other in enumerate(response.parts)
+    ]
+    # The very part first: two responses can hold equal text.
+    found = [(response, index) for response, index, other in parts if other is part]
+    found = found or [(response, index) for response, index, other in parts if other == part]
+    return TranscriptBlock(response=found[0][0], part_index=found[0][1]) if found else None
+
+
 @dataclass(kw_only=True)
 class SessionEnd:
     """Pax is quitting, or this plugin is being unloaded."""
@@ -1147,6 +1197,7 @@ HostEvent = (
     | TaskProgress
     | ForkEnd
     | InstallProgress
+    | TranscriptSelection
 )
 Renderer = Callable[[AgentStreamEvent], RenderableType | None]
 """Draws an event, or returns `None` to fall back to the default display; see `Plugin.render`."""
@@ -1209,6 +1260,7 @@ class PluginHost(Generic[DepsT]):
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
         append_to_draft: Callable[[str], bool] | None = None,
+        transcript_blocks: Callable[[], Sequence[TranscriptBlock]] | None = None,
     ) -> None:
         """`settings` is the raw JSON from `plugins add`; validate it with `settings(Model)`.
 
@@ -1267,11 +1319,12 @@ class PluginHost(Generic[DepsT]):
         self._model_settings = model_settings
         self._composer = composer
         self._append_to_draft = append_to_draft
+        self._transcript_blocks = transcript_blocks
         self.live = live
         """Every live session of this Pax, for a plugin with `scope = 'process'`; `None` for any other.
 
         Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
-        `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `wake`, `can_wake`, `idle`,
+        `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`, `idle`,
         `interrupt`, `full_screen`, and `ask_in_composer` follow `live.current()`, the session whose moment, command,
         or run is being handled, else the session that loaded it. Its other attributes, such as `conversation`,
         `status` and `console`, name the session that loaded it. Once that one has closed, both follow the oldest live
@@ -1332,6 +1385,20 @@ class PluginHost(Generic[DepsT]):
         if self._submit_prompt is None:
             raise RuntimeError(f'Plugin {self.name!r} has no shell to run a prompt in.')
         self._submit_prompt(text)
+
+    def transcript_blocks(self) -> Sequence[TranscriptBlock]:
+        """The assistant text parts of this conversation that the live transcript shows, oldest first.
+
+        Empty without a live transcript, as in a headless run, and while the terminal shows another session.
+        A part still streaming is not listed.
+        """
+        if self._transcript_blocks is not None:
+            return self._transcript_blocks()
+        surface = self.console.file
+        if not isinstance(surface, PromptSurface):
+            return ()
+        messages = self.conversation.messages
+        return [block for part in surface.transcript.parts() if (block := transcript_block(part, messages))]
 
     def append_to_draft(self, text: str, /) -> bool:
         """Append `text` to the prompt's draft, after any text already there.
@@ -1766,6 +1833,13 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def on_fork_end(self, event: ForkEnd) -> None:
         """A background `/fork` finished, failed, or was cancelled."""
 
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
+        """The user selected assistant text with the mouse; a selection over several parts calls it once per part.
+
+        The selection is copied to the clipboard whether or not a plugin handles it. Only the live
+        transcript on the alternate screen takes mouse selections.
+        """
+
     async def on_install_progress(self, event: InstallProgress) -> None:
         """`/update` started installing a newer Pax, uv printed a line, or the install ended."""
 
@@ -1782,6 +1856,7 @@ _HANDLERS: dict[type[HostEvent], str] = {
     TaskProgress: 'on_task_progress',
     ForkEnd: 'on_fork_end',
     InstallProgress: 'on_install_progress',
+    TranscriptSelection: 'on_transcript_selection',
 }
 
 
