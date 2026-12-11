@@ -4787,9 +4787,7 @@ def test_deferred_tool_approval_recorded_on_tool_span(capfire: CaptureLogfire):
             )
         ]
     )
-    spans = capfire.exporter.exported_spans
-    run_span = next(span for span in spans if (span.attributes or {}).get('gen_ai.operation.name') == 'invoke_agent')
-    assert 'pydantic_ai.approval.decision' not in [event.name for event in run_span.events]
+    assert approval_decision_events(capfire.exporter.exported_spans, 'invoke_agent') == []
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
