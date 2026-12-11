@@ -52,6 +52,7 @@ CURATED = {
     'persistence',
     'timers',
     'diffs',
+    'annotations',
     'observability',
     'notifications',
     'terminal_status',
