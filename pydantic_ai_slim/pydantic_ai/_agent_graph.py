@@ -105,6 +105,7 @@ from . import (
     _display,
     _enqueue,
     _output,
+    _run_user,
     _system_prompt,
     _usage_attribution,
     exceptions,
@@ -1369,6 +1370,23 @@ def _latest_context_tokens(messages: Sequence[_messages.ModelMessage]) -> int | 
     return (context_tokens(latest) or None) if latest is not None else None
 
 
+async def _user_bound_events(
+    events: AsyncIterator[_messages.AgentStreamEvent], user_id: str | None
+) -> AsyncGenerator[_messages.AgentStreamEvent]:
+    """A node's event stream whose every step runs with the run's `user_id` bound.
+
+    The consumer drives the stream, so the hooks and tools it runs start nested runs as the run's user
+    however the consumer's own context is bound, and nothing stays bound across the consumer's own code.
+    """
+    while True:
+        with _run_user.bind_user_id(user_id):
+            try:
+                event = await anext(events)
+            except StopAsyncIteration:
+                return
+        yield event
+
+
 @dataclasses.dataclass(kw_only=True)
 class GraphAgentState:
     """State kept across the execution of the agent graph."""
@@ -1390,6 +1408,8 @@ class GraphAgentState:
     `conversation_id` on `message_history`, or a freshly generated UUID7. See the
     `Agent.iter` docstring for the resolution priority.
     """
+    user_id: str | None = None
+    """The end user this run is for: the `user_id` argument to `Agent.run` (etc.), or the one inherited from the run that started this one."""
     conversation_revision: str | None = None
     """The [`revision`][pydantic_ai.conversation.Conversation.revision] of the conversation this run was given, if any.
 
@@ -3558,7 +3578,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, T]],
     ) -> AsyncGenerator[result.AgentStream[DepsT, T]]:
         try:
-            async with self._stream(ctx) as agent_stream:
+            async with AsyncExitStack() as open_stack:
+                # The model request task `_stream` starts copies the context it's created in, so binding while
+                # it opens, and not across the yield to the caller, has it start nested runs as this run's user.
+                with _run_user.bind_user_id(ctx.state.user_id):
+                    agent_stream = await open_stack.enter_async_context(self._stream(ctx))
                 yield agent_stream
         except BaseException:
             # A stream interrupted after it opened has already committed its partial response, which
@@ -6210,10 +6234,11 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             )
         stream = self._wrapped_stream(ctx)
         try:
-            yield stream
+            yield _user_bound_events(stream, ctx.state.user_id)
 
-            # Run the stream to completion if it was not finished:
-            async for _event in stream:
+            # Run the stream to completion if it was not finished, still as the run's user: a consumer that stopped
+            # early leaves the rest of the step to run here, in its own context.
+            async for _event in _user_bound_events(stream, ctx.state.user_id):
                 pass
         finally:
             # The capability-wrapped stream is memoized on the node, so a consumer that bails out
@@ -6223,7 +6248,9 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             aclose: Callable[[], Awaitable[None]] | None = getattr(stream, 'aclose', None)
             try:
                 if aclose is not None:  # pragma: no branch
-                    await aclose()
+                    # Closing runs the wrappers' cleanup, after an error or cancellation too, as the run's user.
+                    with _run_user.bind_user_id(ctx.state.user_id):
+                        await aclose()
             finally:
                 self.model_response.workspace_ref = ctx.deps.workspace_ref
 
@@ -6840,6 +6867,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         run_step=ctx.state.run_step,
         run_id=ctx.state.run_id,
         conversation_id=ctx.state.conversation_id,
+        user_id=ctx.state.user_id,
         metadata=ctx.state.metadata,
         tool_manager=ctx.deps.tool_manager,
         root_capability=ctx.deps.root_capability,

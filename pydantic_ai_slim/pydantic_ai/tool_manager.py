@@ -12,7 +12,7 @@ import pydantic
 import pydantic_core
 from pydantic import ValidationError
 
-from . import _usage_attribution, messages as _messages
+from . import _run_user, _usage_attribution, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
 from ._deferred_capabilities import code_unloaded_capability_ids
 from ._instrumentation import record_denied_tool_call
@@ -1555,12 +1555,15 @@ class ToolManager(Generic[AgentDepsT]):
         name = validated.call.tool_name
 
         try:
-            tool_result = await self.toolset.call_tool(
-                name,
-                validated.validated_args,
-                validated.ctx,
-                validated.tool,
-            )
+            # Bound per call, so a run a tool starts inherits the run the call belongs to, whichever task or
+            # interleaved run is driving.
+            with _run_user.bind_user_id(validated.ctx.user_id):
+                tool_result = await self.toolset.call_tool(
+                    name,
+                    validated.validated_args,
+                    validated.ctx,
+                    validated.tool,
+                )
         except ToolFailed as e:
             if not wrap_validation_errors:
                 raise

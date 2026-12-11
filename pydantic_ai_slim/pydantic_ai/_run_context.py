@@ -642,6 +642,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
     state.
     """
 
+    user_id: str | None = None
+    """Identifier of the end user this run is for, if the application set one.
+
+    The `user_id` argument to `Agent.run` (etc.), or the one inherited from the run that started this one
+    (for example a tool or delegate calling `agent.run(...)` without its own `user_id`), fixed for the run.
+    It is only ever set by the application: never read from message history, run metadata or client input.
+    It names the user; it doesn't change what anyone, user or model, is allowed to do.
+    """
+
     @property
     def instrumentation(self) -> RunInstrumentation:
         """What a capability adds to the run's trace: spans, decisions and attributes on the tool call's span.
