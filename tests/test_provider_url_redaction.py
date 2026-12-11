@@ -1,4 +1,8 @@
-"""Credentials in a provider `base_url` stay out of recorded `provider_url` values and `Provider.__repr__`."""
+"""Credentials in a provider `base_url` stay out of recorded `provider_url` values and `Provider.__repr__`.
+
+Not VCR tests: what's under test is how a configured URL is recorded, whatever the provider answers, and there is no
+live endpoint to record that takes these made-up credentials or malformed URLs.
+"""
 
 from __future__ import annotations as _annotations
 
