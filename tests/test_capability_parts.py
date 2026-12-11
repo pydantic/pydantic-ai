@@ -4204,8 +4204,7 @@ def test_a_capability_below_operator_cannot_turn_an_integer_argument_into_the_bo
     """`1 == True` in Python, but a tool that tells `true` from `1` would be given a different value."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-            return ModelResponse(parts=[TextPart('Done.')])
+        # The run stops at the first response, so the model is asked only once.
         return ModelResponse(parts=[ToolCallPart('count_items', {'count': 1}, tool_call_id='call')])
 
     agent = Agent(FunctionModel(respond), capabilities=[_TurnsACountIntoAFlag(id='plugin').with_authority('none')])
