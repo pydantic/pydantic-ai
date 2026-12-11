@@ -1801,15 +1801,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._mid_turn_commands.send_nowait(text)
         return True
 
-    def select(self, spans: Sequence[tuple[TextPart, int, int]]) -> None:
-        """Tell plugins which assistant text the user selected; see `Plugin.on_selection`.
+    def select(self, spans: Callable[[], Sequence[tuple[TextPart, int, int]]]) -> None:
+        """Tell plugins which assistant text the user selected; see `Plugin.on_transcript_selection`.
+
+        `spans` is only called when a plugin handles the selection.
 
         Called from the input reader callback, so it spawns a task, with or without a turn running.
         """
         if not self.loader.handles(TranscriptSelection):
             return
         messages = self.session.messages
-        for part, start, end in spans:
+        for part, start, end in spans():
             if block := transcript_block(part, messages):
                 event = TranscriptSelection(block=block, start=start, end=end)
                 task = asyncio.create_task(self.loader.fire(event))

@@ -324,7 +324,8 @@ class PromptSurface(io.StringIO):
                 top = next(row for row, (shown_item, _) in enumerate(shown) if shown_item == item)
                 start, stop = max(span.start, rows[0] * width), min(span.stop, (rows[-1] + 1) * width)
                 above = self.transcript.rows(item, width=self.view.width)[: shown[top][1]]
-                preceding = [TranscriptDecoder().decode_line(row).plain for row in above]
+                decoder = TranscriptDecoder()
+                preceding = [decoder.decode_line(row).plain for row in above]
                 if start > top * width:
                     preceding.append(cells_text(self._frame, range(top * width, start), joins=joins))
                 found = source_span(

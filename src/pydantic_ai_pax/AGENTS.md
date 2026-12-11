@@ -32,7 +32,7 @@ capability, or `@on_event` on your own capability); `get_commands` for
 `/commands`; `render` and `render_task` for custom output; `get_status_segments`, `get_spinners`,
 `get_model_providers`, and `get_side_panels` (pages the web UI shows beside the
 chat); `configure` for a settings menu; `on_session_start`,
-`on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, and `on_selection` for Pax's own moments;
+`on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, and `on_transcript_selection` for Pax's own moments;
 `prepare` for async reads the `get_*` methods depend on. The
 settings model is the class's type parameter (`Plugin[Settings]`), validated into
 `self.settings`. `self.host` is a `PluginHost`, the plugin's runtime context
@@ -86,7 +86,7 @@ they agree in the same PR.
   by comparing against the base-class default on `Plugin`.
 - **Only shell-owned moments.** `on_session_start`, `on_session_end`,
   `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`,
-  `on_fork_end`, `on_install_progress`, `on_selection`.
+  `on_fork_end`, `on_install_progress`, `on_transcript_selection`.
   Startup load failures happen before an agent run, so core's `before_run` cannot
   observe them. The loader reports them after trying every enabled plugin so
   observability can receive failures that preceded its own load. Which conversation
@@ -149,7 +149,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   once, when unloaded (after every running turn that bound it) or when the last
   session closes; sessions load a name one at a time, so it is built once.
   Its host's `session_id`, `workspace`, `tasks`, `plugins`, `setting`, `send_input`,
-  `submit_prompt`, `append_to_draft`, `interrupt`, `full_screen`, and `ask_in_composer` follow the session being handled (moments,
+  `submit_prompt`, `append_to_draft`, `transcript_blocks`, `interrupt`, `full_screen`, and `ask_in_composer` follow the session being handled (moments,
   commands, and runs set it); its other attributes are the loading session's,
   then, once it closes, the oldest live session's that holds the plugin (`ProcessPlugins.leave`); while none does, `console`, `conversation`,
   `status`, `sessions`, and commands are detached (dropped output, empty `Transcript`, no catalog or commands) and the

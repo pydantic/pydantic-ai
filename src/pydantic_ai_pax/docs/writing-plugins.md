@@ -96,7 +96,7 @@ contributes nothing:
 | `get_side_panels()` | pages the web UI shows beside the conversation |
 | `settings_menu()` | the settings menu `/plugins` opens, declared so any surface can show it |
 | `configure()` | a terminal-only menu, only for one `settings_menu()` can't declare |
-| `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_conversation_deleted` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` | handlers for Pax's own moments |
+| `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_conversation_deleted` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` / `on_transcript_selection` | handlers for Pax's own moments |
 
 The class says what settings it takes, and `self.host` is what it can reach at
 runtime: the console, the conversation, the status row, the full screen, its
@@ -106,7 +106,7 @@ call `super().__init__(host, settings)` first. Each live session gets its own
 instance unless the class sets `scope = 'process'`; see
 [Several live sessions](#several-live-sessions).
 
-### React to Pax's moments: `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`
+### React to Pax's moments: `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection`
 
 Eleven `async` methods fire outside the agent run, in the shell:
 
@@ -123,6 +123,7 @@ Eleven `async` methods fire outside the agent run, in the shell:
 | `on_task_progress` | a delegated task of the current conversation started, streamed an event, or finished | `task`, `event` | no |
 | `on_fork_end` | a background `/fork` finished, failed, or was cancelled | `fork`, `output`, `error` | no |
 | `on_install_progress` | `/update now` started installing a newer Pax, uv printed a line, or the install ended | `stage`, `target`, `text` | no |
+| `on_transcript_selection` | the user selected assistant text with the mouse | `block`, `start`, `end`, `text` | no |
 
 `on_plugin_load_failed` receives a `PluginLoadFailed` event with the failed plugin's
 name and original exception. Every successfully loaded plugin receives it, regardless
@@ -177,6 +178,9 @@ handler cheap, such as queueing the event for elsewhere. A failure is printed an
 in, once saved), `output` its answer once `done` (`str` of a structured output), and `error` why
 it `failed`. It fires when the fork ends, while the terminal holds the answer until no turn or
 command runs. A failure is printed and Pax goes on.
+
+`on_transcript_selection` receives a `TranscriptSelection`; see "Acting on selected text" in
+[PLUGINS.md](../PLUGINS.md#acting-on-selected-text).
 
 `on_install_progress` receives an `InstallProgress` event while `/update now` installs a newer Pax with
 uv: `target` is the version, or on the `main` channel the short commit, being installed, and

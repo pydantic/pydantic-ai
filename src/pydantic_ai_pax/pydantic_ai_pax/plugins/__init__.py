@@ -141,10 +141,10 @@ __all__ = (
     'TaskCatalog',
     'TaskInfo',
     'TaskProgress',
-    'TranscriptBlock',
-    'TranscriptSelection',
     'TaskRenderer',
     'Transcript',
+    'TranscriptBlock',
+    'TranscriptSelection',
     'TurnEnd',
     'TurnOutcome',
     'TurnStart',
@@ -1260,6 +1260,7 @@ class PluginHost(Generic[DepsT]):
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
         append_to_draft: Callable[[str], bool] | None = None,
+        transcript_blocks: Callable[[], Sequence['TranscriptBlock']] | None = None,
     ) -> None:
         """`settings` is the raw JSON from `plugins add`; validate it with `settings(Model)`.
 
@@ -1318,11 +1319,12 @@ class PluginHost(Generic[DepsT]):
         self._model_settings = model_settings
         self._composer = composer
         self._append_to_draft = append_to_draft
+        self._transcript_blocks = transcript_blocks
         self.live = live
         """Every live session of this Pax, for a plugin with `scope = 'process'`; `None` for any other.
 
         Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
-        `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `wake`, `can_wake`, `idle`,
+        `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`, `idle`,
         `interrupt`, `full_screen`, and `ask_in_composer` follow `live.current()`, the session whose moment, command,
         or run is being handled, else the session that loaded it. Its other attributes, such as `conversation`,
         `status` and `console`, name the session that loaded it. Once that one has closed, both follow the oldest live
@@ -1390,6 +1392,8 @@ class PluginHost(Generic[DepsT]):
         Empty without a live transcript, as in a headless run, and while the terminal shows another session.
         A part still streaming is not listed.
         """
+        if self._transcript_blocks is not None:
+            return self._transcript_blocks()
         surface = self.console.file
         if not isinstance(surface, PromptSurface):
             return ()
@@ -1829,7 +1833,7 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def on_fork_end(self, event: ForkEnd) -> None:
         """A background `/fork` finished, failed, or was cancelled."""
 
-    async def on_selection(self, event: TranscriptSelection) -> None:
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
         """The user selected assistant text with the mouse; a selection over several parts calls it once per part.
 
         The selection is copied to the clipboard whether or not a plugin handles it. Only the live
@@ -1852,7 +1856,7 @@ _HANDLERS: dict[type[HostEvent], str] = {
     TaskProgress: 'on_task_progress',
     ForkEnd: 'on_fork_end',
     InstallProgress: 'on_install_progress',
-    TranscriptSelection: 'on_selection',
+    TranscriptSelection: 'on_transcript_selection',
 }
 
 

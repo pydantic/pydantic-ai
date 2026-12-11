@@ -1,7 +1,7 @@
 """Plugins learn which assistant text the user selected in the live transcript."""
 
 import io
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import ClassVar
 
@@ -45,7 +45,7 @@ class Selections(Plugin):
     async def on_session_start(self, event: SessionStart) -> None:
         self.hosts.append(self.host)
 
-    async def on_selection(self, event: TranscriptSelection) -> None:
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
         self.heard.append(event)
         self.selected.set()
 
@@ -134,7 +134,7 @@ async def test_a_drag_over_an_answer_reaches_the_plugin(tmp_path: Path, renderer
     surface.transcript_key('mouse', press(line.index('the') + 1, row + 1))
     surface.transcript_key('mouse', drag(line.index('behind') + 3, row + 1))
     assert surface.transcript_key('mouse', release(line.index('behind') + 3, row + 1))
-    shell.select(surface.selected_spans())
+    shell.select(surface.selected_spans)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await Selections.selected.wait()
     [selection] = Selections.heard
@@ -151,8 +151,8 @@ async def test_the_editor_reports_a_selection() -> None:
     reported: list[Sequence[tuple[TextPart, int, int]]] = []
     done = anyio.Event()
 
-    def hear(spans: Sequence[tuple[TextPart, int, int]]) -> None:
-        reported.append(spans)
+    def hear(spans: Callable[[], Sequence[tuple[TextPart, int, int]]]) -> None:
+        reported.append(spans())
         done.set()
 
     terminal = SurfaceTerminal(width=80, height=24)
@@ -211,6 +211,37 @@ async def test_select_ignores_what_no_plugin_can_act_on(tmp_path: Path, plugins:
         headless=True,
     )
     await shell.loader.load_all()
-    shell.select([(TextPart('not in the history'), 0, 3)])
+    shell.select(lambda: [(TextPart('not in the history'), 0, 3)])
     assert Selections.heard == []
+    await shell.loader.close('exit')
+
+
+class SharedSelections(Selections):
+    scope = 'process'
+
+
+async def test_a_process_scoped_plugin_lists_the_handled_sessions_blocks(tmp_path: Path) -> None:
+    Selections.hosts.clear()
+    terminal = SurfaceTerminal(width=80, height=12)
+    surface = PromptSurface(output=terminal, size=lambda: (80, 12))
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=surface, force_terminal=True, width=80),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='shared', factory=f'{__name__}:SharedSelections')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    [host] = Selections.hosts
+    answer = TextPart('words')
+    shell.session.replace_messages([ModelResponse(parts=[answer])])
+    block = surface.markdown(render=markdown_rows, width=80)
+    block.extend('words')
+    block.part = answer
+    assert [listed.part for listed in host.transcript_blocks()] == [answer]
     await shell.loader.close('exit')

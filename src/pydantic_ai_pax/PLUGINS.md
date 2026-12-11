@@ -3502,7 +3502,7 @@ case-insensitive and includes text instructions in multimodal prompts.
 
 ### Acting on selected text
 
-Override `on_selection` to hear when the user selects part of an answer with the mouse.
+Override `on_transcript_selection` to hear when the user selects part of an answer with the mouse.
 `event.block.response` and `event.block.part_index` name the message part, and `event.start` and
 `event.end` give the selected range of its Markdown source, snapped to whole words; `event.text` is
 that source. A selection over several parts calls the method once per part.
@@ -3512,7 +3512,7 @@ from pydantic_ai_pax.plugins import Plugin, TranscriptSelection
 
 
 class QuoteSelection(Plugin):
-    async def on_selection(self, event: TranscriptSelection) -> None:
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
         self.host.append_to_draft(f'> {event.text}\n')
 ```
 
@@ -3587,7 +3587,7 @@ What does not apply under `pax acp`:
 - `get_commands()`, `render()`, `get_status_segments()`, `get_spinners()`, `get_side_panels()`,
   and `configure()`
 - Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`,
-  `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_selection`), so plugins
+  `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection`), so plugins
   that rely on them (such as `hooks`'s turn hooks, `persistence`, and `notifications`) are inert
 - Project `.pax/settings.json` declarations and overrides, including previously approved `project_hooks`
   (skipped before loading and rejected via `-x project_hooks`)

@@ -103,7 +103,7 @@ class LivePrompt:
         input_changed: Callable[[], bool] = lambda: False,
         queue_in_toolbar: Callable[[], bool] | None = None,
         full_screen: bool = False,
-        selected: Callable[[Sequence[tuple[TextPart, int, int]]], None] = lambda _: None,
+        selected: Callable[[Callable[[], Sequence[tuple[TextPart, int, int]]]], None] = lambda _: None,
     ) -> None:
         """Bind editing state, terminal ownership and per-session services.
 
@@ -458,8 +458,7 @@ class LivePrompt:
             # Leave the draft alone, and the notice unless a drag copied text.
             if self.output.transcript_key(key, data):
                 self.notice = 'Copied the selection to the clipboard.'
-                if spans := self.output.selected_spans():
-                    self.selected(spans)
+                self.selected(self.output.selected_spans)
                 self.paint()
             return
         if self.delivery.feed(key, data, draft=self.buffer):

@@ -742,6 +742,7 @@ class SessionPlugins(Generic[DepsT]):
             model_settings=(lambda name: here().model_settings(name)) if process else self._model_settings,
             composer=ask_here if process else self._composer,
             append_to_draft=(lambda text: here().append_to_draft(text)) if process else self._append_to_draft,
+            transcript_blocks=(lambda: here().transcript_blocks()) if process else None,
         )
         return host
 
