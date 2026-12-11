@@ -2,9 +2,12 @@
 
 from __future__ import annotations as _annotations
 
+import warnings
 from collections.abc import Iterable, Mapping
 from typing import TypeAlias
 
+from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 
 AUTHORITY_RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
@@ -28,6 +31,46 @@ def merge_path_authority(paths: Iterable[tuple[str, Authority]]) -> dict[str, Au
     for path, level in paths:
         merged[path] = lowest_authority((level, merged.get(path, level)))
     return merged
+
+
+def authority_layer(authority: Authority | Mapping[str, Authority]) -> AuthorityLayer:
+    """`authority` as one wrapper's layer: the level `'.'` gives, and every other path's.
+
+    A plain level is `{'.': level}`, and a mapping without `'.'` leaves it at `'operator'`.
+    """
+    if isinstance(authority, str):
+        return authority, {}
+    paths = dict(authority)
+    return paths.pop('.', 'operator'), paths
+
+
+def with_path_authority(
+    authority: Authority | Mapping[str, Authority],
+    path_authority: Mapping[str, Authority] | None,
+    *,
+    owner: str,
+    stacklevel: int,
+) -> Authority | dict[str, Authority]:
+    """`authority` with the deprecated `path_authority` of `owner` merged in as one mapping, warning if it's passed.
+
+    Every key of `path_authority` keeps its level, and `authority` becomes `'.'`. Raises `UserError` when `authority`
+    is a mapping already. `stacklevel` counts from the caller of this function, as `warnings.warn` does.
+    """
+    if path_authority is None:
+        return authority if isinstance(authority, str) else dict(authority)
+    if not isinstance(authority, str):
+        raise UserError(
+            f'Pass one `authority` mapping to `{owner}`, not both an `authority` mapping and the deprecated '
+            '`path_authority`.'
+        )
+    # TODO(v3): remove `path_authority`.
+    warnings.warn(
+        f'`{owner}(path_authority=...)` is deprecated and will be removed in v3; pass one `authority` mapping: '
+        f"`authority={{'.': {authority!r}, **path_authority}}`.",
+        PydanticAIDeprecationWarning,
+        stacklevel=stacklevel + 1,
+    )
+    return merge_path_authority([('.', authority), *path_authority.items()])
 
 
 def is_within(path: str, directory: str, *, sep: str = '/') -> bool:

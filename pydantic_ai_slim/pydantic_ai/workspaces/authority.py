@@ -6,7 +6,7 @@ from collections.abc import Mapping
 
 from ..exceptions import UserError
 from ..messages import Authority
-from ._authority_paths import AuthorityLayer
+from ._authority_paths import AuthorityLayer, authority_layer, with_path_authority
 from .workspace import Workspace, WrapperWorkspace
 
 __all__ = ('AuthorityWorkspace',)
@@ -24,25 +24,39 @@ class AuthorityWorkspace(WrapperWorkspace):
     [`WorkspaceSource.from_workspace`][pydantic_ai.messages.WorkspaceSource.from_workspace]. This changes how
     file text reaches the model; it doesn't restrict what the agent can do in the workspace.
 
-    `path_authority` gives directories and files their own level, such as `'none'` for a vendored dependency in the
-    operator's repository, or `'operator'` for the operator's own instruction files next to a cloned one. Paths
-    resolve against the working directory (`~` is not expanded, so a path starting with it raises `UserError`), and
-    the longest matching path wins. A path outside the working directory
-    is part of the workspace only when some `path_authority` names it. Wrapping never raises a level: with several
-    wrappers, a file gets the lowest level any of them gives it.
+    `authority` can also map paths to levels, such as `{'vendor': 'none'}` for a vendored dependency in the
+    operator's repository. `'.'` is the working directory, along with any path outside it that another wrapper
+    brings into the workspace; left out, it's `'operator'`, so a plain level is `{'.': level}`. Other paths resolve
+    against the working directory (`~` is not expanded, so a path starting with it raises `UserError`), and the most
+    specific path wins, so a file beats its directory. Naming a path outside the working directory brings it into the
+    workspace, such as `{'/var/lib/my-app/authored': 'operator'}` for a directory of the operator's own.
+
+    A path can be above its directory, such as `{'.': 'none', 'AGENTS.md': 'operator'}` for the operator's own
+    instruction file in a cloned repository. That trusts whatever is at that path: in a directory someone else
+    controls, they choose that file's contents. Wrapping never raises a level: with several wrappers, a file gets the
+    lowest level any of them gives it.
+
+    Args:
+        wrapped: The workspace whose files' authority is capped.
+        authority: The level of the workspace's files, or a level for each path.
+        path_authority: Deprecated: put these paths in the `authority` mapping instead.
     """
 
     def __init__(
-        self, wrapped: Workspace, *, authority: Authority, path_authority: Mapping[str, Authority] | None = None
+        self,
+        wrapped: Workspace,
+        *,
+        authority: Authority | Mapping[str, Authority],
+        path_authority: Mapping[str, Authority] | None = None,
     ):
         super().__init__(wrapped)
-        self._authority: Authority = authority
-        self._path_authority: dict[str, Authority] = dict(path_authority or {})
+        authority = with_path_authority(authority, path_authority, owner='AuthorityWorkspace', stacklevel=2)
+        self._authority, self._path_authority = authority_layer(authority)
         if home_relative := [path for path in self._path_authority if path.startswith('~')]:
             # Read as relative, `~/x` would name `<working_dir>/~/x`, which the workspace's files can create.
             raise UserError(
-                f'`path_authority` paths are workspace paths, so `~` is not expanded: got {home_relative[0]!r}. '
-                'Pass an absolute path, or use `LocalWorkspace(path_authority=...)`, which expands `~` on this machine.'
+                f'`authority` paths are workspace paths, so `~` is not expanded: got {home_relative[0]!r}. '
+                'Pass an absolute path, or use `LocalWorkspace(authority=...)`, which expands `~` on this machine.'
             )
 
     def _authority_layers(self) -> list[AuthorityLayer]:

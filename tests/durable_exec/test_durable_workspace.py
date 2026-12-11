@@ -44,6 +44,7 @@ from pydantic_ai.durable_exec._workspace import (
     execute_call,
     raise_error,
 )
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.usage import RunUsage
@@ -359,7 +360,7 @@ async def test_path_authority_survives_the_durable_layer(tmp_path: Path) -> None
     agent = Agent(
         TestModel(call_tools=['probe']),
         name='ws',
-        capabilities=[LocalWorkspace(tmp_path, path_authority={'vendor': 'none'}), durability],
+        capabilities=[LocalWorkspace(tmp_path, authority={'vendor': 'none'}), durability],
     )
 
     @agent.tool
@@ -377,8 +378,27 @@ async def test_path_authority_survives_the_durable_layer(tmp_path: Path) -> None
     with pytest.raises(UserError, match=r'a `workspace=` policy would be lost'):
         await agent.run(
             'go',
-            workspace=AuthorityWorkspace(Workspace(backend), authority='operator', path_authority={'vendor': 'user'}),
+            workspace=AuthorityWorkspace(Workspace(backend), authority={'vendor': 'user'}),
         )
+    # The public form of the capability's own levels states the same policy, so it's kept.
+    result = await agent.run('go', workspace=AuthorityWorkspace(Workspace(backend), authority={'vendor': 'none'}))
+    assert result.output == '{"probe":["operator","none","none"]}'
+
+
+async def test_the_capability_and_a_run_workspace_state_one_durable_policy(tmp_path: Path) -> None:
+    backend = LocalWorkspaceBackend(tmp_path)
+    run_level = AuthorityWorkspace(Workspace(backend), authority={'.': 'user', 'vendor': 'none'})
+    with pytest.warns(PydanticAIDeprecationWarning):
+        deprecated = LocalWorkspace(tmp_path, authority='user', path_authority={'vendor': 'none'})
+    for capability in (LocalWorkspace(tmp_path, authority={'.': 'user', 'vendor': 'none'}), deprecated):
+        workspace = capability.get_workspace(_run_context(), ref=None)
+        assert isinstance(workspace, AuthorityWorkspace)
+        assert workspace.durable_policy() == run_level.durable_policy() == ('user', {'vendor': 'none'})
+
+    agent = Agent(TestModel(), name='ws', capabilities=[deprecated, FakeDurability()])
+    result = await agent.run('go', workspace=run_level)
+    assert isinstance(result.workspace, DurableWorkspace)
+    assert await result.workspace.authority_of('vendor/AGENTS.md') == 'none'
 
 
 def test_a_policy_capability_follows_the_wrapped_answer(tmp_path: Path) -> None:
