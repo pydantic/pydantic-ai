@@ -1042,7 +1042,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         sub_agent = self._agents[agent_name] if spec is None else self._build_created(spec)
         with delegation_level(level):
             ended = await self._run_delegation(
-                ctx, agent_name, sub_agent, task=task, key=key, workspace=ctx.workspace, managed=managed
+                ctx, agent_name, sub_agent, task=task, key=key, workspace=ctx.workspace, managed=managed, in_unit=True
             )
         return RecordedDelegation(ended.output, retry=ended.cause is not None, outcome=ended.outcome)
 
@@ -1588,8 +1588,11 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         managed: bool = False,
         resume: tuple[list[ModelMessage], DeferredToolResults] | None = None,
         forward_deferred: bool = False,
+        in_unit: bool = False,
     ) -> _Ended:
         """Run one accepted delegation, announcing its start and how it ended.
+
+        `in_unit` is for a delegation running in a durable unit of its own, whose end the delegating side records.
 
         `managed` applies an owner's usage rules to a task recorded in a durable unit, which has no owner. `resume`
         continues a child that stopped on deferred tool calls from its history, with the caller's answers, and
@@ -1654,7 +1657,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 'cancelled' if isinstance(exc, (asyncio.CancelledError, RunCancelled)) else 'error'
             )
             model = _answered_by(serving_model, run_model, sub_agent.agent.model)
-            _record_ended(telemetry, agent_name=agent_name, record=record, outcome=outcome, model=model)
+            _record_ended(
+                telemetry, agent_name=agent_name, record=record, outcome=outcome, model=model, annotate_only=in_unit
+            )
             if owner is not None:
                 with anyio.move_on_after(5, shield=True):
                     await emit(
@@ -1673,7 +1678,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if child_usage is not None and self._forward_usage:
                 ctx.usage.incr(child_usage)
         model = _answered_by(serving_model, run_model, sub_agent.agent.model)
-        _record_ended(telemetry, agent_name=agent_name, record=record, outcome=ended.outcome, model=model)
+        _record_ended(
+            telemetry, agent_name=agent_name, record=record, outcome=ended.outcome, model=model, annotate_only=in_unit
+        )
         if record is not None:
             record.outcome = ended.outcome
         if emits:
@@ -2006,8 +2013,12 @@ def _record_ended(
     record: DelegationTask | None,
     outcome: DelegationOutcome | Literal['max_calls'],
     model: str | None,
+    annotate_only: bool = False,
 ) -> None:
     """Record how a delegation ended, and on which model.
+
+    `annotate_only` is for a delegation in a durable unit of its own, whose end the delegating side records: the unit
+    only adds the model to the call's span when that span is open where the unit runs, and records nothing elsewhere.
 
     A task in the background settles after its tool call returned the receipt and its `execute_tool` span ended, so
     its end is the decision `sub_agents task settled`, under the run's span and linked to that call's span. Any other
@@ -2032,7 +2043,7 @@ def _record_ended(
     # Private until core makes this public: https://github.com/pydantic/pydantic-ai/issues/17357
     if instrumentation._is_recording_tool_call:  # pyright: ignore[reportPrivateUsage]
         instrumentation.annotate_tool_call(attributes, content=name_content)
-    elif (tool_call := instrumentation.tool_call_span) is not None:
+    elif not annotate_only and (tool_call := instrumentation.tool_call_span) is not None:
         # In a durable unit that runs the whole tool call, such as a Temporal activity, the call's span is open in the
         # workflow, out of reach, so the outcome goes on a span of its own under it.
         with instrumentation.open_span(

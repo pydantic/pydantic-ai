@@ -10,6 +10,7 @@ from datetime import timedelta
 
 import pytest
 from logfire.testing import CaptureLogfire
+from opentelemetry.sdk.trace import ReadableSpan
 
 try:
     from temporalio import workflow
@@ -139,6 +140,28 @@ async def client_with_logfire(client: Client, capfire: CaptureLogfire) -> AsyncI
         Agent.instrument_all(False)
 
 
+def _finished_spans(capfire: CaptureLogfire) -> list[ReadableSpan]:
+    """The spans recorded, without the `pending_span` placeholder Logfire also exports for each span while it's open."""
+    return [
+        span
+        for span in capfire.exporter.exported_spans
+        if (span.attributes or {}).get('logfire.span_type') != 'pending_span'
+    ]
+
+
+def _describe(spans: list[ReadableSpan]) -> str:
+    """Every span with its parent and attributes, for a failure message that shows the trace's shape."""
+    return '\n'.join(
+        f'{span.name} id={span.context.span_id if span.context else None} '
+        f'parent={span.parent.span_id if span.parent else None} attributes={dict(span.attributes or {})}'
+        for span in spans
+    )
+
+
+def _sub_agents_attributes(span: ReadableSpan) -> dict[str, object]:
+    return {key: value for key, value in (span.attributes or {}).items() if key.startswith('pydantic_ai.sub_agents.')}
+
+
 async def test_a_delegation_in_a_tool_activity_records_how_it_ended(
     client_with_logfire: Client, capfire: CaptureLogfire
 ) -> None:
@@ -162,30 +185,71 @@ async def test_a_delegation_in_a_tool_activity_records_how_it_ended(
         )
     assert output == 'from the worker'
 
-    # Logfire also exports a `pending_span` placeholder for each span while it's open; only the spans themselves count.
-    spans = [
-        span
-        for span in capfire.exporter.exported_spans
-        if (span.attributes or {}).get('logfire.span_type') != 'pending_span'
-    ]
+    spans = _finished_spans(capfire)
     calls = {span.context.span_id for span in spans if span.name == 'execute_tool delegate_task' and span.context}
     ended_spans = [span for span in spans if span.name == 'sub_agents delegation ended']
-    seen = '\n'.join(
-        f'{span.name} id={span.context.span_id if span.context else None} '
-        f'parent={span.parent.span_id if span.parent else None} attributes={dict(span.attributes or {})}'
-        for span in spans
-    )
+    seen = _describe(spans)
     assert len(calls) == 1, seen
     assert len(ended_spans) == 1, seen
     [ended] = ended_spans
     # Under the call's `execute_tool` span.
     assert ended.parent is not None and ended.parent.span_id in calls, seen
-    attributes = ended.attributes or {}
-    assert {key: value for key, value in attributes.items() if key.startswith('pydantic_ai.sub_agents.')} == {
+    assert _sub_agents_attributes(ended) == {
         'pydantic_ai.sub_agents.agent_name': 'worker',
         'pydantic_ai.sub_agents.outcome': 'ok',
         'pydantic_ai.sub_agents.model': 'function:function:_worker:',
     }
+
+
+traced_unit_agent = Agent(
+    _delegator({'agent_name': 'worker', 'task': 'Work on it'}),
+    name='traced_unit_delegating_agent',
+    deps_type=type(None),
+    capabilities=[
+        # Creating agents makes the toolset run in the workflow, with each delegation in an activity of its own.
+        SubAgents[None](agents=[SubAgent(worker)], dynamic_agents=DynamicAgents()),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class TracedUnitWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await traced_unit_agent.run(prompt)).output
+
+
+async def test_a_delegation_in_its_own_activity_records_how_it_ended_once(
+    client_with_logfire: Client, capfire: CaptureLogfire
+) -> None:
+    """The workflow puts the outcome on the call's span; the delegation's activity, which can't reach it, adds nothing."""
+    async with Worker(
+        client_with_logfire,
+        task_queue=TASK_QUEUE,
+        workflows=[TracedUnitWorkflow],
+        plugins=[AgentPlugin(traced_unit_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client_with_logfire.execute_workflow(
+            TracedUnitWorkflow.run,
+            'Delegate it',
+            id='test_subagents_temporal_traced_unit',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert output == 'from the worker'
+
+    spans = _finished_spans(capfire)
+    seen = _describe(spans)
+    calls = [span for span in spans if span.name == 'execute_tool delegate_task']
+    assert len(calls) == 1, seen
+    assert [span for span in spans if span.name == 'sub_agents delegation ended'] == [], seen
+    # The activity doesn't return the model that answered.
+    assert _sub_agents_attributes(calls[0]) == {
+        'pydantic_ai.sub_agents.agent_name': 'worker',
+        'pydantic_ai.sub_agents.outcome': 'ok',
+    }, seen
 
 
 fast = FunctionModel(_worker)

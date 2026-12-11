@@ -79,7 +79,7 @@ class TaskTelemetry:
     content.
     """
 
-    ctx: RunContext[Any]
+    ctx: RunContext[object]
     """The delegating run's context, as the context of the capability its decisions are recorded for."""
     configured_names: frozenset[str] = frozenset()
     """Agent names the application configured. Any other name was chosen by the model, by creating that agent, so it
