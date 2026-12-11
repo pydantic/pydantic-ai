@@ -36,7 +36,7 @@ flowchart TB
 ```
 
 !!! warning "Best effort, not a security boundary"
-    `Permissions` checks a call's tool name, arguments and command text against your rules and mode. It keeps an agent from writing files or running commands without a person noticing, but it doesn't stop an agent that works around it: a command can have the same effect through a spelling, flag or program that no rule names, and an allowed command can start others. For work you don't trust, run the agent in a [sandboxed workspace](../workspace.md), and authorize sensitive actions inside the tool itself.
+    `Permissions` checks a call's tool name, arguments and command text against your rules and mode. It keeps an agent from writing files or running commands without a person noticing, but it doesn't stop an agent that works around it: a command can have the same effect through a spelling, flag or program that no rule names, and an allowed command can start others. For work you don't trust, run the agent in a [sandboxed workspace](../workspace.md#your-machine-or-a-sandbox), and authorize sensitive actions inside the tool itself.
 
 ## The problem
 
