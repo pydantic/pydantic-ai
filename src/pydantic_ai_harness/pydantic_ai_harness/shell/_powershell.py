@@ -196,14 +196,14 @@ try {{
 [Console]::Out.Write([Convert]::ToBase64String($buffer, 0, $read))"""
 
 
-def liveness_script(pid: int, started: str) -> str:
+def liveness_script(pid: int, started: int | None) -> str:
     """PowerShell that exits 0 only while the process with `pid` still has the start time `started`."""
-    if not started:
+    if started is None:
         return f'if (Get-Process -Id {pid} -ErrorAction Ignore) {{ exit 0 }} else {{ exit 1 }}'
     return (
-        f'$started = {started!r}\n'
+        f'$started = {started}\n'
         f'try {{ $current = "$((Get-Process -Id {pid} -ErrorAction Stop).StartTime.ToFileTimeUtc())" }} catch {{ exit 1 }}\n'
-        'if ($current -eq $started) { exit 0 } else { exit 1 }'
+        'if ($current -eq "$started") { exit 0 } else { exit 1 }'
     )
 
 

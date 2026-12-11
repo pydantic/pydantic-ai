@@ -90,7 +90,7 @@ class _WindowsWorkspaceBackend:
 
     async def read_bytes(self, path: str) -> bytes:
         if path.endswith('wrapper.started'):
-            return b'42-started'
+            return b'134000000000000000'
         if path.endswith('status.json'):
             self.status_reads += 1
             return b'{"pid": 42, "exit_code": null}'
@@ -119,7 +119,7 @@ class _WindowsWorkspaceBackend:
         self.commands.append(command)
         if isinstance(command, str) and command.startswith('if (Get-Process -Id '):
             return CommandResult(stdout='', stderr='', exit_code=0 if self.alive else 1)
-        if isinstance(command, str) and command.startswith('$started ='):
+        if isinstance(command, str) and command.startswith('$started = 134000000000000000'):
             return CommandResult(stdout='', stderr='', exit_code=0 if self.alive else 1)
         return CommandResult(stdout='42 -\n', stderr='', exit_code=0)
 

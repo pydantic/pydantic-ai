@@ -530,13 +530,14 @@ class Job:
             # Windows reuses PIDs soon, so identity is the start time the launcher recorded in
             # `wrapper.started` (as `Job.kill`'s stop script compares): a reused PID is not the supervisor.
             try:
-                started = (
+                started: int | None = int(
                     (await self.workspace.read_bytes(self.workspace.paths.join(self.directory, 'wrapper.started')))
                     .decode()
                     .strip()
                 )
-            except (FileNotFoundError, UnicodeDecodeError):
-                started = ''
+            except (FileNotFoundError, UnicodeDecodeError, ValueError):
+                # Unparsable `wrapper.started` (a command rewrote it): fall back to bare PID existence.
+                started = None
             script = _powershell.liveness_script(self.pid, started)
             result = await self.workspace.run(script, shell=True, timeout=CONTROL_TIMEOUT)
             return result.exit_code == 0

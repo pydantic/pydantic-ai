@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncGenerator, Callable, Generator
-from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass, replace
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import anyio
@@ -230,7 +230,16 @@ class ShellJobWatcher:
 
     def reports(self) -> ShellJobReports:
         """The run capability that delivers this watcher's completion notices into a run."""
-        return ShellJobReports(watcher=self)
+        return ShellJobReports(
+            _drain_when_idle=self._drain_when_idle,
+            _acknowledge=self._acknowledge,
+            _note_observed=self._note_shell_observed,
+            _receiving=self._receiving,
+            _conversation_id=self._conversation_id,
+            _is_active=lambda: self.active,
+            _on_backgrounded=self.on_job_started,
+            _on_collected=self.on_job_collected,
+        )
 
     def wake_if_waiting(self) -> None:
         """Wake the active conversation when it already has pending completion notices (e.g. after resume)."""
@@ -252,7 +261,7 @@ class ShellJobWatcher:
             self._pending.pop(conversation_id, None)
             self._settled_jobs.pop(conversation_id, None)
             self._known.pop(conversation_id, None)
-            self._observed.pop(conversation_id, None)  # pragma: no cover
+            self._observed.pop(conversation_id, None)
         self._drop_in_flight(job_id=None, conversation_id=conversation_id)
 
     def waiting(self, conversation_id: str) -> bool:
@@ -477,9 +486,20 @@ class ShellJobWatcher:
 
 @dataclass(kw_only=True)
 class ShellJobReports(AbstractCapability[object]):
-    """Deliver finished background shell job notices into a run via core's queued-message seam."""
+    """Deliver finished background shell job notices into a run via core's queued-message seam.
 
-    watcher: ShellJobWatcher
+    Construct via `ShellJobWatcher.reports()`, which binds the watcher's operations; direct construction
+    needs the same callables.
+    """
+
+    _drain_when_idle: Callable[[str | None], None] = field(repr=False)
+    _acknowledge: Callable[[str], None] = field(repr=False)
+    _note_observed: Callable[[str | None, ToolCallPart, object], None] = field(repr=False)
+    _receiving: Callable[..., AbstractContextManager[None]] = field(repr=False)
+    _conversation_id: Callable[[], str] = field(repr=False)
+    _is_active: Callable[[], bool] = field(repr=False)
+    _on_backgrounded: Callable[[BackgroundShellJob], None] = field(repr=False)
+    _on_collected: Callable[..., None] = field(repr=False)
     id: str | None = 'shell_job_reports'
 
     async def after_node_run(
@@ -491,23 +511,23 @@ class ShellJobReports(AbstractCapability[object]):
     ) -> NodeResult[object]:
         """Enqueue uncollected mid-turn completion notices as `'when_idle'` right before the run ends."""
         if isinstance(result, End) and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
-            self.watcher._drain_when_idle(ctx.conversation_id)  # pyright: ignore[reportPrivateUsage]
+            self._drain_when_idle(ctx.conversation_id)
         return result
 
     @on_event(EnqueuedMessagesEvent)
     async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
-        self.watcher._acknowledge(event.enqueue_id)  # pyright: ignore[reportPrivateUsage]
+        self._acknowledge(event.enqueue_id)
 
     @on_event(CommandCollectedEvent)
     async def job_collected(self, ctx: RunContext[object], event: CommandCollectedEvent) -> None:
-        self.watcher.on_job_collected(event.job_id, conversation_id=ctx.conversation_id)
+        self._on_collected(event.job_id, conversation_id=ctx.conversation_id)
 
     @on_event(CommandBackgroundedEvent)
     async def job_backgrounded(self, ctx: RunContext[object], event: CommandBackgroundedEvent) -> None:
         """Watch a job once its launch emitted `CommandBackgroundedEvent`."""
         job = event.job
         if job is not None:
-            self.watcher.on_job_started(job)
+            self._on_backgrounded(job)
 
     async def after_tool_execute(
         self,
@@ -519,14 +539,14 @@ class ShellJobReports(AbstractCapability[object]):
         result: Any,
     ) -> Any:
         """Settle jobs a tool result in this run already showed finished, before the end-of-run drain."""
-        self.watcher._note_shell_observed(ctx.conversation_id, call, result)  # pyright: ignore[reportPrivateUsage]
+        self._note_observed(ctx.conversation_id, call, result)
         return result
 
     def get_instructions(self) -> Callable[[RunContext[object]], InstructionPart]:
         """Tell the model about automatic background-job notifications when active, cache-safely."""
 
         def _instructions(ctx: RunContext[object]) -> InstructionPart:
-            has_shell, has_start = _launch_tool_kinds(ctx) if self.watcher.active else (False, False)
+            has_shell, has_start = _launch_tool_kinds(ctx) if self._is_active() else (False, False)
             text = _JOB_NOTIFICATION_HINT if (has_shell or has_start) else ''
             return InstructionPart(text, dynamic=True, name='notifications', on_change='append')
 
@@ -534,7 +554,7 @@ class ShellJobReports(AbstractCapability[object]):
 
     async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         """Replace the `shell` description's no-notification sentence while this watcher notifies."""
-        if not self.watcher.active:
+        if not self._is_active():
             return tool_defs
         has_shell, _has_start = _launch_tool_kinds(ctx)
         if not has_shell:
@@ -552,8 +572,8 @@ class ShellJobReports(AbstractCapability[object]):
         def deliver(completion: _CompletedJob, priority: PendingMessagePriority) -> str | None:
             return enqueue_while_open(ctx, _completion_part(completion), priority=priority)
 
-        with self.watcher._receiving(  # pyright: ignore[reportPrivateUsage]
-            conversation_id=ctx.conversation_id or self.watcher._conversation_id(),  # pyright: ignore[reportPrivateUsage]
+        with self._receiving(
+            conversation_id=ctx.conversation_id or self._conversation_id(),
             deliver=deliver,
             dequeue=ctx.dequeue,
         ):
