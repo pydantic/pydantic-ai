@@ -17,14 +17,20 @@ from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import Annotated, Any, Literal, TypeAlias, cast
 
-from pydantic import Discriminator, Field, StrictBool, Tag
+from pydantic import Discriminator, Field, ModelWrapValidatorHandler, StrictBool, Tag, model_validator
 from pydantic_core import to_jsonable_python
 
 from . import _utils
 from .exceptions import ModelRetry, ToolFailed, UserError
 
 # TODO(v3): remove `RetryPromptPart`
-from .messages import RetryPromptPart, ToolCallPart, ToolReturn  # pyright: ignore[reportDeprecated]
+from .messages import (
+    RetryPromptPart,  # pyright: ignore[reportDeprecated]
+    ToolCallPart,
+    ToolReturn,
+    _files_stored_apart,  # pyright: ignore[reportPrivateUsage]
+    _sanitize_answered_tool_return,  # pyright: ignore[reportPrivateUsage]
+)
 
 DeferredToolKind: TypeAlias = Literal['approval', 'question', 'external']
 """What a deferred tool call waits for.
@@ -264,6 +270,35 @@ class DeferredToolResults:
 
     __setstate__ = _utils.dataclass_setstate
 
+    @model_validator(mode='wrap')
+    @classmethod
+    def _validate_calls_as_data(
+        cls, value: Any, handler: ModelWrapValidatorHandler[DeferredToolResults]
+    ) -> DeferredToolResults:
+        """Load a `ToolReturn` in `calls` with its files from its typed `files` only, and its values as data.
+
+        Whoever answers the calls writes them, so a `content_file_digests` in one designates no files, and a
+        `ToolReturn` without `files` has none. An instance passed in Python is kept as it is.
+        """
+        if not isinstance(value, Mapping):
+            return handler(value)
+        token = _files_stored_apart.set(True)
+        try:
+            results = handler(value)
+        finally:
+            _files_stored_apart.reset(token)
+        raw_calls = cast(Mapping[str, Any], value).get('calls')
+        if not isinstance(raw_calls, Mapping):
+            return results
+        answered = cast(Mapping[str, Any], raw_calls)
+        for tool_call_id, result in results.calls.items():
+            # OPEN QUESTION, decided here only: whether the files a `ToolReturn` answered in JSON form types get
+            # `sanitize_messages`' default file rules, as a UI adapter's client-side tool output does, or keep the
+            # trust of a `ToolReturn` built in Python. They're sanitized for now.
+            if isinstance(result, ToolReturn) and isinstance(answered.get(tool_call_id), Mapping):
+                results.calls[tool_call_id] = _sanitize_answered_tool_return(cast(ToolReturn[Any], result))
+        return results
+
     def update(self, other: DeferredToolResults) -> None:
         """Update this `DeferredToolResults` with entries from another, in-place."""
         self.approvals.update(other.approvals)
@@ -328,6 +363,9 @@ def wrap_plain_call_values(results: DeferredToolResults, *, by_alias: bool) -> D
     would read back as that result. Serialize this instead of `results` wherever the serialized form is read back,
     passing the `by_alias` the serialization uses, so each value reads back as what it was. Each value is dumped
     once, and the dump that was checked is the one serialized; any other plain value reads back as that data.
+
+    It keeps a value from reading back as a different kind of result, not as files: a `ToolReturn` in `calls` loads
+    its files only from its typed `files`, so its data reads back as data either way.
     """
     call_result_types = _utils.get_union_args(DeferredToolCallResult)
     calls: dict[str, Any] = {}
