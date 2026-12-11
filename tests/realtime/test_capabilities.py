@@ -24,6 +24,7 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai._deferred_capabilities import LoadCapabilityCallPart, LoadCapabilityReturnPart
 from pydantic_ai._instrumentation import get_instructions
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities import (
     BatchModelRequests,
     Capability,
@@ -599,11 +600,35 @@ async def test_run_hook_history_edits_reach_the_seed() -> None:
     assert 'secret' not in str(replayed)
 
 
+def _system_prompts(message: ModelMessage) -> list[str]:
+    return [part.content for part in message.parts if isinstance(part, SystemPromptPart)]
+
+
+async def test_empty_processed_seed_uses_agent_system_prompt() -> None:
+    """A seed emptied by a history processor opens the session with the agent's system prompt."""
+    agent: Agent[None, str] = Agent(system_prompt='Agent system prompt.', deps_type=type(None))
+    model = _RecordingModel()
+
+    async with agent.realtime(
+        model,
+        capabilities=[ProcessHistory(lambda messages: [])],
+        message_history=_SECRET_HISTORY,
+    ).session() as session:
+        async for _event in session:
+            pass
+
+    assert model.messages is not None
+    assert _system_prompts(model.messages[0]) == ['Agent system prompt.']
+    assert _system_prompts(session.all_messages()[0]) == ['Agent system prompt.']
+    assert 'secret' not in str(model.messages)
+    assert 'secret' not in str(session.all_messages())
+
+
 async def test_process_history_sees_reevaluated_dynamic_system_prompts() -> None:
     """Seeded dynamic system prompts are re-evaluated before the processors run, as in a standard run.
 
     So a processor that redacts what a dynamic system prompt injects also redacts its current content, and a
-    processor that empties the history doesn't make the session add the agent's fresh system prompts.
+    processor that empties the history opens a fresh session with the agent's system prompts.
     """
     agent = Agent(deps_type=type(None))
 
@@ -613,7 +638,7 @@ async def test_process_history_sees_reevaluated_dynamic_system_prompts() -> None
 
     @agent.system_prompt
     def fresh() -> str:
-        return 'Fresh system prompt.'  # pragma: no cover
+        return 'Fresh system prompt.'
 
     seeded: list[ModelMessage] = [
         ModelRequest(parts=[SystemPromptPart('Account secret-00.', dynamic_ref=account.__qualname__)]),
@@ -635,11 +660,12 @@ async def test_process_history_sees_reevaluated_dynamic_system_prompts() -> None
     assert 'secret-99' in seen[0]
     assert model.messages is not None
     assert 'secret' not in str(model.messages)
+    assert 'Fresh system prompt.' not in str(model.messages)
 
     model = _RecordingModel()
     await _drain(agent, model, capabilities=[ProcessHistory(lambda messages: [])], message_history=seeded)
     assert model.messages is not None
-    assert 'Fresh system prompt.' not in str(model.messages)
+    assert _system_prompts(model.messages[0]) == ['Account secret-99.', 'Fresh system prompt.']
 
     # A processor reading `ctx.messages` rather than its argument sees the re-evaluated prompt too.
     from_ctx: list[str] = []
@@ -1060,6 +1086,46 @@ async def test_local_fallback_tool_is_dispatched_through_tool_manager() -> None:
     result_part = result_event.part
     assert isinstance(result_part, ToolReturnPart)
     assert (result_part.tool_name, result_part.content) == ('local_search', 'result for hello')
+
+
+async def test_current_run_context_is_set_for_a_session_tool_and_hooks() -> None:
+    """Hooks and tools in a realtime session find the session's run, and a tool call its own context, through `get_current_run_context()`."""
+    seen: dict[str, tuple[str | None, str | None, str | None] | None] = {}
+
+    def current() -> tuple[str | None, str | None, str | None] | None:
+        ctx = get_current_run_context()
+        return None if ctx is None else (ctx.run_id, ctx.tool_name, ctx.tool_call_id)
+
+    def lookup(query: str) -> str:
+        seen['tool'] = current()
+        return query
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen['before_run'] = current()
+
+        async def before_tool_execute(
+            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            seen['before_tool_execute'] = current()
+            return args
+
+    agent = Agent(deps_type=type(None), tools=[lookup], capabilities=[Probe()])
+    model = _RecordingModel(
+        connection_events=[ToolCall(tool_call_id='tc_1', tool_name='lookup', args='{"query": "hi"}'), ResponseDone()]
+    )
+    async with agent.realtime(model).session() as session:
+        async for _ in session:
+            pass
+
+    assert session.result is not None
+    run_id = session.result.run_id
+    assert seen == {
+        'before_run': (run_id, None, None),
+        'before_tool_execute': (run_id, 'lookup', 'tc_1'),
+        'tool': (run_id, 'lookup', 'tc_1'),
+    }
+    assert get_current_run_context() is None
 
 
 async def test_run_lifecycle_hooks_fire_for_a_session() -> None:

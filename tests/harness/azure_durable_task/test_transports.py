@@ -641,6 +641,21 @@ def test_mcp_discovery_instructions_and_calls(durable_worker: 'InMemoryWorker') 
     ]
 
 
+def test_mcp_app_tool_input_crosses_into_its_activity(durable_worker: 'InMemoryWorker') -> None:
+    with try_import() as mcp_imports:
+        from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
+    if not mcp_imports():
+        # Optional-extra probes can skip here; all-extras coverage does not.
+        pytest.skip('mcp not installed')  # pragma: lax no cover
+
+    agent = Agent(
+        mcp_app_model(), name='mcp_app', toolsets=[mcp_app_toolset()], capabilities=[AzureDurableTaskDurability()]
+    )
+    with registered_agent(durable_worker, agent):
+        assert run_agent(durable_worker, agent, 'Hi', deps=None).output == "{'city': 'a'}"
+    assert 'mcp_app__mcp_server__app.call_tool' in durable_worker.activity_calls
+
+
 async def test_model_request_transport_carries_the_attempt() -> None:
     """The activity gets the attempt at the request step, which its stream events record as their origin's.
 

@@ -37,17 +37,18 @@ from douwebot_opencode_run import (
     AnswerInvalid,
     AnswerRejected,
     Provider,
+    run_opencode,
+    run_vibe,
     run_with_fallback,
+    step_tokens,
 )
-from pr_review_checks import CHECKS, GENERAL, ReviewCheck, changed_files, select
+from pr_review_checks import AREA_LABELER, CHECKS, GENERAL, ReviewCheck, changed_files, select
+from review_areas import AREAS
 from run_pr_review_check import (
     Usage,
     build_prompt,
     check_result,
     report_privately,
-    run_opencode,
-    run_vibe,
-    step_tokens,
     strip_instructions,
     write_context,
 )
@@ -318,7 +319,7 @@ def expire_budget(monkeypatch: pytest.MonkeyPatch) -> list[float]:
         def cancel(self) -> None:
             pass
 
-    monkeypatch.setattr(run_pr_review_check.threading, 'Timer', ImmediateTimer)
+    monkeypatch.setattr(douwebot_opencode_run.threading, 'Timer', ImmediateTimer)
     return budgets
 
 
@@ -466,7 +467,7 @@ def exported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, 
     (tmp_path / 'workspace' / 'pr-head').mkdir(parents=True)
     stubs: dict[str, object] = {
         'changed_files': [],
-        'select': {'general': ['a.py']},
+        'select_checks': {'general': ['a.py']},
         'write_context': tmp_path,
         'build_prompt': '',
     }
@@ -541,9 +542,27 @@ def _runs_of(review: dict[str, object], runs: list[dict[str, object]]) -> list[d
 
 
 def _run(
-    provider: Provider, attempt: int, failure: Mapping[str, object], *, steps: int, tokens: int
+    provider: Provider,
+    attempt: int,
+    failure: Mapping[str, object],
+    *,
+    steps: int,
+    tokens: int,
+    input_tokens: int | None = None,
+    output_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    reasoning_tokens: int = 0,
 ) -> dict[str, object]:
     """The attributes of a run's span; `failure` names how its process failed, without the attribute prefix."""
+    if input_tokens is None:
+        # `_step(10)` emits 10 input, 1 output and 10 cache-read (total 21); `vibe_export` emits 10/5/20 (total 35).
+        if tokens == 21:
+            input_tokens, output_tokens, cache_read_tokens = 10, 1, 10
+        elif provider.cli == 'vibe' and tokens in (35, 70):
+            factor = tokens // 35
+            input_tokens, output_tokens, cache_read_tokens = 10 * factor, 5 * factor, 20 * factor
+        else:
+            input_tokens = tokens
     return {
         **REVIEW_ATTRIBUTES,
         'github.job': 'review',
@@ -553,6 +572,10 @@ def _run(
         'opencode_fallback.model': provider.model,
         'opencode_fallback.steps': str(steps),
         'opencode_fallback.tokens': str(tokens),
+        'opencode_fallback.input_tokens': str(input_tokens),
+        'opencode_fallback.output_tokens': str(output_tokens),
+        'opencode_fallback.cache_read_tokens': str(cache_read_tokens),
+        'opencode_fallback.reasoning_tokens': str(reasoning_tokens),
         **{f'opencode_fallback.{key}': value for key, value in failure.items()},
     }
 
@@ -1174,7 +1197,7 @@ def test_correction_turn_stopped_at_its_time_budget_ends_the_review_incomplete(
     Its run served, so its span marks the turn without marking the run rejected.
     """
     _fake_opencode(tmp_path, monkeypatch, _correcting_go(tmp_path, _in_session('ses_review', 'Still reading.', 7), []))
-    review = run_pr_review_check.run_opencode
+    review = douwebot_opencode_run.run_opencode
 
     def stopped_turn(
         command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
@@ -1184,7 +1207,7 @@ def test_correction_turn_stopped_at_its_time_budget_ends_the_review_incomplete(
             return Usage(stopped=True)
         return review(command, prompt, cwd=cwd, env=env, log=log, seconds=seconds)
 
-    monkeypatch.setattr(run_pr_review_check, 'run_opencode', stopped_turn)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', stopped_turn)
     monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
     run_pr_review_check.main()
     assert (
@@ -1266,7 +1289,7 @@ def test_cancelled_review_exports_its_span(
         os.kill(os.getpid(), signum)
         raise AssertionError(f'{signum.name} did not interrupt the review')
 
-    monkeypatch.setattr(run_pr_review_check, 'run_opencode', cancelled)
+    monkeypatch.setattr(douwebot_opencode_run, 'run_opencode', cancelled)
     with pytest.raises(KeyboardInterrupt):
         run_pr_review_check.main()
     run, span = exported
@@ -1429,7 +1452,14 @@ def test_only_a_repository_variable_picks_the_reviews_secrets() -> None:
     [env] = [step['env'] for step in steps if step.get('name') == 'Review with OpenCode']
     assert env['PR_REVIEW_MODEL_CHAIN'] == '${{ vars.PR_REVIEW_MODEL_CHAIN }}'
     linked = {secret for _, secret in CHAIN_LINKS if secret}
-    assert linked == {'OPENCODE_API_KEY', 'OPENCODE_API_KEY_2', 'ZAI_API_KEY', 'MISTRAL_API_KEY', 'MISTRAL_API_KEY_2'}
+    assert linked == {
+        'OPENCODE_API_KEY',
+        'OPENCODE_API_KEY_2',
+        'ZAI_API_KEY',
+        'MISTRAL_API_KEY',
+        'MISTRAL_API_KEY_2',
+        'REFUSELESS_API_KEY',
+    }
     assert {name: env[name] for name in linked} == {name: f'${{{{ secrets.{name} }}}}' for name in linked}
 
 
@@ -1625,3 +1655,48 @@ def test_private_report_reaches_slack_escaped(monkeypatch: pytest.MonkeyPatch) -
     assert "&lt;https://x|y&gt; &lt;!channel&gt; &amp; '''done'''" in text
     assert '<' not in text and text.count('```') == 2
     assert len(text) < 3200
+
+
+def test_labeler_result_keeps_areas_and_no_findings_or_private_report(tmp_path: Path) -> None:
+    """The labeler reports areas only: a finding or a private report it adds goes nowhere."""
+    answer = json.loads(_result('a.py'))
+    answer |= {'areas': [{'area': 'pax', 'evidence': 'Edits Pax.'}], 'private_report': 'pre-existing issue'}
+    result, private_report = check_result(
+        AREA_LABELER, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED
+    )
+    assert (result.findings, result.dropped, private_report) == ([], {}, '')
+    assert [(claim.area, claim.evidence) for claim in result.areas] == [('pax', 'Edits Pax.')]
+
+
+def test_other_checks_drop_areas(tmp_path: Path) -> None:
+    """Only the labeler's areas leave the job."""
+    answer = json.loads(_result()) | {'areas': [{'area': 'pax', 'evidence': 'x'}]}
+    result, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED)
+    assert result.areas == []
+
+
+def test_odd_areas_never_invalidate_an_answer(tmp_path: Path) -> None:
+    """Every check's answer carries `areas`, so a made-up id or a long list must not reject a security check's answer."""
+    junk = [{'area': 'x' * 500, 'evidence': 'y'}] * 100
+    answer = json.loads(_result()) | {'areas': junk}
+    result, _ = check_result(CHECK, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED)
+    assert (result.outcome, result.areas) == ('COMPLETE', [])
+
+
+def test_labeler_keeps_only_known_areas(tmp_path: Path) -> None:
+    """The labeler drops ids outside the table rather than failing its answer."""
+    claims = [{'area': 'x' * 500, 'evidence': 'y'}, {'area': 'pax', 'evidence': 'Edits Pax.'}]
+    answer = json.loads(_result('a.py')) | {'areas': claims}
+    result, _ = check_result(
+        AREA_LABELER, ['a.py'], _stream(tmp_path, json.dumps(answer)), Usage(steps=1), changed=CHANGED
+    )
+    assert [claim.area for claim in result.areas] == ['pax']
+
+
+def test_labeler_prompt_lists_every_area() -> None:
+    """The prompt carries the area table, so the model can only pick ids the publisher accepts."""
+    workspace = Path(__file__).parents[2]
+    context = workspace / '.github' / '.pr-review-checks' / 'area-labeler'
+    prompt = build_prompt(AREA_LABELER, context, workspace, pr_number=1, repository='o/r', cli='opencode')
+    assert all(f'`{area.id}`' in prompt for area in AREAS)
+    assert '{areas}' not in prompt

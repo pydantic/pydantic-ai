@@ -14,7 +14,12 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pydantic_ai import Agent, ModelRetry, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, WrapModelRequestHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    CompactionThreshold,
+    WrapModelRequestHandler,
+)
 from pydantic_ai.exceptions import SkipModelRequest
 from pydantic_ai.messages import (
     ModelMessage,
@@ -445,7 +450,11 @@ class TestDetectLoops:
         # in history, but they were recorded as they arrived.
         agent = Agent(
             _scripted(*[[_call('describe', {'path': str(index)})] for index in range(8)]),
-            capabilities=[ClearToolResults(max_messages=6, keep_pairs=1, clear_tool_inputs=True), detector],
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                ClearToolResults(keep_pairs=1, clear_tool_inputs=True),
+                detector,
+            ],
         )
 
         @agent.tool_plain
@@ -472,7 +481,11 @@ class TestDetectLoops:
 
         agent = Agent(
             FunctionModel(model),
-            capabilities=[SlidingWindowCompaction(max_messages=6, keep_messages=4), DetectLoops(action=record)],
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SlidingWindowCompaction(keep_messages=4),
+                DetectLoops(action=record),
+            ],
         )
 
         @agent.tool_plain
@@ -508,7 +521,7 @@ class TestDetectLoops:
         # Listed first, `ClearToolResults` would clear the newest results before they were read.
         agent = Agent(
             _scripted(*[[_call('poll', {'job': 'build'})]] * 4),
-            capabilities=[ClearToolResults(max_messages=1, keep_pairs=0), detector],
+            capabilities=[CompactionThreshold(tokens=1), ClearToolResults(keep_pairs=0), detector],
         )
         progress = count()
 

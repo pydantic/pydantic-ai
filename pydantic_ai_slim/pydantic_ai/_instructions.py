@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponsePart,
     ModelSettingsDeltaPart,
+    _delta_source_for_authority,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.template import TemplateStr
@@ -863,7 +864,11 @@ def restated_lowered_instructions(
     loaded = {*LoadedInstructionValues.of(original).values, *LoadedInstructionValues.of(compacted).values}
     kept = {part.id for _, part in loaded_window_parts(compacted) if is_lowered_statement(part)}
     return [
-        InstructionDeltaPart(id=instruction_id, content=statement.text, authority=statement.authority)
+        InstructionDeltaPart(
+            id=instruction_id,
+            content=statement.text,
+            source=_delta_source_for_authority(instruction_id, statement.authority),
+        )
         for instruction_id, statement in LoweredInstructions.of(original).fold.statements.items()
         if instruction_id not in kept and _loaded_block_capability_id(instruction_id) not in loaded
     ]
@@ -928,12 +933,16 @@ def update_lowered_instruction_history(
         if _loaded_block_capability_id(instruction_id) not in loaded
     }
     changes = [
-        InstructionDeltaPart(id=instruction_id, content=content, authority=authority)
+        InstructionDeltaPart(
+            id=instruction_id, content=content, source=_delta_source_for_authority(instruction_id, authority)
+        )
         for instruction_id, (content, authority) in current.items()
         if _state.differs(recorded.get(instruction_id), content, authority)
     ]
     changes.extend(
-        InstructionDeltaPart(id=instruction_id, content=None, authority=statement.authority)
+        InstructionDeltaPart(
+            id=instruction_id, content=None, source=_delta_source_for_authority(instruction_id, statement.authority)
+        )
         for instruction_id, statement in recorded.items()
         if instruction_id not in current
     )
@@ -1221,7 +1230,9 @@ def _instruction_change(
     A change below `'operator'` is rendered as framed data, never as a diff, so it records no hash.
     """
     if authority != 'operator':
-        return InstructionDeltaPart(id=instruction_id, content=content, authority=authority)
+        return InstructionDeltaPart(
+            id=instruction_id, content=content, source=_delta_source_for_authority(instruction_id, authority)
+        )
     base_hash = _state.text_hash(previous) if previous is not None and content is not None else None
     return InstructionDeltaPart(id=instruction_id, content=content, base_hash=base_hash)
 
