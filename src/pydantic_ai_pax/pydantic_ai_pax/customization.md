@@ -731,8 +731,8 @@ changing saved settings), Pax loads no plugins (no built-in Coder/ask_user,
 user, or project plugins) and /plugins reports them off. The agent keeps its
 model unless -m or PAX_MODEL/CLAI_MODEL overrides it (saved/project models do
 not). Code mode starts off until /set run.code_mode true. -p and --resume work
-as usual; --worktree, config and plugins reject --agent. Use a launcher.
-Pax adds no workspace: use LocalWorkspace('.').
+as usual; --worktree/config/plugins reject --agent. Use a launcher to pass
+plugins/builtin_plugins. Pax adds no workspace; LocalWorkspace('.').
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
@@ -772,9 +772,9 @@ ValueError.
 `/effort high` (or another listed value) saves it for that model; `/effort reset`
 removes it. Custom parameters stay unchanged: remove any
 that override effort with `/model settings` first. Models without one say so.
-Both `/effort` and `/fast` run mid-turn and apply to the active model's next
-request. `$MODEL[+EFFORT]` or a bare `+EFFORT` applies to that turn only
-(see reference#models-and-accounts).
+Both `/effort` and `/fast` run mid-turn and apply to the active model's
+next request. `$MODEL[+EFFORT]`/`+EFFORT` override one turn
+(reference#models-and-accounts).
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs

@@ -284,7 +284,7 @@ def _refuse_override_if_group(plugins: Sequence[AgentCapability[DepsT]], *, stoc
     if stock or group is None or not _group_supplies(group):
         return
     raise UserError(
-        "Per-prompt model overrides aren't available with this agent's capabilities; use `/model` for this turn."
+        "Per-prompt model overrides aren't available with this agent's capabilities; switch with `/model` instead."
     )
 
 
