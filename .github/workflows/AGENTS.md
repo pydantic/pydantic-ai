@@ -287,11 +287,12 @@ the comparison fails the gate. No verdict trusts the name of a merge group's bra
 
 The other two `Gate:` statuses are judged live too, for each carried pull request that is still open, because a status
 from admission can be stale by the time the pull request enters the queue: a wake-up cancelled by a newer event never
-re-evaluates it. As at admission, the run reads each pull request's reviews, review comments and resolved threads,
-and re-reads them with the pull request after evaluating, retrying up to three times and failing every gate when they
-keep changing. It applies the admission rules to the pull request's current head: the size label checks and the clean douwebot approval below, and the finding
-dispositions. A lookup that fails fails the status. `Gate: review findings dispositioned` is not a required check, so
-its merge-group status only reports. A carried pull request that merged or closed adds nothing to these two statuses.
+re-evaluates it. As at admission, the run reads each pull request's reviews, review comments and resolved threads, and
+re-reads them with the pull request after evaluating, retrying up to three times and failing every gate when they keep
+changing. It applies the admission rules to the pull request's current head: the size label checks and the clean
+douwebot approval below, and the finding dispositions. A lookup that fails fails the status. `Gate: review findings
+dispositioned` is not a required check, so its merge-group status only reports. A carried pull request that merged or
+closed adds nothing to these two statuses.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the

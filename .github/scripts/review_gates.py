@@ -741,8 +741,13 @@ def carried_pulls(queue: MergeQueue, group: str) -> list[CarriedPull]:
     return carried
 
 
-def _live_review_verdicts(queued: ReviewGitHub, pull: ReviewPullRequest, number: int) -> tuple[Verdict, Verdict, bool]:
-    """The `douwebot` and `dispositions` verdicts for a queued pull request, from one consistent read of its reviews."""
+def _live_review_verdicts(
+    queued: ReviewGitHub, pull: ReviewPullRequest, number: int
+) -> tuple[Verdict, Verdict, bool, ReviewPullRequest]:
+    """The `douwebot` and `dispositions` verdicts for a queued pull request, from one consistent read of its reviews.
+
+    Also returns the pull request read they were judged on, so the `.github/` verdict can use the same snapshot.
+    """
     for _ in range(3):
         reviews, comments, resolved = queued.reviews(), queued.review_comments(), queued.resolved_comment_ids()
         approval = douwebot_verdict(queued, pull, reviews, comments, resolved)
@@ -756,7 +761,7 @@ def _live_review_verdicts(queued: ReviewGitHub, pull: ReviewPullRequest, number:
             and queued.review_comments() == comments
             and queued.resolved_comment_ids() == resolved
         ):
-            return approval, dispositioned, lookup_failed
+            return approval, dispositioned, lookup_failed, pull
         pull = latest
     raise GateError(f'#{number} changed repeatedly while evaluating its reviews; retry the gate.')
 
@@ -798,7 +803,7 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
             elif pull.state != 'open':
                 verdict.failures.append(f'#{number} is closed without merging.')
             else:
-                approval, dispositioned, lookup_failed = _live_review_verdicts(queued, pull, number)
+                approval, dispositioned, lookup_failed, pull = _live_review_verdicts(queued, pull, number)
                 failed = failed or lookup_failed
                 for gate_verdict, result in (
                     (douwebot, approval),
