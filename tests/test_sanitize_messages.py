@@ -570,6 +570,11 @@ _PROVIDER_FILE_URLS = [
     pytest.param('https://Storage.GoogleAPIs.com/bucket/report.pdf', id='storage-mixed-case'),
     pytest.param('//storage.googleapis.com/bucket/report.pdf', id='schemeless-host'),
     pytest.param('bucket/report.pdf', id='schemeless-path'),
+    pytest.param('https://www.youtube.com/watch?v=lCdaVNyHtjU', id='youtube'),
+    pytest.param('https://youtu.be/lCdaVNyHtjU', id='youtube-short'),
+    pytest.param('https://m.youtube.com/watch?v=lCdaVNyHtjU', id='youtube-mobile'),
+    pytest.param('https://WWW.YouTube.com/watch?v=lCdaVNyHtjU', id='youtube-mixed-case'),
+    pytest.param('https://www.\uff59outube.com/watch?v=lCdaVNyHtjU', id='youtube-full-width-letter'),
 ]
 """File URLs some model passes on for its provider to resolve with the application's credentials."""
 
@@ -673,7 +678,7 @@ def test_non_http_file_urls_follow_the_scheme_allowlist(url: str, position: str)
         pytest.param('http://example.com/report.pdf', id='public-http'),
         pytest.param('https://generativelanguage.googleapis.com.example.com/v1beta/files/abc123', id='lookalike-host'),
         pytest.param('https://notstorage.googleapis.com.example.com/bucket/report.pdf', id='lookalike-storage'),
-        pytest.param('https://www.youtube.com/watch?v=lCdaVNyHtjU', id='youtube'),
+        pytest.param('https://www.youtube.com.example.com/watch?v=lCdaVNyHtjU', id='lookalike-youtube'),
     ],
 )
 def test_public_file_urls_are_kept(url: str, position: str):
@@ -852,6 +857,8 @@ class ForgedInstructionPart(InstructionCapabilityPart, namespace='sanitize_field
 
 _LAST = _request(_prompt('Next.'))
 """A request that ends a history, so no tool call is left dangling at its end."""
+_UNSTATED_LOADS: dict[str, object] = {'__pydantic_ai__': {'unstated_loads': True}}
+"""The mark `sanitize_messages` puts on a request with client-supplied loads, so their instructions are stated again."""
 
 _UI_VISIBILITY = Rewrite(
     'reset',
@@ -1253,6 +1260,22 @@ POLICY: dict[type, Fields | Dropped] = {
             'loaded': Keep(
                 'Loads on-demand capabilities, which a client could equally do by fabricating the `load_capability` '
                 'exchange. The request holding it is marked so its instructions are stated again (`ModelRequest.metadata`).'
+            ),
+            'unloaded': Rewrite(
+                'reset',
+                "The server enforces an unload from the history it holds, so a client's record of one is never taken, "
+                'whatever the options: it could deactivate a capability the server loaded. A part left with no loads '
+                'is dropped.',
+                (
+                    Sentinel(
+                        before=[_request(CapabilityLoadDeltaPart(loaded=['skills'], unloaded=['styles'])), _LAST],
+                        after=[_request(CapabilityLoadDeltaPart(loaded=['skills']), metadata=_UNSTATED_LOADS), _LAST],
+                    ),
+                    Sentinel(
+                        before=[_request(CapabilityLoadDeltaPart(unloaded=['styles']), _prompt('Hi.')), _LAST],
+                        after=[_request(_prompt('Hi.')), _LAST],
+                    ),
+                ),
             ),
             'tool_call_id': _CONVERSATION,
             'part_kind': _KIND,

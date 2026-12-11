@@ -300,7 +300,9 @@ def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[
     """
     latest = latest_compaction(messages)
     if latest is None:
-        part = CompactionPart(content=cleared_note(cleared), metadata={CLEARED_NOTE_METADATA: cleared})
+        part = CompactionPart(
+            content=cleared_note(cleared), kind='truncation', metadata={CLEARED_NOTE_METADATA: cleared}
+        )
         standing, rest = split_standing_prompt(messages)
         return [with_part(standing, part), *rest], part
     index, previous = latest
@@ -312,7 +314,7 @@ def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[
         cleared += earlier
     metadata[CLEARED_NOTE_METADATA] = cleared
     note = cleared_note(cleared)
-    part = CompactionPart(content=f'{text}\n\n{note}' if text else note, metadata=metadata)
+    part = CompactionPart(content=f'{text}\n\n{note}' if text else note, kind=previous.kind, metadata=metadata)
     holder = messages[index]
     assert isinstance(holder, ModelRequest), 'the caller declines after a provider compaction'
     rebuilt = replace(holder, parts=[part if p is previous else p for p in holder.parts])
@@ -422,7 +424,8 @@ async def _traced_compaction(
                     'pydantic_ai.compaction.receipt.tokens_dropped': receipt.dropped_tokens,
                     'pydantic_ai.compaction.receipt.by': receipt.by,
                 }
-                if receipt.handle is not None:
+                # The handle can be derived from an application's run id, so it's content the setting withholds.
+                if receipt.handle is not None and ctx.trace_include_content:
                     attributes['pydantic_ai.compaction.receipt.handle'] = receipt.handle
                 span.add_event(RECEIPT_EVENT_NAME, attributes)
     return result

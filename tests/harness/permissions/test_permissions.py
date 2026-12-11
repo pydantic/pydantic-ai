@@ -36,7 +36,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.tools import DeferredToolResults, RunContext, ToolApproved, ToolDefinition
+from pydantic_ai.tools import DeferredToolResults, RunContext, RunDurability, ToolApproved, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import (
     CommandResult,
@@ -68,6 +68,8 @@ from pydantic_ai_harness.permissions import (
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
 
+from .._recording_durability import RecordingDurability
+
 
 def _calls(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
     """A model that makes `calls` one per step, then answers with the last tool result it got."""
@@ -85,11 +87,11 @@ def _calls(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
     return FunctionModel(respond)
 
 
-class _DBOSDurability(AbstractCapability[None]):
-    in_durable_context = True
+class _DBOSDurability(RecordingDurability):
+    """A durability capability whose durable container is always executing, as inside a DBOS workflow."""
 
-
-_DBOSDurability.__module__ = 'pydantic_ai.durable_exec.dbos'
+    def __init__(self) -> None:
+        super().__init__(name='durable')
 
 
 def _return_metadata(messages: list[ModelMessage]) -> list[object]:
@@ -1392,17 +1394,23 @@ async def _held(
 ) -> list[str]:
     """Make `calls` in `auto` under `protected_paths=paths`, and say which a person was asked about."""
     person = _Denier()
+    # A real engine refuses a workspace attached at run time ("no capability supplied workspaces when the agent
+    # was constructed"), so with a run workspace a durable run is spoofed instead of attaching an engine.
+    spoof_durable = durable and workspace is not None
     agent = Agent[None, str](
         _calls(*calls),
         deps_type=type(None),
         tools=[_SHELL_TOOL, _WRITE_TOOL],
         capabilities=[
-            *([_DBOSDurability()] if durable else []),
+            *([_DBOSDurability()] if durable and not spoof_durable else []),
             Permissions('auto', protected_paths=paths, protected_commands=commands),
             HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
         ],
     )
-    await agent.run('go', workspace=None if workspace is None else Workspace(workspace))
+    with pytest.MonkeyPatch.context() as patch:
+        if spoof_durable:
+            patch.setattr(RunDurability, 'active', property(lambda self: True))
+        await agent.run('go', workspace=None if workspace is None else Workspace(workspace))
     assert all(asked.person_only for asked in person.asked)
     return [asked.subject for asked in person.asked]
 

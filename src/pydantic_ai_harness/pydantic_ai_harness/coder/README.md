@@ -176,9 +176,15 @@ Then capabilities that shape the run without adding tools:
 6. A private [`CompactionThreshold`](https://pydantic.dev/docs/ai/capabilities/compaction/#compacting-past-a-size-threshold)
    at 70% of the model's context window, or of 200,000 tokens when the model's window is unknown, and
    [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`()`, the only capability it compacts with: a summarizer bound next to `Coder` keeps its own threshold.
-7. A private [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) specialization that truncates any tool result over 64,000 characters
-   without adding a spill-retrieval tool. Its stable ID, `coder_tool_output_limits`, lets durability
+7. A private [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) specialization that spills any tool result over 64,000 characters
+   to a file in the run's workspace, under `.pydantic-ai-harness/tool-output/`. The model gets a marker naming the
+   file and a preview of its start and end, and reads the rest with `read_file` and searches it with `grep`; the marker
+   names `read_file` as it is called in the run, prefixed or renamed. The history keeps only the marker, so a run
+   continued from stored history reads the same file while the workspace keeps it. If the file can't be written, as in a
+   read-only workspace, a warning is emitted and the result is truncated to 64,000 characters instead. It adds no
+   `read_tool_result` or `grep_tool_result` tool. Its stable ID, `coder_tool_output_limits`, lets durability
    capabilities bind its inherited operations without colliding with a separately configured `ToolOutputLimits`.
+   Under one, the file is written in a durable operation, so a replay reuses the recorded path instead of writing again.
 8. [`RepairToolArguments`](https://pydantic.dev/docs/ai/harness/repair-tool-arguments/) repairs malformed JSON tool arguments before normal validation (see below).
 9. Once a tool's retries run out while it executes, its last error goes back to the model as a failed tool result
    with a prompt to try a different approach, rather than ending the run. This covers every tool, `delegate_task`
@@ -215,8 +221,8 @@ or allowlist commands.
 | `delegate_task(agent_name, task)` | Hand a self-contained sub-task to `self`, a fresh run of this agent. Present unless `sub_agents=False`. |
 
 Results are bounded by `FileSystem`'s caps (2,000 lines by default and 50,000 characters per `read_file`, 1,000 lines or files per search or listing) and Coder's 64,000-character
-tool-output limit; a truncation marker means more output was omitted, so narrow the search rather than
-assuming it was complete. A `read_file` window stays under the output limit, so paging by `offset` never skips lines. Use `shell` for `mkdir`, `find`, process inspection, and `kill`. File writes
+tool-output limit, over which a result is spilled to a file the marker names (see item 7). A truncation marker
+means more output was omitted, so narrow the search rather than assuming it was complete. A `read_file` window stays under the output limit, so paging by `offset` never skips lines. Use `shell` for `mkdir`, `find`, process inspection, and `kill`. File writes
 keep the standalone filesystem's read-only path rules (`.git`, `.env`, keys, and secrets); shell can bypass
 these rules. Coder does not include planning or the `run_command` family.
 
@@ -483,6 +489,7 @@ Recent releases changed these `Coder` defaults and harness-wide conventions. Rem
 - **Prompt caching** is on; pass `caching=False` or set `cache` yourself to turn it off (see [Prompt caching](#prompt-caching)).
 - **Loops and usage limits.** `Coder` bundles `DetectLoops(repeated_call_threshold=None)` and `WrapUpAtLimits()`: a run that repeats itself gets a reminder to change its approach, and a run that reaches a usage limit ends with a final answer instead of raising `UsageLimitExceeded` (unless a `delegate_task` child spends the last request from the shared budget). Pass `detect_loops=False` and `wrap_up_at_limits=False` to keep the old behavior (see [Loops and usage limits](#loops-and-usage-limits)). If you already bind `DetectLoops` next to `Coder`, move your instance into `Coder(detect_loops=...)` or pass `detect_loops=False` so both copies don't run and enqueue duplicate reminders. Two `WrapUpAtLimits` on one agent [combine into one](https://pydantic.dev/docs/ai/harness/wrap-up-at-limits/#usage) at the later position (keeping the later custom `prompt` and the larger `timeout_margin`); pass `Coder(wrap_up_at_limits=...)` or `wrap_up_at_limits=False` if you set `timeout_margin=None`, since combining with `Coder`'s default `0.0` keeps timeout wrap-up on.
 - **Strict mode** is off for `Coder`'s tools; pass `strict=None` to keep the provider's default (see [Strict tool schemas](#strict-tool-schemas)).
+- **Large tool results.** A tool result over 64,000 characters is written to `.pydantic-ai-harness/tool-output/` in the workspace instead of being truncated, and the model gets the file's path and a preview (see [Composition](#composition)). Nothing prunes these files: delete the directory when you no longer need them. Under a durable engine, writing that file is a durable operation. A run in flight across the upgrade that had already returned such a result recorded no operation for it, so it fails to replay on Temporal, DBOS and the other journaling engines, and Prefect runs the model request after it again: let in-flight runs finish or version the deployment first.
 - **Durable runs in flight.** The workspace and repository-instruction changes alter what a durable run records at its start, so Temporal and DBOS runs started before the upgrade no longer replay. Bundling `DetectLoops` and `WrapUpAtLimits` also runs their hooks during Temporal, DBOS, and Prefect replay, which can enqueue a nudge or wrap-up prompt that an earlier run never sent. Let in-flight runs finish or version the deployment first; see the workspace guide's [Durable execution](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) section.
 
 ## Benchmarking

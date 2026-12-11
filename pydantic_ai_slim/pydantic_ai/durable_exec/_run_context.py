@@ -15,7 +15,7 @@ from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomE
 from pydantic_ai.capabilities.abstract import select_workspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent, ToolKindLike
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, SpanReference, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE, UnavailableWorkspace
@@ -59,6 +59,8 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
     ('_deferred_capability_ids', list, _str_set_ta),
     ('_anchored_evidence', dict, TypeAdapter(AnchoredEvidence)),
     ('_tool_name_path', list, TypeAdapter(ToolNamePath)),
+    ('_run_span', dict, TypeAdapter(SpanReference)),
+    ('_tool_call_span', dict, TypeAdapter(SpanReference)),
     # Not a `RunContext` field: the ref rides alongside so the unit can rebuild `workspace`.
     ('workspace_ref', dict, TypeAdapter(WorkspaceRef)),
 )
@@ -73,7 +75,8 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
 # `realtime_session` is a live session object that cannot cross the boundary, and its contract
 # already makes `None` mean "not available here". `_run_held_toolsets` is the same: a unit may run
 # in another process, so it enters its own toolset instead of reusing the one the run holds.
-# `_dispatched_tool_name` names a tool in `tool_manager`, so it has nothing to name inside a unit.
+# `_dispatched_tool_name` names a tool in `tool_manager`, so it has nothing to name inside a unit, and
+# `_dispatched_capability` is the live capability that owned it, which a unit doesn't carry either.
 # `_answered_by` is read only by the `Instrumentation` capability's workflow-side `wrap_tool_execute` span.
 _NONE_UNLESS_ATTACHED = (
     'agent',
@@ -86,6 +89,7 @@ _NONE_UNLESS_ATTACHED = (
     '_run_capabilities_by_id',
     '_run_held_toolsets',
     '_dispatched_tool_name',
+    '_dispatched_capability',
     '_answered_by',
 )
 
@@ -104,13 +108,19 @@ _GUARDED_FIELDS = frozenset(RunContext.__dataclass_fields__) - {'deps', *_NONE_U
 # just doesn't inherit one, rather than the tool failing on the read.
 # `_tool_name_path` is serialized only when a name-changing wrapper set it, and empty is what a
 # listing outside one carries: a payload without it lists like a run without wrappers did.
+# `user_id` is likewise serialized only when set, and `None` is what a run without one carries.
 # `trace_include_content` is defaulted to `False` so a payload without it records no content and a
 # capability that reads it doesn't raise.
+# `_run_span` and `_tool_call_span` are carried only in a traced run, and `None` is what an untraced run
+# has: a payload without them, also from a worker that predates them, opens its spans as before.
 _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('_anchored_evidence', AnchoredEvidence()),
     ('deadline', None),
     ('_tool_name_path', ()),
+    ('user_id', None),
     ('trace_include_content', False),
+    ('_run_span', None),
+    ('_tool_call_span', None),
 )
 
 # Payloads written by a worker running an older version, or by a custom `serialize_run_context` that
@@ -130,11 +140,13 @@ class DurableRunContext(RunContext[AgentDepsT]):
     context at dispatch with [`serialize_run_context`][pydantic_ai.durable_exec.DurableRunContext.serialize_run_context]
     and rebuild it worker-side with [`restore`][pydantic_ai.durable_exec.DurableRunContext.restore].
 
-    By default, only the `deps`, `run_id`, `conversation_id`, `metadata`, `retries`, `tool_call_id`, `tool_name`,
+    By default, only the `deps`, `run_id`, `conversation_id`, `user_id`, `metadata`, `retries`, `tool_call_id`, `tool_name`,
     `tool_call_approved`, `tool_call_metadata`, `retry`, `max_retries`, `run_step`, `usage`, `usage_limits`,
     `deadline`, `partial_output`, `trace_include_content`, `instrumentation_version`, `loaded_capability_ids`,
     `discovered_tool_names`, the private dispatch-only availability supplements, and `capability_active`
-    attributes are carried, plus, for a tool with an MCP Apps UI, the model's call arguments. Reading any other field raises a `UserError` rather than returning its default
+    attributes are carried, plus, for a tool call, the id of the capability its tool belongs to (so
+    [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] refuses a capability's tool as it does in-process),
+    and for a tool with an MCP Apps UI, the model's call arguments. Reading any other field raises a `UserError` rather than returning its default
     value, so a field that didn't cross the boundary can't be mistaken for real run state.
 
     `agent` and `root_capability` are re-attached from the worker's agent instance, `pending_messages`
@@ -180,6 +192,16 @@ class DurableRunContext(RunContext[AgentDepsT]):
                 if name in self.__dict__
             },
         )
+
+    def _tool_owner_unresolved(self) -> bool:
+        # The unit has no tool manager to read its tool's capability from, only the owner carried for a tool call's
+        # unit. Without one (an older payload, a custom serializer, a unit that isn't for a tool), `attributed_to`
+        # fails closed.
+        return '_tool_capability_id' not in self.__dict__
+
+    def _dispatched_tool_capability_id(self) -> str | None:
+        # Keyed on presence, not value: `None` names an application tool, which may attribute its context.
+        return self.__dict__.get('_tool_capability_id')
 
     def __getattribute__(self, name: str) -> Any:
         if name in _GUARDED_FIELDS and name not in object.__getattribute__(self, '__dataclass_fields__'):
@@ -356,19 +378,28 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # `__init__` supplies the inert default when no reference was serialized.
         if (workspace_ref := ctx.workspace.ref) is not None:
             serialized['workspace_ref'] = workspace_ref
+        # Only when set, so a payload for a run without a `user_id` is unchanged.
+        if ctx.user_id is not None:
+            serialized['user_id'] = ctx.user_id
         # Set while a dynamic toolset under a name-changing wrapper is listed, so a `prepare` that
         # runs in the unit reads its tool's own retry count.
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
-        # `MCPAppToolResult.tool_input` is built from the model's call, which the unit has no history to find.
-        # Carried only for a tool with an MCP Apps UI, so other payloads don't grow.
-        if (
-            (tool_manager := ctx.tool_manager) is not None
-            and (tool_name := ctx._dispatched_tool_name) is not None
-            and (tool_def := tool_manager.get_tool_def(tool_name)) is not None
-            and app_resource_uri(tool_def) is not None
-        ):
-            serialized['_model_call_args'] = ctx._model_call_args
+        # Carried only in a traced run, so an untraced run's payload doesn't change: span creation in the unit reads
+        # them, and nothing else may, as their ids differ on every attempt and replay.
+        if (run_span := ctx.instrumentation.run_span) is not None:
+            serialized['_run_span'] = run_span
+        if (tool_call_span := ctx.instrumentation.tool_call_span) is not None:
+            serialized['_tool_call_span'] = tool_call_span
+        if (tool_def := _dispatched_tool_def(ctx)) is not None:
+            # The capability the dispatched tool belongs to, `None` for the application's, which `attributed_to`
+            # reads as it would from the tool manager in-process. Carried only when the tool is known, so a unit
+            # without it can't be mistaken for an application tool's.
+            serialized['_tool_capability_id'] = tool_def.capability_id
+            # `MCPAppToolResult.tool_input` is built from the model's call, which the unit has no history to find.
+            # Carried only for a tool with an MCP Apps UI, so other payloads don't grow.
+            if app_resource_uri(tool_def) is not None:
+                serialized['_model_call_args'] = ctx._model_call_args
         return serialized
 
     @classmethod
@@ -441,6 +472,13 @@ def _restore_workspace(ctx: RunContext[Any], agent: AbstractAgent[Any, Any], eng
             )
         )
     ctx.__dict__['workspace'] = restored
+
+
+def _dispatched_tool_def(ctx: RunContext[Any]) -> ToolDefinition | None:
+    """The definition of the tool the tool manager dispatched this context for, or `None` outside a tool call."""
+    if (tool_manager := ctx.tool_manager) is None or (tool_name := ctx._dispatched_tool_name) is None:  # pyright: ignore[reportPrivateUsage]
+        return None
+    return tool_manager.get_tool_def(tool_name)
 
 
 def _tool_names_by_kind(ctx: RunContext[Any]) -> dict[str, str]:

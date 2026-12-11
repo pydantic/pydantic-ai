@@ -529,10 +529,14 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_run_held_toolsets',  # a child task may run in another process, so it enters its own toolsets
         '_output_submitter',  # live view of the run's output pipeline; a child task can't submit the output
         '_dispatched_tool_name',  # names a tool in the live `tool_manager`, which a child task doesn't have
+        '_dispatched_capability',  # the live capability that owned that tool
         '_answered_by',  # read only by the run's `Instrumentation` span, never inside a child task
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
+        'user_id',  # serialized only when the run has one; defaults to `None` otherwise
+        '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
+        '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
     }
     carried: set[str] = set()
     runtime = RenderWorkflows[None](Workflows())
@@ -548,6 +552,23 @@ async def test_run_context_serialization_is_exhaustive() -> None:
     assert carried & intentionally_unserialized == set()
     uncategorized = set(RunContext.__dataclass_fields__) - carried - intentionally_unserialized - carried_only_when_set
     assert uncategorized == set()
+
+
+async def test_a_child_task_tool_reads_the_runs_user_id() -> None:
+    """`user_id` crosses the task boundary only when set, and a tool in the child task reads the run's."""
+    for user_id in ('u-render', None):
+        # A runtime per run: `run_agent_in_task` registers its entry task on the runtime it's given.
+        runtime = RenderWorkflows[None](Workflows())
+        agent = Agent(TestModel(), name='user-id', deps_type=type(None), capabilities=[runtime])
+
+        @agent.tool
+        async def whoami(ctx: RunContext[None]) -> str:
+            return f'user={ctx.user_id}'
+
+        carried: set[str] = set()
+        context = TaskBoundary(tamper_request=rewrite_tool_context(carried.update))
+        assert f'user={user_id}' in await run_agent_in_task(agent, runtime, context, user_id=user_id)
+        assert ('user_id' in carried) is (user_id is not None)
 
 
 async def test_missing_worker_workspace_provider_has_an_actionable_error() -> None:

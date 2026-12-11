@@ -73,6 +73,12 @@ def fake_gh(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Monkey
 
 
 @pytest.fixture(autouse=True)
+def no_version_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turn the version check off: announcing it writes the developer's own cache and marks the worker as announced."""
+    monkeypatch.setenv('PYDANTIC_AI_NO_VERSION_CHECK', '1')
+
+
+@pytest.fixture(autouse=True)
 def no_native_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
     """Copy out through OSC 52 only: the local clipboard command would replace the developer's clipboard."""
     monkeypatch.setattr('pydantic_ai_pax.ui.prompt.text_clipboard.copy_command', lambda: None)

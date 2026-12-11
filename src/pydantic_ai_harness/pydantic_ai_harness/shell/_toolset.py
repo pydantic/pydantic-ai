@@ -28,7 +28,7 @@ from pydantic_ai_harness._output import truncate_tail
 from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
-from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans
+from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans, settle_job, track_job
 from pydantic_ai_harness.shell._limits import (
     JOB_DIR_CLEANUP_DENIED,
     format_exit_code,
@@ -628,7 +628,9 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             log_limit=self._max_log_bytes,
             job_id=_job_id(ctx),
         )
-        return f'Started background command: {command!r}\nID: {ctx.workspace.paths.basename(job.directory)}'
+        command_id = ctx.workspace.paths.basename(job.directory)
+        track_job(ctx, command_id, command)
+        return f'Started background command: {command!r}\nID: {command_id}'
 
     async def _read_bg_output(self, job: Job) -> tuple[str, str]:
         """The retained tail of a background command's stdout and stderr logs."""
@@ -653,6 +655,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             return f'[Error: unknown command ID {command_id!r}]'
 
         running, exit_code = await job.status()
+        if not running:
+            settle_job(ctx, command_id)
         stdout, stderr = await self._read_bg_output(job)
 
         parts = [
@@ -686,6 +690,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                 # A group that ignored SIGTERM is killed with SIGKILL, which its wrapper cannot
                 # outlive to publish a status: the command is stopped, with no exit code to report.
                 _, exit_code = await job.status()
+        settle_job(ctx, command_id)
 
         stdout, stderr = await self._read_bg_output(job)
         parts = [_labelled(stdout, stderr, empty='(no output)'), '[stopped]']

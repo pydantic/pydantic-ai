@@ -488,6 +488,7 @@ _OPENAI_12H_MODELS = (
     'gpt-6.1-terra',
     'gpt-6.2-sol',
     'gpt-6.2-astra',
+    'gpt-6.3-astra',
 )
 """Every model OpenAI serves with explicit prompt cache breakpoints, all verified live to accept the 12-hour TTL on Responses."""
 

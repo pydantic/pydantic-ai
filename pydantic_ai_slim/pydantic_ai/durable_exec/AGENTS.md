@@ -14,7 +14,8 @@ Durable execution integrations are first-class compatibility targets.
 Build new integrations on the public `pydantic_ai.durable_exec` surface. Subclass
 `BaseDurabilityCapability` for the agent-facing capability and provide a `DurableOperationBackend`
 from `get_durable_operation_backend`. Do not copy the model, toolset, event, or capability-operation
-collection machinery into the integration.
+collection machinery into the integration. Check the engine with the conformance suite, as
+[Checking an engine](#checking-an-engine) says: a built-in engine isn't done until it runs it.
 
 Choose the backend tier from the engine SDK's execution model:
 
@@ -53,6 +54,20 @@ container by raising, list that error in `engine_spec.control_flow_error_types`,
 waited on is left running for the replayed run. An engine without a durable timer doesn't override
 it and keeps plain in-process sleeps: say so in its docs, with what it costs (the process stays up,
 recovery waits again).
+
+Override the private `_patched(patch_id)` with the engine's versioning when it replays container code: a
+change that adds or removes durable units asks it through `replay_patched(ctx, patch_id)` from the internal
+`durable_exec/_patches.py`, so a run recorded before the change keeps its old path on replay. An engine with
+no deterministic way to tell a run recorded before the change apart keeps the base answer, `True`. Where each
+engine stands:
+
+- Temporal answers with `workflow.patched`, and DBOS with `DBOS.patch_async` (`dbos/_function_toolset.py`'s
+  `patch_taken`).
+- Prefect and Render need no gate. Prefect doesn't replay flow code: a unit's cache key comes from its
+  inputs, plus an ordinal among identical inputs, so a new unit doesn't shift an earlier one's key. A
+  retried Render run starts over with no recorded progress.
+- Absurd, AWS Lambda, Azure Durable Task, Hatchet and pgtask replay container code but answer `True` for
+  now: a run they recorded before a gated change replays along the new path.
 
 Persisted operation names are compatibility data, independent of Python class names. Prefer
 `JournalOperationNamer` when its convention fits. Otherwise implement `DurableOperationNamer` and
@@ -104,6 +119,37 @@ and close toolset resources according to `engine_spec.toolset_lifecycles`, inclu
 paths, and verify that resources created inside a durable unit do not escape it. Test replay,
 teardown, control-flow exceptions, persisted-output upgrades, and behavior outside the durable
 context in the engine's own suite.
+
+### Checking an engine
+
+Every engine runs `DurableEngineSuite` from `pydantic_ai.durable_exec.conformance`, or
+`HarnessDurableEngineSuite` from `pydantic_ai_harness.conformance`, which adds the Harness cases. A
+third-party engine runs it the same way, as the user docs' "Checking an engine"
+(`docs/durable_execution/backends.md`) says. Its cases are the public `Calls` in
+`pydantic_ai.capabilities.conformance.CALLS` and `pydantic_ai_harness.conformance.CALLS`, and its
+scenarios `SCENARIO_RUNS`, so it needs nothing from `tests/`. Subclass it and
+provide an `engine` fixture implementing `DurableEngine`: `durability()` returns a new durability
+capability, `run(agent, prompt)` runs the agent in process the way the engine runs a workflow and
+returns an `EngineRun` with the units it recorded (agent name left out) and the output or the error,
+and `recover(run, after=None)` recovers the run from its record, keeping only the first `after` units
+when given. Unwrap a refusal the engine wraps back into `UserError`. Return `False` from
+`can_fork_mid_run` when the engine can't recover from part of its record, and document the limit.
+Start the engine once per class (`scope='class'`, as a `classmethod`), with no real waits.
+
+Each built-in engine already declares its support as plain data in its own package, `_conformance.py`:
+`SUPPORT` (each `Support` with its `reason`, `match`, `check` and `issue` as its level requires) and
+`RECOVERY`, `Recovery('restart', ...)` for an engine that restarts a run instead of replaying it. It
+imports nothing from the engine's SDK. While the engine is in `PENDING_ENGINES`
+(`tests/harness/test_engine_support.py`), its table lists every cell measured elsewhere, `supported`
+ones included. When it joins the suite, point its subclass at both, take it out of `PENDING_ENGINES`,
+keep only the cells that aren't `supported`, and regenerate the docs table with
+`uv run python scripts/durable_exec_support.py --write`. A new engine adds its table to
+`ENGINE_SUPPORT_MODULES` (`tests/capability_cases.py`) and `TABLES` in that script. A built-in
+engine's subclass extends `BuiltInEngineSuite` (`tests/harness/_durable_cases.py`), a
+`HarnessDurableEngineSuite` that also runs the cases whose stand-ins are test-only and pins the case
+units to each `CapabilityCase.durable_steps`. Its `count_requests` counts the test-only stand-ins;
+`HarnessDurableEngineSuite` counts the public cases' stores itself. `TestDBOS` and `TestTemporal` are the examples, and
+`agent_docs/capability-conformance.md` ("Durable execution") says what each level checks.
 
 ## Core changes that engines depend on
 

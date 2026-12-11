@@ -354,6 +354,21 @@ class TestRelevanceCompaction:
         assert _shape(again).count('summary') == 1
         assert '<previous-summary>\nthe summary\n</previous-summary>' in prompts[1]
 
+    async def test_a_note_that_takes_in_an_earlier_summary_is_a_summary(self) -> None:
+        """Without a summarizer, the note replaces the summary ahead of it, so it carries that summary on as one."""
+        compaction = RelevanceCompaction(_Judge().model, target_tokens=2_000, keep_tokens=10)
+        history = _history('GIST a ', 'junk b ', 'last c ')
+        first = history[0]
+        assert isinstance(first, ModelRequest)
+        summary = CompactionPart(content='what happened before', metadata={SUMMARY_METADATA_KEY: True})
+        history[0] = ModelRequest(parts=[*first.parts, summary])
+
+        result = await compact_now(compaction, history, model=TestModel())
+
+        [note] = [part for message in result for part in message.parts if isinstance(part, CompactionPart)]
+        assert note.kind == 'summary'
+        assert (note.content or '').startswith('what happened before\n\n')
+
     async def test_a_summary_recorded_before_its_time_was_kept_still_replays(self) -> None:
         """A durable run recorded `summarize` as a bare `str` before the write time was kept with it.
 

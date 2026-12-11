@@ -621,7 +621,9 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         ]
         texts = [part.content for part in earlier if part.content]
         metadata = earlier[-1].metadata if earlier else None
-        return CompactionPart(content='\n\n'.join([*texts, note]), metadata=metadata)
+        return CompactionPart(
+            content='\n\n'.join([*texts, note]), kind='summary' if texts else 'truncation', metadata=metadata
+        )
 
     async def _summary_request(
         self,

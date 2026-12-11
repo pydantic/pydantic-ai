@@ -326,7 +326,9 @@ convenient: a reason like "one per rooted directory" is wrong if the toolset's
 fixed tool names make two unreachable.
 
 The same entry is what the conformance contracts run: a capability whose
-toolset or tool hooks run when a tool is called also declares `calls`, and
+toolset or tool hooks run when a tool is called also declares `calls`, written
+in `pydantic_ai_harness.conformance.CALLS` so third-party durable engines run
+them too, and
 each area in
 [Capability Conformance](../../../agent_docs/capability-conformance.md) says
 what else the entry must pass.
@@ -507,7 +509,7 @@ When a capability needs machinery of that weight:
 - List on the job's `detect` line every path whose change can change what the
   suite tests: each harness package and `tests/` helper the suite imports, and
   each harness module that the suite's store or backend imports, such as
-  `_history.py` for the step stores.
+  `_mongo_driver_info.py` for the MongoDB stores.
   `.github/scripts/test_harness_integration_paths.py` fails when the suite
   imports a harness package or `tests/` helper that the line misses. It does not
   read the store's or backend's own imports, so add those by hand.
