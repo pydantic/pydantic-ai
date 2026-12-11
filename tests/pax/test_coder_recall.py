@@ -14,7 +14,7 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import CompactionThreshold, LocalWorkspace
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -916,9 +916,11 @@ async def test_recovers_compaction_dropped_messages_in_current_conversation(tmp_
         message_history=second.all_messages(),
         conversation_id=conv_id,
         capabilities=[
-            SlidingWindowCompaction[None](max_messages=2, keep_messages=1),
+            SlidingWindowCompaction[None](keep_messages=1),
             StepPersistence[None](store=steps, capture_frontier=True),
             *loaded.capabilities,
+            # After coder's own threshold, which it replaces.
+            CompactionThreshold(tokens=1),
             LocalWorkspace(repo),
         ],
     )

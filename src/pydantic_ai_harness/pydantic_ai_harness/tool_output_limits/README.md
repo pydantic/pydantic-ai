@@ -368,8 +368,8 @@ spill marker then names that tool as it is called in the run, with the spill's p
 ```
 
 Reading a spill back with `read_file` does not spill it again. Other `read_file` calls, and
-`search_files` and `grep` calls, are reduced as usual: they bound how many lines match, not how
-long a line is.
+`search_files` and `grep` calls, are reduced as usual: `FileSystem` bounds how many lines they
+show and, with `max_line_chars`, how long each line is, but not the size of the whole result.
 
 `WorkspaceOverflowStore(workspace=...)`, `LocalFileOverflowStore` and other `OverflowStore`s keep spills where
 `FileSystem` cannot see them, so with those `read_tool_result` stays.

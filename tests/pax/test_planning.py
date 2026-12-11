@@ -28,11 +28,19 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.planning import PlanItem, Planning, SqlitePlanStore, TaskStatus
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.planning import (
+    InMemoryPlanStore,
+    PlanCreatedEvent,
+    PlanItem,
+    Planning,
+    SqlitePlanStore,
+    TaskStatus,
+)
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.app import create_stock_agent
-from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE, PlanningPlugin, render_plan_panel
+from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE, PlanningPlugin, PlanPanels, render_plan_panel
 from pydantic_ai_pax.cli import headless, web
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
@@ -645,3 +653,16 @@ async def test_the_disabled_builtin_adds_no_tools(tmp_path: Path) -> None:
     ]
     # Loading it from the shell creates the plans' database beside the settings.
     assert (tmp_path / PLAN_DATABASE).exists()
+
+
+class UnreadPlans(InMemoryPlanStore):
+    async def get_items(self) -> list[PlanItem]:
+        # A plan change without a tool call reads no plan, so this is never reached.
+        raise AssertionError('A plan change without a tool call has no panel to draw.')  # pragma: no cover
+
+
+async def test_a_plan_change_without_a_tool_call_reads_no_plan() -> None:
+    panels = PlanPanels[None]()
+    panels.track('run', UnreadPlans())
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run')
+    await panels.on_event(ctx, event=PlanCreatedEvent(item=PlanItem(content='Plan'), tool_call_id=None))

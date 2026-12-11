@@ -159,7 +159,7 @@ async def test_a_workspace_the_agent_pinned_elsewhere_is_not_asked_about(tmp_pat
     shell, probe = agent_shell(launch, store, LocalWorkspace(pinned))
     try:
         assert shell.session.trust is None
-        # What Pax derives from the launch directory, such as a `/sandbox` copy of it, keeps your decision there.
+        # What Pax derives from the launch directory, such as a `/workspace` copy of it, keeps your decision there.
         with shell.session.shell_line_scope():
             assert run_folder_authority() == 'none'
         await _decide_trust(shell, console=terminal, ask=never)
@@ -298,25 +298,30 @@ async def test_an_agent_with_a_supplied_workspace_is_still_asked(tmp_path: Path)
         await shell.close('exit')
 
 
-async def test_an_agents_own_workspace_runs_as_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`LocalWorkspace('.')` from `--agent` keeps its authority and `LocalWorkspace`'s minimal env, as on main."""
+@pytest.mark.parametrize('pax_agent', [True, False], ids=['pax-agent', 'chat-launcher'])
+async def test_the_answer_applies_to_an_agents_own_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pax_agent: bool
+) -> None:
+    """`LocalWorkspace('.')` gets the folder's trust from `--agent` or a `chat()` launcher; its commands get no keys."""
     store = SettingsStore(tmp_path / 'config.db')
     store.set_workspace_trust(tmp_path.resolve(), trusted=False)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv('PAX_TEST_USER_VAR', 'kept')
-    monkeypatch.setenv('OPENAI_API_KEY', 'secret')
-    envs: list[str | None] = []
+    for name in ('PAX_TEST_USER_VAR', 'GROQ_API_KEY', 'GITHUB_TOKEN'):
+        monkeypatch.setenv(name, 'secret')
+    envs: list[str] = []
 
     class EnvProbe(AbstractCapability[None]):
         async def before_run(self, ctx: RunContext[None]) -> None:
-            result = await ctx.workspace.run('echo "$PAX_TEST_USER_VAR:$OPENAI_API_KEY"', shell=True)
+            result = await ctx.workspace.run('echo "$PAX_TEST_USER_VAR:$GROQ_API_KEY:$GITHUB_TOKEN:$MINE"', shell=True)
             envs.append(result.stdout.strip())
 
-    workspace = LocalWorkspace[None]('.')
-    shell, probe = agent_shell(tmp_path, store, workspace, EnvProbe(), agent_folder=tmp_path.resolve())
+    workspace = LocalWorkspace[None]('.', env={'MINE': 'kept'})
+    agent_folder = tmp_path.resolve() if pax_agent else None
+    shell, probe = agent_shell(tmp_path, store, workspace, EnvProbe(), agent_folder=agent_folder)
     try:
         await shell.session.prompt('go')
-        assert (probe.seen, envs) == (['operator'], [':'])
+        assert (probe.seen, envs) == (['none'], [':::kept'])
+        assert workspace.authority == 'operator', "the agent's own instance is left alone"
     finally:
         await shell.close('exit')
 
@@ -324,7 +329,7 @@ async def test_an_agents_own_workspace_runs_as_written(tmp_path: Path, monkeypat
 async def test_a_live_move_keeps_the_answer_about_the_folder_the_agent_is_pinned_to(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`/workspace` moves the session out of a declined checkout, but the agent's workspace stays in it: the decision is the checkout's."""
+    """`/cd` moves the session out of a declined checkout, but the agent's workspace stays in it: the decision is the checkout's."""
     imported, destination = tmp_path / 'imported', tmp_path / 'destination'
     imported.mkdir()
     destination.mkdir()
