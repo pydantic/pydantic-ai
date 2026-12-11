@@ -133,15 +133,15 @@ def replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> Resourc
     return configured | {'max_feed_duration_secs': None} if replayed else configured
 
 
-# Running Monty inside a Temporal workflow
-# ----------------------------------------
+# Running Monty on a loop that can't be woken from another thread
+# ---------------------------------------------------------------
 # Monty's bindings are async and complete each awaited call from Monty's own I/O thread by waking
 # the event loop the `await` started on (`loop.call_soon_threadsafe`). A Temporal workflow's event
-# loop cannot be woken that way, so the call would never complete. Inside a workflow, the
+# loop cannot be woken that way, so the call would never complete. On such a loop, the
 # helpers below therefore route every Monty call through an `anyio` blocking portal: a helper
 # thread running a normal asyncio loop. The workflow thread blocks until the sandbox suspends or
 # completes, exactly as it did with Monty's former sync bindings, and control is back in the
-# workflow between calls, where nested tools run as activities. Outside a workflow the portal is
+# workflow between calls, where nested tools run as activities. On any other loop the portal is
 # `None` and every helper is a plain `await`.
 
 

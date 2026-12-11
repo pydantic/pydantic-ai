@@ -22,12 +22,12 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.config import (
     SETTING_FIELDS,
-    STRING_SETTINGS,
     TOOL_CALL_DISPLAYS,
     TRANSCRIPT_DISPLAYS,
     UPDATE_CHANNELS,
     PluginSettings,
     Settings,
+    parse_setting_text,
     resolve_settings,
 )
 from pydantic_ai_pax.config.project_settings import SAFE_PROJECT_KEYS, widens
@@ -389,22 +389,17 @@ def config_command(store: SettingsStore, args: list[str]) -> str:
     if len(args) == 2 and args[0] == 'reset':
         store.reset(args[1])
     elif len(args) == 3 and args[0] == 'set':
-        store.set(args[1], _typed(args[1], args[2]))
+        store.set(args[1], parse_setting_text(args[1], args[2]))
     else:
         raise ValueError('Usage: config show|get KEY|set KEY VALUE|reset KEY')
     return 'Saved. Applies when you restart Pax or run /reload.'
-
-
-def _typed(key: str, raw: str) -> JsonValue:
-    adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
-    return raw if key in STRING_SETTINGS else adapter.validate_json(raw)
 
 
 def refuse_widening(store: SettingsStore, args: list[str]) -> None:
     """Refuse a `pax config` change that could widen what the agent may do: only `/config` in a session makes it."""
     match args:
         case ['set', key, raw] if key in SETTING_FIELDS:
-            value = _typed(key, raw)
+            value = parse_setting_text(key, raw)
             resolve_settings({key: value})
         case ['reset', key] if key in SETTING_FIELDS:
             value = Settings().model_dump()[SETTING_FIELDS[key]]
@@ -440,7 +435,12 @@ def set_completions(args: list[str], *, plugin_models: Iterable[str] = ()) -> It
         names = (*plugin_models, *known_model_names())
         providers = sorted({name.partition(':')[0] + ':' for name in names} | {'openai-codex:'})
         return tuple(dict.fromkeys((*providers, *CODEX_MODELS, *names)))
-    if len(args) == 2 and args[0] in ('display.thinking', 'display.splash', 'display.full_screen'):
+    if len(args) == 2 and args[0] in (
+        'display.thinking',
+        'display.diff_blocks',
+        'display.splash',
+        'display.full_screen',
+    ):
         return ('true', 'false')
     if len(args) == 2 and args[0] == 'display.transcript':
         return TRANSCRIPT_DISPLAYS

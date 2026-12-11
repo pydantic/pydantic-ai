@@ -2,7 +2,8 @@
 
 `CDPBrowser` gives an agent a Chrome tab driven with raw
 [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) (CDP) commands, through one
-`browser_cdp` tool. Each run launches its own Chrome with a throwaway profile and closes it when the run ends.
+`browser_cdp` tool. Each run launches its own Chrome with a throwaway profile and closes it when the run ends, unless
+you name a profile to keep (see [Keeping a profile](#keeping-a-profile)).
 
 Raw CDP is a low-level API: a click is several commands, and extracting data means evaluating JavaScript. Models do
 best with it when they write code that calls `browser_cdp` in loops, so pair it with [Code Mode](../code_mode/). For
@@ -136,6 +137,8 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `headless` | `True` | Run Chrome without a window. A headed run shares the desktop's clipboard, and the model can paste from it. |
 | `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. Do not use `chrome-headless-shell`, which keeps network prediction on (see [Egress](#egress-and-ssrf)). |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
+| `user_data_dir` | `None` | A Chrome profile directory to use and keep across runs; `None` gives each run a throwaway one (see [Keeping a profile](#keeping-a-profile)). |
+| `extra_args` | `()` | More Chrome flags, added after the ones `CDPBrowser` always passes. Flags it sets itself, such as `--proxy-server`, `--user-data-dir` or `--disable-features`, flags that open pages or leave the profile, such as `--app`, `--incognito` or `--profile-directory`, and anything not starting with `--` raise `UserError`. |
 | `allowed_methods` | `DEFAULT_ALLOWED_CDP_METHODS` | The CDP commands the model may send. |
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
@@ -193,6 +196,54 @@ pauses briefly for a viewer. It requires `headless=False` (headless raises `User
 sends its own commands regardless of `allowed_methods`: `Page.addScriptToEvaluateOnNewDocument`, `Runtime.evaluate`, and
 `DOM.getContentQuads`.
 
+## Keeping a profile
+
+`user_data_dir` names a profile directory that Chrome uses and keeps, so a site's cookies, sign-ins and storage carry
+over from one run to the next. A missing directory is created readable by its owner only. The first run needs a new
+or empty directory, which it marks as `CDPBrowser`'s; a directory that holds anything else, such as your own Chrome
+profile, fails the run with a `RuntimeError`. Without it, each run gets a throwaway profile, removed when the run
+ends.
+
+```python
+from pydantic_ai_harness.cdp_browser import CDPBrowser
+
+browser = CDPBrowser(user_data_dir='~/.cache/my-agent/chrome-profile')
+```
+
+Chrome runs one process per profile. A run whose `user_data_dir` a running Chrome already uses, such as a
+concurrent run of the same agent, opens a tab of its own in that Chrome and closes only that tab, and the popups it
+opened, when it ends. It finds the Chrome through the `DevToolsActivePort` file in the profile, and launches a new
+one when the file is missing or nothing answers on its port. The shared Chrome keeps the launch options
+(`headless`, `chrome_path`, `chrome_sandbox`, `extra_args`) and the egress proxies of the run that started it.
+
+The launching run keeps Chrome open until the runs in its process that attached to it have ended: its `agent.run()`
+(in `'agent'` scope, its capability's `aclose()` or `async with` exit) returns only then, once Chrome has exited, or
+after 30 seconds, when it closes Chrome under them. A Pax session that launched Chrome, for example, finishes closing
+once the other sessions on its profile have. A run starting while it waits launches a new Chrome once it has closed. A
+run in another process loses its tab when the launching run ends, and every run loses it if the launching run is
+cancelled.
+
+A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings, `chrome_sandbox`,
+`headless` and `extra_args`, whose launching process is still running, since the egress proxies are the launching
+run's. The launch records them, with the Chrome's DevTools address, in `pydantic-ai-cdp-browser.json` in the
+profile. Any other Chrome running on the profile, such as one a person started, fails the run with a
+`RuntimeError`, as does a profile directory another user owns or can write to, or one under a directory another
+user can change. A `policy` subclass can refuse on state its fields do not show, so its Chrome is shared only with
+runs holding the same policy object, in the same process. Each run on a kept profile drives a new tab of its own,
+never a tab the profile restored.
+
+A kept profile holds whatever the agent signed in to. Anyone who can read the directory can reuse those sessions,
+so keep it private to the user the agent runs as.
+
+Chrome runs with extensions and QUIC turned off, since an extension's proxy setting would take precedence over the
+egress guard's, and a saved HTTP/3 destination would be reached with no request for it to check. Each launch resets
+the profile's site settings: permissions and their defaults, remembered approvals to open desktop apps, and the
+pages to open at startup. It also removes, as a best effort, the stores Chrome is known to send requests from
+outside the egress guard: stored service workers (with the sites' offline data and Background Fetch jobs), pending
+downloads, reports and attribution reports, learned preconnects, and device-bound session refreshes. A linked
+sub-profile such as `Default` fails the run. Tabs also skip service workers, which takes the `Network` domain, whose
+events can carry cookies, so `wait_for_event` then takes only events of a domain `allowed_methods` has commands for.
+
 ## Two of them
 
 `CDPBrowser` declares the default `id` `'cdp_browser'`. Two `CDPBrowser`s on one agent that share it are one
@@ -222,8 +273,10 @@ browser = CDPBrowser(policy=EgressPolicy(allowed_domains=['example.com'], blocke
 The guard sits in Chrome itself. Every target Chrome opens, the tab and its out-of-process frames, popups and
 workers, is held until CDP's `Fetch` interception is on for it, and each request it makes is paused until the
 policy allows or refuses it. That covers navigations a page script starts and requests the page makes on its own,
-not only `Page.navigate`. A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`, and pages cannot register
-service workers. A target whose requests cannot be intercepted is never resumed, so it makes none.
+not only `Page.navigate`. A `Page.navigate` the egress policy's check refuses returns the policy's refusal before
+Chrome sees it. A request the guard refuses, such as a redirect, fails with `net::ERR_BLOCKED_BY_CLIENT`, and a
+connection the proxy below refuses fails with `net::ERR_SOCKS_CONNECTION_FAILED`. Pages cannot register service
+workers. A target whose requests cannot be intercepted is never resumed, so it makes none.
 
 With the private-address block on, Chrome also sends its `http` and `https` connections through a local SOCKS5
 proxy, so it does not resolve names itself. The proxy resolves each name, reusing the answer the guard looked up,
@@ -269,8 +322,9 @@ it cannot start; unlike Playwright Browser, runs that never call the tool still 
 `defer_loading=True`, Chrome launches lazily on the first `browser_cdp` call, so runs that never load or use the
 capability start no browser, and a launch failure is returned to the model as a retry instead of failing the run. In
 `'run'` scope (the default), in both modes, when the run ends, Chrome is asked to close, its process group is killed,
-and its profile directory is removed once Chrome's processes release it. Concurrent runs each get their own Chrome; for
-`'agent'` scope see [Session reuse](#session-reuse).
+and a throwaway profile directory is removed once Chrome's processes release it. Concurrent runs each get their own
+Chrome, unless they share a `user_data_dir` (see [Keeping a profile](#keeping-a-profile)); for `'agent'` scope see
+[Session reuse](#session-reuse).
 
 If Chrome's DevTools connection is lost, Chrome is killed at once in either scope, since its paused requests would
 otherwise resume without the egress guard.
@@ -279,16 +333,6 @@ An agent with a durability capability (such as
 [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/)'s `TemporalDurability`) is rejected
 at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live browser
 cannot survive activity replay or a worker restart.
-
-`browser_cdp` adds no spans: Core's tool-call spans record each call's arguments and result under the usual content
-settings. Refused egress requests get no span (Chrome reports them outside any tool call, and a refused navigation shows
-`net::ERR_BLOCKED_BY_CLIENT` in its tool result).
-
-Each `browser_drive` call emits a `cdp_browser.drive` span recording `cdp_browser.drive.status`,
-`cdp_browser.drive.steps`, `cdp_browser.drive.max_steps`, and `cdp_browser.drive.goal` (when the run includes content).
-Its nested model runs (`cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak`, `cdp_driver_dialog`) run inside that span
-using the calling run's instrumentation settings (tracer provider and `include_content`), since they read page text and
-write field values. An uninstrumented run leaves them untraced regardless of `Agent.instrument_all()`.
 
 ## Session reuse
 
@@ -301,7 +345,8 @@ write field values. An uninstrumented run leaves them untraced regardless of `Ag
   gone. (In `'run'` scope, calls after Chrome exits fail.) Closing is final, as for `BrowserUse`: a run started later
   raises, even if none had started Chrome, and runs already in progress keep Chrome until the last of them ends. As
   every run shares the sign-ins, a page one run visits can act on accounts another signed in to, so use `'agent'` scope
-  on an agent that serves a single user.
+  on an agent that serves a single user. With a `user_data_dir` another capability's Chrome already uses, it opens a
+  tab of its own in that Chrome rather than launching a second one on the profile.
 
 ```python
 from pydantic_ai import Agent
@@ -361,5 +406,33 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
   Don't run it on a host shared with untrusted users, and don't give the same agent a tool that reaches the host's
   loopback, such as `Shell` on `BubblewrapWorkspace(network=True)`. The pipe transport is tracked in
   [#14329](https://github.com/pydantic/pydantic-ai/issues/14329).
-- It cannot attach to a browser that is already running; that is tracked in
-  [#14246](https://github.com/pydantic/pydantic-ai/issues/14246).
+- It attaches to a running browser only when that Chrome uses the same `user_data_dir`; attaching to any other
+  browser is tracked in [#14246](https://github.com/pydantic/pydantic-ai/issues/14246).
+- A kept profile keeps browser-internal network state that Chrome can act on outside the egress guard; the launch
+  reset covers only the stores listed in [Keeping a profile](#keeping-a-profile), and a Chrome release can add
+  more. Where egress must be strict, use the throwaway profile or enforce egress outside the browser.
+- Runs sharing a Chrome through `user_data_dir` each intercept the requests of every tab in it, the others' tabs
+  included, and each answers dialogs on the others' tabs too. Attaching requires the same egress settings, so each
+  interceptor applies the same policy. The run that launched Chrome keeps it open until the runs in its process that
+  attached to it end, but a run in another process loses its tab when the launching run ends. The download denial is
+  the launching run's setting, which Chrome keeps only while that run's connection is open.
+- Runs sharing a Chrome are not isolated from each other: they share its cookies and storage, and a run's CDP
+  commands can read pages in another run's tab, for example through DOM node ids. Give runs that must not see
+  each other's pages separate `user_data_dir`s, or none.
+- On Windows, runs in separate processes never share a Chrome: `CDPBrowser` cannot tell there whether the launching
+  process is still running, so a run in another process on a profile in use fails instead. A `user_data_dir` there
+  must be under the home folder, since Windows has no owner and mode bits to check that it is private.
+- Runs in one process find or launch the Chrome on a profile one at a time. Runs in separate processes that start
+  on the same idle profile at once can both launch one: the second Chrome hands over to the first, so the second run
+  fails with `RuntimeError`, and rarely the first run times out too. Retry a run that fails this way.
+- A process that dies without its cleanup (killed, or out of memory) leaves the Chrome it launched running on a
+  kept profile, without the egress guard. Later runs on that profile fail with a `RuntimeError` naming its PIDs
+  until you stop that Chrome.
+
+## Telemetry
+
+`browser_cdp` adds no spans of its own: Core's tool-call spans record each `browser_cdp` call, with its arguments and result under the usual content settings. Requests the egress policy refuses get no span: Chrome reports them on its event stream outside any tool call, and a refused `Page.navigate` already shows in its tool result, as the policy's refusal or as a network error.
+
+Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`cdp_browser.drive.status`), the steps it took (`cdp_browser.drive.steps`) and its step limit (`cdp_browser.drive.max_steps`), plus the goal (`cdp_browser.drive.goal`) when the run includes content. The model runs it makes, named `cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They use the instrumentation settings of the run that called `browser_drive`, including its tracer provider and `include_content`, since they read page text and write field values. A run without instrumentation leaves them untraced, whatever `Agent.instrument_all()` says.
+
+Launching Chrome, or attaching to one a run shares through `user_data_dir`, is not traced, whenever it happens (see [Lifecycle](#lifecycle)): at run start by default, even when the run never calls its tools.

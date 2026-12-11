@@ -1499,6 +1499,29 @@ async def test_temporal_durability_accepts_legacy_cancel_activity_payload() -> N
     assert failing_events == ['enter', 'cancel:failing', 'exit:RuntimeError']
 
 
+async def test_temporal_cancel_activity_installs_the_rebuilt_run_context() -> None:
+    """A model's `cancel_suspended_response` finds the run's context, and none for a payload recorded before it was carried."""
+    seen: list[str | None] = []
+
+    class ContextRecordingModel(TestModel):
+        async def cancel_suspended_response(self, response: ModelResponse) -> None:
+            ctx = get_current_run_context()
+            seen.append(None if ctx is None else ctx.run_id)
+
+    agent = Agent(ContextRecordingModel(), name='cancel_run_context', capabilities=[TemporalDurability()])
+    durability = TemporalDurability.from_agent(agent)
+    assert durability is not None
+    response = ModelResponse(parts=[TextPart('suspended')])
+
+    await durability.cancel_suspended_response_activity(
+        _CancelParams(response=response, serialized_run_context={'run_id': 'the-run'})
+    )
+    await durability.cancel_suspended_response_activity(_CancelParams(response=response))
+
+    assert seen == ['the-run', None]
+    assert get_current_run_context() is None
+
+
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_complex_agent_run_in_workflow(
     allow_model_requests: None, client_with_logfire: Client, capfire: CaptureLogfire, complex_agent_mcp: None
@@ -1660,7 +1683,7 @@ async def test_complex_agent_run_in_workflow(
                                     children=[
                                         BasicSpan(content='ctx.run_step=1'),
                                         BasicSpan(
-                                            content='{"part": {"tool_name": "get_country", "content": "Mexico", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
+                                            content='{"part": {"tool_name": "get_country", "content": "Mexico", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
                                         ),
                                     ],
                                 )
@@ -1688,7 +1711,7 @@ async def test_complex_agent_run_in_workflow(
                                     children=[
                                         BasicSpan(content='ctx.run_step=1'),
                                         BasicSpan(
-                                            content='{"part": {"tool_name": "get_product_name", "content": "Pydantic AI", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
+                                            content='{"part": {"tool_name": "get_product_name", "content": "Pydantic AI", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
                                         ),
                                     ],
                                 )
@@ -1769,7 +1792,7 @@ async def test_complex_agent_run_in_workflow(
                                     children=[
                                         BasicSpan(content='ctx.run_step=2'),
                                         BasicSpan(
-                                            content='{"part": {"tool_name": "get_weather", "content": "sunny", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
+                                            content='{"part": {"tool_name": "get_weather", "content": "sunny", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
                                         ),
                                     ],
                                 )
@@ -1942,7 +1965,7 @@ async def test_complex_agent_run_in_workflow(
                                     children=[
                                         BasicSpan(content='ctx.run_step=3'),
                                         BasicSpan(
-                                            content='{"part": {"tool_name": "final_result", "content": "Final result processed.", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "event_kind": "output_tool_result"}'
+                                            content='{"part": {"tool_name": "final_result", "content": "Final result processed.", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "event_kind": "output_tool_result"}'
                                         ),
                                     ],
                                 )
@@ -4340,7 +4363,9 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
 
     Carrying more fields by default must not require subclasses to be updated: the fields the
     subclass includes (including its own extra ones) are available, and the ones it leaves out
-    raise the error that points at `serialize_run_context`.
+    (here `prompt`, `conversation_id` and `instrumentation_version`) raise the error that points at
+    `serialize_run_context`. `trace_include_content` is the exception: when it isn't carried it defaults
+    to `False`, so the activity records no content rather than raising.
     """
     ctx = RunContext(
         deps=None,
@@ -4378,6 +4403,7 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
     with pytest.raises(UserError, match="'capabilities' is not available"):
         _ = reconstructed._deferred_capability_ids  # pyright: ignore[reportPrivateUsage]
     assert reconstructed.__dict__['custom'] == 'from-subclass'
+    assert reconstructed.trace_include_content is False
     for name in ('prompt', 'conversation_id', 'instrumentation_version'):
         with pytest.raises(UserError, match=f'{name!r} is not available on {LegacyFieldsRunContext.__name__!r}'):
             getattr(reconstructed, name)
@@ -4387,11 +4413,15 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
     assert sorted(field.name for field in fields(copied)) == snapshot(
         [
             '_anchored_evidence',
+            '_answered_by',
             '_compaction_requests',
+            '_dispatched_capability',
             '_dispatched_tool_name',
             '_durable_operations',
             '_run_capabilities_by_id',
             '_run_held_toolsets',
+            '_run_span',
+            '_tool_call_span',
             '_tool_name_path',
             'agent',
             'deadline',
@@ -4406,8 +4436,10 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
             'run_id',
             'tool_manager',
             'tool_name',
+            'trace_include_content',
             'usage',
             'usage_limits',
+            'user_id',
             'workspace',
         ]
     )

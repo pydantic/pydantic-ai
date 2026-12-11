@@ -45,6 +45,7 @@ from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionEnd, Sessio
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.processes import program_executable
 from tests._ports import reserve_loopback_port
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.planted_programs import plant_programs
 
 
@@ -251,7 +252,16 @@ async def test_start_stop_restart_logs_and_agent_use(tmp_path: Path) -> None:
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     plugin = make_plugin({}, store)
     run = plugin.commands.execute_async
-    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script)], defer_loading=False))
+    store.put(
+        'local',
+        StdioServer(
+            type='stdio',
+            command=sys.executable,
+            args=[str(script)],
+            defer_loading=False,
+            timeout=READINESS_WAIT_TIMEOUT,
+        ),
+    )
     assert 'o local' in await run('/mcp'), 'installed servers are ready without a start'
 
     result = await Agent(TestModel(), deps_type=type(None), capabilities=plugin.capabilities).run('Use tools.')
@@ -301,7 +311,10 @@ async def test_tools_without_start_and_empty_server(tmp_path: Path, cwd: str | N
     (tmp_path / 'repo' / 'sub').mkdir(parents=True)
     store = MCPStore(tmp_path / 'config', workspace=tmp_path / 'repo')
     plugin = make_plugin({}, store)
-    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script)], cwd=cwd))
+    store.put(
+        'local',
+        StdioServer(type='stdio', command=sys.executable, args=[str(script)], cwd=cwd, timeout=READINESS_WAIT_TIMEOUT),
+    )
     assert await plugin.commands.execute_async('/mcp tools local') == 'No tools provided by local.'
     assert_exited(pid_file)
     assert Path((tmp_path / 'server.cwd').read_text()).resolve() == (tmp_path / 'repo' / (cwd or '')).resolve()
@@ -426,13 +439,21 @@ async def test_reconfiguring_or_removing_releases_the_connection(tmp_path: Path)
     script, pid_file = write_server(tmp_path)
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     servers = MCPServers(store)
-    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script)]))
+    store.put(
+        'local', StdioServer(type='stdio', command=sys.executable, args=[str(script)], timeout=READINESS_WAIT_TIMEOUT)
+    )
     assert 'Started' in await servers.start('local')
     first = pid_file.read_text()
-    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script), '--x']))
+    store.put(
+        'local',
+        StdioServer(type='stdio', command=sys.executable, args=[str(script), '--x'], timeout=READINESS_WAIT_TIMEOUT),
+    )
     assert 'Started' in await servers.start('local'), 'a changed server reconnects instead of reusing'
     assert pid_file.read_text() != first
-    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script), '--y']))
+    store.put(
+        'local',
+        StdioServer(type='stdio', command=sys.executable, args=[str(script), '--y'], timeout=READINESS_WAIT_TIMEOUT),
+    )
     await servers.sync()
     assert_exited(pid_file)
     assert servers.state(servers.get('local')) == 'ready'
@@ -471,7 +492,7 @@ async def test_real_remote_server(tmp_path: Path, kind: str, path: str) -> None:
         )
         # Wait for the port before the first MCP connection: an SSE client that fails to connect
         # leaves its memory streams unclosed, which `filterwarnings = error` reports.
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             while True:
                 try:
                     await (await anyio.connect_tcp('127.0.0.1', port)).aclose()

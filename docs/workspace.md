@@ -90,6 +90,28 @@ The sandbox is created the first time the run uses it:
 The sandbox keeps running after the run until you delete it or its provider stops it. [Cleaning
 up](#cleaning-up) shows how to handle that.
 
+## Why the workspace is a separate capability {#why-the-workspace-is-a-separate-capability}
+
+Capabilities either provide `ctx.workspace` or use it. A workspace capability, such as `LocalWorkspace` or a
+sandbox, provides it. [`FileSystem`](harness/filesystem.md), [`Shell`](harness/shell.md),
+[`RepoContext`](harness/repo-context.md), [`Skills`](harness/skills.md) and your own tools use it, and none
+of them chooses a machine of its own. So where the agent works, its working directory and limits such as
+`read_only` are set in one place, and every capability that uses the workspace follows them. Moving the agent
+from your machine to a sandbox changes that one capability.
+
+Nothing falls back to your machine. A run without a workspace capability has no workspace: `FileSystem` and
+`Shell` fail at the run's start, and your own tools get `WorkspaceUnavailableError`. Many apps serve many
+users from one server, where the server's own filesystem is off limits. There, adding a capability must not
+start reading the server's files or give the model a way to run code on it, so a run reaches your machine
+only when you say so.
+
+To say so, add `LocalWorkspace`, or pass `working_dir=` to `FileSystem`, `Shell` or
+[`Coder`](harness/coder.md): `FileSystem(working_dir='./workspace')` is shorthand for adding
+`LocalWorkspace('./workspace')` (`WindowsWorkspace` on Windows) next to `FileSystem()`. It is still the
+run's one workspace, and every capability reaches it through `ctx.workspace`, so a run that has another
+workspace as well fails at its start. A capability you write follows the
+[same rule](capabilities/custom.md#files-and-commands-go-through-the-workspace).
+
 ## Supported workspaces {#supported-workspaces}
 
 `LocalWorkspace` and `WindowsWorkspace` come with `pydantic-ai`. The rest come with
@@ -169,6 +191,8 @@ agent = Agent(
 - [`list_dir`][pydantic_ai.workspaces.Workspace.list_dir], [`stat`][pydantic_ai.workspaces.Workspace.stat],
   [`exists`][pydantic_ai.workspaces.Workspace.exists], [`make_dir`][pydantic_ai.workspaces.Workspace.make_dir]
   and [`remove`][pydantic_ai.workspaces.Workspace.remove] work with directories and entries.
+- [`move`][pydantic_ai.workspaces.Workspace.move] and [`copy`][pydantic_ai.workspaces.Workspace.copy] move
+  and copy files and directories, as [Moving and copying](#moving-and-copying) explains.
 
 ```python {title="file_tools.py" requires="workspace_agent.py"}
 from pydantic_ai import ModelRetry, RunContext
@@ -204,6 +228,32 @@ async def save_notes(ctx: RunContext, notes: str) -> str:
 - An environment that is gone, such as a sandbox deleted during a command, raises
   `WorkspaceUnavailableError` and ends the run. A command killed by a signal while its environment stays
   live returns its exit code instead.
+
+### Moving and copying
+
+`move(src, dst)` moves or renames a file or directory, and `copy(src, dst)` copies one, with everything in a
+directory. `dst` is the new path, not a directory to put `src` in:
+
+- A file at `dst` is replaced, and missing parent directories are created.
+- A directory at `dst` raises `IsADirectoryError`, and a file at `dst` when `src` is a directory raises
+  `NotADirectoryError`, so neither one deletes a directory.
+- A missing `src` raises `FileNotFoundError`. Moving or copying the working directory or one of its parents, or a
+  directory into itself, raises `ValueError`.
+
+How atomic they are depends on the backend:
+
+- `LocalWorkspace` renames with `os.replace`, so a move within one filesystem is atomic. It copies next to
+  `dst` and then renames the copy into place, so `dst` changes all at once. A symlink is moved or copied as
+  a symlink.
+- A backend that can copy but not move moves by copying with its own copy and then removing `src`, so the move
+  isn't atomic.
+- Any other backend, including a sandbox, copies by reading and writing each file through its file operations,
+  never by running a command. A move then copies and removes `src`, so it isn't atomic. File operations can't
+  make a symlink, so a symlink is replaced by a copy of what it leads to, and a symlink to a directory inside a
+  tree raises `OSError` before anything is written.
+- A [wrapper](workspace-custom.md#wrapping-a-workspace) that overrides file operations moves and copies
+  through them. It can't remove a symlink at `dst` and write the new file as one checked step, so a symlink there
+  raises `FileExistsError` before anything changes: remove it first.
 
 ## Pick up where you left off {#continuing-in-the-same-workspace}
 
@@ -419,8 +469,11 @@ workspace calls it makes are still recorded as activities, steps or tasks.
 
 - A durable run creates or attaches its environment when it starts, even if no tool uses it. Retries,
   replays and recovery reattach to it.
-- If a worker dies after creating a sandbox but before that is recorded, the retry can create a second one.
-  Delete the first with the provider's tools.
+- If a worker dies after creating a sandbox but before that is recorded, the retry on Temporal, DBOS or
+  Prefect finds that sandbox when its backend names what it creates, as `ModalSandbox` and `DaytonaSandbox`
+  do. On the other engines, and for a Temporal or DBOS run that started on an earlier release, the retry can
+  create a second one ([#16980](https://github.com/pydantic/pydantic-ai/issues/16980)). Delete the first with
+  the provider's tools.
 - Without an explicit `run_id`, a durable run takes its ID from the Temporal run ID, DBOS workflow ID or
   Prefect flow run ID, so workspace state such as a sticky `cd` or a background job survives a worker
   restart.
@@ -429,7 +482,11 @@ workspace calls it makes are still recorded as activities, steps or tasks.
 
 ### Retries and timeouts
 
-- A workspace call can run again if a worker dies during it.
+- A workspace call can run again if a worker dies during it. A `move` that finished before its result was
+  recorded then finds `src` gone, and the retry raises `FileNotFoundError` for a move that worked: check
+  whether `dst` exists before treating it as a failure. A directory `copy` or `move` on a backend without
+  its own removes the part of `dst` it wrote when it fails, but not when the worker dies first: the retry
+  then raises `IsADirectoryError` for the partial `dst`.
 - Timeouts, output-limit failures, read-only refusals and a lost environment are not retried.
 - Other errors, such as `FileNotFoundError`, follow the engine's retry policy. On Temporal that retries
   without limit by default. Raise `ModelRetry` from them, or set `maximum_attempts` on the

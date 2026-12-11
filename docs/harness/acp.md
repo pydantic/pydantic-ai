@@ -232,6 +232,10 @@ A model id is any string a Pydantic AI model accepts, so models not listed in `K
 - **Images.** Prompt image blocks are off by default and must be enabled via `prompt_capabilities` with a model that accepts them.
 - **Slash commands.** The adapter does not yet advertise any commands, so no slash commands appear in the client.
 
+## Telemetry
+
+The adapter emits no spans of its own. It runs the agent through its normal run, so core's agent run, model request, and tool spans cover each prompt turn, and it translates the run's stream events into ACP session updates for the client. A session store failure is logged as an error through `logging` and does not fail the turn; a cancellation that lands during the save is logged as a warning and the prompt answers `cancelled`.
+
 ## API
 
 ```python {test="skip - signature listing, not a complete call"}

@@ -106,6 +106,7 @@ class Harness:
         project: tuple[PluginSettings, ...] = (),
         process: ProcessPlugins[None] | None = None,
         name: str = 'one',
+        settings_overrides: dict[str, dict[str, JsonValue]] | None = None,
     ) -> None:
         """One session; with `process`, one of several live sessions joined to it, told apart by `name`."""
         self.store = process.store if process is not None else SettingsStore(tmp_path / 'config.db')
@@ -130,6 +131,7 @@ class Harness:
             default_model=lambda: self.model(),
             default_model_name=lambda: self.model(),
             live_id=name,
+            settings_overrides=settings_overrides,
         )
 
     async def model(self) -> str:
@@ -326,8 +328,10 @@ async def test_declared_plugin_and_capability_classes(tmp_path: Path, monkeypatc
     package.mkdir(parents=True)
     (package / '__init__.py').write_text('')
     (package / 'caps.py').write_text(
-        'from pydantic_ai.capabilities import Capability\n'
+        'from pydantic_ai.capabilities import AbstractCapability, Capability\n'
         'from pydantic_ai_pax.plugins import Plugin\n'
+        'class Unsigned(dict, AbstractCapability[None]):\n'
+        '    pass\n'
         'class Greeter(Capability[None]):\n'
         "    def __init__(self, *, greeting: str = 'hi') -> None:\n"
         '        super().__init__(instructions=greeting)\n'
@@ -360,6 +364,13 @@ async def test_declared_plugin_and_capability_classes(tmp_path: Path, monkeypatc
     )
     assert await harness.loader.command(['add', 'single', 'clai_extras.single']) == 'Added and loaded single.'
     assert len(harness.loader.capabilities()) == 3
+    with pytest.raises(PluginSettingsError, match=r'clai_extras.caps:Greeter does not take these settings'):
+        await harness.loader.command(['add', 'typo', 'clai_extras.caps:Greeter', '{"greting": "hello"}'])
+    assert 'typo' not in {plugin.id for plugin in harness.store.plugins()}
+    assert (
+        await harness.loader.command(['add', 'unsigned', 'clai_extras.caps:Unsigned']) == 'Added and loaded unsigned.'
+    )
+    assert await harness.loader.command(['remove', 'unsigned']) == 'Removed unsigned.'
     with pytest.raises(PluginError, match='neither a `Plugin` nor a capability class'):
         await harness.loader.command(['add', 'number', 'clai_extras.caps:NOT_A_PLUGIN'])
     with pytest.raises(PluginError, match='neither a `Plugin` nor a capability class'):
@@ -373,10 +384,10 @@ async def test_declared_plugin_and_capability_classes(tmp_path: Path, monkeypatc
             await harness.loader.command(['add', name, factory])
         assert str(legacy.value) == (
             f'Plugin {name!r}: TypeError: {factory} is an `activate(host)` function; plugins are now `Plugin`'
-            ' subclasses. See "What a plugin declares" in PLUGINS.md.'
+            ' subclasses. See "What a plugin declares" in docs/writing-plugins.md.'
         )
-    plugins_md = Path(__file__).parents[2] / 'src' / 'pydantic_ai_pax' / 'PLUGINS.md'
-    assert '\n## What a plugin declares\n' in plugins_md.read_text()
+    guide = Path(__file__).parents[2] / 'src' / 'pydantic_ai_pax' / 'docs' / 'writing-plugins.md'
+    assert '\n## What a plugin declares\n' in guide.read_text()
     with pytest.raises(PluginError, match='ModuleNotFoundError'):
         await harness.loader.command(['add', 'missing', 'clai_extras.nope'])
     listing = await harness.loader.command(['list'])
@@ -1892,6 +1903,105 @@ async def test_repo_context_authorizes_workspace_links_independently_of_walk_up(
     text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
     assert 'Authorized workspace link sentinel.' in text
     assert 'AGENTS.md' in text
+
+
+async def test_load_all_exclude_skips_shared_process_plugins(tmp_path: Path) -> None:
+    """`load_all(exclude=...)` does not attach an already-running process-scoped plugin."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(exist_ok=True)
+    (store.plugins_dir / 'shared.py').write_text(
+        'from pydantic_ai_pax.commands import Command\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class Shared(Plugin):\n'
+        '    scope = "process"\n'
+        '    def get_commands(self):\n'
+        '        return [Command(name="shared_cmd", description="shared", handler=lambda _: "ok")]\n'
+    )
+    process: ProcessPlugins[None] = ProcessPlugins(store=store)
+    first = Harness(tmp_path, process=process, name='first')
+    await first.loader.load_all()
+    assert 'shared_cmd' in {c.name for c in first.commands}
+
+    second = Harness(tmp_path, process=process, name='second')
+    await second.loader.load_all(exclude=('shared',))
+    assert 'shared_cmd' not in {c.name for c in second.commands}
+    assert second.loader.entries()[0].loaded is None
+
+    await second.loader.close('exit')
+    await first.loader.close('exit')
+
+
+async def test_save_settings_preserves_saved_values_under_settings_overrides(tmp_path: Path) -> None:
+    """`host.save_settings()` does not persist host-level `settings_overrides` into the shared store."""
+    saver_source = (
+        'from pydantic import BaseModel\n'
+        'from pydantic_ai_pax.commands import Command\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class SaverSettings(BaseModel):\n'
+        '    sub_agents: bool = True\n'
+        '    label: str = "default"\n'
+        'class Saver(Plugin[SaverSettings]):\n'
+        '    def get_commands(self):\n'
+        '        def _save(args: list[str]) -> str:\n'
+        '            self.host.save_settings(self.settings.model_copy(update={"label": args[0]}))\n'
+        '            return f"sub={self.settings.sub_agents}"\n'
+        '        return [Command(name="save_label", description="save", handler=_save)]\n'
+    )
+
+    # Case 1: no stored declaration yet. The overridden key is omitted rather than persisted as False.
+    dir_a = tmp_path / 'a'
+    dir_a.mkdir()
+    first = Harness(dir_a, settings_overrides={'saver': {'sub_agents': False}})
+    (first.store.plugins_dir / 'saver.py').write_text(saver_source)
+    await first.loader.load_all()
+    cmd_a = first.commands.get('save_label')
+    assert cmd_a is not None and cmd_a.handler(['fresh']) == 'sub=False'
+    assert first.store.plugins()[0].settings == {'label': 'fresh'}
+    await first.loader.close('exit')
+
+    # Case 2: existing stored declaration with sub_agents=True. The overridden key stays True on save.
+    dir_b = tmp_path / 'b'
+    dir_b.mkdir()
+    second = Harness(dir_b, settings_overrides={'saver': {'sub_agents': False}})
+    (second.store.plugins_dir / 'saver.py').write_text(saver_source)
+    second.store.save_plugin(
+        PluginSettings(
+            id='saver',
+            factory='saver',
+            path=str(second.store.plugins_dir / 'saver.py'),
+            settings={'sub_agents': True, 'label': 'old'},
+        )
+    )
+    await second.loader.load_all()
+    cmd_b = second.commands.get('save_label')
+    assert cmd_b is not None and cmd_b.handler(['updated']) == 'sub=False'
+    assert second.store.plugins()[0].settings == {'sub_agents': True, 'label': 'updated'}
+    await second.loader.close('exit')
+
+    # Case 3: saving during a staged `/plugins add` preserves the staged value instead of persisting the host override.
+    dir_c = tmp_path / 'c'
+    dir_c.mkdir()
+    staged_source = (
+        'from pydantic import BaseModel\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class StagedSettings(BaseModel):\n'
+        '    sub_agents: bool = True\n'
+        '    label: str = "default"\n'
+        'class StagedSaver(Plugin[StagedSettings]):\n'
+        '    async def on_session_start(self, event):\n'
+        '        self.host.save_settings(self.settings.model_copy(update={"label": "during-add"}))\n'
+    )
+    third = Harness(dir_c, settings_overrides={'staged_saver': {'sub_agents': False}})
+    module_path = dir_c / 'staged_saver_mod.py'
+    module_path.write_text(staged_source)
+    sys.path.insert(0, str(dir_c))
+    try:
+        await third.loader.command(['add', 'staged_saver', 'staged_saver_mod:StagedSaver', '{"sub_agents": true}'])
+    finally:
+        sys.path.remove(str(dir_c))
+        sys.modules.pop('staged_saver_mod', None)
+    assert third.store.plugins()[0].settings == {'sub_agents': True, 'label': 'during-add'}
+    await third.loader.close('exit')
 
 
 async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt_out(

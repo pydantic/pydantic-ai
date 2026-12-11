@@ -1,12 +1,12 @@
-"""Harness strategies emit core's `CompactionStartEvent` and `CompactionEndEvent` around their compaction.
+"""Core's `CompactionStartEvent` and `CompactionEndEvent` around a harness strategy's compaction.
 
-These are conformance tests: once the strategies move onto core's `compact_history` hook (ruling 203,
-A2), core emits the events by construction and the same assertions hold.
+Every strategy is a `compact_history` handler, so core's compaction step emits the events; no harness code does.
+These are conformance tests of that: one pair per compaction, the strategy's handler id, one pair for a composite,
+a start event without an end event when the strategy declines, and a cancelled attempt that doesn't compact.
 """
 
 from __future__ import annotations
 
-import copy
 import json
 from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import contextmanager
@@ -16,7 +16,14 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, Hooks, on_event
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    CompactionThreshold,
+    Hooks,
+    on_event,
+)
 from pydantic_ai.messages import (
     CompactionEndEvent,
     CompactionPart,
@@ -94,20 +101,20 @@ def history(count: int = 4) -> list[ModelMessage]:
 
 
 def summarizing() -> SummarizingCompaction[None]:
-    return SummarizingCompaction(
-        model=FunctionModel(summarize, model_name='summarizer'),
-        max_messages=3,
-        keep_messages=1,
-        preserve_first_user_message=False,
-    )
+    return SummarizingCompaction(model=FunctionModel(summarize, model_name='summarizer'), keep_messages=1)
 
 
 def sliding() -> SlidingWindowCompaction[None]:
-    return SlidingWindowCompaction(max_messages=3, keep_messages=1, preserve_first_user_message=False)
+    return SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False)
+
+
+def threshold() -> CompactionThreshold:
+    """Asks for a compaction before every request."""
+    return CompactionThreshold(tokens=1)
 
 
 def agent(*capabilities: AbstractCapability[None]) -> Agent[None, str]:
-    return Agent(main_model(), deps_type=type(None), capabilities=list(capabilities))
+    return Agent(main_model(), deps_type=type(None), capabilities=[threshold(), *capabilities])
 
 
 def summaries(messages: list[ModelMessage]) -> list[str]:
@@ -157,17 +164,31 @@ async def test_a_summary_emits_start_and_end_with_its_record() -> None:
     # The kept tail is the request being answered, as it was.
     assert record.messages_after - record.kept_from == 1
     assert summaries(result.all_messages()) == ['the summary']
+    assert result.compactions == [record]
 
 
-async def test_a_prune_emits_a_start_event_and_no_end_event() -> None:
-    """A strategy that only drops messages leaves no `CompactionPart` for a record, so no end event follows."""
+async def test_a_drop_emits_start_and_end_for_its_note() -> None:
+    """A strategy that drops messages leaves a note of what it left out, which the end event's record locates."""
     recorder = Recorder()
     result = await agent(sliding(), recorder).run('next', message_history=history())
 
+    start, end = recorder.events
+    assert isinstance(start, CompactionStartEvent) and isinstance(end, CompactionEndEvent)
+    assert (start.reason, start.messages_before) == ('threshold', 5)
+    assert end.record.handler == 'sliding_window'
+    assert end.record.part.content is not None and end.record.part.content.startswith('4 earlier messages')
+    assert len(result.all_messages()) < 6, 'the window was applied'
+
+
+async def test_a_strategy_that_declines_emits_a_start_event_and_no_end_event() -> None:
+    """With nothing to drop, the strategy returns no result, so there is no part for a record and no end event."""
+    recorder = Recorder()
+    result = await agent(SlidingWindowCompaction(keep_messages=10), recorder).run('next', message_history=history())
+
     [start] = recorder.events
     assert isinstance(start, CompactionStartEvent)
-    assert (start.reason, start.messages_before) == ('threshold', 5)
-    assert len(result.all_messages()) < 6, 'the window was applied'
+    assert len(result.all_messages()) == 6, 'the history was kept whole'
+    assert result.compactions == []
 
 
 @pytest.mark.parametrize('compaction', [sliding, summarizing], ids=['sliding_window', 'summarizing'])
@@ -207,17 +228,17 @@ async def test_an_agent_listener_can_cancel() -> None:
 
 
 @dataclass
-class Counted:
-    """A strategy that records its calls, and fails with `fails`."""
+class Counted(AbstractCapability[None]):
+    """A tier that records its calls and declines, or fails with `fails`."""
 
     fails: bool = False
     calls: list[str] = field(default_factory=list[str])
 
-    async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
         self.calls.append('compact')
         if self.fails:
             raise RuntimeError('unavailable')
-        return messages
+        return None
 
 
 def tiered(counted: Counted) -> TieredCompaction[None]:
@@ -226,13 +247,21 @@ def tiered(counted: Counted) -> TieredCompaction[None]:
 
 def fallback(counted: Counted) -> FallbackCompaction[None]:
     counted.fails = True
-    return FallbackCompaction([counted, summarizing()], fallback_on=(RuntimeError,), max_tokens=1)
+    return FallbackCompaction([counted, summarizing()], fallback_on=(RuntimeError,))
 
 
 Composite = TieredCompaction[None] | FallbackCompaction[None]
 
 
-@pytest.mark.parametrize(('composite', 'handler'), [(tiered, 'tiered'), (fallback, 'fallback')])
+@pytest.mark.parametrize(
+    ('composite', 'handler'),
+    [
+        (tiered, 'tiered'),
+        # `FallbackCompaction` reports the handler of the strategy whose compaction it kept.
+        (fallback, 'summarizing'),
+    ],
+    ids=['tiered', 'fallback'],
+)
 async def test_a_composite_emits_one_pair(composite: Callable[[Counted], Composite], handler: str) -> None:
     recorder = Recorder()
     counted = Counted()
@@ -278,55 +307,54 @@ def compact_returns(messages: list[ModelMessage]) -> list[str]:
     ]
 
 
-async def test_a_cancelled_compaction_request_does_not_count_against_max_per_run() -> None:
+@dataclass
+class WritesSummary(AbstractCapability[None]):
+    """A compaction capability of your own, which names itself with its result's `handler`."""
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        part = CompactionPart(content='custom summary')
+        # Keeps the step that asked for it: the `compact_context` call and its return.
+        kept = request.messages[-2:]
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *kept], part=part, handler='counted_custom')
+
+
+async def test_a_cancelled_compaction_request_is_dropped_and_does_not_count_against_max_per_run() -> None:
+    """Only a request whose compaction is kept counts: after a cancelled one, the model can ask again."""
     recorder = Recorder(cancel=1)
-    strategy = Counted()
     built = Agent(
-        requesting('c1', 'c2'),
+        requesting('c1', 'c2', 'c3'),
         deps_type=type(None),
-        capabilities=[CompactOnRequest(strategy, max_per_run=1), recorder],
+        capabilities=[WritesSummary(), CompactOnRequest(max_per_run=1), recorder],
     )
 
     result = await built.run('go', message_history=history())
 
     started = [event for event in recorder.events if isinstance(event, CompactionStartEvent)]
-    assert [(event.reason, event.focus, event.cancelled) for event in started] == [
-        ('model_requested', None, True),
-        ('model_requested', None, False),
+    assert [(event.reason, event.cancelled) for event in started] == [
+        ('model_requested', True),
+        ('model_requested', False),
     ]
-    assert strategy.calls == ['compact'], 'only the request that was not cancelled ran'
-    assert all(text.startswith('Compaction scheduled') for text in compact_returns(result.all_messages())), (
-        'the cancelled request was not counted, so the second one was accepted'
-    )
+    assert [record.handler for record in result.compactions] == ['counted_custom']
+    # The compaction kept the second call's step; the second request was accepted, the third refused.
+    second, third = compact_returns(result.all_messages())
+    assert second.startswith('Compaction scheduled')
+    assert third == 'Not compacted: the limit of 1 compaction requests for this run has been reached.'
 
 
-class WritesSummary:
-    """A strategy declaring an id that differs from the one its class name would give (`writes_summary`)."""
-
-    strategy_id = 'counted_custom'
-
-    async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
-        # Keeps the step that asked for it: the `compact_context` call and its return.
-        return [ModelRequest(parts=[CompactionPart(content='custom summary')]), *messages[-2:]]
-
-
-async def test_a_compaction_request_reports_its_focus_and_the_declared_strategy_id() -> None:
+async def test_a_compaction_request_reports_its_focus_and_the_handler_id() -> None:
     recorder = Recorder()
     built = Agent(
         requesting('c1', focus='auth'),
         deps_type=type(None),
-        capabilities=[CompactOnRequest(WritesSummary()), recorder],
+        capabilities=[WritesSummary(), CompactOnRequest(), recorder],
     )
 
-    with traced() as spans:
-        result = await built.run('go', message_history=history())
+    result = await built.run('go', message_history=history())
 
     start, end = recorder.events
     assert isinstance(start, CompactionStartEvent) and isinstance(end, CompactionEndEvent)
     assert (start.reason, start.focus) == ('model_requested', 'auth')
-    assert end.record.handler == 'counted_custom', 'the declared id, not the class-name fallback'
-    [span] = compact_spans(spans)
-    assert span.attributes is not None and span.attributes['compaction.strategy'] == 'counted_custom'
+    assert end.record.handler == 'counted_custom'
     assert summaries(result.all_messages()) == ['custom summary']
 
 
@@ -356,9 +384,7 @@ def returns(messages: list[ModelMessage]) -> list[str]:
 @pytest.mark.parametrize(
     ('prune', 'strategy'),
     [
-        pytest.param(
-            lambda: ClearToolResults(max_messages=3, keep_pairs=1), 'clear_tool_results', id='clear_tool_results'
-        ),
+        pytest.param(lambda: ClearToolResults(keep_pairs=1), 'clear_tool_results', id='clear_tool_results'),
         pytest.param(
             lambda: DeduplicateFileReads(file_key=file_key), 'deduplicate_file_reads', id='deduplicate_file_reads'
         ),
@@ -375,40 +401,22 @@ async def test_a_cancelled_prune_is_not_recorded_and_runs_on_the_next_request(
 
         second = await agent(prune(), recorder).run('again', message_history=first.all_messages())
 
-    assert recorder.kinds == ['compaction_start', 'compaction_start']
+    assert recorder.kinds == ['compaction_start', 'compaction_start', 'compaction_end']
+    end = recorder.events[-1]
+    assert isinstance(end, CompactionEndEvent) and end.record.handler == strategy
     [span] = compact_spans(spans)
     assert span.attributes is not None and span.attributes['compaction.strategy'] == strategy
     assert returns(second.all_messages()) != returns(tool_history())
 
 
-class CopyingDrop:
-    """A strategy that drops the oldest message and copies the rest, as a history loaded from storage would be."""
-
-    async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
-        return copy.deepcopy(messages[1:])
-
-
-async def test_a_copied_summary_is_not_a_new_one() -> None:
-    """A summary the history already held is not reported as a compaction, even as an equal copy."""
-    recorder = Recorder()
-    earlier = history()
-    # After the first exchange; the strategy drops only the oldest message.
-    earlier.insert(2, ModelRequest(parts=[CompactionPart(content='an earlier summary')]))
-
-    result = await agent(TieredCompaction[None](tiers=[CopyingDrop()], target_tokens=1), recorder).run(
-        'next', message_history=earlier
-    )
-
-    assert recorder.kinds == ['compaction_start'], 'no end event: the copied summary is not new'
-    assert summaries(result.all_messages()) == ['an earlier summary']
-
-
-async def test_compact_now_emits_no_events() -> None:
-    """`compact_now` runs between runs, where there is no event stream and no listener to cancel."""
+async def test_compact_now_compacts_through_core_s_compaction_step() -> None:
+    """`compact_now` compacts on a throwaway agent, whose compaction step emits the pair with reason `'manual'`."""
     with patch.object(RunContext, '_publish_event', new_callable=AsyncMock) as publish:
         compacted = await compact_now(
             TieredCompaction(tiers=[summarizing()], target_tokens=1), history(), model=main_model()
         )
 
-    publish.assert_not_awaited()
+    start, end = (call.args[0] for call in publish.await_args_list)
+    assert isinstance(start, CompactionStartEvent) and start.reason == 'manual'
+    assert isinstance(end, CompactionEndEvent) and end.record.handler == 'tiered'
     assert summaries(compacted) == ['the summary']

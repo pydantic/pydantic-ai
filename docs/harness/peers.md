@@ -122,9 +122,13 @@ Find peer messages in history by type or with [read_peer_message(part)][pydantic
 
 [MAX_MESSAGE_BYTES][pydantic_ai_harness.peers.MAX_MESSAGE_BYTES] (16384 UTF-8 bytes) and [MAX_PENDING][pydantic_ai_harness.peers.MAX_PENDING] (50) are public transport contract defaults. A host transport can use them to reject oversized wire messages and bound incoming queues before messages reach [LocalPeerInbox.receive()][pydantic_ai_harness.peers.LocalPeerInbox.receive]. [Peers][pydantic_ai_harness.peers.Peers] also defaults to `max_messages_per_run=10` and `max_listed=30`. Only delivered or queued messages count toward `max_messages_per_run`. Sending the same text to the same peer twice in one run, or exceeding the limit, tells the model without sending the message. All limits must be positive. See the [peer API reference](#api-reference) for the host-facing transport types and helpers.
 
-Unlike [Subagents](subagents.md), [Peers][pydantic_ai_harness.peers.Peers] does not create a child run, forward dependencies or usage, or wait for another agent's result. Its tools use core's tool-call spans. Delivered peer content is part of the conversation and follows core's content-capture setting. Delivery is observable through [EnqueuedMessagesEvent][pydantic_ai.messages.EnqueuedMessagesEvent]; the host can inspect [LocalPeerInbox.pending()][pydantic_ai_harness.peers.LocalPeerInbox.pending] for outstanding messages. The capability adds no per-message or persistence spans, leaving transport admission and inbox telemetry to the host instead of duplicating message records.
+Unlike [Subagents](subagents.md), [Peers][pydantic_ai_harness.peers.Peers] does not create a child run, forward dependencies or usage, or wait for another agent's result. Delivery is observable through [EnqueuedMessagesEvent][pydantic_ai.messages.EnqueuedMessagesEvent]; the host can inspect [LocalPeerInbox.pending()][pydantic_ai_harness.peers.LocalPeerInbox.pending] for outstanding messages.
 
 `Peers` does not support durable execution yet: the engine records neither inbox reads nor sends, so a replay could deliver different messages. Combining it with any [durable execution](../durable_execution/overview.md) capability raises [UserError][pydantic_ai.exceptions.UserError] when the agent is constructed, and so does wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`.
+
+## Telemetry
+
+`Peers` emits no spans of its own. Its tools are ordinary tool calls in core's tool spans. Delivered peer messages are enqueued into the conversation, which core reports as an `EnqueuedMessagesEvent`, and follow core's content-capture setting. It adds no per-message or persistence spans, and makes no model or network calls of its own: transport admission and inbox telemetry are left to the host.
 
 ## API reference
 

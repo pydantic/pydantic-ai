@@ -198,7 +198,7 @@ def print_diff(console: Console, diff: str, *, truncated: bool) -> None:
     if safe_diff:
         if console.is_terminal:
             # Termflow drops file and hunk headers, so a diff of headers only renders no rows.
-            if rendered := theme.diff_renderer().render(safe_diff):
+            if rendered := theme.diff_renderer(width=console.width).render(safe_diff):
                 console.file.write(rendered + '\n')
                 console.file.flush()
         else:

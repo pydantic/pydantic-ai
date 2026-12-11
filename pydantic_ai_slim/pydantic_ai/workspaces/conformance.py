@@ -115,6 +115,22 @@ async def _scratch_dir(workspace: Workspace) -> AsyncGenerator[str]:
         await workspace.remove(root)
 
 
+async def _tree(workspace: Workspace, root: str) -> dict[str, bytes | None]:
+    """Every entry under `root` by its `/`-separated path relative to `root`: a file's bytes, `None` for a directory."""
+    tree: dict[str, bytes | None] = {}
+    prefix = len(workspace.paths.join(root, ''))
+    pending = [root]
+    while pending:
+        for entry in await workspace.list_dir(pending.pop()):
+            name = entry.path[prefix:].replace(workspace.paths.sep, '/')
+            if entry.is_dir:
+                tree[name] = None
+                pending.append(entry.path)
+            else:
+                tree[name] = await workspace.read_bytes(entry.path)
+    return dict(sorted(tree.items()))
+
+
 class WorkspaceBackendSuite:
     """Subclass in your test suite and provide the `backend` fixture.
 
@@ -558,6 +574,97 @@ class WorkspaceBackendSuite:
                 await workspace.remove(path)
         assert await workspace.exists(working_dir)
 
+    async def test_move_a_file_creating_parents_and_replacing_a_file(self, backend: WorkspaceBackend) -> None:
+        workspace = Workspace(backend)
+        join = workspace.paths.join
+        async with _scratch_dir(workspace) as root:
+            await workspace.write_bytes(join(root, 'a.txt'), b'a')
+            await workspace.write_bytes(join(root, 'b.txt'), b'old')
+            await workspace.move(join(root, 'a.txt'), join(root, 'new', 'dir', 'a.txt'))
+            assert await _tree(workspace, root) == {
+                'b.txt': b'old',
+                'new': None,
+                'new/dir': None,
+                'new/dir/a.txt': b'a',
+            }
+            await workspace.move(join(root, 'new', 'dir', 'a.txt'), join(root, 'b.txt'))
+            assert await _tree(workspace, root) == {'b.txt': b'a', 'new': None, 'new/dir': None}
+
+    async def test_move_a_directory_tree(self, backend: WorkspaceBackend) -> None:
+        workspace = Workspace(backend)
+        join = workspace.paths.join
+        async with _scratch_dir(workspace) as root:
+            await workspace.write_bytes(join(root, 'src', 'top.txt'), b'top')
+            await workspace.write_bytes(join(root, 'src', 'sub', 'deep.txt'), b'deep')
+            await workspace.make_dir(join(root, 'src', 'empty'))
+            await workspace.move(join(root, 'src'), join(root, 'out', 'dst'))
+            assert await _tree(workspace, root) == {
+                'out': None,
+                'out/dst': None,
+                'out/dst/empty': None,
+                'out/dst/sub': None,
+                'out/dst/sub/deep.txt': b'deep',
+                'out/dst/top.txt': b'top',
+            }
+
+    async def test_copy_a_file_creating_parents_and_replacing_a_file(self, backend: WorkspaceBackend) -> None:
+        workspace = Workspace(backend)
+        join = workspace.paths.join
+        async with _scratch_dir(workspace) as root:
+            await workspace.write_bytes(join(root, 'a.txt'), b'a')
+            await workspace.write_bytes(join(root, 'b.txt'), b'old')
+            await workspace.copy(join(root, 'a.txt'), join(root, 'b.txt'))
+            await workspace.copy(join(root, 'a.txt'), join(root, 'new', 'c.txt'))
+            assert await _tree(workspace, root) == {'a.txt': b'a', 'b.txt': b'a', 'new': None, 'new/c.txt': b'a'}
+
+    async def test_copy_a_directory_tree(self, backend: WorkspaceBackend) -> None:
+        workspace = Workspace(backend)
+        join = workspace.paths.join
+        async with _scratch_dir(workspace) as root:
+            await workspace.write_bytes(join(root, 'src', 'top.txt'), b'top')
+            await workspace.write_bytes(join(root, 'src', 'sub', 'deep.txt'), b'deep')
+            await workspace.make_dir(join(root, 'src', 'empty'))
+            await workspace.copy(join(root, 'src'), join(root, 'out', 'dst'))
+            assert await _tree(workspace, root) == {
+                'out': None,
+                'out/dst': None,
+                'out/dst/empty': None,
+                'out/dst/sub': None,
+                'out/dst/sub/deep.txt': b'deep',
+                'out/dst/top.txt': b'top',
+                'src': None,
+                'src/empty': None,
+                'src/sub': None,
+                'src/sub/deep.txt': b'deep',
+                'src/top.txt': b'top',
+            }
+
+    async def test_move_and_copy_refuse_what_they_never_do(self, backend: WorkspaceBackend) -> None:
+        """`dst` is the new path, never a directory to put `src` in, and neither one deletes a directory."""
+        workspace = Workspace(backend)
+        join = workspace.paths.join
+        working_dir = await workspace.working_dir()
+        async with _scratch_dir(workspace) as root:
+            directory, file = join(root, 'dir'), join(root, 'file.txt')
+            await workspace.make_dir(join(directory, 'sub'))
+            await workspace.write_bytes(file, b'f')
+            before = await _tree(workspace, root)
+            for operation in (workspace.move, workspace.copy):
+                with pytest.raises(FileNotFoundError):
+                    await operation(join(root, 'missing.txt'), join(root, 'x.txt'))
+                for ancestor in ('.', working_dir, workspace.paths.dirname(working_dir)):
+                    with pytest.raises(ValueError):
+                        await operation(ancestor, join(root, 'elsewhere'))
+                with pytest.raises(ValueError):
+                    await operation(directory, join(directory, 'sub', 'inner'))
+                with pytest.raises(ValueError):
+                    await operation(file, file)
+                with pytest.raises(IsADirectoryError):
+                    await operation(file, directory)
+                with pytest.raises(NotADirectoryError):
+                    await operation(directory, file)
+            assert await _tree(workspace, root) == before
+
     async def test_realpath_and_entries_follow_symlinks(self, backend: WorkspaceBackend) -> None:
         _commands(backend)
         workspace = Workspace(backend)
@@ -603,6 +710,70 @@ class WorkspaceBackendSuite:
             await workspace.write_bytes(link, b'new')
             assert await workspace.read_bytes(target) == b'new'
             assert await workspace.realpath(link) == target
+
+    async def test_move_and_copy_replace_a_symlink_at_dst_not_its_target(self, backend: WorkspaceBackend) -> None:
+        """Otherwise moving a file onto a link to it would write through the link and then delete the only copy."""
+        _commands(backend)
+        workspace = Workspace(backend)
+        join = workspace.paths.join
+        async with _scratch_dir(workspace) as root:
+            a, b, to_a, to_b = (join(root, name) for name in ('a.txt', 'b.txt', 'to_a', 'to_b'))
+            await workspace.write_bytes(a, b'a')
+            await workspace.write_bytes(b, b'b')
+            if not await _symlink(backend, a, to_a) or not await workspace.exists(to_a):
+                pytest.skip('the environment cannot create symlinks')  # pragma: no cover
+            assert await _symlink(backend, b, to_b)
+            await workspace.copy(a, to_b)
+            await workspace.move(a, to_a)
+            assert await _tree(workspace, root) == {'b.txt': b'b', 'to_a': b'a', 'to_b': b'a'}
+            assert (await workspace.realpath(to_a), await workspace.realpath(to_b)) == (to_a, to_b)
+
+    async def test_a_tree_with_a_directory_symlink_moves_and_copies_whole_or_not_at_all(
+        self, backend: WorkspaceBackend
+    ) -> None:
+        """A backend's own move or copy can keep the link; a copy through file methods refuses before writing."""
+        _commands(backend)
+        workspace = Workspace(backend)
+        join = workspace.paths.join
+        async with _scratch_dir(workspace) as root:
+            source, destination = join(root, 'src'), join(root, 'dst')
+            await workspace.write_bytes(join(source, 'a.txt'), b'a')
+            loop = join(source, 'loop')
+            if not await _symlink(backend, '.', loop, directory=True) or not await workspace.exists(loop):
+                pytest.skip('the environment cannot create symlinks')  # pragma: no cover
+            for operation in (workspace.copy, workspace.move):
+                try:
+                    await operation(source, destination)
+                except OSError:
+                    assert not await workspace.exists(destination)
+                    assert await workspace.read_bytes(join(source, 'a.txt')) == b'a'
+                else:
+                    assert await workspace.read_bytes(join(destination, 'a.txt')) == b'a'
+                    real_destination = await workspace.realpath(destination)
+                    assert await workspace.realpath(join(destination, 'loop')) == real_destination
+                    await workspace.remove(destination)
+
+    async def test_a_symlink_to_a_directory_is_never_copied_into_its_target(self, backend: WorkspaceBackend) -> None:
+        """`link` leads to `src`, so copying what it leads to into `src/out` would copy `out` into itself."""
+        _commands(backend)
+        workspace = Workspace(backend)
+        join = workspace.paths.join
+        async with _scratch_dir(workspace) as root:
+            source, link = join(root, 'src'), join(root, 'link')
+            await workspace.write_bytes(join(source, 'a.txt'), b'a')
+            if not await _symlink(backend, source, link, directory=True) or not await workspace.exists(link):
+                pytest.skip('the environment cannot create symlinks')  # pragma: no cover
+            out = join(source, 'out')
+            for operation in (workspace.copy, workspace.move):
+                try:
+                    await operation(link, out)
+                except ValueError:
+                    assert not await workspace.exists(out)
+                    assert await workspace.realpath(link) == source
+                else:
+                    # Moved or copied as the link itself, which still leads to `src`.
+                    assert await workspace.realpath(out) == source
+                    await workspace.remove(out)
 
     async def test_native_realpath_keeps_the_working_dir_and_missing_names(self, backend: WorkspaceBackend) -> None:
         """Checked without commands, so a filesystem-only backend's `realpath` is covered too."""

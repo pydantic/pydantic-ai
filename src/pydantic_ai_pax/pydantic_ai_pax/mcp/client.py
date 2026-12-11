@@ -4,13 +4,17 @@ FastMCP loads the MCP SDK, which takes most of a second, and the `mcp` plugin lo
 """
 
 import logging
+import ntpath
 import os
+import sys
+import webbrowser
 from collections.abc import Callable
 from functools import partial
 
 import anyio
 import fastmcp
 import httpx2
+from anyio import to_thread
 from fastmcp import Client
 from fastmcp.client.auth import OAuth
 from fastmcp.client.transports import SSETransport, StdioTransport, StreamableHttpTransport
@@ -19,7 +23,7 @@ from mcp.shared._httpx_utils import create_mcp_http_client
 
 from pydantic_ai_pax.mcp.tokens import TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
-from pydantic_ai_pax.runtime.processes import program_executable
+from pydantic_ai_pax.runtime.processes import program_executable, working_directory_program
 
 __all__ = ['Client', 'SSETransport', 'SignIn', 'StdioTransport', 'StreamableHttpTransport', 'http_client']
 
@@ -94,5 +98,15 @@ class Shown(SignIn):
         self._show = show
 
     async def redirect_handler(self, authorization_url: str) -> None:
+        if sys.platform == 'win32':
+            # FastMCP opens the page with `webbrowser`, which starts a browser by its name as written. The first
+            # call looks for the installed browsers.
+            browser = (await to_thread.run_sync(webbrowser.get)).name
+            if browser and not ntpath.dirname(browser):
+                if (file := await to_thread.run_sync(working_directory_program, browser)) is not None:
+                    raise RuntimeError(
+                        f'The folder Pax runs in holds {file}, which Windows would run as your browser. '
+                        'Move it out, or start Pax from another folder.'
+                    )
         self._show(f'If no browser opened, open this link:\n{authorization_url}')
         await super().redirect_handler(authorization_url)

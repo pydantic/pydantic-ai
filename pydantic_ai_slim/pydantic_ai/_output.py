@@ -1823,9 +1823,14 @@ class OutputToolset(AbstractToolset[AgentDepsT]):
 class OutputSubmission:
     """What became of a tool call's [`RunContext.submit_output`][pydantic_ai.tools.RunContext.submit_output], for the step's tool call processor."""
 
-    status: Literal['pending', 'accepted', 'rejected'] = 'pending'
+    status: Literal['pending', 'accepted', 'rejected', 'refused'] = 'pending'
     output: Any = None
     """The processed output, once `'accepted'`."""
+    refusal: str | None = None
+    """What replaces the tool's return, once `'refused'`: the run had work or content pending, so the output wasn't
+    processed."""
+    refused_for: frozenset[str] | None = None
+    """The pending work's IDs when a `'refused'` submission had nothing queued, for the registry's hold."""
     exhausted: UnexpectedModelBehavior | None = None
     """Set on a `'rejected'` submission that used up the output retries. Like a model's output tool call that
     does, it ends the run unless another output in the same response becomes the final result."""
