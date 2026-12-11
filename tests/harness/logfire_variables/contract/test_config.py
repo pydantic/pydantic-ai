@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import pytest
 from pydantic import ValidationError
 
@@ -121,7 +119,7 @@ def test_settings_that_are_not_an_object_are_refused_rather_than_half_read() -> 
 
 
 def test_the_same_warning_is_emitted_once_per_process() -> None:
-    value: dict[str, Any] = {'settings': {'temperature': 'hot'}}
+    value: dict[str, object] = {'settings': {'temperature': 'hot'}}
     with pytest.warns(UserWarning, match="setting 'temperature' has invalid value 'hot'") as first:
         AgentConfig.model_validate(value)
     assert len(first) == 1

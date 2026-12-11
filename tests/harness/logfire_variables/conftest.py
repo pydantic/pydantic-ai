@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
-from typing import Any
+from typing import NoReturn
 
 import logfire
 import pytest
@@ -63,8 +63,8 @@ def _refuse_variable_writes(monkeypatch: pytest.MonkeyPatch) -> None:
     a `label` is pinned -- `get_serialized_value_for_label` is implemented on top of it.
     """
 
-    def refuse(method: str) -> Callable[..., Any]:
-        def refused(self: LocalVariableProvider, *args: Any, **kwargs: Any) -> Any:
+    def refuse(method: str) -> Callable[..., NoReturn]:
+        def refused(self: LocalVariableProvider, *args: object, **kwargs: object) -> NoReturn:
             raise AssertionError(
                 f'A managed capability called {method!r} on the variable provider. '
                 'Reading a value is the only thing these capabilities may do to a variable.'
@@ -110,7 +110,7 @@ def publish(capfire: CaptureLogfire) -> Iterator[Publish]:
     """
     stack = ExitStack()
 
-    def _publish(agent_name: str, config: Any) -> None:
+    def _publish(agent_name: str, config: object) -> None:
         value = config.model_dump(exclude_none=True) if isinstance(config, BaseModel) else config
         stack.enter_context(variables_provider(capfire, published_value(f'agent__{agent_name}', value)))
 

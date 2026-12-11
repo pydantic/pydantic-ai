@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from pydantic_ai_harness.logfire._contract import (
     MAX_MODEL_FACING_TEXT_LENGTH,
     AgentConfig,
@@ -41,7 +39,7 @@ WEATHER = ToolDef(
 SEARCH = ToolDef(name='search', description='Search the CRM.', toolset='crm')
 
 
-def config(**sections: Any) -> AgentConfig:
+def config(**sections: object) -> AgentConfig:
     return AgentConfig.model_validate(sections)
 
 

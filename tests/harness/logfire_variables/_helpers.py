@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from typing import Any
 
 import logfire
 from logfire.testing import CaptureLogfire
@@ -58,7 +57,7 @@ def advertised(seen: list[ToolDefinition]) -> dict[str, str | None]:
     return {td.name: td.description for td in seen}
 
 
-def published_value(name: str, value: Any, *, label: str = 'production') -> VariablesConfig:
+def published_value(name: str, value: object, *, label: str = 'production') -> VariablesConfig:
     """A variables config in which `name` holds `value`, serialized as JSON, under one label.
 
     The shape a Logfire project has once someone has saved a value in the UI: one labeled version at
@@ -95,5 +94,5 @@ def variables_provider(capfire: CaptureLogfire, variables_config: VariablesConfi
         logfire.configure(send_to_logfire=False, console=False)
 
 
-Publish = Callable[[str, Any], None]
+Publish = Callable[[str, object], None]
 """The `publish` fixture: put a managed config in the project for `agent__<agent name>`."""
