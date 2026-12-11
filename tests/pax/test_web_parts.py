@@ -362,7 +362,7 @@ def test_a_reloaded_edit_without_a_diff() -> None:
 
 
 def test_a_reloaded_write_overwrite_shows_the_live_diff(make_web: MakeWeb) -> None:
-    """A reloaded `write_file` overwrite keeps the live diff across history serialization."""
+    """A reloaded `write_file` overwrite shows the live diff, rebuilt from the side store when the saved history carries none."""
     Path('a.py').write_text('b\n', encoding='utf-8')
 
     async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
