@@ -595,6 +595,7 @@ executionEnvironments = [
     { root = "tests/models/openrouter/test_update_input_modalities.py", extraPaths = ["scripts"], reportUnusedFunction = false, reportPrivateImportUsage = false },
     # Imports `scripts/generate_spec_providers.py` by name.
     { root = "tests/test_spec_providers.py", extraPaths = ["scripts"], reportUnusedFunction = false, reportPrivateImportUsage = false },
+    { root = "tests/test_list_over_budget_tests.py", extraPaths = ["."] },
     { root = "tests", extraPaths = ["examples"], reportUnusedFunction = false, reportPrivateImportUsage = false },
     # `scripts/typecheck_changed.py` reads `tomllib`, which is 3.11+. These two are
     # developer tooling rather than shipped code, and the script falls back to the full

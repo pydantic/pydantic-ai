@@ -20,7 +20,7 @@ import subprocess
 from collections import defaultdict
 
 ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*m')
-DURATION = re.compile(r'\s(?P<seconds>\d+\.\d+)s (?P<phase>setup|call|teardown)\s+(?P<nodeid>\S+::\S+)')
+DURATION = re.compile(r'\s(?P<seconds>\d+\.\d+)s (?P<phase>setup|call|teardown)\s+(?P<nodeid>\S+::[^\r\n]+)')
 
 
 def job_log(job_id: int) -> str:
