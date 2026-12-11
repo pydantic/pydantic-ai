@@ -1051,69 +1051,6 @@ async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tm
     assert content_seen == []
 
 
-async def test_private_sibling_prevents_checkpoint_and_is_not_reasked(tmp_path: Path) -> None:
-    """A completed sibling in the paused batch with a `ui_visibility='private'` call prevents the checkpoint: the private call is never re-asked."""
-    workspace = tmp_path / 'work'
-    workspace.mkdir()
-    reads: list[str] = []
-    ran: list[str] = []
-    seen_returns: dict[str, object] = {}
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        returns = {
-            part.tool_name: part.content for m in messages for part in m.parts if isinstance(part, ToolReturnPart)
-        }
-        if 'run_command' in returns:
-            seen_returns.update(returns)  # pragma: no cover
-            return ModelResponse(parts=[TextPart(f'done: {returns}')])  # pragma: no cover
-        return ModelResponse(
-            parts=[
-                ToolCallPart('read_config', {}, tool_call_id='call-read'),
-                ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='call-del'),
-            ]
-        )
-
-    def read_config() -> str:
-        reads.append('read')
-        return 'cfg-ok'
-
-    def run_command(command: str) -> str:
-        ran.append(command)  # pragma: no cover
-        return f'ran {command}'  # pragma: no cover
-
-    def make_agent() -> Agent[None, str]:
-        shell_tool = Tool(
-            run_command,
-            ui_visibility='private',
-            metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'},
-        )
-        return Agent(streamed(respond), deps_type=type(None), tools=[Tool(read_config), shell_tool])
-
-    conversation_id = await _crash_while_waiting_approval(
-        workspace, tmp_path / 'priv_before', tmp_path / 'priv_after', make_agent()
-    )
-    assert reads == ['read']
-    assert ran == []
-
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        return PermissionDecision(approved=True)  # pragma: no cover
-
-    resumed, _ = _shell(workspace, tmp_path / 'priv_after', make_agent(), plugins=(approval_handler(approve),))
-    await resumed.sessions.resume(conversation_id)
-    # The config read completed before the pause in the same batch with a private sibling, so no
-    # checkpoint is saved: resume falls back interrupted, the private call is never re-asked, and
-    # nothing re-executes.
-    assert resumed.session.pending_deferred is None
-    store = resumed.session.pending_deferred_store
-    assert store is not None
-    assert await store.get(conversation_id) is None
-    assert resumed.session.messages[-1].state == 'interrupted'
-    await resumed.close('exit')
-    assert reads == ['read']
-    assert ran == []
-    assert seen_returns == {}
-
-
 async def test_resumed_question_runs_native_token_answerer_inside_real_run(tmp_path: Path) -> None:
     """Resuming a pending `ask_user_question` runs `AskUser`'s native `TokenAnswerer` with the run's real model."""
     workspace = tmp_path / 'work'

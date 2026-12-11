@@ -2267,9 +2267,12 @@ class Session(Generic[DepsT, OutputT]):
                         # If cancellation precedes graph startup, retain at least the prompt.
                         self._messages = messages or [*previous, *submitted]
                         self._mark_interrupted()
-                        await self._settle_pending_checkpoint()
                         try:
                             with move_on_after(5, shield=True):
+                                # Settle inside the same shield: an unshielded settle could raise a
+                                # non-lock error (replacing the cancellation) or be cut by a second
+                                # cancel, skipping the cancelled-turn save below.
+                                await self._settle_pending_checkpoint()
                                 await self._save_turn(outcome='cancelled')
                         except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
                             cancelled.add_note(f'Could not save cancelled turn: {exc}')
