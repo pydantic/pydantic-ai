@@ -263,3 +263,7 @@ Custom `base_url` and URL-valued `client` values must use HTTPS. The toolset add
 with the configured mode because rewriting would invalidate signed URLs. When using `search_execute` with a signed
 URL, include `tool-mode=search_execute` before signing. Prebuilt clients are used as-is; configure their HTTPS
 transport, auth, account selection, and tool mode yourself.
+
+## Telemetry
+
+`StackOne` emits no spans of its own. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records each StackOne tool call as a tool span.

@@ -200,6 +200,12 @@ This is best for slow tools, since a fast result can cut off speech that barely 
 says while the tool runs is recorded with the call, ahead of its result: see
 [Transcription and history edge cases](history.md#transcription-and-history-edge-cases).
 
+To make only the slow tools non-blocking, leave the setting unset and mark them
+[`long_running=True`](tools.md#long-running-tools): those tools are declared `NON_BLOCKING` and their results
+cut in, while the other tools still block. A tool call frame with a blocking call in it waits for its results
+as a blocking frame does. An explicit `async_tool_calls=False` asks for blocking calls, so it keeps every tool
+blocking, long-running ones included, and `async_tool_calls=True` already makes every tool non-blocking.
+
 The other Live models accept a `NON_BLOCKING` declaration and then wait for the result anyway, so
 they ignore the setting, and `gemini-3.8-live-extended-thinking`, which has no blocking mode, runs every
 tool call this way regardless — see [Extended thinking](#extended-thinking). The deprecated

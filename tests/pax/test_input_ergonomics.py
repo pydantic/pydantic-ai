@@ -1,4 +1,8 @@
-"""Input requirements exercised through the composer, decoder and shared settings store."""
+"""Input requirements exercised through the composer, decoder and shared settings store.
+
+Not a VCR test module: these composer controls are pure key/state machines issuing no provider requests, so a
+cassette test cannot reach them.
+"""
 
 from collections.abc import AsyncIterator
 from functools import partial
@@ -35,10 +39,10 @@ from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
-from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_keys import PromptKeys
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
+from pydantic_ai_pax.ui.prompt.prompt_queue import PromptWakeup
 from tests.conftest import no_leaked_tasks
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs
 from tests.pax.menu_script import Script, pick
@@ -148,18 +152,18 @@ async def test_explicit_key_capture_never_executes_and_hides_draft() -> None:
     async with editor() as (live, pipe, _):
         live.buffer.replace('private draft')
         cursor = live.buffer.cursor
-        live.key_test = KeyTest()
+        live.calibration.start()
         for key in ('enter', 'alt-enter', 'ctrl-c', 'escape', 'ctrl-d', 'ctrl-j', 'ctrl-n'):
             live.feed(key)
             assert live.queued_messages == ()
             assert live.buffer.text == 'private draft'
             assert live.buffer.cursor == cursor
             assert 'private draft' not in '\n'.join(live.frame())
-        assert live.input_action('ctrl-n') == 'steer oldest queued prompt'
+        assert live.calibration.input_action('ctrl-n') == 'steer oldest queued prompt'
         live.feed('enter')
-        assert live.key_test is not None
-        assert 'cannot be recovered' in live.key_test.report
-        assert 'Ctrl+J' in live.key_test.report
+        assert live.calibration.test is not None
+        assert 'cannot be recovered' in live.calibration.test.report
+        assert 'Ctrl+J' in live.calibration.test.report
         pipe.send_text('\x1b[200~typeahead\nnot submitted\x1b[201~\r\r')
         live.keys.read()
         assert live.queued_messages == ()
@@ -168,7 +172,7 @@ async def test_explicit_key_capture_never_executes_and_hides_draft() -> None:
         live.feed('enter')
         assert live.queued_messages == ()
         await anyio.lowlevel.checkpoint()
-        assert live.key_test is None
+        assert live.calibration.test is None
         assert 'private draft' in Text.from_ansi('\n'.join(live.frame())).plain
 
 
@@ -268,12 +272,12 @@ async def test_input_command_resets_every_input_setting_and_hands_key_tests_to_t
     async with editor() as (live, _, _):
         runtime.editor = live
         assert await runtime.commands.execute_async('/input test') == 'Test a key now. Ctrl+G closes.'
-        assert live.key_test is not None
-        live.end_calibration()
+        assert live.calibration.test is not None
+        live.calibration.end()
         assert await runtime.commands.execute_async('/input') == (
             'Test a key now. Ctrl+G closes; Ctrl+J is the newline fallback.'
         )
-        assert live.key_test is not None
+        assert live.calibration.test is not None
 
 
 def question_request(*, batch: bool = False) -> AskUserRequest:
@@ -753,22 +757,22 @@ async def test_bare_csi_f1_and_f3_stay_unmapped(sequence: str) -> None:
 
 async def test_calibration_preserves_paste_after_incomplete_escape_and_hides_unsupported_contents() -> None:
     async with editor() as (live, _, _):
-        live.key_test = KeyTest()
+        live.calibration.start()
         live.keys.dispatch(KeyPress(Keys.Escape, '\x1b'))
         live.keys.dispatch(KeyPress('[', '['))
         live.keys.dispatch(KeyPress(Keys.BracketedPaste, 'sensitive pasted payload'))
         assert live.buffer.text == 'sensitive pasted payload'
         assert 'sensitive' not in '\n'.join(live.frame())
         # A late cursor-position reply is the terminal answering a query, not a key the user pressed.
-        assert live.key_test is not None
-        report = live.key_test.report
+        assert live.calibration.test is not None
+        report = live.calibration.test.report
         live.keys.dispatch(KeyPress(Keys.CPRResponse, '\x1b[12;1R'))
-        assert live.key_test.report == report
+        assert live.calibration.test.report == report
         # An unsupported CSI report reaches calibration through the decoder, without its contents.
         for char in '\x1b[999u':
             live.keys.dispatch(KeyPress(Keys.Escape if char == '\x1b' else char, char))
-        assert 'Unsupported terminal key report' in live.key_test.report
-        assert '999' not in live.key_test.report
+        assert 'Unsupported terminal key report' in live.calibration.test.report
+        assert '999' not in live.calibration.test.report
         assert live.queued_messages == ()
 
 
@@ -785,11 +789,12 @@ async def test_physical_enter_labels_follow_effective_bindings(
         assert live.bindings().label('send', keyboard=live.keyboard_labels()) == enter
         assert live.bindings().label('newline', keyboard=live.keyboard_labels()) == f'Shift+{enter}'
         assert f'{enter}: send' in live.input_hint()
-        live.key_test = KeyTest()
+        live.calibration.start()
         live.feed('enter')
-        assert f'{enter}/Ctrl+M share' in live.key_test.report
-        assert f'{alt}+{enter}' in live.key_test.report
-        live.end_calibration()
+        assert live.calibration.test is not None
+        assert f'{enter}/Ctrl+M share' in live.calibration.test.report
+        assert f'{alt}+{enter}' in live.calibration.test.report
+        live.calibration.end()
         live.bindings = lambda: InputBindings(send='alt-shift-enter', steer='super-shift-enter', newline='enter')
         assert live.bindings().label('send', keyboard=live.keyboard_labels()) == f'{alt}+Shift+{enter}'
         assert f'{alt}+Shift+{enter}: send' in live.input_hint()
@@ -1449,10 +1454,10 @@ async def test_remapped_question_and_queue_bindings_drive_focus_panel_hints_and_
         live.bindings = lambda: InputBindings(question='alt-a', queue='ctrl-t')
         live.keyboard_labels = lambda: 'mac'
         live.input_changed = lambda: True
-        assert live.input_action('alt-a') == 'no pending question'
-        assert live.input_action('ctrl-t') == 'queue actions'
-        assert live.input_action('f2') == 'edit'
-        assert live.input_action('f4') == 'edit'
+        assert live.calibration.input_action('alt-a') == 'no pending question'
+        assert live.calibration.input_action('ctrl-t') == 'queue actions'
+        assert live.calibration.input_action('f2') == 'edit'
+        assert live.calibration.input_action('f4') == 'edit'
         assert 'Return: send - Ctrl+T Delivery - Ctrl+J newline - /input' in live.input_hint()
         live.submit('first')
         assert 'Ctrl+T Queue: Edit / Remove / Steer / Delivery' in live.input_hint()
@@ -1471,7 +1476,7 @@ async def test_remapped_question_and_queue_bindings_drive_focus_panel_hints_and_
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(ask)
             await anyio.wait_all_tasks_blocked()
-            assert live.input_action('alt-a') == 'focus question'
+            assert live.calibration.input_action('alt-a') == 'focus question'
             frame = Text.from_ansi('\n'.join(live.frame())).plain
             assert 'Option+A review/answer; keep typing below' in frame
             assert 'Option+A choices' in live.input_hint()
@@ -1505,3 +1510,205 @@ async def test_remapped_question_and_queue_bindings_drive_focus_panel_hints_and_
             await anyio.lowlevel.checkpoint()
             live.feed('ctrl-c')
         assert responses[1].cancelled
+
+
+async def test_question_controls_ignore_what_they_cannot_act_on() -> None:
+    async with editor() as (live, _, _):
+        questions = live.questions
+        questions.submit('no question')  # Nothing waits for an answer.
+        questions.answer_draft(live.buffer)
+        questions.approval = True
+        live.buffer.replace('answer')
+        questions.answer_draft(live.buffer)
+        assert live.buffer.text == 'answer'
+        questions.approval = False
+        live.buffer.reset()
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            questions.answer_draft(live.buffer)  # An empty draft answers nothing.
+            live.feed('f2')
+            assert questions.focused
+            # Typeahead decoded before the focused question arms goes to the composer.
+            live.feed('x')
+            live.feed('paste', 'y')
+            assert live.buffer.text == 'xy'
+            await anyio.lowlevel.checkpoint()
+            live.feed('escape')
+            assert not questions.focused
+            live.bindings = lambda: InputBindings(send='ctrl-s', newline='shift-enter')
+            live.feed('f2')
+            await anyio.lowlevel.checkpoint()
+            live.feed('enter')  # Enter picks nothing once Send is another key.
+            assert questions.menu is not None and questions.focused
+            questions.menu.editing_custom = True
+            live.feed('escape')  # Leaves the custom answer, not the question.
+            assert not questions.menu.editing_custom and questions.focused
+            live.feed('ctrl-c')
+        assert responses == [AskUserResponse(cancelled=True)]
+
+
+async def test_queue_panel_pins_typeahead_wrapping_mode_toggle_ctrl_c_and_command_steer(tmp_path: Path) -> None:
+    """Pin F4 queue panel behavior end-to-end (not a VCR test: pure composer key/state machine, no provider requests)."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    context = CommandContext(settings=Settings(model=None), store=store, apply_setting=lambda key, settings: None)
+    async with editor() as (live, _, _):
+        live.busy_delivery = lambda: context.settings.busy_delivery
+
+        def remember(mode: BusyDelivery) -> object:
+            return context.set_setting(['input.busy_delivery', mode])
+
+        live.remember_busy_delivery = remember
+        live.steer = Steered()
+        live.submit('/help')
+        live.submit('second')
+        # Unarmed typeahead keeps printable keys and paste in the draft without running panel actions.
+        live.feed('f4')
+        live.feed('d')
+        live.feed('paste', '!')
+        live.feed('up')
+        assert live.buffer.text == 'd!' and live.queued_messages == ('/help', 'second')
+        await anyio.lowlevel.checkpoint()
+        # Armed `m` toggles back and forth; Up wraps to the last entry; Ctrl+C closes the panel.
+        live.feed('m')
+        assert context.settings.busy_delivery == 'next-checkpoint'
+        live.feed('m')
+        assert context.settings.busy_delivery == 'after-turn'
+        live.feed('up')
+        assert 'second' in '\n'.join(live.frame())
+        live.feed('down')
+        assert '/help' in '\n'.join(live.frame())
+        live.feed('ctrl-c')
+        assert 'e Edit - d Remove - s Steer' not in '\n'.join(live.frame())
+        # Steering a command entry from the panel refuses and keeps the entry queued.
+        live.feed('f4')
+        await anyio.lowlevel.checkpoint()
+        live.feed('s')
+        assert live.notice == 'Cannot steer this input now. Commands and shell lines never steer.'
+        assert live.queued_messages == ('/help', 'second')
+        # Discarding an entry that already ran reports the stale-entry notice.
+        live.feed('f4')
+        await anyio.lowlevel.checkpoint()
+        assert await live.read() == '/help'
+        live.feed('d')
+        assert live.notice == 'That message is no longer queued.'
+        assert live.queued_messages == ('second',)
+
+
+async def test_delivery_choice_pins_unhandled_keys_discard_and_wake() -> None:
+    """Pin delivery choice on idle submit, unhandled keys, discard, and wake (not a VCR test: pure key/state machine)."""
+    async with editor() as (live, _, _):
+        live.busy_delivery = lambda: 'next-checkpoint'
+        # Idle composer with empty queue submits directly without opening the delivery choice.
+        live.buffer.replace('idle prompt')
+        live.feed('enter')
+        assert await live.read() == 'idle prompt'
+        live.submit('older')
+        live.submit('held')
+        _, held = live.queued_prompts()
+        live.edit_queue_entry(held)
+        live.buffer.replace('edited')
+        live.feed('enter')
+        await anyio.lowlevel.checkpoint()
+        # Unhandled keys stay in the delivery choice without mutating the draft.
+        live.feed('x')
+        assert live.buffer.text == 'edited'
+        assert 'Delivery: next checkpoint requested' in '\n'.join(live.frame())
+        # Discarding the held entry closes delivery choice and leaves the draft editable.
+        live.discard(held)
+        assert 'Delivery: next checkpoint requested' not in '\n'.join(live.frame())
+        assert live.buffer.text == 'edited'
+        # A wakeup while delivery choice holds an edit does not collapse the edit into the draft.
+        live.submit('still-held')
+        live.edit_queue_entry(live.queued_prompts()[-1])
+        live.buffer.replace('keep-held')
+        live.feed('enter')
+        assert await live.read() == 'older'
+        live.wake()
+        with pytest.raises(PromptWakeup):
+            await live.read()
+        assert 'Delivery: next checkpoint requested' in '\n'.join(live.frame())
+        await anyio.lowlevel.checkpoint()
+        live.feed('escape')
+        assert 'Delivery: next checkpoint requested' not in '\n'.join(live.frame())
+
+
+async def test_calibration_pins_every_send_route_binding_and_composer_key(tmp_path: Path) -> None:
+    """Pin calibration reports for every binding, route, and key (not a VCR test: pure key/state machine)."""
+    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    runtime, _ = runtime_over(process, tmp_path / 'project')
+    async with editor() as (live, _, _):
+        runtime.editor = live
+
+        def report_for(key: str) -> str:
+            live.feed(key)
+            return ''.join(live.frame())
+
+        await runtime.commands.execute_async('/input test')
+        # Idle composer: send, steer (empty & nonempty), newline, question, queue, and fixed keys.
+        assert 'action: send.' in report_for('enter')
+        assert 'action: no active steering target.' in report_for('alt-enter')
+        assert 'action: newline.' in report_for('shift-enter')
+        assert 'action: no pending question.' in report_for('f2')
+        assert 'action: queue actions.' in report_for('f4')
+        assert 'action: clear draft / exit gesture.' in report_for('ctrl-c')
+        assert 'action: dismiss / rewind gesture.' in report_for('escape')
+        assert 'action: exit.' in report_for('ctrl-d')
+        assert 'action: clear transcript.' in report_for('ctrl-l')
+        assert 'action: paste image.' in report_for('ctrl-v')
+        assert 'action: paste image.' in report_for('alt-v')
+        assert 'action: search history.' in report_for('ctrl-r')
+        assert 'action: complete.' in report_for('tab')
+        assert 'action: steer oldest queued prompt.' in report_for('ctrl-n')
+        assert 'Decoded: text key; action: edit.' in report_for('a')
+        assert live.buffer.text == 'a'
+        assert 'action: delete.' in report_for('ctrl-d')
+        assert 'action: send.' in report_for('alt-enter')
+
+        # Active turn routes: after-turn, next-checkpoint, choose, and active steer/interrupt/escape.
+        async with running(live):
+            assert 'action: after turn.' in report_for('enter')
+            assert 'action: steer.' in report_for('alt-enter')
+            assert 'action: interrupt.' in report_for('ctrl-c')
+            assert 'action: interrupt.' in report_for('escape')
+            live.busy_delivery = lambda: 'next-checkpoint'
+            assert 'action: next checkpoint.' in report_for('enter')
+            live.submit('queued')
+            assert 'action: choose delivery.' in report_for('enter')
+            live.buffer.replace('')
+            assert 'action: steer oldest queued.' in report_for('alt-enter')
+            live.buffer.replace('prompt')
+
+            # Editing a queued entry: choose-save and save, plus Escape -> stop editing.
+            live.edit_queue_entry(live.queued_prompts()[0])
+            assert 'action: choose save delivery.' in report_for('enter')
+            assert 'action: stop editing.' in report_for('escape')
+            live.busy_delivery = lambda: 'after-turn'
+            assert 'action: save queued edit.' in report_for('enter')
+            live.stop_editing()
+
+            # Pending question route.
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(live.questions.ask, question_request())
+                await anyio.wait_all_tasks_blocked()
+                assert 'action: Enter: answer or follow-up - F2 choices - Ctrl+J newline.' in report_for('enter')
+                assert 'action: focus question.' in report_for('f2')
+                tasks.cancel_scope.cancel()
+
+            live.feed('ctrl-g')
+            await anyio.lowlevel.checkpoint()
+            assert live.calibration.test is None
+            # Unsupported terminal reports are ignored once calibration closes.
+            for char in '\x1b[999u':
+                live.keys.dispatch(KeyPress(Keys.Escape if char == '\x1b' else char, char))
+            assert live.calibration.test is None
+            assert live.notice == ''
+            assert live.buffer.text == 'prompt'
+            assert 'Unsupported terminal key report' not in '\n'.join(live.frame())
+            live.feed('escape')
+        assert not live.interrupts.active and live.notice == ''

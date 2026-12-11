@@ -153,6 +153,8 @@ SECRETS = {
     'model_settings': 'SENTINEL-model-settings',
     'deps': 'SENTINEL-deps',
     'validation_context': 'SENTINEL-validation-context',
+    'helper_content': 'SENTINEL-helper-content',
+    'decision_content': 'SENTINEL-decision-content',
     'compact': 'SENTINEL-compact-focus',
     'tool_return_metadata': 'SENTINEL-metadata-note',
     'nested_tool_return': 'SENTINEL-nested-tool-return',
@@ -1069,6 +1071,8 @@ async def test_no_content_reaches_telemetry_from_deferred_tool_results(include_c
                 'denied': ToolDenied(SECRETS['denial_message']),
             },
             calls={'external': SECRETS['external_tool_result']},
+            # Identity, exported by design: `tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.
+            answered_by={'approved': 'approver-7', 'denied': 'approver-7'},
         ),
     )
     assert result.output == 'done'
@@ -1451,6 +1455,57 @@ async def test_no_content_reaches_telemetry_from_a_lowered_capabilitys_instructi
     assert ('capability:sentinel_lowered_block' in exported) is include_content
 
 
+def _record_with_a_context(ctx: RunContext[None]) -> str:
+    """What a tool records with the `ctx` helpers, including on its tool call's span."""
+    with ctx.instrumentation.open_span('example span', content={'example.first': SECRETS['helper_content']}):
+        pass
+    ctx.instrumentation.annotate_tool_call({}, content={'example.later': SECRETS['helper_content']})
+    ctx.instrumentation.record_decision('example decision', content={'example.reason': SECRETS['decision_content']})
+    return 'done'
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+@pytest.mark.parametrize('mode', ['run', 'realtime'])
+async def test_no_content_reaches_telemetry_from_the_ctx_helpers(
+    include_content: bool, mode: Literal['run', 'realtime']
+) -> None:
+    """The run's content setting reaches the `ctx` helpers, in a run and in a realtime session."""
+    settings, exporter = redacted_setup(include_content)
+
+    @dataclass
+    class Lookup(AbstractCapability[None]):
+        """A capability's tool: the helpers are for capabilities."""
+
+        telemetry_namespace = 'example'
+
+        def get_toolset(self) -> FunctionToolset[None]:
+            return FunctionToolset([lookup])
+
+    def lookup(ctx: RunContext[None]) -> str:
+        return _record_with_a_context(ctx)
+
+    capabilities: list[AbstractCapability[None]] = [Lookup(), Instrumentation(settings=settings)]
+    if mode == 'run':
+        agent = Agent(TestModel(call_tools=['lookup']), deps_type=type(None), capabilities=capabilities)
+        await agent.run('go')
+    else:
+        connection = FakeRealtimeConnection(
+            [ToolCall(tool_call_id='call-1', tool_name='lookup', args='{}'), ResponseDone()]
+        )
+        realtime = Agent(deps_type=type(None), capabilities=capabilities).realtime(FakeRealtimeModel(connection))
+        async with realtime.session() as session:
+            _ = [event async for event in session]
+
+    check(exporter, include_content, {'helper_content', 'decision_content'})
+    # Each channel on its own span, so one that stops recording can't hide behind another that still does.
+    attributes = {span.name: dict(span.attributes or {}) for span in exporter.get_finished_spans()}
+    helper_content = SECRETS['helper_content'] if include_content else None
+    assert attributes['example span'].get('example.first') == helper_content
+    assert attributes['execute_tool lookup'].get('example.later') == helper_content
+    decision_content = SECRETS['decision_content'] if include_content else None
+    assert attributes['example decision'].get('example.reason') == decision_content
+
+
 @dataclass(frozen=True)
 class Swept:
     """A parameter a scenario in this module drives a sentinel through, so the sweep covers it."""
@@ -1680,7 +1735,9 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ),
     ('run', 'deferred_tool_results'): Swept(
         channels=('approval_override_args', 'denial_message', 'external_tool_result'),
-        reason='In `test_no_content_reaches_telemetry_from_deferred_tool_results`.',
+        reason='In `test_no_content_reaches_telemetry_from_deferred_tool_results`. Its `answered_by` is exported by '
+        "design as the approved call's `pydantic_ai.approval.answered_by`, per "
+        '`tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.',
     ),
     ('run', 'conversation_id'): ExportedByDesign(
         "The run span's `gen_ai.conversation.id`, per `docs/message-history.md`."

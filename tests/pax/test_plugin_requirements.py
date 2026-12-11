@@ -531,6 +531,7 @@ async def test_forks_report_setup_errors_like_the_foreground(tmp_path: Path) -> 
     assert (await shell.fork_session(None, [])).on_setup_error == shell.capability_failed
 
 
+# Coder compacts past a share of the context window, which `TestModel` doesn't know, so it warns.
 async def test_coder_delegation_saved_by_another_build_is_ignored(tmp_path: Path) -> None:
     """The incident: a branch saved `sub_agents: true`, which this build cannot run."""
     output = io.StringIO()

@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from pydantic_ai import ToolsetTool
 from pydantic_ai._utils import TOOL_CALL_ID_PREFIX
+from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BaseToolCallPart,
@@ -23,6 +24,7 @@ from pydantic_ai.messages import (
     ModelRequestAttempt,
     ModelResponse,
     RunInstructionSource,
+    ToolReturnPart,
     ToolsetInstructionSource,
 )
 from pydantic_ai.tools import RunContext, ToolDefinition
@@ -281,17 +283,28 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
     elif isinstance(obj, InstructionDeltaPart) and obj.authority == 'operator':
         # A lowered authority changes how the block is rendered, so it stays in the key.
         excluded_fields |= _OPERATOR_AUTHORITY_EXCLUDED_FIELDS
-    elif isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
-        # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the key,
-        # since the model task's cached response carries it.
-        excluded_fields |= {'ui_visibility'}
+    return excluded_fields | _unset_newer_fields(obj)
+
+
+def _unset_newer_fields(obj: object) -> frozenset[str]:
+    """Fields added after keys were first computed, left out while unset so keys stay what they were before them.
+
+    One independent check per field: an object can have several of them unset at once.
+    """
+    unset: set[str] = set()
+    if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
+        # A set stamp stays in the key, since the model task's cached response carries it.
+        unset.add('ui_visibility')
+    if isinstance(obj, WorkspaceCall) and not obj.destination:
+        # Only `move` and `copy` set it.
+        unset.add('destination')
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
-        # Left out while unset, for the same reason: keys stay what they were before the field was added.
-        excluded_fields |= {'pricing_provider'}
+        unset.add('pricing_provider')
     if isinstance(obj, ToolDefinition) and obj.annotations is None:
-        # Left out while unset, so keys stay what they were before the field was added.
-        excluded_fields |= {'annotations'}
-    return excluded_fields
+        unset.add('annotations')
+    if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
+        unset.add('answered_by')
+    return frozenset(unset)
 
 
 def _strip_cache_excluded_fields(
