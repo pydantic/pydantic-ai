@@ -443,10 +443,11 @@ async def test_a_shell_line_never_runs_here_when_the_agents_workspace_is_elsewhe
 
 
 def test_a_group_that_supplies_the_workspace_is_where_shell_lines_cannot_run() -> None:
-    """A group subclass passed to the run that supplies the workspace itself counts, as it does for `supplies_workspace`."""
+    """A group subclass passed to the run that supplies the workspace itself counts, loaded or not, as for `supplies_workspace`."""
     group = RemoteGroup([])
     assert unreachable_workspace([group], []) is group
-    assert unreachable_workspace([RemoteGroup([], defer_loading=True)], []) is None
+    deferred = RemoteGroup([], defer_loading=True)
+    assert unreachable_workspace([deferred], []) is deferred
     # The run takes its workspace from the first supplier, so a local one before the group lets the line run.
     assert unreachable_workspace([LocalWorkspace(Path.cwd()), group], []) is None
 

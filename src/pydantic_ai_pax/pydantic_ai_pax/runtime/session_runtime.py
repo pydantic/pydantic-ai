@@ -2010,7 +2010,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     f"This conversation's commands run in {type(supplier).__name__}, "
                     'which `!` lines cannot reach. Nothing ran.'
                 )
-        except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.
+        except Exception as exc:  # noqa: BLE001 -- a refused line, or a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None
         if place is not None:
