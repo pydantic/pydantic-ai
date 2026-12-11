@@ -497,10 +497,12 @@ If a tool needs `ctx.model`, supply a model instance as the agent's default or r
 `models={...}`. A chained task run resolves that instance in its own process, and calls through `ctx.model` run
 inside that task. A model specified only by a string has no registered instance available through `ctx.model`.
 
-## Execution and tracing
+## Starting runs
 
 Render's synchronous and asynchronous clients create root-level task runs through its API. To start a run of the entry task on a
 schedule, use a Render cron job.
+
+## Telemetry
 
 The capability emits no additional OpenTelemetry spans. Pydantic AI traces model and tool operations, while
 Render records task runs, retries, logs, and metrics. Configure Pydantic AI instrumentation when each worker

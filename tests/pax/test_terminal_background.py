@@ -8,6 +8,7 @@ import select
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 from prompt_toolkit.application.current import get_app_session
@@ -140,3 +141,29 @@ def test_not_asked_without_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
         os.dup2(saved, 0)
         for fd in (saved, reader, writer):
             os.close(fd)
+
+
+def test_keys_typed_past_the_wait_end_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A paste arriving as the wait runs out does not extend it."""
+    read_done = False
+
+    def monotonic() -> int:
+        # Before the typed bytes are read, the deadline hasn't passed; after, it has.
+        return 100 if read_done else 0
+
+    monkeypatch.setattr(background_module, 'time', SimpleNamespace(monotonic=monotonic))
+    real_read = background_module.os.read
+
+    def read(fd: int, count: int) -> bytes:
+        nonlocal read_done
+        data = real_read(fd, count)
+        # The query read can also come back empty.
+        if data:  # pragma: lax no cover
+            read_done = True
+        return data
+
+    monkeypatch.setattr(background_module.os, 'read', read)
+    with on_a_terminal() as leader:
+        os.write(leader, b'typed')
+        assert terminal_background() == (None, False)
+        assert [key.data for key in get_typeahead(get_app_session().input)] == ['t', 'y', 'p', 'e', 'd']

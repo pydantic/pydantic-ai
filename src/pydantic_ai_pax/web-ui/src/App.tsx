@@ -311,8 +311,9 @@ export function App() {
     else localStorage.removeItem('clai-side-panel')
   }, [sidePanel])
 
-  // Panels follow the conversation: ask again on connecting, switching sessions, each turn's start and end, and
-  // every command, which may have changed a plugin; while a turn runs and one is shown, every few seconds too.
+  // Panels follow the conversation: ask again on connecting, switching sessions, each turn's start and end, once the
+  // session saves a turn (catching a turn that starts and ends in one frame), and every command, which may have
+  // changed a plugin; while a turn runs and one is shown, every few seconds too.
   const panelRequest = useRef(0)
   const panelsLoading = useRef(false)
   const loadPanels = useCallback(async (poll = false) => {
@@ -334,7 +335,7 @@ export function App() {
   const firstPanel = panels[0]
   useEffect(() => {
     if (connection === 'open') void loadPanels()
-  }, [connection, chat.session?.id, chat.running, state.pluginsVersion, loadPanels])
+  }, [connection, chat.session?.id, chat.running, state.pluginsVersion, state.sessionsVersion, loadPanels])
   const panelShown = shownPanel !== null
   useEffect(() => {
     if (!chat.running || panels.length === 0) return
