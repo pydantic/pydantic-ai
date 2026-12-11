@@ -448,6 +448,12 @@ def test_a_group_that_supplies_the_workspace_is_where_shell_lines_cannot_run() -
     assert unreachable_workspace([group], []) is group
     deferred = RemoteGroup([], defer_loading=True)
     assert unreachable_workspace([deferred], []) is deferred
+    # A capability function passed to the run is known only once it starts, so the group after it still counts.
+
+    def later(ctx: RunContext[None]) -> AbstractCapability[None] | None:  # pragma: no cover
+        return None
+
+    assert unreachable_workspace([later, group], []) is group
     # The run takes its workspace from the first supplier, so a local one before the group lets the line run.
     assert unreachable_workspace([LocalWorkspace(Path.cwd()), group], []) is None
 
