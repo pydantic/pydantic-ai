@@ -8313,6 +8313,24 @@ def _sanitize_file_url(
     return file_url
 
 
+def _sanitize_answered_tool_return(tool_return: ToolReturn[Any]) -> ToolReturn[Any]:
+    """`tool_return` with its files checked as [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] checks a client's, by its defaults.
+
+    For a `ToolReturn` a deferred call was answered with in JSON form: whoever answers the call types its files,
+    so only `http(s)` URLs are kept, with `force_download` reset, and uploaded files and provider file URLs are
+    dropped, in the return value, in `content` and in `attachments`.
+    """
+    schemes = {'http', 'https'}
+    keep, return_value = _sanitize_tool_return_content(
+        tool_return.return_value, schemes, set(), False, set(), set(), set(), [], []
+    )
+    content = tool_return.content
+    if content is not None and not isinstance(content, str):
+        content = _filter_user_content(content, schemes, set(), False, set(), set(), set(), [])
+    attachments = _sanitize_attachments(tool_return.attachments, schemes, set(), False, set(), set(), set(), [], [])
+    return replace(tool_return, return_value=return_value if keep else None, content=content, attachments=attachments)
+
+
 def _sanitize_tool_return_part(
     part: _ReturnPartT,
     base: type[_ReturnPartT],
