@@ -91,7 +91,8 @@ async def _guard_args(
     ctx: RunContext[object] | None = None,
 ) -> dict[str, Any]:
     return await guard.before_tool_execute(
-        (ctx if ctx is not None else _run_ctx()).attributed_to(guard),
+        # A context passed in is already the guard's, as a hook's context is.
+        ctx if ctx is not None else _run_ctx(capability=guard),
         call=_call(tool_name),
         tool_def=_tool_def(tool_name),
         args=args,
@@ -106,7 +107,8 @@ async def _guard_result(
     ctx: RunContext[object] | None = None,
 ) -> Any:
     return await guard.after_tool_execute(
-        (ctx if ctx is not None else _run_ctx()).attributed_to(guard),
+        # A context passed in is already the guard's, as a hook's context is.
+        ctx if ctx is not None else _run_ctx(capability=guard),
         call=_call(tool_name),
         tool_def=_tool_def(tool_name),
         args={},
@@ -320,7 +322,7 @@ class TestHumanInTheLoop:
             return GuardrailResult.block('the window closed while you were deciding')
 
         guard = ToolGuardrail[object](guard=policy)
-        ctx = _run_ctx(tool_call_approved=True)
+        ctx = _run_ctx(tool_call_approved=True, capability=guard)
 
         with pytest.raises(SkipToolExecution) as exc_info:
             await _guard_args(guard, {}, ctx=ctx)
