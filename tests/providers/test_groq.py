@@ -4,6 +4,7 @@ import re
 
 import httpx
 import pytest
+from pydantic import SecretStr
 from pytest_mock import MockerFixture
 
 from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer
@@ -34,6 +35,13 @@ def test_groq_provider():
     assert provider.base_url == 'https://api.groq.com'
     assert isinstance(provider.client, AsyncGroq)
     assert provider.client.api_key == 'api-key'
+
+
+def test_groq_provider_with_secret_str_api_key():
+    """The API key can be a `SecretStr`, which is how an agent spec gives it, read from an environment variable."""
+    # Unit (not VCR): this only constructs the provider, which sends no request.
+    provider = GroqProvider(api_key=SecretStr('groq-key'))
+    assert provider.client.api_key == 'groq-key'
 
 
 def test_groq_provider_need_api_key(env: TestEnv) -> None:

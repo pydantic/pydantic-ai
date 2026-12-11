@@ -522,16 +522,21 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_capability',  # live capability instance used only while dispatching workflow-side hooks
         'realtime_session',  # live session object; realtime sessions don't run inside child tasks
         '_cancellation',  # live controller holding an asyncio task reference
+        '_in_flight',  # live registry holding the run's in-flight tasks
         '_durable_operations',  # workflow-side callables; worker dispatch is pre-registered
         '_run_capabilities_by_id',  # live per-run capability instances are recovered from the worker's agent
         'workspace',  # live facade; only its ref crosses, as `workspace_ref`
         '_run_held_toolsets',  # a child task may run in another process, so it enters its own toolsets
         '_output_submitter',  # live view of the run's output pipeline; a child task can't submit the output
         '_dispatched_tool_name',  # names a tool in the live `tool_manager`, which a child task doesn't have
+        '_dispatched_capability',  # the live capability that owned that tool
+        '_answered_by',  # read only by the run's `Instrumentation` span, never inside a child task
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
         'user_id',  # serialized only when the run has one; defaults to `None` otherwise
+        '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
+        '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
     }
     carried: set[str] = set()
     runtime = RenderWorkflows[None](Workflows())

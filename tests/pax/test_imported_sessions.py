@@ -355,6 +355,8 @@ def test_claude_code_transcript_continues_the_last_branch(tmp_path: Path) -> Non
     assert response.parts[2] == ToolCallPart('Read', {'file_path': 'a.py'}, tool_call_id='t1')
     assert response.parts[3] == ThinkingPart('', id='redacted_thinking', signature='x', provider_name='anthropic')
     assert response.model_name == 'claude-sonnet-4-5' and response.provider_name == 'anthropic'
+    # The model Claude Code asked for, so `label_cross_model_history` tells the model Pax runs on whose turns these are.
+    assert response.model_id == 'claude-sonnet-4-5'
     assert response.usage == RequestUsage(
         input_tokens=115, cache_read_tokens=100, cache_write_tokens=5, output_tokens=7
     )
@@ -543,10 +545,12 @@ def test_claude_code_import_keeps_what_the_model_saw(tmp_path: Path) -> None:
     assert (report.task_id, report.agent_name, report.content) == (task_id, 'self', 'Looks good\n- one nit')
     assert context(unknown)[0] == 'meta'
     assert isinstance(done, ModelResponse) and done.parts == [TextPart('Done')]
+    child_id = claude_code_sessions.tasks(path, 'conversation')[1].id
     assert context(closing.parts[0])[1].endswith(
-        f'- Claude Code agent abc is task {task_id} (general-purpose: Review)\n'
-        f'- Claude Code agent child is task {claude_code_sessions.tasks(path, "conversation")[1].id} '
-        '(general-purpose: )'
+        "Claude Code's sub-agents were imported as tasks, by task ID.\n"
+        "These reported. A report that isn't above, such as one from before a compaction, is its task's "
+        f'output:\n- Claude Code agent abc is task {task_id} (general-purpose: Review)\n'
+        f'These stopped before they reported:\n- Claude Code agent child is task {child_id} (general-purpose: )'
     )
     assert claude_code_sessions.header(path) == Header(
         native_id=CLAUDE_ID, cwd=str(tmp_path), title='My name', named=True
@@ -607,6 +611,59 @@ def test_claude_code_import_starts_at_the_compaction_summary(tmp_path: Path, seg
         'file',
         'import_end',
     ]
+
+
+@pytest.mark.parametrize('present', [('done', 'cut'), ('done',), ('cut',)], ids=['both', 'reported', 'stopped'])
+def test_claude_code_closing_note_does_not_call_a_compacted_report_stopped(
+    tmp_path: Path, present: tuple[str, ...]
+) -> None:
+    """The note lists reported and stopped sub-agents under their own sentence, and leaves out an empty one."""
+    model = 'claude-opus-5'
+    path = write_jsonl(
+        Path.home() / '.claude' / 'projects' / '-work' / f'{CLAUDE_ID}.jsonl',
+        [
+            {**claude_entry('old', None, 'user', 'Delegate'), 'cwd': str(tmp_path)},
+            # The report arrived before the compaction, so it is not in the imported history.
+            claude_entry('hb', 'old', 'user', 'Reported', isMeta=True),
+            {'type': 'system', 'subtype': 'compact_boundary', 'uuid': 'boundary', 'parentUuid': None},
+            claude_entry('summary', 'boundary', 'user', 'Summary', isCompactSummary=True),
+            claude_entry('u1', 'summary', 'user', 'Next'),
+            claude_entry('a1', 'u1', 'assistant', [{'type': 'text', 'text': 'Done'}], model=model),
+        ],
+    )
+    agents = path.with_suffix('') / 'subagents'
+    if 'done' in present:
+        write_jsonl(
+            agents / 'agent-done.jsonl',
+            [
+                claude_entry('d1', None, 'user', 'Check', isSidechain=True),
+                claude_entry(
+                    'd2', 'd1', 'assistant', [{'type': 'text', 'text': 'All fine'}], model=model, isSidechain=True
+                ),
+            ],
+        )
+        (agents / 'agent-done.meta.json').write_text(json.dumps({'description': 'Check'}))
+    if 'cut' in present:
+        write_jsonl(agents / 'agent-cut.jsonl', [claude_entry('c1', None, 'user', 'Look deeper', isSidechain=True)])
+        (agents / 'agent-cut.meta.json').write_text(json.dumps({'description': 'Dig'}))
+    tasks = {
+        'done' if task.outcome == 'ok' else 'cut': task for task in claude_code_sessions.tasks(path, 'conversation')
+    }
+    expected = ' were imported as tasks, by task ID.'
+    if done := tasks.get('done'):
+        assert done.output == 'All fine'
+        expected += (
+            "\nThese reported. A report that isn't above, such as one from before a compaction, is its task's "
+            f'output:\n- Claude Code agent done is task {done.id} (general-purpose: Check)'
+        )
+    if cut := tasks.get('cut'):
+        assert cut.outcome == 'cancelled'
+        expected += (
+            f'\nThese stopped before they reported:\n- Claude Code agent cut is task {cut.id} (general-purpose: Dig)'
+        )
+    assert sorted(tasks) == sorted(present)
+    closing = context(claude_code_sessions.messages(path)[-1].parts[0])[1]
+    assert closing.split("Claude Code's sub-agents")[1] == expected
 
 
 async def test_claude_code_sub_agents_become_tasks(tmp_path: Path) -> None:
@@ -787,6 +844,7 @@ def test_codex_import_keeps_what_the_model_saw(tmp_path: Path) -> None:
         ToolCallPart('apply_patch', {'input': '*** Begin Patch'}, tool_call_id='c2', provider_name='openai-codex'),
     ]
     assert response.model_name == 'gpt-6-astra' and response.provider_name == 'openai-codex'
+    assert response.model_id == 'gpt-6-astra'
     # The OpenAI API reads Codex's encrypted reasoning too.
     assert openai_model().accepts_stateless_artifacts(response, response.parts[0])
     assert response.usage == RequestUsage(input_tokens=50, cache_read_tokens=40, output_tokens=3)
@@ -1309,6 +1367,24 @@ async def test_resume_command_imports_by_id_and_continues(tmp_path: Path) -> Non
     assert [entry.tags for entry in await store.listing()] == [('claude',)]
 
 
+async def test_the_resume_browser_refresh_keeps_only_the_newest_within_its_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = sessions_service(tmp_path)
+    await service.session.prompt('A Pax session')
+    await service.session.clear()
+    os.utime(claude_session(tmp_path), (2_000, 2_000))
+    listed: list[list[str]] = []
+
+    def refresh(browser: SessionBrowser) -> str:
+        listed.append([entry.title for entry in browser.refresh('', 1, False)])
+        return ''
+
+    monkeypatch.setattr(SessionBrowser, 'run', refresh)
+    assert await service.command([]) == ''
+    assert listed == [['A Pax session']]
+
+
 async def test_resume_browser_lists_imports_beside_saved_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1807,7 +1883,12 @@ def test_update_restarts_where_the_terminal_session_moved(
     """
     project, other, native_id = imported_project(tmp_path, 'claude')
     monkeypatch.chdir(other)
-    for name in ('CLAI_RELAUNCH_WORKSPACE', 'CLAI_RELAUNCH_WORKTREE'):
+    for name in (
+        'PAX_RELAUNCH_WORKSPACE',
+        'PAX_RELAUNCH_WORKTREE',
+        'CLAI_RELAUNCH_WORKSPACE',
+        'CLAI_RELAUNCH_WORKTREE',
+    ):
         # Restored to unset once the test ends.
         monkeypatch.setenv(name, '')
         monkeypatch.delenv(name)
@@ -1845,7 +1926,10 @@ def test_update_restarts_where_the_terminal_session_moved(
     cli.run()
     [(cwd, argv)] = execs
     assert cwd == other
+    assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
     assert ('CLAI_RELAUNCH_WORKTREE' in os.environ) is not left
+    assert 'PAX_RELAUNCH_WORKSPACE' not in os.environ
+    assert os.environ['CLAI_RELAUNCH_WORKSPACE'] == str(project)
     assert ('Worktree kept at' in capsys.readouterr().err) is left
     monkeypatch.setattr(worktrees, 'current_worktree', lambda: None)
     monkeypatch.setattr('sys.argv', argv)
@@ -1952,3 +2036,31 @@ def test_resume_completes_import_sources(tmp_path: Path) -> None:
         'codex',
     ]
     assert list(shell.commands.get_completions(Document('/resume claude '), CompleteEvent())) == []
+
+
+def test_claude_code_blocks_pax_does_not_import(tmp_path: Path) -> None:
+    blocks = [
+        {'type': 'tool_reference', 'tool_name': 'Read'},
+        {'type': 'server_tool_use'},
+        {'type': 'document', 'source': {'type': 'text', 'data': 'notes'}},
+    ]
+    path = write_jsonl(
+        tmp_path / 'blocks.jsonl',
+        [
+            claude_entry('u1', None, 'user', blocks),
+            claude_entry('m1', 'u1', 'user', [], isMeta=True),
+            claude_entry('a1', 'm1', 'assistant', [{'type': 'server_tool_use'}], model='claude-opus-5'),
+        ],
+    )
+    messages = claude_code_sessions.messages(path)
+    # Between the import's opening and closing notes, the prompt keeps only the blocks Pax imports.
+    assert parts(messages) == [('ModelRequest', ['UserPromptPart', 'UserPromptPart', 'UserPromptPart'])]
+    prompt = messages[0].parts[1]
+    assert isinstance(prompt, UserPromptPart) and prompt.content == ['Tool loaded: Read', 'notes']
+
+
+def test_claude_code_titles_come_only_from_title_entries(tmp_path: Path) -> None:
+    """Only `custom-title` and `ai-title` entries name the session, though others can hold `-title"`."""
+    prompt = {**claude_entry('u1', None, 'user', 'Typed prompt'), 'cwd': '/w'}
+    path = write_jsonl(tmp_path / 'titled.jsonl', [prompt, {'type': 'summary', 'sub-title': 'x'}])
+    assert claude_code_sessions.header(path) == Header(native_id='titled', cwd='/w', title='Typed prompt')

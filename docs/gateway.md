@@ -163,7 +163,7 @@ When a run has a [`user_id`](agent.md#run-user-id), every request it sends to th
 
 #### Request cost
 
-[`RequestUsage.cost`][pydantic_ai.usage.RequestUsage.cost] (summed into [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost]) uses the cost the gateway reports for a request instead of the [genai-prices](https://github.com/pydantic/genai-prices) estimate, so [`cost_limit`][pydantic_ai.usage.UsageLimits.cost_limit] and your own cost tracking match what the gateway charged, including a free response-cache hit. Google and Bedrock read the gateway's cost from a response header on non-streamed requests, and from the stream itself on streamed requests; when a gateway doesn't send the cost yet, they keep the genai-prices estimate. The `cost()` methods on responses and embedding results always return the genai-prices estimate.
+[`RequestUsage.cost`][pydantic_ai.usage.RequestUsage.cost] (summed into [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost]) uses the cost the gateway reports for a request instead of the [genai-prices](https://github.com/pydantic/genai-prices) estimate, so [`cost_limit`][pydantic_ai.usage.UsageLimits.cost_limit] and your own cost tracking match what the gateway charged, including a free response-cache hit. Google and Bedrock read the gateway's cost from a response header on non-streamed requests, and from the stream itself on streamed requests; when a gateway doesn't send the cost yet, they keep the genai-prices estimate. The `cost()` methods on responses and embedding results always return the genai-prices estimate. A response from a provider that the Gateway serves over the OpenAI API, like `gateway/doubleword:...`, keeps `openai` as its [`provider_name`][pydantic_ai.messages.ModelResponse.provider_name] and is priced as that provider: its [`pricing_provider`][pydantic_ai.messages.ModelResponse.pricing_provider] is `doubleword`. That holds on a custom `route` too, since the provider name you pass to `gateway_provider()` names the upstream.
 
 ### Claude Code
 
@@ -243,7 +243,7 @@ Use the base URL that matches your Logfire region (`gateway-us` or `gateway-eu`)
 
 === "US"
 
-    ```python {title="openai_sdk.py" test="skip"}
+    ```python {title="openai_sdk.py" test="skip - calls the Gateway through the OpenAI SDK, not a Pydantic AI model"}
     import openai
 
     client = openai.Client(
@@ -261,7 +261,7 @@ Use the base URL that matches your Logfire region (`gateway-us` or `gateway-eu`)
 
 === "EU"
 
-    ```python {title="openai_sdk.py" test="skip"}
+    ```python {title="openai_sdk.py" test="skip - calls the Gateway through the OpenAI SDK, not a Pydantic AI model"}
     import openai
 
     client = openai.Client(
@@ -283,7 +283,7 @@ Use the base URL that matches your Logfire region (`gateway-us` or `gateway-eu`)
 
 === "US"
 
-    ```python {title="anthropic_sdk.py" test="skip"}
+    ```python {title="anthropic_sdk.py" test="skip - calls the Gateway through the Anthropic SDK, not a Pydantic AI model"}
     import anthropic
 
     client = anthropic.Anthropic(
@@ -304,7 +304,7 @@ Use the base URL that matches your Logfire region (`gateway-us` or `gateway-eu`)
 
 === "EU"
 
-    ```python {title="anthropic_sdk.py" test="skip"}
+    ```python {title="anthropic_sdk.py" test="skip - calls the Gateway through the Anthropic SDK, not a Pydantic AI model"}
     import anthropic
 
     client = anthropic.Anthropic(

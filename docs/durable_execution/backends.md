@@ -116,6 +116,27 @@ toolsets, per-tool configuration key, the errors a [durable sleep](#durable-slee
 delivery from other threads; see the field's docs). The default lifecycle policy enters function and MCP
 toolsets for every run and never enters dynamic toolsets.
 
+Two fields tell capabilities that run their own code in the durable container, such as a code
+sandbox, how that code must behave there:
+
+- [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code]: whether the engine replays container code and each replay must take
+  the recorded path. Such code can't use an elapsed-time limit, because a limit that fires on one
+  execution but not the other would make them diverge. It's `True` by default, the safe assumption;
+  set it to `False` when the engine runs container code once. Temporal, Azure Durable Task,
+  DBOS, Hatchet, AWS Lambda, Absurd, and pgtask replay: each re-runs container code on recovery and
+  matches its durable units to the recorded ones by position, or for Absurd by name and occurrence
+  count.
+  Prefect sets it to `False` because it caches task results by input rather than by position, and
+  Render because a retried run starts over with no recorded progress.
+- [`thread_wakeable_loop`][pydantic_ai.durable_exec.DurabilityEngineSpec.thread_wakeable_loop]: set it to `False` when the container's event loop doesn't run callbacks
+  scheduled from other threads with `call_soon_threadsafe()`. Work that completes on a thread of its
+  own must then be called through a blocking portal, with the container's thread waiting for each
+  call. Temporal and Azure Durable Task set it to `False`.
+
+Leave `thread_wakeable_loop` at its default when container code runs on an ordinary asyncio loop,
+and set `replays_orchestrator_code=False` when the engine runs container code once instead of
+replaying it.
+
 Define every field whose engine behavior differs from the defaults. The spec validates non-empty
 nouns and requires a lifecycle for every wrapped toolset kind when it is constructed, so an invalid
 engine declaration fails while its class is being defined. Lifecycle choices must ensure toolset
@@ -199,7 +220,10 @@ With the default dynamic toolset transports, a unit gets the run's own `RunConte
 once per run and held for the units, as a non-durable run holds it. An engine whose
 [`dynamic_get_tools`][pydantic_ai.durable_exec.ParameterTransports.dynamic_get_tools] or
 [`dynamic_call`][pydantic_ai.durable_exec.ParameterTransports.dynamic_call] returns a transport of its
-own resolves the toolset again in each unit.
+own resolves the toolset again in each unit. Such a transport should carry
+[`DynamicToolsetCallToolParams.discovered_fingerprint`][pydantic_ai.durable_exec.DynamicToolsetCallToolParams.discovered_fingerprint]
+to the unit, which refuses a call whose rebuilt tool doesn't match the one the run discovered; without it, the unit
+runs the rebuilt tool unchecked.
 
 Every parameter type carries the run's `RunContext` (as `run_context`, or `ctx` on the toolset
 parameters; it is `None` when a suspended response is cancelled outside a run), and that context
@@ -213,6 +237,14 @@ Function tool arguments arrive as JSON-decoded values, not the Python values the
 produces. Override `ParameterTransports.prepare_function_call` to return
 [`revalidate_function_call`][pydantic_ai.durable_exec.revalidate_function_call]'s result, which
 looks the tool up again when it wasn't transported and validates the arguments worker-side.
+When you override it, Pydantic AI prepares the arguments of a function tool whose parameters take a
+`Json` value or a secret before your `function_call` transport dumps them: each `Json` value is a JSON
+string again, and each `SecretStr`, `SecretBytes` or `Secret[T]` is its value rather than the
+`'**********'` Pydantic writes in JSON mode, so the tool gets what it would outside a durable engine.
+Your engine then stores those secrets as it stores the arguments; see
+[Secrets in tool arguments](overview.md#secrets-in-tool-arguments). Only revalidation turns these
+values back into the ones the tool takes, so override `prepare_function_call` only to revalidate:
+return `revalidate_function_call`'s result, or call it first.
 Reading a field that wasn't carried raises a `UserError` instead of returning a default that could
 be mistaken for run state. Override `unavailable_field_message` to word that error for your engine.
 Your users can subclass your context and override `serialize_run_context` to carry more fields.
@@ -342,13 +374,15 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 Engines that hand out tokens map onto this directly: AWS Lambda callbacks, Restate awakeables,
 Trigger.dev waitpoint tokens, Vercel Workflow hooks. Engines that address external events by name
 instead (Temporal signals, Azure Durable Task external events, DBOS messages) can encode the
-execution's ID and an event key in the token, and have whoever resolves it send the named event. Two
+execution's ID and an event key in the token, and have whoever resolves it send the named event. These
 implementations are references: the AWS Lambda one in Pydantic AI Harness's
 [`aws_lambda` package](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda)
 hands out Lambda callback IDs, and the
 [Temporal one](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py)
 encodes the workflow ID and an event key, calls `ask` in a local activity, or, when `ask` is a capability's durable operation, runs that operation's activity on the worker's capability, and waits for a signal that
-[`resolve_external_event`][pydantic_ai.durable_exec.temporal.resolve_external_event] sends.
+[`resolve_external_event`][pydantic_ai.durable_exec.temporal.resolve_external_event] sends. The
+[DBOS one](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py)
+does the same with steps and a DBOS message.
 
 Code inside a durable unit, such as a tool, can't wait: the wait has to be recorded in the run
 itself. `wait_for_external_event` rejects a call made inside
@@ -373,7 +407,7 @@ errors. On such an engine, a nested agent run without a durability capability of
 in a tool, waits with a plain sleep too: its model requests aren't recorded, so a container woken
 from the suspension would make them again.
 
-```python {title="durable_sleep.py" test="skip" lint="skip"}
+```python {title="durable_sleep.py" test="skip - fragment: my_engine stands for your durable execution engine" lint="skip"}
 class MyEngineDurability(BaseDurabilityCapability):
     engine_spec = DurabilityEngineSpec(
         engine_name='My engine',

@@ -2,18 +2,23 @@
 
 import asyncio
 
+import anyio
 import pytest
 from anyio import to_thread
 from pydantic import SecretStr
 from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.textinput import TextInput, TextInputResult
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
-from pydantic_ai_pax.plugins.keys import choose_key, on_loop
+from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.plugins import keys as keys_module
+from pydantic_ai_pax.plugins.keys import KeySlot, choose_key, on_loop
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import Runners
+from pydantic_ai_pax.ui.menus.key_menu import keys_command
 from tests.pax.dialog_script import Answer, Asked, Back, Confirm, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import pick, typed
 
@@ -188,3 +193,119 @@ async def test_the_flows_result_is_returned() -> None:
         return 'done'
 
     assert await to_thread.run_sync(on_loop, answered, asyncio.get_running_loop()) == 'done'
+
+
+async def test_key_slot_lifecycle_and_notes() -> None:
+    slot = KeySlot('demo-slot', default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
+    assert await to_thread.run_sync(slot.load) is None
+    assert await to_thread.run_sync(slot.resolve) is None
+    assert await to_thread.run_sync(slot.note) == ''
+    assert await to_thread.run_sync(lambda: slot.note(unset='choose a key')) == 'choose a key'
+
+    # Cancelled choose saves nothing.
+    assert await slot.choose(ScriptedDialogs([Back()])) is None
+    assert await to_thread.run_sync(slot.load) is None
+
+    # Choosing saves both the secret in `/keys` and the reference in the slot.
+    picked = await slot.choose(ScriptedDialogs([Type(text='secret-value')]))
+    assert picked == KeyReference(name='DEMO_TOKEN')
+    assert await to_thread.run_sync(slot.load) == KeyReference(name='DEMO_TOKEN')
+    assert await to_thread.run_sync(slot.resolve) == 'secret-value'
+    assert await to_thread.run_sync(slot.note) == ''
+
+    # `/keys` discovers third-party slots, refuses to rename a key in use, and surfaces `setup` and `/keys forget`.
+    assert await to_thread.run_sync(lambda: api_keys.key_users(name='DEMO_TOKEN')) == ['plugin demo-slot']
+    assert await to_thread.run_sync(lambda: api_keys.key_users(name='OTHER_TOKEN')) == []
+    with pytest.raises(ValueError, match=r'used by plugin demo-slot.*Run /demo setup\..*/keys forget demo-slot'):
+        await to_thread.run_sync(lambda: api_keys.rename_key(name='DEMO_TOKEN', new_name='RENAMED'))
+
+    # Deleting the key from `/keys` makes resolve fail closed and note report missing.
+    await to_thread.run_sync(lambda: api_keys.delete_key(name='DEMO_TOKEN'))
+    assert await to_thread.run_sync(slot.note) == 'missing from /keys'
+    with pytest.raises(UserError, match='DEMO_TOKEN is missing'):
+        await to_thread.run_sync(slot.resolve)
+    # Saving a missing key surfaces the slot's `setup` instead of `/login`.
+    with pytest.raises(UserError, match=r'The selected API key no longer exists\. Run /demo setup\.'):
+        await to_thread.run_sync(slot.save, KeyReference(name='DEMO_TOKEN'))
+
+    # Corrupt `/keys` bundle is reported by `note()` without raising; restore it afterwards.
+    await to_thread.run_sync(lambda: save_codex_credentials(account='api-keys', value='not-json'))
+    assert await to_thread.run_sync(slot.note) == '/keys is unreadable'
+    await to_thread.run_sync(lambda: delete_credentials(account='api-keys'))
+
+    # Clearing removes only the slot reference (and lets `/keys` rename freely again).
+    await to_thread.run_sync(slot.clear)
+    assert await to_thread.run_sync(slot.load) is None
+    assert await to_thread.run_sync(lambda: api_keys.key_users(name='DEMO_TOKEN')) == []
+
+    # Corrupt third-party slot fails closed on `load()`/`note()`, but does not wedge `/keys` for unrelated keys.
+    await to_thread.run_sync(lambda: api_keys.save_key(name='OTHER_KEY', value='other-secret'))
+    await to_thread.run_sync(
+        lambda: save_codex_credentials(account=slot.storage_account, value='{"token": "inline-secret"}')
+    )
+    assert await to_thread.run_sync(slot.note) == 'invalid; choose again'
+    with pytest.raises(UserError, match=r'The saved Demo key choice is invalid\. Run /demo setup\.'):
+        await to_thread.run_sync(slot.load)
+    assert await to_thread.run_sync(lambda: api_keys.key_users(name='OTHER_KEY')) == []
+    assert (
+        await to_thread.run_sync(lambda: api_keys.rename_key(name='OTHER_KEY', new_name='MOVED_KEY'))
+        == 'Renamed OTHER_KEY to MOVED_KEY.'
+    )
+    assert await keys_command(['forget', 'demo-slot']) == 'Forgot plugin key slot demo-slot.'
+    assert await to_thread.run_sync(slot.load) is None
+
+
+async def test_orphaned_third_party_key_slot_can_be_forgotten_through_keys_command() -> None:
+    await to_thread.run_sync(lambda: api_keys.save_key(name='ORPHAN_KEY', value='secret'))
+    slot = KeySlot('removed-plugin', default_name='ORPHAN_KEY', service='Removed', setup='Run /removed key.')
+    await to_thread.run_sync(slot.save, KeyReference(name='ORPHAN_KEY'))
+
+    # While the orphaned slot remains on disk, `/keys` refuses to rename and explains how to forget it.
+    with pytest.raises(ValueError, match=r'/keys forget removed-plugin'):
+        await to_thread.run_sync(lambda: api_keys.rename_key(name='ORPHAN_KEY', new_name='RENAMED_KEY'))
+
+    # `/keys forget` removes only the orphaned slot reference, leaving the key intact and renameable.
+    assert await keys_command(['forget', 'removed-plugin']) == 'Forgot plugin key slot removed-plugin.'
+    assert await to_thread.run_sync(slot.load) is None
+    assert (
+        await to_thread.run_sync(lambda: api_keys.rename_key(name='ORPHAN_KEY', new_name='RENAMED_KEY'))
+        == 'Renamed ORPHAN_KEY to RENAMED_KEY.'
+    )
+    assert await to_thread.run_sync(lambda: api_keys.resolve_key(token=KeyReference(name='RENAMED_KEY'))) == 'secret'
+
+    # Forgetting a nonexistent slot fails cleanly without touching provider logins of the same name.
+    await to_thread.run_sync(lambda: save_codex_credentials(account='openai', value='{"token": "provider-login"}'))
+    with pytest.raises(ValueError, match="No saved plugin key slot named 'openai'"):
+        await keys_command(['forget', 'openai'])
+    assert await to_thread.run_sync(lambda: load_codex_credentials(account='openai')) == '{"token": "provider-login"}'
+
+
+async def test_key_slot_isolates_namespace_and_validates_account() -> None:
+    for bad in ('', '../escape', 'a/b', 'openai@work', 'foo.bar', '-leading', 'Demo'):
+        with pytest.raises(ValueError, match='Invalid KeySlot account'):
+            KeySlot(bad, default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
+
+    # A plugin choosing a provider name as its slot account cannot overwrite or clear that provider login.
+    await to_thread.run_sync(lambda: save_codex_credentials(account='openai', value='{"token": "provider-login"}'))
+    await to_thread.run_sync(lambda: api_keys.save_key(name='DEMO_TOKEN', value='plugin-secret'))
+    slot = KeySlot('openai', default_name='DEMO_TOKEN', service='My Plugin', setup='Run /my-plugin key.')
+    assert slot.storage_account == 'plugin-key-openai'
+    await to_thread.run_sync(slot.save, KeyReference(name='DEMO_TOKEN'))
+    assert await to_thread.run_sync(lambda: load_codex_credentials(account='openai')) == '{"token": "provider-login"}'
+    await to_thread.run_sync(slot.clear)
+    assert await to_thread.run_sync(lambda: load_codex_credentials(account='openai')) == '{"token": "provider-login"}'
+
+
+async def test_a_stopping_menu_worker_cancels_its_flow(monkeypatch: pytest.MonkeyPatch) -> None:
+    cancelled = anyio.Event()
+
+    async def flow() -> None:
+        try:
+            await anyio.sleep_forever()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(keys_module, 'worker_stopping', lambda: True)
+    loop = asyncio.get_running_loop()
+    assert await to_thread.run_sync(on_loop, flow, loop) is None
+    assert cancelled.is_set()

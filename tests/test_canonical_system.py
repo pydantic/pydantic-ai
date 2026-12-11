@@ -743,6 +743,8 @@ def reasoning_history(provider_name: str, *, canonical_system: str | None = None
 
 
 async def test_openai_responses_replays_codex_encrypted_reasoning():
+    """Codex reasoning goes back as encrypted content, without the `rs_` id the Codex backend issued: the API records
+    an item under that id on the first request and rejects the next one with `item_conflict` (#15996)."""
     model = OpenAIResponsesModel('gpt-5.5', provider=openai_provider())
     _, items = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
         reasoning_history('openai-codex', canonical_system='openai'), {}, ModelRequestParameters()
@@ -751,7 +753,6 @@ async def test_openai_responses_replays_codex_encrypted_reasoning():
         [
             {'role': 'user', 'content': 'hi'},
             {
-                'id': 'rs_1',
                 'summary': [{'text': 'thought', 'type': 'summary_text'}],
                 'encrypted_content': 'c2lnbmF0dXJl',
                 'type': 'reasoning',

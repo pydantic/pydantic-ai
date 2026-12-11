@@ -128,6 +128,8 @@ Impact = Annotated[
     WithJsonSchema(
         {
             'type': 'integer',
+            'minimum': 0,
+            'maximum': 2,
             'anyOf': [
                 {'const': 0, 'description': 'No service impact'},
                 {'const': 1, 'description': 'Some users affected'},
@@ -475,7 +477,7 @@ async def test_image_url_is_downloaded_and_sent_inline():
     image = ImageUrl('https://example.com/fruit.png')
     agent = Agent(captured.model, output_type=bool, instructions='Is this a fruit?')
     with patch(
-        'pydantic_ai.models.decision.download_item',
+        'pydantic_ai.models.decision._download_item',
         new_callable=AsyncMock,
         return_value={'data': b'fruit', 'data_type': 'image/png'},
     ) as download:

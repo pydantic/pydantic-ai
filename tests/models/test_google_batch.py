@@ -20,6 +20,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, ModelRequest, ModelResponse, ToolDefinition, UserPromptPart
+from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import BatchModelRequests
 from pydantic_ai.direct import model_request_batch
 from pydantic_ai.exceptions import (
@@ -40,7 +41,7 @@ from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.settings import ModelSettings
 
 from ..batch_utils import FAST_BATCH_SETTINGS, FAST_POLLING, UNRUN_MESSAGES
-from ..conftest import try_import
+from ..conftest import caller_client_api_version, try_import
 
 with try_import() as imports_successful:
     from google.genai import Client, errors
@@ -418,6 +419,44 @@ def test_gemini_batch_error_suggests_a_known_model_for_an_unknown_one() -> None:
 _OK_RESPONSE = {'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Hi!'}]}, 'finishReason': 'STOP'}]}
 
 
+@pytest.mark.parametrize(
+    ('usage_metadata', 'expected_service_tier'),
+    [
+        ({'promptTokenCount': 6, 'serviceTier': 'SERVICE_TIER_STANDARD'}, 'standard'),
+        ({'promptTokenCount': 6, 'serviceTier': 'SERVICE_TIER_PRIORITY'}, 'priority'),
+        ({'promptTokenCount': 6, 'serviceTier': 'standard'}, 'standard'),
+        ({'promptTokenCount': 6}, None),
+        (None, None),
+    ],
+)
+def test_gemini_batch_decode_service_tier_spellings(
+    monkeypatch: pytest.MonkeyPatch, usage_metadata: dict[str, object] | None, expected_service_tier: str | None
+) -> None:
+    """The batch output file's `SERVICE_TIER_<NAME>` spelling reaches google-genai's parser as the lowercase `ServiceTier`.
+
+    Not a VCR test: the cassette tests in `test_google_batch_vcr.py` replay the real `SERVICE_TIER_STANDARD` body, but
+    google-genai < 3.8 ignores `serviceTier`, so on the locked SDK they pass with or without the rewrite. This one
+    asserts the value handed to the parser, which holds on every SDK version, along with the spellings the recordings
+    don't reach.
+    """
+    service_tiers: list[object] = []
+    parse = google_batch._GenerateContentResponse_from_mldev  # pyright: ignore[reportPrivateUsage]
+
+    def spy(body: dict[str, object]) -> dict[str, object]:
+        usage = body.get('usageMetadata')
+        service_tiers.append(usage.get('serviceTier') if is_str_dict(usage) else None)
+        return parse(body)
+
+    monkeypatch.setattr(google_batch, '_GenerateContentResponse_from_mldev', spy)
+    model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(api_key='test-key'))
+    body: dict[str, object] = {**_OK_RESPONSE}
+    if usage_metadata is not None:
+        body['usageMetadata'] = usage_metadata
+    result = BatchResult(custom_id='item', status='succeeded', body=json.dumps(body))
+    assert model.batch_decode(result, _request()).text == 'Hi!'
+    assert service_tiers == [expected_service_tier]
+
+
 def _fake_jobs(
     monkeypatch: pytest.MonkeyPatch, model: GoogleModel, job: dict[str, Any], rows: list[dict[str, Any]] | None = None
 ) -> list[str]:
@@ -682,6 +721,53 @@ async def test_gemini_batch_results_survive_failing_to_delete_the_input_file(
     batch = await model.batch_status(await model.batch_create([await model.batch_encode(_request('ok'))]))
     [result] = await model.batch_results(batch)
     assert result.status == 'succeeded'
+
+
+async def test_gemini_batch_caller_built_client_api_version(allow_model_requests: None) -> None:
+    """A client the caller built without a version runs every batch call on `v1beta`, as the provider's own does.
+
+    Not a VCR test: the claim is about the request paths. See `caller_client_api_version`.
+    """
+    paths: list[str] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        paths.append(f'{request.method} {request.url.path}')
+        path = request.url.path
+        if path.startswith('/upload/'):
+            upload_url = 'https://generativelanguage.googleapis.com/upload-session'
+            return httpx2.Response(200, headers={'x-goog-upload-url': upload_url})
+        if path == '/upload-session':
+            return httpx2.Response(
+                200, headers={'x-goog-upload-status': 'final'}, json={'file': {'name': 'files/input'}}
+            )
+        if path.endswith(':download'):
+            return httpx2.Response(200, content=json.dumps({'key': 'item', 'response': _OK_RESPONSE}).encode())
+        if request.method == 'DELETE' or path.endswith(':cancel'):
+            return httpx2.Response(200, json={})
+        state = 'BATCH_STATE_PENDING' if path.endswith(':batchGenerateContent') else 'BATCH_STATE_SUCCEEDED'
+        metadata = {'name': 'batches/1', 'state': state, 'output': {'responsesFile': 'files/out'}}
+        return httpx2.Response(200, json={'name': 'batches/1', 'metadata': metadata})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http_client:
+        client = Client(api_key='test-key', http_options=HttpOptions(httpx_async_client=http_client))
+        model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(client=client))
+        batch = await model.batch_status(await model.batch_create([await model.batch_encode(_request())]))
+        [result] = await model.batch_results(batch)
+        await model.batch_cancel(batch)
+
+    assert result.status == 'succeeded'
+    api_version = caller_client_api_version()
+    assert paths == [
+        f'POST /upload/{api_version}/files',
+        'POST /upload-session',
+        f'POST /{api_version}/models/gemini-2.5-flash-lite:batchGenerateContent',
+        f'GET /{api_version}/batches/1',
+        f'GET /{api_version}/batches/1',
+        f'DELETE /{api_version}/files/input',
+        f'GET /{api_version}/files/out:download',
+        f'POST /{api_version}/batches/1:cancel',
+        f'GET /{api_version}/batches/1',
+    ]
 
 
 @pytest.mark.parametrize('method', ['batch_create', 'batch_status', 'batch_results', 'batch_cancel'])

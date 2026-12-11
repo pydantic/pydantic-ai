@@ -31,6 +31,7 @@ from .. import (
     _agent_graph,
     _display,
     _instructions,
+    _run_user,
     _system_prompt,
     _utils,
     exceptions,
@@ -46,7 +47,7 @@ from .._json_schema import JsonSchema
 from .._output import types_from_output_spec
 from .._run_context import check_realtime_durability, set_current_run_context
 from .._run_conversation import failed_run_conversation
-from ..capabilities import AgentCapability
+from ..capabilities import AbstractCapability, AgentCapability
 from ..capabilities._dynamic import wrap_capability_funcs
 from ..conversation import Conversation
 from ..exceptions import RunCancelled
@@ -235,16 +236,28 @@ class AgentRunEvents(
         """
         self._binding.cancellation.cancel()
 
-    def request_compaction(self, *, reason: _messages.CompactionReason = 'manual', focus: str | None = None) -> None:
+    def request_compaction(
+        self,
+        *,
+        reason: _messages.CompactionReason = 'manual',
+        focus: str | None = None,
+        capability: AbstractCapability[Any] | None = None,
+        fallback: bool = False,
+    ) -> None:
         """Ask for the message history to be compacted before the run's next model request attempt.
 
         See [`AgentRun.request_compaction`][pydantic_ai.run.AgentRun.request_compaction]. To compact before the
         run's first request, pass `compact=` to `run_stream_events()` instead.
 
+        A request made directly with `capability=` isn't kept in stored run state, so it's lost if the run is stored and
+        resumed before the next model request (for example across an approval wait). A threshold scoped with
+        `capability=` asks again after a restore, so it's unaffected.
+
         Raises:
-            UserError: If called before the first iteration has started the run, or after it has ended.
+            UserError: If called before the first iteration has started the run, or after it has ended, or if
+                `fallback` is set without `capability`.
         """
-        self._agent_run().request_compaction(reason=reason, focus=focus)
+        self._agent_run().request_compaction(reason=reason, focus=focus, capability=capability, fallback=fallback)
 
     def all_messages(self) -> list[_messages.ModelMessage]:
         """Return all messages from the run, including messages supplied as history.
@@ -403,16 +416,53 @@ def _recorded_at_pause(output: object, added: list[_messages.ModelMessage]) -> l
 
 @dataclass
 class _FinalResultCut:
-    """Truncates a model request's event stream at its `FinalResultEvent`, keeping that event."""
+    """Truncates a model request's event stream at its `FinalResultEvent`, keeping that event.
 
+    When a handler can resolve deferred tool calls, a `FinalResultEvent` set off by a deferred tool call doesn't cut
+    the stream: the run goes on to the tool calls, so the handlers get the call first, as in `run()`. A durability
+    capability can keep the cut for a run its engine recorded while `run_stream()` ended there.
+
+    Neither does an output tool call's while `'drain'` work runs or content is queued for the model: the run goes on
+    to the tool calls, which refuse that output, as in `run()`.
+    """
+
+    capability: AbstractCapability[Any]
+    run_context: RunContext[Any]
     final_result_event: _messages.FinalResultEvent | None = None
 
     async def events(self, stream: AgentStream[Any, Any]) -> AsyncIterator[_messages.AgentStreamEvent]:
+        started_part: _messages.ModelResponsePart | None = None
         async for event in stream:
             yield event
-            if isinstance(event, _messages.FinalResultEvent):
+            if isinstance(event, _messages.PartStartEvent):
+                started_part = event.part
+            elif isinstance(event, _messages.FinalResultEvent):
+                # A deferred tool call is the only tool call part whose `FinalResultEvent` names no tool.
+                if (
+                    event.tool_name is None
+                    and isinstance(started_part, _messages.ToolCallPart)
+                    and await self._defers_to_handlers()
+                ):
+                    continue
+                if event.tool_name is not None and await self._output_waits_for_pending():
+                    continue
                 self.final_result_event = event
                 break
+
+    async def _output_waits_for_pending(self) -> bool:
+        ctx = self.run_context
+        in_flight = ctx._in_flight  # pyright: ignore[reportPrivateUsage]
+        if not (ctx.pending_messages or (in_flight is not None and in_flight._draining())):  # pyright: ignore[reportPrivateUsage]
+            return False
+        # A durable engine that recorded this run committing the streamed output replays it that way, as the tool
+        # calls would accept it (`pending_output`).
+        return await self.capability._refuses_output_while_pending(ctx)  # pyright: ignore[reportPrivateUsage]
+
+    async def _defers_to_handlers(self) -> bool:
+        capability, ctx = self.capability, self.run_context
+        if not capability._handles_deferred_tool_calls(ctx):  # pyright: ignore[reportPrivateUsage]
+            return False
+        return await capability._hands_streamed_deferred_calls_to_handlers(ctx)  # pyright: ignore[reportPrivateUsage]
 
 
 class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
@@ -473,6 +523,10 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     def root_capability(self) -> CombinedCapability[AgentDepsT]:
         """The root capability of the agent, containing all registered capabilities."""
         raise NotImplementedError
+
+    def _overridden(self) -> bool:
+        """Whether an `override` is active, which the agent's own attributes (`model`, `root_capability`) don't reflect."""
+        return False
 
     def _get_validation_context(self) -> Any | Callable[[RunContext[AgentDepsT]], Any]:
         """Return the agent's private validation-context specification."""
@@ -1308,14 +1362,16 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 # happens before any model call, avoiding double execution.
                 run_ctx = _agent_graph.build_run_context(graph_ctx)
                 cap = graph_ctx.deps.root_capability
-                node = await cap.before_node_run(run_ctx, node=node)
+                # Hooks run while the consumer drives the stream, so bind the run's user around each one.
+                with _run_user.bind_user_id(run_ctx.user_id):
+                    node = await cap.before_node_run(run_ctx, node=node)
 
                 if self.is_model_request_node(node):
                     async with node.stream(graph_ctx) as stream:
                         # `node.stream()` applies the capability chain, so `cut` truncates the handler's view at the
                         # final result without hiding later events from capabilities: the rest of the stream still
                         # flows through them as it's consumed.
-                        cut = _FinalResultCut()
+                        cut = _FinalResultCut(cap, run_ctx)
                         truncated = cut.events(stream)
                         # Drains after the handler (same as the `run()` path) so the response is fully built.
                         await self._hand_events_to(event_stream_handler, run_ctx, truncated)
@@ -2272,12 +2328,13 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         """Hand a node's events to `handler`, if any, then drain whatever it left unconsumed.
 
         The drain lets the node finish through any stream wrappers. Cancellation paths interrupt the handler and do not
-        reach it.
+        reach it. Both run with the run's `user_id` bound, released before control returns to the consumer.
         """
-        if handler is not None:
-            await handler(run_ctx, events)
-        async for _ in events:
-            pass
+        with _run_user.bind_user_id(run_ctx.user_id):
+            if handler is not None:
+                await handler(run_ctx, events)
+            async for _ in events:
+                pass
 
     @staticmethod
     async def _complete_streamed_run(
@@ -2307,16 +2364,19 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         # A response the provider is still working on ended the run as `PendingModelResponse`,
         # so its tool calls aren't complete and don't run.
         pending = isinstance(final_result.output, PendingModelResponse)
-        async for _event in _agent_graph.process_tool_calls(
-            tool_manager=graph_ctx.deps.tool_manager,
-            tool_calls=[] if pending else stream.response.tool_calls,
-            tool_call_results=None,
-            tool_call_metadata=None,
-            final_result=final_result,
-            ctx=graph_ctx,
-            output_parts=parts,
-        ):
-            pass
+        # The consumer drives this, so the tool calls it processes, validation included, are bound to the run's user.
+        with _run_user.bind_user_id(graph_ctx.state.user_id):
+            async for _event in _agent_graph.process_tool_calls(
+                tool_manager=graph_ctx.deps.tool_manager,
+                tool_calls=[] if pending else stream.response.tool_calls,
+                tool_call_results=None,
+                tool_call_metadata=None,
+                tool_call_answered_by=None,
+                final_result=final_result,
+                ctx=graph_ctx,
+                output_parts=parts,
+            ):
+                pass
         # Processing the tool calls can add calls a tool deferred while running to a
         # `DeferredToolRequests` output, so the stream's output is the processed one.
         stream._cached_output = final_result.output  # pyright: ignore[reportPrivateUsage]
@@ -2520,6 +2580,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     ) -> None:
         """Run the agent in a CLI chat interface.
 
+        With [Pax](../harness/pax.md) installed (`pydantic-ai-pax`), this opens Pax's terminal on the agent with
+        no Pax plugins, code mode off (as `pax --agent` has it) and no model-generated session names. The session
+        follows Pax's own behaviour: its workspace trust prompt, saved sessions and `!` shell lines. `prog_name`,
+        `message_history`, `model_settings`, `model` and an active `override()` have no Pax equivalent: any of them, or
+        not having Pax, opens the deprecated `clai` chat instead.
+
         Args:
             deps: The dependencies to pass to the agent.
             prog_name: The name of the program to use for the CLI. Defaults to 'pydantic-ai'.
@@ -2538,6 +2604,23 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             await agent.to_cli()
         ```
         """
+        if (
+            prog_name == 'pydantic-ai'
+            and message_history is None
+            and model_settings is None
+            and model is None
+            and not self._overridden()
+        ):
+            try:
+                from pydantic_ai_pax import chat
+                from pydantic_ai_pax.config import Settings
+            except ModuleNotFoundError as e:
+                if e.name != 'pydantic_ai_pax':
+                    raise
+            else:
+                settings = Settings(model=None, code_mode=False, session_namer=False)
+                return await chat(self, deps=deps, usage_limits=usage_limits, settings=settings, load_plugins=False)
+
         from rich.console import Console
 
         from pydantic_ai._cli import run_chat
@@ -2566,6 +2649,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     ) -> None:
         """Run the agent in a CLI chat interface with the non-async interface.
 
+        Opens Pax or `clai` as [`to_cli`][pydantic_ai.agent.AbstractAgent.to_cli] does.
+
         Args:
             deps: The dependencies to pass to the agent.
             prog_name: The name of the program to use for the CLI. Defaults to 'pydantic-ai'.
@@ -2579,7 +2664,6 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
         agent = Agent('openai:gpt-5.2', instructions='You always respond in Italian.')
         agent.to_cli_sync()
-        agent.to_cli_sync(prog_name='assistant')
         ```
         """
         return _utils.run_until_complete(
@@ -2739,7 +2823,7 @@ class AgentRealtime(Generic[AgentDepsT]):
             # Current while the offer is answered, as while a session connects: a model can consult the
             # agent it belongs to (GPT-Live delegates to the agent's own model by default).
             with set_current_run_context(resolved.run_context):
-                if self._message_history and _accepts_message_history(resolved.model.answer_webrtc_offer):
+                if resolved.message_history and _accepts_message_history(resolved.model.answer_webrtc_offer):
                     return await resolved.model.answer_webrtc_offer(
                         sdp_offer,
                         instructions=resolved.session_instructions,

@@ -188,7 +188,7 @@ class Shell:
             store=self.store,
             console=Console(file=self.output, width=200, force_terminal=True, color_system=None),
             commands=self.commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(declaration,),
         )
 

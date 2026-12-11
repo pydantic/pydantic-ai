@@ -1,7 +1,10 @@
-"""`/permissions`: the `run.permissions` mode on every run, its approval question, and the denial of last resort."""
+"""`/permissions`: the `run.permissions` mode on every run, its approval question, the denial of last resort, and the
+settings that always ask outside `full`."""
 
 import io
-from collections.abc import Sequence
+import re
+import warnings
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import get_args
 
@@ -9,16 +12,25 @@ import anyio
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenied
-from pydantic_ai.capabilities import AgentCapability, LocalWorkspace
-from pydantic_ai.exceptions import SkipToolExecution
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, Tool, ToolDenied
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    Capability,
+    DynamicCapability,
+    HandleDeferredToolCalls,
+    LocalWorkspace,
+)
+from pydantic_ai.exceptions import CallDeferred, SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
-from pydantic_ai.models.function import AgentInfo
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserResponse
 from pydantic_ai_harness.deny_unanswered import DEFAULT_MESSAGE, DenyUnanswered
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.permissions import (
     Approver,
     PermissionDecision,
@@ -27,34 +39,47 @@ from pydantic_ai_harness.permissions import (
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
+from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, TerminalAnswerer, terminal_approver
+from pydantic_ai_pax.builtin_plugins.browser import install_chromium_command
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import QuestionAsked, QuestionClosed
-from pydantic_ai_pax.config import PermissionMode, Settings
+from pydantic_ai_pax.cli.headless import run_headless
+from pydantic_ai_pax.config import PERMISSIONS_SETTING, PermissionMode, Settings
+from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, bare_screen
+from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime.capability_guard import PluginGuard
 from pydantic_ai_pax.runtime.permissions import (
     APPROVE,
     APPROVE_SESSION,
     DENY,
     HEADER,
+    PLAN_APPROVAL_WAIT,
+    PROTECTED,
+    TOOL_APPROVAL_WAIT,
     UNANSWERED,
     approval_handler,
     approval_question,
     ask_call_approvals,
     call_approval_question,
     decision,
+    is_capability,
     proposed_diff,
+    protected_paths,
+    require_tool_approval,
     session_permissions,
+    wait_for_approval,
+    without_interactive_handlers,
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.speculation import SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
-from tests.pax.test_speculative_mode import streamed
+from tests.pax.function_models import streamed
 
 COMMAND = 'rm -rf doomed'
 
@@ -172,19 +197,52 @@ async def test_only_a_session_no_one_can_be_asked_in_denies_other_approvals(
 
 async def test_permissions_command_shows_and_sets_the_mode(tmp_path: Path) -> None:
     shell, output = runtime(tmp_path, removing_agent(tmp_path, []))
+    assert 'auto mode' in shell.status.text()
     shell.send_input('/permissions')
     shell.send_input('/permissions read-only')
     shell.send_input('/permissions sometimes')
     shell.send_input('/exit')
     await shell.run()
     text = output.getvalue()
-    assert 'Permissions: Full access: everything runs without asking.' in text
+    auto = (
+        'Permissions: Auto: file edits and commands run; commands that delete, push, install, or reach the network ask '
+        "first, changes to Pax's own settings always ask, and run_code gets the workspace read-only."
+    )
+    assert auto in ' '.join(text.split())
     assert '/permissions auto' in text
     assert 'Permissions: Read only: every file write and command asks first.' in text
     assert 'Usage: /permissions [full|auto|read-only]' in text
     assert shell.context.settings.permissions == 'read-only'
     assert 'read-only' in shell.status.text()
     assert shell.commands.get('permissions').complete([]) == ('full', 'auto', 'read-only')  # pyright: ignore[reportOptionalMemberAccess]
+
+
+def test_default_permission_mode_is_auto_and_explicit_saved_mode_is_preserved(tmp_path: Path) -> None:
+    """New sessions start in `auto`, while an explicitly saved `run.permissions` override is kept."""
+    assert Settings().permissions == 'auto'
+    store = SettingsStore(tmp_path / 'config.db')
+    assert store.load().permissions == 'auto'
+    for saved in ('full', 'auto', 'read-only'):
+        store.set(PERMISSIONS_SETTING, saved)
+        assert SettingsStore(tmp_path / 'config.db').load().permissions == saved
+
+
+async def test_headless_denies_held_command_under_default_auto_without_hanging(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`pax -p` with default settings starts in `auto` and denies held commands immediately instead of hanging."""
+    ran: list[str] = []
+    store = SettingsStore(tmp_path / 'config.db')
+    code = await run_headless(
+        text='clean up',
+        settings=Settings(model=None, code_mode=False),
+        store=store,
+        project=ProjectSettings(),
+        agent=removing_agent(tmp_path, ran),
+    )
+    assert code == 0
+    assert ran == []
+    assert f'Tool said: {UNANSWERED}' in capsys.readouterr().out
 
 
 def test_approval_question_offers_the_three_choices() -> None:
@@ -360,6 +418,12 @@ async def test_approval_handler_answers_held_calls_and_backstop_denies_the_rest(
     assert await unanswered.handle_deferred_tool_calls(None, requests=DeferredToolRequests()) is None  # pyright: ignore[reportArgumentType]
 
 
+def test_auto_holds_the_chromium_installer() -> None:
+    """Reads configured command patterns and a command string, not a model request, so no VCR."""
+    [permissions, _, _] = session_permissions(lambda: 'auto')
+    assert any(re.search(pattern, install_chromium_command()) for pattern in permissions.ask_commands)
+
+
 async def test_code_mode_holds_a_shell_call_from_run_code(tmp_path: Path) -> None:
     """Code mode folds `shell` into `run_code` with `FOLD_INTO_CODE_MODE`, keeping `code_arg_name`, so its commands are held."""
     (tmp_path / 'doomed').mkdir()
@@ -462,8 +526,328 @@ def test_settings_copy_the_harness_permission_mode() -> None:
     assert get_args(PermissionMode) == get_args(HarnessPermissionMode)
 
 
+@pytest.fixture
+def config_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The user's Pax folder, inside the workspace so the file tools can reach it."""
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'xdg'))
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    return tmp_path / 'xdg' / 'pydantic-ai-pax'
+
+
+def calling(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
+    """A model that makes `calls` one per step, then repeats the last tool result it got."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step < len(calls):
+            name, args = calls[step]
+            return ModelResponse(parts=[ToolCallPart(name, dict(args), tool_call_id=f'call{step}')])
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        return ModelResponse(parts=[TextPart(f'Tool said: {returned[0].content}' if returned else 'done')])
+
+    return streamed(respond)
+
+
+class Person:
+    """Denies every call, keeping what it was asked."""
+
+    def __init__(self) -> None:
+        self.asked: list[PermissionRequest] = []
+
+    async def __call__(self, request: PermissionRequest) -> PermissionDecision:
+        self.asked.append(request)
+        return PermissionDecision(approved=False)
+
+
+RAN: list[str] = []
+
+
+def run_command(command: str) -> str:
+    """A shell tool declared as harness `Shell` declares its own, that records the command instead of running it."""
+    RAN.append(command)
+    return f'ran {command}'
+
+
+async def run(
+    workspace: Path,
+    *calls: tuple[str, Mapping[str, object]],
+    mode: PermissionMode = 'auto',
+    store: SettingsStore | None = None,
+    extra: Sequence[AbstractCapability[None]] = (),
+) -> Person:
+    RAN.clear()
+    person = Person()
+    capabilities = [
+        LocalWorkspace(workspace),
+        FileSystem[None](),
+        *session_permissions(lambda: mode, store=store),
+        *extra,
+        approval_handler(person),
+    ]
+    shell = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
+    await Agent(calling(*calls), deps_type=type(None), tools=[shell], capabilities=capabilities).run('go')
+    return person
+
+
+def write(path: str) -> tuple[str, Mapping[str, object]]:
+    return ('write_file', {'path': path, 'content': '{}'})
+
+
+@pytest.mark.parametrize(
+    'path',
+    [
+        pytest.param('xdg/pydantic-ai-pax/config.db', id='settings-database'),
+        pytest.param('xdg/pydantic-ai-pax/credentials-default.json', id='credentials'),
+        pytest.param('xdg/pydantic-ai-pax/plugins/mine.py', id='plugins-folder'),
+        pytest.param('xdg/pydantic-clai2/config.db', id='legacy-config-folder'),
+        pytest.param('xdg/pydantic-clai2/plugins/mine.py', id='legacy-plugins-folder'),
+        pytest.param('.PAX/settings.json', id='other-case'),
+        pytest.param('.pax/settings.json', id='project-folder'),
+        pytest.param('sub/.clai/settings.json', id='legacy-project-folder'),
+        pytest.param('.git/hooks/pre-commit', id='git-hooks'),
+        pytest.param('.git/config', id='git-config'),
+        pytest.param('.git/config.worktree', id='git-worktree-config'),
+        pytest.param('.git/worktrees/wt/config.worktree', id='linked-git-worktree-config'),
+        pytest.param('.git/modules/sub/config', id='submodule-git-config'),
+        pytest.param('.git/modules/sub/config.worktree', id='submodule-git-worktree-config'),
+        pytest.param('.git/modules/sub/hooks/pre-commit', id='submodule-git-hooks'),
+        pytest.param('.git/modules/a/modules/b/config', id='nested-submodule-git-config'),
+        pytest.param('.git/worktrees/wt/modules/sub/config', id='linked-worktree-submodule-git-config'),
+        pytest.param('.git/worktrees/wt/modules/sub/hooks/pre-commit', id='linked-worktree-submodule-git-hooks'),
+        pytest.param('home/.gitconfig', id='user-git-config'),
+        pytest.param('xdg/git/config', id='xdg-git-config'),
+        pytest.param('db/config.db-wal', id='database-elsewhere'),
+        pytest.param('db/plugins/mine.py', id='plugins-next-to-database-elsewhere'),
+    ],
+)
+async def test_auto_asks_before_a_write_to_paxs_settings(tmp_path: Path, config_home: Path, path: str) -> None:
+    # The current folder too, as when an older Pax still uses the old one, so it isn't moved and stays protected.
+    config_home.mkdir(parents=True)
+    (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+    person = await run(tmp_path, write(path), store=SettingsStore(tmp_path / 'db' / 'config.db'))
+    [asked] = person.asked
+    assert asked.person_only and asked.subject == path
+    assert approval_question(asked).questions[0].question == f'{PROTECTED} Write {path}?'
+    assert not (tmp_path / path).exists()
+
+
+async def test_a_reviewer_that_says_safe_still_asks(tmp_path: Path, config_home: Path) -> None:
+    # Would approve, but the protected write is held for a person before the reviewer sees it.
+    def safe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+    (tmp_path / '.pax').mkdir()
+    reviewer = ApprovalReviewer[None](FunctionModel(safe), question='Could this call do harm?')
+    person = await run(tmp_path, write('.pax/settings.json'), extra=[reviewer])
+    assert [asked.subject for asked in person.asked] == ['.pax/settings.json']
+    assert not (tmp_path / '.pax' / 'settings.json').exists()
+
+
+@pytest.mark.parametrize(
+    'command',
+    [
+        'pax config set model openai:gpt-5.5',
+        'pax --login vllm',
+        'pax --login=vllm',
+        'pax config set run.permissions auto',
+        'python -m pydantic_ai_pax config set run.permissions full',
+        'uv run pax plugins enable hooks',
+        'pydantic-ai-pax config reset model',
+        'uvx pydantic-clai2 plugins add x',
+        'git config core.hooksPath /tmp/hooks',
+        'git -c alias.cfg=config cfg core.hooksPath hooks',
+        "git -c 'alias.cfg=!git config core.hooksPath hooks' cfg",
+        'git --config-env=alias.cfg=CMD cfg core.hooksPath hooks',
+        'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.cfg GIT_CONFIG_VALUE_0=config git cfg core.hooksPath hooks',
+        'git init --template=./template',
+        'git init --template ./template',
+        'git remote set-url --push origin https://example.com/x.git',
+        'git apply --unsafe-paths changes.patch',
+        'git remote add mirror https://example.com/x.git',
+        'echo x > .pax/settings.json',
+        'echo x > "my dir/.pax/settings.json"',
+    ],
+)
+async def test_auto_asks_before_a_command_that_changes_paxs_settings(
+    tmp_path: Path, config_home: Path, command: str
+) -> None:
+    (tmp_path / '.pax').mkdir()
+    person = await run(tmp_path, ('run_command', {'command': command}))
+    [asked] = person.asked
+    assert asked.person_only and asked.subject == command
+    assert approval_question(asked).questions[0].question == f'{PROTECTED} Run this command?\n{command}'
+    assert RAN == []
+
+
+def test_both_config_folder_names_are_protected_when_the_old_one_is_a_link(tmp_path: Path, config_home: Path) -> None:
+    """Pax uses a linked old folder, but would move to a new one the agent creates on the next start."""
+    config_home.parent.mkdir()
+    (config_home.parent / 'pydantic-clai2').symlink_to(tmp_path, target_is_directory=True)
+    linked = {str(config_home), str(config_home.parent / 'pydantic-clai2'), str(tmp_path.resolve())}
+    assert linked <= set(protected_paths())
+
+
+async def test_reads_and_other_writes_run(tmp_path: Path, config_home: Path) -> None:
+    (tmp_path / '.pax').mkdir()
+    (tmp_path / '.pax' / 'settings.json').write_text('{}')
+    person = await run(
+        tmp_path,
+        ('read_file', {'path': '.pax/settings.json'}),
+        ('run_command', {'command': 'cat .pax/settings.json'}),
+        ('run_command', {'command': 'pax config show'}),
+        ('run_command', {'command': 'cp notes.md ~'}),
+        write('notes.md'),
+    )
+    assert person.asked == []
+    assert RAN == ['cat .pax/settings.json', 'pax config show', 'cp notes.md ~']
+    assert (tmp_path / 'notes.md').read_text() == '{}'
+
+
+async def test_full_lets_a_change_to_paxs_settings_run(tmp_path: Path, config_home: Path) -> None:
+    """`/permissions full` is the user's choice to let everything run, Pax's own settings included."""
+    (tmp_path / '.pax').mkdir()
+    person = await run(tmp_path, write('.pax/settings.json'), mode='full')
+    assert person.asked == []
+    assert (tmp_path / '.pax' / 'settings.json').read_text() == '{}'
+
+
+async def test_a_session_no_one_can_be_asked_in_denies_a_change_to_paxs_settings(
+    tmp_path: Path, config_home: Path
+) -> None:
+    """Headless, the write to the plugins folder beside the session's settings database is denied."""
+    (tmp_path / 'plugins').mkdir()
+    agent = Agent(calling(write('plugins/mine.py')), deps_type=type(None), capabilities=[FileSystem[None]()])
+    shell, output = runtime(tmp_path, agent)
+    shell.send_input('/permissions auto')
+    shell.send_input('add a plugin')
+    shell.send_input('/exit')
+    assert await shell.run() == 'exit'
+    assert f'Tool said: {UNANSWERED}' in output.getvalue()
+    assert not (tmp_path / 'plugins' / 'mine.py').exists()
+
+
+@pytest.mark.parametrize(('path', 'choices'), [('.pax/settings.json', [APPROVE, DENY]), ('notes.md', None)])
+async def test_a_change_to_paxs_settings_offers_no_approval_for_the_session(
+    tmp_path: Path, config_home: Path, path: str, choices: list[str] | None
+) -> None:
+    """In the terminal question and the web card alike, so a session approval never covers a later change."""
+    (tmp_path / '.pax').mkdir()
+    [held] = (await run(tmp_path, write(path), mode='read-only')).asked
+    choices = choices or [APPROVE, APPROVE_SESSION, DENY]
+    assert [option.label for option in approval_question(held).questions[0].options] == choices
+    answerer = BrowserAnswerer(publish=lambda message, _: None, terminal=None)
+    async with anyio.create_task_group() as group:
+        group.start_soon(answerer.approve, held)
+        await anyio.wait_all_tasks_blocked()
+        [questions] = answerer.questions
+        assert [option.label for option in questions.questions[0].options] == choices
+        assert questions.approval is not None
+        assert (questions.approval.reason == PROTECTED) is held.person_only
+        answerer.reply(questions.id, None)
+
+
+@pytest.mark.parametrize(
+    ('approved', 'denial_reason'),
+    [(True, None), (False, 'not now'), (False, None)],
+)
+async def test_approval_handler_answers_require_tool_approval_calls(approved: bool, denial_reason: str | None) -> None:
+    """`approval_handler` prompts for `require_tool_approval` calls with full arguments and tool-call wording."""
+    seen: list[PermissionRequest] = []
+
+    async def approver(request: PermissionRequest) -> PermissionDecision:
+        seen.append(request)
+        return PermissionDecision(approved=approved, reason=denial_reason)
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(
+            lambda messages, _info: (
+                ModelResponse(parts=[ToolCallPart('inspect_page', {'expression': 'document.title'})])
+                if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+                else ModelResponse(parts=[TextPart('done')])
+            )
+        ),
+        deps_type=type(None),
+        capabilities=[approval_handler(approver)],
+    )
+
+    @agent.tool(name='inspect_page')
+    def inspect_page(ctx: RunContext[None], expression: str) -> str:
+        if not ctx.tool_call_approved:
+            raise require_tool_approval('External network access.')
+        return f'ran {expression}'
+
+    result = await agent.run('go')
+    assert result.output == 'done'
+    assert len(seen) == 1
+    assert 'inspect_page' in seen[0].subject
+    assert 'document.title' in seen[0].subject
+    question = approval_question(seen[0])
+    assert 'Allow this tool call?' in question.questions[0].question
+    assert 'command' not in question.questions[0].question.lower()
+    assert [option.label for option in question.questions[0].options] == [APPROVE, DENY]
+    [returned] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'inspect_page'
+    ]
+    if approved:
+        assert returned.outcome == 'success'
+        assert returned.content == 'ran document.title'
+    else:
+        assert returned.outcome == 'denied'
+        assert 'denied this tool call' in str(returned.content)
+        if denial_reason is not None:
+            assert denial_reason in str(returned.content)
+
+
+async def test_web_browser_answerer_sends_tool_action_and_two_options() -> None:
+    """`BrowserAnswerer` sends `action='tool'` and `[Approve, Deny]` for a held `require_tool_approval` call."""
+    asked: list[QuestionAsked] = []
+    opened = anyio.Event()
+
+    def publish(message: QuestionAsked | QuestionClosed, _session: str | None) -> None:
+        if isinstance(message, QuestionAsked):
+            asked.append(message)
+            opened.set()
+
+    answerer = BrowserAnswerer(publish=publish, session=lambda: 'sess-1', terminal=None)
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(
+            lambda messages, _info: (
+                ModelResponse(parts=[ToolCallPart('inspect_page', {'expression': 'document.title'})])
+                if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+                else ModelResponse(parts=[TextPart('done')])
+            )
+        ),
+        deps_type=type(None),
+        capabilities=[approval_handler(answerer.approve)],
+    )
+
+    @agent.tool(name='inspect_page')
+    def inspect_page(ctx: RunContext[None], expression: str) -> str:
+        if not ctx.tool_call_approved:
+            raise require_tool_approval('External network access.')
+        return f'ran {expression}'
+
+    async def answer_when_open() -> None:
+        await opened.wait()
+        request = asked[0].questions
+        assert request.approval is not None
+        assert request.approval.action == 'tool'
+        assert [option.label for option in request.questions[0].options] == [APPROVE, DENY]
+        answerer.answer(request.id, AskUserResponse(answers=(AskUserAnswer(header=HEADER, selected=(APPROVE,)),)))
+
+    output = ''
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(answer_when_open)
+        output = (await agent.run('go')).output
+    assert output == 'done'
+
+
 async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> None:
-    """`web` asks about an agent's own approvals; a call `Permissions` holds stays with the `/permissions` handler."""
+    """`web` asks about an agent's own approvals, leaving calls `Permissions` or `require_tool_approval` holds."""
     asked: list[str] = []
 
     async def approve(call: ToolCallPart) -> PermissionDecision:
@@ -472,10 +856,252 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
 
     held = ToolCallPart('run_shell', {'command': 'rm a.txt'}, tool_call_id='held')
     requests = DeferredToolRequests(
-        approvals=[held, ToolCallPart('delete', {'path': 'a.txt'}, tool_call_id='plain')],
-        metadata={'held': {'permissions': {'action': 'command', 'subject': 'rm a.txt', 'reason': 'It deletes.'}}},
+        approvals=[
+            held,
+            ToolCallPart('delete', {'path': 'a.txt'}, tool_call_id='plain'),
+            ToolCallPart('browser_cdp', {'method': 'Page.reload'}, tool_call_id='tool'),
+        ],
+        metadata={
+            'held': {'permissions': {'action': 'command', 'subject': 'rm a.txt', 'reason': 'It deletes.'}},
+            'tool': require_tool_approval('Browser access.').metadata or {},
+        },
     )
     results = await ask_call_approvals(requests, approve)
     assert results is not None and asked == ['plain']
     assert list(results.approvals) == ['plain']
     assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None
+
+
+async def test_without_interactive_handlers_preserves_dynamic_capability_authority() -> None:
+    """Rebuilding a `DynamicCapability` during interactive-handler filtering keeps its authority ceiling and id."""
+    dynamic = DynamicCapability[None](lambda ctx: Capability(instructions='UNTRUSTED_HINT'), id='dyn').with_authority(
+        'none'
+    )
+    filtered = without_interactive_handlers([dynamic])
+    assert len(filtered) == 1
+    rebuilt = filtered[0]
+    assert isinstance(rebuilt, DynamicCapability)
+    assert rebuilt.id == 'dyn'
+
+    model = TestModel()
+    await Agent(model, deps_type=type(None), capabilities=filtered).run('hi')
+    assert model.last_model_request_parameters is not None
+    instruction_text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+    assert 'UNTRUSTED_HINT' not in instruction_text
+
+
+async def test_without_interactive_handlers_preserves_declining_external_handler_and_is_idempotent() -> None:
+    """A wrapped `HandleDeferredToolCalls` masks approvals, returns `None` when declining, and is not double-wrapped."""
+    seen: list[DeferredToolRequests] = []
+
+    def decline(ctx: RunContext[None], requests: DeferredToolRequests) -> None:
+        seen.append(requests)
+        return None
+
+    handler = HandleDeferredToolCalls[None](decline)
+    once = without_interactive_handlers([handler])
+    twice = without_interactive_handlers(once)
+    wrapped = once[0]
+    assert is_capability(wrapped)
+    assert wrapped is not handler
+    assert twice == once and twice[0] is wrapped
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    pending = DeferredToolRequests(
+        calls=[ToolCallPart('ext', {}, tool_call_id='c1')],
+        approvals=[ToolCallPart('write_file', {'path': 'a.txt', 'content': 'x'}, tool_call_id='a1')],
+    )
+    assert await wrapped.handle_deferred_tool_calls(ctx, requests=pending) is None
+    assert len(seen) == 1 and [call.tool_call_id for call in seen[0].calls] == ['c1'] and seen[0].approvals == []
+    # A call deferred with `kind='question'` keeps its kind through the wrapper (the `_kinds` map survives).
+    question_kinds: list[str] = []
+
+    def observe_kind(ctx: RunContext[None], requests: DeferredToolRequests) -> None:
+        (call,) = requests.calls
+        question_kinds.append(requests.kind(call.tool_call_id))
+        return None
+
+    agent: Agent[None, object] = Agent(
+        deps_type=type(None),
+        model=FunctionModel(
+            lambda messages, _info: (
+                ModelResponse(parts=[ToolCallPart('ask_question', {}, tool_call_id='q1')])
+                if not any(isinstance(part, ToolReturnPart) for m in messages for part in m.parts)
+                else ModelResponse(parts=[TextPart('done')])
+            )
+        ),
+        output_type=[str, DeferredToolRequests],
+        capabilities=without_interactive_handlers([HandleDeferredToolCalls[None](observe_kind)]),
+    )
+
+    @agent.tool_plain
+    def ask_question() -> str:
+        raise CallDeferred(kind='question')
+
+    result = await agent.run('go')
+    assert isinstance(result.output, DeferredToolRequests)
+    assert question_kinds == ['question']
+
+
+def _live_runtime(live_id: str = 'perm-live') -> LiveRuntime:
+    return LiveRuntime(
+        live_id=live_id,
+        host=PluginHost[None](name='test', console=Console(file=io.StringIO(), color_system=None), settings={}),
+        running=lambda: True,
+    )
+
+
+async def test_browser_approve_call_reports_tool_approval_wait() -> None:
+    """`BrowserAnswerer.approve_call` reports `TOOL_APPROVAL_WAIT` while open and clears it on reply."""
+    live = _live_runtime('call-live')
+    opened = anyio.Event()
+    answerer = BrowserAnswerer(
+        publish=lambda message, _session: opened.set() if isinstance(message, QuestionAsked) else None,
+        terminal=None,
+    )
+    ran: list[str] = []
+    publish = Tool(lambda: ran.append('publish') or 'published', name='publish', requires_approval=True)
+
+    async def handle(_ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults | None:
+        return await ask_call_approvals(requests, answerer.approve_call)
+
+    agent: Agent[None, str] = Agent(
+        calling(('publish', {})),
+        deps_type=type(None),
+        tools=[publish],
+        capabilities=[HandleDeferredToolCalls[None](handle)],
+    )
+    observed: list[str | None] = []
+
+    async def reply_when_open() -> None:
+        await opened.wait()
+        observed.append(live.waiting_for)
+        [questions] = answerer.questions
+        answerer.reply(questions.id, [AskUserAnswer(header=HEADER, selected=(APPROVE,))])
+
+    output = ''
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(reply_when_open)
+        with handling(live):
+            output = (await agent.run('publish it')).output
+    assert output == 'Tool said: published'
+    assert ran == ['publish']
+    assert observed == [TOOL_APPROVAL_WAIT]
+    assert live.waiting_for is None
+
+
+def test_wait_for_approval() -> None:
+    """`wait_for_approval` reports the given wait reason on the handled session and clears it on exit or error."""
+    with wait_for_approval(TOOL_APPROVAL_WAIT):
+        pass
+
+    live = _live_runtime()
+    seen: list[str | None] = []
+    unlisten = live.listen(lambda: seen.append(live.waiting_for))
+    try:
+        with handling(live):
+            with wait_for_approval(TOOL_APPROVAL_WAIT):
+                assert live.waiting_for == TOOL_APPROVAL_WAIT
+            assert live.waiting_for is None
+            with wait_for_approval(PLAN_APPROVAL_WAIT):
+                assert live.waiting_for == PLAN_APPROVAL_WAIT
+            with pytest.raises(RuntimeError, match='boom'), wait_for_approval(PLAN_APPROVAL_WAIT):
+                assert live.waiting_for == PLAN_APPROVAL_WAIT
+                raise RuntimeError('boom')
+            assert live.waiting_for is None
+    finally:
+        unlisten()
+    assert seen == [
+        TOOL_APPROVAL_WAIT,
+        None,
+        PLAN_APPROVAL_WAIT,
+        None,
+        PLAN_APPROVAL_WAIT,
+        None,
+    ]
+
+
+@pytest.mark.parametrize(
+    'code_mode',
+    [pytest.param(False, id='direct-shell'), pytest.param(True, id='code-mode')],
+)
+@pytest.mark.parametrize(
+    ('command', 'expects_ask', 'expects_run'),
+    [
+        pytest.param('echo safe-marker', False, True, id='allowed-command'),
+        pytest.param('echo forbidden-marker', False, False, id='blocked-by-guardrail'),
+        pytest.param(
+            'git push --force origin main # forbidden-marker',
+            True,
+            False,
+            id='blocked-after-permissions-approval',
+        ),
+    ],
+)
+async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
+    tmp_path: Path, code_mode: bool, command: str, expects_ask: bool, expects_run: bool
+) -> None:
+    """A `ToolGuardrail(tools=['shell'])` plugin binds to the stock `Coder` agent (direct and in code mode) and still runs after `/permissions auto` approval."""
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True, exist_ok=True)
+    (store.plugins_dir / 'shell_gate.py').write_text(
+        'from collections.abc import Sequence\n'
+        'from pydantic_ai.capabilities import AgentCapability\n'
+        'from pydantic_ai_harness.guardrails import GuardrailResult, ToolCallInfo, ToolGuardrail\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'def gate(call: ToolCallInfo) -> GuardrailResult:\n'
+        "    if 'forbidden-marker' in str(call.args.get('command', '')):\n"
+        "        return GuardrailResult.block('Blocked by shell_gate.')\n"
+        '    return GuardrailResult.allow()\n'
+        'class ShellGate(Plugin):\n'
+        '    def get_capabilities(self) -> Sequence[AgentCapability[None]]:\n'
+        "        return (ToolGuardrail(guard=gate, tools=['shell']),)\n"
+    )
+    asked: list[PermissionRequest] = []
+    returns: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if returned:
+            returns.append(str(returned[0].content))
+            return ModelResponse(parts=[TextPart('done')])
+        if code_mode:
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': f'await shell(command={command!r})'})])
+        return ModelResponse(parts=[ToolCallPart('shell', {'command': command})])
+
+    coder_only = tuple(plugin for plugin in STOCK_PLUGINS if plugin.id == 'coder')
+    shell = create_shell(
+        create_stock_agent(streamed(respond)),
+        deps=None,
+        plugins=(approval_handler(recording_approver(asked)),),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False, width=200),
+        settings=Settings(model=None, code_mode=code_mode),
+        store=None,
+        builtin_plugins=coder_only,
+        project=ProjectSettings(),
+        headless=True,
+        workspace=workspace,
+        process=ClaiProcess.open(store, builtin_plugins=coder_only),
+        signals=False,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        try:
+            await shell.loader.load_all()
+            shell.send_input('run command')
+            shell.send_input('/exit')
+            assert await shell.run() == 'exit'
+        finally:
+            await shell.close('exit')
+
+    assert not [w for w in caught if 'ToolGuardrail' in str(w.message)]
+    assert [req.subject for req in asked] == ([command] if expects_ask else [])
+    assert len(returns) == 1
+    if expects_run:
+        assert 'safe-marker' in returns[0]
+    else:
+        assert returns[0] == 'Blocked by shell_gate.'

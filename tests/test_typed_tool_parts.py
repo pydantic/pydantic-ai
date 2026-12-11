@@ -1256,7 +1256,7 @@ async def test_skipped_output_tool_call_is_marked():
         ('tool-call', 'submit_report', 'output', ''),
         ('tool-call', 'submit_report', 'output', ''),
         ('tool-return', 'submit_report', 'output', 'success'),
-        ('tool-return', 'submit_report', 'output', 'success'),
+        ('tool-return', 'submit_report', 'output', 'skipped'),
     ]
 
 

@@ -1,0 +1,638 @@
+version: 1
+interactions:
+- kind: message
+  direction: sent
+  at: 0.0
+  data:
+    setup:
+      model: models/gemini-4-live
+      generationConfig:
+        responseModalities:
+        - AUDIO
+        thinkingConfig:
+          thinking_level: MINIMAL
+      systemInstruction:
+        parts:
+        - text: Answer in one short sentence.
+        role: user
+      inputAudioTranscription: {}
+      outputAudioTranscription: {}
+- kind: message
+  direction: received
+  at: 0.155
+  data:
+    setupComplete: {}
+- kind: message
+  direction: received
+  at: 0.156
+  data:
+    sessionResumptionUpdate:
+      newHandle: e79e30dd-c3c8-4e60-a504-7304a94876a3
+      resumable: true
+- kind: message
+  direction: sent
+  at: 0.159
+  data:
+    realtime_input:
+      video:
+        data: _9j_4AAQSkZJRgABAQAAAQABAAD_2wBDAAMCAgICAgMC
+        mime_type: image/jpeg
+- kind: message
+  direction: sent
+  at: 0.16
+  data:
+    realtime_input:
+      audio:
+        data: GgAZABgAGQAbABoAGwAaABwAGgAcABsAGwAdABsAHgAb
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.16
+  data:
+    realtime_input:
+      audio:
+        data: GAAZABQAGQAZABgAGgAYABgAGAAZABgAGAAZABIAGQAU
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.16
+  data:
+    realtime_input:
+      audio:
+        data: IgAkAB8AIwAjACEAJAAiACAAIgAiACIAIgAhAB0AIQAd
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.16
+  data:
+    realtime_input:
+      audio:
+        data: HAAcABkAHAAcABsAHQAbABoAGwAbABsAGwAaABYAGgAW
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.161
+  data:
+    realtime_input:
+      audio:
+        data: FQAVABAAFQAXABUAGQAWABUAGAAXABcAGQAYABEAGQAT
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.161
+  data:
+    realtime_input:
+      audio:
+        data: Lv81_zr_Rv9P_1z_av90_4H_kP-d_67_uv_L_9L_5__u
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.161
+  data:
+    realtime_input:
+      audio:
+        data: Xfn09Evw8Ot86PzlwOPe4TTgLd_S3vHe-d5W387fp-CP
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.161
+  data:
+    realtime_input:
+      audio:
+        data: LgoEDIwM-QwZDvoNhg3cC90JxAbLA_0AT__f_Xr85_z2
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.161
+  data:
+    realtime_input:
+      audio:
+        data: WwDgALoA4_8D_9b9Rv81AOX_xADiAIYBFP-E_w3_M__b
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.162
+  data:
+    realtime_input:
+      audio:
+        data: 3wGI_2r-4wBS_pkADv68_9AC0f9wAbX_JwHv_w7_dwAZ
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.162
+  data:
+    realtime_input:
+      audio:
+        data: fxV0F7YY2xn2GYAZMRgXF5gVnBR3ExISERDjDKMIIwNU
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.162
+  data:
+    realtime_input:
+      audio:
+        data: th5HGjkVVxFhDVkKOQcWBS0DJgHT_pT8fvoA-Tf3DPYO
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.162
+  data:
+    realtime_input:
+      audio:
+        data: GgAVAAcA_f_s_9z_z__A_7f_pv-h_5__of-d_5v_lf-L
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.162
+  data:
+    realtime_input:
+      audio:
+        data: DAALABYALQANAAcAHgAxADgALgBjAJwA2ADaALwA0wD4
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.163
+  data:
+    realtime_input:
+      audio:
+        data: _giX9BEQTPRd_Z4GROz4AvkAf_TsBi_4AgT59YIE4f5j
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.163
+  data:
+    realtime_input:
+      audio:
+        data: Bvtx-oP5rPih9272TfVH9InzoPLL8ezwQfCD76Lu6-0u
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.163
+  data:
+    realtime_input:
+      audio:
+        data: sBIOEgISvBJjE_MSTBK_Eb0RXRLdEh0TLhORE6oT0RO2
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.163
+  data:
+    realtime_input:
+      audio:
+        data: zgCEAI3_n_91_pD8Q_uw-ZP5ivhn-P_1fPV_9Hf0jPUM
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.163
+  data:
+    realtime_input:
+      audio:
+        data: 7f2x_Xj9W_1E_Tr9M_0l_SP9J_01_Vb9ev2T_aL9nf2W
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.164
+  data:
+    realtime_input:
+      audio:
+        data: 6vic-c35Dfr5-V76V_o5-537M_xS_JL8_fwj_aH9T_2e
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.164
+  data:
+    realtime_input:
+      audio:
+        data: dAB3DBoC7PiF9tYBQAgrAXb2WPk2AtYKTPlD92b_fQMY
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.164
+  data:
+    realtime_input:
+      audio:
+        data: J_5R_qj-b__I_ykA3f8t_2P_Qf-z_9P_av-w_zYA8ACM
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.164
+  data:
+    realtime_input:
+      audio:
+        data: HAAYABYAGAAXABUAFAAVABMAEwAVABIAEwASAAsAEwAN
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.164
+  data:
+    realtime_input:
+      audio:
+        data: EQASAA0AEwAQABEAEgASABIAEQASABIAEgATAA0AEgAN
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.165
+  data:
+    realtime_input:
+      audio:
+        data: HAAdABkAHQAcABsAHQAbABsAHAAcABwAGwAbABcAHAAY
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.165
+  data:
+    realtime_input:
+      audio:
+        data: FwAXABQAFwAXABYAFwAWABUAFgAXABYAFgAWABIAFwAS
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.172
+  data:
+    realtime_input:
+      audio:
+        data: GgAaABYAGwAZABoAGwAaABkAGgAbABoAGwAaABYAGwAW
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.173
+  data:
+    realtime_input:
+      audio:
+        data: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.173
+  data:
+    realtime_input:
+      audio:
+        data: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.173
+  data:
+    realtime_input:
+      audio:
+        data: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.174
+  data:
+    realtime_input:
+      audio:
+        data: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.174
+  data:
+    realtime_input:
+      audio:
+        data: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.174
+  data:
+    realtime_input:
+      audio:
+        data: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.175
+  data:
+    realtime_input:
+      audio:
+        data: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.175
+  data:
+    realtime_input:
+      audio:
+        data: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.175
+  data:
+    realtime_input:
+      audio:
+        data: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: sent
+  at: 0.176
+  data:
+    realtime_input:
+      audio:
+        data: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        mime_type: audio/pcm;rate=16000
+- kind: message
+  direction: received
+  at: 0.646
+  data:
+    voiceActivity:
+      type: ACTIVITY_START
+      audioOffset: 0.640s
+- kind: message
+  direction: received
+  at: 1.125
+  data:
+    serverContent:
+      inputTranscription:
+        text: What fruit is in the image?
+- kind: message
+  direction: received
+  at: 1.126
+  data:
+    voiceActivity:
+      type: ACTIVITY_END
+      audioOffset: 3.080s
+- kind: message
+  direction: received
+  at: 1.533
+  data: {}
+- kind: message
+  direction: received
+  at: 1.533
+  data: {}
+- kind: message
+  direction: received
+  at: 1.533
+  data: {}
+- kind: message
+  direction: received
+  at: 1.533
+  data: {}
+- kind: message
+  direction: received
+  at: 1.533
+  data: {}
+- kind: message
+  direction: received
+  at: 1.533
+  data: {}
+- kind: message
+  direction: received
+  at: 1.534
+  data: {}
+- kind: message
+  direction: received
+  at: 1.534
+  data:
+    serverContent: {}
+- kind: message
+  direction: received
+  at: 1.534
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: AAA=
+        role: model
+      outputTranscription:
+        text: 'The image shows '
+- kind: message
+  direction: received
+  at: 1.543
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: o/+j/6D/mf+p/5z/sP+v/63/s/+y/6P/sf+i/7v/r/+5
+        role: model
+- kind: message
+  direction: received
+  at: 1.561
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: JQEmDCwRyBCbEjgV1g7YD0UVGBrWHFYfYiOJHYwZIxtj
+        role: model
+- kind: message
+  direction: received
+  at: 1.567
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: LwIxBMkEkAWpBPIDAwJBAbYAMQEkAtgCBwTFA/8CvAEY
+        role: model
+- kind: message
+  direction: received
+  at: 1.573
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: TAkvCUsJ4wnVCdIJUArlCjMLHQySDJQMiAx0DMILTwuc
+        role: model
+- kind: message
+  direction: received
+  at: 1.576
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: uQhhCUsFtgF/+ufs6vYKC9oP0wNqBfIALvFm6hz8uAjk
+        role: model
+- kind: message
+  direction: received
+  at: 1.577
+  data: {}
+- kind: message
+  direction: received
+  at: 1.58
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: BAmJC8QPRBJkFqsY6xoZG+AZehd/FSETbhPvESIS7Q/p
+        role: model
+- kind: message
+  direction: received
+  at: 1.611
+  data: {}
+- kind: message
+  direction: received
+  at: 1.612
+  data: {}
+- kind: message
+  direction: received
+  at: 1.618
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: y/Ph+OgGzQjWEhwUvBfvF9gWuhgeFM8ULREpEfwNKg7U
+        role: model
+      outputTranscription:
+        text: a sliced
+- kind: message
+  direction: received
+  at: 1.621
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: Gg6dDHHxr/WHFvT9OPFqCc0F7/Tr/60OzPHG/7EJ/f9+
+        role: model
+- kind: message
+  direction: received
+  at: 1.763
+  data: {}
+- kind: message
+  direction: received
+  at: 1.766
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: iAaBBagDHgM6Ac396fqp+ez44vev+OH5tfuD/dD+wQBt
+        role: model
+- kind: message
+  direction: received
+  at: 1.884
+  data: {}
+- kind: message
+  direction: received
+  at: 1.89
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: 3/3S+Vr+Kv6y/N0BWgeWAJkBEAepAlD97Psn+gT99v+b
+        role: model
+- kind: message
+  direction: received
+  at: 2.132
+  data: {}
+- kind: message
+  direction: received
+  at: 2.144
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: ee226IrtuOrU9cD4b/1M9LrwIu9d7l/smu8Y+Nf5Pv3p
+        role: model
+- kind: message
+  direction: received
+  at: 2.243
+  data: {}
+- kind: message
+  direction: received
+  at: 2.249
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: pPt0+4r5j/h9+db7aP3U+hX4BvZK95j74/9TAkv/1v3l
+        role: model
+- kind: message
+  direction: received
+  at: 2.487
+  data: {}
+- kind: message
+  direction: received
+  at: 2.49
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: If5I/lH+S/5a/kr+ZP6Q/uj+bv8PAMEATgHVARUCLwIl
+        role: model
+      outputTranscription:
+        text: ' kiwi fruit.'
+- kind: message
+  direction: received
+  at: 2.683
+  data: {}
+- kind: message
+  direction: received
+  at: 2.689
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: rf+Z/47/jP+V/6P/uv/U/+3/+P/x/+b/2v/X/87/2f/h
+        role: model
+- kind: message
+  direction: received
+  at: 2.924
+  data: {}
+- kind: message
+  direction: received
+  at: 2.925
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: ///+//3//P/8//v/+//7//z//P/9//7//v/+//7//v/+
+        role: model
+- kind: message
+  direction: received
+  at: 3.963
+  data:
+    serverContent:
+      generationComplete: true
+- kind: message
+  direction: received
+  at: 3.964
+  data:
+    serverContent:
+      turnComplete: true
+    usageMetadata:
+      promptTokenCount: 439
+      responseTokenCount: 66
+      totalTokenCount: 505
+      promptTokensDetails:
+      - modality: TEXT
+        tokenCount: 68
+      - modality: AUDIO
+        tokenCount: 52
+      - modality: IMAGE
+        tokenCount: 272
+      responseTokensDetails:
+      - modality: AUDIO
+        tokenCount: 66
+      thoughtsTokenCount: 32

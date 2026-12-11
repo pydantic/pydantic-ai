@@ -36,6 +36,7 @@ from pydantic import BaseModel, ValidationError
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
+from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import AbstractModel
@@ -1845,6 +1846,31 @@ class TestBrowserUse:
     def test_toolset_id_is_the_capability_id_or_browser_use(self, browser: BrowserUse[None], toolset_id: str) -> None:
         """A durable engine refuses a leaf toolset without an `id`, since it names the toolset's durable units after it."""
         assert browser.get_toolset().id == toolset_id
+
+    @pytest.mark.parametrize(
+        ('lifecycle', 'llm', 'refused'),
+        [
+            ('enter-outside-durable', None, True),
+            ('enter-outside-durable', TestModel(), False),
+            ('enter-always', None, False),
+        ],
+    )
+    def test_durable_engine_refused_when_its_tool_unit_lacks_the_runs_model(
+        self, lifecycle: Literal['enter-outside-durable', 'enter-always'], llm: TestModel | None, refused: bool
+    ) -> None:
+        """Without `llm`, a tool unit that may run in another process has no run's model for the browser agent."""
+        spec = DurabilityEngineSpec(
+            engine_name='Engine',
+            durable_unit_noun='activity',
+            durable_container_noun='container',
+            toolset_lifecycles={'function': lifecycle, 'mcp': lifecycle, 'dynamic': 'enter-never'},
+        )
+        reason = BrowserUse[None](llm=llm).durable_unsupported_reason(spec)
+        assert reason == (
+            "without `llm`, `browse_web` needs the run's model, which the tool's activity doesn't carry"
+            if refused
+            else None
+        )
 
 
 class TestAgentSpec:

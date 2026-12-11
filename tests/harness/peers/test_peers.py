@@ -388,6 +388,7 @@ class TestPeers:
     "kind": "response",
     "provider_name": null,
     "provider_url": null,
+    "pricing_provider": null,
     "canonical_system": null,
     "provider_details": null,
     "provider_response_id": null,
@@ -706,6 +707,7 @@ class TestPeers:
         "timestamp": "<datetime>",
         "outcome": "success",
         "retry": null,
+        "answered_by": null,
         "part_kind": "tool-return"
       }
     ],
@@ -1033,36 +1035,6 @@ class TestPeers:
         assert not inbox.running
         assert await inbox.pending() == []
         assert await LocalPeerInbox(path=path).pending() == []
-
-    @pytest.mark.parametrize('engine', ['temporal', 'dbos', 'prefect'])
-    def test_live_peers_reject_durable_execution_before_a_tool_call(
-        self, engine: Literal['temporal', 'dbos', 'prefect']
-    ) -> None:
-        durability: AbstractCapability[object]
-        if engine == 'temporal':
-            pytest.importorskip('temporalio')
-            from pydantic_ai.durable_exec.temporal import TemporalDurability
-
-            durability = TemporalDurability()
-        elif engine == 'dbos':
-            pytest.importorskip('dbos')
-            from pydantic_ai.durable_exec.dbos import DBOSDurability
-
-            durability = DBOSDurability()
-        else:
-            pytest.importorskip('prefect')
-            from pydantic_ai.durable_exec.prefect import PrefectDurability
-
-            durability = PrefectDurability()
-        network = ScriptedNetwork([])
-        with pytest.raises(
-            UserError,
-            match=r'`Peers` does not support durable execution with \w+: inbox reads and peer sends are not recorded',
-        ):
-            Agent(
-                text_model(), name='peers', deps_type=object, capabilities=[Peers[object](network=network), durability]
-            )
-        assert network.sent == []
 
     @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
     def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper) -> None:

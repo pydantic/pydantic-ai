@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from pr_review_checks import CHECKS, ChangedFile, ReviewCheck, changed_files, select
+from pr_review_checks import CHECKS, ChangedFile, ReviewCheck, changed_files, select, select_checks
 
 PROMPTS = Path(__file__).parents[1] / 'pr-review-checks' / 'prompts'
 
@@ -95,12 +95,17 @@ def test_ui_check_owns_the_clai2_live_session_socket() -> None:
     assert select([_file(path)]) == {'ui': [path]}
 
 
+def test_telemetry_check_owns_the_version_check() -> None:
+    """The version check sends what Pydantic AI reports about its install to Pydantic, by default."""
+    path = 'pydantic_ai_slim/pydantic_ai/_version_check.py'
+    assert select([_file(path)]) == {'telemetry': [path]}
+
+
 @pytest.mark.parametrize(
     ('path', 'check'),
     [
         ('pydantic_ai_slim/pydantic_ai/messages.py', 'ui'),
         ('pydantic_ai_slim/pydantic_ai/realtime/_utils.py', 'url-fetch'),
-        ('.github/scripts/agent_provider_health.py', 'telemetry'),
     ],
 )
 def test_joint_path_runs_its_check_and_the_general_check(path: str, check: str) -> None:
@@ -223,3 +228,11 @@ def test_instruction_file_renamed_into_another_checks_path_runs_the_general_chec
     """Moving an instruction file away drops its guidance, which another check's rubric does not cover."""
     path = 'pydantic_ai_slim/pydantic_ai/_ssrf.py'
     assert select([_file(path, previous='AGENTS.md')]) == {'general': [path], 'url-fetch': [path]}
+
+
+def test_area_labeler_reads_every_changed_file_and_only_when_something_changed() -> None:
+    """Docs and tests belong to an area too, so even a content-only change gets labeled."""
+    files = [_file('docs/agent.md'), _file('tests/test_x.py')]
+    assert select_checks(files)['area-labeler'] == ['docs/agent.md', 'tests/test_x.py']
+    assert select_checks([]) == {}
+    assert 'area-labeler' not in select(files)

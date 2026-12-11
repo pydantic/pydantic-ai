@@ -1,9 +1,14 @@
-"""`user_id`: the end user a run is for, set by the application and inherited by the runs it starts."""
+"""`user_id`: the end user a run is for, set by the application and inherited by the runs it starts.
+
+These use `TestModel` and `FunctionModel` rather than VCR because the behavior under test is how a run carries
+`user_id` to its tools, hooks and the runs they start, all in-process: no provider request carries it, so a recording
+would add a live call and nothing these tests check.
+"""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -12,13 +17,14 @@ import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent import WrapperAgent
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, ValidatedToolArgs
+from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import ToolDefinition
 
 from .continuation_utils import ScriptedContinuationModel, StreamSegment
 
@@ -320,6 +326,110 @@ async def test_post_run_hooks_start_nested_runs_as_the_runs_user_not_the_callers
     assert seen == ['bob']
 
 
+async def test_a_tool_step_its_consumer_stops_early_finishes_as_the_runs_user():
+    """A consumer that stops iterating a tool step leaves the rest of the step, hooks included, to finish as the run's user."""
+    seen: list[str | None] = []
+    recorder = _recording_agent(seen)
+
+    @dataclass
+    class StartsRunAfterTool(AbstractCapability[object]):
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[object],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: ValidatedToolArgs,
+            result: Any,
+        ) -> Any:
+            await recorder.run('after the tool')
+            return result
+
+    agent = Agent(TestModel(call_tools=['noop']), capabilities=[StartsRunAfterTool()])
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    async with agent.iter('hi', user_id='u-early') as run:
+        async for node in run:
+            if Agent.is_call_tools_node(node):
+                async with node.stream(run.ctx) as events:
+                    async for _ in events:
+                        break
+
+    assert seen == ['u-early']
+
+
+async def test_run_stream_exhaustive_tool_validation_starts_nested_runs_as_the_streamed_runs_user():
+    """With `end_strategy='exhaustive'`, the tool calls left after a streamed final result are processed as the consumer
+    completes the stream; an argument validator that starts a run does so as the streamed run's user."""
+    seen: list[str | None] = []
+    recorder = _recording_agent(seen)
+
+    async def stream_text_then_tool(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        yield 'done'
+        yield {0: DeltaToolCall(name='lookup', json_args='{}', tool_call_id='call-1')}
+
+    async def check(ctx: RunContext[object]) -> None:
+        await recorder.run('from the args validator')
+
+    bobs = Agent(FunctionModel(stream_function=stream_text_then_tool), end_strategy='exhaustive')
+
+    @bobs.tool(args_validator=check)
+    def lookup(ctx: RunContext[object]) -> str:
+        return 'looked up'
+
+    caller = Agent(TestModel(call_tools=['stream_for_bob']))
+
+    @caller.tool_plain
+    async def stream_for_bob() -> str:
+        async with bobs.run_stream('hi', user_id='bob') as result:
+            await result.get_output()
+        return 'ok'
+
+    await caller.run('go', user_id='alice')
+    assert seen == ['bob']
+
+
+async def test_a_tool_step_stream_closed_after_a_consumer_error_cleans_up_as_the_runs_user():
+    """When a consumer of a tool step's stream fails, the stream is closed without the drain; the wrappers' cleanup
+    still runs as the run's user."""
+    seen: list[str | None] = []
+    recorder = _recording_agent(seen)
+
+    @dataclass
+    class StartsRunOnCleanup(AbstractCapability[object]):
+        async def wrap_run_event_stream(
+            self, ctx: RunContext[object], *, stream: AsyncIterable[AgentStreamEvent]
+        ) -> AsyncIterable[AgentStreamEvent]:
+            try:
+                async for event in stream:
+                    yield event
+            finally:
+                await recorder.run('from the stream cleanup')
+
+    agent = Agent(TestModel(call_tools=['noop']), capabilities=[StartsRunOnCleanup()])
+
+    @agent.tool_plain
+    def noop() -> str:
+        # The consumer fails on the call event, before the tool runs.
+        return 'ok'  # pragma: no cover
+
+    with pytest.raises(RuntimeError, match='consumer failed'):
+        async with agent.iter('hi', user_id='u-error') as run:
+            # Both loops are left by the raise below, never by running out.
+            async for node in run:  # pragma: no branch
+                if Agent.is_call_tools_node(node):
+                    async with node.stream(run.ctx) as events:
+                        async for _ in events:  # pragma: no branch
+                            raise RuntimeError('consumer failed')
+
+    assert seen and set(seen) == {'u-error'}
+
+
 class _UserRecordingContinuationModel(ScriptedContinuationModel):
     """Starts a run as each streamed segment opens, recording the `user_id` it inherits."""
 
@@ -358,3 +468,45 @@ async def test_streamed_continuation_segments_open_as_the_runs_user():
     after: list[str | None] = []
     await _recording_agent(after).run('after the stream')
     assert after == [None]
+
+
+@pytest.mark.parametrize('callback', ['before_node_run', 'event_stream_handler', 'output_validator'])
+async def test_run_stream_callbacks_start_nested_runs_as_the_streamed_runs_user_not_the_callers(callback: str):
+    """`run_stream()` runs `before_node_run`, the event stream handler and output validators as the consumer drives it."""
+    seen: list[str | None] = []
+    recorder = _recording_agent(seen)
+
+    @dataclass
+    class StartsRunBeforeNode(AbstractCapability[object]):
+        async def before_node_run(self, ctx: RunContext[object], *, node: AgentNode[object]) -> AgentNode[object]:
+            await recorder.run('from before_node_run')
+            return node
+
+    async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            pass
+        await recorder.run('from the event stream handler')
+
+    bobs = Agent(
+        TestModel(custom_output_text='streamed'),
+        capabilities=[StartsRunBeforeNode()] if callback == 'before_node_run' else [],
+    )
+
+    @bobs.output_validator
+    async def validate(output: str) -> str:
+        if callback == 'output_validator':
+            await recorder.run('from the output validator')
+        return output
+
+    caller = Agent(TestModel(call_tools=['stream_for_bob']))
+
+    @caller.tool_plain
+    async def stream_for_bob() -> str:
+        async with bobs.run_stream(
+            'hi', user_id='bob', event_stream_handler=handler if callback == 'event_stream_handler' else None
+        ) as result:
+            await result.get_output()
+        return 'ok'
+
+    await caller.run('go', user_id='alice')
+    assert seen and set(seen) == {'bob'}

@@ -21,10 +21,11 @@ from pydantic import BaseModel, Field, SecretStr, ValidationError
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.models import Model, infer_model
+from pydantic_ai.models import Model
 from pydantic_ai.providers import Provider, infer_provider_class
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, prompt_api_key, resolve_key, save_key_connection
 from pydantic_ai_pax.config.credential_store import credentials_path, load_codex_credentials
+from pydantic_ai_pax.models import SignInCancelled, hosted
 from pydantic_ai_pax.models.profiles import account, parse_model
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs
@@ -79,7 +80,7 @@ KEYED_ELSEWHERE = ('openrouter', 'vllm', 'github-copilot', 'openai-codex')
 class KeyedProvider(Protocol):
     """A provider class that can be built from string options, such as an API key alone."""
 
-    def __call__(self, **options: str) -> Provider[object]:
+    def __call__(self, **options: str) -> hosted.InferenceProvider:
         """Build the provider."""
         ...
 
@@ -94,6 +95,8 @@ def keyed_provider(provider: str, *options: str) -> KeyedProvider | None:
 
     A known provider whose SDK is missing raises core's `ImportError`, which names the extra to install.
     """
+    if provider in hosted.ENDPOINTS:
+        return partial(hosted.provider, provider)
     try:
         provider_class = infer_provider_class(provider)
     except ValueError:
@@ -103,7 +106,11 @@ def keyed_provider(provider: str, *options: str) -> KeyedProvider | None:
 
 def supports(provider: str, *, profile: str | None) -> bool:
     """Whether `/login PROVIDER[@PROFILE]` is handled here; core providers need a profile."""
-    return provider in CONNECTIONS or (profile is not None and keyed_provider(provider) is not None)
+    return (
+        provider in CONNECTIONS
+        or provider in hosted.ENDPOINTS
+        or (profile is not None and keyed_provider(provider) is not None)
+    )
 
 
 async def login(*, provider: str, profile: str | None, console: Console, dialogs: Dialogs | None = None) -> str:
@@ -123,7 +130,7 @@ async def login(*, provider: str, profile: str | None, console: Console, dialogs
     else:
         saved = await _save_key(provider=provider, name=name)
     if not saved:
-        return 'Sign-in cancelled.'
+        return SignInCancelled('Sign-in cancelled.')
     path = credentials_path(account=name)
     storage = (
         f'saved in plaintext at {path}' if await to_thread.run_sync(path.exists) else 'saved in the OS credential store'
@@ -186,25 +193,27 @@ def model(name: str, *, base_url: str | None = None, api_key: str | None = None)
     """
     ref = parse_model(name)
     key = None if api_key is None else _saved_key(api_key)
-    if ref.profile is None:
-        return infer_model(name, provider_factory=partial(build_provider, key=key, base_url=base_url))
+    if ref.profile is None and (ref.provider not in hosted.ENDPOINTS or key is not None):
+        return hosted.model(name, provider_factory=partial(build_provider, key=key, base_url=base_url))
     if keyed_provider(ref.provider) is None:
         raise _no_profiles(ref.provider)
     if key is not None:
         provider = build_provider(ref.provider, key=key, base_url=base_url)
-        return infer_model(f'{ref.provider}:{ref.name}', provider_factory=lambda _: provider)
+        return hosted.model(f'{ref.provider}:{ref.name}', provider_factory=lambda _: provider)
     raw = load_codex_credentials(account=ref.account)
     if raw is None:
+        if ref.profile is None and ref.provider in hosted.ENDPOINTS:
+            return hosted.model(name, provider_factory=partial(build_provider, base_url=base_url))
         raise UserError(f'{ref.account} is not connected. Run /login {ref.account}.')
     try:
         connection = KeyConnection.model_validate_json(raw)
     except ValidationError:
         raise UserError(f'Stored {ref.account} credentials are invalid. Run /login {ref.account}.') from None
     provider = build_provider(ref.provider, key=resolve_key(token=connection.token), base_url=base_url)
-    return infer_model(f'{ref.provider}:{ref.name}', provider_factory=lambda _: provider)
+    return hosted.model(f'{ref.provider}:{ref.name}', provider_factory=lambda _: provider)
 
 
-def build_provider(provider: str, *, key: str | None = None, base_url: str | None = None) -> Provider[object]:
+def build_provider(provider: str, *, key: str | None = None, base_url: str | None = None) -> hosted.InferenceProvider:
     """The provider core would build for `provider:` models, with `key` and `base_url` instead of the environment's.
 
     A `gateway/` route goes through core's gateway provider, as `infer_provider` does. Other settings,
@@ -263,6 +272,8 @@ def key_variables(provider: str) -> tuple[str, ...]:
     """The environment variables core reads `provider`'s API key from, in the order it reads them."""
     if provider.startswith('gateway/'):
         return ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY')
+    if provider in hosted.ENDPOINTS:
+        return (hosted.key_variable(provider),)
     return KEY_VARIABLES.get(provider, (f'{provider.upper().replace("-", "_")}_API_KEY',))
 
 

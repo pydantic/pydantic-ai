@@ -13,6 +13,7 @@ from pydantic_ai import (
     AbstractToolset,
     CancellationToken,
     _instructions,
+    _run_user,
     _utils,
     messages as _messages,
     models,
@@ -622,6 +623,9 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
                 'Non-DBOS model cannot be set at agent run time inside a DBOS workflow, it must be set at agent creation time.'
             )
         self._reject_unsupported_runtime_toolsets(toolsets)
+        # The workflow journals its arguments and a recovered workflow runs outside this context, so the inherited
+        # `user_id` is resolved here and recorded rather than looked up when the workflow's body runs.
+        user_id = _run_user.resolve_user_id(user_id)
         return await self.dbos_wrapped_run_workflow(
             user_prompt,
             output_type=output_type,
@@ -688,6 +692,9 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
         self._reject_unsupported_runtime_toolsets(toolsets)
         # The agent's name is fixed when it's wrapped, so there's nothing to infer.
         del infer_name
+        # The workflow journals its arguments and a recovered workflow runs outside this context, so the inherited
+        # `user_id` is resolved here and recorded rather than looked up when the workflow's body runs.
+        user_id = _run_user.resolve_user_id(user_id)
         run_result = await self.dbos_wrapped_compact_history_workflow(
             message_history,
             focus=focus,
@@ -867,6 +874,9 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
                 'Non-DBOS model cannot be set at agent run time inside a DBOS workflow, it must be set at agent creation time.'
             )
         self._reject_unsupported_runtime_toolsets(toolsets)
+        # The workflow journals its arguments and a recovered workflow runs outside this context, so the inherited
+        # `user_id` is resolved here and recorded rather than looked up when the workflow's body runs.
+        user_id = _run_user.resolve_user_id(user_id)
         return self.dbos_wrapped_run_sync_workflow(
             user_prompt,
             output_type=output_type,

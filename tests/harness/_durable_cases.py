@@ -1,73 +1,42 @@
-"""What the D1 suites share: the model that makes a case's calls, how a case is built, and how a journal is read.
+"""What the built-in engines' `DurableEngineSuite` subclasses share: the cases and scenarios, and how requests count.
 
-`tests/harness/test_durable_tool_io.py` runs every case with `calls` in a DBOS workflow, and
-`tests/harness/test_durable_temporal_replay.py` in a Temporal one; each checks what the run journaled against the
-case's `durable_steps`.
+`tests/harness/test_durable_tool_io.py` runs the suite under DBOS, and `tests/harness/test_durable_temporal_replay.py`
+under Temporal. `BuiltInEngineSuite` feeds them every case D1 applies to and every scenario `SCENARIO_RUNS` scripts,
+and pins the units each case records to its `durable_steps`.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import os
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import ParamSpec, TypeVar
+from typing import ClassVar, Literal, ParamSpec, TypeVar
 from unittest.mock import patch
 
 import pytest
 
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, UserPromptPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.durable_exec.conformance import DurableEngineSuite
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai_harness.capability_creation import CapabilityStore
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
+from pydantic_ai_harness.dynamic_output import OutputModelStore
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.planning import SqlitePlanStore
+from pydantic_ai_harness.spend_limits import InMemorySpendStore
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLogEntry
 
-from ..append_only import ToolCall
-from ._contracts import CASES
+from ..append_only import ToolCall, skip_unless_installed
+from ..capability_cases import SCENARIO_RUNS, Contract, Engine, Scenario
+from ._contracts import CASES, PUBLIC, calls_marks
 from ._counting_clients import AWS_CLI_COUNT_VARIABLE, REQUESTS
-
-PROMPT = 'go'
-"""The prompt a case's run starts with, which tells its requests apart from a nested run's."""
+from .computer_use.display_fakes import ScreenBackend
 
 P = ParamSpec('P')
 T = TypeVar('T')
-
-UNPROMPTED_REQUEST = 'model.unprompted_request'
-"""What `REQUESTS` counts a request without `PROMPT` under: a nested run's, or one after compaction dropped it."""
-
-
-def one_call_per_response(made: tuple[ToolCall, ...], profile: ModelProfile | None = None) -> FunctionModel:
-    """A model that makes the calls in order, one per response, then answers; call `i` gets the ID `call_{i}`.
-
-    It doesn't stream, so a run makes one model request per call and one to answer. A request whose first message
-    isn't the run's `PROMPT` gets the answer, and is counted in `REQUESTS`: it is a capability's own run on the
-    run's model, such as `BrowserUse`'s browser agent, whose requests recovery must not make again. `profile` is the
-    model's profile, for a case whose capability reads it.
-    """
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del info
-        step = sum(isinstance(message, ModelResponse) for message in messages)
-        if not any(isinstance(part, UserPromptPart) and part.content == PROMPT for part in messages[0].parts):
-            REQUESTS[UNPROMPTED_REQUEST] += 1
-            return ModelResponse(parts=[TextPart('done')])
-        if step >= len(made):
-            return ModelResponse(parts=[TextPart('done')])
-        name, args = made[step]
-        return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=f'call_{step}')])
-
-    return FunctionModel(respond, profile=profile)
-
-
-def installed(name: str) -> bool:
-    """Whether the optional dependency the case of `name` needs, if any, is installed: the test skips it if not."""
-    requires = CASES[name].requires
-    return requires is None or importlib.util.find_spec(requires) is not None
 
 
 def build_case(name: str, directory: Path) -> list[AbstractCapability[None]]:
@@ -79,32 +48,49 @@ def build_case(name: str, directory: Path) -> list[AbstractCapability[None]]:
     return [built] if isinstance(built, AbstractCapability) else list(built)
 
 
-def journal_breaks(
-    recorded: Sequence[str], *, prefix: str, model_request: str, calls: int, expected: tuple[str, ...], engine: str
-) -> list[str]:
-    """How the durable units a run recorded differ from what its case's `durable_steps` lists for `engine`.
+@dataclass(frozen=True)
+class SuiteCase:
+    """A case's calls, as the suite runs them: skipped when its optional dependency isn't installed."""
 
-    `recorded` holds the units' names, each starting with `prefix`. The run's own model requests are left out of
-    the comparison, but there must be one per call and one to answer.
-    """
-    units = [unit.removeprefix(prefix) for unit in recorded]
-    requests = units.count(model_request)
-    journaled = tuple(unit for unit in units if unit != model_request)
-    counted = (
-        []
-        if requests == calls + 1
-        else [f'the run recorded {requests} `{model_request}` units, not one per call and one to answer']
-    )
-    drifted = (
-        []
-        if journaled == expected
-        else [
-            f'the calls record `{engine}={journaled!r}`, not {expected!r}. A recorded name is what a workflow from an '
-            'earlier release replays by: change the case only with a compatibility note '
-            '(agent_docs/capability-conformance.md, "Durable execution")'
-        ]
-    )
-    return counted + drifted
+    name: str
+    made: tuple[ToolCall, ...]
+    follow_ups: int = 0
+    model_profile: ModelProfile | None = None
+
+    def build(self, directory: Path, /) -> Sequence[AbstractCapability[None] | AbstractToolset[None]]:
+        skip_unless_installed(self.name, CASES[self.name].requires)
+        return build_case(self.name, directory)
+
+
+@dataclass(frozen=True)
+class SuiteScenario:
+    """A scenario `SCENARIO_RUNS` scripts, as the suite runs it: one `work` call, then an answer."""
+
+    name: Scenario
+    made: tuple[ToolCall, ...] = (('work', {}),)
+    follow_ups: int = 0
+    model_profile: ModelProfile | None = None
+
+    @property
+    def observed(self) -> tuple[str, ...]:
+        return SCENARIO_RUNS[self.name].observed
+
+    def build(self, directory: Path, /) -> Sequence[AbstractCapability[None] | AbstractToolset[None]]:
+        del directory
+        return list(SCENARIO_RUNS[self.name].build())
+
+
+def suite_cases(contract: Contract, engine: Engine) -> dict[str, SuiteCase]:
+    """The public cases `contract` applies to, for the suite to run under `engine`."""
+    return {
+        name: SuiteCase(name, case.calls.made, case.calls.follow_ups_under(engine), case.calls.model_profile)
+        for name, case in CASES.items()
+        if name in PUBLIC and contract.applies(name, case) and case.calls is not None
+    }
+
+
+SUITE_SCENARIOS = {scenario: SuiteScenario(scenario) for scenario in SCENARIO_RUNS}
+"""Every scenario `SCENARIO_RUNS` scripts, for the suite to run."""
 
 
 def _counted(key: str, method: Callable[P, T]) -> Callable[P, T]:
@@ -120,7 +106,7 @@ def _counted(key: str, method: Callable[P, T]) -> Callable[P, T]:
 def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Callable[[], Counter[str]]:
     """Count every request the cases' stand-ins, the `aws` stand-in, and the stores make, from now on.
 
-    Both D1 suites count with it, so a request means the same thing in each. `directory` holds the `aws` count.
+    Both built-in suites count with it, so a request means the same thing in each. `directory` holds the `aws` count.
     """
     REQUESTS.clear()
     aws_count = directory / 'aws_cli_count'
@@ -129,6 +115,11 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
     monkeypatch.setattr(CapabilityStore, 'write', _counted('store.write', CapabilityStore.write))
     monkeypatch.setattr(CapabilityStore, 'list_all', _counted('store.list_all', CapabilityStore.list_all))
     monkeypatch.setattr(CapabilityStore, 'disable', _counted('store.disable', CapabilityStore.disable))
+    monkeypatch.setattr(OutputModelStore, 'author', _counted('output_store.author', OutputModelStore.author))
+    monkeypatch.setattr(OutputModelStore, 'list_all', _counted('output_store.list_all', OutputModelStore.list_all))
+    monkeypatch.setattr(
+        OutputModelStore, 'deactivate', _counted('output_store.deactivate', OutputModelStore.deactivate)
+    )
     # A memory write first looks up its idempotency key; the write is what recovery must not repeat.
     monkeypatch.setattr(InMemoryMemoryStore, 'write', _counted('memory.write', InMemoryMemoryStore.write))
     # The plan tools read the store many times; a write is what recovery must not repeat.
@@ -137,6 +128,10 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
     monkeypatch.setattr(
         SnapshotHistorySource, 'list_runs', _counted('history.list_runs', SnapshotHistorySource.list_runs)
     )
+    # An action on the fake screen is what recovery must not perform again.
+    monkeypatch.setattr(ScreenBackend, 'act', _counted('display.act', ScreenBackend.act))
+    # Each response's spend is accrued to the store once; recovery must not accrue it again.
+    monkeypatch.setattr(InMemorySpendStore, 'add_many', _counted('spend.accrue', InMemorySpendStore.add_many))
 
     original_log_read = InMemoryWorkLogStore.read
 
@@ -160,3 +155,45 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
         return counts
 
     return snapshot
+
+
+class BuiltInEngineSuite(DurableEngineSuite):
+    """`DurableEngineSuite` with the built-in cases and scenarios, the stand-ins' counts, and the case units pinned.
+
+    The cases' units are pinned by their `durable_steps`, and their model request unit by `durable_steps.streams`; a
+    scenario's run streams for its recorder, so its units aren't pinned.
+    """
+
+    durable_steps: ClassVar[Literal['dbos', 'temporal']]
+    """The `DurableSteps` field that pins the units each case records under the engine."""
+    model_request_units: ClassVar[tuple[str, str]]
+    """The engine's unit for a model request, and for a streamed one."""
+    scenarios = SUITE_SCENARIOS
+
+    @pytest.fixture
+    def count_requests(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[], Mapping[str, int]]:
+        return counting_requests(monkeypatch, tmp_path)
+
+    def expected_units(self, name: str) -> Sequence[str] | None:
+        calls = CASES[name].calls if name in CASES else None
+        steps = None if calls is None else calls.durable_steps
+        return None if steps is None else steps.dbos if self.durable_steps == 'dbos' else steps.temporal
+
+    def expected_requests(self, name: str) -> Mapping[str, int] | None:
+        calls = CASES[name].calls if name in CASES else None
+        return None if calls is None else Counter(calls.durable_steps.requests)
+
+    def model_request_unit(self, name: str) -> str | None:
+        calls = CASES[name].calls if name in CASES else None
+        requested, streamed = self.model_request_units
+        return None if calls is None else streamed if calls.durable_steps.streams else requested
+
+    def marks(self, name: str) -> Collection[pytest.MarkDecorator]:
+        calls = CASES[name].calls if name in CASES else None
+        if calls is None:
+            return ()
+        marks = calls_marks(calls, runs_calls=True)
+        if self.durable_steps in calls.foreground_under:
+            # The calls run in the foreground, and each run, the first and the recovered one, says so.
+            marks.append(pytest.mark.filterwarnings(r'ignore:.* in the foreground:UserWarning'))
+        return marks

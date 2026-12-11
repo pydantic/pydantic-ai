@@ -91,7 +91,7 @@ agent = Agent(model)
 
 ## Model capabilities
 
-Cortex only supports tool calling and structured output for OpenAI (`openai-*`) and Claude (`claude-*`) models; for other model families, structured output falls back to [prompted output](../output.md#prompted-output).
+Cortex only supports tool calling and structured output for OpenAI (`openai-*`) and Claude (`claude-*`) models; for other model families, structured output falls back to [prompted output](../output.md#prompted-output). Registering function tools on another family, or deferred tools, which still send the tool search tool, raises [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError] before the request is sent; [`ModelFallback`](../capabilities/model-fallback.md) moves on past it to the next model.
 
 ## Thinking
 

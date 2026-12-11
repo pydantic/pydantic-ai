@@ -102,6 +102,7 @@ from pydantic_ai.usage import RequestUsage, UsageLimits
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import IsDatetime, IsNow, legacy_retry_prompt_part, no_leaked_tasks, try_import
+from ..models.conftest import serve_images
 from .simulation._loop import SimulatedLoop
 
 with try_import() as imports_successful:
@@ -1274,8 +1275,8 @@ async def test_tool_result_media_follows_the_output_as_a_user_message() -> None:
         (VideoUrl(url='https://example.com/clip'), 'cannot send `VideoUrl` content'),
         (BinaryContent(data=b'x', media_type='audio/wav'), 'cannot send `audio/wav` content'),
         (BinaryContent(data=b'x', media_type='video/mp4'), 'cannot send `video/mp4` content'),
-        # No document either: `mimetypes` knows no extension for it
-        (BinaryContent(data=b'x', media_type='application/custom'), 'cannot send `application/custom` content'),
+        # Not a document either: neither `application/*` nor in the media type table
+        (BinaryContent(data=b'x', media_type='model/x-custom'), 'cannot send `model/x-custom` content'),
         (DocumentUrl(url='https://example.com/clip.mp3'), 'cannot send a `audio/mpeg` `DocumentUrl`'),
         (
             DocumentUrl(url='https://example.com/clip', media_type='video/mp4'),
@@ -1301,6 +1302,27 @@ async def test_tool_result_media_the_backend_cannot_read_is_refused(item: UserCo
 
     with pytest.raises(UserError, match=match):
         await connection.send(result)
+
+    assert sent == []
+
+
+async def test_tool_result_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The images of one tool result (here ones sent as downloaded data, rather than by URL) share one download total.
+
+    Not a VCR test: the images are served locally at sizes set against the total, and the model plays no part.
+    """
+    images = serve_images(monkeypatch, force_download=True)
+    monkeypatch.setattr('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560)
+    sent: list[dict[str, Any]] = []
+
+    class _Recorder(OpenAILiveConnection):
+        async def _send_event(self, event: dict[str, Any]) -> None:
+            sent.append(event)  # pragma: no cover
+
+    connection = _Recorder(object(), provider_name='openai')  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(ValueError, match='exceed the total of 2560 bytes'):
+        await connection.send(ToolResult('c1', output='see these', content=images))
 
     assert sent == []
 

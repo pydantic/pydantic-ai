@@ -94,7 +94,7 @@ def make(tmp_path: Path, *, terminal: bool = False) -> tuple[PluginLoader[None],
         store=store,
         console=Console(file=output, width=400, force_terminal=terminal),
         commands=commands,
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=[plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'linear'],
     )
     return loader, commands, output

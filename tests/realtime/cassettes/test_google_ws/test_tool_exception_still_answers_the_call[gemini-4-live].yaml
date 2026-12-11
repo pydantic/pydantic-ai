@@ -1,0 +1,690 @@
+version: 1
+interactions:
+- kind: message
+  direction: sent
+  at: 0.0
+  data:
+    setup:
+      model: models/gemini-4-live
+      generationConfig:
+        responseModalities:
+        - AUDIO
+        thinkingConfig:
+          thinking_level: MINIMAL
+      systemInstruction:
+        parts:
+        - text: Use the get_vault_code tool when asked for the vault code. Answer
+            in one short sentence.
+        role: user
+      tools:
+      - functionDeclarations:
+        - description: Return the current vault code.
+          name: get_vault_code
+          parameters:
+            properties: {}
+            type: OBJECT
+          behavior: BLOCKING
+      inputAudioTranscription: {}
+      outputAudioTranscription: {}
+- kind: message
+  direction: received
+  at: 0.153
+  data:
+    setupComplete: {}
+- kind: message
+  direction: received
+  at: 0.154
+  data:
+    sessionResumptionUpdate:
+      newHandle: 15ddd240-1d03-4e80-8882-70359bd5ef7c
+      resumable: true
+- kind: message
+  direction: sent
+  at: 0.154
+  data:
+    client_content:
+      turns:
+      - parts:
+        - text: Please tell me the vault code.
+        role: user
+      turnComplete: true
+- kind: message
+  direction: received
+  at: 0.556
+  data: {}
+- kind: message
+  direction: received
+  at: 0.556
+  data:
+    serverContent: {}
+- kind: message
+  direction: received
+  at: 0.574
+  data: {}
+- kind: message
+  direction: received
+  at: 0.575
+  data:
+    toolCall:
+      functionCalls:
+      - name: get_vault_code
+        args: {}
+        id: fc_16565034557415972871
+- kind: message
+  direction: sent
+  at: 0.577
+  data:
+    tool_response:
+      functionResponses:
+      - id: fc_16565034557415972871
+        name: get_vault_code
+        response:
+          output: '{"error":"The tool raised an unhandled error."}'
+- kind: message
+  direction: received
+  at: 0.94
+  data: {}
+- kind: message
+  direction: received
+  at: 1.104
+  data: {}
+- kind: message
+  direction: received
+  at: 1.106
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: IwAvAA0AJwAVABwABAANAPX/FQD8/xQA+v8PABMAIAAS
+        role: model
+      outputTranscription:
+        text: 'I''m sorry, but '
+- kind: message
+  direction: received
+  at: 1.107
+  data: {}
+- kind: message
+  direction: received
+  at: 1.119
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: pP3u+zv6kvjC91D4fvnl+kr8Bf21/Db7tPpS+kP45/UP
+        role: model
+- kind: message
+  direction: received
+  at: 1.126
+  data: {}
+- kind: message
+  direction: received
+  at: 1.131
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: 0gPoArQBkQAV/2794vtV+rT4SPcb9uj02PNV89PycvKa
+        role: model
+- kind: message
+  direction: received
+  at: 1.14
+  data: {}
+- kind: message
+  direction: received
+  at: 1.146
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: ywKc+XsAsQTO/Sb7OAZk/GABpAGK/MIBJgSt+1/7JgWc
+        role: model
+- kind: message
+  direction: received
+  at: 1.158
+  data: {}
+- kind: message
+  direction: received
+  at: 1.162
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: Gv94AA//MP5CArUA9v+OADL//PxX/i0AWP9oAVsBmf+h
+        role: model
+- kind: message
+  direction: received
+  at: 1.173
+  data: {}
+- kind: message
+  direction: received
+  at: 1.175
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: rQzkCzUKdQieBnoELgJYAPr+u/1Y/dX9qf7G/6gAKgFg
+        role: model
+- kind: message
+  direction: received
+  at: 1.245
+  data: {}
+- kind: message
+  direction: received
+  at: 1.245
+  data: {}
+- kind: message
+  direction: received
+  at: 1.253
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: 1PaZ9qv3ofi5+T37dfvw+zn7I/v3+Yv6UPpV+0n94/4y
+        role: model
+      outputTranscription:
+        text: I am unable
+- kind: message
+  direction: received
+  at: 1.256
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: SABMAEUAQwA9ACkAMQAfACUAJAAXACMAGwAjAB4AAwAP
+        role: model
+- kind: message
+  direction: received
+  at: 1.295
+  data: {}
+- kind: message
+  direction: received
+  at: 1.298
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: 4Phs+4r+IQFRBFYHGgjkB4cHVgXDAdf/B/6m++H6yfsv
+        role: model
+- kind: message
+  direction: received
+  at: 1.454
+  data: {}
+- kind: message
+  direction: received
+  at: 1.461
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: dgDUA2sGegivBz0FeAObAcECTwOpBUsGpQbNBWsFHwXa
+        role: model
+- kind: message
+  direction: received
+  at: 1.695
+  data: {}
+- kind: message
+  direction: received
+  at: 1.698
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: S/7A/Y782vis9670QfH97bjp6eQA44Xf2ty03VjaS9dp
+        role: model
+- kind: message
+  direction: received
+  at: 1.815
+  data: {}
+- kind: message
+  direction: received
+  at: 1.816
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: 6P63/zIAmQD3AC4C2wIuBMcFeQaXB/IH8Ai0CcoJNgtT
+        role: model
+- kind: message
+  direction: received
+  at: 1.855
+  data: {}
+- kind: message
+  direction: received
+  at: 1.858
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: 5uk05jzly+g76KbuJe9Z7YnrVunm6rLrJfKi9jb4/voJ
+        role: model
+      outputTranscription:
+        text: ' to retrieve the vault'
+- kind: message
+  direction: received
+  at: 1.981
+  data: {}
+- kind: message
+  direction: received
+  at: 1.985
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: Bf34/GT9Cf5y/pj+2P43/2X/Tf+A/yMA0QCNAW0CQQPr
+        role: model
+- kind: message
+  direction: received
+  at: 2.175
+  data: {}
+- kind: message
+  direction: received
+  at: 2.177
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: 1QCYAaYB1wC//2/+3/1U/ej9BP9T/6D/f/9H/3n+fv6e
+        role: model
+- kind: message
+  direction: received
+  at: 2.295
+  data: {}
+- kind: message
+  direction: received
+  at: 2.297
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: JO9Z7S3sWexU7Rbwb/NU+BL8PAA8A7UEbASfAn4AaP20
+        role: model
+- kind: message
+  direction: received
+  at: 2.415
+  data: {}
+- kind: message
+  direction: received
+  at: 2.418
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: SgKtApUCOAOa/+v9Rv+g/cX9qP79/24A/ACWAXoB6//W
+        role: model
+- kind: message
+  direction: received
+  at: 2.575
+  data: {}
+- kind: message
+  direction: received
+  at: 2.578
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: DwTYA10DrQIUArUBJAGtADgAjv+7/tv98fzQ+7L6zPng
+        role: model
+- kind: message
+  direction: received
+  at: 2.735
+  data: {}
+- kind: message
+  direction: received
+  at: 2.738
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: GPOT75Xqdebp4//gNN6c3pjeBN6W4f3kzed27KjzUPcq
+        role: model
+- kind: message
+  direction: received
+  at: 2.855
+  data: {}
+- kind: message
+  direction: received
+  at: 2.859
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: /hcoEm8GTPwt9/HwFurc543osOhe6frrtu+q81v3ifv7
+        role: model
+- kind: message
+  direction: received
+  at: 3.014
+  data: {}
+- kind: message
+  direction: received
+  at: 3.02
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: /f8AAP//+v8DAPn/AQAFAAAAAQADAAMACAAAAAUAAQAP
+        role: model
+      outputTranscription:
+        text: ' code right now.'
+- kind: message
+  direction: received
+  at: 3.214
+  data: {}
+- kind: message
+  direction: received
+  at: 3.217
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: kgA0APr/2P+S/1r/Qv/9/sH+gf4P/n/9yPz3+wD7I/oV
+        role: model
+- kind: message
+  direction: received
+  at: 3.335
+  data: {}
+- kind: message
+  direction: received
+  at: 3.342
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: Wfor+jf5kvlI+I74pfcN+KL4jvh5+o/6sPuN+uL4JvZJ
+        role: model
+- kind: message
+  direction: received
+  at: 3.576
+  data: {}
+- kind: message
+  direction: received
+  at: 3.579
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: BP9I/1L/8f4k/zv/bP9U/4T/e/8w/+D+xv6w/tn+Lf9n
+        role: model
+- kind: message
+  direction: received
+  at: 3.735
+  data: {}
+- kind: message
+  direction: received
+  at: 3.741
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: LQAmAB8AHAAeABQAAAD7/+n/2P/S/9D/1v/T/9T/4//o
+        role: model
+- kind: message
+  direction: received
+  at: 5.015
+  data:
+    serverContent:
+      generationComplete: true
+- kind: message
+  direction: received
+  at: 5.018
+  data:
+    serverContent:
+      turnComplete: true
+    usageMetadata:
+      promptTokenCount: 307
+      responseTokenCount: 112
+      totalTokenCount: 419
+      promptTokensDetails:
+      - modality: TEXT
+        tokenCount: 211
+      responseTokensDetails:
+      - modality: AUDIO
+        tokenCount: 104
+      thoughtsTokenCount: 74
+- kind: message
+  direction: sent
+  at: 5.019
+  data:
+    client_content:
+      turns:
+      - parts:
+        - text: What is two plus two?
+        role: user
+      turnComplete: true
+- kind: message
+  direction: received
+  at: 5.368
+  data: {}
+- kind: message
+  direction: received
+  at: 5.369
+  data:
+    serverContent: {}
+- kind: message
+  direction: received
+  at: 5.52
+  data: {}
+- kind: message
+  direction: received
+  at: 5.52
+  data: {}
+- kind: message
+  direction: received
+  at: 5.52
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: AAA=
+        role: model
+      outputTranscription:
+        text: 'Two plus two '
+- kind: message
+  direction: received
+  at: 5.524
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: NQAkACgAIwAuACsAMwAxADYANAA2ADMAPAAvAC4ANAA2
+        role: model
+- kind: message
+  direction: received
+  at: 5.531
+  data: {}
+- kind: message
+  direction: received
+  at: 5.537
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: lx92HTkeQB5THfcb1hcdFKEQtQg6BV0AXPxu/vj9d/ra
+        role: model
+- kind: message
+  direction: received
+  at: 5.547
+  data: {}
+- kind: message
+  direction: received
+  at: 5.551
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: KgISA9UAMP+BAc4ELwLx/4gAMgI8/zEAyQAzAs//LP1o
+        role: model
+- kind: message
+  direction: received
+  at: 5.564
+  data: {}
+- kind: message
+  direction: received
+  at: 5.567
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: //r/+sP6n/qP+iL6efoe+rn53fik+dn5M/v7+vb6Wfr+
+        role: model
+- kind: message
+  direction: received
+  at: 5.582
+  data: {}
+- kind: message
+  direction: received
+  at: 5.585
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: lQ0HDBkKIQdsBDEBIv9p/Qj9/fwd/V/9vPzP/Dn8zPvX
+        role: model
+- kind: message
+  direction: received
+  at: 5.682
+  data: {}
+- kind: message
+  direction: received
+  at: 5.682
+  data: {}
+- kind: message
+  direction: received
+  at: 5.688
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: HQA8AGAAiwC0AK8ArAB6AIUAVwArANH/f/9i/2T/gv+C
+        role: model
+      outputTranscription:
+        text: equals four.
+- kind: message
+  direction: received
+  at: 5.692
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: cQBLALEApgBMAFEASwBaABMAp/8BADX/zP+o/+b/8//9
+        role: model
+- kind: message
+  direction: received
+  at: 5.782
+  data: {}
+- kind: message
+  direction: received
+  at: 5.788
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: mwDrAv0E0wYhCM0IuwgNCEsHJwZMBWcEtwMNA8MCnAKH
+        role: model
+- kind: message
+  direction: received
+  at: 6.104
+  data: {}
+- kind: message
+  direction: received
+  at: 6.104
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: 9P/9//T/9v/r/+j/9v/q//T/8v/u//X/8//5//H/7//t
+        role: model
+- kind: message
+  direction: received
+  at: 7.182
+  data:
+    serverContent:
+      generationComplete: true
+- kind: message
+  direction: received
+  at: 7.182
+  data:
+    serverContent:
+      turnComplete: true
+    usageMetadata:
+      promptTokenCount: 300
+      responseTokenCount: 47
+      totalTokenCount: 347
+      promptTokensDetails:
+      - modality: TEXT
+        tokenCount: 125
+      - modality: AUDIO
+        tokenCount: 104
+      responseTokensDetails:
+      - modality: AUDIO
+        tokenCount: 47
+      thoughtsTokenCount: 32

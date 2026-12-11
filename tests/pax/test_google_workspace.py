@@ -23,7 +23,7 @@ from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins import google_workspace
 from pydantic_ai_pax.builtin_plugins.google_workspace import GoogleWorkspaceSettings
 from pydantic_ai_pax.commands import Commands
-from pydantic_ai_pax.config import PluginSettings, Settings, api_keys
+from pydantic_ai_pax.config import PluginSettings, api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.credential_store import load_codex_credentials, save_codex_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -132,7 +132,7 @@ async def activate_quietly(plugin: PluginHost[None]) -> str:
     output = io.StringIO()
     plugin.console = Console(file=output)
     loaded = load_plugin(google_workspace.GoogleWorkspacePlugin, plugin)
-    await loaded.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+    await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
     return output.getvalue()
 
 
@@ -367,7 +367,7 @@ def loader(store: SettingsStore, builtin: Sequence[PluginSettings] = DEFAULT_PLU
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=builtin,
     )
 
@@ -413,7 +413,7 @@ async def test_plugins_configure_opens_the_google_workspace_menu(
         store=store,
         console=Console(file=io.StringIO(), force_terminal=True),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(declaration.model_copy(update={'enabled': True}),),
     )
     await plugins.load_all()

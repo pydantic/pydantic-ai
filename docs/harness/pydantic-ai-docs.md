@@ -81,7 +81,7 @@ The capability never runs git. Keep the local checkout current yourself.
 | `cache` | `True` | Memoize each returned doc for one agent run, so repeated reads within that run do not repeat workspace or network I/O. |
 | `remote_ref` | `None` | Git ref of `pydantic/pydantic-ai` the remote fetch reads. `None` uses the installed `pydantic_ai` release tag, or `main` for a dev build. Keyword-only. |
 
-Caching is isolated per run so content read from one workspace is not reused in another. Set `cache=False` to re-read or re-fetch on every call within a run.
+Caching is isolated per run so content read from one workspace is not reused in another. Set `cache=False` to re-read or re-fetch on every call within a run. A durable worker that calls the tool outside the run's own copy of the capability, as Temporal's activities do, re-reads on every call, since no run owns a cache there.
 
 ## Two of them
 
@@ -92,9 +92,8 @@ share it are one docs source stated twice: they become one when they agree, and 
 in [PrefixTools](../capabilities/prefix-tools.md), since both register `read_pyai_docs`.
 
 The `id` is also its toolset's `id`, which a durable engine such as Temporal names the toolset's activities
-after. With `id=None` the toolset has none, and Temporal refuses the agent when it's built. Temporal can't
-run `PydanticAIDocs` yet either way: each run builds a new toolset with the same `id`, which Temporal
-refuses when the run starts in a workflow.
+after. With `id=None` the toolset has none, and Temporal refuses the agent when it's built. Each run's copy of
+the capability shares its one toolset, so Temporal and Prefect accept it.
 
 Earlier releases declared no default `id`, so two always failed on the tool name when the run
 started. Two identical ones now become one, and two that differ fail when the agent is built.
@@ -123,6 +122,10 @@ Specs saved before the rename from `PyaiDocs` use the old block name. To keep lo
 them, pass the deprecated `PyaiDocs` class (imported from `pydantic_ai_harness.docs`,
 which emits a deprecation warning) alongside or instead of `PydanticAIDocs` -- it keeps
 the `PyaiDocs` serialization name. Re-save with `PydanticAIDocs` to migrate.
+
+## Telemetry
+
+`PydanticAIDocs` emits no spans of its own. Each `read_pyai_docs` call is an ordinary tool call in core's tool spans. When the page isn't in the local checkout, the call fetches it from GitHub over HTTP inside that call, and the fetch is not traced separately.
 
 ## API reference
 

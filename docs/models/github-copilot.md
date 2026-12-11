@@ -29,7 +29,7 @@ Copilot authenticates with a bearer token. An OAuth user token — what `gh auth
 
 Use [`GitHubCopilotOAuthFlow`][pydantic_ai.providers.github_copilot.GitHubCopilotOAuthFlow] to obtain a token through GitHub's device flow:
 
-```python {test="skip"}
+```python {test="skip - signs in to GitHub with the OAuth device flow"}
 import os
 import sys
 
