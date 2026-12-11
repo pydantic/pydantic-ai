@@ -22,7 +22,7 @@ such as `'.'` resolves against the current directory at construction, and a lead
 expanded; the caller owns that directory. Commands inherit only `PATH`,
 `HOME`, and the locale variables `LANG`, `LC_ALL`, and `LC_CTYPE` from the agent process, with `env` and then the per-call `env` layered on top. Never pass `os.environ` wholesale: it hands the
 model's commands every secret in the process, LLM API keys included. `read_only=True` wraps it in `ReadOnlyWorkspace`,
-and `lower_all='user'` or `'none'` (or any `lower` paths) in `AuthorityWorkspace`, for files the operator didn't write (a user's upload, a cloned repo). Two
+and `authority='user'` or `'none'` (or any `path_authority`) in `AuthorityWorkspace`, for files the operator didn't write (a user's upload, a cloned repo). Two
 `LocalWorkspace`s share the default id `local_workspace` and combine into the last one (none of
 the earlier one's settings carry over); give one a distinct `id` to keep both.
 Its ref is `WorkspaceRef(provider='local', id=<absolute working_dir>)` from construction (the

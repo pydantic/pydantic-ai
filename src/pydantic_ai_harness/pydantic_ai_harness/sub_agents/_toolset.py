@@ -2050,4 +2050,4 @@ async def _with_parent_authority(parent: Workspace, workspace: Workspace, direct
     # is core's (`'none'` < `'user'` < `'operator'`, as `lowest_authority` in
     # `pydantic_ai.workspaces._authority_paths` keeps it).
     lowest: Authority = 'none' if 'none' in levels else 'user' if 'user' in levels else 'operator'
-    return workspace if lowest == 'operator' else AuthorityWorkspace(workspace, lower_all=lowest)
+    return workspace if lowest == 'operator' else AuthorityWorkspace(workspace, authority=lowest)

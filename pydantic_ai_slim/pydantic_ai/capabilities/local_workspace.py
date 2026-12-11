@@ -8,6 +8,7 @@ from pathlib import Path
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai.messages import Authority
 from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
     Workspace,
@@ -16,7 +17,6 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai.workspaces._authority_paths import merge_path_authority
 from pydantic_ai.workspaces._host import HostWorkspaceBackend
-from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 
 from .abstract import AbstractCapability
 
@@ -100,5 +100,7 @@ class LocalWorkspace(AbstractCapability[AgentDepsT]):
         if self.read_only:
             workspace = ReadOnlyWorkspace(Workspace(workspace))
         if self.authority != 'operator' or self.path_authority:
-            workspace = layered_authority_workspace(Workspace(workspace), self.authority, self.path_authority)
+            workspace = AuthorityWorkspace(
+                Workspace(workspace), authority=self.authority, path_authority=self.path_authority
+            )
         return workspace

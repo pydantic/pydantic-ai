@@ -18,12 +18,12 @@ from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
     SupportsCommands,
     SupportsRealpath,
     Workspace,
     WorkspaceBackend,
 )
-from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 from pydantic_ai_harness._workspace import innermost_backend, require_workspace, secondary_workspace
 from pydantic_ai_harness.artifact_scanning import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning._scanner import record_flagged
@@ -708,5 +708,5 @@ async def _skill_authority(workspace: Workspace, skill_file: str) -> Authority:
     The wrapper never raises a level, so a plain workspace offers its skills as before and a lowered one lowers them.
     """
     directory = workspace.paths.dirname(await workspace.resolve(skill_file))
-    view = layered_authority_workspace(workspace, 'operator', {directory: 'operator'})
+    view = AuthorityWorkspace(workspace, authority='operator', path_authority={directory: 'operator'})
     return await view.authority_of(skill_file)

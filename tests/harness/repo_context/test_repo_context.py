@@ -60,7 +60,7 @@ from pydantic_ai_harness.repo_context._loader import (
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._rendering import sent_messages
 
-from ...workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend, operator_authority_workspace
+from ...workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend
 
 
 @pytest.fixture
@@ -2033,7 +2033,7 @@ class TestWalkUpAuthority:
 
     async def test_untrusted_workspace_names_its_file_and_sends_ancestors_as_data(self, tmp_path: Path) -> None:
         working_dir = self._repo(tmp_path)
-        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir)), lower_all='none')
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir)), authority='none')
         instructions, parts, result = await self._run(tmp_path, workspace)
         assert instructions == snapshot("""\
 <pyai:context id="capability:repo_context">
@@ -2055,7 +2055,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         working_dir = tmp_path / 'packages' / 'foo'
         _write(working_dir / 'sub' / 'AGENTS.md', 'nested rules')
         _write(working_dir / 'sub' / 'x.py', 'x')
-        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir)), lower_all='none')
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir)), authority='none')
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
             if _tool_returns(messages) == 0:
@@ -2083,10 +2083,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
     async def test_an_operator_workspace_can_lower_its_own_file(self, tmp_path: Path) -> None:
         # The docs case: an `'operator'` workspace whose `path_authority` lowers the working directory's own file.
         working_dir = self._repo(tmp_path)
-        workspace = operator_authority_workspace(
+        workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(working_dir)),
-            'operator',
-            {str(tmp_path / 'AGENTS.md'): 'operator', 'AGENTS.md': 'none'},
+            authority='operator',
+            path_authority={str(tmp_path / 'AGENTS.md'): 'operator', 'AGENTS.md': 'none'},
         )
         instructions, parts, _ = await self._run(tmp_path, workspace, nested_traversal=True)
         assert 'repo rules' in instructions and parts == []
@@ -2097,10 +2097,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
     async def test_a_lowered_subdirectory_leaves_out_the_precedence_sentence(self, tmp_path: Path) -> None:
         # Every walk-up file is the operator's, but nested traversal can surface `vendor/AGENTS.md` below it.
         working_dir = self._repo(tmp_path)
-        workspace = operator_authority_workspace(
+        workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(working_dir)),
-            'operator',
-            {str(tmp_path / 'AGENTS.md'): 'operator', 'vendor': 'none'},
+            authority='operator',
+            path_authority={str(tmp_path / 'AGENTS.md'): 'operator', 'vendor': 'none'},
         )
         instructions, parts, _ = await self._run(tmp_path, workspace, nested_traversal=True)
         assert 'repo rules' in instructions and parts == []
@@ -2113,8 +2113,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # In operator voice, "the more deeply nested one takes precedence" would rank the repository's files over
         # the operator's, so it's left out once the run reads any instruction file below `'operator'`.
         working_dir = self._repo(tmp_path)
-        workspace = operator_authority_workspace(
-            Workspace(LocalWorkspaceBackend(working_dir)), authority, {str(tmp_path / 'AGENTS.md'): 'operator'}
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(working_dir)),
+            authority=authority,
+            path_authority={str(tmp_path / 'AGENTS.md'): 'operator'},
         )
         instructions, _, _ = await self._run(tmp_path, workspace, nested_traversal=True)
         if authority == 'operator':
@@ -2138,7 +2140,9 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # Nested traversal still reads `vendor/AGENTS.md` without the walk-up, so a lower `vendor` keeps its files
         # from ranking over the operator's.
         _write(tmp_path / 'vendor' / 'AGENTS.md', 'vendored rules')
-        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), lower=path_authority)
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority=path_authority
+        )
         instructions: list[str | None] = []
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -2156,8 +2160,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
     async def test_an_ancestor_covered_by_path_authority_keeps_its_level(self, tmp_path: Path) -> None:
         working_dir = self._repo(tmp_path)
-        workspace = operator_authority_workspace(
-            Workspace(LocalWorkspaceBackend(working_dir)), 'none', {str(tmp_path / 'AGENTS.md'): 'operator'}
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(working_dir)),
+            authority='none',
+            path_authority={str(tmp_path / 'AGENTS.md'): 'operator'},
         )
         instructions, parts, _ = await self._run(tmp_path, workspace)
         assert 'repo rules' in instructions
@@ -2167,9 +2173,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
     async def test_an_untrusted_ancestor_lowers_only_itself(self, tmp_path: Path) -> None:
         working_dir = self._repo(tmp_path)
-        # The ancestor is outside the working directory, so it's the operator's to name, not a wrapper's `lower`.
-        workspace = operator_authority_workspace(
-            Workspace(LocalWorkspaceBackend(working_dir)), 'operator', {str(tmp_path / 'AGENTS.md'): 'none'}
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(working_dir)),
+            authority='operator',
+            path_authority={str(tmp_path / 'AGENTS.md'): 'none'},
         )
         instructions, parts, _ = await self._run(tmp_path, workspace)
         assert 'package rules' in instructions
@@ -2179,7 +2186,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_a_compaction_during_the_run_puts_an_ancestor_back(self, tmp_path: Path) -> None:
         working_dir = self._repo(tmp_path)
-        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir)), lower_all='none')
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir)), authority='none')
         requests = 0
 
         @dataclass
@@ -2232,8 +2239,8 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # copying the operator's file into an ancestor mustn't take it out of the instructions.
         working_dir = self._repo(tmp_path)
         _write(tmp_path / 'AGENTS.md', 'package rules')
-        workspace = operator_authority_workspace(
-            Workspace(LocalWorkspaceBackend(working_dir)), 'none', {'AGENTS.md': 'operator'}
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(working_dir)), authority='none', path_authority={'AGENTS.md': 'operator'}
         )
         instructions, parts, _ = await self._run(tmp_path, workspace)
         assert 'package rules' in instructions
@@ -2241,7 +2248,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
     async def test_an_ancestor_is_sent_again_only_when_it_changed(self, tmp_path: Path) -> None:
         working_dir = self._repo(tmp_path)
-        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir)), lower_all='none')
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir)), authority='none')
         _, _, first = await self._run(tmp_path, workspace)
         _, parts, second = await self._run(tmp_path, workspace, first.all_messages())
         assert parts == []
@@ -2379,7 +2386,7 @@ class TestPinAcceptedFiles:
 
     async def test_a_lower_workspace_level_is_kept(self, tmp_path: Path) -> None:
         _write(tmp_path / 'AGENTS.md', 'Use tabs.')
-        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), lower_all='none')
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
         accepted = {'AGENTS.md': await file_digest(workspace, 'AGENTS.md')}
         _write(tmp_path / 'AGENTS.md', 'Use spaces.')
 
@@ -2697,8 +2704,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         repo = parent / 'repo'
         _write(repo / 'AGENTS.md', 'UNTRUSTED REPO')
 
-        workspace = operator_authority_workspace(
-            Workspace(LocalWorkspaceBackend(working_dir=repo)), 'none', {str(global_file): 'operator'}
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(working_dir=repo)),
+            authority='none',
+            path_authority={str(global_file): 'operator'},
         )
         cap = RepoContext[object](
             home_dir=parent,
@@ -2792,8 +2801,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
         # In an untrusted workspace, the unloaded working-dir file is excluded from `loaded_files`,
         # while the operator global file and lowered ancestor file are included.
-        untrusted = operator_authority_workspace(
-            Workspace(LocalWorkspaceBackend(working_dir=sub)), 'none', {str(global_file): 'operator'}
+        untrusted = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(working_dir=sub)),
+            authority='none',
+            path_authority={str(global_file): 'operator'},
         )
         untrusted_result = await agent.run('go', workspace=untrusted)
         untrusted_return = next(
@@ -2922,8 +2933,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             seen_instructions.append(info.instructions or '')
             yield 'ok'
 
-        untrusted = operator_authority_workspace(
-            Workspace(LocalWorkspaceBackend(working_dir=src)), 'none', {global_link.as_posix(): 'operator'}
+        untrusted = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(working_dir=src)),
+            authority='none',
+            path_authority={global_link.as_posix(): 'operator'},
         )
         result = await Agent(
             FunctionModel(stream_function=stream),

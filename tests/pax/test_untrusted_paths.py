@@ -16,7 +16,7 @@ from pydantic_ai.messages import Authority, ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.sub_agents import DelegationWorkspaceRequest
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.cli.acp import open_acp_agent
@@ -29,7 +29,6 @@ from pydantic_ai_pax.runtime.tasks import review_workspace
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
 from tests.harness.experimental.acp._wire import wire_agent
 from tests.pax.test_acp import ApprovingClient
-from tests.workspace_fakes import operator_authority_workspace
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Pax binds a `LocalWorkspace`, not on Windows')
 
@@ -269,7 +268,7 @@ class ReviewProbe(AbstractCapability[None]):
         request = DelegationWorkspaceRequest(agent_name='Review', directory=f'{root}/src')
         review = await review_workspace(ctx, request)
         # `RepoContext`'s walk-up view, which names the ancestors it reads at `'operator'`.
-        walk_up = operator_authority_workspace(review, 'operator', {root: 'operator'})
+        walk_up = AuthorityWorkspace(review, authority='operator', path_authority={root: 'operator'})
         self.seen = await walk_up.authority_of(f'{root}/AGENTS.md')
 
 

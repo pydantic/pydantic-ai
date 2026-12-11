@@ -48,8 +48,6 @@ from pydantic_ai_harness.capability_creation import (
 from pydantic_ai_harness.code_mode import CodeMode, CodeModeToolset
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolGuardrail
 
-from ...workspace_fakes import operator_authority_workspace
-
 VALID_CODE = """
 from dataclasses import dataclass
 
@@ -1264,7 +1262,7 @@ class TestEndToEnd:
         assert not (tmp_path / 'ran').exists()
 
     async def test_refuses_a_run_level_workspace_below_operator_authority(self, tmp_path: Path) -> None:
-        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), lower_all='none')
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
         agent = Agent(_authoring_model(tmp_path), capabilities=[CapabilityCreation(tmp_path / 'store')])
         with pytest.raises(UserError, match="has `'none'` authority"):
             await agent.run('go', workspace=workspace)
@@ -1381,7 +1379,7 @@ class TestLoadActive:
         self, tmp_path: Path, authority: Authority
     ) -> None:
         creation = CapabilityCreation[None](_stored_without_validation(tmp_path))
-        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), lower_all=authority)
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority=authority)
         with pytest.raises(UserError, match=f"has `'{authority}'` authority"):
             await creation.load_active(workspace)
         assert not (tmp_path / 'ran').exists()
@@ -1407,7 +1405,7 @@ class TestLoadActive:
             await creation.load_active(backend)
         assert not (tmp_path / 'ran').exists()
 
-        named = operator_authority_workspace(Workspace(backend), 'operator', {str(store): 'operator'})
+        named = AuthorityWorkspace(Workspace(backend), authority='operator', path_authority={str(store): 'operator'})
         assert len(await creation.load_active(named)) == 1
         assert (tmp_path / 'ran').exists()
 

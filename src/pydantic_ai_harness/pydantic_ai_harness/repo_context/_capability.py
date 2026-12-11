@@ -30,12 +30,12 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
     SupportsCommands,
     SupportsRealpath,
     Workspace,
     lowest_authority_under,
 )
-from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 from pydantic_ai_harness._warn import (
     SET_WORKING_DIR_ON_THE_WORKSPACE,
     HarnessDeprecationWarning,
@@ -892,7 +892,7 @@ def _autoload_view(
     `authority_of` puts a path outside the working directory at `'none'` unless a `path_authority` entry covers it.
     Autoload reads an ancestor's file, a link's target in an authorized root, or an extra source outside the working
     directory at the level of the entry covering it, if any, and otherwise at the workspace's own level, so a plain
-    workspace loads them as before, and one lowered with `lower_all='none'` lowers them too. Naming those paths at
+    workspace loads them as before, and one lowered with `authority='none'` lowers them too. Naming those paths at
     `'operator'` in a wrapper does that: the wrapper never raises a level, so every path keeps the lowest level any
     of the workspace's own layers gives it.
     """
@@ -902,7 +902,7 @@ def _autoload_view(
     paths.extend(path.as_posix() for path in extra_paths)
     if not paths:
         return workspace
-    return layered_authority_workspace(workspace, 'operator', dict.fromkeys(paths, 'operator'))
+    return AuthorityWorkspace(workspace, authority='operator', path_authority=dict.fromkeys(paths, 'operator'))
 
 
 def _sync_and_enqueue_data_parts(

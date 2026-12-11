@@ -164,7 +164,7 @@ comes from `path`.
   [tool approval](deferred-tools.md#human-in-the-loop-tool-approval) or a sandbox for that.
 - It's checked when a file is read. Text already in a conversation keeps its level, so start a new
   conversation after lowering it.
-- For one run, pass `workspace=AuthorityWorkspace(workspace, lower_all=...)`. Under
+- For one run, pass `workspace=AuthorityWorkspace(workspace, authority=...)`. Under
   [durable execution](workspace.md#durable-execution), set it on the capability instead.
 - Wrappers only lower authority. With several, the lowest wins.
 
@@ -191,7 +191,7 @@ agent = Agent(
 
 - The longest matching path wins.
 - Relative paths resolve against the working directory.
-- `LocalWorkspace` expands `~`. `AuthorityWorkspace` refuses `lower` paths starting with `~`.
+- `LocalWorkspace` expands `~`. `AuthorityWorkspace` refuses paths starting with `~`.
 - A file outside the working directory is at `'none'`, unless a `path_authority` entry contains it.
 - A symlinked file gets the lower of the levels where its path is written and where it leads.
 - Paths also match ignoring case, keeping the lower level, so `Vendor/` can't escape a lower `vendor/`.

@@ -1489,7 +1489,7 @@ class TestDynamicOutput:
 
         await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
 
-        lower = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), lower_all='none')
+        lower = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
         with pytest.raises(UserError, match="has `'none'` authority"):
             await cap.active_output_type(lower)
 
@@ -1518,7 +1518,9 @@ class TestDynamicOutput:
 
         # Lower authority on the specific .py file while directory itself stays 'operator'.
         file_denied = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)), lower={'models/grading.v1.py': 'none'}
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='operator',
+            path_authority={'models/grading.v1.py': 'none'},
         )
         cap = DynamicOutput[object](directory=store_dir)
         with pytest.raises(UserError, match="has `'none'` authority"):
@@ -1545,7 +1547,11 @@ class TestDynamicOutput:
         module_path.unlink()
         module_path.symlink_to(evil_target)
 
-        symlink_denied = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), lower={'untrusted': 'none'})
+        symlink_denied = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='operator',
+            path_authority={'untrusted': 'none'},
+        )
         with pytest.raises(UserError, match="has `'none'` authority"):
             await cap.active_output_type(symlink_denied)
         assert not pwned.exists()

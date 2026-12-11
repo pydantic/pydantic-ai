@@ -364,7 +364,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         # as the folder `/workspace` ran in, and never more than the folder this run is in.
         authority = sandbox.hold(run_folder_authority(), *_recorded_authority(messages))
         # Until `sessions.db` answers, its trust is unknown: held to none, but not recorded or saved as if a run had it.
-        return AuthorityWorkspace(env, lower_all='none' if sandbox.trust_unknown else authority)
+        return AuthorityWorkspace(env, authority='none' if sandbox.trust_unknown else authority)
 
 
 class _EnvWorkspace(WrapperWorkspace):

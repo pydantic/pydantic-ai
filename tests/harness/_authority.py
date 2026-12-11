@@ -9,4 +9,4 @@ from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Wo
 
 def untrusted(path: Path) -> AuthorityWorkspace:
     """A workspace over `path` whose every file is at `'none'`, like a repository the operator doesn't control."""
-    return AuthorityWorkspace(Workspace(LocalWorkspaceBackend(path)), lower_all='none')
+    return AuthorityWorkspace(Workspace(LocalWorkspaceBackend(path)), authority='none')

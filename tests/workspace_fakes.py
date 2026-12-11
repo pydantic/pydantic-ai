@@ -1,19 +1,15 @@
 from __future__ import annotations
 
 import posixpath
-import warnings
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
 import anyio
 
 from pydantic_ai import RunContext
-from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec._workspace import workspace_create_token
-from pydantic_ai.messages import Authority
 from pydantic_ai.workspaces import (
-    AuthorityWorkspace,
     CommandResult,
     FileEntry,
     ReadOnlyWorkspace,
@@ -481,18 +477,3 @@ class ProviderWorkspaces(AbstractCapability[Any]):
             return None
         backend = self.provider.backend(ref)
         return ReadOnlyWorkspace(Workspace(backend)) if self.read_only else backend
-
-
-def operator_authority_workspace(
-    wrapped: Workspace, authority: Authority, path_authority: Mapping[str, Authority] | None
-) -> AuthorityWorkspace:
-    """`wrapped` with the operator's own `authority` and `path_authority`, which can raise a path's level.
-
-    What `LocalWorkspace(authority=..., path_authority=...)` builds. Public callers can only lower a level with
-    `AuthorityWorkspace(lower=..., lower_all=...)`, so this states the operator's levels with the deprecated keywords.
-    """
-    if not path_authority:
-        return AuthorityWorkspace(wrapped, lower_all=authority)
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', PydanticAIDeprecationWarning)
-        return AuthorityWorkspace(wrapped, authority=authority, path_authority=path_authority)

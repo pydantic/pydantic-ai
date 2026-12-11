@@ -31,8 +31,6 @@ from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginHost
 from pydantic_ai_pax.runtime.tasks import review_workspace
 
-from ..workspace_fakes import operator_authority_workspace
-
 
 async def test_review_uses_stock_model_services(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     resolved: list[str] = []
@@ -166,8 +164,10 @@ async def test_review_resolves_models_settings_and_policy_directory(tmp_path: Pa
         with owner.bind():
             # `policy` is outside the session's directory, so the operator names it for its `AGENTS.md` to stay
             # instructions in Review.
-            workspace = operator_authority_workspace(
-                Workspace(LocalWorkspaceBackend(candidate)), 'operator', {str(policy): 'operator'}
+            workspace = AuthorityWorkspace(
+                Workspace(LocalWorkspaceBackend(candidate)),
+                authority='operator',
+                path_authority={str(policy): 'operator'},
             )
             result = await agent.run('PRIVATE_PARENT_PROMPT', workspace=workspace)
         (record,) = owner.records.values()
@@ -221,7 +221,7 @@ async def test_review_workspace_has_at_most_the_parents_authority(
     picked.mkdir()
     parent: Workspace = Workspace(LocalWorkspaceBackend(project))
     if authority != 'operator':
-        parent = AuthorityWorkspace(parent, lower_all=authority)
+        parent = AuthorityWorkspace(parent, authority=authority)
     if read_only:
         parent = ReadOnlyWorkspace(parent)
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), workspace=parent)

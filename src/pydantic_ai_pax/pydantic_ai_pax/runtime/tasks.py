@@ -121,7 +121,7 @@ async def review_workspace(ctx: RunContext[object], request: DelegationWorkspace
     lowered = folder_lowered_paths()
     if authority == 'operator' and not lowered:
         return workspace
-    return AuthorityWorkspace(workspace, lower_all=authority, lower=lowered)
+    return AuthorityWorkspace(workspace, authority=authority, path_authority=lowered)
 
 
 def task_tree(records: Sequence[DelegationTask]) -> list[tuple[int, DelegationTask]]:

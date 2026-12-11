@@ -91,7 +91,7 @@ async def _history(directory: Path) -> list[ModelMessage]:
     instruction_part = CAPABILITY_PART_TYPES['pydantic_ai.capability_instruction']
     assert issubclass(content_part, DataCapabilityPart) and issubclass(instruction_part, InstructionCapabilityPart)
     (directory / 'notes.md').write_text('Sunny.')
-    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(directory)), lower_all='none')
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(directory)), authority='none')
     workspace_source = await WorkspaceSource.from_workspace(workspace, 'notes.md')
     capability_parts: list[CapabilityPart] = [
         content_part(content='the page says hello', source=ToolResultSource(tool_name='fetch')),

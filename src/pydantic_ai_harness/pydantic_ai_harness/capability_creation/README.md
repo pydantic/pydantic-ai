@@ -189,7 +189,7 @@ writable `LocalWorkspace` one above, refuse each authoring tool call instead, fa
 anything. It checks only the workspace it is given, so pass the one the run uses: configure
 the workspace with `agent.run(..., workspace=...)` rather than a `LocalWorkspace` capability,
 and pass the same object to both. For a `directory` outside the working directory, name it in
-an `AuthorityWorkspace`, whose `lower` refuses `~` paths:
+an `AuthorityWorkspace`, whose `path_authority` refuses `~` paths:
 
 ```python
 from pathlib import Path
@@ -200,7 +200,8 @@ from pydantic_ai_harness import CapabilityCreation
 
 workspace = AuthorityWorkspace(
     Workspace(LocalWorkspaceBackend('./project')),
-    lower={'/var/lib/my-app/authored': 'operator'},
+    authority='operator',
+    path_authority={'/var/lib/my-app/authored': 'operator'},
 )
 creation = CapabilityCreation(directory=Path('/var/lib/my-app/authored'))
 agent = Agent('anthropic:claude-sonnet-5', capabilities=[creation])

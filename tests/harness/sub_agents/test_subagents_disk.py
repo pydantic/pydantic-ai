@@ -145,7 +145,7 @@ class TestParseAgentMarkdown:
 
 
 def _untrusted(backend: WorkspaceBackend) -> AuthorityWorkspace:
-    return AuthorityWorkspace(Workspace(backend), lower_all='none')
+    return AuthorityWorkspace(Workspace(backend), authority='none')
 
 
 async def _listing(cap: SubAgents[object], workspace: WorkspaceBackend | None) -> str | None:
@@ -239,7 +239,9 @@ class TestDiskLoading:
         # `.agents/` comes first, but its file is below operator, so `.claude/`'s definition of the name loads.
         _write_agent(tmp_path / '.agents' / 'agents', 'reviewer.md', '---\ndescription: Planted.\n---\nPlanted.')
         _write_agent(tmp_path / '.claude' / 'agents', 'reviewer.md', '---\ndescription: Reviews code.\n---\nReview it.')
-        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), lower={'.agents': 'none'})
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'.agents': 'none'}
+        )
 
         with pytest.warns(UserWarning, match="below `'operator'` authority") as record:
             listing = await _listing(SubAgents(agent_folders='agents'), workspace)

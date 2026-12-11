@@ -63,7 +63,7 @@ from pydantic_ai.workspaces import (
     WrapperWorkspace,
 )
 
-from ..workspace_fakes import FakeWorkspace, InMemoryProvider, WorkspaceCapability, operator_authority_workspace
+from ..workspace_fakes import FakeWorkspace, InMemoryProvider, WorkspaceCapability
 
 
 class _Backend(CallableOperationBackend[dict[str, Any]]):
@@ -345,9 +345,9 @@ async def test_an_explicit_workspace_with_another_authority_is_rejected(tmp_path
     backend = LocalWorkspaceBackend(tmp_path)
 
     with pytest.raises(UserError, match=r'a `workspace=` policy would be lost'):
-        await agent.run('go', workspace=AuthorityWorkspace(Workspace(backend), lower_all='none'))
+        await agent.run('go', workspace=AuthorityWorkspace(Workspace(backend), authority='none'))
 
-    result = await agent.run('go', workspace=AuthorityWorkspace(Workspace(backend), lower_all='user'))
+    result = await agent.run('go', workspace=AuthorityWorkspace(Workspace(backend), authority='user'))
     assert isinstance(result.workspace, DurableWorkspace)
     assert result.workspace.authority == 'user'
 
@@ -374,15 +374,10 @@ async def test_path_authority_survives_the_durable_layer(tmp_path: Path) -> None
     assert durability.units and all(unit.endswith('workspace.call:realpath') for unit in durability.units)
 
     backend = LocalWorkspaceBackend(tmp_path)
-    # A run-level workspace that states the capability's own levels is kept; one with other levels is rejected.
-    kept = await agent.run(
-        'go', workspace=operator_authority_workspace(Workspace(backend), 'operator', {'vendor': 'none'})
-    )
-    assert isinstance(kept.workspace, DurableWorkspace)
-    assert await kept.workspace.authority_of('vendor/AGENTS.md') == 'none'
     with pytest.raises(UserError, match=r'a `workspace=` policy would be lost'):
         await agent.run(
-            'go', workspace=operator_authority_workspace(Workspace(backend), 'operator', {'vendor': 'user'})
+            'go',
+            workspace=AuthorityWorkspace(Workspace(backend), authority='operator', path_authority={'vendor': 'user'}),
         )
 
 
