@@ -163,6 +163,9 @@ def _project_part(part: ModelRequestPart | ModelResponsePart) -> dict[str, Any]:
     dumped: dict[str, Any] = to_jsonable_python(part, bytes_mode='base64')
     if isinstance(part, ToolCallPart):
         dumped['args'] = part.args_as_dict()
+    if isinstance(part, CompactionPart):
+        # Its own `kind` field would collide with the part kind this projection is keyed by.
+        dumped['compaction_kind'] = dumped.pop('kind')
     return {'kind': part.part_kind} | {
         key: value for key, value in dumped.items() if key not in _INVISIBLE_PART_FIELDS and value is not None
     }

@@ -84,9 +84,11 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 
+from .._inline_snapshot import snapshot
 from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
+from ..hatchet_utils import EMBEDDED_ENGINE_CHECKSUMS, EMBEDDED_ENGINE_VERSION
 
 with try_import() as imports_successful:
     import grpc
@@ -140,20 +142,13 @@ with try_import() as imports_successful:
         _sort_sets,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.mcp import MCPToolset
+    from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
     from tests.mcp_server import mcp as test_mcp_server
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='hatchet-sdk not installed'),
     pytest.mark.xdist_group(name='hatchet'),
 ]
-
-
-EMBEDDED_ENGINE_VERSION = 'v0.114.2'
-"""The engine release the tests run against, pinned so CI doesn't pick up a new release on its own.
-
-Pinning also skips the SDK's lookup of the latest release, which leaks the redirect response it reads
-(`ResourceWarning: Implicitly cleaning up <HTTPError 302: 'Found'>` on Python 3.14+).
-"""
 
 
 class Prompt(BaseModel):
@@ -265,6 +260,7 @@ class App:
     run_failing_model: Standalone[Prompt, dict[str, str]]
     run_inline_tool: Standalone[Prompt, dict[str, bool]]
     inline_tool_contexts: list[str]
+    inline_in_flight_errors: list[str]
     after_run_durability: HatchetDurability[Any]
     run_after_run_failing: Standalone[Prompt, dict[str, str]]
     unserializable: Scenario
@@ -332,12 +328,16 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
 
     # `durable=False` runs a tool in the durable task itself instead of a child task.
     inline_tool_contexts: list[str] = []
+    inline_in_flight_errors: list[str] = []
     inline_durability = HatchetDurability[Any](hatchet)
     inline_agent = Agent(TestModel(), name='inline', capabilities=[inline_durability])
 
-    @inline_agent.tool_plain(durable=False)
-    async def where_am_i() -> str:
+    @inline_agent.tool(durable=False)
+    async def where_am_i(ctx: RunContext[Any]) -> str:
         inline_tool_contexts.append(type(hatchet.current_context).__name__)
+        with pytest.raises(UserError) as exc_info:
+            _ = ctx.in_flight
+        inline_in_flight_errors.append(str(exc_info.value))
         return 'here'
 
     @hatchet.durable_task(
@@ -376,6 +376,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         run_failing_model=run_failing_model,
         run_inline_tool=run_inline_tool,
         inline_tool_contexts=inline_tool_contexts,
+        inline_in_flight_errors=inline_in_flight_errors,
         after_run_durability=after_run_durability,
         run_after_run_failing=run_after_run_failing,
         unserializable=_build_unserializable(hatchet),
@@ -718,6 +719,13 @@ def _build_toolsets(hatchet: Hatchet) -> Scenario:
         toolsets=[mcp, DynamicToolset(_doubling_toolset, id='dynamic')],
         capabilities=[durability],
     )
+    return _scenario(hatchet, agent, durability)
+
+
+def _build_mcp_app(hatchet: Hatchet) -> Scenario:
+    """An MCP Apps tool, whose `tool_input` is built in its task."""
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(mcp_app_model(), name='mcp_app', toolsets=[mcp_app_toolset()], capabilities=[durability])
     return _scenario(hatchet, agent, durability)
 
 
@@ -1073,6 +1081,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
     CONTINUATION_MODELS.append(continuation_model)
     return {
         'toolsets': _build_toolsets(hatchet),
+        'mcp_app': _build_mcp_app(hatchet),
         'workspace': _build_workspace(hatchet, workspace_dir),
         'capability_operation': _build_capability_operation(hatchet),
         'reroute': _build_reroute(hatchet, 'reroute', 'rerouted'),
@@ -1156,7 +1165,11 @@ def app(tmp_path_factory: pytest.TempPathFactory) -> Iterator[App]:
     data_dir = tmp_path_factory.mktemp('hatchet') / 'postgres'
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setenv('SERVER_DEFAULT_TENANT_ENTITLEMENT_DURABLE_STREAMS', 'true')
-        embedded_config = EmbeddedHatchetConfig(version=EMBEDDED_ENGINE_VERSION, postgres_data_dir=str(data_dir))
+        embedded_config = EmbeddedHatchetConfig(
+            version=EMBEDDED_ENGINE_VERSION,
+            checksum=EMBEDDED_ENGINE_CHECKSUMS[embedded._sidecar_asset_name()],  # pyright: ignore[reportPrivateUsage]
+            postgres_data_dir=str(data_dir),
+        )
         hatchet = Hatchet.from_embedded(ClientConfig(embedded=embedded_config))
     app, workflows = _build_app(hatchet, tmp_path_factory.mktemp('workspace'))
     # The worker installs its own signal handlers; put pytest's back once it's done.
@@ -1478,9 +1491,15 @@ async def test_retry_on_model_errors_replaces_task_retries(app: App):
 
 
 async def test_non_durable_tool_runs_in_the_durable_task(app: App):
-    """A tool with `durable=False` runs in the durable task's own code, not in a child task."""
+    """A tool with `durable=False` runs in the durable task's own code, not in a child task, where `ctx.in_flight` is refused."""
     assert await _result(app.run_inline_tool) == {'ran': True}
     assert app.inline_tool_contexts == ['DurableContext']
+    # Hatchet identifies child tasks by spawn order, so work running alongside the run is refused (#14500).
+    assert app.inline_in_flight_errors == snapshot(
+        [
+            '`ctx.in_flight` is not supported in Hatchet runs yet: Hatchet identifies each recorded task by the order it starts in, so on recovery work running alongside the run could start its tasks in a different order and read the recorded result of another task (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+        ]
+    )
 
 
 async def test_outside_durable_task_is_transparent(app: App):
@@ -1552,6 +1571,11 @@ async def _run(app: App, name: str) -> dict[str, Any]:
 async def test_mcp_and_dynamic_toolset_tools_run_in_tasks(app: App):
     """Tools of an MCP server and of a `DynamicToolset` are listed and called from tasks, and their results return."""
     assert await _run(app, 'toolsets') == {'output': 'celsius_to_fahrenheit=212, double=42'}
+
+
+async def test_mcp_app_tool_input_crosses_into_its_task(app: App):
+    """The task has no message history, and `tool_input` still holds the model's arguments, not the hook's."""
+    assert await _run(app, 'mcp_app') == {'output': "{'city': 'a'}"}
 
 
 async def test_json_tool_argument_crosses_into_its_task(app: App):
