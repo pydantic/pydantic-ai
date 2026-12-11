@@ -1927,10 +1927,10 @@ class LoadedPlugin(Generic[DepsT]):
     commands: Commands
     status_segments: tuple[StatusSegment, ...]
     spinners: tuple[Spinner, ...]
-    key_bindings: tuple[KeyBinding, ...]
     model_providers: tuple[ModelProvider, ...]
     logins: tuple[PluginLogin, ...]
     side_panels: tuple[SidePanel, ...]
+    key_bindings: tuple[KeyBinding, ...] = ()
 
     @property
     def host(self) -> PluginHost[DepsT]:

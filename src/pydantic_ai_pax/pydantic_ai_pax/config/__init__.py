@@ -24,6 +24,7 @@ from pydantic_ai_pax.config.input_bindings import (
     QuestionPlacement,
     QuestionSubmit,
     canonical_key,
+    plugin_key,
 )
 from pydantic_ai_pax.config.theme_names import names
 
@@ -425,6 +426,11 @@ class Settings(BaseModel):
         ),
     )
 
+    @field_validator('plugin_bindings')
+    @classmethod
+    def _plugin_keys(cls, bindings: dict[str, str]) -> dict[str, str]:
+        return {action: plugin_key(key) for action, key in bindings.items()}
+
     @field_validator('accounts')
     @classmethod
     def validate_accounts(cls, value: list[AccountSettings]) -> list[AccountSettings]:
@@ -636,7 +642,22 @@ def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -
         values['footer_fields'] = [field for name in fields for field in FOOTER_FIELDS if field == name]
     if stored and isinstance(stored_bindings := values.get('input_bindings'), dict):
         values['input_bindings'] = _sanitize_stored_bindings(stored_bindings)
+    if stored and isinstance(stored_plugin_keys := values.get('plugin_bindings'), dict):
+        values['plugin_bindings'] = _sanitize_stored_plugin_keys(stored_plugin_keys)
     return Settings.model_validate(values)
+
+
+def _sanitize_stored_plugin_keys(raw: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Drop keys this build cannot bind, as a later build may have saved them; keep invalid types for validation."""
+    kept: dict[str, JsonValue] = {}
+    for action, key in raw.items():
+        if isinstance(key, str):
+            try:
+                plugin_key(key)
+            except ValueError:
+                continue
+        kept[action] = key
+    return kept
 
 
 _CODER_FACTORY = 'pydantic_ai_harness.coder:Coder'

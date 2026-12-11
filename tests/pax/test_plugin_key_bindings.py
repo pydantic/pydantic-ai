@@ -11,7 +11,7 @@ from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config import PluginSettings, resolve_settings
 from pydantic_ai_pax.config.input_bindings import plugin_key
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -19,6 +19,7 @@ from pydantic_ai_pax.plugins import KeyBinding, Plugin
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.dialog_script import Back, ScriptedDialogs, Type
 from tests.pax.test_live_prompt import editor
 
 pytestmark = pytest.mark.anyio
@@ -104,3 +105,74 @@ async def test_a_bound_key_runs_the_action_and_input_rebinds_it(tmp_path: Path) 
         await Keys.done.wait()
     await shell.loader.close('exit')
     assert 'broke' in output.getvalue()
+
+
+async def test_input_saves_a_typed_key(tmp_path: Path) -> None:
+    shell = shell_with_keys(tmp_path, io.StringIO())
+    await shell.loader.load_all()
+    menu = input_menu(shell.context, start_test=lambda: None, plugin_bindings=shell.loader.key_bindings())
+    choose = menu.actions['keys.select']
+    assert await choose(ScriptedDialogs([Back()])) == ()
+    for refused in ('x', 'enter'):
+        with pytest.raises(AssertionError):
+            await choose(ScriptedDialogs([Type(text=refused)]))
+    await choose(ScriptedDialogs([Type(text='Ctrl-X B')]))
+    assert shell.context.settings.plugin_bindings == {'keys.select': 'ctrl-x b'}
+    await shell.loader.close('exit')
+
+
+def test_a_saved_key_survives_and_a_key_this_build_cannot_bind_is_ignored(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('display.thinking', False)
+    assert store.load().plugin_bindings == {}, 'a store saved before the setting existed loads'
+    store.set('input.plugin_bindings', {'keys.select': 'alt-s'})
+    assert SettingsStore(store.path).load().plugin_bindings == {'keys.select': 'alt-s'}
+    assert resolve_settings({'input.plugin_bindings': {'keys.select': 'hyper-z'}}, stored=True).plugin_bindings == {}
+    with pytest.raises(ValueError):
+        resolve_settings({'input.plugin_bindings': {'keys.select': 'hyper-z'}})
+
+
+async def test_a_single_key_ends_a_started_chord() -> None:
+    ran: list[str] = []
+
+    def action(name: str) -> str:
+        ran.append(name)
+        return ''
+
+    async with editor() as (live, _, _):
+        live.plugin_chords = lambda: {'ctrl-x a': lambda: action('chord'), 'f3': lambda: action('single')}
+        for key in ('ctrl-x', 'f3', 'a'):
+            live.feed(key)
+        assert (ran, live.buffer.text) == (['single'], 'a')
+
+
+class Waits(Plugin):
+    started: ClassVar[anyio.Event]
+
+    def get_key_bindings(self) -> Sequence[KeyBinding]:
+        return (KeyBinding(name='wait', key='f3', description='Never returns', run=self.wait),)
+
+    async def wait(self) -> None:
+        self.started.set()
+        await anyio.sleep_forever()
+
+
+async def test_closing_the_session_cancels_a_running_action(tmp_path: Path) -> None:
+    Waits.started = anyio.Event()
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='waits', factory=f'{__name__}:Waits')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    shell.plugin_chords()['f3']()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await Waits.started.wait()
+        await shell.close('exit')

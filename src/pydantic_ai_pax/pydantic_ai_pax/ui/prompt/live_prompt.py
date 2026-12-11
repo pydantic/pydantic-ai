@@ -753,6 +753,7 @@ class LivePrompt:
         """Consume a chord prefix or its completion; any other second key acts on its own."""
         chords = {**self.plugin_chords(), **self.chords}
         if key in chords:
+            self._chord_prefix = ''
             self.notice = chords[key]()
             return True
         if self._chord_prefix:

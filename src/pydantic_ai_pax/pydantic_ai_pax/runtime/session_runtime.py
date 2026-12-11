@@ -1076,7 +1076,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _plan_approvals: HandleDeferredToolCalls[DepsT] | None = field(default=None, init=False, repr=False)
     _mid_turn_commands: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
     _steering: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
-    _key_tasks: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
+    _background_tasks: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
     _identity_pending: bool = field(default=False, init=False)
     _question_status: QuestionStatus[DepsT] = field(init=False, repr=False)
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
@@ -1189,6 +1189,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     async def close(self, reason: SessionEndReason) -> None:
         """Name the input this drops, end this session's plugins, and leave the process's live sessions."""
+        for task in self._background_tasks:
+            task.cancel()
+        await asyncio.gather(*self._background_tasks, return_exceptions=True)
         dropped = [
             *((text, ' (steering)') for text in self.session.unread_steering),
             *((entry.text, '') for entry in self._queued_prompts()),
@@ -1819,8 +1822,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def _run_key_binding(self, action: str) -> str:
         """Start the action from the input reader callback, which runs outside any task."""
         task = asyncio.create_task(self.loader.run_key_binding(action))
-        self._key_tasks.add(task)
-        task.add_done_callback(self._key_tasks.discard)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
         return ''
 
     def select(self, spans: Callable[[], Sequence[tuple[TextPart, int, int]]]) -> None:
@@ -1837,8 +1840,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             if block := transcript_block(part, messages):
                 event = TranscriptSelection(block=block, start=start, end=end)
                 task = asyncio.create_task(self.loader.fire(event))
-                self._key_tasks.add(task)
-                task.add_done_callback(self._key_tasks.discard)
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
 
     async def _serve_mid_turn(self, commands: MemoryObjectReceiveStream[str]) -> None:
         async with commands, create_task_group() as menus:

@@ -5,7 +5,7 @@ from collections.abc import Callable, Sequence
 from functools import partial
 
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config.input_bindings import BINDABLE_KEYS, InputAction, InputBindings, canonical_key
+from pydantic_ai_pax.config.input_bindings import BINDABLE_KEYS, InputAction, InputBindings, canonical_key, plugin_key
 from pydantic_ai_pax.plugins import KeyBinding
 from pydantic_ai_pax.plugins.menus import CloseMenu, Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
@@ -102,18 +102,27 @@ async def choose_binding(dialogs: Dialogs, *, context: CommandContext, action: I
 async def choose_plugin_binding(
     dialogs: Dialogs, *, context: CommandContext, action: str, binding: KeyBinding
 ) -> Sequence[str]:
-    """Save the key the user chose for a plugin's action."""
-    current = context.settings.plugin_bindings.get(action, binding.key)
-    keys = dict.fromkeys((binding.key, current, *BINDABLE_KEYS))
-    chosen = await dialogs.choose(
+    """Save the key the user typed for a plugin's action."""
+    bindings = context.settings.input_bindings
+    taken = {canonical_key(bindings.key(other)) for other in _ACTIONS}
+
+    def check(text: str) -> str | None:
+        try:
+            key = plugin_key(text)
+        except ValueError as error:
+            return str(error)
+        return 'An /input action already uses that key.' if key in taken else None
+
+    typed = await dialogs.text(
         title=f'Key for {action}',
-        options=tuple(Option(value=key, label=key) for key in keys),
-        current=current,
-        description=binding.description,
+        label='Key',
+        placeholder=binding.key,
+        check=check,
+        description=f'{binding.description}. One of {", ".join(BINDABLE_KEYS)}, or ctrl-x and a letter or digit.',
     )
-    if chosen is None:
+    if typed is None:
         return ()
-    saved = {**context.settings.plugin_bindings, action: chosen}
+    saved = {**context.settings.plugin_bindings, action: plugin_key(typed)}
     return (context.set_setting(['input.plugin_bindings', json.dumps(saved)]),)
 
 
