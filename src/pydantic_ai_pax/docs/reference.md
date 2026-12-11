@@ -2159,7 +2159,8 @@ in the folder the agent's commands run in and with their environment, which hold
 
 When your own agent (`pax -a`) registers a workspace capability that isn't on this machine, such as an
 `SSHWorkspace` or a sandbox capability, Pax can't run a `!` line there, so it refuses it and saves nothing,
-rather than run it here, where the agent's commands don't.
+rather than run it here, where the agent's commands don't. A workspace that a capability function returns is
+known only once a run starts, so Pax doesn't check it, and a `!` line still runs on this machine then.
 
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
 run in order with other queued input. `/help` lists the syntax.

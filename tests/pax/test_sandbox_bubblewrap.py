@@ -447,10 +447,12 @@ def test_a_group_that_supplies_the_workspace_is_where_shell_lines_cannot_run() -
     group = RemoteGroup([])
     assert unreachable_workspace([group], []) is group
     assert unreachable_workspace([RemoteGroup([], defer_loading=True)], []) is None
+    # The run takes its workspace from the first supplier, so a local one before the group lets the line run.
+    assert unreachable_workspace([LocalWorkspace(Path.cwd()), group], []) is None
 
 
-async def test_a_shell_line_runs_here_when_a_capability_function_comes_first(folder: Path, tmp_path: Path) -> None:
-    """A capability function's workspace is known only once a run starts, so a `!` line runs here as before."""
+async def test_a_capability_function_first_does_not_let_a_shell_line_run_here(folder: Path, tmp_path: Path) -> None:
+    """A capability function's workspace is known only once a run starts; the `SSHWorkspace` after it still refuses."""
 
     def later(ctx: RunContext[None]) -> AbstractCapability[None] | None:  # pragma: no cover
         return None
@@ -466,8 +468,8 @@ async def test_a_shell_line_runs_here_when_a_capability_function_comes_first(fol
         shell.send_input(line)
     assert await shell.run() == 'exit'
 
-    assert 'Shell command and output saved for the next prompt' in output.getvalue()
-    assert (folder / 'ran').exists()
+    assert 'Nothing ran.' in output.getvalue()
+    assert not (folder / 'ran').exists()
 
 
 async def test_a_shell_line_runs_here_in_the_agents_own_local_workspace(folder: Path, tmp_path: Path) -> None:
