@@ -1210,7 +1210,7 @@ def _refuse_requests(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail the test if any HTTP request is sent: the Hugging Face client sends through `httpx`."""
 
     async def send(*_args: object, **_kwargs: object) -> NoReturn:
-        raise AssertionError('a request left the process')
+        raise AssertionError('a request left the process')  # pragma: no cover
 
     monkeypatch.setattr(httpx.AsyncClient, 'send', send)
 
