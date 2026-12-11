@@ -21,7 +21,7 @@ from inline_snapshot import snapshot
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, FunctionToolset
-from pydantic_ai.capabilities import Capability
+from pydantic_ai.capabilities import Capability, CompactionThreshold
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -2077,10 +2077,9 @@ class TestAgentIntegration:
         )
         compaction: SummarizingCompaction[object] = SummarizingCompaction(
             model=FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('earlier turns')])),
-            max_messages=4,
             keep_messages=2,
         )
-        agent = Agent(FunctionModel(respond), capabilities=[cap, compaction])
+        agent = Agent(FunctionModel(respond), capabilities=[cap, CompactionThreshold(tokens=1), compaction])
 
         @agent.tool_plain
         def dump(tag: str) -> str:

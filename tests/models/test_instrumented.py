@@ -80,6 +80,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 
@@ -1038,9 +1039,59 @@ def test_messages_to_otel_message_parts_tool_availability_delta(include_content:
     [system_message, user_message] = settings.messages_to_otel_messages(messages)
     assert system_message['role'] == 'system'
     assert system_message['parts'] == snapshot(
-        [{'type': 'text', 'content': 'Tool availability changed: +lookup_exchange_rate'}]
+        [
+            {
+                'type': 'text',
+                'content': 'Tool availability changed: +lookup_exchange_rate',
+                'kind': 'tool-availability-delta',
+            }
+        ]
     )
     assert user_message['role'] == 'user'
+
+
+async def test_tool_availability_announcement_on_a_model_without_tool_addition_is_not_marked(capfire: CaptureLogfire):
+    """A model with no native tool addition reads the reveal as a system prompt, which the request span records unmarked.
+
+    The span records the history `prepare_messages` produced, so the `ToolAvailabilityDeltaPart` is already the
+    announcement the model saw and carries no `kind`. Only the stored history's rendering of the delta does.
+    """
+    announcement = 'The following tool(s) are now available: `later`'
+
+    def later() -> str:
+        return 'later ran'  # pragma: no cover
+
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    def unlock() -> str:
+        toolset.add_function(later, name='later')
+        return 'unlocked'
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('unlock', {}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond, profile={'supports_inline_system_prompts': True}),
+        toolsets=[toolset],
+        capabilities=[Instrumentation(settings=InstrumentationSettings(version=5))],
+    )
+    result = await agent.run('go')
+
+    stored = InstrumentationSettings(version=5).messages_to_otel_messages(result.all_messages())
+    assert [part for message in stored for part in message['parts'] if 'kind' in part] == snapshot(
+        [{'type': 'text', 'content': 'Tool availability changed: +later', 'kind': 'tool-availability-delta'}]
+    )
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    request_inputs = [
+        span['attributes']['gen_ai.input.messages'] for span in spans if 'gen_ai.input.messages' in span['attributes']
+    ]
+    sent = [part for message in request_inputs[-1] for part in message['parts'] if part.get('content') == announcement]
+    assert sent == [{'type': 'text', 'content': announcement}]
+    assert not [part for inputs in request_inputs for message in inputs for part in message['parts'] if 'kind' in part]
 
 
 def test_messages_to_otel_messages_leave_out_instruction_baselines():

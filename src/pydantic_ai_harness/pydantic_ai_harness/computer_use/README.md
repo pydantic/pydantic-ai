@@ -196,6 +196,14 @@ For the `zoom` and `cursor_position` actions, also implement
   is told so.
 - A drag must finish within one run, approvals included: when a run ends, held mouse buttons are released.
 
+## Telemetry
+
+`ComputerUse` emits no spans of its own. Core's tool-call spans record each `computer` call.
+
+- **Events.** `ActionsPerformedEvent` and `DisplayRestartedEvent`, in the `computer_use` namespace, as listed under [Events](#events). They are sent from workflow code, so a retried durable step doesn't send them twice.
+- **Display setup.** The first use starts the display (Xvfb) and installs missing packages with `apt-get`, which can take minutes. It happens while the tool is prepared, outside any tool call, and is not traced.
+- **Logging.** If releasing a pressed mouse button at the end of a run fails, a warning is logged through `logging`.
+
 ## API reference
 
 ::: pydantic_ai_harness.computer_use.ComputerUse

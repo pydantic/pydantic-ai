@@ -56,6 +56,7 @@ from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_pax.builtin_plugins.sandbox.bubblewrap import (
     BUBBLEWRAP_FEATURE,
     bubblewrap_missing,
+    bubblewrapped,
     wrap_in_bubblewrap,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import (
@@ -231,6 +232,9 @@ class _ConversationSandbox(ConversationWorkspace[None]):
 
     def local_wrapper(self) -> LocalWrapper[None] | None:
         return wrap_in_bubblewrap if self.plugin.bubblewrap() else None
+
+    def local_shell_line_workspace(self, local: WorkspaceBackend) -> ShellLineWorkspace:
+        return ShellLineWorkspace(workspace=bubblewrapped(local), name='the bubblewrap wrapper')
 
     def _instructions(self, ctx: RunContext[None]) -> str:
         if (ref := _owned(ctx.workspace.ref)) is None:
@@ -669,7 +673,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             "Bubblewrap is on: from the next turn, the agent's commands and file tools run in a bubblewrap wrapper "
             'around the folder of each conversation on this machine. They can write only inside that folder and '
             "share this machine's network. It is best effort, not a security boundary: they still run as you, "
-            'and can read your files. ! lines are yours and run without it. ' + BUBBLEWRAP_OFF
+            'and can read your files. ! lines run in it too. ' + BUBBLEWRAP_OFF
         )
 
     async def _computer_use(self, *, on: bool) -> str:

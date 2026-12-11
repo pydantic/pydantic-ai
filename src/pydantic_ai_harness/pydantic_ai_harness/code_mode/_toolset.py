@@ -21,7 +21,6 @@ from typing_extensions import TypedDict, TypeIs
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import DurabilityEngineSpec
-from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolRetryError, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature
@@ -222,26 +221,12 @@ def downgrade_read_write_mounts(mount: CodeModeMount) -> CodeModeMount:
     return _downgrade_mount(mount)
 
 
-def _active_durability(ctx: RunContext[object]) -> list[BaseDurabilityCapability[object]]:
-    """The run's durability capabilities whose durable container is executing this code."""
-    return [
-        capability
-        for capability in ctx.capabilities.values()
-        if isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
-    ]
-
-
-def in_durable_execution(ctx: RunContext[object]) -> bool:
-    """Whether a durable executor is active, where streamed execution tiers must stay disabled."""
-    return bool(_active_durability(ctx))
-
-
 def _in_replayed_durable_code(ctx: RunContext[object]) -> bool:
     """Whether this code runs in a durable container the engine replays, where an elapsed-time limit could diverge.
 
     Engines that run container code once, such as Prefect and Render Workflows, keep the limit.
     """
-    return any(capability.engine_spec.replays_orchestrator_code for capability in _active_durability(ctx))
+    return ctx.durability.replays_code
 
 
 def _in_temporal_agent_workflow(ctx: RunContext[object]) -> bool:
@@ -249,7 +234,7 @@ def _in_temporal_agent_workflow(ctx: RunContext[object]) -> bool:
 
     TODO(v3): remove with the deprecated `TemporalAgent`, whose runs have no capability to declare an engine spec.
     """
-    return not _active_durability(ctx) and in_temporal_workflow()
+    return not ctx.durability.active and in_temporal_workflow()
 
 
 def _blocks_thread_wakeups(ctx: RunContext[object]) -> bool:
@@ -259,9 +244,7 @@ def _blocks_thread_wakeups(ctx: RunContext[object]) -> bool:
     holds orchestrator code until the sandbox suspends. A snippet's turns therefore run in their own durable
     units where they can.
     """
-    return any(
-        not capability.engine_spec.thread_wakeable_loop for capability in _active_durability(ctx)
-    ) or _in_temporal_agent_workflow(ctx)
+    return not ctx.durability.thread_wakeable_loop or _in_temporal_agent_workflow(ctx)
 
 
 def _durable_run_ending_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
@@ -271,17 +254,10 @@ def _durable_run_ending_error_types(ctx: RunContext[object]) -> tuple[type[BaseE
     error the model can't fix, such as an engine refusing to wait for an external event, fails the run as
     it does for a direct tool call, rather than reaching the model as a retry a `try/except` can hide.
     """
-    capabilities = _active_durability(ctx)
-    if not capabilities:
+    durability = ctx.durability
+    if not durability.active:
         return ()
-    return (
-        UserError,
-        *(
-            error_type
-            for capability in capabilities
-            for error_type in capability.engine_spec.nondeterminism_error_types
-        ),
-    )
+    return (UserError, *durability.nondeterminism_error_types)
 
 
 def _refuse_storeless_server(unbounded: DurabilityEngineSpec | None) -> None:
@@ -1572,7 +1548,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
         A durable workflow replays its code, so store I/O there would need to be deterministic.
         """
-        return None if in_durable_execution(ctx) else self._repl
+        return None if ctx.durability.active else self._repl
 
     def _capability_id(self, ctx: RunContext[AgentDepsT]) -> str | None:
         """The id `capability` is registered under this run, so `run_code` is attributed to it."""
@@ -1584,7 +1560,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """`CodeMode`'s `monty_turn` operation for this run, or `None` when it isn't bound.
 
         It is bound only for a `CodeMode` with an `id` that was on the agent when it was built, so one a
-        `DynamicCapability` returns has none. It also needs one of the run's durability capabilities to be
+        `DynamicCapability` returns has none. It also needs the run's durability capability to be
         executing this code: another engine's dispatcher, such as an inner agent's `TemporalDurability` in an
         Azure Durable Task orchestration, runs the turn inline outside its own durable container.
         """
@@ -1593,7 +1569,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         capability = self.capability
         if (
             not isinstance(capability, CodeMode)
-            or not in_durable_execution(ctx)
+            or not ctx.durability.active
             or durable_operation_dispatch(ctx, capability, 'monty_turn') is None
         ):
             return None
@@ -1646,7 +1622,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         if self._turn_operation(ctx) is None:
             blockers.append(
                 'give `CodeMode` an `id` and add it to the agent directly, not from a `DynamicCapability`'
-                if in_durable_execution(ctx)
+                if ctx.durability.active
                 else f'add {spec.engine_name} durability to the agent that runs `CodeMode`'
             )
         if blockers:
@@ -1802,7 +1778,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         sequential_tools = {name for name, td in callable_defs.items() if td.sequential}
 
         speculation = self.speculation
-        if speculation is not None and not in_durable_execution(ctx):
+        if speculation is not None and not ctx.durability.active:
             # The code is complete here, so every literal eligible call not already in flight
             # launches now; the snippet's sequential awaits then collect from tasks that are all
             # already running instead of blocking one another.
