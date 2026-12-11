@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, dataclass, field
 from typing import Annotated, Any, TypeVar, assert_never
 
 from pydantic import GetPydanticSchema
@@ -173,6 +173,14 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     since their tool names are the same.
     """
 
+    _scan_limit_warned: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether a truncated search has already warned, so a long session warns once, not once per search.
+
+    `_search` builds a new `ConversationSearchToolset` for every call, so the state it would keep is
+    handed to that toolset and read back from it, rather than living there. A
+    `ConversationSearchToolset` used directly still warns once per instance.
+    """
+
     def __post_init__(self) -> None:
         if self.scope is None:
             warn_default_changed(
@@ -208,7 +216,11 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     @durable_operation('search')
     async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
         toolset = self._build_toolset(ConversationSearchToolset[AgentDepsT])
-        return await toolset.search_conversation_history(ctx, query, run_id)
+        # The toolset is new for every search, so the "already warned" state lives here instead.
+        toolset._scan_limit_warned = self._scan_limit_warned  # pyright: ignore[reportPrivateUsage]
+        result = await toolset.search_conversation_history(ctx, query, run_id)
+        self._scan_limit_warned = toolset._scan_limit_warned  # pyright: ignore[reportPrivateUsage]
+        return result
 
     def _build_toolset(self, toolset_type: type[ToolsetT]) -> ToolsetT:
         return toolset_type(
