@@ -373,6 +373,28 @@ def test_a_durable_operation_context_carries_the_capability_id():
     ] * 2
 
 
+@pytest.mark.parametrize('named', [False, True], ids=['tool-unit', 'durable-operation'])
+def test_attributed_to_on_a_durable_units_context(named: bool):
+    """A unit's context carries a capability only for the capability's own durable operation, which it then belongs to.
+
+    Without one, as for a tool's unit, it's attributed like a bare context: what it enqueues stays guarded in the
+    unit, so only the spans' capability changes. A unit test: the restored context is built directly, as an engine does.
+    """
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    owner = {'_capability': TraceBeforeRun(id='ops')} if named else {}
+    ctx = DurableRunContext[None](deps=None, tracer=provider.get_tracer('test'), trace_include_content=False, **owner)
+
+    if named:
+        with pytest.raises(UserError, match='already belongs to capability'):
+            ctx.attributed_to(TraceBeforeRun(id='prep'))
+    else:
+        ctx.attributed_to(TraceBeforeRun(id='prep')).instrumentation.record_decision('example decided')
+        [span] = exporter.get_finished_spans()
+        assert (span.attributes or {})[CAPABILITY_ID] == 'prep'
+
+
 async def test_application_code_gets_a_user_error(instrumented: Instrumented):
     """A tool the application registered isn't a capability's, so it uses `logfire.span` or its own tracer instead."""
     instrumentation, exporter = instrumented(True)

@@ -334,7 +334,7 @@ class RunInstrumentation:
         if isinstance(ctx, DurableRunContext):
             # The registry of capabilities doesn't cross a durable boundary, so only a capability the engine named
             # on the context (a durable operation's) can be attributed, by its own id.
-            capability = ctx.__dict__.get('_capability')
+            capability = ctx._own_capability()  # pyright: ignore[reportPrivateUsage]
             if capability is None:
                 return {}
             capability_id = capability.id

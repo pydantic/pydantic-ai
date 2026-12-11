@@ -1242,7 +1242,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         """
         # A hook's context names its capability; a capability's tool is stamped with its id, even one this run can't
         # find, which still makes the tool the capability's, not the application's.
-        if (owner := self._capability) is not None or (owner := self._dispatched_tool_capability_id()) is not None:
+        if (owner := self._own_capability()) is not None or (
+            owner := self._dispatched_tool_capability_id()
+        ) is not None:
             raise UserError(
                 f'This context already belongs to capability {owner!r}, and a capability cannot act as another one. '
                 'Use the context as it is: it already records and enqueues for its own capability. To call a hook '
@@ -1271,12 +1273,20 @@ class RunContext(Generic[RunContextAgentDepsT]):
         tool_capability_id = self._dispatched_tool_capability_id()
         return tool_capability_id if tool_capability_id in self.capabilities else None
 
+    def _own_capability(self) -> AbstractCapability[RunContextAgentDepsT] | None:
+        """The capability this context was attributed to, or `None`.
+
+        Read so that a durable unit's context, which carries one only for a capability's own operation, doesn't raise.
+        """
+        return self.__dict__.get('_capability')
+
     def _dispatched_tool_capability_id(self) -> str | None:
         """The capability id stamped on the tool this context is for, whether or not the run has that capability."""
         if (
-            (tool_name := self._dispatched_tool_name or self.tool_name) is not None
-            and self.tool_manager is not None
+            # The tool manager first: a durable unit's context has none, and may not carry the tool's name either.
+            self.tool_manager is not None
             and self.tool_manager.tools is not None
+            and (tool_name := self._dispatched_tool_name or self.tool_name) is not None
             and (tool := self.tool_manager.tools.get(tool_name)) is not None
         ):
             # `CapabilityOwnedToolset` stamps the owning capability's run id on the tool definition,
