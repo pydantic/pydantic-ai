@@ -257,7 +257,9 @@ To search an instrumented agent's past runs in Logfire, with nothing stored loca
 `service_name` is required; `agent_name` and `conversation_ids` (an allowlist; empty searches nothing) narrow every
 query further, and the model never chooses the scope. A Logfire read token reads its whole project, so the token's
 project, not the source, is the boundary: use one project per tenant or pass each user's `conversation_ids`. The
-traces need message content (`include_content=True`, the default) and instrumentation version 3 or later. Optional:
+traces need message content (`include_content=True`, the default) and instrumentation version 3 or later. A run's
+span holds its history as it stood at the end, so messages compacted away within a run are not searchable; use
+`StepPersistence` with `SqliteIndexedHistorySource` for agents that compact within a run. Optional:
 `lookback=timedelta(days=30)`, `max_runs=20` (whole conversations read and ranked per search).
 
 Gotchas:

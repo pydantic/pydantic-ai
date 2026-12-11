@@ -38,6 +38,8 @@ from pydantic_ai_harness.conversation_search import ConversationSearchToolset, L
 
 from ...conftest import IsDatetime
 
+SPAN = '00000000000000a1'
+
 
 class FakeClient:
     def __init__(self, rows: list[dict[str, object]] | None = None) -> None:
@@ -131,7 +133,7 @@ def _ctx(conversation_id: str | None) -> RunContext[None]:
 async def _history(messages: object) -> list[ModelMessage]:
     """Rebuild stored trace messages through the public `run_history`, with the run owning every message."""
     client = FakeClient([{'messages': messages, 'new_index': 0}])
-    return await LogfireHistorySource(client, service_name='svc').run_history(run_id='s1')
+    return await LogfireHistorySource(client, service_name='svc').run_history(run_id=SPAN)
 
 
 class TestTraceMessages:
@@ -246,9 +248,9 @@ class TestLogfireHistorySource:
         source = LogfireHistorySource(
             client, service_name="o'svc", agent_name='support', conversation_ids=['c2', 'c1', 'c1'], max_runs=7
         )
-        await source.search('Courier weight', conversation_id='c1', run_id='span-9', limit=3, context_lines=1)
+        await source.search('Courier weight', conversation_id='c1', run_id='00000000000000a9', limit=3, context_lines=1)
         await source.list_runs()
-        await source.run_history(run_id='span-9')
+        await source.run_history(run_id='00000000000000a9')
         for sql, _ in client.calls:
             assert "service_name = 'o''svc'" in sql
             assert "attributes->>'gen_ai.agent.name' = 'support'" in sql
@@ -256,7 +258,7 @@ class TestLogfireHistorySource:
         search_sql, search_limit = client.calls[0]
         assert search_limit == 7
         assert "attributes->>'gen_ai.conversation.id' = 'c1'" in search_sql
-        assert "span_id = 'span-9'" in search_sql
+        assert "span_id = '00000000000000a9'" in search_sql
         assert "strpos(lower(attributes->>'pydantic_ai.all_messages'), 'courier') > 0" in search_sql
         assert "strpos(lower(attributes->>'pydantic_ai.all_messages'), 'weight') > 0" in search_sql
         assert 'WHERE best = 1 ORDER BY hits DESC, start_timestamp DESC' in search_sql
@@ -356,9 +358,17 @@ class TestLogfireHistorySource:
 
     async def test_run_history_returns_the_runs_own_messages(self) -> None:
         client = FakeClient([{'messages': [_user('old'), _user('new')], 'new_index': '1'}])
-        history = await LogfireHistorySource(client, service_name='svc').run_history(run_id='s1')
+        history = await LogfireHistorySource(client, service_name='svc').run_history(run_id=SPAN)
         assert history == [ModelRequest(parts=[UserPromptPart(content='new', timestamp=IsDatetime())])]
-        assert await LogfireHistorySource(FakeClient(), service_name='svc').run_history(run_id='nope') == []
+        assert await LogfireHistorySource(FakeClient(), service_name='svc').run_history(run_id='0000000000000bad') == []
+
+    @pytest.mark.parametrize('run_id', ["x' OR 1=1 --", '0000000000000a1\\', 'span-1', '00000000000000A1'])
+    async def test_a_run_id_that_is_not_a_span_id_matches_nothing_without_a_query(self, run_id: str) -> None:
+        client = FakeClient([_run(SPAN, 'c1', [_user('alpha')])])
+        source = LogfireHistorySource(client, service_name='svc')
+        assert await source.search('alpha', conversation_id=None, run_id=run_id, limit=3, context_lines=0) == []
+        assert await source.run_history(run_id=run_id) == []
+        assert client.calls == []
 
     async def test_through_conversation_search(self) -> None:
         client = FakeClient([_run('span-2', 'c1', [_user('which courier for 31 kg?'), _assistant('use freight')])])
@@ -394,7 +404,7 @@ class TestLogfireHistorySource:
         empty: dict[str, object] = {'role': 'user', 'parts': []}
         client = FakeClient([{'messages': [empty, _user('first own'), empty, _user('second own')], 'new_index': 1}])
         source = LogfireHistorySource(client, service_name='svc')
-        assert await source.run_history(run_id='s1') == [
+        assert await source.run_history(run_id=SPAN) == [
             ModelRequest(parts=[UserPromptPart(content='first own', timestamp=IsDatetime())]),
             ModelRequest(parts=[]),
             ModelRequest(parts=[UserPromptPart(content='second own', timestamp=IsDatetime())]),

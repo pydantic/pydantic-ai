@@ -9,6 +9,7 @@ indexed locally: Logfire narrows the runs, and the matching messages are ranked 
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -38,16 +39,18 @@ from pydantic_ai_harness.conversation_search._source import HistoryMatch
 from pydantic_ai_harness.conversation_search._toolset import DEFAULT_BM25_B, DEFAULT_BM25_K1, format_message
 from pydantic_ai_harness.step_persistence import RunRecord
 
-__all__ = ['LogfireHistorySource', 'LogfireQueryClient']
+__all__ = ['LogfireHistorySource']
 
 DEFAULT_LOOKBACK = timedelta(days=30)
 DEFAULT_MAX_RUNS = 20
 MIN_SELECTING_TERM_LENGTH = 3
 MAX_LISTED_RUNS = 10_000
+# A run id is the run span's id, 16 lowercase hex characters.
+_SPAN_ID = re.compile(r'[0-9a-f]{16}')
 
 
-class LogfireQueryClient(Protocol):
-    """The part of `logfire.query_client.AsyncLogfireQueryClient` this source uses."""
+class _AsyncQueryClient(Protocol):
+    """The part of `logfire.query_client.AsyncLogfireQueryClient` this source uses (not the synchronous client)."""
 
     async def query_json_rows(
         self,
@@ -57,6 +60,15 @@ class LogfireQueryClient(Protocol):
         max_timestamp: datetime | None = None,
         limit: int | None = None,
     ) -> Mapping[str, object]: ...  # pragma: no cover
+
+
+def _valid_run_id(run_id: str | None) -> bool:
+    """Whether `run_id` can be a span id.
+
+    The Logfire query API takes no bound parameters, so the model-supplied run id is checked here before it is quoted
+    into the SQL; anything else matches no run.
+    """
+    return run_id is None or _SPAN_ID.fullmatch(run_id) is not None
 
 
 def _literal(value: str) -> str:
@@ -184,11 +196,15 @@ class LogfireHistorySource:
     Matching runs in Logfire is a substring match on the stored history, so the search covers every message that
     reached Logfire, with no limit on how many are scanned. Conversations holding more of the query's words are read
     first, one run each, since a later run carries the earlier runs' messages again.
+
+    Logfire stores each run's history as it stood when the run ended, so messages a compaction dropped during that run
+    are not searchable, and `run_history` returns the summary that replaced them. When an agent compacts within a run,
+    use `StepPersistence` with `SqliteIndexedHistorySource` instead.
     """
 
     def __init__(
         self,
-        client: LogfireQueryClient,
+        client: _AsyncQueryClient,
         *,
         service_name: str,
         agent_name: str | None = None,
@@ -253,7 +269,7 @@ class LogfireHistorySource:
     ) -> list[HistoryMatch]:
         """Return up to `limit` BM25-ranked matches for `query` from the conversations holding the most of its words."""
         terms = list(dict.fromkeys(tokenize(query)))
-        if not terms:
+        if not terms or not _valid_run_id(run_id):
             return []
         text = "lower(attributes->>'pydantic_ai.all_messages')"
         # Words under 3 characters ("we", "a") match nearly every run, so they don't select runs, unless nothing else
@@ -295,7 +311,13 @@ class LogfireHistorySource:
         ]
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
-        """Return the messages the run added, from its span's history. An unknown or out-of-scope `run_id` yields `[]`."""
+        """Return the messages the run added, from its span's history. An unknown or out-of-scope `run_id` yields `[]`.
+
+        The history is the run's as it stood when the run ended: if a compaction ran during the run, this holds its
+        summary, not the messages it dropped.
+        """
+        if not _valid_run_id(run_id):
+            return []
         sql = (
             "SELECT attributes->'pydantic_ai.all_messages' AS messages, "
             "attributes->>'pydantic_ai.new_message_index' AS new_index "
