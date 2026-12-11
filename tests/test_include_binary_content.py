@@ -417,6 +417,7 @@ CASES = [
                             'timestamp': IsStr(),
                             'outcome': 'success',
                             'retry': None,
+                            'answered_by': None,
                             'part_kind': 'tool-return',
                             'attachments': [
                                 {
