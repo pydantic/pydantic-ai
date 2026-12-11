@@ -36,6 +36,7 @@ import warnings
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from itertools import islice
 from typing import TYPE_CHECKING, Final, Literal, NewType, get_args
 
 from ._warnings import PydanticAIDeprecationWarning
@@ -820,16 +821,19 @@ _system_voice_tags: tuple[str, ...] = (SYSTEM_TAG, CONTEXT_TAG, CONTEXT_DIFF_TAG
 """The tags whose content speaks in system voice: core's own, and any added with `add_system_voice_tag`."""
 
 
-def _lookalike_pattern(voice_tags: tuple[str, ...]) -> re.Pattern[str]:
+def _lookalike_pattern(voice_tags: tuple[str, ...], *, after_mark: bool = False) -> re.Pattern[str]:
     # An opener or closer of a system-voice tag or data frame, in any case or spacing, also cut off at the end of the
     # text. A closer counts too: inside a frame the framework wrote, a copied `</pyai:tool_result>` or `</system>` can
     # end that frame early in the model's reading, leaving the text after it outside.
+    # With `after_mark`, the tag must follow a `_MARK`, and one also cuts it off: see `neutralize_lookalike_frames`.
     tags = (*voice_tags, *_NOTED_DATA_TAGS)
     names = '|'.join(re.escape(tag).replace(':', r'\s*:\s*') for tag in sorted(tags, key=len, reverse=True))
-    return re.compile(rf'<\s*(?:(?P<tag>{names})|/\s*(?P<closer>{names}))(?=[\s/>]|$)', re.IGNORECASE)
+    mark = r'\x00' if after_mark else ''
+    return re.compile(rf'{mark}<\s*(?:(?P<tag>{names})|/\s*(?P<closer>{names}))(?=[\s/>{mark}]|$)', re.IGNORECASE)
 
 
 _lookalike_frame: re.Pattern[str] = _lookalike_pattern(_system_voice_tags)
+_marked_lookalike_frame: re.Pattern[str] = _lookalike_pattern(_system_voice_tags, after_mark=True)
 
 
 def add_system_voice_tag(name: str) -> None:
@@ -841,7 +845,7 @@ def add_system_voice_tag(name: str) -> None:
     Raises:
         UserError: If `name` isn't lowercase snake_case, or ends in the reserved `_diff`.
     """
-    global _system_voice_tags, _lookalike_frame
+    global _system_voice_tags, _lookalike_frame, _marked_lookalike_frame
 
     if error := model_visible_name_error(name, what='System-voice tag names'):
         raise UserError(error)
@@ -852,6 +856,7 @@ def add_system_voice_tag(name: str) -> None:
             return
         tags = (*_system_voice_tags, name, f'{name}{_DIFF_SUFFIX}')
         _lookalike_frame = _lookalike_pattern(tags)
+        _marked_lookalike_frame = _lookalike_pattern(tags, after_mark=True)
         _system_voice_tags = tags
 
 
@@ -938,6 +943,14 @@ def lookalike_tags(text: str) -> list[str]:
 _TAG_START: Final = re.compile('[' + re.escape(''.join(_COULD_FOLD_TO_A_TAG)) + ']')
 """A character that could start a tag `_comparable` reads, encoded or not."""
 
+_BEFORE_TAG_START: Final = re.compile(f'(?={_TAG_START.pattern})')
+
+_MARK: Final = '\x00'
+"""Put before each possible tag start by `neutralize_lookalike_frames`, to cut the text into the pieces it reads.
+
+`_comparable` keeps it as it is, and nothing folds into it or across it, so the folded text keeps one per piece.
+"""
+
 
 def neutralize_lookalike_frames(text: str) -> str:
     """`text` with every framing tag in it escaped, in any spelling the lookalike check reads as one.
@@ -952,24 +965,31 @@ def neutralize_lookalike_frames(text: str) -> str:
     length of the text, and a tag cut off there counts, as one cut off at the end of the text does.
 
     Plain ASCII text without an `&` is the common case, and `_comparable` leaves it as it is: one pattern pass over it
-    finds every tag, without a step per `<`.
+    finds every tag, without a step per `<`. Other text gets a `_MARK` before each possible tag start, is folded and
+    searched once, and each tag found is mapped back by the number of marks before it: every pass over the text is a
+    C-level one, and the Python-level steps are one per tag found, however many `<`s the text holds.
     """
     if text.isascii() and '&' not in text:
         return neutralize_tags(_lookalike_frame.sub(_escape_opener, text))
+    # A mark already in the text would be read as one of ours: `\x01` reads the same to the pattern.
+    folded = _comparable(_BEFORE_TAG_START.sub(_MARK, text.replace(_MARK, '\x01')))
     pieces: list[str] = []
     last = 0
     starts = _TAG_START.finditer(text)
-    following = next(starts, None)
-    while following is not None:
-        start = following.start()
-        following = next(starts, None)
-        if text[start] in '&\uff06\ufe60':
-            continue
-        segment = text[start : following.start() if following else len(text)]
-        if _lookalike_frame.match(_comparable(segment)) is not None:
-            pieces.append(text[last:start])
+    read = 0  # How many entries of `starts` have been taken.
+    marks = 0  # How many marks come before `position` in `folded`.
+    position = 0
+    for match in _marked_lookalike_frame.finditer(folded):
+        marks += folded.count(_MARK, position, match.start())
+        position = match.start()
+        # Skip to the tag start this mark was put before, without a Python-level step per tag start skipped.
+        start = next(islice(starts, marks - read, None))
+        read = marks + 1
+        # An entity-encoded tag, which the model reads as text, is left as it is.
+        if start.group() not in '&\uff06\ufe60':
+            pieces.append(text[last : start.start()])
             pieces.append('&lt;')
-            last = start + 1
+            last = start.start() + 1
     pieces.append(text[last:])
     return neutralize_tags(''.join(pieces))
 
