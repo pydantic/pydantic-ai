@@ -1521,6 +1521,20 @@ class TestTracing:
             **expected,
         }
 
+    async def test_a_hook_called_directly_records_through_an_attributed_context(self):
+        """A test that calls the hook itself attributes the context it built, as a hook's own context is during a run."""
+        tracer, exporter = _recording_tracer()
+        guard = SpendLimits(budgets=[Budget(usd=Decimal('0.001'))], price=lambda r: Decimal('1'))
+        await _record(guard)
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=tracer)
+
+        with pytest.raises(SpendLimitExceeded):
+            await guard.before_model_request(ctx.attributed_to(guard), _request_context())
+
+        span = _only_span(exporter)
+        assert span.name == 'spend budget exhausted'
+        assert dict(span.attributes or {})['pydantic_ai.capability.id'] == 'spend_limits'
+
     async def test_the_scope_key_is_content(self):
         tracer, exporter = _recording_tracer()
         guard = SpendLimits(
