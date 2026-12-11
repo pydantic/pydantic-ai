@@ -499,6 +499,28 @@ class TestPermissions:
         """macOS and Windows find `SUDO` as `sudo` by default, so `ask_commands` are searched for ignoring case."""
         assert await _verdict(command, [], 'auto') == verdict
 
+    @pytest.mark.parametrize(
+        ('command', 'verdict'),
+        [
+            ('git.exe push', 'ask'),
+            ('GIT.EXE push origin', 'ask'),
+            ('git.cmd reset --hard', 'ask'),
+            ('C:\\Program Files\\Git\\bin\\git.exe push', 'ask'),
+            ('& "C:\\Program Files\\Git\\bin\\git.exe" push', 'ask'),
+            ('rm.exe -rf build', 'ask'),
+            ('RM.BAT -r build', 'ask'),
+            ('npm.cmd install left-pad', 'ask'),
+            ('uv.exe add httpx', 'ask'),
+            ('git.exe status', 'allow'),
+            ('rm.exe note.txt', 'allow'),
+            ('git.sh push', 'allow'),
+            ('npm.cmd test', 'allow'),
+        ],
+    )
+    async def test_default_ask_commands_match_windows_program_names(self, command: str, verdict: str) -> None:
+        """The defaults match a program named with a Windows suffix such as `.exe`, as rules do."""
+        assert await _verdict(command, [], 'auto') == verdict
+
 
 def _run_command(command: str) -> str:
     return 'ran'
