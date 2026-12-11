@@ -79,10 +79,10 @@ The public description is [Composition and middleware semantics](../../../docs/c
 ### Precedence, and agent level against run level
 
 - What the user states for a run beats what a capability contributes: `run(model=...)` beats `get_model()`, and `run(model_settings=...)` is merged after the capabilities' settings. An active `Agent.override(model=...)` beats an explicit run model too, and skips capability selection. (#6333; `test_run_model_arg_beats_capability_model` and `test_override_model_beats_capability_model` in `tests/test_capability_native_or_local.py`)
-- Capabilities passed to a run join the agent's. One with the same `id` as an agent capability replaces it whole and is never merged with it, so a narrower run-level restriction isn't widened. (#7248)
+- Capabilities passed to a run join the agent's. One with the same `id` as an agent capability replaces it whole and is never merged with it, so a narrower run-level restriction isn't widened. Replacing isn't combining: the run's capability keeps its own authority, whatever the agent's was lowered to. (#7248)
 - `Agent.override(capabilities=...)` replaces the whole set. Items taken unchanged from the agent aren't bound again; new ones are, and keep their authority. (#12551)
 - Within one layer, same-`id` capabilities of one class are resolved as [Guidelines](#guidelines) describes: merged, or refused when the class declares no default `id`. The run's own are merged before `for_run`, as the agent's are at construction. One `id` on two classes is always refused. (#7248, #16888)
-- Combining never raises authority, whatever `combine` returns. (#16888) A duplicate in a later layer replaces the earlier one rather than combining with it, so it keeps its own authority. Like all authority framing, this is best-effort hardening, not a boundary ([`THREAT_MODEL.md`](../../../THREAT_MODEL.md)).
+- Combining never raises authority, whatever `combine` returns. (#16888) Like all authority framing, this is best-effort hardening, not a boundary ([`THREAT_MODEL.md`](../../../THREAT_MODEL.md)).
 - An `id` derived from configuration must not carry a secret, because it names durable operations and shows in telemetry. Two derived ids that collide are refused, and the user picks an explicit `id`. (#10807)
 - An attribute a class sets without declaring it as a field can't be merged, so the merge refuses it instead of dropping it. (#7248)
 
@@ -111,7 +111,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 
 - **What is loaded is read from the history**, never from memory in the process. On a restart from any point, the catalog, the loaded capabilities, and the instructions, tools and authority a capability contributes come out as they were in the original run at that point, as [the owning rule](../AGENTS.md#message-history-invariant-restart-from-any-point) requires.
 - A compaction that removes a load records it again, and states the capability's instructions on that same request, whether it runs as a capability, in the provider, or inside a model request. (#11394, #16752, #17171) One made inside a model request restores loads only for responses a run produced: a history rebuilt without `run_id`, as a UI adapter does, resets them. (#17171)
-- Deferral is meant to keep a capability's tools from the model until the capability is loaded, and a deferred tool until it's revealed. (#7271) It manages context, not access: #16731 tracks known gaps, and a tool the application must keep from a run belongs in its toolsets' filtering or approval, not in deferral.
+- A call to a capability-owned tool is refused until its capability is loaded, and a call to a deferred tool until it has been revealed. (#7271) #16731 tracks ways a deferred capability's tools reach the model before the load, so don't rely on deferral to keep a tool from a run: use the toolset's filtering or approval.
 - The catalog lists every deferred capability whether or not it's loaded, so loading one doesn't move the cached prefix. (#11103, #15774)
 - Before the load, a deferred capability's `prepare_tools` runs on its own tools only, and its other hooks don't run. (#16829)
 - A deferred group loads as one. A deferred capability inside another, a deferred one without an explicit `id`, and a deferred one that supplies the workspace are refused. (#10321)
@@ -143,7 +143,7 @@ Bugs cluster in these classes. The issues and PRs cited are examples. A PR in th
 - Copies: `tests/test_capabilities.py::test_concurrent_runs_capability_isolation`, `::test_combined_capability_subclass_custom_init_for_run`.
 - Wrappers: `tests/test_capability_combine.py::test_wrapper_readopts_identity_when_the_agent_copy_is_a_container`, `tests/test_capability_visit_and_replace.py`.
 - Authority: `tests/test_capability_parts.py::test_with_authority_never_raises_authority`, `::test_with_authority_survives_a_fresh_instance_from_for_run`.
-- Deferred loading: `tests/test_capability_deferred_loading.py`, including `::test_deferred_capability_catalog_bytes_stable_across_turns`; `tests/test_loaded_capability_instructions.py`; `tests/test_capability_per_step.py::test_capability_a_resumed_run_lacks_is_unloaded_even_if_no_factory_returned_it`.
+- Deferred loading: `tests/test_capability_deferred_loading.py`, including `::test_deferred_capability_catalog_bytes_stable_across_turns`; `tests/test_tool_availability.py`; `tests/test_loaded_capability_instructions.py`; `tests/test_capability_per_step.py::test_capability_a_resumed_run_lacks_is_unloaded_even_if_no_factory_returned_it`.
 - Loads across compaction: `tests/test_capability_compaction.py::test_capability_loads_survive_an_in_request_provider_compaction`, `::test_resuming_on_an_in_request_compaction_response_restores_the_load`, `::test_a_history_rebuilt_without_run_id_keeps_the_reset`.
 - Restart from any point: a PR that records or reads capability state adds a test that restarts from each relevant point, as [the owning rule](../AGENTS.md#message-history-invariant-restart-from-any-point) requires.
 - Configuration: `tests/test_capability_native_or_local.py::test_restricted_instance_replaced_by_merge_raises`.
