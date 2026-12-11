@@ -258,17 +258,35 @@ async def test_resume_after_crash_reasks_pending_approval(tmp_path: Path, approv
 
     asked_after: list[PermissionRequest] = []
 
+    restored_histories: list[list[ModelMessage]] = []
+
     async def decide(held: PermissionRequest) -> PermissionDecision:
         asked_after.append(held)
+        restored_histories.append(list(resumed.session.messages))
         return PermissionDecision(approved=approved, reason=None if approved else 'too risky')
 
     resumed, output = _shell(workspace, tmp_path / 'after', _removing_agent(ran), plugins=(approval_handler(decide),))
+    checkpoint_store = resumed.session.pending_deferred_store
+    assert checkpoint_store is not None
+    checkpoint = await checkpoint_store.get(conversation_id)
+    assert checkpoint is not None
     resumed.send_input(f'/resume {conversation_id}')
     resumed.send_input('/exit')
     assert await resumed.run() == 'exit'
     await resumed.close('exit')
 
     assert [req.subject for req in asked_after] == [COMMAND]
+    # The restored pause continues from the checkpoint's paused history, not the running head: at the
+    # re-ask, the last message is the paused response still holding the pending call, with no return yet.
+    [restored] = restored_histories
+    assert restored == checkpoint.messages
+    paused_response = restored[-1]
+    assert isinstance(paused_response, ModelResponse)
+    checkpoint_response = checkpoint.messages[-1]
+    assert isinstance(checkpoint_response, ModelResponse)
+    assert [part.tool_call_id for part in paused_response.parts if isinstance(part, ToolCallPart)] == [
+        part.tool_call_id for part in checkpoint_response.parts if isinstance(part, ToolCallPart)
+    ]
     assert 'Pending approval will be re-asked.' in output.getvalue()
     if approved:
         assert ran == [COMMAND]
