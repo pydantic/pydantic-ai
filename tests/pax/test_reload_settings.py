@@ -181,6 +181,7 @@ async def test_reload_checks_project_permissions_against_the_saved_mode(
     (tmp_path / '.clai').mkdir()
     (tmp_path / '.clai' / 'settings.json').write_text('{"permissions": "full"}')
     store = SettingsStore(tmp_path / 'config.db')
+    store.set('run.permissions', 'full')
     project = load_project_settings(tmp_path, store=store)
     assert project.overrides == {'run.permissions': 'full'}
     settings_for = cli._settings_for(store, model=None, request_limit=None)  # pyright: ignore[reportPrivateUsage]

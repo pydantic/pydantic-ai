@@ -1,5 +1,6 @@
 """Rewind menus preserve valid history boundaries and commit before editing a draft."""
 
+from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 
@@ -35,8 +36,9 @@ from pydantic_ai_harness.sub_agents import DelegationTask
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Conversation, Transcript
-from pydantic_ai_pax.runtime.rewind import RewindPoint
+from pydantic_ai_pax.runtime.rewind import ForkPoint, RewindPoint, fork_points
 from pydantic_ai_pax.runtime.session import Session
+from pydantic_ai_pax.ui.menus.fork import build_fork_menu
 from pydantic_ai_pax.ui.menus.rewind import build_rewind_menu, rewind
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from tests.pax.menu_script import Script, pick
@@ -117,9 +119,10 @@ def test_empty_and_unsupported_menu_cancels(monkeypatch: pytest.MonkeyPatch, mes
 
 async def test_compacted_prompts_are_disabled_but_new_turns_can_rewind(monkeypatch: pytest.MonkeyPatch) -> None:
     transcript = Transcript(messages=two_turns(), model=TestModel(custom_output_text='answer and later instruction'))
-    plugin = make_plugin(transcript, protected_tokens=0)
+    plugin = make_plugin(transcript, protected_tokens=1)  # Keeps the last turn verbatim.
     await plugin.commands.execute_async('/compact')
-    assert len(transcript.messages) == 3
+    summary, kept_prompt, _ = transcript.messages
+    assert isinstance(summary.parts[0], CompactionPart) and isinstance(kept_prompt.parts[0], UserPromptPart)
     menu = build_rewind_menu(transcript.messages)
     assert menu.highlighted is not None and menu.highlighted.disabled
     monkeypatch.setattr('sys.stdout', StringIO())
@@ -144,7 +147,7 @@ async def test_prompts_a_compaction_kept_stay_disabled_after_its_request_is_merg
     for text in ('first', 'second', 'third'):
         await session.prompt(text)
     compacted = await compact_now(
-        SummarizingCompaction(max_messages=1, keep_messages=4, preserve_first_user_message=False),
+        SummarizingCompaction(keep_messages=4),
         session.messages,
         model=TestModel(custom_output_text='summary of the first turns'),
     )
@@ -323,3 +326,195 @@ async def test_shell_opens_rewind_between_turns_and_releases_input(
     assert {'rewind': 'Conversation rewound', 'cancel': 'No changes.', 'error': 'Rewind failed: save failed'}[
         outcome
     ] in output.getvalue()
+
+
+def test_fork_points_boundaries_and_non_prompt_messages() -> None:
+    assert fork_points([]) == []
+
+    report = DelegationTask(
+        id='a' * 32, agent_name='worker', prompt='p', conversation_id='c', status='finished', outcome='ok'
+    )
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('system')]),
+        ModelRequest(parts=[UserPromptPart('first')], run_id='r1'),
+        ModelResponse(parts=[ToolCallPart('tool', {}, 'call-1')], run_id='r1'),
+        ModelRequest(parts=[ToolReturnPart('tool', 'ok', 'call-1'), UserPromptPart('steer')], run_id='r1'),
+        ModelRequest(parts=[UserPromptPart('more steering')], run_id='r1'),
+        ModelResponse(parts=[TextPart('done 1')], run_id='r1'),
+        ModelRequest(parts=[report.report()], run_id='report'),
+        ModelResponse(parts=[TextPart('reviewed')], run_id='report'),
+        ModelRequest(
+            parts=[RetryFeedbackPart('retry', retry=RetryInfo(cause='model_retry')), UserPromptPart('not a boundary')]
+        ),
+        ModelRequest(parts=[UserPromptPart([ImageUrl('https://example.com/a.png')])], run_id='r2'),
+        ModelResponse(parts=[ToolCallPart('only_tool', {}, 'call-2')], run_id='r2'),
+        ModelRequest(parts=[UserPromptPart('third')], run_id='r3'),
+        ModelResponse(parts=[TextPart('answer 3')], run_id='r3'),
+    ]
+    assert fork_points(messages) == [
+        ForkPoint(turn=1, message_count=9, prompt='first', response='reviewed', current=False, reason=''),
+        ForkPoint(turn=2, message_count=11, prompt='', response='', current=False, reason=''),
+        ForkPoint(turn=3, message_count=13, prompt='third', response='answer 3', current=True, reason=''),
+    ]
+
+
+async def test_fork_points_respect_compaction_guard() -> None:
+    session = Session(Agent(TestModel(custom_output_text='reply')), deps=None)
+    for text in ('first', 'second', 'third'):
+        await session.prompt(text)
+
+    compacted = await compact_now(
+        SummarizingCompaction(keep_messages=4),
+        session.messages,
+        model=TestModel(custom_output_text='summary of turn 1'),
+    )
+    assert [(p.turn, p.prompt, p.current, p.reason) for p in fork_points(compacted)] == [
+        (1, 'second', False, 'predates rewritten context'),
+        (2, 'third', True, ''),
+    ]
+    compacted_menu = build_fork_menu(compacted)
+    assert [item.label for item in compacted_menu._items] == [  # pyright: ignore[reportPrivateUsage]
+        '2. third (current)',
+        '1. second (predates rewritten context)',
+    ]
+
+    continued = Session(Agent(TestModel(custom_output_text='after reply')), deps=None, message_history=compacted)
+    await continued.prompt('after compaction')
+    assert [(p.turn, p.prompt, p.message_count, p.current, p.reason) for p in fork_points(continued.messages)] == [
+        (1, 'second', 2, False, 'predates rewritten context'),
+        (2, 'third', 4, False, ''),
+        (3, 'after compaction', 6, True, ''),
+    ]
+
+
+def test_fork_points_without_leading_user_prompt() -> None:
+    earlier = datetime(2026, 10, 21, 12, 0, tzinfo=UTC)
+    compacted_at = earlier + timedelta(minutes=5)
+    later = compacted_at + timedelta(minutes=1)
+
+    only_compacted: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart(content='summary')], timestamp=compacted_at),
+        ModelResponse(parts=[TextPart('last answer')]),
+    ]
+    assert fork_points(only_compacted) == [
+        ForkPoint(turn=0, message_count=2, prompt='', response='last answer', current=True, reason=''),
+    ]
+
+    with_followup: list[ModelMessage] = [
+        *only_compacted,
+        ModelRequest(parts=[UserPromptPart('next', timestamp=later)], run_id='r2'),
+        ModelResponse(parts=[TextPart('next answer')], run_id='r2'),
+    ]
+    assert fork_points(with_followup) == [
+        ForkPoint(turn=0, message_count=2, prompt='', response='last answer', current=False, reason=''),
+        ForkPoint(turn=1, message_count=4, prompt='next', response='next answer', current=True, reason=''),
+    ]
+
+    prior_disabled: list[ModelMessage] = [
+        ModelResponse(parts=[TextPart('earlier reply')]),
+        ModelRequest(parts=[UserPromptPart('old prompt', timestamp=earlier)], run_id='r1'),
+        ModelRequest(parts=[SystemPromptPart('rewritten', timestamp=compacted_at)]),
+    ]
+    assert fork_points(prior_disabled) == [
+        ForkPoint(
+            turn=0,
+            message_count=1,
+            prompt='',
+            response='earlier reply',
+            current=False,
+            reason='predates rewritten context',
+        ),
+        ForkPoint(turn=1, message_count=3, prompt='old prompt', response='', current=True, reason=''),
+    ]
+
+
+@pytest.mark.parametrize('key', ['enter', 'escape', 'ctrl-c'])
+def test_build_fork_menu_selects_and_sanitizes_preview(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    long_prompt = 'first ' + ('word ' * 100) + '\x1b]52;c;payload\x07'
+    long_response = 'resp ' + ('detail ' * 100) + '\x1b]52;c;secret\x07'
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(long_prompt)], run_id='r1'),
+        ModelResponse(parts=[TextPart(long_response)], run_id='r1'),
+        ModelRequest(parts=[UserPromptPart('second')], run_id='r2'),
+        ModelResponse(parts=[TextPart('reply two')], run_id='r2'),
+    ]
+    output = StringIO()
+    monkeypatch.setattr('sys.stdout', output)
+    keys = iter(['down', key])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.fork.menu_key', lambda: next(keys))
+    result = build_fork_menu(messages).run()
+    if key == 'enter':
+        assert result.item is not None
+        assert result.item.value == ForkPoint(
+            turn=1, message_count=2, prompt=long_prompt, response=long_response, current=False
+        )
+    else:
+        assert result.cancelled
+    text = ' '.join(Text.from_ansi(output.getvalue().replace('\r\n', '\n')).plain.split())
+    assert 'Fork conversation' in text
+    assert '/ search - Enter fork - Esc cancel' in text
+    assert 'after turn 1' in text and '2 of 4 messages' in text
+    assert 'Files and tool side effects' in text and 'are NOT undone.' in text
+    assert '...' in text
+    assert '\x1b]52;' not in output.getvalue() and '\x07' not in output.getvalue()
+
+
+def test_build_fork_menu_supports_slash_search_and_special_labels(monkeypatch: pytest.MonkeyPatch) -> None:
+    output = StringIO()
+    monkeypatch.setattr('sys.stdout', output)
+    keys = iter(['enter', 'escape'])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.fork.menu_key', lambda: next(keys))
+    assert build_fork_menu([]).run().cancelled
+    assert 'No turns to fork yet.' in output.getvalue()
+
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('design database schema')], run_id='r1'),
+        ModelResponse(parts=[TextPart('schema ready')], run_id='r1'),
+        ModelRequest(parts=[UserPromptPart('add OAuth login')], run_id='r2'),
+        ModelResponse(parts=[TextPart('oauth ready')], run_id='r2'),
+    ]
+    monkeypatch.setattr('sys.stdout', StringIO())
+    search_keys = iter(['/', 'd', 'a', 't', 'a', 'enter'])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.fork.menu_key', lambda: next(search_keys))
+    picked = build_fork_menu(messages).run()
+    assert picked.item is not None
+    assert isinstance(picked.item.value, ForkPoint)
+    assert picked.item.value.turn == 1 and picked.item.value.message_count == 2
+
+    earlier = datetime(2026, 10, 21, 12, 0, tzinfo=UTC)
+    compacted_at = earlier + timedelta(minutes=5)
+    later = compacted_at + timedelta(minutes=1)
+    compacted_only: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart(content='summary')], timestamp=compacted_at),
+        ModelResponse(parts=[TextPart('reply')]),
+    ]
+    highlighted = build_fork_menu(compacted_only).highlighted
+    assert highlighted is not None
+    assert highlighted.label == 'Current conversation'
+
+    with_compacted_prior: list[ModelMessage] = [
+        *compacted_only,
+        ModelRequest(parts=[UserPromptPart('after', timestamp=later)], run_id='r2'),
+        ModelResponse(parts=[TextPart('after reply')], run_id='r2'),
+    ]
+    items = build_fork_menu(with_compacted_prior)._items  # pyright: ignore[reportPrivateUsage]
+    assert [item.label for item in items] == ['1. after (current)', 'Compacted history']
+
+    disabled_prior: list[ModelMessage] = [
+        ModelResponse(parts=[TextPart('old reply')]),
+        ModelRequest(parts=[UserPromptPart('old prompt', timestamp=earlier)], run_id='r1'),
+        ModelRequest(parts=[SystemPromptPart('rewritten', timestamp=compacted_at)]),
+    ]
+    disabled_output = StringIO()
+    monkeypatch.setattr('sys.stdout', disabled_output)
+    monkeypatch.setenv('COLUMNS', '140')
+    monkeypatch.setenv('LINES', '30')
+    d_keys = iter(['/', 'E', 'a', 'r', 'l', 'i', 'e', 'r', 'enter', 'escape', 'escape'])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.fork.menu_key', lambda: next(d_keys))
+    disabled_menu = build_fork_menu(disabled_prior)
+    assert [item.label for item in disabled_menu._items] == [  # pyright: ignore[reportPrivateUsage]
+        '1. old prompt (current)',
+        'Earlier history (predates rewritten context)',
+    ]
+    assert disabled_menu.run().cancelled
+    assert 'Cannot fork here' in disabled_output.getvalue()

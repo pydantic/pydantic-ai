@@ -2079,13 +2079,11 @@ class EmittingOperation(AbstractCapability[Any]):
         await ctx.emit(OperationCheckpointEvent(label='one'))
 
 
-async def test_emit_from_capability_durable_operation_is_not_replayed() -> None:
-    """An event emitted inside a `@durable_operation` isn't part of the operation's recorded result.
+async def test_emit_from_capability_durable_operation_is_replayed() -> None:
+    """An event emitted inside a `@durable_operation` is carried in the operation's recorded result.
 
-    The operation's body is what emits, so a replayed run gets the recorded return value without the
-    event. Pinned rather than fixed: the alternative -- rejecting `emit` inside a durable unit the
-    way `ctx.enqueue()` is rejected -- would stop a capability from reporting what its own operations
-    do, and unlike an enqueued message a missed event doesn't change what the model sees.
+    A replayed run gets the recorded result without running the operation's body again, and the
+    container emits the event the result carries, so observers see it on every run.
     """
     observed: list[str] = []
 
@@ -2105,7 +2103,7 @@ async def test_emit_from_capability_durable_operation_is_not_replayed() -> None:
     await agent.run('test')
 
     assert capability.calls == 1
-    assert observed == ['one']
+    assert observed == ['one', 'one']
 
 
 def test_decorated_capability_requires_explicit_stable_id() -> None:
@@ -2286,35 +2284,113 @@ async def test_decorated_model_request_hook_round_trips_request_only_mutation() 
     assert sent_request.parts[0].content == 'replaced'
 
 
+class DurableProcessHistory(AbstractCapability[Any]):
+    id = 'trim'
+
+    @durable_operation('process_history')
+    async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [
+            message
+            for message in messages
+            if not (
+                isinstance(message, ModelRequest)
+                and any(isinstance(part, UserPromptPart) and part.content == 'earlier' for part in message.parts)
+            )
+        ]
+
+
+async def test_decorated_process_history_runs_as_one_durable_operation_per_step() -> None:
+    """The `process_history` hook itself can be a durable operation; its result is sent and replaces the history."""
+
+    def call_noop_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        last = messages[-1]
+        if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+            return ModelResponse(parts=[TextPart('answered')])
+        return ModelResponse(parts=[ToolCallPart('noop')])
+
+    agent = Agent(
+        FunctionModel(call_noop_then_answer),
+        name='trimmed',
+        capabilities=[DurableProcessHistory(), RecordingDurability()],
+    )
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'done'
+
+    result = await agent.run('latest', message_history=[ModelRequest(parts=[UserPromptPart('earlier')])])
+
+    durability = RecordingDurability.from_agent(agent)
+    assert durability is not None
+    # Two request steps (the tool call, then the answer), each with one durable `process_history` unit.
+    assert [name for name, _ in durability.calls if '__capability__' in name or name == 'trimmed__model.request'] == [
+        'trimmed__capability__trim.process_history',
+        'trimmed__model.request',
+        'trimmed__capability__trim.process_history',
+        'trimmed__model.request',
+    ]
+    model_call = next(cache_key for name, cache_key in durability.calls if name == 'trimmed__model.request')
+    sent = cast(list[ModelMessage], model_call[1])
+    assert [
+        part.content
+        for message in sent
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ] == ['latest']
+    first = result.all_messages()[0]
+    assert isinstance(first, ModelRequest)
+    assert isinstance(first.parts[0], UserPromptPart)
+    assert first.parts[0].content == 'latest'
+
+
 class EnqueueInBeforeModelRequest(AbstractCapability[Any]):
     id = 'enqueue_before_model'
+
+    def __init__(self) -> None:
+        self.calls = 0
 
     @durable_operation('before_model_request')
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
+        self.calls += 1
         ctx.enqueue('later')
-        return request_context  # pragma: no cover
+        return request_context
 
 
-async def test_decorated_model_request_hook_rejects_enqueue() -> None:
-    """A durable model request hook gets the guarded run context, like every other durable unit.
+def _history_shape(messages: list[ModelMessage]) -> list[list[tuple[str, object]]]:
+    return [
+        [(part.part_kind, part.content) for part in message.parts if isinstance(part, UserPromptPart | TextPart)]
+        for message in messages
+    ]
 
-    The unit's recorded result is replayed without re-running the hook, so an enqueued message would
-    reach the model on the first run and be dropped on replay.
+
+async def test_decorated_model_request_hook_enqueue_is_carried_and_replayed() -> None:
+    """A durable model request hook's enqueued message travels in the unit's recorded result.
+
+    The replay gets the recorded result without running the hook again, and the message reaches the
+    history on both runs exactly as in a plain run.
     """
+    plain = await Agent(
+        TestModel(call_tools=[]), name='enqueue_before_model', capabilities=[EnqueueInBeforeModelRequest()]
+    ).run('test')
+    capability = EnqueueInBeforeModelRequest()
     agent = Agent(
         TestModel(call_tools=[]),
         name='enqueue_before_model',
-        capabilities=[EnqueueInBeforeModelRequest(), RecordingDurability()],
+        capabilities=[capability, ReplayingDurability()],
     )
 
-    with pytest.raises(UserError) as exc_info:
-        await agent.run('test')
+    first = await agent.run('test')
+    replayed = await agent.run('test')
 
-    assert str(exc_info.value) == snapshot(
-        "`ctx.enqueue()` is not supported inside a durable unit: the durable runtime replays the unit's recorded result without re-running your code, so the enqueued messages would be dropped. Enqueue messages from journal-level code instead."
+    assert capability.calls == 1
+    assert _history_shape(plain.all_messages()) == snapshot(
+        [[('user-prompt', 'test')], [('user-prompt', 'later')], [('text', 'success (no tool calls)')]]
     )
+    assert _history_shape(first.all_messages()) == _history_shape(plain.all_messages())
+    assert _history_shape(replayed.all_messages()) == _history_shape(plain.all_messages())
 
 
 class RecordModelInBeforeModelRequest(AbstractCapability[Any]):

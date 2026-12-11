@@ -71,6 +71,7 @@ from ..native_tools._tool_search import (
 )
 from ..tools import (
     Tool,
+    ToolAnnotations,
     ToolDefinition,
     ToolSelector,
     matches_tool_selector,
@@ -447,6 +448,7 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
             parameters_json_schema=schema,
             tool_kind=TOOL_SEARCH_KIND,
             unless_native=unless_native,
+            annotations=ToolAnnotations(model_facing=True),
         )
 
         return _SearchTool(
