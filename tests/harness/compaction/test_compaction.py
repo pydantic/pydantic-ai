@@ -4987,9 +4987,12 @@ class TestPinning:
                 )
             ]
         )
-        assert is_pinned(legacy.parts[0])
+        loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([legacy]))
+        assert loaded == [legacy]
+        assert isinstance(loaded[0], ModelRequest)
+        assert is_pinned(loaded[0].parts[0])
         sw = SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False)
-        result = await compacted(sw, [legacy, _assistant('a'), _user('b'), _assistant('c')])
+        result = await compacted(sw, [loaded[0], _assistant('a'), _user('b'), _assistant('c')])
         assert _pinned_texts(result) == ['<pinned source="tool">keep</pinned>']
 
     async def test_pinned_part_survives_json_roundtrip_and_compaction_strategies(self):
