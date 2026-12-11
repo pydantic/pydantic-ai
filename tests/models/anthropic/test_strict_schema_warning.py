@@ -9,7 +9,7 @@ import httpx2
 import pytest
 from pydantic import BaseModel, Field, JsonValue
 
-from pydantic_ai import Agent, DeferredToolRequests, ExternalToolset, ModelProfile, ToolOutput
+from pydantic_ai import Agent, DeferredToolRequests, ExternalToolset, ModelProfile, ToolOrOutput, ToolOutput
 from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.output import OutputObjectDefinition
@@ -26,7 +26,6 @@ with try_import() as imports_successful:
         AnthropicModel,
         _strict_schema_warning as strict_schema_warning,  # pyright: ignore[reportPrivateUsage]
     )
-    from pydantic_ai.profiles.anthropic import _COUNTING_STRICT_SCHEMAS  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.providers.anthropic import (
         AnthropicJsonSchemaTransformer,
         AnthropicProvider,
@@ -53,6 +52,10 @@ _ORDER_SCHEMA: JsonSchema = {
 
 def _model() -> AnthropicModel:
     return AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key='test'))
+
+
+def _prepare(model: AnthropicModel, parameters: ModelRequestParameters) -> ModelRequestParameters:
+    return model.prepare_request(None, parameters)[1]
 
 
 def _lookup(name: str, strict: bool | None, schema: JsonSchema = _ORDER_SCHEMA) -> ToolDefinition:
@@ -305,9 +308,9 @@ def test_warning_names_a_strict_output_tool():
 
     Unit (not VCR): the warning comes before any request, so a recording adds nothing.
     """
-    parameters = ModelRequestParameters(output_tools=[_lookup('final_result', True)])
+    parameters = ModelRequestParameters(output_mode='tool', output_tools=[_lookup('final_result', True)])
     with pytest.warns(UserWarning, match="Tool 'final_result': .*`pattern`"):
-        customized = _model().customize_request_parameters(parameters)
+        customized = _prepare(_model(), parameters)
     assert customized.output_tools[0].parameters_json_schema == transform_schema(_ORDER_SCHEMA)
 
 
@@ -323,12 +326,12 @@ def test_no_warning_when_strict_is_not_sent():
     )
     with warnings.catch_warnings():
         warnings.simplefilter('error')
-        model.customize_request_parameters(ModelRequestParameters(function_tools=[_lookup('lookup', True)]))
+        _prepare(model, ModelRequestParameters(function_tools=[_lookup('lookup', True)]))
 
 
-@pytest.mark.parametrize('case', ['strict-unset', 'strict-false', 'native-output', 'counting'])
+@pytest.mark.parametrize('case', ['strict-unset', 'strict-false', 'native-output'])
 def test_no_warning_unless_the_tool_asks_for_strict(case: str):
-    """Strictness a model or profile forces isn't the user's choice, and counting a schema isn't a request.
+    """Strictness a model or profile forces isn't the user's choice.
 
     Unit (not VCR): what's checked is that no warning is raised while the request parameters are prepared.
     """
@@ -338,15 +341,10 @@ def test_no_warning_unless_the_tool_asks_for_strict(case: str):
         'native-output': ModelRequestParameters(
             output_mode='native', output_object=OutputObjectDefinition(json_schema=_ORDER_SCHEMA, strict=True)
         ),
-        'counting': ModelRequestParameters(function_tools=[_lookup('lookup', True)]),
     }[case]
-    token = _COUNTING_STRICT_SCHEMAS.set(case == 'counting')
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter('error')
-            _model().customize_request_parameters(parameters)
-    finally:
-        _COUNTING_STRICT_SCHEMAS.reset(token)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        _prepare(_model(), parameters)
 
 
 @pytest.mark.parametrize(
@@ -392,10 +390,10 @@ def test_non_constraint_keywords_do_not_warn(schema: JsonSchema, expected_warnin
     if expected_warning is None:
         with warnings.catch_warnings():
             warnings.simplefilter('error')
-            _model().customize_request_parameters(parameters)
+            _prepare(_model(), parameters)
     else:
         with pytest.warns(UserWarning, match=expected_warning):
-            _model().customize_request_parameters(parameters)
+            _prepare(_model(), parameters)
 
 
 @pytest.mark.parametrize(
@@ -436,7 +434,7 @@ def test_lost_keyword_is_reported(schema: JsonSchema, expected_warning: str):
     """
     parameters = ModelRequestParameters(function_tools=[_lookup('lookup', True, schema)])
     with pytest.warns(UserWarning, match=expected_warning):
-        _model().customize_request_parameters(parameters)
+        _prepare(_model(), parameters)
 
 
 def test_warning_is_kept_out_of_the_warning_registry_and_raised_once_per_tool():
@@ -452,7 +450,7 @@ def test_warning_is_kept_out_of_the_warning_registry_and_raised_once_per_tool():
 
     def prepare(*names: str) -> None:
         tools = [_lookup(name, True) for name in names]
-        model.customize_request_parameters(ModelRequestParameters(function_tools=tools))
+        _prepare(model, ModelRequestParameters(function_tools=tools))
 
     with pytest.warns(UserWarning) as record:
         warnings.simplefilter('default')
@@ -468,16 +466,17 @@ def test_registry_stays_bounded_and_each_tool_still_warns():
 
     A tool warned about before the clear warns again after it, so the clear is what the test pins.
 
-    Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
+    Unit (not VCR): the warning function is called directly, since a request with this many strict tools is over
+    Anthropic's strict tool limit.
     """
-    model = _model()
     limit = strict_schema_warning._REGISTRY_LIMIT  # pyright: ignore[reportPrivateUsage]
     names = [f'lookup_{index}' for index in range(limit + 10)]
     with pytest.warns(UserWarning) as record:
         warnings.simplefilter('default')
-        model.customize_request_parameters(ModelRequestParameters(function_tools=[_lookup(n, True) for n in names]))
+        for name in names:
+            strict_schema_warning.warn_lossy_strict_tool(name, ('pattern',))
         assert len(strict_schema_warning._REGISTRY) <= limit  # pyright: ignore[reportPrivateUsage]
-        model.customize_request_parameters(ModelRequestParameters(function_tools=[_lookup('lookup_0', True)]))
+        strict_schema_warning.warn_lossy_strict_tool('lookup_0', ('pattern',))
 
     assert len(record) == len(names) + 1
 
@@ -490,8 +489,24 @@ def test_warning_clips_a_tool_name_and_keywords_a_client_submits():
     schema: JsonSchema = {'type': 'object', 'properties': {'id': {'type': 'string', 'x' * 10_000: 1}}}
     parameters = ModelRequestParameters(function_tools=[_lookup('n' * 10_000, True, schema)])
     with pytest.warns(UserWarning) as record:
-        _model().customize_request_parameters(parameters)
+        _prepare(_model(), parameters)
     assert len(str(record[0].message)) < 1_000
+
+
+async def test_only_the_tools_tool_choice_keeps_warn(allow_model_requests: None, request_capture: RequestCapture):
+    """A tool that `tool_choice` leaves out of the request isn't sent, so it doesn't warn.
+
+    A mock transport rather than a recording: the response is a stub, and `request_capture` records what goes out.
+    """
+    http_client = _mock_client(request_capture)
+    agent = _agent(http_client, _lookup('kept', True), _lookup('excluded', True))
+    with pytest.warns(UserWarning) as record:
+        await agent.run('Reply briefly.', model_settings={'tool_choice': ToolOrOutput(function_tools=['kept'])})
+
+    assert [str(w.message).split(':')[0] for w in record] == ["Tool 'kept'"]
+    tools = request_capture.body('/v1/messages')['tools']
+    assert isinstance(tools, list)
+    assert [tool['name'] for tool in tools if isinstance(tool, dict)] == ['kept']
 
 
 def test_a_withheld_tool_does_not_warn():
@@ -503,7 +518,7 @@ def test_a_withheld_tool_does_not_warn():
     parameters = ModelRequestParameters(function_tools=[tool], tool_visibility={'lookup_withheld': 'withheld'})
     with warnings.catch_warnings():
         warnings.simplefilter('error')
-        _model().customize_request_parameters(parameters)
+        _prepare(_model(), parameters)
 
 
 def test_warning_follows_the_warning_filters():
@@ -518,11 +533,11 @@ def test_warning_follows_the_warning_filters():
         warnings.simplefilter('error')
         for _ in range(2):
             with pytest.raises(UserWarning, match="Tool 'lookup_filtered'"):
-                model.customize_request_parameters(parameters)
+                _prepare(model, parameters)
 
     for _ in range(2):
         with pytest.warns(UserWarning, match="Tool 'lookup_filtered'"):
-            model.customize_request_parameters(parameters)
+            _prepare(model, parameters)
 
 
 def test_dict_field_raises_only_its_own_warning():
@@ -536,7 +551,7 @@ def test_dict_field_raises_only_its_own_warning():
     }
     parameters = ModelRequestParameters(function_tools=[_lookup('lookup', True, schema)])
     with pytest.warns(UserWarning, match='`dict` fields are not supported') as record:
-        _model().customize_request_parameters(parameters)
+        _prepare(_model(), parameters)
     assert len(record) == 1
 
 
@@ -573,7 +588,7 @@ def test_moved_definitions_keep_their_removed_keywords():
     }
     parameters = ModelRequestParameters(function_tools=[_lookup('lookup', True, schema)])
     with pytest.warns(UserWarning, match="Tool 'lookup': .*`pattern`"):
-        customized = _model().customize_request_parameters(parameters)
+        customized = _prepare(_model(), parameters)
     assert '$defs' in customized.function_tools[0].parameters_json_schema
 
 
@@ -585,7 +600,7 @@ def test_warning_escapes_control_characters_in_keywords():
     schema: JsonSchema = {'type': 'object', 'properties': {'id': {'type': 'string', 'x\nforged': 1}}}
     parameters = ModelRequestParameters(function_tools=[_lookup('lookup', True, schema)])
     with pytest.warns(UserWarning, match=r'`x\\nforged`') as record:
-        _model().customize_request_parameters(parameters)
+        _prepare(_model(), parameters)
     assert all('\n' not in str(w.message) for w in record)
 
 
