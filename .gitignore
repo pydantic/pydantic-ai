@@ -47,6 +47,7 @@ AGENTS.override.md
 !.agents/skills/pushing-commits-to-the-repo/
 .agents/skills/pushing-commits-to-the-repo/*
 !.agents/skills/pushing-commits-to-the-repo/SKILL.md
+!.agents/skills/pushing-commits-to-the-repo/pr-readiness
 !.agents/skills/pre-push-review/
 .agents/skills/pre-push-review/*
 !.agents/skills/pre-push-review/SKILL.md

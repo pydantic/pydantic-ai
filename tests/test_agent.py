@@ -12141,6 +12141,7 @@ def test_tool_call_with_validation_value_error_serializable():
                     'timestamp': IsStr(),
                     'outcome': 'retried',
                     'retry': {'cause': 'validation_error', 'attempt': 1, 'max_retries': 1},
+                    'answered_by': None,
                     'part_kind': 'tool-return',
                     'content_file_digests': [],
                 }

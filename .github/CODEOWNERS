@@ -16,24 +16,6 @@ uv.lock                   @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
 # except the API compatibility waivers, which have no owner
 /.github/api-compatibility-waivers/
 
-# Durable runtime: the durable-execution base and the Temporal, DBOS and Prefect engines
-/pydantic_ai_slim/pydantic_ai/durable_exec/                            @DouweM @adtyavrdhn
-
-# Harness durable engines built on that runtime
-/src/pydantic_ai_harness/pydantic_ai_harness/absurd/                   @DouweM @adtyavrdhn
-/src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda/               @DouweM @adtyavrdhn
-/src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/       @DouweM @adtyavrdhn
-/src/pydantic_ai_harness/pydantic_ai_harness/pgtask/                   @DouweM @adtyavrdhn
-/src/pydantic_ai_harness/pydantic_ai_harness/render/                   @DouweM @adtyavrdhn
-/src/pydantic_ai_harness/pydantic_ai_harness/temporal/                 @DouweM @adtyavrdhn
-/src/pydantic_ai_harness/pydantic_ai_harness/dbos/                     @DouweM @adtyavrdhn
-/src/pydantic_ai_harness/pydantic_ai_harness/prefect/                  @DouweM @adtyavrdhn
-
-# Harness code that crosses durable boundaries: the shared helper and durable delegation
-/src/pydantic_ai_harness/pydantic_ai_harness/_durable.py               @DouweM @adtyavrdhn
-/src/pydantic_ai_harness/pydantic_ai_harness/sub_agents/_capability.py  @DouweM @adtyavrdhn
-/src/pydantic_ai_harness/pydantic_ai_harness/sub_agents/_toolset.py     @DouweM @adtyavrdhn
-
 # Agent instructions and config, after the scopes above because the last matching pattern wins
 CLAUDE.md                 @dsfaccini
 AGENTS.md                 @dsfaccini
@@ -43,10 +25,6 @@ agent_docs/               @dsfaccini
 /.gemini/                 @dsfaccini
 /.macroscope/             @dsfaccini
 
-# Agent instructions inside a scope above that `@dsfaccini` does not own keep that scope's owners
-/pydantic_ai_slim/pydantic_ai/durable_exec/**/CLAUDE.md                @DouweM @adtyavrdhn @dsfaccini
-/pydantic_ai_slim/pydantic_ai/durable_exec/**/AGENTS.md                @DouweM @adtyavrdhn @dsfaccini
-
 # This file, after `/.github/` because the last matching pattern wins.
-# The durable owners review it too, so no PR drops them from a path unseen.
+# The lead maintainers review it too, so every ownership change is seen.
 /.github/CODEOWNERS       @DouweM @adtyavrdhn @dsfaccini
