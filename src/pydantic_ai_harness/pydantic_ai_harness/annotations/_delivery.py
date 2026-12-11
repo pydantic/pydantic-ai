@@ -47,7 +47,8 @@ def build_annotation_parts(
     """Build the request parts that tell the model about `annotations`: reactions first, then replies.
 
     While a run is working, build them with `mid_turn=True` and pass them to
-    [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue]. Otherwise put them in the next turn's first `ModelRequest`, before the user's prompt.
+    [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue]. Otherwise put them in the next turn's first
+    `ModelRequest`, before the user's prompt.
 
     Args:
         annotations: The annotations to deliver.
