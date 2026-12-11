@@ -11,6 +11,7 @@ import contextvars
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any
 
 import pytest
@@ -590,7 +591,9 @@ async def test_is_recording_tool_call_only_while_the_call_span_is_bound(instrume
     assert recording == [('before_run', False), ('tool', True)]
 
 
-@pytest.mark.parametrize('bind', [bind_run_span, bind_tool_call_span])
+@pytest.mark.parametrize(
+    'bind', [bind_run_span, partial(bind_tool_call_span, tool_call_id='call')], ids=['run', 'tool_call']
+)
 def test_a_span_binding_can_end_in_another_context(bind: Callable[..., AbstractContextManager[None]]):
     """A durable engine can close a workflow's run in another `Context`, e.g. on eviction: the binding mustn't raise.
 

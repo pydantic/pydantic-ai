@@ -159,7 +159,7 @@ _bound_tool_call: ContextVar[_BoundToolCall | None] = ContextVar('pydantic_ai.bo
 
 
 @contextmanager
-def bind_tool_call_span(span: Span, *, run_id: str | None, tool_call_id: str | None = None) -> Generator[None]:
+def bind_tool_call_span(span: Span, *, run_id: str | None, tool_call_id: str | None) -> Generator[None]:
     """Make `span` what `RunInstrumentation.annotate_tool_call` writes to for this run's tool call.
 
     The binding lasts for the span's lifetime.
