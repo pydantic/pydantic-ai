@@ -177,10 +177,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
                 # `OPENAI_API_KEY`, or `SessionEnd`, that look like secrets. The callback only keeps those names, and
                 # only on Pax's own records, so everything else is scrubbed as usual.
                 scrubbing=logfire.ScrubbingOptions(callback=telemetry.keep_names),
-                advanced=logfire.AdvancedOptions(
-                    base_url=settings.base_url,
-                    exception_callback=None if settings.include_content else telemetry.drop_http_exception_text,
-                ),
+                advanced=logfire.AdvancedOptions(base_url=settings.base_url) if settings.base_url else None,
             )
         finally:
             # Even local SDK configuration replaces the process-wide propagator.
@@ -273,7 +270,13 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         available = [
             instrumentor for instrumentor in instrumentors if not instrumentor.is_instrumented_by_opentelemetry
         ]
-        self.instance.instrument_httpx(capture_all=self.settings.include_content)
+        provider = self.instance.config.get_tracer_provider()
+        self.instance.instrument_httpx(
+            capture_all=self.settings.include_content,
+            tracer_provider=provider
+            if self.settings.include_content
+            else telemetry.ContentFreeTracerProvider(provider),
+        )
         self._httpx_instrumentors = [
             instrumentor for instrumentor in available if instrumentor.is_instrumented_by_opentelemetry
         ]

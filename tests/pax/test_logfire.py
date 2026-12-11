@@ -117,9 +117,7 @@ class Recorder:
             metrics=False,
             additional_span_processors=[self.span_processor(exporter)],
             advanced=logfire.AdvancedOptions(
-                emit_configuration_span=False,
-                base_url=advanced.base_url if advanced else None,
-                exception_callback=advanced.exception_callback if advanced else None,
+                emit_configuration_span=False, base_url=advanced.base_url if advanced else None
             ),
         )
         self.exporters.append(exporter)
@@ -410,7 +408,7 @@ async def test_httpx_opt_in_traces_requests_and_unloads(
 async def test_httpx_span_keeps_a_rejected_header_value_only_with_content(
     recorder: Recorder, monkeypatch: pytest.MonkeyPatch, content: bool
 ) -> None:
-    """A failed request's exception event drops the message the transport echoed, unless content is on."""
+    """A failed request keeps the message the transport echoed, in its event and status, only with content on."""
 
     def reject(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
         raise httpx.LocalProtocolError("Illegal header value b'Bearer malformedVALUE9f3a2b'")
@@ -425,6 +423,8 @@ async def test_httpx_span_keeps_a_rejected_header_value_only_with_content(
         await close(plugin)
     events = [event for span in recorder.spans() for event in span.events if event.name == 'exception']
     assert [event.attributes['exception.type'] for event in events if event.attributes] == ['httpx.LocalProtocolError']
+    statuses = [span.status.description or '' for span in recorder.spans() if span.status.description]
+    assert any('malformedVALUE9f3a2b' in description for description in statuses) is content
     assert ('malformedVALUE9f3a2b' in json.dumps([dict(event.attributes or {}) for event in events])) is content
 
 

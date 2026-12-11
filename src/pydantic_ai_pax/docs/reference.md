@@ -4902,7 +4902,7 @@ model/tool names and tool definitions may still be recorded. Logfire's normal
 scrubbing remains enabled. Set `httpx` to `true` to trace HTTP requests made with
 `httpx` and `httpx2` while the plugin is active. With `include_content=true`,
 Logfire also captures HTTP headers and request and response bodies; with it off,
-those are not captured. HTTP instrumentation is process-wide, unlike agent tracing.
+those are not captured, and a failed request's exception keeps only its type. HTTP instrumentation is process-wide, unlike agent tracing.
 
 More options choose where telemetry goes, what it covers, and what it reads. `token` names a
 `/keys` entry holding a Logfire write token, which then takes the place of

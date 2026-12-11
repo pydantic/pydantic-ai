@@ -864,7 +864,8 @@ Content flags do not suppress all metadata: tool names and definitions may still
 be recorded. Logfire's usual scrubbing is enabled. Set `httpx` to `true` to
 instrument `httpx` and `httpx2` requests process-wide while this plugin is loaded.
 With `include_content=true`, Logfire captures HTTP headers and request and response
-bodies too; with it off, those are not captured. HTTP instrumentation is removed
+bodies too; with it off, those are not captured, and a failed request's exception
+keeps only its type. HTTP instrumentation is removed
 on unload unless it was already installed by another owner.
 
 `base_url` is the Logfire to send to: any address [Which Logfire](#which-logfire)

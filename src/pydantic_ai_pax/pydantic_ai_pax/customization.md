@@ -258,7 +258,7 @@ holding a Logfire write token, as {"name": "CLAI2_LOGFIRE_TOKEN"}, whose project
 then receives the telemetry), variables_key (the name of a /keys entry holding a
 Logfire API key with the project:read_variables scope, used instead of
 LOGFIRE_API_KEY when a capability reads managed variables through this plugin's
-Logfire instance), httpx (default false; set true to trace httpx and httpx2 requests process-wide, with headers and bodies captured when include_content is true), and ui_events (default true; set false to opt out: also record UI
+Logfire instance), httpx (default false; set true to trace httpx and httpx2 requests process-wide, with headers and bodies captured when include_content is true; a failed request's exception keeps only its type otherwise), and ui_events (default true; set false to opt out: also record UI
 interactions such as menus, commands, settings, plugin actions, keys, and prompt
 submissions, by name; while include_content is on, a submitted prompt also
 carries its text, but ! lines and slash-command arguments never do).
