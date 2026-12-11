@@ -1387,15 +1387,14 @@ async def test_partial_settle_deletes_checkpoint_before_approved_call_runs(tmp_p
     assert ran == ['rm -rf first']
 
 
-async def test_locked_observer_delete_blocks_executing_approved_call(
+async def test_locked_pre_run_delete_blocks_restored_approved_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A lock error in the observer's pre-execution delete stops the approved call from running.
+    """A lock error in the restored pause's pre-run delete stops the approved call from running.
 
-    Core yields `DeferredToolResultsEvent` before it runs the settled calls, and the observer
-    awaits `_settle_saved_checkpoint` before yielding the event on, so the strict delete lands
-    before any handler runs; the lock error propagates back through the stream, no call executes
-    while its checkpoint row survives.
+    A restored pause reaches no `DeferredToolResultsEvent`: `_begin_turn` strictly deletes its
+    checkpoint row before the resumed run starts, so the lock error stops the run before any
+    handler executes and the row survives for the next prompt's clear to retry.
     """
     workspace = tmp_path / 'work'
     workspace.mkdir()
@@ -1423,8 +1422,8 @@ async def test_locked_observer_delete_blocks_executing_approved_call(
     with pytest.raises(sqlite3.OperationalError, match='database is locked'):
         await resumed.session.prompt(None)
     assert ran == []
-    # The strict pre-run delete was blocked before the run started, so no call executed and the row
-    # survives for the next prompt's clear to retry.
+    # `_begin_turn`'s strict pre-run delete was blocked, so no run started, no call executed, and
+    # the row survives for the next prompt's clear to retry.
     assert attempts == 1
     assert await store.get(conversation_id) is not None
     assert resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
@@ -1440,11 +1439,11 @@ async def test_locked_observer_delete_blocks_executing_approved_call(
 
 
 async def test_cancel_after_tool_executes_keeps_checkpoint_gone(tmp_path: Path) -> None:
-    """Cancelling after the tool ran leaves the row already deleted by the observer before execution.
+    """Cancelling after the tool ran leaves the row already deleted before execution.
 
-    `_settle_saved_checkpoint` strictly deletes the checkpoint before the approved call executes,
-    so the post-run cancel settles nothing: the row is gone because it was deleted pre-execution,
-    not because the turn completed.
+    A restored pause reaches no `DeferredToolResultsEvent`: `_begin_turn` strictly deletes the
+    checkpoint before the resumed run starts, so the post-run cancel settles nothing: the row is
+    gone because it was deleted pre-run, not because the turn completed.
     """
     workspace = tmp_path / 'work'
     workspace.mkdir()
@@ -1497,7 +1496,7 @@ async def test_cancel_after_tool_executes_keeps_checkpoint_gone(tmp_path: Path) 
 
     assert [req.subject for req in asked] == [COMMAND]
     assert ran == [COMMAND]
-    # The observer deletes the row strictly before the approved call executes, so even though the
+    # `_begin_turn` deleted the row strictly before the resumed run started, so even though the
     # turn was cancelled after execution the checkpoint is already gone.
     assert await store.get(conversation_id) is None
 
