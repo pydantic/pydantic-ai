@@ -311,7 +311,7 @@ Variables, imports, and function definitions persist between `run_code` calls in
 
 ### Keep the REPL across runs
 
-Each agent run starts a fresh REPL. To keep it across a conversation's runs, pass a `repl_store` with async `load` and `save` methods ([`CodeModeReplStore`][pydantic_ai_harness.code_mode.CodeModeReplStore]): a run that calls `run_code` loads the stored state (Monty's opaque REPL dump) before its first snippet and saves the REPL when it ends. Code Mode loads whatever state the store returns without authenticating it, so keep it where only your application can write it. Key it by `ctx.conversation_id`, which stays the same across runs when you pass `conversation_id` or the previous run's `message_history`:
+Each agent run starts a fresh REPL. To keep it across a conversation's runs, pass a `repl_store` with async `load` and `save` methods ([`CodeModeReplStore`][pydantic_ai_harness.code_mode.CodeModeReplStore]): a run that calls `run_code` loads the stored state (Monty's opaque REPL dump) before its first snippet and saves the REPL when it ends. Key it by `ctx.conversation_id`, which stays the same across runs when you pass `conversation_id` or the previous run's `message_history`:
 
 ```python
 from pydantic_ai import Agent, RunContext
