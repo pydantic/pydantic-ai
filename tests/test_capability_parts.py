@@ -36,11 +36,13 @@ from pydantic_ai._tool_search import ToolSearchReturnPart
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    Capability,
     CombinedCapability,
     DynamicCapability,
     Hooks,
     LocalWorkspace,
     PrepareTools,
+    WrapperCapability,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -2424,6 +2426,105 @@ def test_a_combined_capability_lowered_with_authority_lowers_its_children() -> N
     """Composition merges a container's children into the agent's and dispatches each on its own."""
     combined = CombinedCapability([Reporter([nudge()], id='child')]).with_authority('none')
     assert _sources_by_capability([combined]) == {'child': CapabilitySource('child', authority='none')}
+
+
+@pytest.mark.parametrize('site', ['before_run', 'wrap_run', 'toolset_factory', 'model_settings'])
+def test_a_wrapper_lowered_with_authority_holds_what_a_wrapped_containers_children_enqueue(site: EnqueueSite) -> None:
+    """A container dispatches each of its children on its own, so lowering the wrapper lowers each child too."""
+    lowered = WrapperCapability[Any](CombinedCapability([_EnqueuesFrom(site=site, id='plugin')]), id='wrapper')
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')])),
+        capabilities=[lowered.with_authority('none')],
+    )
+    with pytest.warns(UserWarning, match="Capability 'plugin' enqueued a bare `SystemPromptPart`"):
+        history = agent.run_sync('Run the tests.').all_messages()
+    parts = [part for message in history if isinstance(message, ModelRequest) for part in message.parts]
+    assert not [part for part in parts if isinstance(part, SystemPromptPart)]
+    assert [part.source for part in parts if isinstance(part, CapabilityPart)][:1] == [
+        CapabilitySource('plugin', authority='none')
+    ]
+
+
+def test_a_wrapper_lowered_with_authority_keeps_a_lower_child_lower() -> None:
+    """Lowering a wrapper never raises what's inside: each child keeps the lower of its own authority and the wrapper's."""
+    children = CombinedCapability(
+        [Reporter([nudge()], id='plain'), Reporter([nudge()], id='low').with_authority('none')]
+    )
+    wrapper = WrapperCapability[Any](children, id='wrapper').with_authority('user')
+    assert _sources_by_capability([wrapper]) == {
+        'plain': CapabilitySource('plain', authority='user'),
+        'low': CapabilitySource('low', authority='none'),
+    }
+
+
+def test_an_unlowered_wrapper_leaves_a_wrapped_containers_children_at_their_own_authority() -> None:
+    children = CombinedCapability(
+        [Reporter([nudge()], id='plain'), Reporter([nudge()], id='low').with_authority('none')]
+    )
+    assert _sources_by_capability([WrapperCapability[Any](children, id='wrapper')]) == {
+        'plain': OperatorSource(),
+        'low': CapabilitySource('low', authority='none'),
+    }
+
+
+def _instructions_and_statements(capability: AbstractCapability[Any]) -> tuple[list[str | None], list[Any]]:
+    """The instructions the model got, and the lowered instruction blocks stated in history, after one run."""
+    instructions: list[str | None] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), instructions='Be brief.', capabilities=[capability])
+    history = agent.run_sync('Run the tests.').all_messages()
+    statements = [
+        (part.id, part.content, part.authority)
+        for message in history
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ]
+    return instructions, statements
+
+
+def _children_with_instructions() -> CombinedCapability[Any]:
+    return CombinedCapability[Any](
+        [
+            Capability[Any](id='first', instructions='First note.'),
+            Capability[Any](id='second', instructions='Second note.').with_authority('none'),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'lowered',
+    [
+        pytest.param(
+            lambda: WrapperCapability[Any](_children_with_instructions()).with_authority('user'), id='wrapper'
+        ),
+        pytest.param(
+            lambda: WrapperCapability[Any](_children_with_instructions().with_authority('user')), id='container'
+        ),
+    ],
+)
+def test_a_wrapper_relays_a_wrapped_containers_lowered_instructions(
+    lowered: Callable[[], AbstractCapability[Any]],
+) -> None:
+    """Each lowered child states its own instructions at its own authority, rather than the relay dropping them."""
+    assert _instructions_and_statements(lowered()) == (
+        ['Be brief.'],
+        [
+            (InstructionId(CapabilityInstructionSource('first')), 'First note.', 'user'),
+            (InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none'),
+        ],
+    )
+
+
+def test_an_unlowered_wrapper_keeps_a_wrapped_containers_instructions_in_the_prefix() -> None:
+    assert _instructions_and_statements(WrapperCapability[Any](_children_with_instructions())) == (
+        ['Be brief.\n\nFirst note.'],
+        [(InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none')],
+    )
 
 
 @dataclass
