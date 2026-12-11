@@ -65,6 +65,7 @@ from pydantic_ai_harness.conversation_search import (
     HistorySource,
     SearchableHistorySource,
     SearchScope,
+    SearchWhen,
     SnapshotHistorySource,
     SnapshotStore,
     SqliteIndexedHistorySource,
@@ -867,10 +868,36 @@ class TestConversationSearch:
         store_wide = ConversationSearch(source, scope='all').get_instructions()
         assert (scoped, store_wide) == snapshot(
             (
-                'The `search_conversation_history` tool searches past runs of this conversation. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there is history with.',
-                'The `search_conversation_history` tool searches past runs persisted in the same store. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there is history with.',
+                'The `search_conversation_history` tool searches earlier turns and past runs of this conversation, including what compaction dropped from your context. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there is history with.',
+                'The `search_conversation_history` tool searches earlier turns of this conversation and past runs persisted in the same store, including what compaction dropped from your context. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there is history with.',
             )
         )
+
+    @pytest.mark.parametrize('search_when', ['when_needed', 'always'])
+    async def test_a_compacted_run_is_told_the_search_reaches_dropped_turns(self, search_when: SearchWhen) -> None:
+        seen: list[tuple[int, str | None]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append((len(messages), info.instructions))
+            return ModelResponse(parts=[TextPart('done')])
+
+        store = InMemoryStepStore()
+        agent = Agent(
+            FunctionModel(model_fn),
+            capabilities=[
+                StepPersistence(store=store),
+                ConversationSearch(SnapshotHistorySource(store), scope='conversation', search_when=search_when),
+                CompactionThreshold(tokens=1),
+                SlidingWindowCompaction(keep_messages=2),
+            ],
+        )
+        history: list[ModelMessage] = []
+        for turn in range(3):
+            history = (await agent.run(f'question {turn}', message_history=history)).all_messages()
+
+        sent, instructions = seen[-1]
+        assert sent < len(history) - 1
+        assert instructions is not None and 'including what compaction dropped from your context' in instructions
 
     def test_instructions_to_always_search(self) -> None:
         source = SnapshotHistorySource(InMemoryStepStore())
@@ -880,8 +907,8 @@ class TestConversationSearch:
         ).get_instructions()
         assert (generic, named) == snapshot(
             (
-                'Before acting, search past runs of this conversation with `search_conversation_history` for what they taught you.',
-                'Before acting, search past customer support runs persisted in the same store with `search_conversation_history` for what they taught you.',
+                'Before acting, use `search_conversation_history` to search earlier turns and past runs of this conversation, including what compaction dropped from your context, for what they taught you.',
+                'Before acting, use `search_conversation_history` to search earlier turns of this conversation and past customer support runs persisted in the same store, including what compaction dropped from your context, for what they taught you.',
             )
         )
 

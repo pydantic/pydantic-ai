@@ -230,15 +230,20 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         """
         if not self.add_instructions:
             return None
-        corpus = 'of this conversation' if self.effective_scope == 'conversation' else 'persisted in the same store'
+        runs = 'past runs' if self.domain is None else f'past {self.domain} runs'
+        where = 'of this conversation'
+        if self.effective_scope == 'all':
+            where += f' and {runs} persisted in the same store'
+        else:
+            where = f'and {runs} {where}'
+        corpus = f'earlier turns {where}, including what compaction dropped from your context'
         if self.search_when == 'when_needed':
             return (
-                f'The `search_conversation_history` tool searches past runs {corpus}. Search them when the task '
+                f'The `search_conversation_history` tool searches {corpus}. Search them when the task '
                 'depends on earlier work. Even when a task looks fully specified, check first if it names someone '
                 'or something there is history with.'
             )
         elif self.search_when == 'always':
-            runs = 'past runs' if self.domain is None else f'past {self.domain} runs'
-            return f'Before acting, search {runs} {corpus} with `search_conversation_history` for what they taught you.'
+            return f'Before acting, use `search_conversation_history` to search {corpus}, for what they taught you.'
         else:
             assert_never(self.search_when)

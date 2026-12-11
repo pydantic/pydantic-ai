@@ -61,6 +61,10 @@ Search persisted conversation history: earlier turns of this conversation \
 (including messages that context compaction dropped from the live context) and \
 past runs reachable under the configured scope.
 
+When the conversation is compacted, older messages are replaced by a summary in \
+the active context, but the persisted step history keeps the originals. Use this \
+tool to find specific details the live context no longer carries.
+
 Past runs hold what was asked of the agent, its tool calls and their results, \
 its final answers, and any feedback it received.
 
@@ -69,6 +73,7 @@ its final answers, and any feedback it received.
 _DESCRIPTION_WHEN = """\
 When to use:
 - You need to recall exact details from earlier in the conversation
+- The conversation summary or a compaction receipt lacks a detail you need
 - You need specific code, file paths, or decisions from a past run
 
 When NOT to use:

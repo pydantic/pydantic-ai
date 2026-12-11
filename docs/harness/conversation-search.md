@@ -176,7 +176,7 @@ The instruction `ConversationSearch` adds follows `search_when`:
 
 You can also ask only particular models to search before acting, such as GPT models and small models. Set `search_when='always'` when the agent runs on one of them, or keep the default and add a line per model with [ModelInstructions](../capabilities/model-instructions.md):
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import ModelInstructions
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
