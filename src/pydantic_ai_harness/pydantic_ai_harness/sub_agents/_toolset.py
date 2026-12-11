@@ -946,7 +946,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         approval, and one the tool refused or a listener vetoed. That's decided from what the call returns or raises,
         which a durable engine records, so a replay refunds the same calls as the original run.
         """
-        if (tool_def.metadata or {}).get(_DELEGATE_TOOL_KEY) != self._tool_name:
+        if not self._is_delegate_call(call, tool_def, args):
             return await handler()
         charge = self._charge_for(ctx, call, args, counts)
         token = _charge.set(charge)
@@ -973,6 +973,17 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if retry:
             raise ModelRetry(message)
         return message
+
+    def _is_delegate_call(self, call: ToolCallPart, tool_def: ToolDefinition, args: Mapping[str, Any]) -> bool:
+        """Whether `call` is to this toolset's delegate tool.
+
+        The tool's `metadata` marker says so, and survives a `PrefixTools` prefix. A tool-preparation callback that
+        rebuilds the definition without it falls back to the call's tool name, with or without a prefix, and an
+        `agent_name` argument, so `max_calls` can't be bypassed that way.
+        """
+        if (tool_def.metadata or {}).get(_DELEGATE_TOOL_KEY) == self._tool_name:
+            return True
+        return tool_name_exposes(call.tool_name, self._tool_name) and isinstance(args.get('agent_name'), str)
 
     def _charge_for(
         self, ctx: RunContext[AgentDepsT], call: ToolCallPart, args: Mapping[str, Any], counts: Counter[str]

@@ -1564,11 +1564,8 @@ steer: decide\
         assert returns[0] == 'O'
         assert "Delegate budget for 'worker' is exhausted" in returns[1]
 
-    async def test_a_prepare_callback_that_drops_tool_metadata_loses_the_max_calls_check(self) -> None:
-        """The budget finds the delegate tool by its `metadata`, so a callback that drops it bypasses `max_calls`.
-
-        A callback that rebuilds a definition must keep its `metadata`, as `dataclasses.replace` does.
-        """
+    async def test_a_prepare_callback_that_drops_tool_metadata_keeps_the_max_calls_check(self) -> None:
+        """A callback that rebuilds the delegate tool's definition without `metadata` doesn't lift `max_calls`."""
 
         async def drop_metadata(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
             return [replace(tool_def, metadata=None) for tool_def in tool_defs]
@@ -1578,7 +1575,9 @@ steer: decide\
             _delegate_n_then_finish('worker', 2),
             capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)]), PrepareTools(drop_metadata)],
         )
-        assert _delegate_returns(await parent.run('go')) == ['W', 'W']
+        returns = _delegate_returns(await parent.run('go'))
+        assert returns[0] == 'W'
+        assert "Delegate budget for 'worker' is exhausted" in returns[1]
 
 
 def _crash(message: str = 'provider down') -> FunctionModel:

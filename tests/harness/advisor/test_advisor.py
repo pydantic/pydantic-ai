@@ -374,6 +374,42 @@ class TestAdvisor:
             ]
         )
 
+    async def test_a_prepare_callback_that_drops_tool_metadata_keeps_the_max_uses_limit(self) -> None:
+        advisor_calls = 0
+        tool_returns: list[str] = []
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal advisor_calls
+            advisor_calls += 1
+            return ModelResponse(parts=[TextPart('first advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if not _has_tool_return(messages):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='advisor-1'),
+                        ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='advisor-2'),
+                    ]
+                )
+            tool_returns.extend(
+                str(part.content) for message in messages for part in message.parts if isinstance(part, ToolReturnPart)
+            )
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def drop_metadata(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, metadata=None) for tool_def in tool_defs]
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(FunctionModel(executor), capabilities=[Advisor(advisor, max_uses=1), PrepareTools(drop_metadata)])
+
+        await agent.run('Ask twice.')
+
+        assert advisor_calls == 1
+        assert tool_returns == [
+            'first advice',
+            'Advisor consultation limit reached for this model request. Continue without further advice.',
+        ]
+
     async def test_invalid_call_does_not_consume_max_uses(self) -> None:
         advisor_calls = 0
         executor_calls = 0

@@ -28,12 +28,25 @@ from pydantic_ai.settings import CacheConfig, CacheRetention, CacheSetting, Mode
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
+from pydantic_ai_harness._tool_names import tool_name_exposes
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 from pydantic_ai_harness._warn import HarnessDeprecationWarning
 
 _TOOL_KEY = 'pydantic_ai_harness.advisor.tool'
 """The `ToolDefinition.metadata` key that marks the built `advisor` tool, so `max_uses` finds its calls under a
 `PrefixTools` prefix."""
+
+
+def _is_advisor_tool(tool_def: ToolDefinition) -> bool:
+    """Whether `tool_def` is the built `advisor` tool.
+
+    Found by its `metadata` marker, which survives a `PrefixTools` prefix, else, if a tool-preparation callback rebuilt
+    the definition without it, by its name with or without a prefix.
+    """
+    if tool_def.metadata and tool_def.metadata.get(_TOOL_KEY):
+        return True
+    return tool_name_exposes(tool_def.name, 'advisor')
+
 
 _LIMIT_REACHED = 'Advisor consultation limit reached for this model request. Continue without further advice.'
 
@@ -540,7 +553,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         """Fix the local limit once per request, so parallel calls share it."""
-        if self.max_uses is not None and any(d.metadata and d.metadata.get(_TOOL_KEY) for d in tool_defs):
+        if self.max_uses is not None and any(_is_advisor_tool(d) for d in tool_defs):
             self._local_max_uses = self._max_uses_for(ctx)
         return tool_defs
 
@@ -559,7 +572,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         overshoot and a durable engine rebuilds the count when it replays the run.
         """
         limit = self._local_max_uses
-        if limit is None or not (tool_def.metadata and tool_def.metadata.get(_TOOL_KEY)):
+        if limit is None or not _is_advisor_tool(tool_def):
             return await handler(args)
         if self._local_uses >= limit:
             return _LIMIT_REACHED
