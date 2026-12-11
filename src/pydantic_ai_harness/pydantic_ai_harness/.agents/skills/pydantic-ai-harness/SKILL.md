@@ -10,7 +10,7 @@ metadata:
 
 # Building with Pydantic AI Harness
 
-Pydantic AI Harness is the official capability library for Pydantic AI. Core `pydantic-ai` ships the
+Pydantic AI Harness is the official capability SDK for Pydantic AI. Core `pydantic-ai` ships the
 agent loop and the capabilities that need model or framework support (thinking, web search, MCP, tool
 search, workspaces, and provider-native compaction); the harness ships optional capabilities for longer,
 more involved work: a coding stack, sandboxes, delegation, memory, context management, and controls. Harness
