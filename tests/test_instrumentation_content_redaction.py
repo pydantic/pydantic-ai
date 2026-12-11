@@ -173,6 +173,8 @@ def _span_text(span: ReadableSpan) -> str:
     for event in span.events:
         parts.append(event.name)
         parts += [f'{key}={value}' for key, value in (event.attributes or {}).items()]
+    for link in span.links:
+        parts += [f'{key}={value}' for key, value in (link.attributes or {}).items()]
     return '\n'.join(parts)
 
 
@@ -203,6 +205,31 @@ async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) ->
     assert attributes is not None
     assert attributes['pydantic_ai.workspace.provider'] == 'local'
     assert attributes['pydantic_ai.workspace.id'] == str(tmp_path)
+
+
+async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    settings = InstrumentationSettings(include_content=False, tracer_provider=provider, span_metadata_keys=('tenant',))
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'ok'
+
+    await agent.run('go', metadata={'tenant': 'acme', 'other': 'SENTINEL-unnamed-metadata'})
+
+    spans = [(span.name, dict(span.attributes or {})) for span in exporter.get_finished_spans()]
+    assert sorted((name, attributes.get('pydantic_ai.run.metadata.tenant')) for name, attributes in spans) == snapshot(
+        [('chat test', 'acme'), ('chat test', 'acme'), ('execute_tool lookup', 'acme'), ('invoke_agent agent', 'acme')]
+    )
+    # An unnamed key gets no attribute of its own anywhere: it's only in the run span's `metadata`,
+    # which records the whole run metadata by design.
+    assert [name for name, attributes in spans if 'pydantic_ai.run.metadata.other' in attributes] == []
+    assert [name for name, attributes in spans if 'SENTINEL-unnamed-metadata' in str(attributes)] == snapshot(
+        ['invoke_agent agent']
+    )
 
 
 def check(exporter: InMemorySpanExporter, include_content: bool, drives: set[str]) -> None:
@@ -1461,6 +1488,10 @@ def _record_with_a_context(ctx: RunContext[None]) -> str:
         pass
     ctx.instrumentation.annotate_tool_call({}, content={'example.later': SECRETS['helper_content']})
     ctx.instrumentation.record_decision('example decision', content={'example.reason': SECRETS['decision_content']})
+    with ctx.instrumentation.open_span(
+        'example linked', parent='run', link_tool_call=True, content={'example.linked': SECRETS['helper_content']}
+    ):
+        pass
     return 'done'
 
 
@@ -1504,6 +1535,12 @@ async def test_no_content_reaches_telemetry_from_the_ctx_helpers(
     assert attributes['execute_tool lookup'].get('example.later') == helper_content
     decision_content = SECRETS['decision_content'] if include_content else None
     assert attributes['example decision'].get('example.reason') == decision_content
+    assert attributes['example linked'].get('example.linked') == helper_content
+    # The link the library adds carries only the call's id, which the `execute_tool` span records whatever the setting.
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert [dict(link.attributes or {}) for link in spans['example linked'].links] == [
+        {'gen_ai.tool.call.id': attributes['execute_tool lookup']['gen_ai.tool.call.id']}
+    ]
 
 
 @dataclass(frozen=True)
@@ -1714,7 +1751,9 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ('run', 'end_strategy'): NotContent('A `Literal` saying when the run stops.'),
     ('run', 'metadata'): ExportedByDesign(
         "The module docstring says why; the run span's `metadata`, per "
-        '`tests/test_logfire.py::test_logfire_metadata_values`.'
+        '`tests/test_logfire.py::test_logfire_metadata_values`. Keys named in `span_metadata_keys` are also '
+        "copied onto the run's `invoke_agent`, `chat` and `execute_tool` spans, and no other key is, per "
+        '`test_span_metadata_keys_copy_only_the_named_keys_without_content`.'
     ),
     ('run', 'tool_timeout'): NotContent('Seconds.'),
     ('run', 'max_concurrency'): NotContent('A concurrency limit.'),

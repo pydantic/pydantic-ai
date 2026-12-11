@@ -181,6 +181,23 @@ print(result.output)
 
 For [native tools](../native-tools.md), override [`get_native_tools`][pydantic_ai.capabilities.AbstractCapability.get_native_tools] to return a sequence of [`AgentNativeTool`][pydantic_ai.tools.AgentNativeTool] instances (which includes both [`AbstractNativeTool`][pydantic_ai.native_tools.AbstractNativeTool] objects and callables that receive [`RunContext`][pydantic_ai.tools.RunContext]).
 
+### Files and commands go through the workspace {#files-and-commands-go-through-the-workspace}
+
+A capability that reads or writes files, runs commands or starts processes does so through
+[`ctx.workspace`][pydantic_ai.tools.RunContext.workspace], or through a backend or store the user passes to it
+explicitly. It doesn't do I/O on the machine the agent runs on: no `open()`, `Path.read_*`/`write_*`/`exists()`,
+`os` file calls or `subprocess` there (building and joining paths is fine). The
+run's [workspace capability](../workspace.md#why-the-workspace-is-a-separate-capability) then decides where
+that happens, so the capability works the same on your machine and in a sandbox, and adding it to an app that
+serves many users doesn't give the model a way into the server's files or a way to run code there.
+
+There are three exceptions: a capability whose job is to provide the workspace, such as
+[`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace]; a `working_dir=` option that adds one, as on the
+harness's `FileSystem`, `Shell` and `Coder`; and the harness's [`CDPBrowser`](../harness/cdp-browser.md),
+which connects to a browser and can launch one on the local machine. New capabilities in Pydantic AI Harness are
+reviewed against this rule.
+[Using the workspace in tools](../workspace.md#using-the-workspace-in-tools) lists what `ctx.workspace` can do.
+
 ### Toolset wrapping
 
 [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] lets a capability wrap the agent's entire assembled toolset with a [`WrapperToolset`](../toolsets.md#changing-tool-execution). This is more powerful than providing tools — it can intercept tool execution, add logging, or apply cross-cutting behavior.
@@ -1465,7 +1482,7 @@ With the [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] capabilit
 
 Name a tool with the OpenTelemetry attributes `gen_ai.tool.name` and `gen_ai.tool.call.id`, and put your own attributes in your capability's `telemetry_namespace`, such as `acme.no_deletes.*`: every span carries it as `pydantic_ai.capability.namespace`, and a key outside it and the standard OpenTelemetry namespaces (`gen_ai.`, `error.`, `exception.`, `http.`, `url.`, `server.`, `file.`, `process.`) raises a `UserError`, as does any non-standard key when no `telemetry_namespace` is set. A `telemetry_namespace` can't start with `pydantic_ai` or a namespace of the [OpenTelemetry attribute registry](https://opentelemetry.io/docs/specs/semconv/registry/attributes/), such as `db`, `browser` or `user`, even one whose keys a capability can't record. Capabilities that ship in `pydantic_ai` or `pydantic_ai_harness` use `pydantic_ai.<namespace>.*`.
 
-For work that outlives the call that started it, such as a background task, pass `links=` with a link to that call's span instead of leaving it as the span's parent.
+For work that outlives the call that started it, such as a background task, open its span with `parent='run'` and `link_tool_call=True`: the span goes under the run's span, even after the call has returned and the call's span isn't current anymore, and links to the call's `execute_tool` span with its `gen_ai.tool.call.id`. Work that outlives the run itself can open a new trace with `parent=None` and link back the same way; a new trace doesn't carry the run's baggage, such as the agent name and run id that Logfire copies onto spans. [`ctx.instrumentation.run_span`][pydantic_ai.tools.RunInstrumentation.run_span] and [`tool_call_span`][pydantic_ai.tools.RunInstrumentation.tool_call_span] return those spans as a [`SpanReference`][pydantic_ai.tools.SpanReference]: plain data that can be passed as `parent`, turned into one of your own `links` with [`link()`][pydantic_ai.tools.SpanReference.link], and that travels with the run context into a [durable](../durable_execution/overview.md) unit on another worker.
 
 In `before_tool_execute`, `after_tool_execute`, a `wrap_tool_execute` ordered inside `Instrumentation` (the default, as `Instrumentation` is outermost), a tool or a toolset's `call_tool`, [`ctx.instrumentation.annotate_tool_call(attributes)`][pydantic_ai.tools.RunInstrumentation.annotate_tool_call] adds attributes to the tool call's `execute_tool` span instead of opening a new one, and does nothing anywhere else. Pass an attribute that can quote content as `content=`, as with the other methods.
 
@@ -1639,6 +1656,8 @@ Temporal and DBOS match a recorded operation by its position in the workflow his
 Keep a capability's `id` stable once runs that use it are deployed, including the default `id` of one you did not write: Harness capabilities that record their tool requests, such as [`ExaSearch`](../harness/exa-search.md), name those records after their `id`.
 
 To branch on whether a hook is running in durable workflow code, check [`ctx.in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context]. It is `True` inside a durable workflow or flow (like a Temporal or DBOS workflow) when the agent has a durability capability. It is `False` outside durable execution and inside the Temporal activities and DBOS steps where tools and model requests run. Prefect tasks inherit their flow's context, so it is `True` inside a Prefect task too.
+
+To adapt to how the engine runs your code, read [`ctx.durability`][pydantic_ai.tools.RunContext.durability], a [`RunDurability`][pydantic_ai.tools.RunDurability] that's always set, like `ctx.instrumentation`. Its properties answer questions about the code being run, such as whether the engine replays it ([`replays_code`][pydantic_ai.tools.RunDurability.replays_code]), whether another thread can wake its event loop ([`thread_wakeable_loop`][pydantic_ai.tools.RunDurability.thread_wakeable_loop]) or whether function tools run in it ([`runs_function_tools_inline`][pydantic_ai.tools.RunDurability.runs_function_tools_inline]), so a capability adapts to what the engine does instead of to its name. Outside a durable workflow or flow, [`active`][pydantic_ai.tools.RunDurability.active] is `False` and every property has its neutral value. Unlike `ctx.in_durable_context`, which only considers the agent's own durability capability, `ctx.durability.active` also counts one passed to `run(capabilities=...)`.
 
 The live-value hooks `get_toolset`, `get_wrapper_toolset`, `get_wrapper_model`, `wrap_run`, `wrap_node_run`, `wrap_model_request`, `wrap_tool_validate`, `wrap_tool_execute`, `wrap_output_validate`, `wrap_output_process`, and `wrap_run_event_stream` cannot be decorated because their handlers or values cannot cross a durable boundary. Pydantic AI raises a `UserError` naming the incompatible hook during agent construction.
 

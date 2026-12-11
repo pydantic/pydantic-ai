@@ -1,6 +1,7 @@
 """The `/model add` menu: pick the model for the next prompt, or edit one model's settings."""
 
 import os
+import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import partial
@@ -30,10 +31,11 @@ from pydantic_ai_pax.models.model_settings import (
     with_codex_speed,
 )
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, parse_model, provider_of
-from pydantic_ai_pax.plugins.menus import Dialogs, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.custom_params import edit_custom_params
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
-from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldRow, Runners, first_error, shown
+from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
+from pydantic_ai_pax.ui.menus.key_menu import ADD, create_key, key_action
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
@@ -536,11 +538,47 @@ def model_settings_menu(store: SettingsStore, model: str, *, settings_as: str | 
 
     Edits save under `model`, offering and validating the controls of `settings_as` (default `model`).
     """
+    source = ModelSettingsSource(store, model, settings_as=settings_as, offer_keys=True)
     return SettingsMenu(
-        source=ModelSettingsSource(store, model, settings_as=settings_as, offer_keys=True),
-        actions={'custom_params': partial(edit_custom_params, store=store, model=model)},
+        source=source,
+        actions={
+            'api_key': key_action(partial(_select_api_key, source)),
+            'custom_params': partial(edit_custom_params, store=store, model=model),
+        },
         searchable=False,
     )
+
+
+async def _select_api_key(source: ModelSettingsSource, dialogs: Dialogs) -> str:
+    """Choose a saved key, or create and select one, for this model."""
+    rows = await to_thread.run_sync(source.rows)
+    row = next((row for row in rows if row.key == 'api_key'), None)
+    if row is None:
+        raise ValueError('This model takes no API key from /model settings.')
+    current = await to_thread.run_sync(source.current, row)
+    chosen = await dialogs.choose(
+        title='Choose API Key',
+        options=[
+            *(Option(value=name, label=name) for name in row.choices),
+            Option(value=ADD, label='Add an API key'),
+        ],
+        current=current,
+    )
+    if chosen is None:
+        return ''
+    messages: list[str] = []
+    if chosen == ADD:
+        created = await create_key(dialogs)
+        if created is None:
+            return ''
+        chosen, message = created
+        messages.append(message)
+    try:
+        messages.append(await to_thread.run_sync(source.apply, row, chosen))
+    except (OSError, sqlite3.Error) as exc:
+        messages.append(f'Could not select API key `{chosen}` for `{source.model}`. Try again in `/model settings`.')
+        raise ValueError('\n'.join(messages)) from exc
+    return '\n'.join(messages)
 
 
 def configurable_models(context: CommandContext) -> list[str]:

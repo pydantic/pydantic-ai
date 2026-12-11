@@ -1629,9 +1629,13 @@ class PartialRubricWarning(UserWarning):
     """Warning emitted when a [decision model](../models/decision.md) asks a field that was likely meant as a rubric as a pick-one.
 
     A field whose options are the whole numbers from 0 upwards is scored as a rubric only when every level is
-    described. When some levels are described and others are not, such as an `IntEnum` mixing in
+    described, and only as a deprecated inference: spell a rubric with [`Rubric()`][pydantic_ai.output.Rubric] or
+    [`UseAsRubric`][pydantic_ai.UseAsRubric] instead, which refuse a level left undescribed rather than warn. When
+    some levels are described and others are not, such as an `IntEnum` mixing in
     [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings] with a docstring missing under one member, the
-    field is asked as a pick-one instead, and this warning names it. Describe every level to have it scored.
+    field is asked as a pick-one instead, and this warning names it. To have it scored, replace
+    `UseEnumMemberDocstrings` with [`UseAsRubric`][pydantic_ai.UseAsRubric], or use
+    [`Rubric()`][pydantic_ai.output.Rubric].
 
     If the pick-one is what you want, silence it with a warnings filter:
 

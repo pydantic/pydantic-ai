@@ -133,6 +133,7 @@ CONVERSATION_ITEM_ADDED_EVENTS = frozenset({'conversation.item.added', 'conversa
 """The frames that say an item joined the conversation: GA's `.added`, and the beta protocol's `.created`."""
 INPUT_AUDIO_BUFFER_APPEND_EVENT = 'input_audio_buffer.append'
 INPUT_AUDIO_BUFFER_COMMIT_EVENT = 'input_audio_buffer.commit'
+INPUT_AUDIO_BUFFER_COMMITTED_EVENT = 'input_audio_buffer.committed'
 INPUT_AUDIO_BUFFER_CLEAR_EVENT = 'input_audio_buffer.clear'
 INPUT_AUDIO_BUFFER_TIMEOUT_TRIGGERED_EVENT = 'input_audio_buffer.timeout_triggered'
 RESPONSE_CREATE_EVENT = 'response.create'

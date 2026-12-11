@@ -64,6 +64,7 @@ from .abstract import (
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _process_history_held,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
+    _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
 )
 from .wrapper import WrapperCapability
 
@@ -317,6 +318,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             capability._has_compact_history
             and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
             and capability._handles_compact_history(cap_ctx)
+            for capability in self._dispatch
+        )
+
+    def _handles_compaction_for(self, ctx: RunContext[AgentDepsT], scope: Sequence[AbstractCapability[Any]]) -> bool:
+        return any(
+            capability._has_compact_history
+            and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
+            and capability._handles_compaction_for(cap_ctx, scope)
             for capability in self._dispatch
         )
 
@@ -942,6 +951,31 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 result := await capability.compact_history(cap_ctx, request)
             ) is not None:
                 return result
+        return None
+
+    async def _compact_history_for(
+        self, ctx: RunContext[AgentDepsT], request: CompactionRequest
+    ) -> CompactionResult | None:
+        """`compact_history`, for a request that may be scoped to [`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities].
+
+        Core calls it on the agent's root capability. A child that is, wraps or is part of one of those capabilities
+        compacts whole, and the others only on a fallback, after them.
+        """
+        if (scope := request.capabilities) is None:
+            return await self.compact_history(ctx, request)
+        # The scoped capabilities first, in dispatch order, then, on a fallback, the others, in dispatch order too.
+        others: list[tuple[AbstractCapability[AgentDepsT], RunContext[AgentDepsT]]] = []
+        for capability in self._dispatch:
+            if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+                continue
+            if not _serves_compaction_for(capability, scope):
+                others.append((capability, cap_ctx))
+            elif (result := await capability._compact_history_for(cap_ctx, request)) is not None:
+                return result
+        if request.fallback:
+            for capability, cap_ctx in others:
+                if (result := await capability.compact_history(cap_ctx, request)) is not None:
+                    return result
         return None
 
     # --- Tool validate lifecycle hooks ---

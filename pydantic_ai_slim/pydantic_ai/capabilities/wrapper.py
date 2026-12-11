@@ -301,7 +301,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         if new_wrapped is self.wrapped:
             return self
         new_self = replace_no_init(self, wrapped=new_wrapped)
-        new_self.__adopt_wrapped_identity()
+        new_self.__readopt_wrapped_identity()
         return new_self
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:

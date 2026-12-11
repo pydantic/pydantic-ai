@@ -392,6 +392,7 @@ APPROVED_ONLY: dict[str, JsonValue] = {
     'run.request_limit': 7,
     'run.tool_retries': 0,
     'run.code_mode': False,
+    'run.code_mode_backend': 'ipython',
     'run.speculative_code_mode': True,
     'run.permissions': 'full',
     'run.instructions': 'Project rule.',
