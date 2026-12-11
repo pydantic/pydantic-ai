@@ -7,15 +7,21 @@ The chain is `FallbackCompaction` over `SummarizingCompaction` then `SlidingWind
 failed or over-budget summary degrades to truncation. `compact_now` drives the chain for `/compact`,
 which raises a summary the model got wrong instead, so the user sees the summarizer's error. While the
 `run.decision_model` setting names a model, `RelevanceCompaction` judged by it leads the automatic chain.
+The `reset` strategy runs `ResetCompaction` alone instead, with a `WorkLog` the plugin also registers.
 """
 
+import hashlib
 import re
-from collections.abc import Sequence
+import shutil
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal
+from functools import partial
+from pathlib import Path
+from typing import Literal, Self
 
+import anyio.to_thread
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -26,7 +32,15 @@ from pydantic import (
 )
 
 from pydantic_ai import ModelMessage, ModelRequestContext, ModelResponse, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CompactionThreshold, on_event
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CapabilityFunc,
+    CombinedCapability,
+    CompactionThreshold,
+    Hooks,
+    on_event,
+)
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -40,6 +54,8 @@ from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     RelevanceCompaction,
     ReportContextUsage,
+    ResetCompaction,
+    ResetNoticePart,
     SlidingWindowCompaction,
     SummarizingCompaction,
     compact_now,
@@ -48,9 +64,21 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource, SnapshotStore
+from pydantic_ai_harness.work_log import FileWorkLogStore, InMemoryWorkLogStore, WorkLog
+from pydantic_ai_pax.builtin_plugins.work_logs import SessionWorkLogStore
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.models.decision_model import decision_model
-from pydantic_ai_pax.plugins import Conversation, ConversationChanged, Plugin, PluginHost, SessionEnd, TurnEnd
+from pydantic_ai_pax.plugins import (
+    Conversation,
+    ConversationChanged,
+    ConversationDeleted,
+    Plugin,
+    PluginHost,
+    SessionEnd,
+    SessionStart,
+    TaskProgress,
+    TurnEnd,
+)
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui.menus import dialogs
@@ -63,9 +91,11 @@ class CompactionSettings(BaseModel):
     """What `/plugins add compaction pydantic_ai_pax.builtin_plugins.compaction '{...}'` may override."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
-    strategy: Literal['summarization', 'truncation'] = Field(
+    strategy: Literal['summarization', 'truncation', 'reset'] = Field(
         default='summarization',
-        description='`summarization` summarises older messages and falls back to truncation; `truncation` only drops them.',
+        description='`summarization` summarises older messages and falls back to truncation; `truncation` only drops '
+        'them; `reset` clears the conversation without a model call and points the model at a work log of its '
+        'earlier tool calls.',
     )
     threshold: float = Field(
         default=0.85,
@@ -84,7 +114,8 @@ class CompactionSettings(BaseModel):
     protected_tokens: int = Field(
         default=50_000,
         ge=0,
-        description='Tokens of the most recent messages that are never compacted; /compact caps it at half.',
+        description='Tokens of the most recent messages that are never compacted; /compact caps it at half. '
+        '`reset` keeps the last two messages instead.',
     )
     context_window: int | None = Field(
         default=None,
@@ -132,6 +163,24 @@ COMPACT_AT = 'compact_at'
 SEARCH_HISTORY_FEATURE = 'compaction-search-history'
 """Builds without it would reject a saved `search_history`, so they drop it."""
 
+RESET_STRATEGY_FEATURE = 'compaction-reset'
+"""Builds without it would reject a saved `strategy` of `reset`, so they drop it and summarize."""
+
+WORK_LOGS = 'work-logs'
+"""The `reset` strategy's work logs' folder, beside the settings database and `sessions.db`: one file per conversation."""
+
+
+def _was_reset(messages: Sequence[ModelMessage]) -> bool:
+    """Whether a `reset` cleared this history: its notice stays in it, naming the work log's tools."""
+    return any(isinstance(part, ResetNoticePart) for message in messages for part in message.parts)
+
+
+def requirements(settings: CompactionSettings) -> Mapping[str, Sequence[str]]:
+    """`CompactionPlugin.requires`, with `strategy` tagged only while it is `reset`, so builds without it keep the others."""
+    if settings.strategy != 'reset':
+        return CompactionPlugin.requires
+    return {**CompactionPlugin.requires, 'strategy': [RESET_STRATEGY_FEATURE]}
+
 
 class CompactionSource(ModelFieldSource[CompactionSettings]):
     """The compaction settings, one row each, saved through the validated model; empty input resets."""
@@ -161,7 +210,7 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
         recall_note = f'Currently inactive while {owner} provides conversation search.' if owner is not None else ''
         return (
             self._compact_at(),
-            row('strategy', 'Strategy', ('summarization', 'truncation')),
+            row('strategy', 'Strategy', ('summarization', 'truncation', 'reset')),
             row('protected_tokens', 'Protected tokens'),
             row('context_window', 'Context window'),
             row('summarization_model', 'Summarization model'),
@@ -313,6 +362,7 @@ def _trigger(settings: CompactionSettings) -> str:
 def build_chain(
     config: CompactionSettings,
     *,
+    work_log: WorkLog[None] | None = None,
     judge: Model | None = None,
     explicit: bool = False,
     summarization_capabilities: Sequence[AbstractCapability[None]] = (),
@@ -327,35 +377,44 @@ def build_chain(
     (`UnexpectedModelBehavior`) is raised rather than truncated, so the user sees why their compaction
     didn't summarize. `/compact` passes no `judge`: `RelevanceCompaction` keeps a history that already
     fits its target, which would leave `/compact` nothing to do below the threshold.
+
+    The `reset` strategy is `ResetCompaction` alone, pointing at `work_log`, the `WorkLog` registered on
+    the agent: it calls no model, so no `judge` leads it and no failure of its own falls back to truncation.
     """
     fallback_on: tuple[type[Exception], ...] = (ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded)
     if not explicit:
         fallback_on = (*fallback_on, UnexpectedModelBehavior)
-    sliding: SlidingWindowCompaction[None] = SlidingWindowCompaction(keep_tokens=config.protected_tokens)
     max_tokens = config.threshold_tokens
     max_fraction = config.threshold if max_tokens is None else None
     summarizer: SummarizingCompaction[None] | None = None
-    if config.strategy == 'summarization':
-        summarizer = SummarizingCompaction(
-            model=config.summarization_model,
-            keep_tokens=config.protected_tokens,
-            summarization_capabilities=summarization_capabilities,
-        )
-    chain: list[AbstractCapability[None]] = [] if summarizer is None else [summarizer]
-    if judge is not None:
-        relevance = RelevanceCompaction[None](
-            judge,
-            summarizer=summarizer,
-            target_tokens=None if max_tokens is None else max(1, max_tokens // 2),
-            target_fraction=None if max_fraction is None else max_fraction / 2,
-            context_window=config.context_window,
-            keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
-            judge_capabilities=judge_capabilities,
-        )
-        chain = [relevance, *chain]
+    chain: list[AbstractCapability[None]]
+    if config.strategy == 'reset':
+        if work_log is None:
+            raise ValueError('The `reset` strategy needs the `WorkLog` registered on the agent.')
+        chain = [ResetCompaction(work_log)]
+    else:
+        if config.strategy == 'summarization':
+            summarizer = SummarizingCompaction(
+                model=config.summarization_model,
+                keep_tokens=config.protected_tokens,
+                summarization_capabilities=summarization_capabilities,
+            )
+        sliding = SlidingWindowCompaction[None](keep_tokens=config.protected_tokens)
+        chain = [sliding] if summarizer is None else [summarizer, sliding]
+        if judge is not None:
+            relevance = RelevanceCompaction[None](
+                judge,
+                summarizer=summarizer,
+                target_tokens=None if max_tokens is None else max(1, max_tokens // 2),
+                target_fraction=None if max_fraction is None else max_fraction / 2,
+                context_window=config.context_window,
+                keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
+                judge_capabilities=judge_capabilities,
+            )
+            chain = [relevance, *chain]
     background = config.background_compaction and summarizer is not None
     return FallbackCompaction(
-        fallback_chain=[*chain, sliding],
+        fallback_chain=chain,
         # Only what the background summary starts at a share of: `build_threshold` triggers compaction.
         max_tokens=max_tokens if background else None,
         max_fraction=max_fraction if background else None,
@@ -428,12 +487,39 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         'search_history': [SEARCH_HISTORY_FEATURE],
     }
 
+    @classmethod
+    def from_host(cls, host: PluginHost[None]) -> Self:
+        return cls(host, host.settings(CompactionSettings, requires=requirements))
+
     def __init__(self, host: PluginHost[None], settings: CompactionSettings) -> None:
         super().__init__(host, settings)
         self._recorder: tuple[AbstractCapability[None], ...] = (_RecordCompactionUsage(host.conversation),)
-        self.chain = build_chain(settings, summarization_capabilities=self._recorder)
+        database = host.settings_database
+        # Kept with the saved conversations, whatever the strategy, so deleting one deletes its log. A host that saves
+        # none, such as `pax acp`, would never delete a log's file.
+        self._work_logs_folder = None if database is None or host.sessions is None else database.with_name(WORK_LOGS)
+        self._work_logs = None if self._work_logs_folder is None else FileWorkLogStore(self._work_logs_folder)
+        self._logs = SessionWorkLogStore(
+            self._work_logs or InMemoryWorkLogStore(),
+            task_files=lambda conversation_id: (
+                InMemoryWorkLogStore()
+                if (folder := self._tasks_folder(conversation_id)) is None
+                else FileWorkLogStore(folder)
+            ),
+            shown=lambda: host.conversation.conversation_id,
+            tasks=lambda: () if (tasks := host.tasks) is None else {task.id for task in tasks.listing()},
+        )
+        self.work_log: WorkLog[None] = WorkLog(self._logs)
+        """The log of the model's tool calls that `reset` points at, in memory on a host that saves no conversations.
+
+        Bound while the strategy is `reset`, and with another strategy for a conversation an earlier `reset` cleared,
+        whose notice still names its tools.
+        """
+        self.chain = build_chain(settings, work_log=self.work_log, summarization_capabilities=self._recorder)
 
     async def prepare(self) -> None:
+        if self.settings.strategy == 'reset':  # A reset calls no model: no judge leads it.
+            return
         try:
             judge = await decision_model(self.host)
         except UserError as exc:  # Compaction keeps working without relevance compaction.
@@ -448,7 +534,9 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             )
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        reset = self.settings.strategy == 'reset'
         return (
+            *((self.work_log,) if reset else ()),
             build_threshold(self.settings),
             self.chain,
             ReportContextUsage(context_window=self.settings.context_window, measure_after_compaction=True),
@@ -458,7 +546,31 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 threshold_tokens=self.settings.threshold_tokens,
             ),
             *self._history_search(),
+            self._fork_work_logs() if reset else self._work_log_after_a_reset(),
         )
+
+    def _work_log_after_a_reset(self) -> CapabilityFunc[None]:
+        """With another strategy, the work log for a run whose history an earlier `reset` cleared.
+
+        Its notice stays in the history, naming `search_work_log` and `read_work_log`, so the run keeps them.
+        """
+        work_log = CombinedCapability[None]([self.work_log, self._fork_work_logs()])
+        return lambda ctx: work_log if _was_reset(ctx.messages) else None
+
+    def _fork_work_logs(self) -> Hooks[None]:
+        """Start a fork's work log from the log it was forked from, at the fork's first run.
+
+        Pax tells no plugin about a fork, but a fork's history keeps the conversation ID of every message it copied.
+        """
+        logs = self._logs
+        hooks = Hooks[None]()
+
+        @hooks.on.before_run
+        async def inherit(ctx: RunContext[None]) -> None:
+            assert ctx.conversation_id is not None, 'every run resolves a conversation id at its start'
+            await logs.inherit(ctx.conversation_id, ctx.messages)
+
+        return hooks
 
     def _history_search(self) -> tuple[ConversationSearch[None], ...]:
         """With `search_history` on, a search over the steps this conversation saved, where compaction keeps the originals.
@@ -532,7 +644,46 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         return SettingsMenu(source=CompactionSource(self.host))
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
+        if self._work_logs is not None:
+            # Another session or Pax may have appended to its log since this one did: read the log's keys again.
+            self._work_logs.forget(event.conversation_id)
+        await self._inherit_work_log()
         await self._discard_left_behind()
+
+    async def on_session_start(self, event: SessionStart) -> None:
+        if self.settings.strategy == 'reset' and (folder := self._work_logs_folder) is not None:
+            # Owner-only before a task's folder is made inside it, as `mkdir` leaves the parents it makes open.
+            await anyio.to_thread.run_sync(partial(folder.mkdir, mode=0o700, parents=True, exist_ok=True))
+        await self._inherit_work_log()
+
+    def _tasks_folder(self, conversation_id: str) -> Path | None:
+        """The folder of the work logs of the tasks a conversation started, beside its own log."""
+        folder = self._work_logs_folder
+        return None if folder is None else folder / hashlib.sha256(conversation_id.encode()).hexdigest()
+
+    async def _inherit_work_log(self) -> None:
+        """Start a fork's work log as soon as the session shows it, while its source is still saved."""
+        conversation = self.host.conversation
+        if self.settings.strategy == 'reset' or _was_reset(conversation.messages):
+            await self._logs.inherit(conversation.conversation_id, conversation.messages)
+
+    async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
+        """Delete the conversation's work log, and its tasks', with it: a log holds the full results of its tool calls."""
+        # First, so a task still running writes no file while its log is deleted.
+        self._logs.discard(event.conversation_id, deleted=event.reason == 'deleted')
+        if self._work_logs is not None:
+            log = Path(self._work_logs.locate(event.conversation_id))
+            await anyio.to_thread.run_sync(lambda: log.unlink(missing_ok=True))
+            self._work_logs.forget(event.conversation_id)
+        if (tasks := self._tasks_folder(event.conversation_id)) is not None and await anyio.to_thread.run_sync(
+            tasks.is_dir
+        ):
+            await anyio.to_thread.run_sync(shutil.rmtree, tasks)
+
+    async def on_task_progress(self, event: TaskProgress) -> None:
+        """Keep a task's work log with the conversation that started it, decided as the task starts."""
+        if event.task.status == 'running':
+            self._logs.task_started(event.task.id)
 
     async def on_turn_end(self, event: TurnEnd) -> None:
         await self._discard_left_behind()
@@ -585,6 +736,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 tail = min(self.settings.protected_tokens, tokens // 2)
                 chain = build_chain(
                     self.settings.model_copy(update={'protected_tokens': tail}),
+                    work_log=self.work_log,
                     explicit=True,
                     summarization_capabilities=self._recorder,
                 )

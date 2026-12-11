@@ -200,6 +200,11 @@ def user_texts(messages: Sequence[ModelMessage]) -> list[str]:
     ]
 
 
+def no_cancelled_report(messages: Sequence[ModelMessage]) -> bool:
+    """Whether no `cancelled` task report reached the run: a task its parent cancelled doesn't report back."""
+    return not any('outcome="cancelled"' in report for report in task_texts(messages))
+
+
 def task_id_in(receipt: str) -> str:
     return receipt.split()[1]
 
@@ -605,10 +610,80 @@ class TestSubAgentsTaskControl:
         )
         with anyio.fail_after(WAIT):
             result = await parent.run('Go.')
-        assert 'outcome="cancelled"' in task_texts(result.all_messages())[-1]
+        assert no_cancelled_report(result.all_messages())
         [cancelled] = recorder.of(TaskCancelledEvent)
         assert cancelled.forced
         assert len(recorder.of(TaskForceCancelRequestedEvent)) == 1
+
+    @pytest.mark.parametrize('same_response', [True, False])
+    async def test_output_after_cancelling_a_task_ends_the_run(self, same_response: bool) -> None:
+        """A task the parent cancelled doesn't report back, so it can't turn the parent's output into another turn."""
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('never')), tools=[gate.pause])
+        recorder = Recorder()
+
+        def cancel(messages: list[ModelMessage]) -> ModelResponse:
+            cancel_call = ToolCallPart(
+                'cancel_task', {'task_id': task_id_in(tool_returns(messages)[-1]), 'force': True}
+            )
+            finish = ToolCallPart('final_result', {'response': 'Done.'})
+            return ModelResponse(parts=[cancel_call, finish] if same_response else [cancel_call])
+
+        steps: list[Step | ModelResponse] = [
+            call('delegate_task', agent_name='researcher', task='Slow.', background=True),
+            cancel,
+        ]
+        if not same_response:
+            steps.append(call('final_result', response='Done.'))
+        parent = Agent(
+            scripted(*steps), output_type=ToolOutput(str), capabilities=[controlled(researcher(slow)), recorder]
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert result.output == 'Done.'
+        assert len(recorder.of(TaskCancelledEvent)) == 1
+        assert task_texts(result.all_messages()) == []
+        assert sum(isinstance(message, ModelResponse) for message in result.all_messages()) == len(steps)
+
+    async def test_a_task_cancelled_by_another_task_still_reports_to_its_parent(self) -> None:
+        """Only a task's own parent gives up its report by cancelling it: a task cancelled by another still reports."""
+        gate = Gate()
+        inner = Agent(scripted(call('pause'), text('never')), name='inner', tools=[gate.pause])
+        inner_ids: list[str] = []
+        middle_ids: list[str] = []
+
+        def wait_for_inner(messages: list[ModelMessage]) -> ModelResponse:
+            inner_ids.append(task_id_in(tool_returns(messages)[-1]))
+            return text('Waiting.')
+
+        middle = Agent(
+            scripted(
+                call('delegate_task', agent_name='inner', task='Deep.', background=True),
+                wait_for_inner,
+                lambda messages: text(f'cancelled report seen: {not no_cancelled_report(messages)}'),
+            ),
+            name='middle',
+            capabilities=[SubAgents(agents=[SubAgent(inner)], task_control=TaskControl())],
+        )
+
+        async def cancel_inner(messages: list[ModelMessage]) -> ModelResponse:
+            middle_ids.append(task_id_in(tool_returns(messages)[-1]))
+            await gate.entered.wait()
+            return call('cancel_task', task_id=inner_ids[0], force=True)
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='middle', task='Go deep.', background=True),
+                cancel_inner,
+                text('Waiting.'),
+                text('Done.'),
+            ),
+            capabilities=[SubAgents(agents=[SubAgent(middle)], task_control=TaskControl())],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert f'Its report goes to task {middle_ids[0]}, which started it.' in tool_returns(result.all_messages())[1]
+        assert 'cancelled report seen: True' in task_texts(result.all_messages())[-1]
 
     async def test_a_resumed_task_continues_its_conversation(self) -> None:
         recorder = Recorder()
@@ -1351,27 +1426,32 @@ class TestSubAgentsTaskControl:
         )
         with anyio.fail_after(WAIT):
             result = await parent.run('Go.')
-        assert tool_returns(result.all_messages())[1].endswith('Its report goes to you. It can be resumed afterwards.')
+        assert tool_returns(result.all_messages())[1].endswith(
+            'You get its report only if it finishes before it stops. It can be resumed afterwards.'
+        )
         [cancelled] = recorder.of(TaskCancelledEvent)
         assert not cancelled.forced
-        assert 'outcome="cancelled"' in task_texts(result.all_messages())[-1]
+        assert no_cancelled_report(result.all_messages())
 
     async def test_a_soft_cancel_releases_a_task_waiting_for_an_answer(self) -> None:
         asker = Agent(
             scripted(call('ask_parent', question='Which?'), lambda messages: text(tool_returns(messages)[-1]))
         )
 
+        recorder = Recorder()
+
         def cancel(messages: list[ModelMessage]) -> ModelResponse:
             return call('cancel_task', task_id=task_id_in(tool_returns(messages)[-1]))
 
         parent = Agent(
             scripted(call('delegate_task', agent_name='researcher', task='Ask.'), cancel, text('Done.'), text('Done.')),
-            capabilities=[controlled(researcher(asker))],
+            capabilities=[controlled(researcher(asker)), recorder],
         )
         with anyio.fail_after(WAIT):
             result = await parent.run('Go.')
         # The task got no answer, and stopped before the model request that would have used it.
-        assert 'outcome="cancelled"' in task_texts(result.all_messages())[-1]
+        assert len(recorder.of(TaskCancelledEvent)) == 1
+        assert no_cancelled_report(result.all_messages())
 
     async def test_task_control_tools_refuse_tasks_that_are_not_theirs_to_control(self) -> None:
         def control(messages: list[ModelMessage]) -> ModelResponse:
@@ -1684,7 +1764,7 @@ class TestRemoteSubAgents:
         with anyio.fail_after(WAIT):
             async with serving(worker):
                 result = await parent.run('Go.')
-        assert 'outcome="cancelled"' in task_texts(result.all_messages())[-1]
+        assert no_cancelled_report(result.all_messages())
         [cancelled] = recorder.of(TaskCancelledEvent)
         assert not cancelled.forced
 
@@ -1698,7 +1778,7 @@ class TestRemoteSubAgents:
         with anyio.fail_after(WAIT):
             async with serving(worker):
                 result = await forced.run('Go.')
-        assert 'outcome="cancelled"' in task_texts(result.all_messages())[-1]
+        assert no_cancelled_report(result.all_messages())
         # The worker's own report can't arrive once the task stopped, so the delegating side reports it.
         [cancelled] = forced_recorder.of(TaskCancelledEvent)
         assert cancelled.forced
@@ -2855,6 +2935,46 @@ class TestTaskControlEdges:
                     'Resume it with the answer. Inspect effects before resuming.',
                 )
 
+    @pytest.mark.parametrize('cancelled_by_parent', [True, False])
+    async def test_a_task_its_parent_cancelled_doesnt_report_back_after_a_process_exit(
+        self, tmp_path: Path, cancelled_by_parent: bool
+    ) -> None:
+        """Who cancelled a task is saved with it, so a restart that settles it doesn't report it to that parent."""
+        owner = SavingTasks(directory=tmp_path)
+        started = anyio.Event()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with owner.opened():
+
+                async def run(record: DelegationTask) -> str:
+                    started.set()
+                    await anyio.sleep_forever()
+                    raise AssertionError('unreachable')  # pragma: no cover
+
+                receipt = await owner.delegate(
+                    agent_name='worker',
+                    prompt='p',
+                    conversation_id='root',
+                    model=None,
+                    background=True,
+                    resume=None,
+                    run=run,
+                )
+                task_id = task_id_in(receipt)
+                await started.wait()
+                if cancelled_by_parent:
+                    # The run that delegated it (`None`) cancels it; the process exits before it stops.
+                    assert owner.cancelling(task_id, by=None)
+                    await owner.save(owner.records[task_id])
+                saved = tmp_path / f'{task_id}.json'
+                adapter = TypeAdapter(DelegationTask)
+                saved.write_bytes(
+                    adapter.dump_json(replace(adapter.validate_json(saved.read_bytes()), owner_pid=2**22 + 12345))
+                )
+                restarted = DelegationTasks(directory=tmp_path)
+                async with restarted.opened():
+                    interrupted = restarted.records[task_id]
+                assert (interrupted.outcome, interrupted.delivered) == ('cancelled', cancelled_by_parent)
+
     async def test_a_question_queued_on_a_run_that_ended_is_asked_again(self) -> None:
         owner = SavingTasks()
         async with owner.opened():
@@ -2924,7 +3044,8 @@ class TestTaskControlEdges:
         with anyio.fail_after(WAIT):
             result = await parent.run('Go.')
         assert [event.question for event in recorder.of(TaskQuestionAskedEvent)] == ['First?']
-        assert 'outcome="cancelled"' in task_texts(result.all_messages())[-1]
+        assert len(recorder.of(TaskCancelledEvent)) == 1
+        assert no_cancelled_report(result.all_messages())
 
     async def test_two_answers_to_one_question_deliver_one(self) -> None:
         asker = Agent(
@@ -3182,7 +3303,7 @@ class TestTaskControlEdges:
         with anyio.fail_after(WAIT):
             async with serving(worker):
                 result = await parent.run('Go.')
-        assert 'outcome="cancelled"' in task_texts(result.all_messages())[-1]
+        assert no_cancelled_report(result.all_messages())
         [cancelled] = recorder.of(TaskCancelledEvent)
         assert not cancelled.forced
 
@@ -3485,7 +3606,7 @@ class TestTaskControlBoundaries:
         assert 'which messages cannot reach' in str(result.all_messages())
         assert len(recorder.of(TaskForceCancelRequestedEvent)) == 1
         assert 'It is one-shot and cannot be resumed.' in tool_returns(result.all_messages())[-1]
-        assert 'outcome="cancelled"' in task_texts(result.all_messages())[-1]
+        assert no_cancelled_report(result.all_messages())
         assert 'durable__capability__sub_agents.delegate' in {name for name, _ in durability.calls}
 
     async def test_task_ids_derive_from_the_run_and_the_tool_call(self) -> None:

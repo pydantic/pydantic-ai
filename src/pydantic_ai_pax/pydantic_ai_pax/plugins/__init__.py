@@ -966,7 +966,11 @@ class SessionEnd:
 
 @dataclass(kw_only=True)
 class TurnStart:
-    """A prompt was submitted. Edit `text` or call `cancel()` before the agent sees it."""
+    """A prompt was submitted. Edit `text` or call `cancel()` before the agent sees it.
+
+    After `on_turn_start`, `$MODEL[+EFFORT]`/`+EFFORT` words the prompt still holds are applied
+    for that turn and removed before the model sees the prompt; `TurnEnd.text` is this prompt.
+    """
 
     text: str
     automated: bool = False
@@ -1240,7 +1244,8 @@ class PluginHost(Generic[DepsT]):
         self.status = status if status is not None else Status()
         self._settings = settings
         self._persist = save_settings
-        self._requirements: Requirements = dict(requirements or {})
+        tags: Requirements = dict(requirements or {})
+        self._requires: Callable[[dict[str, JsonValue]], Requirements] = lambda _settings: tags
         self._submit_prompt = submit_prompt
         self._send_input = send_input
         self._wake = wake
@@ -1478,20 +1483,36 @@ class PluginHost(Generic[DepsT]):
 
     @property
     def requirements(self) -> Requirements:
-        """Feature names each setting key needs, as declared on `Plugin.requires` or `settings(Model, requires=...)`."""
-        return dict(self._requirements)
+        """Feature names each current setting needs, as declared on `Plugin.requires` or `settings(Model, requires=...)`."""
+        return dict(self._requires(self._settings))
 
-    def settings(self, model: type[ModelT], /, *, requires: Mapping[str, Iterable[str]] | None = None) -> ModelT:
+    def settings(
+        self,
+        model: type[ModelT],
+        /,
+        *,
+        requires: Mapping[str, Iterable[str]] | Callable[[ModelT], Mapping[str, Iterable[str]]] | None = None,
+    ) -> ModelT:
         """Validate the JSON given to `plugins add` against the plugin's own model.
 
         `requires` names the features a setting's saved value depends on, such as
         `{'sub_agents': ['stock-bound-delegation']}`. Pax stores the tags beside the declaration
         whenever the settings are saved, and a build missing a feature ignores that setting and uses
-        its default. Keys are the saved names (aliases included); see "Settings that need a feature"
-        in `docs/writing-plugins.md`.
+        its default. Keys are the saved names (aliases included). When the tags depend on the values
+        themselves, pass a function of the validated settings: Pax calls it again for every later save,
+        so the tags fit the values being saved. See "Settings that need a feature" in
+        `docs/writing-plugins.md`.
         """
-        if requires is not None:
-            self._requirements = _validate_requires(model, requires)
+        if callable(requires):
+
+            def declared(saved: dict[str, JsonValue]) -> Requirements:
+                return _validate_requires(model, requires(model.model_validate(saved)))
+
+            declared(self._settings)  # A bad tag fails the load, not a later save.
+            self._requires = declared
+        elif requires is not None:
+            tags = _validate_requires(model, requires)
+            self._requires = lambda _settings: tags
         return model.model_validate(self._settings)
 
     def save_settings(self, settings: BaseModel, /) -> None:
@@ -1502,7 +1523,7 @@ class PluginHost(Generic[DepsT]):
         Never save a secret: keep it in `/keys` and save a `KeyReference` naming it. A host built
         outside the loader keeps the change for this load only. Raises `ValueError`, saving nothing,
         when the dump is not a JSON object that validates back into the model, as `host.settings`
-        will need on the next load.
+        will need on the next load, or when the `requires` function given to `host.settings` returns a bad tag for it.
         """
         try:
             saved = _SAVED_SETTINGS.validate_python(settings.model_dump(mode='json', by_alias=True))
@@ -1512,8 +1533,15 @@ class PluginHost(Generic[DepsT]):
                 f'{type(settings).__name__} cannot be saved as plugin settings: they must dump to a JSON'
                 ' object that validates back into the model.'
             ) from exc
-        self._persist(saved)
+        self._requires(saved)  # A bad tag fails the save, even one that does not read `requirements`.
+        previous = self._settings
+        # Set first: the save stores `requirements`, which are the current settings' own.
         self._settings = saved
+        try:
+            self._persist(saved)
+        except BaseException:
+            self._settings = previous
+            raise
 
 
 class NoSettings(BaseModel):

@@ -451,7 +451,6 @@ _TELEMETRY_HEADING = re.compile(r'^## Telemetry[ \t]*$', re.MULTILINE)
 # as soon as either document gains the section, so both surfaces are documented in the same change.
 _TELEMETRY_PENDING = {
     'ask_user': '#13153',
-    'background_tools': '#13152',
     'code_mode': '#13154',
     'compaction': '#13585',
     'approval_reviewer': '#13585',
@@ -462,11 +461,6 @@ _TELEMETRY_PENDING = {
     'sub_agents': '#13153',
     'tool_call_judge': '#13585',
     'tool_output_limits': '#13151',
-    # #15569 (internal-agent instrumentation) rewrites these capabilities' telemetry docs.
-    'advisor': '#15569',
-    'model_router': '#15569',
-    'system_reminders': '#15569',
-    'trajectory_judge': '#15569',
 }
 
 _PAGE_OF_PACKAGE = {module: page for page, (module, _) in _CAPABILITY_PAGE_META.items()}

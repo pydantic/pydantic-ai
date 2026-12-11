@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Event as ThreadEvent
+from typing import get_args
 
 import anyio
 import pytest
@@ -36,6 +37,7 @@ from pydantic_ai_harness.ask_user import AskUserRequest, Question, QuestionOptio
 from pydantic_ai_harness.shell import CommandFinishedEvent
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.commands import Command, Commands
+from pydantic_ai_pax.config.input_bindings import KEYBOARD_LABELS, InputAction, InputBindings, KeyboardLabels
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import IDLE_REPAINT, LivePrompt, PromptWakeup
@@ -111,6 +113,41 @@ async def test_long_paste_submission_and_history() -> None:
         with pytest.raises(KeyboardInterrupt):
             await live.read()
         assert live.buffer.display() == ('', 0)
+
+
+@pytest.mark.parametrize('keyboard', KEYBOARD_LABELS)
+@pytest.mark.parametrize('windows', [False, True])
+async def test_advertised_composer_bindings_dispatch(keyboard: KeyboardLabels, windows: bool) -> None:
+    bindings = InputBindings(send='ctrl-s', steer='alt-s', newline='super-enter', question='alt-a', queue='ctrl-t')
+    async with editor() as (live, _, _):
+        live.bindings = lambda: bindings
+        live.keyboard_labels = lambda: keyboard
+        live.ctrl_enter_steers = windows
+        expected_labels: dict[InputAction, str] = {
+            'send': 'Ctrl+S',
+            'steer': (
+                ('Ctrl+Return' if keyboard == 'mac' else 'Ctrl+Enter')
+                if windows
+                else ('Option+S' if keyboard == 'mac' else 'Alt+S')
+            ),
+            'newline': (
+                ('Cmd+Return' if keyboard == 'mac' else 'Win+Enter' if keyboard == 'pc' else 'Super+Enter')
+                if windows
+                else 'Ctrl+J'
+            ),
+            'question': 'Option+A' if keyboard == 'mac' else 'Alt+A',
+            'queue': 'Ctrl+T',
+        }
+        for action in get_args(InputAction):
+            hint = live.control_hints().hint(action)
+            assert hint.label == expected_labels[action]
+            for key in hint.keys:
+                assert bindings.action(live.effective_key(key)) == action
+        live.feed('paste', 'send this')
+        live.feed(live.control_hints().hint('newline').keys[0])
+        assert live.buffer.text == 'send this\n'
+        live.feed(live.control_hints().hint('send').keys[0])
+        assert await live.read() == 'send this'
 
 
 async def test_input_queue_and_controls() -> None:
@@ -469,6 +506,52 @@ async def test_draft_rows_follow_a_prompt_marker() -> None:
         live.buffer.replace('\n'.join(f'line {index}' for index in range(20)))
         plain = [Text.from_ansi(row).plain for row in live.frame()[1:-2]]
         assert plain == ['❯ line 12', *(f'  line {index}' for index in range(13, 19)), '  line 19 ']
+
+
+async def test_shell_draft_shows_bang_prompt_marker() -> None:
+    async with editor() as (live, _, _):
+        accent = theme.sgr(theme.ACCENT)
+        cases = [
+            ('', '❯'),
+            ('hello', '❯'),
+            ('/help', '❯'),
+            ('!', '❯'),
+            ('!!', '❯'),
+            ('!ls', '!'),
+            ('!!ls', '!'),
+            ('! ls', '!'),
+            ('  !ls', '!'),
+        ]
+        for text, marker in cases:
+            live.buffer.replace(text)
+            row = live.frame()[1]
+            assert row.startswith(f'{accent}{marker}\x1b[0m '), f'draft {text!r}: got {row!r}'
+            assert Text.from_ansi(row).plain == f'{marker} {text} '
+
+        # Typing a shell command and deleting back flips the marker both ways with no sticky state.
+        live.buffer.replace('')
+        for key, marker in [
+            ('!', '❯'),
+            ('l', '!'),
+            ('s', '!'),
+            ('backspace', '!'),
+            ('backspace', '❯'),
+            ('backspace', '❯'),
+        ]:
+            live.feed(key)
+            assert live.frame()[1].startswith(f'{accent}{marker}\x1b[0m ')
+
+        # Multi-line and wrapped shell drafts keep the two-space continuation indent.
+        live.buffer.replace('!' + 'a' * 78 + '\nxy')
+        draft = live.frame()[1:-2]
+        assert draft[0].startswith(f'{accent}!\x1b[0m ')
+        assert [Text.from_ansi(row).plain for row in draft] == ['! !' + 'a' * 77, '  a', '  xy ']
+
+        # Narrow terminals keep the markerless single-row fallback.
+        live.console.size = (5, 24)
+        narrow = live.frame()
+        assert len(narrow) == 1
+        assert not Text.from_ansi(narrow[0]).plain.startswith('! ')
 
 
 async def test_completion_acceptance_and_cycling() -> None:

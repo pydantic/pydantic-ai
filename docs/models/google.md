@@ -381,7 +381,9 @@ requests, so the providers warn about it.
 `X-Server-Timeout` header: the client's read timeout, or 20 minutes if that's longer. A read timeout only bounds the wait between bytes, so a response that
 streams for longer than it isn't cut off by the server. A per-request [`timeout`][pydantic_ai.settings.ModelSettings.timeout]
 doesn't change the header. To set a different server deadline, send the header yourself in
-[`extra_headers`][pydantic_ai.settings.ModelSettings.extra_headers].
+[`extra_headers`][pydantic_ai.settings.ModelSettings.extra_headers]. `GoogleModel` and
+[`GoogleDecisionsModel`](#decisions-api) send that `timeout` in whole milliseconds, so anything under 1 ms, including
+`0`, is sent as 1 ms and times the request out almost at once.
 
 A user-agent you send in `extra_headers`, in any spelling, replaces Pydantic AI's on
 [`GoogleModel`][pydantic_ai.models.google.GoogleModel] and
@@ -927,7 +929,7 @@ Image input works through [`BinaryContent`][pydantic_ai.BinaryContent], [`Binary
 `GoogleDecisionsModel` checks the API's request limits before sending a request or downloading image URLs:
 
 - **255 options in one pick-one question.** A pick-one field counts its own options, and the [route question](decision.md#routes-which-thing-to-do) counts every tool plus every output type. A question over the limit raises a [`UserError`][pydantic_ai.exceptions.UserError].
-- **255 levels in one rubric.** A field of more whole numbers from 0 becomes a [pick-one](decision.md#what-each-field-type-does) instead.
+- **255 levels in one rubric.** A [rubric](decision.md#what-each-field-type-does) of more levels is a `UserError` before any request is sent.
 - **1000 questions in one request.** A `list` or `dict` of options counts one question per option, and with tools or a union of output types, every route's fields can go in the same request as the route question when they fit the question cap and the [size cutoff](decision.md#routes-which-thing-to-do). Otherwise the model picks the route first and fills it in a second request. An initial request whose fields alone exceed the cap raises a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] before images are downloaded, so a [`FallbackModel`](overview.md#fallback-model) can take over.
 
 Every question goes with instructions, which the API requires: a pick-one, a rubric or a yes/no with described answers that has nothing else to ask is sent a generic question, and its options carry the meaning. An option's label can be up to 128 characters; a longer one fails the request with a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError].

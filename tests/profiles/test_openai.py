@@ -265,6 +265,16 @@ REASONING_CASES = [
         efforts=('low', 'medium', 'high', 'xhigh', 'max'),
         chat_function_tools_require_reasoning_off=True,
     ),
+    # gpt-6.3-astra: as gpt-6.2-astra, but `reasoning.mode` is rejected (live-verified 2026-12-11).
+    ReasoningCase(
+        model='gpt-6.3-astra',
+        enabled_by_default=True,
+        supports_minimal_reasoning_effort=False,
+        supports_max_reasoning_effort=True,
+        supports_context=True,
+        efforts=('low', 'medium', 'high', 'xhigh', 'max'),
+        chat_function_tools_require_reasoning_off=True,
+    ),
     ReasoningCase(
         model='gpt-6-sol',
         enabled_by_default=True,

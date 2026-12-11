@@ -18,7 +18,7 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._utils import aclose_all, gather, replace_no_init
-from pydantic_ai.exceptions import ModelRetry, RetryModelRequest
+from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, UserError
 from pydantic_ai.messages import AgentStreamEvent, Authority, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import (
@@ -615,9 +615,15 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         tool_defs: list[ToolDefinition],
     ) -> list[ToolDefinition]:
+        # A group that wasn't loaded forwards its inactive context here: its members stay inactive too.
+        enclosing_inactive = ctx.capability_active is False
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+                if enclosing_inactive:
+                    cap_ctx = _replace_capability_context(ctx, capability=capability, capability_active=False)
                 tool_defs = await capability.prepare_tools(cap_ctx, tool_defs)
+            else:
+                tool_defs = await _prepare_unloaded_capability_tools(capability, ctx, tool_defs)
         return tool_defs
 
     async def prepare_output_tools(
@@ -1459,6 +1465,33 @@ def _ctx_for_active_cap(
     if capability.defer_loading is True and not capability_active:
         return None
     return _replace_capability_context(ctx, capability=capability, capability_active=capability_active)
+
+
+async def _prepare_unloaded_capability_tools(
+    capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
+) -> list[ToolDefinition]:
+    """Run an unloaded deferred capability's `prepare_tools` over its own tools.
+
+    They're already offered with `defer_loading`, so its `prepare_tools` shapes them now as it will once loaded: a
+    tool it hides isn't offered, a description it rewrites is the one sent, and the definitions don't move the cache
+    prefix when it loads. It sees only its own tools, inactive: it governs the others only once it's loaded.
+    """
+    own_position = next((i for i, d in enumerate(tool_defs) if d.capability_id == capability.id), None)
+    if own_position is None:
+        return tool_defs
+    others = [d for d in tool_defs if d.capability_id != capability.id]
+    cap_ctx = _replace_capability_context(ctx, capability=capability, capability_active=False)
+    own = [d for d in tool_defs if d.capability_id == capability.id]
+    prepared = await capability.prepare_tools(cap_ctx, own)
+    # It sees only its own tools, so it can't bring back one a permission filter removed ahead of it.
+    if unknown := {d.name for d in prepared} - {d.name for d in own}:
+        raise UserError(
+            f'Capability {capability.id!r} returned tools it was not given from `prepare_tools` before it was loaded: '
+            f'{sorted(unknown)}. Before the load it can only hide or rewrite its own tools.'
+        )
+    # Whatever it returns stays gated by the capability until it's loaded, and out of the provider's search corpus.
+    prepared = [replace(d, capability_id=capability.id, defer_loading=True, with_native=None) for d in prepared]
+    return [*others[:own_position], *prepared, *others[own_position:]]
 
 
 def _replace_capability_context(

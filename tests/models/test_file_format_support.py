@@ -333,8 +333,7 @@ KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {
         'document.xlsx',
         'document.pptx',
     },
-    # OpenAI Chat Completions rejects Office documents.
-    'openai_chat': {'document.docx', 'document.xlsx', 'document.pptx'},
+    'openai_chat': _PPTX_NOT_JUDGED,
     'anthropic': _PPTX_NOT_JUDGED,
     'bedrock_claude': _PPTX_NOT_JUDGED,
     'bedrock_nova': _PPTX_NOT_JUDGED,

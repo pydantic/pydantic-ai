@@ -307,11 +307,18 @@ that owner on `PluginInfo.yielded_to` so settings menus can report when the opti
 is inactive.
 
 Compaction registers harness `FallbackCompaction` directly with `max_fraction`
-(or `max_tokens`, when `threshold_tokens` is set) and `context_window` for both strategies, and
-passes the same trigger to `RelevanceCompaction`. While `run.decision_model` is set, `prepare` reads it
-(`models/decision_model.py`) and harness `RelevanceCompaction`, judged by that model, leads the automatic
-chain; a model with no endpoint prints a notice and leaves the plain chain. `/compact` builds its chain
-without the judge, since `RelevanceCompaction` keeps a history that already fits its target. Because the
+(or `max_tokens`, when `threshold_tokens` is set) and `context_window` for every strategy, and
+passes the same trigger to `RelevanceCompaction`. Tag a saved `reset` strategy by passing
+`requirements` to `host.settings` in `from_host`, not with a class-level `requires`: a class-level tag would also drop a
+saved `truncation` in builds without `reset`. `reset`'s `SessionWorkLogStore` keeps a delegated task's log (an ID
+`host.tasks` lists or `TaskProgress` reported running) in a folder beside its conversation's log, since no
+`ConversationDeleted` names a task's ID and a saved task resumes after a restart. It copies a fork's log from its
+source's when the session shows the fork, before the source can be deleted, and in a `before_run` hook for a fork
+that runs unshown. With another strategy, `_work_log_after_a_reset` binds the same `WorkLog` for a run whose history
+holds a `ResetNoticePart`, since the notice keeps naming its tools. While `run.decision_model` is set, `prepare`
+reads it (`models/decision_model.py`) and harness `RelevanceCompaction`, judged by that model, leads the automatic
+chain; a model with no endpoint prints a notice and leaves the plain chain. `/compact` builds its chain without the
+judge, since `RelevanceCompaction` keeps a history that already fits its target. Because the
 plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeError`; use
 `await prepare_plugin(CompactionPlugin, ...)` in tests, or `collect(CompactionPlugin.from_host(...))` when
 skipping `prepare`. Harness owns the trigger; do not add
@@ -559,9 +566,9 @@ switches. Different versions can share the same settings database.
 - When a plugin setting's valid values or meaning depend on code other builds may
   lack, add a feature name to `SUPPORTED_FEATURES` in `config/features.py` and tag
   the setting with class-level `Plugin.requires`, or `CAPABILITY_REQUIREMENTS` for
-  a `module:Class` capability. Call `host.settings(Model, requires=...)` from an
-  overridden `from_host` only when tags depend on the saved values themselves, as
-  `MCPPlugin` does. Tags live in the `plugin_requirements` table;
+  a `module:Class` capability. Pass a function, `host.settings(Model, requires=function)`,
+  from an overridden `from_host` only when tags depend on the saved values themselves, as
+  `MCPPlugin` does: every save calls it again. Tags live in the `plugin_requirements` table;
   never add a field to `PluginSettings`, a key to its `settings`, or bump
   `user_version`, since older builds reject all three. A build lacking a feature
   drops only that setting and uses the default. Run setup `UserError`s are caught

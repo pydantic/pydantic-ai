@@ -328,8 +328,8 @@ jobs:
           python3 .github/scripts/category_classify_opencode.py
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          # Serve the classification on the Coding Plan when OpenCode Go refuses it before its first step.
-          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
+          # Serve the classification on Refuseless first, and on OpenCode Go when Refuseless refuses it.
+          REFUSELESS_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
           # A write-only ingest token for OpenCode's own telemetry; OpenCode has no tool that reads its environment.
           LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }}
           LOGFIRE_URL: ${{ vars.LOGFIRE_URL }}
@@ -397,14 +397,15 @@ jobs:
             | [$reviews[0][][]
                 | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and .commit_id == $head)
                 | (.body // "") as $body
-                | select($body | test("\n\n<!-- douwebot:review run=[1-9][0-9]* head=" + $head + "( engine=(claude|opencode|opencode-zai|opencode-deepinfra))? -->\\z"))
-                | (($body | capture(" engine=(?<engine>claude|opencode|opencode-zai|opencode-deepinfra) -->\\z") | .engine) // "") as $engine
-                | ($body | sub("\n\n<!-- douwebot:review run=[0-9]+ head=[a-f0-9]{40}( engine=(claude|opencode|opencode-zai|opencode-deepinfra))? -->\\z"; "")) as $marked
+                | select($body | test("\n\n<!-- douwebot:review run=[1-9][0-9]* head=" + $head + "( engine=(claude|opencode|opencode-zai|opencode-deepinfra|opencode-refuseless))? -->\\z"))
+                | (($body | capture(" engine=(?<engine>claude|opencode|opencode-zai|opencode-deepinfra|opencode-refuseless) -->\\z") | .engine) // "") as $engine
+                | ($body | sub("\n\n<!-- douwebot:review run=[0-9]+ head=[a-f0-9]{40}( engine=(claude|opencode|opencode-zai|opencode-deepinfra|opencode-refuseless))? -->\\z"; "")) as $marked
                 # Each engine attribution, then those of its earlier models (`EARLIER_REVIEW_ATTRIBUTIONS`).
                 | (if $engine == "claude" then ["\n\nReviewer: Claude Code (claude-opus-5-5)"]
                    elif $engine == "opencode" then ["\n\nReviewer: OpenCode (opencode-go/deepseek-v4.1-flash)"]
                    elif $engine == "opencode-zai" then ["\n\nReviewer: OpenCode (zai-coding-plan/glm-5.4)", "\n\nReviewer: OpenCode (zai-coding-plan/glm-5.3-flash)"]
                    elif $engine == "opencode-deepinfra" then ["\n\nReviewer: OpenCode (deepinfra/deepseek-ai/DeepSeek-V4.1-Flash)"]
+                   elif $engine == "opencode-refuseless" then ["\n\nReviewer: OpenCode (refuseless/deepseek-v4.1-flash-fast)"]
                    else [] end) as $attributions
                 | (first($attributions[] | select(. as $text | $marked | endswith($text))) // "") as $attribution
                 | (if $attributions == [] then $marked
@@ -876,8 +877,8 @@ jobs:
           python3 .github/scripts/douwebot_opencode_run.py
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          # Serve the review on the Coding Plan when OpenCode Go refuses it before its first step.
-          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
+          # Serve the review on Refuseless first, and on OpenCode Go when Refuseless refuses it.
+          REFUSELESS_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
           # A write-only ingest token for OpenCode's own telemetry; OpenCode has no tool that reads its environment.
           LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }}
           LOGFIRE_URL: ${{ vars.LOGFIRE_URL }}

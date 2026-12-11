@@ -293,7 +293,8 @@ class TestCDPBrowser:
         assert seen[0].splitlines()[-1] == snapshot(
             "Hosts that top-level navigation and page scripts' data requests (`fetch`, XHR, EventSource, `sendBeacon`, "
             'WebSocket) may reach: example.com (and their subdomains) (private/internal addresses blocked). '
-            'A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_instructions_name_a_non_default_reach(self, chrome: FakeChrome):
@@ -309,7 +310,9 @@ class TestCDPBrowser:
         assert seen[0] is not None
         assert seen[0].splitlines()[-1] == snapshot(
             'Hosts the browser may reach: example.com (and their subdomains) (allowlist bounds subresource) '
-            '(private/internal addresses blocked). A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            '(private/internal addresses blocked). '
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_every_target_is_guarded(self, chrome: FakeChrome):
@@ -435,7 +438,8 @@ class TestCDPBrowser:
         assert seen[0].splitlines()[-1] == snapshot(
             "Hosts that top-level navigation and page scripts' data requests (`fetch`, XHR, EventSource, `sendBeacon`, "
             'WebSocket) may reach: example.com, other.org (and their subdomains) (private/internal addresses blocked). '
-            'A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_malformed_messages_are_ignored(self, chrome: FakeChrome):
@@ -1114,6 +1118,42 @@ class TestWebSocketGuard:
             await writer.wait_closed()
         assert reply[:2] == b'\x05\x02'
         assert echo_server.connections == []
+
+    async def test_a_kind_resolved_kinds_leaves_out_is_still_resolved_for_a_websocket(
+        self, chrome: FakeChrome, echo_server: EchoServer, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The socket proxy resolves the name it dials, whether or not `resolved_kinds` holds `data`."""
+        private_address(monkeypatch)
+        real_open_connection = asyncio.open_connection
+
+        async def resolve_on_dial(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            return await real_open_connection('127.0.0.1' if host == 'private.example' else host, port)
+
+        monkeypatch.setattr(asyncio, 'open_connection', resolve_on_dial)
+        policy = EgressPolicy(resolved_kinds=frozenset({'navigation', 'subframe', 'subresource'}))
+        async with CDPBrowserToolset[None](policy=policy):
+            reply = await socks_reply(proxy_port(chrome), name('private.example', echo_server.port))
+        assert reply == b'\x05\x02'
+        assert echo_server.connections == []
+
+    @pytest.mark.parametrize(
+        'kinds', [egress_module.DEFAULT_RESOLVED_KINDS, frozenset({'navigation'})], ids=['default', 'no-data']
+    )
+    async def test_a_name_the_domain_lists_refuse_is_not_looked_up(
+        self,
+        chrome: FakeChrome,
+        echo_server: EchoServer,
+        monkeypatch: pytest.MonkeyPatch,
+        kinds: frozenset[egress_module.RequestKind],
+    ):
+        async def no_lookup(host: str) -> tuple[str, ...]:  # pragma: no cover
+            raise AssertionError(host)
+
+        monkeypatch.setattr(egress_module, 'getaddrinfo', no_lookup)
+        policy = EgressPolicy(blocked_domains=['evil.example'], resolved_kinds=kinds)
+        async with CDPBrowserToolset[None](policy=policy):
+            reply = await socks_reply(proxy_port(chrome), name('evil.example', echo_server.port))
+        assert (reply, echo_server.connections) == (b'\x05\x02', [])
 
     async def test_a_name_connects_to_the_addresses_the_policy_checked(
         self, chrome: FakeChrome, echo_server: EchoServer, monkeypatch: pytest.MonkeyPatch

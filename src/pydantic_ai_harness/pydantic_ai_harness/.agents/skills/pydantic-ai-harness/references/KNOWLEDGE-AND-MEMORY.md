@@ -270,8 +270,11 @@ Gotchas:
   retained (`max_snapshots_per_run` can prune them). The corpus is rebuilt on every call, so cost
   grows with in-scope history.
 - One search scores only the newest `max_scanned_messages` in-scope messages and says so in its
-  result when it skipped older ones; a `run_id` search reaches an older run. Queries over 1,000
-  characters or 32 unique terms raise `ModelRetry`.
+  result when it skipped older ones; a `run_id` search reaches an older run. It also raises one
+  `UserWarning` per `ConversationSearch` when the scan limit cuts the corpus, naming the limit.
+  That warning means a long session is losing search coverage: use `SqliteIndexedHistorySource`,
+  which ranks its own index and has no scan limit. Queries over 1,000 characters or 32 unique
+  terms raise `ModelRetry`.
 - History a run inherits through `message_history` is indexed under the run that first
   persisted it; a request a later run adds an instruction change to is indexed again with that
   change, so its other parts can match twice. Excerpts are clipped to 500 characters; when the matched term lies past the cutoff,

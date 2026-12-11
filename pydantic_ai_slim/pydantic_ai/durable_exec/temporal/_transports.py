@@ -52,7 +52,7 @@ from pydantic_ai.workspaces import WorkspaceRef
 
 from ._operation_backend import TemporalParameterTransport
 from ._spec import TEMPORAL_ENGINE_SPEC
-from ._toolset import CallToolParams, GetToolsParams
+from ._toolset import CallToolParams, DynamicCallToolParams, GetToolsParams
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent
@@ -182,28 +182,37 @@ class _MCPCallTransport(TemporalParameterTransport[ToolsetCallToolParams, tuple[
         )
 
 
-class _DynamicCallTransport(TemporalParameterTransport[DynamicToolsetCallToolParams, tuple[CallToolParams, Any]]):
-    wire_type = CallToolParams
+class _DynamicCallTransport(
+    TemporalParameterTransport[DynamicToolsetCallToolParams, tuple[DynamicCallToolParams, Any]]
+):
+    wire_type = DynamicCallToolParams
     result_type = CallToolResult
 
     def __init__(self, durability: TemporalDurability[Any]) -> None:
         self._durability = durability
 
-    def dump(self, params: DynamicToolsetCallToolParams) -> tuple[CallToolParams, Any]:
+    def dump(self, params: DynamicToolsetCallToolParams) -> tuple[DynamicCallToolParams, Any]:
         return (
-            CallToolParams(
+            DynamicCallToolParams(
                 name=params.name,
                 tool_args=params.tool_args,
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(params.ctx),
                 tool_def=params.tool_def,
+                discovered_fingerprint=params.discovered_fingerprint,
             ),
             params.ctx.deps,
         )
 
-    def load(self, payload: tuple[CallToolParams, Any], *, runtime: object) -> DynamicToolsetCallToolParams:
+    def load(self, payload: tuple[DynamicCallToolParams, Any], *, runtime: object) -> DynamicToolsetCallToolParams:
         params, deps = payload
         ctx = self._durability.deserialize_operation_run_context(params.serialized_run_context, deps)
-        return DynamicToolsetCallToolParams(params.name, tool_args=params.tool_args, ctx=ctx, tool_def=params.tool_def)
+        return DynamicToolsetCallToolParams(
+            params.name,
+            tool_args=params.tool_args,
+            ctx=ctx,
+            tool_def=params.tool_def,
+            discovered_fingerprint=params.discovered_fingerprint,
+        )
 
 
 class _DynamicGetToolsTransport(_GetToolsTransport):

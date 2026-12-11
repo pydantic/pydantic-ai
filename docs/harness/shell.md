@@ -276,6 +276,15 @@ A background command is not tied to the run: a conversation spans several
 runs, so a later run on the same workspace can check or stop it by its ID. It
 keeps running until it exits, `stop_command` stops it, or the workspace ends.
 
+Each job a run starts, with `start_command` or the `shell` tool, is listed on the run's
+[in-flight work](../capabilities/custom.md#in-flight-work) as `'detach'` work of kind `'shell_job'`,
+under its command ID, so a UI or capability can show it. A `shell` job's command ID is the name of its job
+directory, the parent folder of the `Output:` and `Status:` paths in the result. The run never waits for it
+or cancels it. The entry settles when `check_command` or a foreground `shell` call sees the job exit, or when `stop_command`
+stops it. A job checked or stopped by a later run isn't settled on the earlier run's list, and a `shell` job
+still running when its call returns stays listed until the run ends. Nothing is listed when the tool runs
+inside a durable unit, such as a Temporal activity, or anywhere else `ctx.in_flight` isn't available.
+
 ```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
