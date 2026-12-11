@@ -175,11 +175,6 @@ class ShellJobWatcher:
         self._known: dict[str, dict[str, BackgroundShellJob]] = {}
 
     @property
-    def is_open(self) -> bool:
-        """Whether the watcher task group is currently open."""
-        return self._group is not None
-
-    @property
     def active(self) -> bool:
         """Whether this watcher is open and able to wake the session."""
         return self._group is not None and self._can_wake()
