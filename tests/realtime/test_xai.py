@@ -1517,6 +1517,23 @@ async def test_commit_is_sent_at_once_with_turn_detection_on() -> None:
     ]
 
 
+async def test_a_held_commit_is_new_to_the_conversation() -> None:
+    """A commit held back still joins the conversation with the next request, so a held-back tool follow-up isn't stale.
+
+    On OpenAI the commit goes out at once and counts as new there; xAI's must count too, or the follow-up to a
+    tool batch would be skipped and the user's committed turn would wait for a later request. It's scripted rather than
+    recorded: a commit held mid-response followed by a skipped tool follow-up can't be produced on demand against xAI,
+    so the flag the skip rule reads is asserted directly.
+    """
+    ws = FakeWebSocket([])
+    conn = _manual(ws)
+    conn._conversation_changed = False  # pyright: ignore[reportPrivateUsage]
+    await conn.send(_AUDIO)
+    await conn.send(CommitAudio())
+    assert _sent_types(ws) == ['input_audio_buffer.append']  # the commit is held back
+    assert conn._conversation_changed  # pyright: ignore[reportPrivateUsage]
+
+
 async def test_text_turn_sends_the_held_commit() -> None:
     """A text turn asks for a response, so the held commit goes out with it and its reply answers both."""
     ws = FakeWebSocket([])

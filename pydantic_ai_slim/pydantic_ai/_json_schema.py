@@ -335,6 +335,25 @@ class UseEnumMemberDocstrings:
         capture_class_source(cls, inspect.currentframe())
 
 
+class UseAsRubric(UseEnumMemberDocstrings):
+    """Mix into an `IntEnum` of whole-number levels to say they are a rubric: ordered levels on one scale, each described by the docstring written under it.
+
+    A [decision model](../models/decision.md) scores a rubric along its levels, where it picks one of a set of
+    options that have no order. Whole numbers are options by default, so a rubric is spelled out: this does it for
+    an enum written in source, and [`Rubric()`][pydantic_ai.output.Rubric] for levels built at run time.
+    It implies [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings], so one base is enough:
+    `class Impact(UseAsRubric, IntEnum)`.
+
+    The levels are the members' values, which are whole numbers with no gaps between the lowest and the
+    highest, so a scale that starts at 1 keeps its numbers. The schema says it as plain JSON Schema: the enum's
+    lowest and highest values are also its `minimum` and `maximum`.
+
+    Members that are not whole numbers, a gap, a single level, or a member without a docstring are a
+    [`UserError`][pydantic_ai.exceptions.UserError] when the schema is built, for any model. A decision model also
+    refuses a rubric with more levels than it scores, or one made optional, rather than asking it as a pick-one.
+    """
+
+
 @dataclass(init=False)
 class JsonSchemaTransformer(ABC):
     """Walks a JSON schema, applying transformations to it at each level.
@@ -751,3 +770,20 @@ def inline_objects(schema: object, depth: int = 1) -> Iterator[tuple[JsonSchema,
         child_depth = depth + 1
     for child in children:
         yield from inline_objects(child, child_depth)
+
+
+def require_rubric_scale(numbers: list[int], rubric: str, *, pick_one: str) -> None:
+    """Refuse rubric levels, sorted, that are not a scale: two or more whole numbers with none missing in between.
+
+    `Rubric()` and `UseAsRubric` both refuse them where the rubric is written, so the bounds that mark a rubric in
+    its schema only ever mark a scale, and a bounded set with a gap or one level is still a pick-one to a decision
+    model, as a hand-written tool parameter of that shape always was. `pick_one` is what to use for that instead.
+    """
+    if len(numbers) < 2:
+        raise UserError(f'{rubric} requires at least two levels, as a scale needs a low end and a high end.')
+    # Checked from the endpoints, so a wide gap is refused without building the levels in between.
+    if numbers[-1] - numbers[0] + 1 != len(numbers):
+        raise UserError(
+            f'{rubric} levels are numbered without gaps, but got {numbers!r}. '
+            f'For options that are not on one scale, use {pick_one}.'
+        )

@@ -41,7 +41,7 @@ The judge delivers exactly one verdict per evaluation, as its output type:
 - `AllGood`: the run is on track; nothing happens.
 - `Steer(message=...)`: the run needs correction. The message is enqueued into the running conversation ([`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue]) and delivered on the next model request, attributed to the judge (see [How steering is framed](#how-steering-is-framed)).
 
-    The steering stays in the conversation (the default `scope='conversation'`), so the correction keeps applying on later requests. Later evaluations show earlier steering to the judge, so it can tell whether the agent followed it. To observe steering, use `on_verdict` (see [Observability](#observability)).
+    The steering stays in the conversation (the default `scope='conversation'`), so the correction keeps applying on later requests. Later evaluations show earlier steering to the judge, so it can tell whether the agent followed it. To observe steering, use `on_verdict` (see [Telemetry](#telemetry)).
 
 Steering is the judge's output, not a tool it calls, so each evaluation ends in exactly one verdict.
 
@@ -66,7 +66,7 @@ print(result.output)
 
 ## How steering is framed
 
-The judge's message is user-channel data, not a system prompt, because a model wrote it after reading the run's tool results. It goes out with a note in the application's voice saying the trajectory judge wrote it, not the user or the application, and telling the model to follow it unless it conflicts with your instructions or the user's request.
+The judge's message is user-channel data, not a system prompt, because a model wrote it after reading the run's tool results. It goes out with a note in the application's voice saying the trajectory judge wrote it, not the user or the application, and telling the model to follow it unless it conflicts with your instructions or the user's request. A second line in the application's voice, a `JudgeScopePart`, says tool calls still need the user's request, even when the feedback asks for one. On models that accept system messages mid-conversation, that line follows the feedback; on the rest, the application's notes are all sent as framed text ahead of the feedback, so the line comes before it.
 
 Text in the message that imitates a framing tag is marked as written by the judge. A `<judge_feedback>` element the judge didn't send, such as one forged in a tool result, is marked as not from the judge.
 
@@ -152,7 +152,9 @@ A judge without an `id` is rejected with `UserError` before the first model requ
 
 `on_verdict` is not part of the durable operation, so a replay calls it again with the recorded verdict. Make the callback idempotent if it writes to an external system.
 
-## Observability
+## Telemetry
+
+Each evaluation by the built-in judge is an agent run named `trajectory_judge`, traced under the judged run's instrumentation and `include_content` setting, and not traced when the judged run isn't. A judge `agent` you pass keeps its own instrumentation. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the evaluation follows the worker's own instrumentation, recording content only if the run allowed it.
 
 `on_verdict` is called with each verdict after it is processed (after any steering has been enqueued):
 

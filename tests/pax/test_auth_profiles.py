@@ -35,7 +35,7 @@ from pydantic_ai_pax.config.credential_store import (
     save_codex_credentials,
 )
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import github_copilot, key_profiles, openrouter, vllm
+from pydantic_ai_pax.models import SignInCancelled, github_copilot, key_profiles, openrouter, vllm
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.model_catalog import check_installed
 from pydantic_ai_pax.models.model_options import model_options, validate_model_options
@@ -181,6 +181,7 @@ async def test_a_core_provider_profile_saves_a_key(
     assert labels == ['openai API key for openai@work: ']
     if answer == 'cancel':
         assert message == 'Sign-in cancelled.'
+        assert isinstance(message, SignInCancelled)
         assert load_codex_credentials(account='openai@work') is None
         return
     assert message == 'openai@work connected, saved in the OS credential store. Use openai@work:MODEL.'
@@ -263,6 +264,7 @@ async def test_connection_profiles_reuse_the_connection_prompt(
     message = await login_command([f'{provider}@lab'], codex=CodexAuth(shell))
     if cancel:
         assert message == 'Sign-in cancelled.'
+        assert isinstance(message, SignInCancelled)
         return
     assert message.startswith(f'{provider}@lab connected')
     assert load_codex_credentials(account=provider) is None

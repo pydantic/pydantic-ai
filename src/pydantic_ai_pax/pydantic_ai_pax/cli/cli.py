@@ -118,7 +118,7 @@ def _unique_prefixes(identifiers: set[str]) -> dict[str, str]:
     return prefixes
 
 
-def run(*, splash: Splash | None = None) -> None:
+def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
     """Parse explicit overrides without replacing persisted preferences."""
     parser = argparse.ArgumentParser(description='Pax: streaming Pydantic AI terminal')
     _add_resume_flags(parser)
@@ -221,6 +221,11 @@ def run(*, splash: Splash | None = None) -> None:
         metavar='NAME[@PROFILE]',
         help='Sign in to NAME, or pick a sign-in, then exit; also after acp, which ACP clients run to sign in',
     )
+    parser.add_argument(
+        '--stock',
+        action='store_true',
+        help='With acp, serve the stock agent alone without saved or drop-in plugins',
+    )
     parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
     parser.add_argument('--request-limit', type=int)
     parser.add_argument('--database', type=Path, help='Settings database location')
@@ -242,7 +247,7 @@ def run(*, splash: Splash | None = None) -> None:
     if args.command == 'sessions':
         _list_live_sessions()
         return
-    _launch(args, parser, splash)
+    _launch(args, parser, splash, launcher_env=launcher_env)
 
 
 def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> frozenset[str] | None:
@@ -264,7 +269,7 @@ def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> froze
 
 
 def _agent_folder(args: argparse.Namespace) -> Path | None:
-    """Where `--agent` is imported: a `LocalWorkspace('.')` it builds stays there when `--worktree` or `--resume` moves Pax."""
+    """Where `--agent` is imported: a `LocalWorkspace('.')` it builds stays there when `--resume` moves Pax."""
     return None if args.agent is None else Path.cwd().resolve()
 
 
@@ -278,19 +283,36 @@ def _import_agent(args: argparse.Namespace) -> 'tuple[AbstractAgent[object, obje
     return imported.agent, imported.deps, imported.spec_model
 
 
-def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: Splash | None) -> None:
+def _restore_acp_config_dir_env(args: argparse.Namespace, launcher_env: dict[str, str | None] | None) -> None:
+    """Restore launcher config-directory variables before `pax acp` builds its settings store."""
+    if args.command != 'acp' or launcher_env is None:
+        return
+    from pydantic_ai_pax.cli import config_env
+
+    config_env.restore_config_dir_env(launcher_env)
+
+
+def _launch(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    splash: Splash | None,
+    *,
+    launcher_env: dict[str, str | None] | None = None,
+) -> None:
     """Run the parsed command, or start the session it asks for."""
     try:
         with _frozen_imports(enabled=splash is not None):
             from pydantic_ai.usage import UsageLimits
-            from pydantic_ai_pax.app import DEFAULT_PLUGINS, STOCK_PLUGINS, chat, create_stock_agent as create_agent
+            from pydantic_ai_pax.app import chat, create_stock_agent as create_agent
             from pydantic_ai_pax.cli.self_update import Relaunch, hold_environment
+            from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
             from pydantic_ai_pax.config.project_settings import load_project_settings
             from pydantic_ai_pax.config.settings_store import SettingsStore
             from pydantic_ai_pax.runtime.worktrees import offer_worktree_cleanup
     finally:
         if splash is not None:
             splash.stop()
+    _restore_acp_config_dir_env(args, launcher_env)
     _resolve_paths(args)
     _held = hold_environment()  # Open until exit, so `/update` elsewhere does not replace the code this one runs.
     # Popped so tools and later launches never see them, and the model never reads the web token.
@@ -534,9 +556,10 @@ def _ran_without_a_session(args: argparse.Namespace, store: 'SettingsStore') -> 
 
 
 def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
-    """`pax acp`: serve the stock agent over ACP on stdio, on the model `-m`, `PAX_MODEL`, or your settings name it.
+    """`pax acp`: serve Pax over ACP on stdio, on the model `-m`, `PAX_MODEL` (or `CLAI_MODEL`), or your settings name it.
 
-    Like `open_stock_agent`, it reads no `.pax/settings.json`: each ACP session opens a folder of its own.
+    Reads no `.pax/settings.json`: each ACP session opens a folder of its own.
+    With `--stock`, serves `open_stock_agent` without saved or drop-in plugins.
     """
     from pydantic_ai.usage import UsageLimits
     from pydantic_ai_pax.cli.acp import serve_acp
@@ -548,15 +571,20 @@ def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
     settings = _settings_for(store, model=model, request_limit=args.request_limit)(ProjectSettings())
     if settings.model is None:
         raise ValueError('Choose a model with -m PROVIDER:NAME')
-    if chain_name(settings.model) is not None:
+    if args.stock and chain_name(settings.model) is not None:
         # `open_stock_agent` resolves models without your settings database, where chains are saved.
-        raise ValueError(f'{command_name()} acp cannot run {settings.model}; choose a model with -m PROVIDER:NAME')
+        raise ValueError(
+            f'{command_name()} acp --stock cannot run {settings.model}; choose a model with -m PROVIDER:NAME'
+        )
     asyncio.run(
         serve_acp(
             workspace=Path.cwd(),
             model=settings.model,
             store=store,
             usage_limits=UsageLimits(request_limit=settings.request_limit),
+            settings=settings,
+            stock=args.stock,
+            launch_plugins=args.plugin,
         )
     )
 
@@ -1002,7 +1030,9 @@ def _validate_session_listing(args: argparse.Namespace, parser: argparse.Argumen
 
 
 def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """`pax acp` takes the model, request limit, and settings database; the client opens and runs every session."""
+    """`pax acp` takes the model, request limit, settings database, `--plugin`, and `--stock`."""
+    if args.stock and args.command != 'acp':
+        parser.error('--stock can only be combined with acp')
     if args.command == 'acp' and (
         args.prompt is not None
         or args.web
@@ -1013,17 +1043,18 @@ def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser
         or args.fork_session
         or args.worktree is not None
         or args.agent is not None
-        or args.plugin
         or args.minimal
     ):
         parser.error(
             '`acp` cannot be combined with --prompt, --web, --update, --resume, --continue, --session-id, '
-            '--fork-session, --worktree, --agent, --plugin, or --minimal'
+            '--fork-session, --worktree, --agent, or --minimal'
         )
+    if args.stock and args.plugin:
+        parser.error('--plugin cannot be combined with --stock')
 
 
 def _validate_login_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """`--login` alone, or after `acp`, whose `-m` and `--request-limit` it ignores, as a client may append it."""
+    """`--login` alone, or after `acp`, whose options it ignores, as a client may append it."""
     if args.login is not None and (
         args.command not in (None, 'acp')
         or args.prompt is not None
@@ -1035,11 +1066,12 @@ def _validate_login_args(args: argparse.Namespace, parser: argparse.ArgumentPars
         or args.fork_session
         or args.worktree is not None
         or args.agent is not None
-        or args.plugin
+        or (args.plugin and args.command != 'acp')
         or args.minimal
     ):
         parser.error(
-            '--login can only be combined with acp, --model, --request-limit, and --database: it signs in and exits'
+            '--login can only be combined with acp (with --stock or --plugin), --model, --request-limit, and'
+            ' --database: it signs in and exits'
         )
 
 
@@ -1053,15 +1085,19 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     _validate_login_args(args, parser)
     _validate_acp_args(args, parser)
     _validate_session_listing(args, parser)
-    if args.command and (
-        args.resume is not None
-        or args.continue_session
-        or args.worktree is not None
-        or args.agent is not None
-        or args.session_id is not None
-        or args.fork_session
-        or args.minimal
-        or args.plugin
+    if (
+        args.command
+        and args.command != 'acp'
+        and (
+            args.resume is not None
+            or args.continue_session
+            or args.worktree is not None
+            or args.agent is not None
+            or args.session_id is not None
+            or args.fork_session
+            or args.minimal
+            or args.plugin
+        )
     ):
         parser.error(
             '--resume, --continue, --session-id, --fork-session, --worktree, --agent, --minimal, and --plugin cannot be'
@@ -1097,6 +1133,9 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         parser.error(
             '--worktree cannot be combined with --resume or --continue; resume from an existing worktree directory'
         )
+    if args.worktree is not None and args.agent is not None:
+        # The agent's `LocalWorkspace('.')` stays where Pax was launched, out of the worktree.
+        parser.error('--worktree cannot be combined with --agent; start Pax inside the worktree instead')
     _validate_web_args(args, parser)
     _validate_prompt_args(args, parser)
 

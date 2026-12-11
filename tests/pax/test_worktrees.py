@@ -280,7 +280,9 @@ def test_invalid_names_are_parser_errors(repository: Path, launch: Launcher, nam
     assert not (repository / '.worktrees').exists()
 
 
-@pytest.mark.parametrize('args', [['--resume'], ['--resume=session'], ['config', 'show'], ['plugins', 'list']])
+@pytest.mark.parametrize(
+    'args', [['--resume'], ['--resume=session'], ['--agent=mod:agent'], ['config', 'show'], ['plugins', 'list']]
+)
 def test_worktree_rejects_incompatible_commands(repository: Path, launch: Launcher, args: list[str]) -> None:
     result = launch(repository, '--worktree=feature', *args)
     assert result.returncode == 2
