@@ -59,6 +59,7 @@ from pydantic_ai_harness.compaction import (
     SummarizingCompaction,
     TieredCompaction,
 )
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._temporal import ignore_source_reads_left_open, skip_temporal_sandbox_on_314
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -447,6 +448,7 @@ def _parts(messages_json: str) -> list[ModelRequestPart | ModelResponsePart]:
     return [part for message in ModelMessagesTypeAdapter.validate_json(messages_json) for part in message.parts]
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 @pytest.mark.parametrize(
     ('prompt', 'summaries', 'activities'),
     [
