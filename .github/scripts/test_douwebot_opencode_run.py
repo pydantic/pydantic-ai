@@ -331,7 +331,7 @@ def assert_runs_on(launch: Launch, provider: Provider) -> None:
     declaration = douwebot_opencode_run.PROVIDER_DECLARATIONS.get(provider.name, {})
     if declaration:
         declaration = {**declaration, 'env': [provider.key_variable]}
-    declared = {provider.name: {**declaration, 'models': {model: {}}}}
+    declared: dict[str, object] = {provider.name: {**declaration, 'models': {model: {}}}}
     assert launch.config.providers == (declared if provider.declares_model else {})
     secrets = {
         'OPENCODE_API_KEY': 'go-key',
