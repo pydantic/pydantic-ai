@@ -15,6 +15,7 @@ from pydantic_ai import _state
 from pydantic_ai._instructions import LoadedInstructionValues, LoweredInstructions
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
+    CapabilitySource,
     InstructionDeltaPart,
     InstructionId,
     LoadCapabilityCallPart,
@@ -53,7 +54,9 @@ def test_folded_instructions_show_their_statements_in_repr():
     lowered = LoweredInstructions()
     lowered.apply(
         InstructionDeltaPart(
-            id=InstructionId(CapabilityInstructionSource('a')), content='lowered text', authority='user'
+            id=InstructionId(CapabilityInstructionSource('a')),
+            content='lowered text',
+            source=CapabilitySource(capability_id='a', authority='user'),
         )
     )
     assert "Statement(text='lowered text', authority='user')" in repr(lowered)
