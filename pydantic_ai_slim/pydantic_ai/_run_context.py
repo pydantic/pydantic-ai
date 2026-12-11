@@ -1231,7 +1231,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
         Only a context application code holds can be attributed: a context a capability's hook or tool received already
         belongs to that capability. A durable unit's context whose payload doesn't say which capability its tool belongs
-        to, such as one from an older worker or a custom serializer, is refused too.
+        to, such as one from an older worker or a custom serializer, or one for a unit that isn't a tool call, is refused
+        too.
 
         Args:
             capability: The capability to attribute this context to. It doesn't have to be registered with the run.

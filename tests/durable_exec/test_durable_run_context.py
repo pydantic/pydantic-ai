@@ -117,6 +117,8 @@ async def test_restore_rebuilds_carried_fields_and_guards_the_rest():
 async def test_tool_call_payload_carries_the_tools_capability():
     """A tool call's payload says which capability the tool belongs to, `None` for the application's, so `attributed_to`
     answers inside the unit as it does in-process. A payload without a tool to name carries nothing, and fails closed.
+
+    A unit test: what it pins is the payload an engine carries, which no provider response shows.
     """
     payloads: dict[str, dict[str, Any]] = {}
 
