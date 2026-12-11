@@ -2177,10 +2177,18 @@ def _position_span(prop: dict[str, Any]) -> dict[str, Any] | None:
     """The branch of a `float` rubric's `anyOf` that lets through any position from its lowest level to its highest.
 
     `Annotated[float, MyRubric]` emits it beside the levels, so the schema allows the positions it is filled with. A
-    `type: number` field that lists only the levels allows only them, so it is scored to the nearest level instead.
+    `type: number` field that lists only the levels allows only them, so it is scored to the nearest level instead,
+    as is one with a constraint beside the span, like `exclusiveMaximum`, which a position read off the scale
+    couldn't be held to.
     """
+    if prop.keys() - _POSITION_SCHEMA_KEYS:
+        return None
     span = {'type': 'number', 'minimum': prop.get('minimum'), 'maximum': prop.get('maximum')}
     return span if prop.get('type') == 'number' and span in prop.get('anyOf', ()) else None
+
+
+_POSITION_SCHEMA_KEYS = frozenset({'type', 'minimum', 'maximum', 'anyOf', 'title', 'description'})
+"""The keys of the schema `Annotated[float, MyRubric]` emits: any other is a constraint a position can't honor."""
 
 
 def _pickable(options: dict[Any, str | None]) -> bool:

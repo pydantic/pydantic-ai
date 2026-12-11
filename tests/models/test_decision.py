@@ -11,7 +11,16 @@ from typing import Annotated, Any, ClassVar, Literal, cast
 
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, Field, JsonValue, TypeAdapter, WithJsonSchema, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    JsonValue,
+    StrictFloat,
+    TypeAdapter,
+    ValidationError,
+    WithJsonSchema,
+    field_validator,
+)
 
 from pydantic_ai import (
     Agent,
@@ -1747,6 +1756,50 @@ def test_a_float_rubric_schema_and_validation():
     # The `int` spelling is unchanged.
     assert TypeAdapter(Annotated[int, OneBasedImpact]).validate_python(2) == 2
     assert TypeAdapter(Annotated[int, OneBasedImpact]).json_schema()['type'] == 'integer'
+
+
+def test_a_float_rubric_keeps_the_fields_own_constraints_and_strictness():
+    """A `Field` constraint can't widen the scale, and `StrictFloat` stays strict.
+
+    Not a VCR test: the bounds and strictness live in the core schema, which no request shows.
+    """
+    wider = TypeAdapter(Annotated[float, OneBasedImpact, Field(le=10)])
+    assert wider.validate_python(2.5) == 2.5
+    with pytest.raises(ValidationError) as exc_info:
+        wider.validate_python(9)
+    assert exc_info.value.errors()[0]['type'] == 'rubric_position'
+
+    strict = TypeAdapter(Annotated[StrictFloat, OneBasedImpact])
+    assert strict.validate_json('2.5') == 2.5
+    with pytest.raises(ValidationError) as exc_info:
+        strict.validate_json('"2"')
+    assert exc_info.value.errors()[0]['type'] == 'float_type'
+
+
+async def test_a_float_rubric_span_beside_another_constraint_is_refused(allow_model_requests: None):
+    """A schema that lists a rubric's levels and span but also another constraint, like a hand-written tool parameter
+    with `exclusiveMaximum`, isn't filled with a position, which couldn't be held to that constraint.
+
+    Not a VCR test: `DecisionModel` refuses the field while building its questions, before any request.
+    """
+    levels = [
+        {'const': 1, 'description': 'Low.'},
+        {'const': 2, 'description': 'Mid.'},
+        {'const': 3, 'description': 'High.'},
+    ]
+    schema = {
+        'type': 'number',
+        'anyOf': [*levels, {'type': 'number', 'minimum': 1, 'maximum': 3}],
+        'minimum': 1,
+        'maximum': 3,
+        'exclusiveMaximum': 2,
+    }
+
+    class Review(BaseModel):
+        level: Annotated[float, WithJsonSchema(schema)]
+
+    with pytest.raises(UserError, match="Output field 'level' is not supported by this model"):
+        await Agent(InMemoryDecisionModel(), output_type=Review).run('Triage this.')
 
 
 def test_a_rubric_is_an_int_or_a_float_and_choices_are_not_a_float():
