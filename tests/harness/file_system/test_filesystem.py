@@ -6,6 +6,7 @@ import dataclasses
 import errno
 import gc
 import hashlib
+import ntpath
 import os
 import posixpath
 import re
@@ -3623,6 +3624,75 @@ def test_the_innermost_root_dir_wins(roots: tuple[str | None, ...], innermost: s
 def test_file_systems_that_cannot_conjoin_raise(first: FileSystem[None], second: FileSystem[None], match: str) -> None:
     with pytest.raises(UserError, match=match):
         _combined_file_system(first, second)
+
+
+_ROOT_SPELLINGS: tuple[str | None, ...] = (
+    None,
+    '.',
+    './',
+    '.\\',
+    '..',
+    '../',
+    '..//',
+    '../..',
+    '..\\..',
+    '..\\../..',
+    '..\\../../..',
+    '/',
+    'C:',
+    'C:/',
+    'C:\\',
+    'C:/..',
+    './C:/..',
+    '//srv/..',
+)
+"""Root spellings a POSIX and a Windows workspace may read differently: separators, drives, trailing slashes."""
+
+_POSIX_CWD = '/a/b/c/d/e'
+_NT_CWD = 'C:\\a\\b\\c\\d\\e'
+
+
+def _resolved_as(root: str | Path | None, platform: str) -> str:
+    """Where a workspace on `platform` puts `root` from its working directory, as `_POSIX_CWD` or `_NT_CWD`."""
+    spelling = '.' if root is None else Path(root).as_posix()
+    if platform == 'posix':
+        return posixpath.normpath(posixpath.join(_POSIX_CWD, spelling))
+    return ntpath.normcase(ntpath.normpath(ntpath.join(_NT_CWD, spelling)))
+
+
+def _contains(outer: str, inner: str, platform: str) -> bool:
+    separator = '/' if platform == 'posix' else '\\'
+    return inner == outer or inner.startswith(outer.rstrip(separator) + separator)
+
+
+@pytest.mark.parametrize('platform', ['posix', 'nt'])
+@pytest.mark.parametrize('second', _ROOT_SPELLINGS)
+@pytest.mark.parametrize('first', _ROOT_SPELLINGS)
+def test_combined_roots_resolve_alike_on_posix_and_windows_or_are_refused(
+    first: str | None, second: str | None, platform: str
+) -> None:
+    """Every pair of roots either refuses to combine, or combines to the innermost on both platforms, every wider root
+    still protecting its own `**/.git`.
+
+    Three reviews each found one more spelling the two platforms read apart; this table is where a fourth would fail.
+    """
+    try:
+        merged = _combined_file_system(FileSystem(root_dir=first), FileSystem(root_dir=second))
+    except UserError:
+        return
+    roots = [_resolved_as(root, platform) for root in (first, second)]
+    cwd = _resolved_as(None, platform)
+    if not all(_contains(root, cwd, platform) for root in roots):
+        return  # The workspace refuses a root that doesn't contain its working directory when it resolves it.
+    # Roots that both contain the working directory are nested, so the innermost is the longest.
+    assert _resolved_as(merged.root_dir, platform) == max(roots, key=len)
+    assert '**/.git' in merged.read_only_patterns
+    protected = {_resolved_as(merged.root_dir, platform)} | {
+        _resolved_as(root, platform)
+        for root, patterns in merged._also_within  # pyright: ignore[reportPrivateUsage]
+        if '**/.git' in patterns.read_only
+    }
+    assert set(roots) <= protected
 
 
 @dataclass
