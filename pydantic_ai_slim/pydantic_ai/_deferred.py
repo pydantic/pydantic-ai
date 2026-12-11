@@ -28,7 +28,7 @@ from .messages import (
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
     ToolCallPart,
     ToolReturn,
-    _files_stored_apart,  # pyright: ignore[reportPrivateUsage]
+    _positions_required,  # pyright: ignore[reportPrivateUsage]
     _sanitize_answered_tool_return,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -275,26 +275,26 @@ class DeferredToolResults:
     def _validate_calls_as_data(
         cls, value: Any, handler: ModelWrapValidatorHandler[DeferredToolResults]
     ) -> DeferredToolResults:
-        """Load a `ToolReturn` in `calls` with its files from its typed `files` only, and its values as data.
+        """Load a `ToolReturn` in `calls` with its values as data, and files only where it lists them.
 
-        Whoever answers the calls writes them, so a `content_file_digests` in one designates no files, and a
-        `ToolReturn` without `files` has none. An instance passed in Python is kept as it is.
+        Whoever answers the calls writes them, so a `content_file_digests` in one grants no files, a `ToolReturn`
+        without `file_positions` has none, and the files it lists get the file rules `sanitize_messages` applies to
+        what a client sends. An instance passed in Python is kept as it is.
         """
         if not isinstance(value, Mapping):
             return handler(value)
-        token = _files_stored_apart.set(True)
+        token = _positions_required.set(True)
         try:
             results = handler(value)
         finally:
-            _files_stored_apart.reset(token)
+            _positions_required.reset(token)
         raw_calls = cast(Mapping[str, Any], value).get('calls')
         if not isinstance(raw_calls, Mapping):
             return results
         answered = cast(Mapping[str, Any], raw_calls)
         for tool_call_id, result in results.calls.items():
-            # OPEN QUESTION, decided here only: whether the files a `ToolReturn` answered in JSON form types get
-            # `sanitize_messages`' default file rules, as a UI adapter's client-side tool output does, or keep the
-            # trust of a `ToolReturn` built in Python. They're sanitized for now.
+            # Whoever answers the call lists its files, so they get `sanitize_messages`' defaults, as a UI
+            # adapter's client-side tool output does, in its return value, `content` and `attachments`.
             if isinstance(result, ToolReturn) and isinstance(answered.get(tool_call_id), Mapping):
                 results.calls[tool_call_id] = _sanitize_answered_tool_return(cast(ToolReturn[Any], result))
         return results
@@ -365,7 +365,7 @@ def wrap_plain_call_values(results: DeferredToolResults, *, by_alias: bool) -> D
     once, and the dump that was checked is the one serialized; any other plain value reads back as that data.
 
     It keeps a value from reading back as a different kind of result, not as files: a `ToolReturn` in `calls` loads
-    its files only from its typed `files`, so its data reads back as data either way.
+    files only at the positions it lists, so its data reads back as data either way.
     """
     call_result_types = _utils.get_union_args(DeferredToolCallResult)
     calls: dict[str, Any] = {}

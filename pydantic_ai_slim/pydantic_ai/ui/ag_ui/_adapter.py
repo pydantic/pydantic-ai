@@ -64,10 +64,11 @@ from ...messages import (
     UserContent,
     UserPromptPart,
     VideoUrl,
+    _loads_untrusted_input,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
-    _tool_output_with_files,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     narrow_message_parts,
+    tool_return_content_ta,
 )
 from ...output import OutputDataT
 from ...tools import (
@@ -616,6 +617,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         return DeferredToolResults(approvals=approvals)
 
     @classmethod
+    @_loads_untrusted_input
     def load_messages(cls, messages: Sequence[Message], *, preserve_file_data: bool = False) -> list[ModelMessage]:
         """Transform AG-UI messages into Pydantic AI messages."""
         builder = MessagesBuilder()
@@ -1137,7 +1139,7 @@ def _tool_return_content_from_parts(parts: list[UserContent]) -> ToolReturnConte
     if len(parts) == 1 and isinstance(parts[0], str):
         return rehydrate_tool_return_content(parts[0])
     if parts:
-        return _tool_output_with_files(parts[0] if len(parts) == 1 else parts)
+        return tool_return_content_ta.validate_python(parts[0] if len(parts) == 1 else parts)
     return None
 
 

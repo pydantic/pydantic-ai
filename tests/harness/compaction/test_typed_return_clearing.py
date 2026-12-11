@@ -297,13 +297,13 @@ async def test_clear_tool_results_clears_typed_nested_returns_the_same_way_after
     assert own.metadata['tool_returns'] == own_metadata['tool_returns']
 
 
-async def test_clearing_drops_a_nested_return_dicts_files() -> None:
-    """A nested return's original files, and an earlier version's record of them, don't outlive its cleared content."""
+async def test_clearing_drops_a_nested_return_dicts_file_record() -> None:
+    """The record and positions of a nested return's original files don't outlive its cleared content."""
     nested = {
         'part_kind': 'tool-return',
-        'content': [None],
-        'files': [{'position': 0, 'item': {'kind': 'image-url', 'url': 'https://example.com/a.png'}}],
+        'content': ['secret', None],
         'content_file_digests': ['abc'],
+        'file_positions': [['content', 1]],
         'tool_name': 'f',
     }
     metadata = {'code_mode': True, 'tool_returns': {'1': nested}}

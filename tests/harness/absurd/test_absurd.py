@@ -30,7 +30,6 @@ from absurd_sdk import (
 from fastmcp import FastMCP
 from inline_snapshot import snapshot
 from pydantic import TypeAdapter
-from pydantic_core import to_jsonable_python
 
 from pydantic_ai import Agent, ImageUrl, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Toolset, durable_operation
@@ -760,7 +759,8 @@ class TestToolResults:
                         'kind': 'tool-return',
                     },
                     'kind': 'tool_return',
-                    'files': [],
+                    'content_file_digests': [],
+                    'file_positions': [],
                 }
             }
         )
@@ -885,29 +885,25 @@ class TestToolResults:
         [content] = _tool_return_contents(first.all_messages())
         # A file item never equals a dict, so comparing with the expected list also checks each item's type.
         assert content == [ImageUrl('https://example.com/cat.png'), _FILE_SHAPED]
-        # The file items are stored apart from the result, so it is stored under the reserved key.
+        # The record of the file items goes with the result, so it is stored under the reserved key.
         stored = await checkpoints(absurd, ctx.task_id)
         assert stored['files__function_toolset__tools.call_tool:lookup'] == snapshot(
             {
                 '__pydantic_ai_harness_absurd_tool_result__': {
                     'result': [
-                        None,
+                        {
+                            'url': 'https://example.com/cat.png',
+                            'force_download': False,
+                            'vendor_metadata': None,
+                            'kind': 'image-url',
+                            'media_type': 'image/png',
+                            'identifier': '750ff4',
+                        },
                         {'kind': 'image-url', 'url': 'https://example.com/chart.png', 'media_type': 'image/png'},
                     ],
                     'kind': 'tool_return',
-                    'files': [
-                        {
-                            'position': 0,
-                            'item': {
-                                'url': 'https://example.com/cat.png',
-                                'force_download': False,
-                                'vendor_metadata': None,
-                                'kind': 'image-url',
-                                'media_type': 'image/png',
-                                'identifier': '750ff4',
-                            },
-                        }
-                    ],
+                    'content_file_digests': ['099f7312342c54fb6b8188c9bd203d651565113cbca9327543667cfb6f7f5672'],
+                    'file_positions': [['result', 0]],
                 }
             }
         )
@@ -941,8 +937,7 @@ class TestToolResults:
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('go')
 
-        # A file nested in the result is data, as the model is sent it.
-        expected = {'kind': 'tool-return', 'rows': [to_jsonable_python(ImageUrl('https://example.com/cat.png'))]}
+        expected = {'kind': 'tool-return', 'rows': [ImageUrl('https://example.com/cat.png')]}
         replayed = _tool_return_contents(second.all_messages())
         assert replayed == _tool_return_contents(first.all_messages()) == [expected]
         assert calls['calls'] == 1

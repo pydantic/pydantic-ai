@@ -26,6 +26,7 @@ from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, ModelRetry, RunC
 from pydantic_ai._agent_graph import GraphAgentState
 from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessHistory, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     DocumentUrl,
     ModelMessage,
@@ -64,7 +65,7 @@ from pydantic_ai_harness.step_persistence import (
 )
 from pydantic_ai_harness.step_persistence._context import current_run_id
 from pydantic_ai_harness.step_persistence._store import _validate_id  # pyright: ignore[reportPrivateUsage]
-from tests.conftest import IsStr, inline_stored_files, legacy_retry_prompt_part
+from tests.conftest import IsStr, legacy_retry_prompt_part
 from tests.harness.step_persistence._histories import (
     assert_record_less_tool_files_loaded,
     lookup_twice,
@@ -415,9 +416,11 @@ def _without_file_records(node: Any) -> Any:
     """`node` as an earlier version saved it, before tool results recorded their files."""
     if isinstance(node, dict):
         mapping = cast(dict[str, Any], node)
-        if mapping.get('part_kind') in ('tool-return', 'builtin-tool-return'):
-            mapping = inline_stored_files(mapping)
-        return {key: _without_file_records(value) for key, value in mapping.items()}
+        return {
+            key: _without_file_records(value)
+            for key, value in mapping.items()
+            if key not in ('content_file_digests', 'file_positions')
+        }
     if isinstance(node, list):
         return [_without_file_records(item) for item in cast(list[Any], node)]
     return node
@@ -460,10 +463,12 @@ async def test_snapshot_saved_before_file_records_loads_like_any_other_history(t
                 'UPDATE snapshots SET messages = ? WHERE run_id = ?', (record_less_json(snapshot.messages), 'run')
             )
 
-    latest = await store.latest_snapshot(run_id='run')
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        latest = await store.latest_snapshot(run_id='run')
     assert latest is not None
     assert_record_less_tool_files_loaded(latest.messages)
-    [listed] = await store.list_snapshots(run_id='run')
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        [listed] = await store.list_snapshots(run_id='run')
     assert_record_less_tool_files_loaded(listed.messages)
 
 

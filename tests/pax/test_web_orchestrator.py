@@ -6,9 +6,11 @@ from pathlib import Path
 from typing import TypeVar
 
 import anyio
+import pytest
 from starlette.testclient import WebSocketTestSession
 
 from pydantic_ai import Agent
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_pax.builtin_plugins.web.orchestrator import HISTORY, Orchestrator, read_saved
@@ -268,7 +270,9 @@ def test_a_chat_saved_without_tool_file_records_loads_by_the_default_rules(tmp_p
     """A chat saved before tool results recorded their files loads them as any record-less history does."""
     path = tmp_path / HISTORY
     path.write_text(record_less_json(tool_files_history()))
-    assert_record_less_tool_files_loaded(read_saved(path).messages)
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        saved = read_saved(path)
+    assert_record_less_tool_files_loaded(saved.messages)
 
 
 def test_a_turn_another_clai_overtook_is_not_kept(make_web: MakeWeb) -> None:

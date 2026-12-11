@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import pydantic_ai_harness.step_persistence.conversations as conversations_module
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -102,7 +103,9 @@ async def test_a_conversation_saved_without_tool_file_records_loads_by_the_defau
         conn.execute(
             'UPDATE conversations SET messages = ? WHERE id = ?', (record_less_json(tool_files_history()), saved.id)
         )
-    assert_record_less_tool_files_loaded((await store.get(conversation_id=saved.id)).messages)
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        loaded = await store.get(conversation_id=saved.id)
+    assert_record_less_tool_files_loaded(loaded.messages)
 
 
 async def test_content_and_naming_compare_and_swap(tmp_path: Path) -> None:

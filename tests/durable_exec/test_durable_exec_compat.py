@@ -777,7 +777,7 @@ def test_the_ask_of_a_wait_for_an_external_event_has_a_pinned_operation_name() -
 @pytest.mark.parametrize(
     ('value', 'expected'),
     [
-        (_ToolReturn('ok'), {'result': 'ok', 'kind': 'tool_return'}),
+        (_ToolReturn('ok'), {'result': 'ok', 'kind': 'tool_return', 'file_positions': []}),
         (_ApprovalRequired({'scope': 'write'}), {'metadata': {'scope': 'write'}, 'kind': 'approval_required'}),
         (_CallDeferred({'ticket': 7}), {'metadata': {'ticket': 7}, 'kind': 'call_deferred'}),
         (
@@ -1595,10 +1595,8 @@ async def test_durable_run_rejects_non_user_content_tool_return_content_like_pla
     assert durability.recorded_names[-1] == 'compat__function_toolset__functions.call_tool:tool'
 
 
-async def test_valid_tool_return_content_payload() -> None:
-    """A `ToolReturn` whose `content` is all `UserContent` records its file items apart, and loads as returned.
-
-    The payload an earlier version recorded for it, with the files in `content`, still loads the same.
+async def test_valid_tool_return_content_payload_is_unchanged() -> None:
+    """A `ToolReturn` whose `content` is all `UserContent` records the payload it did before, plus its file positions.
 
     Not a VCR test: the recorded `CallToolResult` is internal to the durable journal and never reaches a
     provider request, so no cassette could catch a change to it.
@@ -1618,57 +1616,6 @@ async def test_valid_tool_return_content_payload() -> None:
     payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(tool()))
 
     assert payload == {
-        'result': {
-            'return_value': 'ok',
-            'content': ['text', None, None, None],
-            'metadata': None,
-            'tools': None,
-            'kind': 'tool-return',
-            'files': [
-                {
-                    'position': 1,
-                    'item': {
-                        'url': 'https://example.com/a.png',
-                        'force_download': True,
-                        'vendor_metadata': None,
-                        'kind': 'image-url',
-                        'media_type': 'image/png',
-                        'identifier': 'b86daf',
-                    },
-                    'field': 'content',
-                },
-                {
-                    'position': 2,
-                    'item': {
-                        'url': 'https://example.com/a.pdf',
-                        'force_download': False,
-                        'vendor_metadata': None,
-                        'kind': 'document-url',
-                        'media_type': 'application/pdf',
-                        'identifier': '390e3c',
-                    },
-                    'field': 'content',
-                },
-                {
-                    'position': 3,
-                    'item': {
-                        'file_id': 'file-abc',
-                        'provider_name': 'openai',
-                        'vendor_metadata': None,
-                        'kind': 'uploaded-file',
-                        'media_type': 'application/octet-stream',
-                        'identifier': 'a40aeb',
-                    },
-                    'field': 'content',
-                },
-            ],
-        },
-        'kind': 'tool_return',
-        'files': [],
-    }
-    assert unwrap_tool_call_result(JSON_CODEC.load(CallToolResult, payload)) == await tool()
-
-    recorded_before = {
         'result': {
             'return_value': 'ok',
             'content': [
@@ -1701,6 +1648,7 @@ async def test_valid_tool_return_content_payload() -> None:
             'metadata': None,
             'tools': None,
             'kind': 'tool-return',
+            'file_positions': [['content', 1], ['content', 2], ['content', 3]],
         },
         'kind': 'tool_return',
         'content_file_digests': [
@@ -1708,8 +1656,9 @@ async def test_valid_tool_return_content_payload() -> None:
             'cf02548c20cb09be0ba635500d901345ee3216a54282a4a945acd7d625272639',
             'd3de7927d7c91630bdc6c64d48402fe9425e5286a16af0c6af005984b50759ad',
         ],
+        'file_positions': [],
     }
-    assert unwrap_tool_call_result(JSON_CODEC.load(CallToolResult, recorded_before)) == await tool()
+    assert unwrap_tool_call_result(JSON_CODEC.load(CallToolResult, payload)) == await tool()
 
 
 def test_recorded_tool_return_content_loads_unchanged() -> None:
@@ -1907,15 +1856,12 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
             ],
             'metadata': None,
             'tools': None,
+            'file_positions': [],
         },
         'kind': 'tool_return_with_raw_content',
-        'files': [],
+        'content_file_digests': ['121350cdb00ce0673d307818fd6600c69b6a889c5329d44defba578cd3e6a849'],
+        'file_positions': [],
     }
-    # The payload an earlier version recorded, with a record of the files in it, loads the same.
-    recorded_before = {key: value for key, value in payload.items() if key != 'files'} | {
-        'content_file_digests': ['121350cdb00ce0673d307818fd6600c69b6a889c5329d44defba578cd3e6a849']
-    }
-    assert unwrap_tool_call_result(JSON_CODEC.load(CallToolResult, recorded_before)) == _mixed_content_tool()
     # A payload recorded without side effects loads as carrying none.
     assert JSON_CODEC.load(CallToolResult, payload).side_effects is None
     for codec in (JSON_CODEC, IDENTITY_CODEC):

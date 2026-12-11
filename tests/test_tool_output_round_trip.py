@@ -1,13 +1,15 @@
-"""A value a tool returns comes back as the same data from every place a tool result is stored.
+"""A value a tool returns comes back as what it was from every place a tool result is stored.
 
-Only a file item the tool returned, the output itself or an item of a list it is, is stored as a file: in the
-result's typed `files`, apart from the output. Whatever shape a value in the output has, it never comes back as
-a file. These tests hold that for message history, deferred tool results and the durable tool-call result codec.
+A tool result lists where the file items it holds are, under `file_positions`, and only the items at those paths load
+as files: a file the tool returned stays a file at any depth, and data stays data whatever its shape. These tests hold
+that for message history, deferred tool results, the durable tool-call result codec and the UI adapters, for dumps
+written before positions existed, and for what `sanitize_messages` lets a file a client supplied be.
 """
 
 from __future__ import annotations
 
 import json
+import warnings
 from typing import Any, Literal
 
 import pytest
@@ -23,25 +25,31 @@ from pydantic_ai.durable_exec._toolset import (
     unwrap_tool_call_result,
     wrap_tool_call_result,
 )
-from pydantic_ai.exceptions import CallDeferred
+from pydantic_ai.exceptions import CallDeferred, PydanticAIDeprecationWarning
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
+    BinaryContent,
     DocumentUrl,
     ImageUrl,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    MultiModalContent,
     TextPart,
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
     UploadedFile,
     UserPromptPart,
+    _file_digest,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
+    sanitize_messages,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+from pydantic_ai.ui.vercel_ai.request_types import ToolOutputAvailablePart, UIMessage
 
 from .conftest import message_part
 
@@ -58,6 +66,14 @@ _FILE_SHAPES: dict[str, dict[str, JsonValue]] = {
 }
 """Data a tool can return that spells out one of the file kinds."""
 
+_FILES: dict[str, MultiModalContent] = {
+    'binary': BinaryContent(b'hello', media_type='text/plain'),
+    'image-url': ImageUrl('https://example.com/a.png', force_download=True),
+    'document-url': DocumentUrl('s3://bucket/report.pdf'),
+    'uploaded-file': UploadedFile('file-1', 'openai'),
+}
+"""A file item of each kind a tool can return."""
+
 _RESULTS_ADAPTER = TypeAdapter(DeferredToolResults)
 
 _json_values = st.recursive(
@@ -71,9 +87,28 @@ _json_values = st.recursive(
     max_leaves=12,
 )
 
+_outputs_with_files = st.recursive(
+    st.none()
+    | st.integers(min_value=-100, max_value=100)
+    | st.text(max_size=8)
+    | st.sampled_from(list(_FILES.values())),
+    lambda children: st.lists(children, max_size=4) | st.dictionaries(st.text(max_size=8), children, max_size=4),
+    max_leaves=12,
+)
+
 _PROPERTY_SETTINGS = settings(
     max_examples=50, derandomize=True, database=None, deadline=None, suppress_health_check=[HealthCheck.too_slow]
 )
+
+_POSITIONS = ('top-level', 'list', 'mapping')
+
+
+def _place(item: Any, position: str) -> Any:
+    if position == 'top-level':
+        return item
+    if position == 'list':
+        return ['before', item]
+    return {'row': {'items': [item]}}
 
 
 def _history_round_trip(output: Any, mode: Literal['json', 'python']) -> tuple[Any, dict[str, Any]]:
@@ -85,7 +120,7 @@ def _history_round_trip(output: Any, mode: Literal['json', 'python']) -> tuple[A
     if mode == 'json':
         loaded = ModelMessagesTypeAdapter.validate_json(json.dumps(stored))
     else:
-        loaded = ModelMessagesTypeAdapter.validate_python(ModelMessagesTypeAdapter.dump_python(messages, mode='json'))
+        loaded = ModelMessagesTypeAdapter.validate_python(ModelMessagesTypeAdapter.dump_python(messages))
     return message_part(loaded, ToolReturnPart).content, stored[0]['parts'][0]
 
 
@@ -103,6 +138,15 @@ async def _durable_round_trips(output: Any) -> list[Any]:
     ]
 
 
+def _stored_part(content: Any, **record: Any) -> list[dict[str, Any]]:
+    """History holding one tool return whose content is `content`, with the given record keys."""
+    part = {'part_kind': 'tool-return', 'tool_name': 't', 'tool_call_id': 'c', 'content': content, **record}
+    return [{'kind': 'request', 'parts': [part]}]
+
+
+# Data stays data, files stay files
+
+
 @_PROPERTY_SETTINGS
 @given(output=_json_values)
 async def test_any_json_output_round_trips_as_equal_json(output: JsonValue):
@@ -110,28 +154,30 @@ async def test_any_json_output_round_trips_as_equal_json(output: JsonValue):
     for mode in ('json', 'python'):
         content, stored = _history_round_trip(output, mode)
         assert content == output
-        assert stored.get('files', []) == []
+        assert stored.get('file_positions', []) == []
 
     results = _RESULTS_ADAPTER.validate_json(
-        _RESULTS_ADAPTER.dump_json(DeferredToolResults(calls={'c': ToolReturn(output)}))
+        _RESULTS_ADAPTER.dump_json(DeferredToolResults(calls={'c': ToolReturn(output), 'd': output}))
     )
     answered = results.calls['c']
     assert isinstance(answered, ToolReturn)
     assert answered.return_value == output
+    assert results.calls['d'] == output
 
     for loaded in await _durable_round_trips(output):
         assert loaded == output
 
 
-_POSITIONS = ('top-level', 'list', 'mapping')
+@_PROPERTY_SETTINGS
+@given(output=_outputs_with_files)
+async def test_any_output_keeps_its_files_at_any_depth(output: Any):
+    """The files a tool returns load back as those files wherever they sit, from history and the durable codec."""
+    for mode in ('json', 'python'):
+        content, _ = _history_round_trip(output, mode)
+        assert content == output
 
-
-def _place(shape: dict[str, JsonValue], position: str) -> JsonValue:
-    if position == 'top-level':
-        return shape
-    if position == 'list':
-        return ['before', shape]
-    return {'row': shape}
+    for loaded in await _durable_round_trips(output):
+        assert loaded == output
 
 
 @pytest.mark.parametrize('position', _POSITIONS)
@@ -143,45 +189,83 @@ async def test_file_shaped_output_stays_the_same_data(kind: str, position: str):
     for mode in ('json', 'python'):
         content, stored = _history_round_trip(output, mode)
         assert content == output
-        assert stored['files'] == []
+        assert stored['file_positions'] == []
         assert not is_multi_modal_content(content)
 
     journaled = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_returning(output)))
-    assert journaled['files'] == []
+    assert journaled['file_positions'] == []
     for loaded in await _durable_round_trips(output):
         assert loaded == output
 
 
 @pytest.mark.parametrize('position', _POSITIONS)
-@pytest.mark.parametrize(
-    'kind',
-    [
-        'image-url',
-        'document-url',
-        'uploaded-file',
-    ],
-)
+@pytest.mark.parametrize('kind', list(_FILES))
+async def test_file_output_stays_the_same_file(kind: str, position: str):
+    """A file a tool returns comes back as that file, wherever it sits in the output, listed at the path it's at."""
+    output = _place(_FILES[kind], position)
+
+    for mode in ('json', 'python'):
+        content, stored = _history_round_trip(output, mode)
+        assert content == output
+        assert stored['file_positions'] == [
+            {'top-level': ['content'], 'list': ['content', 1], 'mapping': ['content', 'row', 'items', 0]}[position]
+        ]
+
+    for loaded in await _durable_round_trips(output):
+        assert loaded == output
+
+
+def test_files_and_data_shaped_like_them_side_by_side():
+    """Files and data shaped like them, in the same output and the same `ToolReturn`, each come back as they were."""
+    image = ImageUrl('https://example.com/a.png')
+    output = ['x', _FILES['binary'], image, {'n': image, 'm': [_FILE_SHAPES['image-url'], _FILES['uploaded-file']]}]
+
+    content, stored = _history_round_trip(output, 'json')
+
+    assert content == output
+    assert stored['file_positions'] == [['content', 1], ['content', 2], ['content', 3, 'n'], ['content', 3, 'm', 1]]
+
+    tool_return = ToolReturn([image, _FILE_SHAPES['image-url']], content=['see', _FILES['binary']])
+    adapter = TypeAdapter(ToolReturn)
+    dumped = json.loads(adapter.dump_json(tool_return))
+    assert dumped['file_positions'] == [['return_value', 0], ['content', 1]]
+    assert adapter.validate_json(json.dumps(dumped)) == tool_return
+
+
+def test_a_listed_path_without_a_file_loads_as_data():
+    """A listed path that names nothing in the output, or something that isn't a file, leaves the data as it is."""
+    content = ['x', {'kind': 'image-url'}, {'n': 1}, [_FILE_SHAPES['image-url']]]
+    positions: list[Any] = [
+        ['content', 9],
+        ['content', 0],
+        ['content', 1],
+        ['content', 2, 'missing'],
+        ['content', 'not-an-index'],
+        ['content', 3, 0, 'url'],
+        ['metadata'],
+        [],
+        'not-a-path',
+        [['content']],
+        ['content', True],
+    ]
+
+    loaded = ModelMessagesTypeAdapter.validate_python(_stored_part(content, file_positions=positions))
+
+    assert message_part(loaded, ToolReturnPart).content == content
+
+
+# History saved before positions existed
+
+
+@pytest.mark.parametrize('position', _POSITIONS)
+@pytest.mark.parametrize('kind', ['image-url', 'document-url', 'uploaded-file'])
 def test_file_shaped_output_with_an_empty_earlier_record_stays_data(kind: str, position: str):
     """A dump by an earlier version that recorded no files loads its file-shaped output as data."""
     output = _place(_FILE_SHAPES[kind], position)
-    stored = [
-        {
-            'kind': 'request',
-            'parts': [
-                {
-                    'part_kind': 'tool-return',
-                    'tool_name': 't',
-                    'tool_call_id': 'c',
-                    'content': output,
-                    'content_file_digests': [],
-                }
-            ],
-        }
-    ]
 
-    loaded = message_part(ModelMessagesTypeAdapter.validate_python(stored), ToolReturnPart)
+    loaded = ModelMessagesTypeAdapter.validate_python(_stored_part(output, content_file_digests=[]))
 
-    assert loaded.content == output
+    assert message_part(loaded, ToolReturnPart).content == output
 
 
 @pytest.mark.parametrize('position', _POSITIONS)
@@ -189,39 +273,179 @@ def test_binary_item_in_an_earlier_record_still_loads_as_a_file(position: str):
     """An earlier version recorded no `binary` items, so its empty record can't tell a returned file from data shaped
     like one: a binary-shaped item in such a dump keeps loading as a file, as it did when it was written."""
     output = _place(_FILE_SHAPES['binary'], position)
-    stored = [
-        {
-            'kind': 'request',
-            'parts': [
-                {
-                    'part_kind': 'tool-return',
-                    'tool_name': 't',
-                    'tool_call_id': 'c',
-                    'content': output,
-                    'content_file_digests': [],
-                }
-            ],
-        }
-    ]
 
-    loaded = message_part(ModelMessagesTypeAdapter.validate_python(stored), ToolReturnPart)
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        loaded = ModelMessagesTypeAdapter.validate_python(_stored_part(output, content_file_digests=[]))
 
-    assert loaded.content != output
+    assert message_part(loaded, ToolReturnPart).content != output
 
 
-def test_typed_files_round_trip_beside_data():
-    """The files a tool returned come back as those files, next to data shaped like them."""
+@pytest.mark.parametrize('position', _POSITIONS)
+@pytest.mark.parametrize('kind', list(_FILES))
+def test_an_earlier_dump_lists_its_files_once_saved_again(kind: str, position: str):
+    """History an earlier version saved loads its files as it did then, and saved again lists where they are."""
+    output = _place(_FILES[kind], position)
+    _, stored = _history_round_trip(output, 'json')
+    earlier = _stored_part(stored['content'], content_file_digests=stored['content_file_digests'])
+
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        loaded = ModelMessagesTypeAdapter.validate_python(earlier)
+    assert message_part(loaded, ToolReturnPart).content == output
+
+    resaved = json.loads(ModelMessagesTypeAdapter.dump_json(loaded))
+    assert resaved[0]['parts'][0]['file_positions'] == stored['file_positions']
+    reloaded = ModelMessagesTypeAdapter.validate_json(json.dumps(resaved))
+    assert message_part(reloaded, ToolReturnPart).content == output
+
+
+def test_a_dump_read_without_its_positions_loads_as_an_earlier_version_loaded_it():
+    """A version from before `file_positions` ignores the key: the rest of a dump is the form it wrote and read.
+
+    Read without its positions by the earlier rules, a dump's files at any depth still load as files, and data shaped
+    like a URL or uploaded file as data, because the digest record names exactly the files.
+    """
+    image = ImageUrl('https://example.com/a.png')
     output = [
-        ImageUrl('https://example.com/a.png', force_download=True),
-        _FILE_SHAPES['image-url'],
-        UploadedFile('file-1', 'openai'),
-        {'nested': DocumentUrl('https://example.com/a.pdf')},
+        _FILES['binary'],
+        {'n': image, 'm': [_FILE_SHAPES['image-url'], _FILES['uploaded-file'], _FILES['document-url']]},
+        _FILE_SHAPES['uploaded-file'],
     ]
-    content, stored = _history_round_trip(output, 'json')
+    _, stored = _history_round_trip(output, 'json')
+    without_positions = {key: value for key, value in stored.items() if key != 'file_positions'}
 
-    assert [stored_file['position'] for stored_file in stored['files']] == [0, 2]
-    assert content == [output[0], output[1], output[2], {'nested': stored['content'][3]['nested']}]
-    assert type(content[3]['nested']) is dict
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        loaded = ModelMessagesTypeAdapter.validate_python([{'kind': 'request', 'parts': [without_positions]}])
+
+    assert message_part(loaded, ToolReturnPart).content == output
+
+
+@pytest.mark.parametrize(
+    'output',
+    [
+        pytest.param(None, id='none'),
+        pytest.param('text', id='text'),
+        pytest.param(3, id='scalar'),
+        pytest.param({'n': [1]}, id='data'),
+        pytest.param(ToolReturn('value', content='text'), id='tool-return'),
+    ],
+)
+def test_a_new_dump_always_lists_its_file_positions(output: Any):
+    """Every dump writes `file_positions`, empty if need be, so only an earlier version's dump goes without."""
+    part = ToolReturnPart('t', output, tool_call_id='c')
+
+    stored = json.loads(ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[part])]))[0]['parts'][0]
+
+    assert stored['file_positions'] == []
+
+
+def test_an_earlier_dump_rebuilding_files_warns_once_until_saved_again():
+    """Loading history whose earlier dump has files rebuilt warns once per load, and once saved again, not at all."""
+    image = ImageUrl('https://example.com/a.png', media_type='image/png')
+    binary = BinaryContent(b'hello', media_type='text/plain', identifier='note')
+    earlier = [
+        *_stored_part(
+            [_FILE_SHAPES['image-url'], {'n': _FILE_SHAPES['binary']}],
+            content_file_digests=[_file_digest(_FILE_SHAPES['image-url'])],
+        ),
+        *_stored_part(_FILE_SHAPES['binary']),
+        *_stored_part({'only': 'data'}),
+    ]
+
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`') as warned:
+        loaded = ModelMessagesTypeAdapter.validate_python(earlier)
+    assert len(warned) == 1
+    assert [message_part([message], ToolReturnPart).content for message in loaded] == [
+        [image, {'n': binary}],
+        binary,
+        {'only': 'data'},
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert ModelMessagesTypeAdapter.validate_python(_stored_part({'only': 'data'})) is not None
+        reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(loaded))
+    assert reloaded == loaded
+
+
+# Files a client supplies
+
+
+_PROVIDER_FILE_URL = 'https://generativelanguage.googleapis.com/v1beta/files/abc'
+
+
+@pytest.mark.parametrize('listed', [True, False], ids=['listed', 'earlier-dump'])
+def test_sanitize_messages_holds_every_loaded_file_to_what_a_client_may_send(listed: bool):
+    """However a stored tool result's files load, `sanitize_messages` checks each as it checks any a client sends.
+
+    An `http(s)` URL is kept with `force_download` reset, inline binary is kept, and an uploaded file, a non-HTTP URL or
+    a provider file URL is dropped, at any depth of a tool's output and in a user prompt. Saved again and loaded, what
+    it kept is what comes back.
+    """
+    content = [
+        _FILE_SHAPES['uploaded-file'],
+        {**_FILE_SHAPES['image-url'], 'force_download': 'allow-local'},
+        {'kind': 'document-url', 'url': 's3://bucket/report.pdf', 'media_type': 'application/pdf'},
+        {'row': {'kind': 'document-url', 'url': _PROVIDER_FILE_URL, 'media_type': 'application/pdf'}},
+        {'row': _FILE_SHAPES['binary']},
+        'kept',
+    ]
+    positions = [['content', 0], ['content', 1], ['content', 2], ['content', 3, 'row'], ['content', 4, 'row']]
+    # An earlier version recorded the digests of the URL and uploaded-file items it dumped.
+    files = [content[0], content[1], content[2], content[3]['row']]
+    record = {'file_positions': positions} if listed else {'content_file_digests': [_file_digest(f) for f in files]}
+    prompt = {
+        'part_kind': 'user-prompt',
+        'content': ['see', _FILE_SHAPES['uploaded-file'], {**_FILE_SHAPES['image-url'], 'force_download': True}],
+    }
+    stored = [{'kind': 'request', 'parts': [_stored_part(content, **record)[0]['parts'][0], prompt]}]
+
+    with warnings.catch_warnings():
+        # An earlier dump warns that it rebuilt files, and `sanitize_messages` about what it drops.
+        warnings.simplefilter('ignore')
+        sanitized = sanitize_messages(ModelMessagesTypeAdapter.validate_python(stored))
+
+    image = ImageUrl('https://example.com/a.png', media_type='image/png')
+    binary = BinaryContent(b'hello', media_type='text/plain', identifier='note')
+    assert message_part(sanitized, ToolReturnPart).content == [image, {}, {'row': binary}, 'kept']
+    assert message_part(sanitized, UserPromptPart, part_index=1).content == ['see', image]
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(sanitized)) == sanitized
+
+
+def test_a_ui_adapter_loads_an_earlier_dump_without_its_record():
+    """A client-side tool output shaped like a saved tool result gets no trust from the record it carries.
+
+    The adapter rehydrates the file shapes in a client tool's output, which `sanitize_messages` then checks like any
+    file the client sends: an uploaded file the record names doesn't come back.
+    """
+    uploaded = _FILE_SHAPES['uploaded-file']
+    output = {
+        'part_kind': 'tool-return',
+        'content': [uploaded, _FILE_SHAPES['image-url']],
+        'content_file_digests': [_file_digest(uploaded)],
+    }
+    messages = [
+        UIMessage(
+            id='m',
+            role='assistant',
+            parts=[
+                ToolOutputAvailablePart(
+                    type='tool-get', tool_call_id='c', state='output-available', input={}, output=output
+                )
+            ],
+        )
+    ]
+
+    # `sanitize_messages` warns about what it drops, the uploaded file included.
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        loaded = sanitize_messages(VercelAIAdapter.load_messages(messages))
+
+    [tool_return] = [part for message in loaded for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert tool_return.content == {
+        'part_kind': 'tool-return',
+        'content': [ImageUrl('https://example.com/a.png', media_type='image/png')],
+        'content_file_digests': [_file_digest(uploaded)],
+    }
 
 
 # Deferred tool results in JSON form
@@ -229,7 +453,7 @@ def test_typed_files_round_trip_beside_data():
 _TOOL_RETURN_SHAPED_DATA: dict[str, JsonValue] = {
     'kind': 'tool-return',
     'return_value': [_FILE_SHAPES['document-url'], _FILE_SHAPES['uploaded-file']],
-    'content_file_digests': ['0' * 64],
+    'content_file_digests': [_file_digest(_FILE_SHAPES['uploaded-file'])],
 }
 
 
@@ -239,10 +463,11 @@ _TOOL_RETURN_SHAPED_DATA: dict[str, JsonValue] = {
         pytest.param(_FILE_SHAPES['document-url'], id='file-shaped'),
         pytest.param([_FILE_SHAPES['image-url'], {'row': _FILE_SHAPES['uploaded-file']}], id='file-shaped-items'),
         pytest.param(_TOOL_RETURN_SHAPED_DATA, id='tool-return-shaped-with-record'),
+        pytest.param({**_TOOL_RETURN_SHAPED_DATA, 'content_file_digests': None}, id='tool-return-shaped-no-record'),
     ],
 )
-def test_deferred_results_in_json_form_hold_no_files(value: JsonValue):
-    """A `calls` value in JSON form reads back with no files: a `ToolReturn` takes them only from its typed `files`."""
+def test_deferred_results_in_json_form_hold_no_files_they_dont_list(value: JsonValue):
+    """A `calls` value in JSON form reads back with no files unless a `ToolReturn` in it lists them."""
     results = _RESULTS_ADAPTER.validate_python({'calls': {'c': value}})
     answered = results.calls['c']
 
@@ -253,17 +478,31 @@ def test_deferred_results_in_json_form_hold_no_files(value: JsonValue):
         assert answered == value
 
 
-def test_deferred_results_round_trip_their_values_as_data():
-    """Results built in Python round-trip through the adapter: plain values as equal data, typed files as files.
+def test_deferred_results_in_json_form_cap_the_files_they_list():
+    """The files a `ToolReturn` in JSON form lists load capped to what a client may send."""
+    value = {
+        'kind': 'tool-return',
+        'return_value': [{**_FILE_SHAPES['image-url'], 'force_download': True}, _FILE_SHAPES['uploaded-file']],
+        'content': ['see', _FILE_SHAPES['binary']],
+        'file_positions': [['return_value', 0], ['return_value', 1], ['content', 1]],
+    }
 
-    A typed file of a `ToolReturn` in JSON form gets the file rules `sanitize_messages` applies by default.
-    """
+    answered = _RESULTS_ADAPTER.validate_python({'calls': {'c': value}}).calls['c']
+
+    assert answered == ToolReturn(
+        [ImageUrl('https://example.com/a.png', media_type='image/png')],
+        content=['see', BinaryContent(b'hello', media_type='text/plain', identifier='note')],
+    )
+
+
+def test_deferred_results_round_trip_their_values():
+    """Results built in Python round-trip through the adapter: plain values as equal data, files capped."""
     plain: JsonValue = [_FILE_SHAPES['document-url'], {'row': _FILE_SHAPES['binary']}]
     image = ImageUrl('https://example.com/a.png', force_download=True)
     results = DeferredToolResults(
         calls={
             'plain': plain,
-            'returned': ToolReturn([image, _FILE_SHAPES['image-url']], content=['see', image]),
+            'returned': ToolReturn([image, {'n': _FILE_SHAPES['image-url']}], content=['see', image]),
             'bucket': ToolReturn(DocumentUrl('s3://bucket/report.pdf')),
         }
     )
@@ -271,34 +510,9 @@ def test_deferred_results_round_trip_their_values_as_data():
     loaded = _RESULTS_ADAPTER.validate_json(_RESULTS_ADAPTER.dump_json(results))
 
     assert loaded.calls['plain'] == plain
-    returned = loaded.calls['returned']
-    assert isinstance(returned, ToolReturn)
-    sanitized = ImageUrl('https://example.com/a.png', identifier=image.identifier)
-    assert returned.return_value == [sanitized, _FILE_SHAPES['image-url']]
-    assert returned.content == ['see', sanitized]
-    bucket = loaded.calls['bucket']
-    assert isinstance(bucket, ToolReturn)
-    assert bucket.return_value is None
-
-
-def test_deferred_results_written_before_files_hold_no_files():
-    """A `ToolReturn` stored before typed `files` existed loads its values as data, whatever its record says."""
-    stored = {
-        'calls': {
-            'c': {
-                'kind': 'tool-return',
-                'return_value': [_FILE_SHAPES['image-url']],
-                'content': [_FILE_SHAPES['image-url']],
-                'content_file_digests': [],
-            }
-        }
-    }
-
-    answered = _RESULTS_ADAPTER.validate_python(stored).calls['c']
-
-    assert isinstance(answered, ToolReturn)
-    assert answered.return_value == [_FILE_SHAPES['image-url']]
-    assert answered.content == [_FILE_SHAPES['image-url']]
+    capped = ImageUrl('https://example.com/a.png', identifier=image.identifier)
+    assert loaded.calls['returned'] == ToolReturn([capped, {'n': _FILE_SHAPES['image-url']}], content=['see', capped])
+    assert loaded.calls['bucket'] == ToolReturn(None)
 
 
 def _deferring_agent(answer: JsonValue, seen: list[ModelMessage]) -> Agent[None, str]:
@@ -326,6 +540,11 @@ def _deferring_agent(answer: JsonValue, seen: list[ModelMessage]) -> Agent[None,
         pytest.param(_FILE_SHAPES['document-url'], _FILE_SHAPES['document-url'], id='file-shaped'),
         pytest.param(
             _TOOL_RETURN_SHAPED_DATA, _TOOL_RETURN_SHAPED_DATA['return_value'], id='tool-return-shaped-with-record'
+        ),
+        pytest.param(
+            {k: v for k, v in _TOOL_RETURN_SHAPED_DATA.items() if k != 'content_file_digests'},
+            _TOOL_RETURN_SHAPED_DATA['return_value'],
+            id='tool-return-shaped-no-record',
         ),
     ],
 )
