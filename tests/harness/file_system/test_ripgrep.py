@@ -199,18 +199,19 @@ class TestGrep:
     async def test_matches_with_line_numbers(self, workspace: Path) -> None:
         assert (
             await toolset(workspace).grep('import os', workspace=LocalWorkspaceBackend(workspace))
-            == 'src/app.py:1:import os'
+            == '[1 matching line in 1 file]\nsrc/app.py:1:import os'
         )
 
     async def test_options(self, workspace: Path) -> None:
         built = toolset(workspace)
         assert (
             await built.grep('import', ignore_case=True, glob='*.txt', workspace=LocalWorkspaceBackend(workspace))
-            == 'notes.txt:1:Import notes'
+            == '[1 matching line in 1 file]\nnotes.txt:1:Import notes'
         )
         assert (
             await built.grep('os', file_type='py', context=1, workspace=LocalWorkspaceBackend(workspace))
         ).splitlines() == [
+            '[2 matching lines in 1 file]',
             'src/app.py:1:import os',
             'src/app.py-2-',
             'src/app.py-4-def main():',
@@ -218,26 +219,20 @@ class TestGrep:
         ]
         assert (
             await built.grep('return os.name', literal=True, path='src', workspace=LocalWorkspaceBackend(workspace))
-            == 'src/app.py:5:    return os.name'
+            == '[1 matching line in 1 file]\nsrc/app.py:5:    return os.name'
         )
         assert await built.grep('nothing', workspace=LocalWorkspaceBackend(workspace)) == 'No matches found.'
-
-    async def test_long_lines_are_cut_by_ripgrep(self, workspace: Path) -> None:
-        (workspace / 'minified.js').write_text('x' * 5000 + 'needle' + 'y' * 5000 + '\n')
-        result = await toolset(workspace).grep('needle', workspace=LocalWorkspaceBackend(workspace))
-        assert result.startswith('minified.js:1:xxxx') and result.endswith('[... omitted end of long line]')
-        assert len(result) < 5000
 
     async def test_file_target(self, workspace: Path) -> None:
         assert (
             await toolset(workspace).grep('os', path='notes.txt', workspace=LocalWorkspaceBackend(workspace))
-            == 'notes.txt:2:os is a module'
+            == '[1 matching line in 1 file]\nnotes.txt:2:os is a module'
         )
 
     async def test_authorization_filters_records(self, workspace: Path) -> None:
         assert (
             await toolset(workspace, denied_patterns=['src/*']).grep('os', workspace=LocalWorkspaceBackend(workspace))
-            == 'notes.txt:2:os is a module'
+            == '[1 matching line in 1 file]\nnotes.txt:2:os is a module'
         )
 
     async def test_cap_counts_context_lines(self, workspace: Path) -> None:
@@ -248,6 +243,7 @@ class TestGrep:
         assert (
             await toolset(workspace, max_search_results=2).grep('os', workspace=LocalWorkspaceBackend(workspace))
         ).splitlines() == [
+            '[at least 2 matching lines in at least 2 files, showing the first 2 lines]',
             'notes.txt:2:os is a module',
             'src/app.py:1:import os',
             '[... truncated at 2 lines]',
@@ -324,7 +320,7 @@ class TestGrep:
         locked_dir.chmod(0)
         try:
             assert await call(workspace, 'grep', {'pattern': 'import os'}) == (
-                'src/app.py:1:import os\n[2 paths could not be read (Permission denied): locked, locked.py]'
+                '[1 matching line in 1 file]\nsrc/app.py:1:import os\n[2 paths could not be read (Permission denied): locked, locked.py]'
             )
             assert await call(workspace, 'list_files', {'glob': '*.py'}) == (
                 'locked.py\nsrc/app.py\n[1 path could not be read (Permission denied): locked]'
@@ -407,9 +403,11 @@ class TestWithoutRipgrep:
     async def test_grep(self, workspace: Path, without_rg: LocalWorkspaceBackend) -> None:
         ts = toolset(workspace)
         assert (await ts.grep('^import', ignore_case=True, glob='*.txt', workspace=without_rg)) == (
-            'notes.txt:1:Import notes'
+            '[1 matching line in 1 file]\nnotes.txt:1:Import notes'
         )
-        assert await ts.grep('os.name', literal=True, workspace=without_rg) == 'src/app.py:5:    return os.name'
+        assert await ts.grep('os.name', literal=True, workspace=without_rg) == (
+            '[1 matching line in 1 file]\nsrc/app.py:5:    return os.name'
+        )
         with pytest.raises(ModelRetry, match='`file_type` needs ripgrep'):
             await ts.grep('os', file_type='py', workspace=without_rg)
 

@@ -7736,7 +7736,7 @@ dependencies = [
 
 [package.optional-dependencies]
 all = [
-    { name = "pydantic-ai-harness", extra = ["boxd", "daytona", "e2b", "kubernetes", "modal", "opensandbox", "playwright", "render", "sprites"] },
+    { name = "pydantic-ai-harness", extra = ["boxd", "daytona", "e2b", "ipython", "kubernetes", "modal", "opensandbox", "playwright", "render", "sprites"] },
     { name = "pydantic-ai-slim", extra = ["anthropic", "bedrock", "bedrock-mantle", "cerebras", "cohere", "crusoe", "google", "groq", "huggingface", "mistral", "openai", "openrouter", "snowflake", "typesafe", "xai", "zai"] },
 ]
 anthropic = [
@@ -7774,6 +7774,9 @@ groq = [
 ]
 huggingface = [
     { name = "pydantic-ai-slim", extra = ["huggingface"] },
+]
+ipython = [
+    { name = "pydantic-ai-harness", extra = ["ipython"] },
 ]
 kubernetes = [
     { name = "pydantic-ai-harness", extra = ["kubernetes"] },
@@ -7833,11 +7836,12 @@ requires-dist = [
     { name = "pillow", specifier = ">=12.3.0" },
     { name = "prompt-toolkit", specifier = ">=3.0.52" },
     { name = "pydantic-ai-harness", extras = ["boxd"], marker = "extra == 'boxd'", editable = "src/pydantic_ai_harness" },
-    { name = "pydantic-ai-harness", extras = ["boxd", "daytona", "e2b", "kubernetes", "modal", "opensandbox", "playwright", "render", "sprites"], marker = "extra == 'all'", editable = "src/pydantic_ai_harness" },
+    { name = "pydantic-ai-harness", extras = ["boxd", "daytona", "e2b", "ipython", "kubernetes", "modal", "opensandbox", "playwright", "render", "sprites"], marker = "extra == 'all'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["boxlite", "smol"], marker = "extra == 'local'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["coder", "skills"], editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["daytona"], marker = "extra == 'daytona'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["e2b"], marker = "extra == 'e2b'", editable = "src/pydantic_ai_harness" },
+    { name = "pydantic-ai-harness", extras = ["ipython"], marker = "extra == 'ipython'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["kubernetes"], marker = "extra == 'kubernetes'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["modal"], marker = "extra == 'modal'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["opensandbox"], marker = "extra == 'opensandbox'", editable = "src/pydantic_ai_harness" },
@@ -7871,7 +7875,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.38.0" },
     { name = "websockets", specifier = ">=15.0" },
 ]
-provides-extras = ["all", "anthropic", "bedrock", "bedrock-mantle", "boxd", "cerebras", "cohere", "crusoe", "daytona", "e2b", "google", "groq", "huggingface", "kubernetes", "local", "mistral", "modal", "openai", "openrouter", "opensandbox", "playwright", "render", "snowflake", "sprites", "typesafe", "xai", "zai"]
+provides-extras = ["all", "anthropic", "bedrock", "bedrock-mantle", "boxd", "cerebras", "cohere", "crusoe", "daytona", "e2b", "google", "groq", "huggingface", "ipython", "kubernetes", "local", "mistral", "modal", "openai", "openrouter", "opensandbox", "playwright", "render", "snowflake", "sprites", "typesafe", "xai", "zai"]
 
 [[package]]
 name = "pydantic-ai-slim"
@@ -8167,6 +8171,9 @@ groq = [
 huggingface = [
     { name = "pydantic-ai-pax", extra = ["huggingface"] },
 ]
+ipython = [
+    { name = "pydantic-ai-pax", extra = ["ipython"] },
+]
 kubernetes = [
     { name = "pydantic-ai-pax", extra = ["kubernetes"] },
 ]
@@ -8226,6 +8233,7 @@ requires-dist = [
     { name = "pydantic-ai-pax", extras = ["google"], marker = "extra == 'google'", editable = "src/pydantic_ai_pax" },
     { name = "pydantic-ai-pax", extras = ["groq"], marker = "extra == 'groq'", editable = "src/pydantic_ai_pax" },
     { name = "pydantic-ai-pax", extras = ["huggingface"], marker = "extra == 'huggingface'", editable = "src/pydantic_ai_pax" },
+    { name = "pydantic-ai-pax", extras = ["ipython"], marker = "extra == 'ipython'", editable = "src/pydantic_ai_pax" },
     { name = "pydantic-ai-pax", extras = ["kubernetes"], marker = "extra == 'kubernetes'", editable = "src/pydantic_ai_pax" },
     { name = "pydantic-ai-pax", extras = ["local"], marker = "extra == 'local'", editable = "src/pydantic_ai_pax" },
     { name = "pydantic-ai-pax", extras = ["mistral"], marker = "extra == 'mistral'", editable = "src/pydantic_ai_pax" },
@@ -8241,7 +8249,7 @@ requires-dist = [
     { name = "pydantic-ai-pax", extras = ["xai"], marker = "extra == 'xai'", editable = "src/pydantic_ai_pax" },
     { name = "pydantic-ai-pax", extras = ["zai"], marker = "extra == 'zai'", editable = "src/pydantic_ai_pax" },
 ]
-provides-extras = ["all", "anthropic", "bedrock", "bedrock-mantle", "boxd", "cerebras", "cohere", "crusoe", "daytona", "e2b", "google", "groq", "huggingface", "kubernetes", "local", "mistral", "modal", "openai", "openrouter", "opensandbox", "playwright", "render", "snowflake", "sprites", "typesafe", "xai", "zai"]
+provides-extras = ["all", "anthropic", "bedrock", "bedrock-mantle", "boxd", "cerebras", "cohere", "crusoe", "daytona", "e2b", "google", "groq", "huggingface", "ipython", "kubernetes", "local", "mistral", "modal", "openai", "openrouter", "opensandbox", "playwright", "render", "snowflake", "sprites", "typesafe", "xai", "zai"]
 
 [[package]]
 name = "pydantic-core"
