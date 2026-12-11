@@ -51,7 +51,7 @@ def _resume_warning(notice: str) -> str | None:
     Match a line's ending, never its middle: the session title sits there, and any text can appear in it.
     """
     for line in notice.splitlines():
-        if line.endswith(('No tools were replayed.', 'may still change files.')):
+        if line.endswith(('No tools were replayed.', 'may still change files.', 'will be denied.')):
             return line
     return None
 
@@ -129,6 +129,7 @@ async def run_headless(
                             session_id=session_id,
                             fork=fork_session,
                             defer_notify=True,
+                            unattended=True,
                         )
                         if warning := _resume_warning(notice):
                             print(warning, file=sys.stderr)

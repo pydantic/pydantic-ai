@@ -253,6 +253,7 @@ class Sessions(Generic[DepsT, OutputT]):
         session_id: str | None = None,
         fork: bool = False,
         defer_notify: bool = False,
+        unattended: bool = False,
     ) -> str:
         """Apply the launch options and return the notice to show.
 
@@ -262,7 +263,8 @@ class Sessions(Generic[DepsT, OutputT]):
         Claude Code would refuse, before changing anything.
         A named `resume` is not shown yet: the caller records and shows it once plugins have loaded.
         `defer_notify=True` holds back `ConversationDeleted(reason='reused')` for an explicit `session_id`
-        until `finish_start()` runs after startup plugins load.
+        until `finish_start()` runs after startup plugins load. `unattended=True` (headless) words a restored
+        pending pause as denied.
         """
         session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork)
         if resume:
@@ -270,7 +272,7 @@ class Sessions(Generic[DepsT, OutputT]):
                 # The launch already started in its directory, if it could: a startup restore never moves.
                 resume = await self.import_session(resume_from, resume, follow=False)
             # A fork continues in the copy, so an archived original stays archived.
-            notice = await self.session.resume(resume, record=False, unarchive=not fork)
+            notice = await self.session.resume(resume, record=False, unarchive=not fork, unattended=unattended)
         elif resume is not None:
             notice = await self.command([resume_from] if resume_from else [], unarchive=not fork)
         else:

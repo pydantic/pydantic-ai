@@ -488,10 +488,14 @@ async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
         shell.send_input('/exit')
     await shell.close('exit')
 
+    # The cancel itself must have settled the row (`Session` calls `settle` on cancel); asserting it here,
+    # before any test-side settle, pins that path: without it restart would re-ask the pause.
+    live_store = shell.session.pending_deferred_store
+    assert live_store is not None
+    settled_row = await live_store.get(conversation_id)
+    assert settled_row is not None and settled_row.cancelled
+
     # A settled (cancelled) pause is not previewed as pending; the row stays `state='cancelled'` until cleared.
-    # The saved summary can still read `running` when the turn save lost to a locked db, so settle the row on
-    # the snapshot and preview with outcome `running` — there the `cancelled` guard, not the outcome, is what
-    # suppresses the pending counts.
     probe, _ = _shell(workspace, db_dir, _removing_agent(ran))
     previews: list[str] = []
 
@@ -504,13 +508,13 @@ async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
     assert len(previews) == 1
     assert 'Pending approvals:' not in previews[0]
     # Same preview with the saved summary still `running` (a crash left it running) but the row settled:
-    # there the `cancelled` guard, not the outcome check, is what suppresses the pending counts.
-    # `settle` never touches the saved outcome, so write `running` into the snapshot metadata explicitly;
-    # without it both previews read the same summary and the guard is never what suppresses the counts.
-    running_store = probe.session.pending_deferred_store
-    assert running_store is not None
-    assert await running_store.settle(conversation_id) is True
-    with closing(sqlite3.connect(db_dir / 'sessions.db')) as conn:
+    # there the `cancelled` guard, not the outcome check, is what suppresses the pending counts. Preview it
+    # from a snapshot copy so the live db keeps the cancel-settled row the rest of this test resumes.
+    running_dir = tmp_path / 'running_preview'
+    running_dir.mkdir()
+    _snapshot_database(db_dir / 'sessions.db', running_dir / 'sessions.db')
+    running_probe, _ = _shell(workspace, running_dir, _removing_agent(ran))
+    with closing(sqlite3.connect(running_dir / 'sessions.db')) as conn:
         row = conn.execute('SELECT metadata FROM conversations WHERE id = ?', (conversation_id,)).fetchone()
         assert row is not None
         meta = json.loads(row[0])
@@ -518,10 +522,11 @@ async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
         conn.execute('UPDATE conversations SET metadata = ? WHERE id = ?', (json.dumps(meta), conversation_id))
         conn.commit()
     previews.clear()
-    assert await probe.sessions.command([]) == ''
+    assert await running_probe.sessions.command([]) == ''
     assert len(previews) == 1
     assert 'Pending approvals:' not in previews[0]
     assert 'State: running.' in previews[0]
+    await running_probe.close('exit')
     await probe.close('exit')
 
     cancelled_resume, _ = _shell(workspace, db_dir, _removing_agent(ran), plugins=())
@@ -794,7 +799,11 @@ async def test_fork_delete_clear_commit_and_headless_handle_pending_safely(
     )
     assert code == 0
     assert ran == []
-    assert f'Tool said: {UNANSWERED}' in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert f'Tool said: {UNANSWERED}' in captured.out
+    # Headless cannot re-ask: the resume warning on stderr must say the pending approval was denied.
+    assert 'Pending approval will be denied.' in captured.err
+    assert 'will be re-asked' not in captured.err
 
     # Deleting a saved session removes its pending_deferred row too.
     conversation_id_2 = await _crash_while_waiting_approval(
@@ -904,6 +913,22 @@ async def test_pending_deferred_store_and_notice_edges(
     assert (
         pending_notice(DeferredToolRequests(approvals=[call_a], calls=[call_q]))
         == ' Pending approvals and questions will be re-asked.'
+    )
+    assert (
+        pending_notice(DeferredToolRequests(approvals=[call_a]), unattended=True) == ' Pending approval will be denied.'
+    )
+    assert (
+        pending_notice(DeferredToolRequests(approvals=[call_a, call_a2]), unattended=True)
+        == ' Pending approvals will be denied.'
+    )
+    assert pending_notice(DeferredToolRequests(calls=[call_q]), unattended=True) == ' Pending question will be denied.'
+    assert (
+        pending_notice(DeferredToolRequests(calls=[call_q, call_q2]), unattended=True)
+        == ' Pending questions will be denied.'
+    )
+    assert (
+        pending_notice(DeferredToolRequests(approvals=[call_a], calls=[call_q]), unattended=True)
+        == ' Pending approvals and questions will be denied.'
     )
 
     unanswered = unanswered_deferred_results(DeferredToolRequests(approvals=[call_a], calls=[call_q]))
@@ -1314,7 +1339,7 @@ async def test_partial_settle_deletes_checkpoint_before_approved_call_runs(tmp_p
         ran.append(command)
         if command == 'rm -rf first':
             executed.set()
-            await release.wait()
+        await release.wait()
         return f'ran {command}'
 
     tool = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})

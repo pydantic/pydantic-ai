@@ -56,16 +56,21 @@ class PendingDeferred:
     """Whether the user already cancelled this pause, so restart must not re-ask it (see `settle`)."""
 
 
-def pending_notice(requests: DeferredToolRequests) -> str:
-    """Short resume notice naming what was left pending when the session stopped."""
+def pending_notice(requests: DeferredToolRequests, *, unattended: bool = False) -> str:
+    """Short resume notice naming what was left pending when the session stopped.
+
+    `unattended` (no one to ask, as in headless `-p --resume`) gets the fail-closed wording instead:
+    the pending calls will be denied or failed, never re-asked.
+    """
     approvals, calls = len(requests.approvals), len(requests.calls)
+    verb = 'denied' if unattended else 're-asked'
     if approvals and calls:
-        return ' Pending approvals and questions will be re-asked.'
+        return f' Pending approvals and questions will be {verb}.'
     if approvals:
         noun = 'approval' if approvals == 1 else 'approvals'
-        return f' Pending {noun} will be re-asked.'
+        return f' Pending {noun} will be {verb}.'
     noun = 'question' if calls == 1 else 'questions'
-    return f' Pending {noun} will be re-asked.'
+    return f' Pending {noun} will be {verb}.'
 
 
 def unanswered_deferred_results(requests: DeferredToolRequests) -> DeferredToolResults:

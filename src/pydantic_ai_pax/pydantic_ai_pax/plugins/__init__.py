@@ -970,7 +970,7 @@ class TurnStart:
 
     text: str
     automated: bool = False
-    """Whether an internal wake-up started this turn (such as a task report) rather than a user prompt."""
+    """Whether no user prompt started this turn: an internal wake-up (such as a task report), or the re-ask of a pending approval or question a resumed session left waiting."""
     cancelled: bool = False
     cancel_reason: str | None = None
 
