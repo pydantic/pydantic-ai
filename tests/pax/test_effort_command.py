@@ -16,6 +16,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.custom_params import custom_effort_override
 from pydantic_ai_pax.models.model_options import effort_control
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
@@ -324,3 +325,9 @@ def test_effort_control_matches_supported_models() -> None:
     )
     assert effort_control(model='google-gla:gemini-3-pro-preview') is None
     assert effort_control(model='test') is None
+
+
+def test_a_custom_effort_object_replaces_native_effort_whole() -> None:
+    assert custom_effort_override(
+        {'output_config.effort.level': 'low'}, settings_as='anthropic:claude-sonnet-4-5', key='anthropic_effort'
+    ) == ('output_config.effort', {'level': 'low'})

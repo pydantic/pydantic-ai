@@ -763,7 +763,7 @@ class MyService(Plugin):
 `/model add` then lists my-service:fast and my-service:smart, and any
 my-service:NAME works with /model add or /set model. resolve gets NAME
 without the prefix and runs in a worker thread before each run with that
-model, so it may read the keyring; raise UserError with setup instructions if it cannot build. The prefix starts lowercase, then lowercase letters, digits and hyphens. A prefix Pydantic AI or Pax already runs, aliases like openai-chat included, are rejected.
+model, so it may read the keyring; raise UserError with setup instructions if it cannot build. The prefix starts lowercase, then lowercase letters, digits and hyphens. A prefix Pax already runs (e.g. openai-chat) raises ValueError.
 
 `/effort` shows the active effort and values; `/effort high` saves one, `/effort reset` removes it. Drop effort-overriding custom parameters via `/model settings` first; both run mid-turn.
 `$PROVIDER:MODEL[+EFFORT]` or bare `+EFFORT` (at a prompt edge unless a `$MODEL` word is present) applies to that turn only; session model/settings unchanged; code spans ignored; a prompt of only such words, no image, is refused; a known-provider word lacking usable credentials fails the turn.

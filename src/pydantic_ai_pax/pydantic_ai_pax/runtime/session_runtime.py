@@ -2406,7 +2406,7 @@ async def _prompt_with_steering(
     session: Session[DepsT, OutputT],
     text: str | None,
     images: Sequence[BinaryContent],
-    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None,
+    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     echo: Callable[[str], Awaitable[None]],
     *,
     model: str | None = None,
@@ -2424,8 +2424,6 @@ async def _prompt_with_steering(
         model_defaults=model_defaults,
         resolved_models=resolved_models,
     )
-    if steering is None:
-        return await prompt_call()
     send, receive = steering
 
     async def consume() -> None:
@@ -2511,9 +2509,9 @@ async def _run_prompt(
     renderers: Sequence[Renderer],
     screen: Screen,
     spinner: Callable[[], Spinner],
+    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     images: Sequence[BinaryContent] = (),
     tasks: Tasks | None = None,
-    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None = None,
     turn_text: str | None = None,
     model: str | None = None,
     model_settings: AgentModelSettings[DepsT] | None = None,

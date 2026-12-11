@@ -221,6 +221,7 @@ async def test_parse_prompt_overrides(
 
 
 async def test_parse_edge_cases_cleanup_and_core_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # No VCR test applies: parsing only strips override words and makes no request; the cleanup and cancellation branches are internal and no recording reaches them.
     # Core provider probed through `infer_model` when API key is present.
     monkeypatch.setenv('OPENAI_API_KEY', 'test-key')
     shell = create_shell(
