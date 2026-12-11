@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import warnings
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -14,13 +16,20 @@ import anyio
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import Agent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    WrapRunHandler,
+    WrapToolExecuteHandler,
+    durable_operation,
+)
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.toolsets import AgentToolset
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
@@ -50,11 +59,13 @@ from pydantic_ai_harness.sub_agents._toolset import (
     CREATE_AGENT_TOOL_NAME,
     DEFAULT_MAX_DEPTH,
     SELF_AGENT_NAME,
+    BudgetRefusals,
     RecordedDelegation,
     SubAgent,
     SubAgentToolset,
     WorkspaceResolver,
     at_max_depth,
+    charge_delegation,
 )
 
 if TYPE_CHECKING:
@@ -390,11 +401,11 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     durable unit of its own, so recovery rebuilds the created agents and reuses the delegations' results. Other durable
     engines, and a bound `DelegationTasks` owner under any of them, raise a `UserError`."""
 
-    _call_counts: dict[str, dict[str, int]] = field(
-        default_factory=dict[str, 'dict[str, int]'], init=False, repr=False, compare=False
-    )
-    """Run-scoped delegation counts (run_id -> name -> count), shared with the
-    toolset and cleared per run in `wrap_run`. Backs `SubAgent.max_calls`."""
+    _calls: Counter[str] = field(default_factory=Counter[str], init=False, repr=False, compare=False)
+    """This run's delegations by sub-agent name, on the instance `for_run` returns. Backs `SubAgent.max_calls`.
+
+    Charged in `before_tool_execute` and refunded in `wrap_tool_execute`, which run in workflow code under durable
+    execution, so a durable engine rebuilds the counts when it replays the run, and none are left on a worker."""
 
     _created: dict[str, dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]] = field(
         default_factory=dict[str, 'dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]'],
@@ -528,17 +539,18 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         return toolsets
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> SubAgents[AgentDepsT]:
-        """A per-run copy when agent folders are read; otherwise `self`.
+        """A per-run copy that counts this run's delegations against `max_calls`.
 
-        A run at `max_depth` gets a copy without the delegate tool and listing instead. The per-run
-        copy starts from the explicit roster; `before_run` adds the folders' definitions. Its
-        instructions and toolset are read after that, so they list the delegates this run has.
+        A run at `max_depth` gets a copy without the delegate tool and listing instead. When agent folders
+        are read, the copy starts from the explicit roster and `before_run` adds the folders' definitions. Its
+        instructions and toolset are read after that, so they list the delegates this run has. Otherwise the
+        copy keeps the toolset built when the agent was, which durable execution registered.
         """
         if at_max_depth(self.max_depth):
             return replace_no_init(self, _delegation_off=True)
         if self.agent_folders is None:
-            return self
-        run = replace_no_init(self)
+            return replace_no_init(self, _calls=Counter[str]())
+        run = replace_no_init(self, _calls=Counter[str]())
         run._per_run = True
         run._run_toolset = run._make_toolset()
         return run
@@ -595,7 +607,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                     return
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Run the parent agent, then drop this run's delegation counts so they don't accumulate.
+        """Run the parent agent, then drop the agents this run created so they don't accumulate.
 
         With `task_control` set, the run gets a `DelegationTasks` owner unless the application bound one, and
         the task events of its children are published into its event stream.
@@ -621,8 +633,49 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             # Any other run, including one that a tool starts, gets an owner of its own.
             return await self._run_owned(ctx, handler)
         finally:
-            self._call_counts.pop(ctx.run_id or '', None)
             self._created.pop(ctx.run_id or '', None)
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        """Run a delegation that `before_tool_execute` charges against its sub-agent's `max_calls`.
+
+        A delegation that never started gives its slot back.
+        """
+        toolset = None if self._delegation_off else self._run_toolset if self._per_run else self._toolset
+        if toolset is None:
+            return await handler(args)
+        return await toolset._run_charged(ctx, call, tool_def, args, self._calls, partial(handler, args))  # pyright: ignore[reportPrivateUsage]
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
+        """Answer a delegation `before_tool_execute` refused over `max_calls` with the budget-exhausted message.
+
+        The wrapper sits outside the delegate tool's durable unit, so the refusal doesn't run it, but it's still the
+        result of the tool call, which the run's usage counts and every capability's hooks see.
+        """
+        return None if self._delegation_off else BudgetRefusals(toolset)
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Charge a delegation against its sub-agent's `max_calls`, refusing one over budget.
+
+        Here rather than in `wrap_tool_execute`, so a capability ordered before this one that stops the call in its
+        own `before_tool_execute` doesn't use a slot.
+        """
+        charge_delegation(ctx, call, self._calls)
+        return args
 
     def _require_durable_support(self, ctx: RunContext[AgentDepsT], owner: DelegationTasks | None) -> None:
         if self.forward_deferred_calls:
@@ -824,7 +877,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             tool_name=self.tool_name,
             tool_retries=self.tool_retries,
             contain_errors=self.contain_errors,
-            call_counts=self._call_counts,
             models=self._menu,
             include_self=self.include_self,
             max_depth=self.max_depth,
@@ -838,6 +890,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             _record_delegation=self._delegate
             if self.include_self or self.dynamic_agents is not None or self.task_control is not None
             else None,
+            _charged_by_capability=True,
         )
 
     @durable_operation('delegate')

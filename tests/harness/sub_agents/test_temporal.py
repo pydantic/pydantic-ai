@@ -16,9 +16,9 @@ try:
     from temporalio.common import RetryPolicy
     from temporalio.exceptions import ChildWorkflowError
     from temporalio.testing import WorkflowEnvironment
-    from temporalio.worker import Replayer, Worker
+    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
     from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
-    from temporalio.workflow import ActivityConfig
+    from temporalio.workflow import ActivityConfig, NondeterminismError
 
     from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, TemporalDurability
 except ImportError:  # pragma: lax no cover
@@ -28,7 +28,12 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, TaskControl
+from pydantic_ai_harness.sub_agents import (
+    DynamicAgents,
+    SubAgent,
+    SubAgents,
+    TaskControl,
+)
 from tests.harness.sub_agents._background import (
     WORKER_CALLS,
     EventKinds,
@@ -399,6 +404,169 @@ async def test_child_workflow_rejects_options_that_need_the_parent_run(client: C
     child_error = exc_info.value.cause
     assert isinstance(child_error, ChildWorkflowError)
     assert 'does not support' in str(child_error.cause)
+
+
+def _delegate_twice(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Make a delegation the tool refuses, then delegate to `worker` twice in one response, and answer with all three
+    results in call order."""
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if not returns:
+        refused = {'agent_name': 'worker', 'task': 'Work elsewhere', 'working_directory': 'elsewhere'}
+        return ModelResponse(parts=[ToolCallPart('delegate_task', refused, tool_call_id='refused')])
+    if len(returns) == 1:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    'delegate_task', {'agent_name': 'worker', 'task': f'Work on part {i}'}, tool_call_id=f'part-{i}'
+                )
+                for i in (1, 2)
+            ]
+        )
+    return ModelResponse(parts=[TextPart(' | '.join(part.model_response_str() for part in returns))])
+
+
+# The sandbox imports this module again for workflow code, so this instance is the one the worker's activities use.
+budgeted_sub_agents = SubAgents[None](agents=[SubAgent(worker, max_calls=1)])
+max_calls_agent = Agent(
+    FunctionModel(_delegate_twice),
+    name='max_calls_delegating_agent',
+    deps_type=type(None),
+    capabilities=[budgeted_sub_agents, TemporalDurability[None](activity_config=ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class MaxCallsWorkflow:
+    @workflow.run
+    async def run(self, run_id: str) -> str:
+        """The run's output, and how many tool calls its usage counts."""
+        result = await max_calls_agent.run('Delegate it', run_id=run_id)
+        return f'{result.output} ({result.usage.tool_calls} tool calls)'
+
+
+async def test_max_calls_counts_each_run_in_workflow_code(client: Client) -> None:
+    """`max_calls` is charged in workflow code, on the run's own copy of the capability.
+
+    The tool refuses the first delegation in its activity, before it starts, and the result it records gives the slot
+    back, on the original run and on every replay alike. The two delegations after it run in separate activities, and
+    only one is allowed. Two runs with the same `run_id`, as a
+    business key gives them, each get a fresh budget, and no counts are left on the worker. Each workflow task
+    replays the run from history, which rebuilds the count.
+    """
+    exhausted = (
+        "Delegate budget for 'worker' is exhausted for this run (1 call(s)). Synthesize from existing evidence and "
+        "choose the next action; do not delegate to 'worker' again."
+    )
+    outputs: list[str] = []
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[MaxCallsWorkflow],
+        plugins=[AgentPlugin(max_calls_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+        max_cached_workflows=0,
+    ):
+        for attempt in (1, 2):
+            outputs.append(
+                await client.execute_workflow(
+                    MaxCallsWorkflow.run,
+                    'ticket-42',
+                    id=f'test_subagents_temporal_max_calls_{attempt}',
+                    task_queue=TASK_QUEUE,
+                    execution_timeout=timedelta(seconds=60),
+                )
+            )
+    refused = '{"error":"`working_directory` requires `SubAgents(workspace_resolver=...)`."}'
+    # The usage counts the call refused over budget, as when the tool refused it in its activity.
+    assert outputs == [f'{refused} | from the worker | {exhausted} (3 tool calls)'] * 2
+    assert budgeted_sub_agents._calls == {}  # pyright: ignore[reportPrivateUsage]
+
+    history = await client.get_workflow_handle('test_subagents_temporal_max_calls_2').fetch_history()
+    replay = await Replayer(
+        workflows=[MaxCallsWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+_REFUSAL_PATCH = 'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow:'
+"""The prefix of the `workflow.patched()` ID that marks a delegation refused over `max_calls` in workflow code.
+
+Histories store it, so it can't change without breaking their replay.
+"""
+
+
+def _answer_refusal_patch(monkeypatch: pytest.MonkeyPatch, answer: bool) -> None:
+    """Answer `workflow.patched()` for the over-budget refusal's patch without recording it; others go through."""
+    patched = workflow.patched
+
+    def fake(patch_id: str) -> bool:
+        return answer if patch_id.startswith(_REFUSAL_PATCH) else patched(patch_id)
+
+    monkeypatch.setattr(workflow, 'patched', fake)
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_max_calls_refuses_in_workflow_code_behind_a_patch(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """Only a call the history marks is refused over `max_calls` in workflow code, without the delegate's activity.
+
+    A history recorded before ran that activity, whose tool refused the call, so replaying it under this code must
+    schedule it too. Answering the patch off stands in for the code before the upgrade, which never recorded it; the
+    activity then runs on this code, where the tool doesn't refuse. Without the gate, replaying that history fails.
+    Unsandboxed, so the fake reaches workflow code.
+    """
+    if not patched:
+        _answer_refusal_patch(monkeypatch, False)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[MaxCallsWorkflow],
+        plugins=[AgentPlugin(max_calls_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            MaxCallsWorkflow.run,
+            'ticket-42',
+            id=f'test_subagents_temporal_max_calls_patch_{patched}',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+        output = await handle.result()
+    monkeypatch.undo()
+
+    exhausted = (
+        "Delegate budget for 'worker' is exhausted for this run (1 call(s)). Synthesize from existing evidence and "
+        "choose the next action; do not delegate to 'worker' again."
+    )
+    refused = '{"error":"`working_directory` requires `SubAgents(workspace_resolver=...)`."}'
+    assert output == f'{refused} | from the worker | {exhausted if patched else "from the worker"} (3 tool calls)'
+
+    history = await handle.fetch_history()
+    delegations = [
+        event.activity_task_scheduled_event_attributes.activity_type.name
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+        and event.activity_task_scheduled_event_attributes.activity_type.name.endswith('__call_tool')
+    ]
+    # The refused call and the one within budget, plus the one over budget only on the old path.
+    assert len(delegations) == (2 if patched else 3)
+
+    def replayer() -> Replayer:
+        return Replayer(
+            workflows=[MaxCallsWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+        )
+
+    replay = await replayer().replay_workflow(history)
+    assert replay.replay_failure is None
+
+    if not patched:
+        # Answering the patch on without recording it stands in for refusing in workflow code with no gate.
+        _answer_refusal_patch(monkeypatch, True)
+        replay = await replayer().replay_workflow(history, raise_on_replay_failure=False)
+        assert isinstance(replay.replay_failure, NondeterminismError)
 
 
 background_events = EventKinds()

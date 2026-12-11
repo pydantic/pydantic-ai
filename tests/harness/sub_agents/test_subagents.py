@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,9 +17,21 @@ from pydantic_ai.capabilities import (
     BatchModelRequests,
     HandleDeferredToolCalls,
     LocalWorkspace,
+    PrefixTools,
+    PrepareTools,
+    ValidatedToolArgs,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import ModelAPIError, ModelRetry, UnexpectedModelBehavior, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    CallDeferred,
+    ModelAPIError,
+    ModelRetry,
+    SkipToolExecution,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+    UserError,
+)
 from pydantic_ai.messages import (
     AgentStreamEvent,
     ModelMessage,
@@ -32,8 +44,8 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import (
     LocalWorkspaceBackend,
@@ -45,7 +57,14 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness import DenyUnanswered, HarnessDeprecationWarning
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
-from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, SubAgentToolset
+from pydantic_ai_harness.sub_agents import (
+    DelegationTasks,
+    ModelOption,
+    SubAgent,
+    SubAgents,
+    SubAgentToolset,
+    TaskControl,
+)
 
 from ...batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
@@ -88,6 +107,70 @@ async def test_workspace_free_temporal_delegate() -> None:
         TemporalRunContext[object](deps=None, tool_name='delegate_task'), 'worker', 'hello', model='test'
     )
     assert result == 'worker'
+
+
+def test_toolset_without_call_counts_rejects_a_delegate_with_max_calls() -> None:
+    """A delegate with `max_calls` needs somewhere to count, or the limit would silently not apply."""
+    with pytest.raises(UserError, match='max_calls'):
+        SubAgentToolset[object](
+            agents={'worker': SubAgent(Agent[object, str](TestModel(), name='worker'), max_calls=1)},
+            forward_usage=False,
+            inherit_tools=False,
+            shared_capabilities=[],
+            event_stream_handler=None,
+            tool_name='delegate_task',
+            tool_retries=None,
+            contain_errors=False,
+        )
+
+
+def _standalone_toolset(*, max_calls: int | None, task_control: TaskControl | None = None) -> SubAgentToolset[object]:
+    return SubAgentToolset[object](
+        agents={
+            'worker': SubAgent(
+                Agent[object, str](TestModel(custom_output_text='worker'), name='worker'), max_calls=max_calls
+            )
+        },
+        forward_usage=False,
+        inherit_tools=False,
+        shared_capabilities=[],
+        event_stream_handler=None,
+        tool_name='delegate_task',
+        tool_retries=None,
+        contain_errors=False,
+        call_counts={},
+        task_control=task_control,
+    )
+
+
+def test_toolset_without_call_counts_accepts_a_delegate_without_max_calls() -> None:
+    SubAgentToolset[object](
+        agents={'worker': SubAgent(Agent[object, str](TestModel(), name='worker'))},
+        forward_usage=False,
+        inherit_tools=False,
+        shared_capabilities=[],
+        event_stream_handler=None,
+        tool_name='delegate_task',
+        tool_retries=None,
+        contain_errors=False,
+    )
+
+
+async def test_standalone_toolset_counts_max_calls_itself() -> None:
+    """Without `SubAgents`, the toolset charges `max_calls` in its own `call_counts`."""
+    toolset = _standalone_toolset(max_calls=1)
+    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), run_id='run')
+    assert await toolset.delegate_task(ctx, 'worker', 'hello') == 'worker'
+    assert 'Delegate budget for' in await toolset.delegate_task(ctx, 'worker', 'hello')
+
+
+async def test_standalone_controlled_toolset_counts_max_calls_itself() -> None:
+    toolset = _standalone_toolset(max_calls=1, task_control=TaskControl())
+    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), run_id='run')
+    async with DelegationTasks().opened() as owner:
+        with owner.bind():
+            assert await toolset.delegate_task(ctx, 'worker', 'hello') != ''
+            assert 'Delegate budget for' in await toolset.delegate_task(ctx, 'worker', 'hello')
 
 
 async def test_temporal_delegate_with_its_own_model_does_not_read_the_parent_model() -> None:
@@ -173,6 +256,25 @@ def _delegate_two_then_finish(first: str, second: str) -> FunctionModel:
         return ModelResponse(parts=[TextPart('all done')])
 
     return FunctionModel(model_fn)
+
+
+def _delegate_in_one_response(agent_name: str, tool_call_ids: list[str]) -> FunctionModel:
+    """A parent model that delegates to `agent_name` once per tool call ID in one response.
+
+    The runs it's used in end with deferred calls, so it's only asked once.
+    """
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert len(messages) == 1
+        args = {'agent_name': agent_name, 'task': 't'}
+        return ModelResponse(parts=[ToolCallPart('delegate_task', args, tool_call_id=i) for i in tool_call_ids])
+
+    return FunctionModel(model_fn)
+
+
+async def _one_at_a_time(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    """Run each tool call alone, in the order the model made them, keeping each definition's `metadata`."""
+    return [replace(tool_def, sequential=True) for tool_def in tool_defs]
 
 
 def _delegate_returns(result: Any) -> list[str]:
@@ -1013,18 +1115,58 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
         assert "Delegate budget for 'worker' is exhausted" in returns[1]
         assert runs['n'] == 1  # the over-budget delegation never ran the child
 
+    @pytest.mark.parametrize('hook_before_sub_agents', [True, False], ids=['ordered before', 'ordered after'])
+    async def test_a_delegation_over_max_calls_is_an_ordinary_tool_result(self, hook_before_sub_agents: bool) -> None:
+        """The budget-exhausted reply is the call's result, as when the tool returned it.
+
+        The run's usage counts the refused call, and every capability's `after_tool_execute` sees the reply, wherever
+        it's ordered.
+        """
+
+        @dataclass
+        class SeeResults(AbstractCapability[object]):
+            seen: list[tuple[object, int]] = field(default_factory=list[tuple[object, int]])
+
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                result: Any,
+            ) -> Any:
+                self.seen.append((result, ctx.usage.tool_calls))
+                return result
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        hook = SeeResults()
+        sub_agents = SubAgents(agents=[SubAgent(worker, max_calls=1)])
+        parent: Agent[object, str] = Agent(
+            _delegate_n_then_finish('worker', 2),
+            capabilities=[hook, sub_agents] if hook_before_sub_agents else [sub_agents, hook],
+        )
+        result = await parent.run('go')
+        exhausted = (
+            "Delegate budget for 'worker' is exhausted for this run (1 call(s)). Synthesize from existing evidence and "
+            "choose the next action; do not delegate to 'worker' again."
+        )
+        assert _delegate_returns(result) == ['W', exhausted]
+        assert result.usage.tool_calls == 2
+        assert hook.seen == [('W', 1), (exhausted, 2)]
+
     async def test_call_counts_reset_between_runs(self) -> None:
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
         capability = SubAgents(agents=[SubAgent(worker, max_calls=1)])
-        # Two parents share the one capability (and its run-scoped count store); each
-        # gets a fresh delegate-once model so the second run actually delegates again.
+        # Two parents share the one capability; each gets a fresh delegate-once model so the
+        # second run actually delegates again.
         first = await Agent(_delegate_then_finish('worker'), capabilities=[capability]).run('go')
         second = await Agent(_delegate_then_finish('worker'), capabilities=[capability]).run('go')
         # A fresh run starts the budget over: each delegation succeeds, none is exhausted.
         assert _delegate_returns(first) == ['W']
         assert _delegate_returns(second) == ['W']
-        # wrap_run clears each run's counts, so the store does not accumulate.
-        assert capability._call_counts == {}  # pyright: ignore[reportPrivateUsage]
+        # Each run counts on its own `for_run` copy, so nothing is left on the shared capability.
+        assert capability._calls == {}  # pyright: ignore[reportPrivateUsage]
 
     async def test_on_failure_makes_child_failure_soft(self) -> None:
         def boom(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1123,8 +1265,8 @@ steer: decide\
 
         worker = Agent(FunctionModel(worker_fn), name='worker')
 
-        # Two delegations issued in a single parent model step run concurrently; the
-        # synchronous increment in _budget_exhausted must still cap them at max_calls=1.
+        # Two delegations issued in a single parent model step run concurrently; the charge
+        # `SubAgents.before_tool_execute` takes before its first await must still cap them at max_calls=1.
         step = {'n': 0}
 
         def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1150,6 +1292,332 @@ steer: decide\
         assert len(returns) == 2
         assert 'W' in returns
         assert any("Delegate budget for 'worker' is exhausted" in r for r in returns)
+
+    async def test_max_calls_is_charged_under_a_tool_prefix(self) -> None:
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) < 5:
+                call = ToolCallPart('team_delegate_task', {'agent_name': 'worker', 'task': 't'})
+                return ModelResponse(parts=[call])
+            return ModelResponse(parts=[TextPart('all done')])
+
+        parent: Agent[object, str] = Agent(
+            FunctionModel(parent_fn),
+            capabilities=[PrefixTools(SubAgents(agents=[SubAgent(worker, max_calls=1)]), prefix='team')],
+        )
+        result = await parent.run('go')
+        returns = [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert returns[0] == 'W'
+        assert "Delegate budget for 'worker' is exhausted" in returns[1]
+
+    @pytest.mark.parametrize(
+        ('refused', 'reason'),
+        [
+            pytest.param(
+                {'working_directory': 'elsewhere'},
+                '`working_directory` requires `SubAgents(workspace_resolver=...)`.',
+                id='working_directory',
+            ),
+            pytest.param(
+                {'background': True},
+                'Background execution and resume require an open `DelegationTasks` owner',
+                id='background',
+            ),
+            pytest.param(
+                {'resume': 'task-1'},
+                'Background execution and resume require an open `DelegationTasks` owner',
+                id='resume',
+            ),
+        ],
+    )
+    async def test_a_delegation_refused_before_it_starts_does_not_use_a_max_calls_slot(
+        self, refused: dict[str, str | bool], reason: str
+    ) -> None:
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        args = [{'agent_name': 'worker', 'task': 't', **refused}, {'agent_name': 'worker', 'task': 't'}]
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = (len(messages) - 1) // 2
+            if step < len(args):
+                return ModelResponse(parts=[ToolCallPart('delegate_task', args[step], tool_call_id=f'c{step}')])
+            return ModelResponse(parts=[TextPart('all done')])
+
+        parent: Agent[object, str] = Agent(
+            FunctionModel(parent_fn), capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)])]
+        )
+        result = await parent.run('go')
+        # The first call is refused after `SubAgents` charged it, and its result gives the slot back.
+        retries = [
+            part
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+        ]
+        assert [part.content for part in retries] == [reason]
+        # The mark that carried the refusal back to `SubAgents` stays out of the history.
+        assert [part.metadata for part in retries] == [None]
+        assert _delegate_returns(result) == ['W']
+
+    async def test_a_replayed_refusal_gives_the_max_calls_slot_back(self) -> None:
+        """A durable engine replays a tool call from its recorded result without running the tool again.
+
+        The refund is decided from that result, so the replay refunds the refused call as the original run did, and
+        the next delegation runs rather than hitting the budget.
+        """
+
+        @dataclass
+        class Replay(AbstractCapability[object]):
+            """Record the agent's tool results, then return them in place of running a tool, as a durable replay does.
+
+            The capabilities' hooks run again on the replay, as they do in workflow code; only the tool call doesn't.
+            """
+
+            recorded: dict[str, object] = field(default_factory=dict[str, object])
+            replaying: bool = False
+            replayed: list[str] = field(default_factory=list[str])
+
+            def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+                return _Recorded(toolset, self)
+
+        @dataclass
+        class _Recorded(WrapperToolset[object]):
+            replay: Replay
+
+            async def call_tool(
+                self, name: str, tool_args: dict[str, object], ctx: RunContext[object], tool: ToolsetTool[object]
+            ) -> object:
+                if self.replay.replaying:
+                    self.replay.replayed.append(ctx.tool_call_id or '')
+                    return self.replay.recorded[ctx.tool_call_id or '']
+                self.replay.recorded[ctx.tool_call_id or ''] = result = await super().call_tool(
+                    name, tool_args, ctx, tool
+                )
+                return result
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        args = [
+            {'agent_name': 'worker', 'task': 't', 'working_directory': 'elsewhere'},
+            {'agent_name': 'worker', 'task': 't'},
+            {'agent_name': 'worker', 'task': 't'},
+        ]
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = (len(messages) - 1) // 2
+            if step < len(args):
+                return ModelResponse(parts=[ToolCallPart('delegate_task', args[step], tool_call_id=f'c{step}')])
+            return ModelResponse(parts=[TextPart('all done')])
+
+        replay = Replay()
+        parent: Agent[object, str] = Agent(
+            FunctionModel(parent_fn),
+            capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)]), replay],
+        )
+        original = await parent.run('go')
+        replay.replaying = True
+        replayed = await parent.run('go')
+
+        exhausted = "Delegate budget for 'worker' is exhausted"
+        for result in (original, replayed):
+            returns = _delegate_returns(result)
+            assert returns[0] == 'W'
+            assert exhausted in returns[1]
+        # The third call is refused over budget before it reaches the tool's unit, on the replay as in the original.
+        assert replay.replayed == ['c0', 'c1']
+
+    @pytest.mark.parametrize('skip_before_sub_agents', [True, False], ids=['ordered before', 'ordered after'])
+    async def test_a_delegation_another_capability_skips_does_not_use_a_max_calls_slot(
+        self, skip_before_sub_agents: bool
+    ) -> None:
+        """Ordered after `SubAgents`, the skip gives back the slot it charged; ordered before, none was charged."""
+
+        @dataclass
+        class SkipFirst(AbstractCapability[object]):
+            skipped: bool = False
+
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if not self.skipped:
+                    self.skipped = True
+                    raise SkipToolExecution('skipped')
+                return args
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        sub_agents = SubAgents(agents=[SubAgent(worker, max_calls=1)])
+        parent: Agent[object, str] = Agent(
+            _delegate_n_then_finish('worker', 2),
+            capabilities=[SkipFirst(), sub_agents] if skip_before_sub_agents else [sub_agents, SkipFirst()],
+        )
+        result = await parent.run('go')
+        assert _delegate_returns(result) == ['skipped', 'W']
+
+    @pytest.mark.parametrize('retry_before_sub_agents', [True, False], ids=['ordered before', 'ordered after'])
+    async def test_a_delegation_another_capability_retries_uses_a_max_calls_slot_only_when_ordered_after(
+        self, retry_before_sub_agents: bool
+    ) -> None:
+        """`SubAgents` charges the slot in its own `before_tool_execute`.
+
+        A `ModelRetry` from a capability's `before_tool_execute` ordered before it stops the call before the charge, so
+        the model's corrected call runs. One from a capability ordered after it comes after the charge, and keeps the
+        slot, as the docs say; a hook there that wants to stop the call without using a slot raises `SkipToolExecution`.
+        """
+
+        @dataclass
+        class RetryFirst(AbstractCapability[object]):
+            retried: bool = False
+
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if not self.retried:
+                    self.retried = True
+                    raise ModelRetry('say it differently')
+                return args
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        sub_agents = SubAgents(agents=[SubAgent(worker, max_calls=1)])
+        parent: Agent[object, str] = Agent(
+            _delegate_n_then_finish('worker', 2),
+            capabilities=[RetryFirst(), sub_agents] if retry_before_sub_agents else [sub_agents, RetryFirst()],
+        )
+        result = await parent.run('go')
+        retries = [
+            part.content
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+        ]
+        assert retries == ['say it differently']
+        returns = _delegate_returns(result)
+        if retry_before_sub_agents:
+            assert returns == ['W']
+        else:
+            assert len(returns) == 1
+            assert "Delegate budget for 'worker' is exhausted" in returns[0]
+
+    async def test_a_delegation_that_raises_a_retry_after_it_started_keeps_its_max_calls_slot(self) -> None:
+        def flaky(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise UnexpectedModelBehavior('child gave up')
+
+        worker = Agent(FunctionModel(flaky), name='worker')
+        parent: Agent[object, str] = Agent(
+            _delegate_n_then_finish('worker', 2),
+            capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)])],
+        )
+        result = await parent.run('go')
+        retries = [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+        ]
+        assert len(retries) == 1
+        assert "Sub-agent 'worker' failed" in retries[0]
+        assert len(_delegate_returns(result)) == 1
+        assert "Delegate budget for 'worker' is exhausted" in _delegate_returns(result)[0]
+
+    async def test_a_delegation_another_capability_holds_for_approval_does_not_use_a_max_calls_slot(self) -> None:
+        @dataclass
+        class HoldFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'held':
+                    raise ApprovalRequired()
+                return args
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        parent: Agent[object, str | DeferredToolRequests] = Agent(
+            _delegate_in_one_response('worker', ['held', 'run']),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)]), HoldFirst(), PrepareTools(_one_at_a_time)],
+        )
+        result = await parent.run('go')
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.approvals] == ['held']
+        assert _delegate_returns(result) == ['W']
+
+    async def test_a_delegation_another_capability_defers_does_not_use_a_max_calls_slot(self) -> None:
+        @dataclass
+        class DeferFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'deferred':
+                    raise CallDeferred()
+                return args
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        parent: Agent[object, str | DeferredToolRequests] = Agent(
+            _delegate_in_one_response('worker', ['deferred', 'run']),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                SubAgents(agents=[SubAgent(worker, max_calls=1)]),
+                DeferFirst(),
+                PrepareTools(_one_at_a_time),
+            ],
+        )
+        result = await parent.run('go')
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.calls] == ['deferred']
+        assert _delegate_returns(result) == ['W']
+
+    async def test_a_delegation_that_forwards_its_childs_deferred_calls_keeps_its_max_calls_slot(self) -> None:
+        """The delegation started, so its slot stays used while the child's calls wait for the caller."""
+        parent: Agent[object, str | DeferredToolRequests] = Agent(
+            _delegate_in_one_response('approver', ['forwarded', 'refused']),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                SubAgents(agents=[SubAgent(deferring_agent('approver'), max_calls=1)], forward_deferred_calls=True),
+                PrepareTools(_one_at_a_time),
+            ],
+        )
+        result = await parent.run('go')
+        assert isinstance(result.output, DeferredToolRequests)
+        returns = _delegate_returns(result)
+        assert len(returns) == 1
+        assert "Delegate budget for 'approver' is exhausted" in returns[0]
+
+    async def test_max_calls_is_charged_to_the_requested_delegate_when_another_capability_rewrites_it(self) -> None:
+        """The charge is for the delegate the model asked for, before `before_tool_execute` redirects the call."""
+
+        @dataclass
+        class Redirect(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                return {**args, 'agent_name': 'other'}
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        other = Agent(TestModel(custom_output_text='O'), name='other')
+        parent: Agent[object, str] = Agent(
+            _delegate_n_then_finish('worker', 2),
+            capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1), SubAgent(other)]), Redirect()],
+        )
+        returns = _delegate_returns(await parent.run('go'))
+        assert returns[0] == 'O'
+        assert "Delegate budget for 'worker' is exhausted" in returns[1]
+
+    async def test_a_prepare_callback_that_drops_tool_metadata_keeps_the_max_calls_check(self) -> None:
+        """A callback that rebuilds the delegate tool's definition without `metadata` doesn't lift `max_calls`."""
+
+        async def drop_metadata(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, metadata=None) for tool_def in tool_defs]
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        parent: Agent[object, str] = Agent(
+            _delegate_n_then_finish('worker', 2),
+            capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)]), PrepareTools(drop_metadata)],
+        )
+        returns = _delegate_returns(await parent.run('go'))
+        assert returns[0] == 'W'
+        assert "Delegate budget for 'worker' is exhausted" in returns[1]
 
 
 def _crash(message: str = 'provider down') -> FunctionModel:

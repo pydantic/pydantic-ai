@@ -126,12 +126,26 @@ orchestrator = Agent(
 | `models` | The `SubAgents` menu keys this delegate may run on. The first key is its default. See [Per-delegation model selection](#per-delegation-model-selection). |
 | `usage_limits` | A request/token budget for one delegation. The child gets its own usage accounting, so the budget counts only that child's requests and tokens. With `forward_usage=True`, the child's usage is added to the parent's after the delegation. Reaching the budget is a soft outcome (see below), not a run-stopping `UsageLimitExceeded`. |
 | `timeout_seconds` | A wall-clock budget for one delegation. A child that exceeds it is cancelled and the parent gets a steering message. The cancelled child's `event_stream_handler` stops receiving events without a terminal event. |
-| `max_calls` | The maximum delegations to this sub-agent per parent run. After that, delegations return a budget-exhausted steering message without running the child. Counts are per `Agent.run` (a `run_id`) and cleared when it ends, so each parent run and each level of a nested tree has its own budget. A delegation refused before it starts, by `max_running_tasks` or a listener's veto, doesn't count. |
+| `max_calls` | The maximum delegations to this sub-agent per parent run. After that, delegations return a budget-exhausted steering message without running the child. Counts are per `Agent.run`, so each parent run, including one that reuses a `run_id`, and each level of a nested tree has its own budget. Under durable execution they're kept in workflow code, so they hold across activities and replay. A delegation refused before it starts (by the delegate tool, `max_running_tasks`, a listener's veto, or another capability that skips the call) doesn't count. See [`max_calls` and other capabilities' hooks](#max_calls-and-other-capabilities-hooks). |
 | `on_failure` | A steering message that replaces the built-in default for any soft outcome of this delegate. While `on_model_error` is unset, it also makes child failures soft (see below). |
 | `on_model_error` | What the parent gets when the child fails with a soft model error: `'retry'` raises a parent `ModelRetry`, `'return'` returns the error and the steering message as a normal tool result. Unset means `'return'`, with the `on_failure` message alone, when `on_failure` is set, and `'retry'` otherwise. |
 | `contain_errors` | Whether an unexpected crash in this delegate returns to the parent as a bounded `ModelRetry` instead of aborting the parent run. Unset inherits `SubAgents(contain_errors=...)` (off). |
 | `keep_partial_output` | Whether a child stopped by `timeout_seconds` or its own `usage_limits` passes its last text response to the parent. Off by default. |
 | `read_only` | Wrap the child's workspace in `ReadOnlyWorkspace`, which refuses commands and file changes through the workspace API. Off by default. |
+
+### `max_calls` and other capabilities' hooks
+
+A delegation refused before it starts doesn't count: by the delegate tool itself (such as for a `working_directory` it can't use), by `max_running_tasks`, by a listener's veto, or by another capability that skips the call. That's decided from the call's result, so a durable engine that replays the run from its recorded results gives back the same slots.
+
+Until `SubAgents` unwraps it, a delegation that never started is a `ToolReturn` whose `metadata` marks it, and that's what every capability's `after_tool_execute` hook sees, as does the `wrap_tool_execute` hook of one [inside](../capabilities/custom.md#ordering) `SubAgents`. A hook that rebuilds that result must keep its `metadata`, or the slot isn't given back.
+
+A delegation over budget gets the budget-exhausted message as its result, as when the delegate tool returns it: every capability's tool hooks see it, and the run's usage counts the call. Under durable execution it doesn't run the delegate tool's durable unit.
+
+`SubAgents` takes the slot in its own `before_tool_execute`, so a `ModelRetry` from the `before_tool_execute` of a capability [ordered](../capabilities/custom.md#ordering) before `SubAgents` doesn't use one, while one from a capability ordered after it does. Such a hook that wants to stop a delegation without using a slot raises `SkipToolExecution`, which gives the slot back.
+
+The charge is for the delegate the model asked for, so another capability's `before_tool_execute` that rewrites `agent_name` doesn't move it.
+
+The delegate tool is found by its `ToolDefinition.metadata`, which survives a prefix such as `PrefixTools`, else by its name with or without a prefix, so a tool-preparation callback that rebuilds its definition without `metadata` still has its calls counted.
 
 ## Per-delegation model selection
 
