@@ -172,6 +172,7 @@ class ShellJobWatcher:
         self._pending: dict[str, list[_CompletedJob]] = {}
         self._delivery: DeliveryTracker[str, _CompletedJob, _RunReceiver] = DeliveryTracker()
         self._observed: dict[str, set[str]] = {}
+        self._known: dict[str, dict[str, BackgroundShellJob]] = {}
 
     @property
     def is_open(self) -> bool:
@@ -218,6 +219,7 @@ class ShellJobWatcher:
             return
         watched = _WatchedJob(job=job, conversation_id=conversation_id, scope=CancelScope())
         self._watched[job.job_id] = watched
+        self._known.setdefault(conversation_id, {})[job.job_id] = job
         self._group.start_soon(self._watch, watched, name=f'shell-job-{job.job_id[:8]}')
 
     def on_job_collected(self, job_id: str, *, conversation_id: str | None) -> None:
@@ -226,6 +228,7 @@ class ShellJobWatcher:
         watched = self._watched.get(job_id)
         if watched is not None and (conversation_id is None or watched.conversation_id == conversation_id):
             watched.scope.cancel()
+        self._known.get(conversation_id or self._conversation_id(), {}).pop(job_id, None)
         self._drop_pending(job_id=job_id, conversation_id=conversation_id)
         self._drop_in_flight(job_id=job_id, conversation_id=conversation_id)
 
@@ -247,9 +250,11 @@ class ShellJobWatcher:
         if conversation_id is None:
             self._pending.clear()
             self._settled_jobs.clear()
+            self._known.clear()
         else:
             self._pending.pop(conversation_id, None)
             self._settled_jobs.pop(conversation_id, None)
+            self._known.pop(conversation_id, None)
         self._drop_in_flight(job_id=None, conversation_id=conversation_id)
 
     def waiting(self, conversation_id: str) -> bool:
@@ -293,9 +298,9 @@ class ShellJobWatcher:
     def _drain_when_idle(self, conversation_id: str | None) -> None:
         """Settle jobs this run observed finished, then enqueue the rest as `'when_idle'` before a run ends.
 
-        Only jobs a `shell` call in this run reported as finished (`_observed`) are settled undelivered;
-        a completion the run never observed — a build that finished while the model worked elsewhere in
-        the turn — still drains as `'when_idle'`.
+        Only jobs a tool call in this run reported as finished (`_observed`) are settled undelivered.
+        A completion the run never observed (a build that finished while the model worked elsewhere in
+        the turn) still drains as `'when_idle'`.
         """
         cid = conversation_id or self._conversation_id()
         for job_id in self._observed.pop(cid, set()):
@@ -305,17 +310,17 @@ class ShellJobWatcher:
             return
         self._drain_pending(cid, receiver, priority='when_idle')
 
-    def _note_shell_observed(
+    async def _note_shell_observed(
         self, conversation_id: str | None, tool_name: str, call: ToolCallPart, result: object
     ) -> None:
-        """Record jobs this run referenced in a tool call, so only observed finishes settle at run end.
+        """Record jobs this run observed finished, so only those settle at run end.
 
         Only `CommandCollectedEvent` settles a job, and only `check_command` and `stop_command` emit it, so a
         job the model killed or read the published status of through `shell`/`read_file` in this run would
         otherwise extend the turn with a notice for something the model already acted on. A tool call that
-        names a job's output/status paths (or its directory/job id, as in a `kill` issued against its PID's
-        status-file wait) is the run observing that job; a job the run never referenced keeps its pending
-        completion and still drains as `'when_idle'` at run end.
+        names a job (its output/status paths or its job directory) is only recorded once the job's published
+        status reports it finished; a still-running job the model merely checked keeps its watch and its
+        pending completion, and still drains as `'when_idle'` and wakes an idle host when it finishes.
         """
         if conversation_id is None:
             return
@@ -328,15 +333,38 @@ class ShellJobWatcher:
             if isinstance(result, ToolReturnPart)
             else result
         )
-        finished = isinstance(content, str) and '"exit_code":' in content and '"exit_code": null' not in content
-        for watched in self._watched.values():
-            if watched.conversation_id != conversation_id:
+        finished_content = (
+            content
+            if isinstance(content, str) and '"exit_code":' in content and '"exit_code": null' not in content
+            else None
+        )
+        for job in self._named_jobs(conversation_id, call, finished_content):
+            running = True
+            try:
+                # Bound the read so a status read parked by a test gate cannot hang the run: on timeout
+                # `running` stays True and the job simply keeps its watch.
+                with anyio.move_on_after(2.0):
+                    running, _exit_code = await job.status()
+            except (WorkspaceError, OSError):
                 continue
-            job = watched.job
-            for name in (job.output_path, job.status_path, f'/{job.job_id}/'):
-                if name in str(call.args_as_dict()) or (finished and isinstance(content, str) and name in content):
-                    self._observed.setdefault(conversation_id, set()).add(job.job_id)
-                    break
+            if not running:
+                self._observed.setdefault(conversation_id, set()).add(job.job_id)
+
+    def _named_jobs(
+        self, conversation_id: str, call: ToolCallPart, finished_content: str | None
+    ) -> list[BackgroundShellJob]:
+        """Jobs for `conversation_id` a tool call's arguments (or its finished result) name."""
+        call_args = str(call.args_as_dict())
+        candidates = {w.job.job_id: w.job for w in self._watched.values() if w.conversation_id == conversation_id}
+        candidates.update(self._known.get(conversation_id, {}))
+        return [
+            job
+            for job in candidates.values()
+            if any(
+                name in call_args or (finished_content is not None and name in finished_content)
+                for name in (job.output_path, job.status_path, f'/{job.job_id}/')
+            )
+        ]
 
     def _drain_pending(
         self,
@@ -358,6 +386,7 @@ class ShellJobWatcher:
         if acked is not None:
             conversation_id, completion = acked
             self._settled_jobs.setdefault(conversation_id, set()).add(completion.job_id)
+            self._known.get(conversation_id, {}).pop(completion.job_id, None)
 
     async def _watch(self, watched: _WatchedJob) -> None:
         job = watched.job
@@ -507,8 +536,8 @@ class ShellJobReports(AbstractCapability[object]):
         args: ValidatedToolArgs,
         result: Any,
     ) -> Any:
-        """Settle jobs a `shell` call in this run already reported finished, before the end-of-run drain."""
-        self.watcher._note_shell_observed(ctx.conversation_id, call.tool_name, call, result)  # pyright: ignore[reportPrivateUsage]
+        """Settle jobs a tool call in this run already observed finished, before the end-of-run drain."""
+        await self.watcher._note_shell_observed(ctx.conversation_id, call.tool_name, call, result)  # pyright: ignore[reportPrivateUsage]
         return result
 
     def get_instructions(self) -> Callable[[RunContext[object]], InstructionPart]:
