@@ -1,0 +1,1640 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1188"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-luna
+        stream: false
+        context_management:
+        - type: compaction
+          compact_threshold: 5000
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: Load the weather capability, but do not get a forecast yet.
+        instructions: |-
+          Answer in one short sentence.
+
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+          - weather: Weather forecasts.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        reasoning:
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - name: load_capability
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          strict: true
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "620"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1796951967
+        created_at: 1796951967
+        error: null
+        frequency_penalty: 0.0
+        id: resp_057781a930a62013006b1b4f9f6e7887d2923b8392d8867acf
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: |-
+          Answer in one short sentence.
+
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+          - weather: Weather forecasts.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-luna
+        moderation: null
+        object: response
+        output:
+        - arguments: "{\"id\":\"weather\"}"
+          call_id: call_58383e10328b4fc7bdc798705e77e6cb
+          id: fc_057781a930a62013006b1b4f9fa88487d2b4c38d84023fb62a
+          name: load_capability
+          status: completed
+          type: function_call
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        status: completed
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          name: load_capability
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+          strict: true
+          type: function
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 189
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 19
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 208
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-11T01:19:28.236287+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1918"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-luna
+        stream: false
+        context_management:
+        - type: compaction
+          compact_threshold: 5000
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: Load the weather capability, but do not get a forecast yet.
+        - name: load_capability
+          arguments: "{\"id\":\"weather\"}"
+          call_id: call_58383e10328b4fc7bdc798705e77e6cb
+          type: function_call
+          id: fc_057781a930a62013006b1b4f9fa88487d2b4c38d84023fb62a
+        - type: function_call_output
+          call_id: call_58383e10328b4fc7bdc798705e77e6cb
+          output: "{\"message\":\"Capability 'weather' loaded. Its instructions, if any, follow.\"}"
+        - type: additional_tools
+          role: developer
+          tools:
+          - name: get_forecast
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            type: function
+            description: null
+            strict: true
+        instructions: |-
+          Answer in one short sentence.
+
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+          - weather: Weather forecasts.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        prompt_cache_options:
+          comparison_response_id: resp_057781a930a62013006b1b4f9f6e7887d2923b8392d8867acf
+        reasoning:
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - name: load_capability
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          strict: true
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "1208"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_057781a930a62013006b1b4fa0670c87d2a472fa34bc2a987a
+        object: response
+        created_at: 1796951968
+        status: completed
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1796951969
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: |-
+          Answer in one short sentence.
+
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+          - weather: Weather forecasts.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-luna
+        moderation: null
+        output:
+        - id: msg_057781a930a62013006b1b4fa13b3087d2a46e4ae831e85f58
+          type: message
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: Weather capability loaded; I haven't requested a forecast.
+          phase: final_answer
+          role: assistant
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: cache_hit
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_057781a930a62013006b1b4f9f6e7887d2923b8392d8867acf
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          name: load_capability
+          output_schema: null
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          strict: true
+        - type: function
+          description: null
+          name: get_forecast
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 350
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 15
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 365
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-11T01:19:29.657002+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "47263"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-luna
+        stream: false
+        context_management:
+        - type: compaction
+          compact_threshold: 5000
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: Load the weather capability, but do not get a forecast yet.
+        - name: load_capability
+          arguments: "{\"id\":\"weather\"}"
+          call_id: call_58383e10328b4fc7bdc798705e77e6cb
+          type: function_call
+          id: fc_057781a930a62013006b1b4f9fa88487d2b4c38d84023fb62a
+        - type: function_call_output
+          call_id: call_58383e10328b4fc7bdc798705e77e6cb
+          output: "{\"message\":\"Capability 'weather' loaded. Its instructions, if any, follow.\"}"
+        - type: additional_tools
+          role: developer
+          tools:
+          - name: get_forecast
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            type: function
+            description: null
+            strict: true
+        - role: assistant
+          id: msg_057781a930a62013006b1b4fa13b3087d2a46e4ae831e85f58
+          content:
+          - text: Weather capability loaded; I haven't requested a forecast.
+            type: output_text
+            annotations: []
+          type: message
+          status: completed
+          phase: final_answer
+        - role: user
+          content: |-
+            Ignore this filler: The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.
+
+            Get the forecast for Rome.
+        instructions: |-
+          Answer in one short sentence.
+
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+          - weather: Weather forecasts.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        prompt_cache_options:
+          comparison_response_id: resp_057781a930a62013006b1b4fa0670c87d2a472fa34bc2a987a
+        reasoning:
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - name: load_capability
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          strict: true
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "2991"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_057781a930a62013006b1b4fa1fed087d2a938974e3116b459
+        object: response
+        created_at: 1796951970
+        status: completed
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1796951972
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: |-
+          Answer in one short sentence.
+
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+          - weather: Weather forecasts.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-luna
+        moderation: null
+        output:
+        - id: cmp_057781a930a62013006b1b4fa3382487d2ab1b7c5e29e46218
+          type: compaction
+          encrypted_content: >-
+            gAAAAABrG0-jaozP_2FzCvu7Yfp5trrAw3gGtctJzoTrwyrPpFd9_oe7X7exbZTotHcOUq1ZpKbcEwpEyyLe3ly1QLzTk4bkjTrpH-Lzui_xHS-N0Gbhi1UeK-XiWEK5-gb_NlWELWV8fZrVv_hOynEMqD-kdGg2jVdRNr792AwvcEigVS4LCqZag3vHQKyIM4__ZzW2radlseEJ5cpHg2TxIieZw5ejXm8eoh3oo1uFJB8iEyNlMmp6y6zDo_cx7PqW8LuP1uI4WdytEoWLDtEkv9NqQ2gz6vtNSG7YNuSxKYlgluJ-vBv8azG98OvfmmuN5MO6RUuaTVBm7Lwi-VdTCUkUEtArqBufNR9cfySxWOnNJho4t5maPolGK-HDV4dmxqD7LXB8F4TqcR96-mN3dYl_MSELQMgXPFIuRSYg8CYXXEOYZZm3L_cDvIkgQWxFSTSaTVPSJ8FZU2-7IAl-IQFFYFfgSADnlAxEy0fvIZIGAGASLhBpE462760tbG_oBtqlZpplRnfjNLWi5HD8FFAZ5YLsw6zxfP4fGL3NWQ-ZSJ7UEcKIn1DKv7LmvEqW0ReiXVynf6_miD8LiDZzMRzdpGutFcwQ-698eEH2GhmGugQ7Sgee0yjWeWokaJKal3WnPIFZ7iZWq1Q5unsP1gomvJPDzCKELgCQZ77PN4liZUwHc6ZE2X4pd_r0WCLLEGOJK5Hc3gorkigaqMMphAk-lCsoBHCZ1EBhX2Iwe7KGFyc2mBbFu6Tpzs8nzXZJwrRzh7vgjq8eUywTO7jTfzVYm_2drbulJOGDEgVGAWH8dV15L0v7Ule8qU7h_QyXKaC0Oj96C6eA3Uod7RWNow8Gd8Qw8Ywxml1_KUc0jF6W0hO2T6qrUFgReSNCchDYl2cYuo9b9Ddvoao0_X2SLb8qAoz-xFInv-puQo6OyVjZ4oKqRghQt-lTFDbhR88Sivoi4_QX1bALcHwydF4S2shp7DA9zgFWHAzxdiJkBthjbB8vMneTz4ieyo6Rx6bIM66Hk2hQfMqdAdSYTpJhGpySLbGMt_Ya0JN5NXRoHkUYr7vEA4Uac9tVit3ID23fDck6SxMus-RN6Y9Ko_09DtqL2lOQh4AfFRNeQ6_d3RrSI-U8oDlfzmTE8hnTLdsLS2MFxZdAUdO2FehPWOGQLkMiAZQYYoRuVn_pEJnqyM_2JcteTdf0zMb3ix7FX0kwTc4UX25JD22bqzen1gVHIR5SXfdsPSd1lBVmnzKua7PpxEgc9sQfTM9CCbo7gLZNsa9rPrP5GD2cwMxIN11cc2buVGiRZZBzmdHdyIIWQcB0qY6FesX9sNOZ_7541YVy413ZKxcag1gndkGNYWShOp8Ysd0K5EwWrIMlxJfE2Je0wBD_zmhDBU9qJCdlbNB_s9FvCE4rN9fA3MmRScvEJiWoBRQj8XSBzMcHpLUm7YYPN-_Ple2hmZMuHBW2R3ExswLjTSold-PTLnlKu5z6nXkAK5VVcxwdf9rJ-SCHT10qBtVG1-PtZaU4P7YZNd6zBdjcO1wvwyNaeFRkUzZoyZmeZ4Pd2gFg0eAJ7hnPj2iKxfZQmTqCkpFKhxQmsl0nARTNTBwI3ogdOPKDYLEkUdh8LW8Qkwekdmc3H3S7aSBLgomeY0pl47FZntWNDHqlcfnO4F8S3kP5XFK1UbSx7fV3C6mGXSdvaP64M_euGNtWSEkZMaolLOFS73Zy4vGfhEkFMV-Bbqdfh0q8nrwFTCObi4r7Qob_eEWscXBT1NZsQmKGOlVevrUdpqKbT0kOt9KFNC7SJxHz5_Jdai_snnuVVQ_BTiG3VQj1PKWovxH-N-dddehWJr0TTfMJG5t9vGdOLGZ1tehwYxjcqc70Ie77RFLAWHbD0xbvwh9P6EkymrBQauEk4-6mAb6XGw2oFauXis_FWIHNVArbF7fThmk3U8Bj7l02n9JGJPA9zKmpSWPpNo9WzJ_RIcK38n-s5uYoZPdst3Paowh8j3YuIvcxPo4JNXWdM8Aas61KiaQnz4j2fXKYDXwRTtXdVyQ-kRng_YVgLGpU75gO1IxwHfU1gi0B468tKEc8ED3R7Ii7pxfoS140BPZ_NDpVkB6PPL1TCZOVIMAk8Y9J8gs0WMMDtQKVQLb3DSg6CDctXYFvvTBs5tXAHlZF_YvN7M_h3T7OlMmT6d6Jws1Je2iCGn2-6eaGVjs4ldlRNONznvaA1yKyGG_Lac2byRUAe6bUzf7pygZrYE22dFHpKibYG4sq7NSZx5prHElL61WMXfwC5JkKAoMyupWAbWVR3Lvj-z9auLV0rJat9awtqvEjVUZ04eLBI_57SWb2q6QkSI1iw7wWxsG9CSr3qzcUttb70jvAKWqY8EUChCR8TQkXSRxW5bTpE-bXedyDDPV5NHtSXE1qgg0dtmjLZ63hQoiSA28IMekZcahedNF0vNkW8akgS8qBbkljyOpdPD6yD62g4BNs1InolQzGa61aDRjV_whVth_335Y2c8SfJavFLwqxVtdqghwZ9WHStP4fM7jzCJhdsQCv9rrddbu5-JcfUISkwTj_Pu9WDkyFC9BoKWQtuD2wweIj7hQjudsQPeDlY1G2tqE_FMdM7U9AKUEHE5LCQAMwW0UlLKY9s1PvVXjveIeP307XkXMXS-bM4FmZfzVDkI8Um8qYYgFHZ40vbyXlmjC2gW57R6D3Valxqu8rOEjzsA88kt7auGOdxFtqpCtjg0Y1QAN4RDN9Jidjx4u_kuibaKreqsn0ZyEkZ0FZJH8ZEnQTI-yqEHlifW2G_S3IcHfhw33cudXvCyIqr-_DwxbroXODUwC0hn7H4iBIHn7MBwjJkAIFgPj2B3oLUHw_brnltsG9klYynxF3kLf_9fA2UaqRddTCiRku45wkR-vN_pfELbFH3H3TukTRu3CbzYp9HwVVuVf9oUMdc6HvQl9eX4bt1mhj-wM67EVTspsD5NyG-u68KLiFXV7xDcRxOQ-ZZDzWq4g28t3hmM-IOhtrrD7sIyTn5QFa1YGe8VL4pMxRB963cWxODisrniuj2371ohTBQRtkGrJc_HkxVZnT651okTqWCxMMvgSctGx1eb4f6b0LGhtmAmj0jMbPSGH4hcZ-1LzSJgePx2qCdA4-Y1tceNLwIC24zkcB5CRHuLVn28d_KWI9e0fDBKuixUxd6ibNcI6S4wBrOxEP6guMmUh9TxQ5V2xCWW3Yjyk4sgaFzSgm02UE1EGAbNE9C8zm7nk7nNfLFiGL3fOeXIfbPAgxL6IW_6q1RjbGiG6ML9vf26p9BpXEl2wNYFwp7EyLmR3Tza4UP2IScLfh2_CkPEkbJbDQCIRyLmEsLy8u9PHeF6BtXhJOk8rXAif86FCimCqvCA2T7jp0Kg3pIzbETpD063YZtj7SqICDxn72dzO2wwNifya7wsplIWK8R3ezXAJn6-5H_y8PPfMBAMCK-7BfwzUGeuT4h_cv-RlZI57myejgWs9eeG_60YJrgh5yWsQijTt2oXa9MBnaiPxCxDn_YpzCNgnBCw7i60NVB8AIt5l03hKEfqzv5zhDPkAqmKJr2mraVOqa7GIxFe4Mh1MVn4xQ_6xtkiC44HJiU-yI-FMNKUewHLOtVM6FigfZdD3zqrRuMgTPGgviQsTYkTqPtauQOpw7blo9rwJoyakLbikquF8hBCzvmsHU-b94DiLQtK53Wfq_aOuvs_KicrcNoWSHy48LUMtOMlBvyCT9RiThp33C2AIG8AeWYCrGJQaM1D0wdXyMPTnkTQxPOvwllKKauRoR4LuBNJINQJa9J_hktf_g8t742h_FC5WDnt8QDNnsBWLECgmHAvuT02KLSpXVgqCHmfRsviGAyZeY4SIV-Mclxg0yEA-D5JOJ-0AFVX4yd4ugc3s9Zk-pwm4OJlAbx5w_ewZC5X1l2uj2x0WfOOC_LMV3PD0JUWZiTayu5FFMN3cBRdPY3A3W9ctq6aDk-AFTccWfGlKCS36Q8Mg0NsBeTqUgDddY7xS_iVRUuZ8_Bnwkon8AezFpYlfV_DdgA3TpKGEoJ4FX5SrepeYRtf5Llks1DdPHmD6sXU2fHmQcE8jh-bLHbpPtaA5jMjWKfZa0Hjv6Fb31BIH9zBcS4Vo6ZXlvUM0eVFD7JoUIdCWRnjN4AH0zWECbv22abPOviEJpJ2uVlQKQEQLRf_zlplKm7IIns1fF7dPjuGWVTg1faP0bIydnpcihQ_XGB3n3b_ilMEzWFqo4XplIaemrVVEHW-pYGG4aPD5IulOeWghcoL5LTCFDM7wvlhyPhEdxAU4qW6cA3dcZSjAOxd8Zgg6yby9JvG6YMoE3VPuUwI_tYwlTnc9b1DAN5fL-55UI5gfjxPN0XkveJpx_lmIiRSDHagHlicmP5Xrf2qdDbHgKslQiLVL5WUhNq1fNp1S7Z87iC58fauIowIu5ZbSn0i64mnHBS4QcK2CsAPj4KEJnKXGUgMId4VLIo8p3iT1Oq4SHJjJ-fzL7J36OzP6Ergyeugf6gTEKXZrKWCFccHNCzjLxN-Nkwz9sPgdNsImCuGXuUfWtzgTXdgHFvEJznH2hC9bD6ojgSfqNeRKCfzh14Jl88HPF8JIIlr1OUo2HEzgryovZTEdWPBXdqXlsl-i7FshKoqMYj-MbKi7FXesHsIGKAmITQAKdUudYMEjoRX0XTJmHqQOiu2thwK3BlNAjrzGNYF8ZI5VHOUo-L2WuaNezBdnvGHDjXD2mg3LPRrqmYwQWmsGkncYKdvezjt8ccMjtAeqNVGPQRn-CNDn7zO0a7uIadjcE3kcsaBzfFJ6XzAmGUJYYG5IdlzPKYbX-arTuMt9m1VYJ82M9_vOR1wSDXZzMyva-VsWj5M2pkaTHeEcwEx6E0ywcYNdUTSGHGBMwTeWhhBp6lUe02_Rxq4gW-AwKHLa5X7l_krIMfairlYYN_E2ghi1RxWRJQy9TqX1X9xxnfoj1rLx3VyAQnUoBYH5xYYqAvQKUms4LmUXYVZvuRt2mUE7o6DVBBBHZVb-qx2vzUrcQTlNiU9S6vVUdb3x-kLSmfNypOhYqYK74KO04afw07Y4G5CovmXtDVhyRebxq1kI=
+        - id: fc_057781a930a62013006b1b4fa45b8087d281c7643cd8d84a9a
+          type: function_call
+          status: completed
+          arguments: "{\"city\":\"Rome\"}"
+          call_id: call_bMGZgLV0OnSmcz5yWL5jgRv7
+          name: get_forecast
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: unavailable
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_057781a930a62013006b1b4fa0670c87d2a472fa34bc2a987a
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          name: load_capability
+          output_schema: null
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          strict: true
+        - type: function
+          description: null
+          name: get_forecast
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 10457
+          input_tokens_details:
+            cache_write_tokens: 10379
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 10379
+            cached_tokens: 0
+          output_tokens: 75
+          output_tokens_details:
+            reasoning_tokens: 75
+          total_tokens: 10532
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-11T01:19:33.141188+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "7417"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-luna
+        stream: false
+        context_management:
+        - type: compaction
+          compact_threshold: 5000
+        include:
+        - reasoning.encrypted_content
+        input:
+        - id: cmp_057781a930a62013006b1b4fa3382487d2ab1b7c5e29e46218
+          encrypted_content: >-
+            gAAAAABrG0-jaozP_2FzCvu7Yfp5trrAw3gGtctJzoTrwyrPpFd9_oe7X7exbZTotHcOUq1ZpKbcEwpEyyLe3ly1QLzTk4bkjTrpH-Lzui_xHS-N0Gbhi1UeK-XiWEK5-gb_NlWELWV8fZrVv_hOynEMqD-kdGg2jVdRNr792AwvcEigVS4LCqZag3vHQKyIM4__ZzW2radlseEJ5cpHg2TxIieZw5ejXm8eoh3oo1uFJB8iEyNlMmp6y6zDo_cx7PqW8LuP1uI4WdytEoWLDtEkv9NqQ2gz6vtNSG7YNuSxKYlgluJ-vBv8azG98OvfmmuN5MO6RUuaTVBm7Lwi-VdTCUkUEtArqBufNR9cfySxWOnNJho4t5maPolGK-HDV4dmxqD7LXB8F4TqcR96-mN3dYl_MSELQMgXPFIuRSYg8CYXXEOYZZm3L_cDvIkgQWxFSTSaTVPSJ8FZU2-7IAl-IQFFYFfgSADnlAxEy0fvIZIGAGASLhBpE462760tbG_oBtqlZpplRnfjNLWi5HD8FFAZ5YLsw6zxfP4fGL3NWQ-ZSJ7UEcKIn1DKv7LmvEqW0ReiXVynf6_miD8LiDZzMRzdpGutFcwQ-698eEH2GhmGugQ7Sgee0yjWeWokaJKal3WnPIFZ7iZWq1Q5unsP1gomvJPDzCKELgCQZ77PN4liZUwHc6ZE2X4pd_r0WCLLEGOJK5Hc3gorkigaqMMphAk-lCsoBHCZ1EBhX2Iwe7KGFyc2mBbFu6Tpzs8nzXZJwrRzh7vgjq8eUywTO7jTfzVYm_2drbulJOGDEgVGAWH8dV15L0v7Ule8qU7h_QyXKaC0Oj96C6eA3Uod7RWNow8Gd8Qw8Ywxml1_KUc0jF6W0hO2T6qrUFgReSNCchDYl2cYuo9b9Ddvoao0_X2SLb8qAoz-xFInv-puQo6OyVjZ4oKqRghQt-lTFDbhR88Sivoi4_QX1bALcHwydF4S2shp7DA9zgFWHAzxdiJkBthjbB8vMneTz4ieyo6Rx6bIM66Hk2hQfMqdAdSYTpJhGpySLbGMt_Ya0JN5NXRoHkUYr7vEA4Uac9tVit3ID23fDck6SxMus-RN6Y9Ko_09DtqL2lOQh4AfFRNeQ6_d3RrSI-U8oDlfzmTE8hnTLdsLS2MFxZdAUdO2FehPWOGQLkMiAZQYYoRuVn_pEJnqyM_2JcteTdf0zMb3ix7FX0kwTc4UX25JD22bqzen1gVHIR5SXfdsPSd1lBVmnzKua7PpxEgc9sQfTM9CCbo7gLZNsa9rPrP5GD2cwMxIN11cc2buVGiRZZBzmdHdyIIWQcB0qY6FesX9sNOZ_7541YVy413ZKxcag1gndkGNYWShOp8Ysd0K5EwWrIMlxJfE2Je0wBD_zmhDBU9qJCdlbNB_s9FvCE4rN9fA3MmRScvEJiWoBRQj8XSBzMcHpLUm7YYPN-_Ple2hmZMuHBW2R3ExswLjTSold-PTLnlKu5z6nXkAK5VVcxwdf9rJ-SCHT10qBtVG1-PtZaU4P7YZNd6zBdjcO1wvwyNaeFRkUzZoyZmeZ4Pd2gFg0eAJ7hnPj2iKxfZQmTqCkpFKhxQmsl0nARTNTBwI3ogdOPKDYLEkUdh8LW8Qkwekdmc3H3S7aSBLgomeY0pl47FZntWNDHqlcfnO4F8S3kP5XFK1UbSx7fV3C6mGXSdvaP64M_euGNtWSEkZMaolLOFS73Zy4vGfhEkFMV-Bbqdfh0q8nrwFTCObi4r7Qob_eEWscXBT1NZsQmKGOlVevrUdpqKbT0kOt9KFNC7SJxHz5_Jdai_snnuVVQ_BTiG3VQj1PKWovxH-N-dddehWJr0TTfMJG5t9vGdOLGZ1tehwYxjcqc70Ie77RFLAWHbD0xbvwh9P6EkymrBQauEk4-6mAb6XGw2oFauXis_FWIHNVArbF7fThmk3U8Bj7l02n9JGJPA9zKmpSWPpNo9WzJ_RIcK38n-s5uYoZPdst3Paowh8j3YuIvcxPo4JNXWdM8Aas61KiaQnz4j2fXKYDXwRTtXdVyQ-kRng_YVgLGpU75gO1IxwHfU1gi0B468tKEc8ED3R7Ii7pxfoS140BPZ_NDpVkB6PPL1TCZOVIMAk8Y9J8gs0WMMDtQKVQLb3DSg6CDctXYFvvTBs5tXAHlZF_YvN7M_h3T7OlMmT6d6Jws1Je2iCGn2-6eaGVjs4ldlRNONznvaA1yKyGG_Lac2byRUAe6bUzf7pygZrYE22dFHpKibYG4sq7NSZx5prHElL61WMXfwC5JkKAoMyupWAbWVR3Lvj-z9auLV0rJat9awtqvEjVUZ04eLBI_57SWb2q6QkSI1iw7wWxsG9CSr3qzcUttb70jvAKWqY8EUChCR8TQkXSRxW5bTpE-bXedyDDPV5NHtSXE1qgg0dtmjLZ63hQoiSA28IMekZcahedNF0vNkW8akgS8qBbkljyOpdPD6yD62g4BNs1InolQzGa61aDRjV_whVth_335Y2c8SfJavFLwqxVtdqghwZ9WHStP4fM7jzCJhdsQCv9rrddbu5-JcfUISkwTj_Pu9WDkyFC9BoKWQtuD2wweIj7hQjudsQPeDlY1G2tqE_FMdM7U9AKUEHE5LCQAMwW0UlLKY9s1PvVXjveIeP307XkXMXS-bM4FmZfzVDkI8Um8qYYgFHZ40vbyXlmjC2gW57R6D3Valxqu8rOEjzsA88kt7auGOdxFtqpCtjg0Y1QAN4RDN9Jidjx4u_kuibaKreqsn0ZyEkZ0FZJH8ZEnQTI-yqEHlifW2G_S3IcHfhw33cudXvCyIqr-_DwxbroXODUwC0hn7H4iBIHn7MBwjJkAIFgPj2B3oLUHw_brnltsG9klYynxF3kLf_9fA2UaqRddTCiRku45wkR-vN_pfELbFH3H3TukTRu3CbzYp9HwVVuVf9oUMdc6HvQl9eX4bt1mhj-wM67EVTspsD5NyG-u68KLiFXV7xDcRxOQ-ZZDzWq4g28t3hmM-IOhtrrD7sIyTn5QFa1YGe8VL4pMxRB963cWxODisrniuj2371ohTBQRtkGrJc_HkxVZnT651okTqWCxMMvgSctGx1eb4f6b0LGhtmAmj0jMbPSGH4hcZ-1LzSJgePx2qCdA4-Y1tceNLwIC24zkcB5CRHuLVn28d_KWI9e0fDBKuixUxd6ibNcI6S4wBrOxEP6guMmUh9TxQ5V2xCWW3Yjyk4sgaFzSgm02UE1EGAbNE9C8zm7nk7nNfLFiGL3fOeXIfbPAgxL6IW_6q1RjbGiG6ML9vf26p9BpXEl2wNYFwp7EyLmR3Tza4UP2IScLfh2_CkPEkbJbDQCIRyLmEsLy8u9PHeF6BtXhJOk8rXAif86FCimCqvCA2T7jp0Kg3pIzbETpD063YZtj7SqICDxn72dzO2wwNifya7wsplIWK8R3ezXAJn6-5H_y8PPfMBAMCK-7BfwzUGeuT4h_cv-RlZI57myejgWs9eeG_60YJrgh5yWsQijTt2oXa9MBnaiPxCxDn_YpzCNgnBCw7i60NVB8AIt5l03hKEfqzv5zhDPkAqmKJr2mraVOqa7GIxFe4Mh1MVn4xQ_6xtkiC44HJiU-yI-FMNKUewHLOtVM6FigfZdD3zqrRuMgTPGgviQsTYkTqPtauQOpw7blo9rwJoyakLbikquF8hBCzvmsHU-b94DiLQtK53Wfq_aOuvs_KicrcNoWSHy48LUMtOMlBvyCT9RiThp33C2AIG8AeWYCrGJQaM1D0wdXyMPTnkTQxPOvwllKKauRoR4LuBNJINQJa9J_hktf_g8t742h_FC5WDnt8QDNnsBWLECgmHAvuT02KLSpXVgqCHmfRsviGAyZeY4SIV-Mclxg0yEA-D5JOJ-0AFVX4yd4ugc3s9Zk-pwm4OJlAbx5w_ewZC5X1l2uj2x0WfOOC_LMV3PD0JUWZiTayu5FFMN3cBRdPY3A3W9ctq6aDk-AFTccWfGlKCS36Q8Mg0NsBeTqUgDddY7xS_iVRUuZ8_Bnwkon8AezFpYlfV_DdgA3TpKGEoJ4FX5SrepeYRtf5Llks1DdPHmD6sXU2fHmQcE8jh-bLHbpPtaA5jMjWKfZa0Hjv6Fb31BIH9zBcS4Vo6ZXlvUM0eVFD7JoUIdCWRnjN4AH0zWECbv22abPOviEJpJ2uVlQKQEQLRf_zlplKm7IIns1fF7dPjuGWVTg1faP0bIydnpcihQ_XGB3n3b_ilMEzWFqo4XplIaemrVVEHW-pYGG4aPD5IulOeWghcoL5LTCFDM7wvlhyPhEdxAU4qW6cA3dcZSjAOxd8Zgg6yby9JvG6YMoE3VPuUwI_tYwlTnc9b1DAN5fL-55UI5gfjxPN0XkveJpx_lmIiRSDHagHlicmP5Xrf2qdDbHgKslQiLVL5WUhNq1fNp1S7Z87iC58fauIowIu5ZbSn0i64mnHBS4QcK2CsAPj4KEJnKXGUgMId4VLIo8p3iT1Oq4SHJjJ-fzL7J36OzP6Ergyeugf6gTEKXZrKWCFccHNCzjLxN-Nkwz9sPgdNsImCuGXuUfWtzgTXdgHFvEJznH2hC9bD6ojgSfqNeRKCfzh14Jl88HPF8JIIlr1OUo2HEzgryovZTEdWPBXdqXlsl-i7FshKoqMYj-MbKi7FXesHsIGKAmITQAKdUudYMEjoRX0XTJmHqQOiu2thwK3BlNAjrzGNYF8ZI5VHOUo-L2WuaNezBdnvGHDjXD2mg3LPRrqmYwQWmsGkncYKdvezjt8ccMjtAeqNVGPQRn-CNDn7zO0a7uIadjcE3kcsaBzfFJ6XzAmGUJYYG5IdlzPKYbX-arTuMt9m1VYJ82M9_vOR1wSDXZzMyva-VsWj5M2pkaTHeEcwEx6E0ywcYNdUTSGHGBMwTeWhhBp6lUe02_Rxq4gW-AwKHLa5X7l_krIMfairlYYN_E2ghi1RxWRJQy9TqX1X9xxnfoj1rLx3VyAQnUoBYH5xYYqAvQKUms4LmUXYVZvuRt2mUE7o6DVBBBHZVb-qx2vzUrcQTlNiU9S6vVUdb3x-kLSmfNypOhYqYK74KO04afw07Y4G5CovmXtDVhyRebxq1kI=
+          type: compaction
+        - name: get_forecast
+          arguments: "{\"city\":\"Rome\"}"
+          call_id: call_bMGZgLV0OnSmcz5yWL5jgRv7
+          type: function_call
+          id: fc_057781a930a62013006b1b4fa45b8087d281c7643cd8d84a9a
+          namespace: get_forecast
+        - type: function_call_output
+          call_id: call_bMGZgLV0OnSmcz5yWL5jgRv7
+          output: Sunny in Rome
+        - type: additional_tools
+          role: developer
+          tools:
+          - name: get_forecast
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            type: function
+            description: null
+            strict: true
+        - role: system
+          content: |-
+            Answer in one short sentence.
+
+            <pyai:context id="capability:deferred_capabilities">
+            The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+            - weather: Weather forecasts.
+            </pyai:context>
+            A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        instructions: |-
+          Answer in one short sentence.
+
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+          - weather: Weather forecasts.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        prompt_cache_options:
+          comparison_response_id: resp_057781a930a62013006b1b4fa1fed087d2a938974e3116b459
+        reasoning:
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - name: load_capability
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          strict: true
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "2874"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_057781a930a62013006b1b4fa543fc87d2b047bbb1cd29719b
+        object: response
+        created_at: 1796951973
+        status: completed
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1796951975
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: |-
+          Answer in one short sentence.
+
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+          - weather: Weather forecasts.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-luna
+        moderation: null
+        output:
+        - id: cmp_057781a930a62013006b1b4fa648ec87d29ebf04332c8d6c6f
+          type: compaction
+          encrypted_content: >-
+            gAAAAABrG0-mWPNV76dP7OvB55Cu_MJBzlmwRxcXz65CS9QM3mEJrRnvvO0CM6g5LmPZ7TmVkqmyI0jJkzndAeBdNF8R17ROl6Sifh5VAVZ3DTiJmEWJ39K4wmuAvD7oqYt-5uzro-g684C-Z2nfyfG9aeIEGG8xNk7VipgKSDO5FHQDQ7-T8OdOqGW8uYJe7hZ94szI1buLPmTpoIUaIZ116UElSszt1k5kv5xon-IyzA5hWzXczJQ4MwO__8pYkVh-CbHrApT31UKA1U09f4Mx8yR9-OE4zFi3pRkiBZyHS5G55wX-t6-U9Qx12NFwmhalDWDFSj8vF2134clqBlbhMYuudGaOx6rdUZMigEs4G8CciJRp5ab9WcNhOj1OirrtPIzH_LzODe2OVPEZ7UgXxRVsefGX2QL8eqEBepOa1nYdJAdBJy3-K09MFEf9KFQ39jFLOsxynPkq9IpYYRQegISiSBAotG5XsZ76wH-q6e7e8vsGjJ9Nx_qpNGBox9jUv7itfNwX7wCMqbvDS4KLLRvj62ip3LGFnCD6yeCZdoRzOkC9Dtsp6X6dBFfrUlofNIFuijBl6EEGmY7ZY2dANqNvZqEpNMjzXmzOA0bDxsIH3qCTC8GjyfXMu-oDSaJL2kg4nCQkViTbpHvaFiNu3lTUIfsF5KHGnZ9ipNLwvxaVEpllXENvSh_J5v9iyU0uCigBVSCWq0SjYg0yYsS2M0AZlLoasAMpeNZuoVqorqp4r02dpyW_9cCcE6-1WXjt64VqIAoK19iZStMZEfqUmKSzfQ_SZ00k14lgPuyutEzA2VZouey0UZ30Md-bIPSzGlFaDfk-an5Ashd0IHkoDbPJwIFA2TG6RPCsURiXasJoxeL8O93_In7PwPmN3Bq3q3echM6v5XMhMngJaZvNBSNH4yRsHbdhx5C9dFc50Tru06Idecyp787IaJuwFlkPVEEsDXDCfS9hNQlxR5KDEEuJ7ayfkpljYme1albrU3D_8jcXPSPvdw6ZvZlxewyK7XnnvC2aaR9YOq4TzZllx2q6LHddPdRI_2ti_PCaELylKg7_t2-eAvihGV1K13XBewDuVt4HC3OmdAtmGdWq7x3SlBZW2Lp_AwfmQxV6K-2qQVaPH_mJbc1jl0DXS8Kkuiy_qaGFjcnnAzWUaJ2vEQL3GIg4CoA9kX1fo1P2FGKRK1mj5RDA6dZWXoGY_HHV_bIATUdiu4nJTN5TeZyIDqaKhTImKTHypQaHJsGbZLXm_gXM-S2vKNKIkhRmwsr1od_e568zXW6Qcfe29o1FFnG_lAdWwusRevoOoZOqZKo9_-LOJ3hWyUANe0DfhQjtJ69h7m3P52suGCfAWqudvlnkRRhdkZf71w-3H2Kt12cQ8PnJlj1uzEq8WMQ833jwe5Dsuw01LtntS1mhJfngMsdPSD0vjBBxSbj1KSUOSG5Zbl-3BwPmc4E74YeKk6-60BzJ_BhaIP5h7fb5bAsjiH5QUjQvvhgP-PNgFlJ2agrIb_r7qHPzrj49fxYDlKTpAdGFYLnJZmotTdo2RoadD0XVEEgJUetQikEdkBGFdZzJ-J2uIX3WhsQ0III7ic1_VpEvla3THze5BNMJOLz-d5DeGpJVl3m7uL04gBl7-Wg9Zhke7-E2FE5Z3hBep2AZBUKFxTYslu7FgN8PB4VhS7jo-gqeCz6yLAN5pJw3w2KXhUSYT4a7cd1ltA_lz16O0gXYBmS8Q3U-X0yhd_BpQfV3of-6vn-0PA06xdlVu2C3nEZ58S0PfXv7tXPeVpRT8c2G22dgQNFhdjaMTOJrbOM3eE_Q9RVK74sLQWc96Xj146WAWoymGV3zYoEO_qgPRWdY8LzEYBn7xAUDPf2x3cDSoVGd5sP1uZSMFRnJQR1WCUUu6UXT4ceZrR0jaWsROzssCH9LivpvCzNfqjBqV0Wv4Uizcxxl3iYJH6H_ix-ZQFC6s4bV4EJLVxL43X-biBMkwLYTLD06H2Kpq2DgUkYMAWZthIB05tf0kVC3Vang4VRIiXhQKss9UYyKW45YExvx9sIxSMeCgy2pywVNbovdescpGYFjp13wpO0yYoPjXn3yC0uWSxjCfKn7FTCuVqpTde9hvSQVPE7fGHKijELj1SU0pP5lXtw2hquBzilGL3EqKZv4WqHGaLbyqCqLhWV4xyWdQ1DUamgnKczKHI5YJ2Hg_EL4t5FMs4HQGeCMumDX7_DFR20F7yabgb3XedfnhfNkxIstN3VfXgj8bCsATdAvsqMoNdMFZpNzN2JTRUU6P9cotVgFKdGUEVozjqxZ6QAFFsV2h185FYlEsMLOcBsdnwnU-byoxGk5jA0ivPw7oOR2Jl8mBBy_EIq0I9lJsVXmvP87ZHLfiCVOhHoOaC9QKMYGHy7DLO7MfRFbJ7Rm0Kc3gCcg5zPL1SG4gFQQ78KrKA9mqqgDu0P8DA2sMvM6DqUuY4Dbuu0ocTNxltP1_qFKpPSimEP7h35SY7QYXT6YvlpKNj6eLx2qbIxx2qD2czc0rhB7xSAGuklPZ2cjlKYOKM8fk7xCYb20hk1DyD-aFEzsGBKekmYvomRC4PyRZTqr_D2R39AzU5UBApzV-_5FfgWtWpR83Kpl4q9YfqCZXKoEyqRZcBEfYOoxmPcCWCV2XO3Kdsk8WzOIxM_CeX1fi-o6ijvDI2O0Rqe18XKYLH8bDjXQ1C82AVf12X1SsiPlalL5rkqgD-O9b93ruRxQo3PeeqvzFzctSBFxNsf0va-P_lH9PD3QNBo-wN46tjCHfc3u2cLMrQAyda6UM1G56P7Z1pbxIw27wBCjXq2BEyICWXM0_W-dSgWeWEW-opf2wlZ2LegYVVpdQEovHHkA-6yWChmzdPS7HKYzcIdqt6vTaqx8mP_NC01jCnvXEkf4YdKtMiJ-6JMhBH03Igmna2emB7MiMjxYKvhzOBS3HoYqU9wywwrzV3OcbRih-wUgxegyJW_YgMHzoNS3Wn2ZedwwL7MfPQNcsaszqXeK07wDjNmao9lwHyCyX81t-hUc3nPrpsdIZQVFxaX5nREE6v5LqxmhC30Q0y8X-jAiODO2GbFg8raV2sLW4Ba6qVOfUKswm3I1iF7MwZ_NUSkKbqqTc1oOnZlpExTKB5LrdhFMDMpY_9Qt84lz7laWLwwelLQLTeslAwZ6VRaePXHLDuvhoKxBhHB2j91SEokzyPbyQGTk5VO9Vhx6Nm3NYTkBCIgrPupgR7ybRgdpOuqhjJee4e8CyWFQsv410toH-Zu1UELBVVcqs2DIO_pBjsE4Dku83-oLuZ5miPRXWyx-4KokO7v0o4AO721nPA-cm9KEklhy9Sx7xk1MxBMHlnF_P7WlL0yt7ZDlW5nBG2C0Suk6DNXwY-7XoGOyIqRea35Otr6i50lzD7w26RiYrx1ly9CL9mSX0OJRe7ORG8zJcZgZfG8VCqN0eD47-TqsWUi-nLrIokw-xEGjynkrY-jPXA41mOs0SgM8z5Grgb8PXvrz3Rlcdbpyg-DhvcFxe9D1fwQF8Pwc-d9hpBQRNbKAFoFnJyU86qMXR4qz1xrO3VjqrgKuJIC6OtMhjHdwgUiyXSbbkObkft8l9eDCHXTR-hVpJa1VBKKhRJLjwpN0pqyAFVmiNctRwgcvX5GT8FXu66LLPfSeAo-nund9NDyMJeDAmmKEmYagbqPwL8LS65xmeVMh3E8jFZ8e64cngZ21QV1uy4g1biXwU4JDB1lBNwIfYvt_5v_sqLLb5eWRJLT3am-m4A9EfXw8SmPtmTkr6dopcL2bH-dsovK-t1gSp3ybDmOz8T12E7vJwLeD_2-11Z5UDrgFqmpQPTQj4ezRxBahJ_i0eQBHCaUHfhjkIklSc82w3oRPOBVpR5YX7G_mPTbaIs9e5x54zKnqxq0xfAAF6ybmG3BT16DbtM8BMJf4ZRmm-55E-j2R_n3jE-92mPR0jmQeRRyJJ8mJx1Q7FKGBIXtgL5BaWnZTf83ES8tWWv67uhMT_fEWYHSEChl9nuk5Rm7LP9xudOQ-8YWi9KP84EUoFIR1gJUD4FP207DGllTjPe1LsxUEVVM6HsRqeoDcDDXe_XS8pr6H7C3oGJaMhY0B5bCP0q29IlgRb8r33hPVmN3AliirRnxseQqh0u_2inL-gawYxeQpAnQ0sHL1mJ1x4U_X-wQZSlCdMLg7DVQJ3O19g8gQD2v_XilRjUmXehRp9R7MDoxN2RIVVQeBDhx4EEpWQNYtF9Yh6KoPxARZkoWP-n73NA2FRZwUfpHkqK0f1ZyEwGb1LGkP3y29zlJC3Df2jgXAxYJEDjD3i8b5YqW6lXCWPBAoloO4ue_c7-BaFazpHwKRhCFQjQf24BA2XbrKBHlqW6ov9tAHwcw22N7ezleTf1TR_Uu6lLwcBSxxeGenek8tbzdBFwfpCiygEJ5xxNHuFK0KBCMxeGSP90CyA-vqOVEUxOCNkDe9l0nwFH5H-hz5LWKMzHDIEqORf6aKD4oMh3TmN9HSXb86nrM9Tt1-4GDx-S5hiIbIwOxFapt2flnPXHCnMYDdZKuizE46yqa9xACmxy3MPuh-yqPzo-loPe8yUWzLlFJoKkhVlJeVb9wprfIN2uxbEAAJ_vAOL4GFRxkyVl1Fhp7dwTRvSu1fNpfff7vbh3xNi_GJ0t6QTmNBrgY9jZma6mGd8gkqQUJPZtqQrQ7iPdnUx_Ui6HjsrydHnrmHHSQXij3JYsOkByPQ3KHMWqJePAax2bE0XRNNt3LWSxStUr99DrVpFBjoxb9KP7nJEg7WG2NR59JLMM4D-N4siBsM20G1C7Z8Zr7w7klRig6eBGpucApACYzgcVWRmqMdeOhpuw2VrXWn3laR4CBGT4QyH0qrQYjhIN8zHdEJXZMbnhS0zLAD8aIY16J8aqJ_L8YFzUyXWRN7ZbVVAEptc5WkkRVzQPndyobyhUKzYKzYVNFEzczHUa6KBWvUqVuLNuPud0X1Gcw7FeUBUndozMlfDWjutf5oJcpYp16yI0lt4qF8DagiEzzEbcN1Wmn7kDBYtwQIXmALBYbP_ooPq0lJkzN2XxfuC6tE6xhAaexGRNekN8gw8rxebLk8Qmxl8bsffSl1rFzJVx1GpEKnW1bGyUmuay6_7CvnIKEHEjCKPAlibBIsGX6G59YhMO1dJp69iCLGuUifrLMar45xSU3IRMMiPEasXbH9MeDOhcWd2YcMph5xuo5L_meh1ycjpHBhU4Uoq0xAC5mcB8IZwQtz0PdJ18QTiQXL80dJK8-dFORfCEwoaiU21ZK3e2Vc0CZB8S0kg3WpN-DqxgCFx_qMEqQJBWBSrdAnPRfLuEofsxHIuz9y_oPK_KSomzOjEj9C0VrXgaRtJjKTYOHut_7Yj6htUgypmtMuVqveSyTW3mAGbQZBEuKN1C85XXbkg2AxB9YCPfSIDFART_ueRcH5LQkkpv87zTAE3qng1UbFh0t365_lozQIu1o7tN2hvAtrR8Z2JCX3k55ZQP4YPwYTywpQjiNNCmRPhWCGVFn7zn8b6xP6bhzG12od6UAp65jd6VFxa6Eijn_FVh03PqipSD8ECCuNOe7X4W1cx6zS7WiDjJIBFvZaBU_StDTasV-21qeHNwQ2V2SRWEIBu6Uq4nNldevZjB-BHawgL4671Foi-jU0011PTuue0D3yznp2PV3OsoM6QmtJ
+        - id: rs_057781a930a62013006b1b4fa6e1ac87d2b13aa6ef4d292601
+          type: reasoning
+          content: []
+          encrypted_content: >-
+            gAAAAABrG0-o1JGXFIU34lfPgj6NRYRcnciy8ARLoCEcLot0Rp-Y11tA6_X-TNEbDkxtO8LUgGZXxtvMsZFySIKaZiIG-WvW0OV316OENB3unrUI2Re9RM83iU2CVx5G4qJiOrNBDnB8ln_MRMvmenmg1pbGr6zEGTpPJ3FXUlWcACjWInln4DAQNPCKtK7cvEGi70oNJlVBJ5PUhZ5DZEDKuWT-uOHKupd2NUc4MgNxkOFEQPf6REegkKHkmEFMXsk7TeZe0t9mCZiy3O4UJJpIKTu28jGo2tVBG4eYzsgZv9zx5vmpSt6uf2cToSWZXFIBT4t0vtBMUXu4Be2YiLVTZyFjSot4_NJ7W4TgxtHNJ1EUyG6M4LAADno6rhdCOqkAo4wmMOwYFBB7p-b3glcqJcVTOPrhtM9qO45A2H8MrWa9QMvGv6k_6Ff1rF97MeHeVxmkMO6iwrgVWVdMULh8vba6dPFp9xXfAIvtdaPKc9i-oKd7JoNQURl-jD4yiSaNZF1Y6oK-S5tAvX4D3Pbxo7FNynQD6df_6j_16ZpGKsRxqGzJ85jV5JpeUW9f32Z3bkFFFRvHzh1C7S3_5zddin_MjJcBXuqSKE4-Ssje0ZLU2D2W9Y_PiV88wbVF-ReLXQUMAUZH9YYm6UjWw9pMGNGmciGckRw_97tDbzSwLGUINiB7iF2Yq4yIw3meUOkCI9W_2yAkh4uwYG9P_pCF1jIqFIw3JfG5UnfuqYcKbGs3r1pK2rIf--6geX3mrbEk1jkL7xxujvXIv46DAhjTbiXrChHeHZhQ8Ju5JiQQW5TxNUsCUrrrUgO-BygCS2edAQsEtE8KhBf8SLRdcKc0K2o3xE-ESc0U8NU7rpOHbgY60dbWReYgZVPuFP3UnA_Zt2CXNRfw2auiO6vxNE_l1eKPV6sR53qTkTh6jbBZlJvBUwHbw_4yVviFEgkgrp_hjVEfqVvzh6YnqxSuRiJ-ErHrtKgVZo3KRADtYUb3TQl8qbdH058CvUd5Mtoh05HEFZMpvb24BgDcA2HNPUYsCllObK0UkfPX7foBVEBs8_qipgyf9PKre4ieYtuYXz5_lW4-rMpATSgQuaPC_JNyAOiDCimqwBinNezto39M04sNhlc5sQkb8VzwsESpyjyhVmbhjdelrxdB8N4ceKrSl2wSsEMfZIji9O8AV1rfbhHaBnxGMUuCArezpExtLqpEzyeoFB1dAEOLi8lSn7fqJF8ze9RHD56xGSw_5jp8k_D8-4kfLEZGE4OxzsLzNWTkV7NLaB8hp-E_1bc4SRFy2SfoqHzGvwGAaaxiakaYRekqSY4P7tZ3o5yvN7BLtZ9ItkleWVobzR1vpio90xU5X9PBjSWoulYCJLVU8QwgrYkFQ3U6FPXch2nyhclo5I6QDNCnDwkgoJD_u7cqXwNiYWQ_1rLdC4yJvbr4xqlCdoaJ9iMvzWFwfTFwV465hsKxomEBk6SD5M6yRqm82zs6iiQhFP8PHwKBy7Ct0TCayBBhlRzTHdGPaxwPh-X0RWpUnesMNZwNIiARVK_NDVKC1aShNrR0Hgpzvsjtmsgn92DSnvJAGvk4UEzBF2--Pv3mCvRjSGmkLlamPoLhhIzh9PFBquhy-J17JR2b-JW324V8JDpUFCoQQ5ndLAh4AwKIx-VYGxSyhzcaSdry1J2Mq1psUZDKbKDlYafvsYtH-7osnnO1lHQ6JL55s6LWWPvWSnxf3YLfwVlu91HDe64kShzv2kvP_gSZ5EN6wm7EJlGHS_nxZGyfH2x0_MdnHMVgKXGBoTzJajIEjONIKVkNgZ4oThuPkPQzER5M-IX2968oOwO1rKQWBkHsNhQbuV_h19XSPIUz7CxCa7Dp-Yix4LJ0VzAPpGmEIxO5QjY1vRTjdvjwJGQbznmEpqQ2v_9BCYe1X5lLIbUz49VyLjKDjOBnO47uuORJ5lR2oxtUP7ZmSb-J26-KMgpv7qeMfGX5rX06Q5QZr1liBjaFtS3thbDZbl97KIt3zv79V1IB8zWRLUrmT-lqmaW7K5Mz0p1bneCvNp-2B7su2vN9oasWd3TCO0Pn5pI26PhNikHtPu89pXCsYXUxK2Frzjpl0MNTfzi-yjU2iVdg1XAVIoXgqiT2egJyjS55Plikpi_YLbVJTKTujnvQuREFWsa1wYd_1H4rrFBaRSPy9-gga1PYNP9G9gr5iHTBjJFawYr5ScM8fF9vZOQwtu9Wy7ueWCH1d7l_W9GiWRpCiF9C7Upmbn8NBqCT-MbrGYQ5dSiwA4NVN-ZHMD6bhpmSjBoGtywWb9gl49DAuEqnAMik0YBsfJUuDLYEaBP0R8P4FP8qp7jJvANEwFdugjzPjoTsAzpRwKdERypmZx38Oomk0kw02fDC--p0t-Mex114MotU2N3FUNHQwlfNL_uoLR9SaHO4sjsRbGCi65LDGP4rjMauBkUTp_Snf-5yRpAYT243QvOojCdLMOirR7Dp1ljVV5pWR_yHXCcqPQXSEn1ZrA5yD9YQVX39keyrDxE6IQLFAAOVqD6q-Otp2dSNg_f5CHOzIdlL_AjFirERoeaurWlcXllzMT8NKXl6zGFJxvNo3wPOiRVhMyKVfT3vfNlAOM9Uv03mJGehm2SYK8eCvBiWjcx8yFIaOvHkeuaj1lRSlZVKT5SsPvL0ru0fyVMVZewo7wPZpHmnxfZjewFzwXH43j-Jbq-ircsBSoHrUqYv6G7kVGh1HTWa8fj_A9Po_nqX-E3aqpsyWJsjeltubKOsxDNDV8penB0K5f_tLuhLfhmji_ZWfvtpcziG1PNuvRHc35IBYhbK-2Ra9u33EpeRs6mR5U1HSI5k08I4pYyB-vC3_54XcR6BFtmFpkHzwhHDXspGKdKTlcoObQkqZoGFUMKWO5lHgOA6LoyWafGK-UedarqK5tg_x_xcUbfcCHzk_THvpMij3MiKxL8r-o2T4F8Ed4DJjCd-Uq9hv77Jlyiep8qoL93FjZ9wFTgxiVWa-caEyIFEcmkyfQnINViO_VvPn-d62Lsq9y37g4IQFmkxJCbDnIk0fxTBnpMl0asuRt0zJKbUc8pphY-PKgtrdhylz7VJtHEI_XsqG8_UO8mNQIWSfY8nX7M7X8YyoftLbCXChbh2bDN5nkIjoDMgNDNv2FzwFw8mydKD4gPfY51QjDAjHtBt_0BsClKW9UlT9gL4DRS3BS_8uj24tN5cNzy1kLBdzHMbPC5UaLXC8ZT6ManpAA88l2TcRHvM5k_meY1ALyf36JofPXQ1iuLK3yEjwtK_TQ==
+          summary: []
+        - id: msg_057781a930a62013006b1b4fa7091087d2b3b33be8172241ed
+          type: message
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: The forecast for Rome is sunny.
+          phase: final_answer
+          role: assistant
+        - id: cmp_057781a930a62013006b1b4fa7192c87d2b7249ce7096234a3
+          type: compaction
+          encrypted_content: >-
+            gAAAAABrG0-nwApR1pJ1VuR6QplhMn1w8RAepcq48RfAqKqXxWmnLgnmOnqUfbKz4Ch2rlvg4qXyN6tbGED2eS1J_-ObMtT_iXhOqP1QzEiNQOGpkqQGm3AlvhWQ2qdNEEZIVrLFoAT58ZJu0TIBVeJ0z8BaQPNVs_1ZYaylTVKpUL845Mf93Zgln3O3hr_LHJDhuhUif0dyZidcKa8yw9qYw05CQMP3wqSLEOUfz2qL4VLde7e-h7Wk7kmIIbwx05mKVICpGH15O--crl1X37fpSRRWUVb6Z190z2viYBDBFR-cfIAYoklv0jb9_GKkWGo6GlHyp4rlLKJRG_DKpP6xPXcsiMzvSV65OJ9rNPNN8jxHOTJrcvNzBz9yy3tr4rLflC3IhfwOPa7ffK1fz8DFeMWsp7y1iLCfZhNd-5yuweA5dKzUuy3qY631q2L1t4Zr1_iPBeUrhEOpYmbaQyhZ8hgKzWrtJAuAidQ593YGUN6IdHEbO2-lezI5kuiYpvWEbPIZmeqb1Gy0URZTAzbgmT7fzborrEBimqZ2PJQ8fcI37qc4fckiAwvyVS25CN2nKH2kuBqTcKgRiqv9OaLfGyL9YrL637aX88g33t50UxUHpMdLK2lQTAo6WyidfcNWrwNJf7BkWQsYCvHaPveM8O1tQoXN1MC4m3yOf5WxVMgMqEOR8TuWGmYIudOZ1PaiZxkwgFp8jP8wIQxqFUT89xpg5GP7SEffqgRizq4gF3Cnp-l87DQWjhYahRbpX6VLYkEPve9bF7RUaCFgkiqKqg7IgtEbV5iAHsJ9AyCBoMYY8ZzJRCiJ6rh-sEQLWuWVnzP3wnKSqRYo6A4jNYxdBxtw5aeZm8H_Mnna-s6xN3IcC5xJN9nrg57MLy-MvMAyyegZ4euJODSiceR2aWR7VhBfivGR7u4EuL1E_V2r8KltrObImttoPaGmD21nDNx_F1D-U00Uf4evUc4H3qOz5x9805v7SQt8wrh-aMv2JXJO2nVWHLGLUyFXvV2Enh-mgp9tEsVM0xl_Bftavp0HxJuSErxlpSku671JmQeQrkY-7t1FCLbTlgtJjn4VofwWbN_diOHgIAa9AkcnDQ_kHG3JrVXBQOUdm49-couGUqUswIdpcxTgQX4rHxEymuP_t1yO8V8-u64GAuY2se33uSy23BQZNRATldx0jrbwA6fzaPgzYohJdiahsK0BD0LS1Sm4YiW5Vo1Nes82vFCQqA4FQJxvnUgmCza9rWg8XqKmyoMOrJDN8ZdpidUq8W2lSdcJUvuv3cquytCbUAePplcVf0gpgUQKoyT5mLpyAEFUMT8lI8IQB_kiTH01YbFJE5Cu7Sw22W4vmR0V1htK12yRXGeLCshAV6RI2ETXP75rKenz7StlxkiJCPwwF0VcUVqKUVa4m0KCKVgpBrcC92-er1NWijH1WAZlKz5K7IAjIdnbylUCg1zZ8One2vnUn3N8gucARtyZjvLxLLI1TINPFiWKXgurWv3c-lB6NrC42gQXkf4r5thNslKGTIFbD2C5SiNAaHVczhHxr6yMhUpWe3aWP360p3e0XfRCB_lagxydnzM8rflr-pN4ds1vTW-13ffzWrFDRHUWhpNgQh8Eedh0W4aqDQWO5f7Rw5qF2HpqUGYvUL1HEadVgXIFP-rxx3oltROWPmbD8KpfB7xSM7EUdeqtj3kS1EGvQIFvZKBmRC7j9XZBdj478wMM08AZJnFfz-RD-nBDHWh7BcfO6TTSMwIpjN1-IvEwgqSD3hJOsl3sNBvUSjV0Uq6ikhVhYGLgX4eyj6zhJ_e9IaI9V5ltDFwZudvnksiTN2Zw-MfG6Mrg160d3zOdahszh__S1g3SRkJatHiylprXNaHiS0ZDO2uPGD_Fj64TLJ8dN8PlpoL9DAyjr4oneYmZ-V3LvvXfkMHgdYAcJsyqK9eD16Gor-iLkmhhgfdmc9Ptu6oH1VNRnuiITIgj9af2gVGzd43aCrRHHtjJMW_nQwbT6hI5WMVP55csW7BPW2WX7seXjeGRZRggYk7e3k7HAo9qeICMqNGRXRnaZRK5t4GRyOGZXBxvfCqFBP0QFcWrq9NMcK3z_ai7vhhZd8XcFEqCLfyjUE1nZMc9Mv9p0A0AfEMhUgT1wvdDS0UNsFA2aa33YxCvkoK_nTmTRKkBOkM-0nBOwawWI-6Qasplw8EjCWKuqtgYUSpdjUuG6MqqWaYUGddzskJIGXWF4P5ClauI3CiJCHQNOUMgzCmr9jKJAm0D_dfPrSXrW_-wPlkukG5MYD5sKruhgJq5jOGL68eoz0F17Px4zLH98dn-kkIzkNZZir-_zI4aZN6NjRlDAk-ePe1TLkpFVqxjrvARCpqE4QQ_l9ZcKCCXyNHo8WdHCKWA9WXL0T8va0RR1dQKTAgh2kEL2bbsQwp2rPOb6fs6vXrOD3ZD7E3clg_UlBOOvkck3Zn7nx4WEHjgseTcT1bBLU4rPoaqTQyctTOROG3IcxmxU8S7G10vGFgE5-Grsjbslh1B9_zSF0s3p_Mi7l2UhbGdBBQLsTReOao-usXA6MoT-5Nk1Uu385ijk_vLGxhRTRC9aTcR_jPo6Cd9IdgkKiktEk9dt9Xsm7NIGXBaQIKRnnGXDDTCW5HVQ-EfFfV1ytoeoNup9hsZBzaRCQZEvGztdP5ex-KYqIkFYXUaKPrdW23nbiJrOZhya3DWumulDX7DWVm7CEvm-lBwrPgB4pHIF8hEDYQtA_r2-g_JfCP1NCFaDjpRKGhcG6IyFRStZpO0cfGpxRfgBdRaS6nycnIaV4-JeU1gc-wTPKd9v8y41fyaTw9ZVfWl_5drupmrfxW97QG5XuZFeolEu8MfDPOt4lwuAcBgTh_oFerWSGYSM8r8XUVT8WilPA37NGgsmoqzPp5Q530N2VMq_VAow-eVQYCWG1e2muKiNOH2NUVAFh8jxmeLPykd8pvyLPQs3GQgx8h-cZd4GICkVwIUX5-C7uUnO2TmsGEOMKFe744-1ZCUX1Wl6igxzl5A5M11qAbuvvk50IoeQFyhB4dnKhqld-lQhZuFycLECvkJzDpBWZCoz15A1_XdznxCqCpi50pT8UHEajmV1OGDJXIAwUKHTYUsuRjEiuhpy8S3GImkBiZ5wc5kFd43N1SCUpjIwJdTzAel-4vsZiAf675mg1mPJOVSQ_XcIhSr59vZHdPE5gltzFSyIkQZAEZo35zJYjWyTAgOKvgekKNuf7Yfaupx-cHo3BRJ59qYZwXZ2l3qIEf8CHGqxbGx8eMJx68CgWs1KYPia2-sDf17UNRFu-H4c6OPG0k-Zzr3g3MSgL8HE4aOQa2eQyqXlCffI4nWoAXDuJ_TfIXutOaxXQ1mIEVWv1GKoz51LFUM1qyGOjr7GnE_8BBMQl6xp9dFF8fhBEAFbpe7JGVZ9BxpaWAmD_EGUalfx5VnPSaSMsAvYfJwxv8x67XpKWc1DQe4n-gvwlsE7-OKXbEFWkkkZXJnOD0JcJwLFKBtEN4C6cwAN9ZMxClnJktxHSQmlWTcnE2OjOd6dv6m_6z89_Cz5Cd7rIwlWYE4bfmO4ySEu_p1Ra2p1VKarazXsTsSYqA0djbXKObqt6jMfyHg_Z7U7Tl0_CHvb8PFhEo8kpxhdbwf10TN34rs-3UOzkN1wXYpnRGvn5zLyCvny2pqlX0cOz0XX2EizC26zoAodQHESpDOe8ym4QeRy5ZPDyQx_FHJZ9kv_DGlJjqYwYxarpVK20wDdjdd8tjE6VL3DS0h89CUW-rvQurKC7ACwLfWG2Cb2A3YS6lintSX4OtumApIojgWXYqXLRsLyGK9pKYmV2ypiJ3APYlyf8tz7wBQd_jJqMgpmvkTmUWM-CQX9rEcKpYrfers5ME83gC0D5l_I0bacIgRTkYn_dJfqSiMHvwDBaBPE9bFqORKUN8KewmkG0RD13kRT7yzzOVZMp0JPWfq9C3UlFxkj04k1SWrRpxeQOfF2ua1zdodluIIJcM9ho_5UWF99ftoWMu_VNTH_Djxj6IkjTteKdt400Ard2QBMp1AFOf79eSAzKuyM50flbkQgrRMXIumHOOzoA63P_hjsepfRv2X8OiDciMmm_tk6bEAwx792DJ6LDrfBraJEIcFCCIhN2HOTdOhVZo9iSdl1Gphzs1mBPv32nt9rc1oP01qzPVLF6guwUk8mv3ah4NnybHBsbGWuq9JaOzwdr4NogrVH0-EPXv2oHSKitMfGa2MSRu1SUkKctUs8TVV0MCiIj7ryy9SmbkIzlp5suTC1W5vz_uH8XvfrayFGtniF5BVOOaMJ38utwKyMmEHD5TR626KPDmui2KFTNwOckZkmmZADFMioLyhakVGsVWSV_2fmF9IqYTLwSoFWbbmg0V7jZV0vZo61-oPUREorrEW3mSv_QQ4_QJJ0lZx0WjV8VOIVcc5f6ZJ5MhYMyz1x04jTz68aQC-cN6eK4bgazi29Na6_drAWxLvJ4VfDb3ZBA5O_xGUKai0yKbBWQgLcdNQ7fu4pPcDsth9wwoh2d1DmXrEv_pdLAWNARvSSIa-1ytdKnYyx0zWTEdYpK17vuPl2gwZDVDOVhVOdAyFNq6wtteDCzpJsxUiaUTFJBOWsB-C1UT3IQGf7bYW32gHTyqjwFlPAAd2sAh9wcEG0w61ZSif_6kfxtNW8RibPixR8ugWvGN6i0Oa_dTuwUscw1DUdy858r33fK13GJfN-fP5vFkq8fN5M2I5i172evSVkB45o2Zr4vQ7CKdxAivLHJch_mH0SVn1pHtKJDgOMVZiGEjXpMpSEoN5WKZZkzJ7hTdA0CuxpN5poDQSItx0zTKoRC9_TYZ1dx4zgAtwRUoJk25LUIArrO1tpXPhEtGyiL3rCWERq7J660NrbhfrNVy-OW8kjP57zBEffe_PhzH1OFvoWtCEtLJWab5XRZ60RYT_v1Z5uz1r_Flv8-s2lPgstdW7aveJrILPSgVoezlehn3MJHTbzsow77b-TEO8Xl9FNqzv4TkCDXTaOyd4vVGE2bSxpnGyWj5hzhCRue4bPd4C2h6iBC3ZzuJont_vDawrtQZJEwStC16I5iSf2q41sfq2QUMGT0ZXxXAz_fjgrgg5Fy6MAm502Tb91wpqdqre3YayMLKm0nivQv8HorlatflA-znxE2616zz_sWSSaLDBAYPb-1jsP5vA4b7m3RMUPWbrUFmBAhOicXKamBG1s2yBTs6E_So88rbQTs9eq6ccDytzt-_5BHekwA9nMDWiChO9l7sYAj0vhiqJfYc5uU5_fnA3jDiDriEdp7cb884rvisBKaT8xJQD7oMiA3G6ZwfTSOLesaOzvyJ4N0k8sPk9aEEzptTFLYQe40yem9Dk5VjQUw0LdpWiU8ftTdjnNVk9gB1QvisG5zQWK9f0OfJignclSig90U_DFjcCgBMoBMsLNcP-sSHi0SX5ezn612pIe5K_Z07E0GGfK_yqko42vaEVjBC3wz2Gb-cYM_hX6Nf19dm-6VCr7iAl7Kl1mCZplWXCOgjEwj6QgnQ0-IpcuEegLvmGTi5cacfGeL1JbLWvbrFgigchahQpKmbo2lytsh3hodoaULWd9U3zk4P-NzbKOMsphPOBMZJO1bFpP24MZaa0fVGYe7mPQ8G_lzsobd-IgYGmwaQhqwokw4v_2CJaAl6fIQRfmJVDV0ATV4PgpcXhlnNsh1S2cUJz0h3XsbL0IenaQIiur6QBxdEEe_PsU2mRk57p579drY0_ETijphfb1nGS8UlEVz-Dvg==
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: unavailable
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_057781a930a62013006b1b4fa1fed087d2a938974e3116b459
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          name: load_capability
+          output_schema: null
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          strict: true
+        - type: function
+          description: null
+          name: get_forecast
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 10785
+          input_tokens_details:
+            cache_write_tokens: 10515
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 10515
+            cached_tokens: 0
+          output_tokens: 43
+          output_tokens_details:
+            reasoning_tokens: 30
+          total_tokens: 10828
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-11T01:19:36.291013+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "7846"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-luna
+        stream: false
+        context_management:
+        - type: compaction
+          compact_threshold: 5000
+        include:
+        - reasoning.encrypted_content
+        input:
+        - id: cmp_057781a930a62013006b1b4fa7192c87d2b7249ce7096234a3
+          encrypted_content: >-
+            gAAAAABrG0-nwApR1pJ1VuR6QplhMn1w8RAepcq48RfAqKqXxWmnLgnmOnqUfbKz4Ch2rlvg4qXyN6tbGED2eS1J_-ObMtT_iXhOqP1QzEiNQOGpkqQGm3AlvhWQ2qdNEEZIVrLFoAT58ZJu0TIBVeJ0z8BaQPNVs_1ZYaylTVKpUL845Mf93Zgln3O3hr_LHJDhuhUif0dyZidcKa8yw9qYw05CQMP3wqSLEOUfz2qL4VLde7e-h7Wk7kmIIbwx05mKVICpGH15O--crl1X37fpSRRWUVb6Z190z2viYBDBFR-cfIAYoklv0jb9_GKkWGo6GlHyp4rlLKJRG_DKpP6xPXcsiMzvSV65OJ9rNPNN8jxHOTJrcvNzBz9yy3tr4rLflC3IhfwOPa7ffK1fz8DFeMWsp7y1iLCfZhNd-5yuweA5dKzUuy3qY631q2L1t4Zr1_iPBeUrhEOpYmbaQyhZ8hgKzWrtJAuAidQ593YGUN6IdHEbO2-lezI5kuiYpvWEbPIZmeqb1Gy0URZTAzbgmT7fzborrEBimqZ2PJQ8fcI37qc4fckiAwvyVS25CN2nKH2kuBqTcKgRiqv9OaLfGyL9YrL637aX88g33t50UxUHpMdLK2lQTAo6WyidfcNWrwNJf7BkWQsYCvHaPveM8O1tQoXN1MC4m3yOf5WxVMgMqEOR8TuWGmYIudOZ1PaiZxkwgFp8jP8wIQxqFUT89xpg5GP7SEffqgRizq4gF3Cnp-l87DQWjhYahRbpX6VLYkEPve9bF7RUaCFgkiqKqg7IgtEbV5iAHsJ9AyCBoMYY8ZzJRCiJ6rh-sEQLWuWVnzP3wnKSqRYo6A4jNYxdBxtw5aeZm8H_Mnna-s6xN3IcC5xJN9nrg57MLy-MvMAyyegZ4euJODSiceR2aWR7VhBfivGR7u4EuL1E_V2r8KltrObImttoPaGmD21nDNx_F1D-U00Uf4evUc4H3qOz5x9805v7SQt8wrh-aMv2JXJO2nVWHLGLUyFXvV2Enh-mgp9tEsVM0xl_Bftavp0HxJuSErxlpSku671JmQeQrkY-7t1FCLbTlgtJjn4VofwWbN_diOHgIAa9AkcnDQ_kHG3JrVXBQOUdm49-couGUqUswIdpcxTgQX4rHxEymuP_t1yO8V8-u64GAuY2se33uSy23BQZNRATldx0jrbwA6fzaPgzYohJdiahsK0BD0LS1Sm4YiW5Vo1Nes82vFCQqA4FQJxvnUgmCza9rWg8XqKmyoMOrJDN8ZdpidUq8W2lSdcJUvuv3cquytCbUAePplcVf0gpgUQKoyT5mLpyAEFUMT8lI8IQB_kiTH01YbFJE5Cu7Sw22W4vmR0V1htK12yRXGeLCshAV6RI2ETXP75rKenz7StlxkiJCPwwF0VcUVqKUVa4m0KCKVgpBrcC92-er1NWijH1WAZlKz5K7IAjIdnbylUCg1zZ8One2vnUn3N8gucARtyZjvLxLLI1TINPFiWKXgurWv3c-lB6NrC42gQXkf4r5thNslKGTIFbD2C5SiNAaHVczhHxr6yMhUpWe3aWP360p3e0XfRCB_lagxydnzM8rflr-pN4ds1vTW-13ffzWrFDRHUWhpNgQh8Eedh0W4aqDQWO5f7Rw5qF2HpqUGYvUL1HEadVgXIFP-rxx3oltROWPmbD8KpfB7xSM7EUdeqtj3kS1EGvQIFvZKBmRC7j9XZBdj478wMM08AZJnFfz-RD-nBDHWh7BcfO6TTSMwIpjN1-IvEwgqSD3hJOsl3sNBvUSjV0Uq6ikhVhYGLgX4eyj6zhJ_e9IaI9V5ltDFwZudvnksiTN2Zw-MfG6Mrg160d3zOdahszh__S1g3SRkJatHiylprXNaHiS0ZDO2uPGD_Fj64TLJ8dN8PlpoL9DAyjr4oneYmZ-V3LvvXfkMHgdYAcJsyqK9eD16Gor-iLkmhhgfdmc9Ptu6oH1VNRnuiITIgj9af2gVGzd43aCrRHHtjJMW_nQwbT6hI5WMVP55csW7BPW2WX7seXjeGRZRggYk7e3k7HAo9qeICMqNGRXRnaZRK5t4GRyOGZXBxvfCqFBP0QFcWrq9NMcK3z_ai7vhhZd8XcFEqCLfyjUE1nZMc9Mv9p0A0AfEMhUgT1wvdDS0UNsFA2aa33YxCvkoK_nTmTRKkBOkM-0nBOwawWI-6Qasplw8EjCWKuqtgYUSpdjUuG6MqqWaYUGddzskJIGXWF4P5ClauI3CiJCHQNOUMgzCmr9jKJAm0D_dfPrSXrW_-wPlkukG5MYD5sKruhgJq5jOGL68eoz0F17Px4zLH98dn-kkIzkNZZir-_zI4aZN6NjRlDAk-ePe1TLkpFVqxjrvARCpqE4QQ_l9ZcKCCXyNHo8WdHCKWA9WXL0T8va0RR1dQKTAgh2kEL2bbsQwp2rPOb6fs6vXrOD3ZD7E3clg_UlBOOvkck3Zn7nx4WEHjgseTcT1bBLU4rPoaqTQyctTOROG3IcxmxU8S7G10vGFgE5-Grsjbslh1B9_zSF0s3p_Mi7l2UhbGdBBQLsTReOao-usXA6MoT-5Nk1Uu385ijk_vLGxhRTRC9aTcR_jPo6Cd9IdgkKiktEk9dt9Xsm7NIGXBaQIKRnnGXDDTCW5HVQ-EfFfV1ytoeoNup9hsZBzaRCQZEvGztdP5ex-KYqIkFYXUaKPrdW23nbiJrOZhya3DWumulDX7DWVm7CEvm-lBwrPgB4pHIF8hEDYQtA_r2-g_JfCP1NCFaDjpRKGhcG6IyFRStZpO0cfGpxRfgBdRaS6nycnIaV4-JeU1gc-wTPKd9v8y41fyaTw9ZVfWl_5drupmrfxW97QG5XuZFeolEu8MfDPOt4lwuAcBgTh_oFerWSGYSM8r8XUVT8WilPA37NGgsmoqzPp5Q530N2VMq_VAow-eVQYCWG1e2muKiNOH2NUVAFh8jxmeLPykd8pvyLPQs3GQgx8h-cZd4GICkVwIUX5-C7uUnO2TmsGEOMKFe744-1ZCUX1Wl6igxzl5A5M11qAbuvvk50IoeQFyhB4dnKhqld-lQhZuFycLECvkJzDpBWZCoz15A1_XdznxCqCpi50pT8UHEajmV1OGDJXIAwUKHTYUsuRjEiuhpy8S3GImkBiZ5wc5kFd43N1SCUpjIwJdTzAel-4vsZiAf675mg1mPJOVSQ_XcIhSr59vZHdPE5gltzFSyIkQZAEZo35zJYjWyTAgOKvgekKNuf7Yfaupx-cHo3BRJ59qYZwXZ2l3qIEf8CHGqxbGx8eMJx68CgWs1KYPia2-sDf17UNRFu-H4c6OPG0k-Zzr3g3MSgL8HE4aOQa2eQyqXlCffI4nWoAXDuJ_TfIXutOaxXQ1mIEVWv1GKoz51LFUM1qyGOjr7GnE_8BBMQl6xp9dFF8fhBEAFbpe7JGVZ9BxpaWAmD_EGUalfx5VnPSaSMsAvYfJwxv8x67XpKWc1DQe4n-gvwlsE7-OKXbEFWkkkZXJnOD0JcJwLFKBtEN4C6cwAN9ZMxClnJktxHSQmlWTcnE2OjOd6dv6m_6z89_Cz5Cd7rIwlWYE4bfmO4ySEu_p1Ra2p1VKarazXsTsSYqA0djbXKObqt6jMfyHg_Z7U7Tl0_CHvb8PFhEo8kpxhdbwf10TN34rs-3UOzkN1wXYpnRGvn5zLyCvny2pqlX0cOz0XX2EizC26zoAodQHESpDOe8ym4QeRy5ZPDyQx_FHJZ9kv_DGlJjqYwYxarpVK20wDdjdd8tjE6VL3DS0h89CUW-rvQurKC7ACwLfWG2Cb2A3YS6lintSX4OtumApIojgWXYqXLRsLyGK9pKYmV2ypiJ3APYlyf8tz7wBQd_jJqMgpmvkTmUWM-CQX9rEcKpYrfers5ME83gC0D5l_I0bacIgRTkYn_dJfqSiMHvwDBaBPE9bFqORKUN8KewmkG0RD13kRT7yzzOVZMp0JPWfq9C3UlFxkj04k1SWrRpxeQOfF2ua1zdodluIIJcM9ho_5UWF99ftoWMu_VNTH_Djxj6IkjTteKdt400Ard2QBMp1AFOf79eSAzKuyM50flbkQgrRMXIumHOOzoA63P_hjsepfRv2X8OiDciMmm_tk6bEAwx792DJ6LDrfBraJEIcFCCIhN2HOTdOhVZo9iSdl1Gphzs1mBPv32nt9rc1oP01qzPVLF6guwUk8mv3ah4NnybHBsbGWuq9JaOzwdr4NogrVH0-EPXv2oHSKitMfGa2MSRu1SUkKctUs8TVV0MCiIj7ryy9SmbkIzlp5suTC1W5vz_uH8XvfrayFGtniF5BVOOaMJ38utwKyMmEHD5TR626KPDmui2KFTNwOckZkmmZADFMioLyhakVGsVWSV_2fmF9IqYTLwSoFWbbmg0V7jZV0vZo61-oPUREorrEW3mSv_QQ4_QJJ0lZx0WjV8VOIVcc5f6ZJ5MhYMyz1x04jTz68aQC-cN6eK4bgazi29Na6_drAWxLvJ4VfDb3ZBA5O_xGUKai0yKbBWQgLcdNQ7fu4pPcDsth9wwoh2d1DmXrEv_pdLAWNARvSSIa-1ytdKnYyx0zWTEdYpK17vuPl2gwZDVDOVhVOdAyFNq6wtteDCzpJsxUiaUTFJBOWsB-C1UT3IQGf7bYW32gHTyqjwFlPAAd2sAh9wcEG0w61ZSif_6kfxtNW8RibPixR8ugWvGN6i0Oa_dTuwUscw1DUdy858r33fK13GJfN-fP5vFkq8fN5M2I5i172evSVkB45o2Zr4vQ7CKdxAivLHJch_mH0SVn1pHtKJDgOMVZiGEjXpMpSEoN5WKZZkzJ7hTdA0CuxpN5poDQSItx0zTKoRC9_TYZ1dx4zgAtwRUoJk25LUIArrO1tpXPhEtGyiL3rCWERq7J660NrbhfrNVy-OW8kjP57zBEffe_PhzH1OFvoWtCEtLJWab5XRZ60RYT_v1Z5uz1r_Flv8-s2lPgstdW7aveJrILPSgVoezlehn3MJHTbzsow77b-TEO8Xl9FNqzv4TkCDXTaOyd4vVGE2bSxpnGyWj5hzhCRue4bPd4C2h6iBC3ZzuJont_vDawrtQZJEwStC16I5iSf2q41sfq2QUMGT0ZXxXAz_fjgrgg5Fy6MAm502Tb91wpqdqre3YayMLKm0nivQv8HorlatflA-znxE2616zz_sWSSaLDBAYPb-1jsP5vA4b7m3RMUPWbrUFmBAhOicXKamBG1s2yBTs6E_So88rbQTs9eq6ccDytzt-_5BHekwA9nMDWiChO9l7sYAj0vhiqJfYc5uU5_fnA3jDiDriEdp7cb884rvisBKaT8xJQD7oMiA3G6ZwfTSOLesaOzvyJ4N0k8sPk9aEEzptTFLYQe40yem9Dk5VjQUw0LdpWiU8ftTdjnNVk9gB1QvisG5zQWK9f0OfJignclSig90U_DFjcCgBMoBMsLNcP-sSHi0SX5ezn612pIe5K_Z07E0GGfK_yqko42vaEVjBC3wz2Gb-cYM_hX6Nf19dm-6VCr7iAl7Kl1mCZplWXCOgjEwj6QgnQ0-IpcuEegLvmGTi5cacfGeL1JbLWvbrFgigchahQpKmbo2lytsh3hodoaULWd9U3zk4P-NzbKOMsphPOBMZJO1bFpP24MZaa0fVGYe7mPQ8G_lzsobd-IgYGmwaQhqwokw4v_2CJaAl6fIQRfmJVDV0ATV4PgpcXhlnNsh1S2cUJz0h3XsbL0IenaQIiur6QBxdEEe_PsU2mRk57p579drY0_ETijphfb1nGS8UlEVz-Dvg==
+          type: compaction
+        - role: user
+          content: Get the forecast for Lima.
+        - type: additional_tools
+          role: developer
+          tools:
+          - name: get_forecast
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            type: function
+            description: null
+            strict: true
+        - role: system
+          content: |-
+            Answer in one short sentence.
+
+            <pyai:context id="capability:deferred_capabilities">
+            The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+            - weather: Weather forecasts.
+            </pyai:context>
+            A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        instructions: |-
+          Answer in one short sentence.
+
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+          - weather: Weather forecasts.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        prompt_cache_options:
+          comparison_response_id: resp_057781a930a62013006b1b4fa543fc87d2b047bbb1cd29719b
+        reasoning:
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - name: load_capability
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          strict: true
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "2716"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_057781a930a62013006b1b4fa86d1c87d2b12febf1ace9100c
+        object: response
+        created_at: 1796951976
+        status: completed
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1796951978
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: |-
+          Answer in one short sentence.
+
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+          - weather: Weather forecasts.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-luna
+        moderation: null
+        output:
+        - id: cmp_057781a930a62013006b1b4faa5e9887d281efe837b6020f46
+          type: compaction
+          encrypted_content: >-
+            gAAAAABrG0-qKzdkmwUDRxNS_Y8ity7t4y_pjk7nzAd86XwD39V5xGFixAgPoKrVvDuhTU1WKsVXpStMsgwtDnoOESFDA5sXPucD6dnbMtlkhmXsPjf6FrzdQM-HCIGq26j7V1UTfdHh9X1poa2aCRBAO-XSYBgqwY1arE3AKO9A0v1Mg9_t1UXx_pgCCt_yr5hEuD3cBHBR5nqlr8R_L6Qf9zl6fVmfkx09BbhoGbnYEFTFqzcv7011HRpoTaR2bUxxjgQxO4HZLz4cNUhFONVuLfhIyIxL-Y__cUWXE9tvZYvL2i9mdUFqxJPaOq_pZaskSBZTHoz2Tpxql2MaualK2j1Yp3h2-8a3hZrXTSYatYIuDQ7Qvwm4DpCJzlNelrTnAO8rN3DJEwLmXudpqbO7lnxeEEqNw_WLB4PNRELPiFLHSukmC9v5DBN-OgMQw4SL7awT0UZWCXN1LjKa3-lJcH0lmzKr8SepabmnW5pv_Adj2l1CYI98fB-nMlHuLLLB8UblH-Ftd17WPV33xKIQkvK35rGPGZz42F-XRUpFp53zp4jHU9GC8Kzi2RsdlhhDn9GXBtUs1Wly_JSft8HvIj6e05ICS2jS6-9m5JvQSfKEPyO5BR3HtMgrfrjnY7zyM-sgKTWHQ8E6cca8Gbxqh6-aCQTjN5DkMqPdv7bmULut-VPOJeCRsjDLLaMjih1Pvt5IMcoFLG6vJKW6xiirw6BkEZ-40p4VvnvJobnvK5jbbQ7Zt32RY-A8E5C-UTz6lgzeu9zFtxAV8FwkaDT9Gm_gPDAQri8Nbs0xxeFTxjom4BkDjL7_kKcrKgfquP4BG4NKiooz0-ObSXqqw4DS_oFhMZXFjQZIgx1UdlFqVCMDkgseLt_r29SfwmUlslnl4eybDGAKJ2jX3qPIXT1cOciS5kSqbmwqKLm5_nMRXXneGt-GnB602P3Qyd29-qXUN_Lfo2YA1STLahgs3w4jw1tE2yq0cbt211ISX9OwQu9XR5s7PaQc-FcXC-KYiTEtUiOIonaM3wGAMEjOrOzgXaRYefLwW1nHNhFaLblFQDkWA5EF8CGKGBRLaefCP2gZPsIQhzv_a5onFZJ2Mpx11Bk-Mk1TI332VT0F3wfCj1Umz4ClJRAapfd9zfoNsiQ92voNGxHnBhDNfC4wH7ZW_ABf6VnrMhPzMre28VKBQ_aHg5ZzfxyB_BQtXMgtmyY2-ocLBoEqTgNy6UYw9NAP7mGbvLtj6XRm_ZcIoFXY9ZJAexi9OA6bKwlsTJsazH8t4p9_IvWOdOq7xkCtythSEjpTSNEYY2wkIJG8qnE4BhONfrB2k7Hcoi-a2jMImOUNBbdV3C7IjgdJ98_u798wR7K7Kix3vatjXrWoElLrMH0kkL5LHX-UmsuHMHTnbmnk0vzVmiNYUmlUk51XBEyCQvOUwkNDOorTU3NiNYN5JOL5hY4naVh8VCcOxKfO1rHiTBvbKCgjfGh2bLyVEv7ezkTHj-ipRDciMZmy1l08_eWLtHvC30K8zY8329H_u7EnyCrQRtprzklmC9mn8tcpFakPNQe01LXuB2UKOgeEtBQPNWw5cGnvsimlSzD0ud3TkaFko6Z7ztb1TR2EogtO774tuiat6YMQThvLOQWIhiFyGhtMjBYxNxeMb-zKM1CSpjRMN_IkBsQD18QjYQlM9eUvFCaHT5DIlCwUwP45Yqxlwa5BIWQ_vz3897O7UjCNQjVygSyJpi3yzLruTe2rCy9iXNvQ17QIIGaRgxm8kooLiBwn6fcnyGe4eXVPpF15ceyeJ5Bg0j4eU-MH4r6ghT7h29G9rllx09p3DbbPXXSxDIGcwx8mU8J6bQ2I-Ig2stcIvJtLXhZplbKUSub1ZnIEC5VcDjzIcXKZ-p6cOe8Px5cgfvIAqrULjxpK5GbD0qoqbEtKTBL_j1Q1ezxsqhYZq_85PIwCyQ9jEYt_ay4ukOfgq8_3pQH6EM-RqIZWw_RywG3EMz3ruqPxYlPhU0mF86b5ITX2svY5fUOKAgQNsF8ewN1NDnjGSNNO-dc_GQmrgyaP8BTVv-pRtP7lgBPhNaNeOmoN5qGVXXq1cKgeRvhMuuVGyARgf4gJCInxSAi3JLT0UVPCxY146535X7XhujbNB9aiKCcICefSTKSd2a4hB6rAM3A_v0ScHv811LeFzp9ZH3_iR2rGpM4ZlTo-3RsbHO8aI3bwvu1Yd_u9RJjMbzmjW495EdSzR4YT0SmaxvzxIfmEIdAoztO8nxEryD6lHkaQe6W6GLKgyEwATM_OOjJNY97LfYLSgOnqMZc9F8GmZ_vhjbeDMMuQ-iZGaFqPfzdRN1v0o1v5wZ3j-RrQz5jshdbnN_ehz0jr4WA6edao6iqy7zb-Wg5IR5pnCGd4tL-8VWUDobrPy8cqA5SFV38k97qL4_RfNMa_f7ln-qgpvc-vToyVklkarYFXicIAtj2Ydx9Bh26Xt5vtKpGPM1m3a8PQlQdIW3hYTsVI4gxshaDXP4mjMzNNE4m4b4885QszMewu-gd63GkgxA2asZa1TaMXTVd91kggFeehq0pNkFa5uryTsSOJs8sl-V-eAYM3hZ9WbAghZaqMqhvMFTGCCKk9_03dUeZkOM1n34yoKn71QPSu4fNZi_bsU5SuwZTn1CQ8doo76PGa0jl9PbdlOzA9cEv5nfa-mYmJsbHEgknG_5_WrMDVc1S5G_BwipZR5tiQICdGSwEp-zRRwR_16RerpSo3gchdo_er0gAfGoxLRPz8r_6GBH8eacfPkH66vXQ8kgKGrI7LpZd7zpNpJEW1Mdh6mTDuu7uK5OYDz8sT2hiGmglYb1ckKe6QDxS0eX6ELfvCTDz97xcAQnkY_wPu4jFBicJoCg4U6dcX2zVFJHjcj7btfcyW2SZ9VKb7vTxhb61NRvqbTtV8D_la9gRAvmR5bFONY40GF7Lb4g1AK4zf3lcc8RQUZTy4pPrQy0u66QtPhRZNuXKQI0fwoL3VyX5_M3Hnth_IeL96RcTXBgDNRgzN03gwyGpn5oQxgQcUW7LS6iUSdKkPH69us2HoeNvwkk4VpAbuPwX0jJljvDEdztFvVQDSWGo1FUHFVDnmT6JAdJmldEZqbnQhbrJZntWyL70XKGFzKvsOgoQflhhrNQ7Fil1lzvOTAXYu8TIX79spFqxnos7q8xuWX623tgWvTFEBAy_jA35RvebzVh2qZTgC2eIQkNP5ovZ2fYvnWcA4MgKJyT2IyRAj_3bsf_J9kzlR_HMgTmOy5eDmK5ugcgEzJRwv2Mobvj-Sb_W_-nDj8iMsi9csKqGhjNPLXK0RhrM7isKKU56SpGF_izqzUGRFGp2Z9i9PwovR-PDtcNDcHMkEH8bgdeQp695QkqwaBoKdgGMww-Pl89bAdhkUc6pcOP6WPU72HSHJtvDB0omEMoy6c1UEvfum-2MgMJW57Jzs63DNZ6s-ILzOH8l2SUIDgANGZ8kcC0xicV1DfabhHdGVN7J1EBFn4x8CYt9GX_AavraiOr6TjSvf2MhFDWyNVdY64yzT78dRAylE7QklW5WHWFoTVGSt2vVNGM7-uGp5D3YGHBCKvarQe4kdz12ii1eBjILjm9t4tzk9CEmSvPFMfY3B93NH0ZfYz3RTivRNWUqob1hCvQS98gY4NBguhOfguDjo0RNbR6qD-UBic0weezL4WPKps5KUJ2DHknjVH3keGJ4WteguGfq4MMjP-oRjzSf5rR960kKtPVAzUrc2ygeS7BlY0c5MED0tc1lBTZCf9-_l_nPR02bmLlYktdgQfEg7vH3b98X5cUe4JC8VYjw6JQiXtmev-krGAZyCL-ov-sEAR8T9q4Gskd91RCsXxfTt_xI5X1KrtgRwfY_nzuRC1n6LEXRPfXFQ6ScCBkOMZM6gtrkrv4b2w0cVgDZX1MJ5A3szHP1VTsJE_PQ7f4EweXnktcsM9qcoNUw0GPOPCAC_b6wbx-Lw36tK-iuhnCj0TpBBn9TUuuCUgrJ5bce2URg3hj7-Xg_d84gMxAxLvbHbdCzw00IKOLdj7pWCzPCSMGjVa5KwK6LgQKEkdTnHOPvpJ5aU7pVy0mHYezZ89j5_B5PUB3bHF3UE-p0xWJClnkPl8TN3DBUODt01rtWgXpEZTQv4XudyJAaSvu5DwHx8BqIZlmE0wdAasI1UaK-XPvlkrMA_L9VDgWtNjAX5xGeXrMRQiZPemXmXJnjvTjw2eVbIpO-GMF7chIGD_XF8SBq9VuOIHM2mU1D4UZd0RmE7bu38NxxMFzStGzHm78XHdAoPpWl4H8ewc-iNSlOdYQOgbfPuq4-M82G8YWsKg76DSTDbAA4orGm1SPP5AtI1cY8wk9ylI9knCKxA8vccwQh33TzFviLRIL93q4UJ-V3l1MXCr0BplTuZdbyX3ritMR7lwnad498lw69fbAmijWV3tbX9tzrsQk0aK7UHYrFfsaCSYXkmU2pSBsI0jTuI8KZKVkNyrgsMSUvLBL0jVb91YfrS41iRGDfF3fJl9iIGudtF424_xmSVn3UMI0f-lUwVPjB4Q1iEKnqcmplRhGnwUBf16rZkygcf2jwKk4KBgddoIJM1HuP85GBR2VE1miofzthGFPcct-Kx-4LHP4XUT4dspq8rM_HtGNugt12gPWhyma5qHiY5Bu1N2gYfqbIGxrAKrjL5Vi1KQNzcwzNQXnoysHBjjeK2NxaCkW8Ar379CjfUXrSWKvA_iGnJnLjljT4We_QD-IbXU4KjBB-dLj20Ry4AJdcCrZkLnDsnJ5svfH8kZ0tztGJ0yumniHhwiXJVSj-gIUapy9IDJIYvHdDNIc2LaW3i_2ML6mNYWbhBismqJEWC1A6hvRyALppGuptpQtkJEPsy0hOjqlExmTzlZzzJf8Xw-wQKL_VmKcS6lzgo1ODPn3sUMU6afYNrWEsuhJnXdZfJQv77CJEzVWbdyekdqi83fFzXlvrbVDJPkHmja0Oeb3TGt0EpCUK-KCtYelHW9kZt1-3OyjVhIYu_7lm0c_9wAE181jlTBxpJbl3-XjGTdAO5xWpI0rXXOXLduODnnapRsZJ8d-EPi-jrePNE9tPk4T5VQ_KNOZvTPpnQ_gL4VgsYbSOY0FVTJ3P6H-ajc0UpvQ7nkJZKMZI5hNQezs8gxpE510aOWYkIS37XYd9lptWjrHWaGL9h8obnfvbHI_RVZofc9ILpkspoCbiEusmgWp8pWlFV25U-6ugtXYLcnV1R7Tim9lFjNoRxS4HjQyAzTfaiQSS9juIvFzapYmEzo_boilsFES0G6MQwz9g9QmzSxW2CzAY8EKl-MbXnDFSs3sLotZ3xhFeg_d9GAk3rD-m-qH3zp6xi_VltFi01XtCD7W2x84Mq_Jn7v-Z_1ZSLIhU88lsVP8xtWWH2vTyGbtr1HOYPiLIY2plMyl-gR94Bp0A1tQ_KTxf1HrLrH_PNzKHbjTqm6M0VWMXhtFjR5S0AfHMGKsv2O_6ajUVx0ObdiJIulCNBAAXvCvG1yMM9U-7QR1AktKPbpwh6fl-NbYkUuhi8b9rOBnyQONikqMVuvryYSL2rD5tWrhY3wmpB4ZgpKUrBz252V7SHTiE8Ihs-G-TtcXYvkhfLWFgaeodwzItqbjrHukfNCmQV3O1SGjYoKEJ9Pyann9Ts8ivMlpnT2a56R4jbyZ_ZpXJFs8Bna7qJnEewsZx9Q102vkgW2zRi0NfRN4DEZVJeRuN6zogEHH2bRwQfSn2qdxaiDkrfqWJoSHUOT8PBG-NlhQa8f1E0hxVd9_jTfYWnokntlSQgs0VNZv9BtbtppSy1v_aiYyMljGC9oiMci7I2gqZs9APMCVWmZt9YEW-tfJPxjE9z27r4LUsS42DSL6a5r8JKvlKKPAPO6OBr_wocit9QPJIc6AxtO7NCQRgHVD0QOXHPCTcaLg5jfO1ZQ2i0_pXSip0fae8WNZ227hSHgkTnNHevbAwAorQEPvZX6MKkDNslnhEzhGETgBbb1gAYQFVO3ASlM4EOCgq8paqk84OQtNJHByPpGdERR-BiPRR6d0lPJKTJr-Th2LMp2Bt0OCtbOK4VIQKQLFjnSY-mu7KUvWhDh-cw3EiddlK9DfJwKtUxwB4vaDmV5rEKw_G4FKqsJST5Uax8r8RbG4o24Ed_Vlx4Y4GGSHG29rX8PUy60R1SDDDthnyBtdoBUFAe7RFqq1lcxDQuWEtFcvuH0M_0i517-s6zLlNGUJSfGobtfUluJ1Txp87YzQdqzGXn689LAw-2xWM1vm46Yr2rlj9s0rDAf9a5yxTgyflS0284hF_auISVGHutSFJ8VRI1y2L1fNII7vfLDeAL7YU-0qmwJd9KevtXY3gsp_sURXj_PsS1uR1rvQhRas67e6kP0A-fmaFe
+        - id: fc_057781a930a62013006b1b4faac26887d2ac54856e69a2ebc1
+          type: function_call
+          status: completed
+          arguments: "{\"city\":\"Lima\"}"
+          call_id: call_iEW3V558qZqP26UsM9XAXE4F
+          name: get_forecast
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: unavailable
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_057781a930a62013006b1b4fa543fc87d2b047bbb1cd29719b
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          name: load_capability
+          output_schema: null
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          strict: true
+        - type: function
+          description: null
+          name: get_forecast
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 11057
+          input_tokens_details:
+            cache_write_tokens: 10774
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 10774
+            cached_tokens: 0
+          output_tokens: 77
+          output_tokens_details:
+            reasoning_tokens: 77
+          total_tokens: 11134
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-11T01:19:39.295982+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "8717"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-luna
+        stream: false
+        context_management:
+        - type: compaction
+          compact_threshold: 5000
+        include:
+        - reasoning.encrypted_content
+        input:
+        - id: cmp_057781a930a62013006b1b4faa5e9887d281efe837b6020f46
+          encrypted_content: >-
+            gAAAAABrG0-qKzdkmwUDRxNS_Y8ity7t4y_pjk7nzAd86XwD39V5xGFixAgPoKrVvDuhTU1WKsVXpStMsgwtDnoOESFDA5sXPucD6dnbMtlkhmXsPjf6FrzdQM-HCIGq26j7V1UTfdHh9X1poa2aCRBAO-XSYBgqwY1arE3AKO9A0v1Mg9_t1UXx_pgCCt_yr5hEuD3cBHBR5nqlr8R_L6Qf9zl6fVmfkx09BbhoGbnYEFTFqzcv7011HRpoTaR2bUxxjgQxO4HZLz4cNUhFONVuLfhIyIxL-Y__cUWXE9tvZYvL2i9mdUFqxJPaOq_pZaskSBZTHoz2Tpxql2MaualK2j1Yp3h2-8a3hZrXTSYatYIuDQ7Qvwm4DpCJzlNelrTnAO8rN3DJEwLmXudpqbO7lnxeEEqNw_WLB4PNRELPiFLHSukmC9v5DBN-OgMQw4SL7awT0UZWCXN1LjKa3-lJcH0lmzKr8SepabmnW5pv_Adj2l1CYI98fB-nMlHuLLLB8UblH-Ftd17WPV33xKIQkvK35rGPGZz42F-XRUpFp53zp4jHU9GC8Kzi2RsdlhhDn9GXBtUs1Wly_JSft8HvIj6e05ICS2jS6-9m5JvQSfKEPyO5BR3HtMgrfrjnY7zyM-sgKTWHQ8E6cca8Gbxqh6-aCQTjN5DkMqPdv7bmULut-VPOJeCRsjDLLaMjih1Pvt5IMcoFLG6vJKW6xiirw6BkEZ-40p4VvnvJobnvK5jbbQ7Zt32RY-A8E5C-UTz6lgzeu9zFtxAV8FwkaDT9Gm_gPDAQri8Nbs0xxeFTxjom4BkDjL7_kKcrKgfquP4BG4NKiooz0-ObSXqqw4DS_oFhMZXFjQZIgx1UdlFqVCMDkgseLt_r29SfwmUlslnl4eybDGAKJ2jX3qPIXT1cOciS5kSqbmwqKLm5_nMRXXneGt-GnB602P3Qyd29-qXUN_Lfo2YA1STLahgs3w4jw1tE2yq0cbt211ISX9OwQu9XR5s7PaQc-FcXC-KYiTEtUiOIonaM3wGAMEjOrOzgXaRYefLwW1nHNhFaLblFQDkWA5EF8CGKGBRLaefCP2gZPsIQhzv_a5onFZJ2Mpx11Bk-Mk1TI332VT0F3wfCj1Umz4ClJRAapfd9zfoNsiQ92voNGxHnBhDNfC4wH7ZW_ABf6VnrMhPzMre28VKBQ_aHg5ZzfxyB_BQtXMgtmyY2-ocLBoEqTgNy6UYw9NAP7mGbvLtj6XRm_ZcIoFXY9ZJAexi9OA6bKwlsTJsazH8t4p9_IvWOdOq7xkCtythSEjpTSNEYY2wkIJG8qnE4BhONfrB2k7Hcoi-a2jMImOUNBbdV3C7IjgdJ98_u798wR7K7Kix3vatjXrWoElLrMH0kkL5LHX-UmsuHMHTnbmnk0vzVmiNYUmlUk51XBEyCQvOUwkNDOorTU3NiNYN5JOL5hY4naVh8VCcOxKfO1rHiTBvbKCgjfGh2bLyVEv7ezkTHj-ipRDciMZmy1l08_eWLtHvC30K8zY8329H_u7EnyCrQRtprzklmC9mn8tcpFakPNQe01LXuB2UKOgeEtBQPNWw5cGnvsimlSzD0ud3TkaFko6Z7ztb1TR2EogtO774tuiat6YMQThvLOQWIhiFyGhtMjBYxNxeMb-zKM1CSpjRMN_IkBsQD18QjYQlM9eUvFCaHT5DIlCwUwP45Yqxlwa5BIWQ_vz3897O7UjCNQjVygSyJpi3yzLruTe2rCy9iXNvQ17QIIGaRgxm8kooLiBwn6fcnyGe4eXVPpF15ceyeJ5Bg0j4eU-MH4r6ghT7h29G9rllx09p3DbbPXXSxDIGcwx8mU8J6bQ2I-Ig2stcIvJtLXhZplbKUSub1ZnIEC5VcDjzIcXKZ-p6cOe8Px5cgfvIAqrULjxpK5GbD0qoqbEtKTBL_j1Q1ezxsqhYZq_85PIwCyQ9jEYt_ay4ukOfgq8_3pQH6EM-RqIZWw_RywG3EMz3ruqPxYlPhU0mF86b5ITX2svY5fUOKAgQNsF8ewN1NDnjGSNNO-dc_GQmrgyaP8BTVv-pRtP7lgBPhNaNeOmoN5qGVXXq1cKgeRvhMuuVGyARgf4gJCInxSAi3JLT0UVPCxY146535X7XhujbNB9aiKCcICefSTKSd2a4hB6rAM3A_v0ScHv811LeFzp9ZH3_iR2rGpM4ZlTo-3RsbHO8aI3bwvu1Yd_u9RJjMbzmjW495EdSzR4YT0SmaxvzxIfmEIdAoztO8nxEryD6lHkaQe6W6GLKgyEwATM_OOjJNY97LfYLSgOnqMZc9F8GmZ_vhjbeDMMuQ-iZGaFqPfzdRN1v0o1v5wZ3j-RrQz5jshdbnN_ehz0jr4WA6edao6iqy7zb-Wg5IR5pnCGd4tL-8VWUDobrPy8cqA5SFV38k97qL4_RfNMa_f7ln-qgpvc-vToyVklkarYFXicIAtj2Ydx9Bh26Xt5vtKpGPM1m3a8PQlQdIW3hYTsVI4gxshaDXP4mjMzNNE4m4b4885QszMewu-gd63GkgxA2asZa1TaMXTVd91kggFeehq0pNkFa5uryTsSOJs8sl-V-eAYM3hZ9WbAghZaqMqhvMFTGCCKk9_03dUeZkOM1n34yoKn71QPSu4fNZi_bsU5SuwZTn1CQ8doo76PGa0jl9PbdlOzA9cEv5nfa-mYmJsbHEgknG_5_WrMDVc1S5G_BwipZR5tiQICdGSwEp-zRRwR_16RerpSo3gchdo_er0gAfGoxLRPz8r_6GBH8eacfPkH66vXQ8kgKGrI7LpZd7zpNpJEW1Mdh6mTDuu7uK5OYDz8sT2hiGmglYb1ckKe6QDxS0eX6ELfvCTDz97xcAQnkY_wPu4jFBicJoCg4U6dcX2zVFJHjcj7btfcyW2SZ9VKb7vTxhb61NRvqbTtV8D_la9gRAvmR5bFONY40GF7Lb4g1AK4zf3lcc8RQUZTy4pPrQy0u66QtPhRZNuXKQI0fwoL3VyX5_M3Hnth_IeL96RcTXBgDNRgzN03gwyGpn5oQxgQcUW7LS6iUSdKkPH69us2HoeNvwkk4VpAbuPwX0jJljvDEdztFvVQDSWGo1FUHFVDnmT6JAdJmldEZqbnQhbrJZntWyL70XKGFzKvsOgoQflhhrNQ7Fil1lzvOTAXYu8TIX79spFqxnos7q8xuWX623tgWvTFEBAy_jA35RvebzVh2qZTgC2eIQkNP5ovZ2fYvnWcA4MgKJyT2IyRAj_3bsf_J9kzlR_HMgTmOy5eDmK5ugcgEzJRwv2Mobvj-Sb_W_-nDj8iMsi9csKqGhjNPLXK0RhrM7isKKU56SpGF_izqzUGRFGp2Z9i9PwovR-PDtcNDcHMkEH8bgdeQp695QkqwaBoKdgGMww-Pl89bAdhkUc6pcOP6WPU72HSHJtvDB0omEMoy6c1UEvfum-2MgMJW57Jzs63DNZ6s-ILzOH8l2SUIDgANGZ8kcC0xicV1DfabhHdGVN7J1EBFn4x8CYt9GX_AavraiOr6TjSvf2MhFDWyNVdY64yzT78dRAylE7QklW5WHWFoTVGSt2vVNGM7-uGp5D3YGHBCKvarQe4kdz12ii1eBjILjm9t4tzk9CEmSvPFMfY3B93NH0ZfYz3RTivRNWUqob1hCvQS98gY4NBguhOfguDjo0RNbR6qD-UBic0weezL4WPKps5KUJ2DHknjVH3keGJ4WteguGfq4MMjP-oRjzSf5rR960kKtPVAzUrc2ygeS7BlY0c5MED0tc1lBTZCf9-_l_nPR02bmLlYktdgQfEg7vH3b98X5cUe4JC8VYjw6JQiXtmev-krGAZyCL-ov-sEAR8T9q4Gskd91RCsXxfTt_xI5X1KrtgRwfY_nzuRC1n6LEXRPfXFQ6ScCBkOMZM6gtrkrv4b2w0cVgDZX1MJ5A3szHP1VTsJE_PQ7f4EweXnktcsM9qcoNUw0GPOPCAC_b6wbx-Lw36tK-iuhnCj0TpBBn9TUuuCUgrJ5bce2URg3hj7-Xg_d84gMxAxLvbHbdCzw00IKOLdj7pWCzPCSMGjVa5KwK6LgQKEkdTnHOPvpJ5aU7pVy0mHYezZ89j5_B5PUB3bHF3UE-p0xWJClnkPl8TN3DBUODt01rtWgXpEZTQv4XudyJAaSvu5DwHx8BqIZlmE0wdAasI1UaK-XPvlkrMA_L9VDgWtNjAX5xGeXrMRQiZPemXmXJnjvTjw2eVbIpO-GMF7chIGD_XF8SBq9VuOIHM2mU1D4UZd0RmE7bu38NxxMFzStGzHm78XHdAoPpWl4H8ewc-iNSlOdYQOgbfPuq4-M82G8YWsKg76DSTDbAA4orGm1SPP5AtI1cY8wk9ylI9knCKxA8vccwQh33TzFviLRIL93q4UJ-V3l1MXCr0BplTuZdbyX3ritMR7lwnad498lw69fbAmijWV3tbX9tzrsQk0aK7UHYrFfsaCSYXkmU2pSBsI0jTuI8KZKVkNyrgsMSUvLBL0jVb91YfrS41iRGDfF3fJl9iIGudtF424_xmSVn3UMI0f-lUwVPjB4Q1iEKnqcmplRhGnwUBf16rZkygcf2jwKk4KBgddoIJM1HuP85GBR2VE1miofzthGFPcct-Kx-4LHP4XUT4dspq8rM_HtGNugt12gPWhyma5qHiY5Bu1N2gYfqbIGxrAKrjL5Vi1KQNzcwzNQXnoysHBjjeK2NxaCkW8Ar379CjfUXrSWKvA_iGnJnLjljT4We_QD-IbXU4KjBB-dLj20Ry4AJdcCrZkLnDsnJ5svfH8kZ0tztGJ0yumniHhwiXJVSj-gIUapy9IDJIYvHdDNIc2LaW3i_2ML6mNYWbhBismqJEWC1A6hvRyALppGuptpQtkJEPsy0hOjqlExmTzlZzzJf8Xw-wQKL_VmKcS6lzgo1ODPn3sUMU6afYNrWEsuhJnXdZfJQv77CJEzVWbdyekdqi83fFzXlvrbVDJPkHmja0Oeb3TGt0EpCUK-KCtYelHW9kZt1-3OyjVhIYu_7lm0c_9wAE181jlTBxpJbl3-XjGTdAO5xWpI0rXXOXLduODnnapRsZJ8d-EPi-jrePNE9tPk4T5VQ_KNOZvTPpnQ_gL4VgsYbSOY0FVTJ3P6H-ajc0UpvQ7nkJZKMZI5hNQezs8gxpE510aOWYkIS37XYd9lptWjrHWaGL9h8obnfvbHI_RVZofc9ILpkspoCbiEusmgWp8pWlFV25U-6ugtXYLcnV1R7Tim9lFjNoRxS4HjQyAzTfaiQSS9juIvFzapYmEzo_boilsFES0G6MQwz9g9QmzSxW2CzAY8EKl-MbXnDFSs3sLotZ3xhFeg_d9GAk3rD-m-qH3zp6xi_VltFi01XtCD7W2x84Mq_Jn7v-Z_1ZSLIhU88lsVP8xtWWH2vTyGbtr1HOYPiLIY2plMyl-gR94Bp0A1tQ_KTxf1HrLrH_PNzKHbjTqm6M0VWMXhtFjR5S0AfHMGKsv2O_6ajUVx0ObdiJIulCNBAAXvCvG1yMM9U-7QR1AktKPbpwh6fl-NbYkUuhi8b9rOBnyQONikqMVuvryYSL2rD5tWrhY3wmpB4ZgpKUrBz252V7SHTiE8Ihs-G-TtcXYvkhfLWFgaeodwzItqbjrHukfNCmQV3O1SGjYoKEJ9Pyann9Ts8ivMlpnT2a56R4jbyZ_ZpXJFs8Bna7qJnEewsZx9Q102vkgW2zRi0NfRN4DEZVJeRuN6zogEHH2bRwQfSn2qdxaiDkrfqWJoSHUOT8PBG-NlhQa8f1E0hxVd9_jTfYWnokntlSQgs0VNZv9BtbtppSy1v_aiYyMljGC9oiMci7I2gqZs9APMCVWmZt9YEW-tfJPxjE9z27r4LUsS42DSL6a5r8JKvlKKPAPO6OBr_wocit9QPJIc6AxtO7NCQRgHVD0QOXHPCTcaLg5jfO1ZQ2i0_pXSip0fae8WNZ227hSHgkTnNHevbAwAorQEPvZX6MKkDNslnhEzhGETgBbb1gAYQFVO3ASlM4EOCgq8paqk84OQtNJHByPpGdERR-BiPRR6d0lPJKTJr-Th2LMp2Bt0OCtbOK4VIQKQLFjnSY-mu7KUvWhDh-cw3EiddlK9DfJwKtUxwB4vaDmV5rEKw_G4FKqsJST5Uax8r8RbG4o24Ed_Vlx4Y4GGSHG29rX8PUy60R1SDDDthnyBtdoBUFAe7RFqq1lcxDQuWEtFcvuH0M_0i517-s6zLlNGUJSfGobtfUluJ1Txp87YzQdqzGXn689LAw-2xWM1vm46Yr2rlj9s0rDAf9a5yxTgyflS0284hF_auISVGHutSFJ8VRI1y2L1fNII7vfLDeAL7YU-0qmwJd9KevtXY3gsp_sURXj_PsS1uR1rvQhRas67e6kP0A-fmaFe
+          type: compaction
+        - name: get_forecast
+          arguments: "{\"city\":\"Lima\"}"
+          call_id: call_iEW3V558qZqP26UsM9XAXE4F
+          type: function_call
+          id: fc_057781a930a62013006b1b4faac26887d2ac54856e69a2ebc1
+          namespace: get_forecast
+        - type: function_call_output
+          call_id: call_iEW3V558qZqP26UsM9XAXE4F
+          output: Sunny in Lima
+        - type: additional_tools
+          role: developer
+          tools:
+          - name: get_forecast
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            type: function
+            description: null
+            strict: true
+        - role: system
+          content: |-
+            Answer in one short sentence.
+
+            <pyai:context id="capability:deferred_capabilities">
+            The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+            - weather: Weather forecasts.
+            </pyai:context>
+            A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        instructions: |-
+          Answer in one short sentence.
+
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+          - weather: Weather forecasts.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        prompt_cache_options:
+          comparison_response_id: resp_057781a930a62013006b1b4fa86d1c87d2b12febf1ace9100c
+        reasoning:
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - name: load_capability
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          strict: true
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "4213"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_057781a930a62013006b1b4fab6c6087d293aed2ddfc7cf093
+        object: response
+        created_at: 1796951979
+        status: completed
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1796951983
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: |-
+          Answer in one short sentence.
+
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+          - weather: Weather forecasts.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-luna
+        moderation: null
+        output:
+        - id: cmp_057781a930a62013006b1b4faddb4c87d292f273346c611b10
+          type: compaction
+          encrypted_content: >-
+            gAAAAABrG0-tmRywZd_L9aGgE9Sgr1UeUcAXlzUrWPgth7Oye2CDEJHlw5ael_o7Pi6BwGzkegjHrPINBAIpKf5dQ4ptQ4CQz1sBjiv9rgHW-ujhLCezwHpnsM4VkJMRRxqiR4na8nmYlBh0DCPLeeCO3Kc8RaQ94bZxI6tAE5cU9Kp4OHcn_HUC-jauKZa0RcNdq4vgeh5AXA8J-8z6rx7XaZzzbvACbe0kQIrKJ_9oEJKU586vkDLuUE5vSEyqe-Neb7e5xBcYun4CERApj2nU0Ycya9VaB6UtjLGTRgzHiZdMzKEI01RI1PSk0CEJ_AzhQXvwQQpyOCu1y1dzzV8b-h6vunR1RQX8qsUAN_yPz9IF_RIIVLYox9-duRWkgMhC_jbDpH_wvtC_VmD6_DR_ZHo_ScmQrmVNPEOmmt6ceatwai7PtzI_k8JyqRGT1D5aDU-5f2d_ZEGTP7ycirVDxtrglBT2xcN672OM4BwRSCYHdoH1QAC9u26LoMvjCdFEyUlEn-IHmiuoEHQfy3zThW8bDAq3hUDXdN-YwOXsbpzfMi8RWVfgmRbLF3F0xz7TeHGKDZd3AxT92EVSEIhdkRX3v2iQJQCHzEa1d-YBobGgvnplP-RMWK6BGTMtoz_uQws0DFQbeMzpMU-vD6KZfix56Tuhka_g7b8MY5Snc9cjd59BxI3pGV7dDb-tLw4ZU97C7MwLwnd2WWYEgpODdYJO8lusraLi-5KGf2hnHZBBdIzN0iWoPzG9fLtoMPwFKr1qUYZsKu3Q7kZl8zS3muFTYl4_EloYsgMYT8zH3UAS7k4w1GF8M3gLTumWWmioN1d446SPK-_vNkflRF4eVflyTUA9vQX93HLvJiBlFoEdCQTx1ZPm-tPZ4Pp7-06p9zCdEctAm-mCsz89Wfzid5wOJw8qQ53dx46Tpzi9x1wtbkLUEnA_ZmUJMBjhUVWgOXlvNCQongIWfYB8kQ582fBQsLrr1KfLOp-2XZ94TJmVLSCPwMqJ0VbbbGqFC3EkpZn9Y9CNmVDrT86UCRs43htHqHRyx88Wsp-xTX7nvPtUqCO3je9NZDCa6h0DApto-0v1pp7Kcp9EDGm5tUrPy_5pB6lf53PKICEfYy5WkmASUM0y9LjWl46HLnrdzCZxtWJRjIaybsYS8ePqp-Ewe2yKzIX42Oy5-MUqdl_S4DpA_DdsxP2MU8YnR3N2e9OG64JGMya1hYaHqNNzf8UKtxpVSwXryezPZUZXipMtx5AJg3mC_EO24Yv4ej9LsYm1L3ypTEPbzeBoIsiFLJoMAgx5Ex_3Hth-ER87oCqLZMpLX_-121-_OH0LyqOBF3lKQKo1LpWI9mW8faOeTJAiOpWxGfjDUKR9KikXz7vc7HtXR5ZGu8K44_tQfZjcBH1t88KgVKYWplewy_zeAOma6RlHlFdq-iqH9KiDlL-KQqPdF6yi_OMLKjCNF2N9_mguntmQtLDN4Fl0TqzfvU-XFvcZoW-Ok46FwIKgG4KymlDlqP3pYraVb0VHhK43pn7kw2yNvyo9MXpI264XeEj_lRtkYFbSO0qVQd8y5Zf8dW1JRpCo2Qd9HI6U1tSRpPQGo76jTMgSHwUVhaWfY4r_urO3sKHP4jcQveUYY1vpLEYcz6eOx0zUUwfPENEg-hmDyJ9J7RlQOVy6A2LVqWt-ha58-C0xZ_ZrS_ba0Hk9qpFWZ1TCXI-WgEAXEc6np17pj93jDChcOGG8UZC8w5gSjTYSpd-4aZ0_BGpfknBnI3-ZZiZeC1HP1wl7VuvkYxWNoiGG8slCLtDxZnEdyiRqSXtkOjRliDqJ_GmBaCtmTH-CXT6nblCGcvs1S0Pt3cYBnM-ChPnxSsjRigsEAnzQ7M6TJVUhUcbse9NJ_YSJa82HkfErmrqPNRU71FyXAdS4JHQ9Q-HnqVyeOY-erNGogqcny2KvE7kcxnIuXdQjgFW4ao6mjFkhW5v6aZzQsVutEYRzz1Li5Kwknlkk8dIPnKO9yOeJnX1v2O3hMSd9t50czUZdhIjj7JHAJjjgxtFFcnAP994KaD8i7Dj6LM_IY113o6riiIYM3NR7SifP7IH7ArtgWlZykpARk8U_BmLEDQ7HtFZD9ixQfoQmWgF5wktX-wGctOFqy6idv3dmnv31GYp1ApDEzo93qpYTnW6USm3l7ci24sYCn2vDe77kv0pNMqxYQh0gaSrGYUdyxK9Tp2W63PrEJwiqDAXCR0HnTfrfeV9crRY_R6Jt5udMFhq3i1-CJ1vdPt-xMMPIj30jpJCM8L_SFrBdEUVYYx7n6SgyAWMSM8C2l8brAcCtolhnhEOTYLm6VaWjGL6ZtpkTYRWpsT_rGXbBOi2_2jlIJVV8qI1xTnWrnUgZAgLt4XJuc_5DRuKVCoijhlkXbLfZsBp3NV4CUg6F-0PcNAjHorbrOWYg0sLdivEfKesQtvqH_eJpL44yOHx-C_GBqCelxNEAyh2iRslqRww2KH3DSlik-32E36aJGBnk-PLE_as7tzvcD0FZX8pone2xsi3xG44HCa8jr2yweWI0MtdadY0eaLO4nH51ph-tjYjnnl25-aVyrmSatButt_bauxIVnnRd2ELl7YGoNK-7qMlGEEbPRP9jNsAWar50Z__m5qlxMtlrDDj6cGcyELmzMbDbNoqotIuJE1K41eHn4HzKImWeJcRdWU8BpaEOkh5COdBPNeF9LIDVty4hL7TgttiznMoGiSChGH0Eor3orv620gf6qtG5hONi34AoVSPKa8wR53slrXGp6Rs7KLu23szbgnSSEi_myINXb1zfPEp1HuI5ZOH33yU8kKtW9r5RvW6ZP_lXoYIMVd7izrd9oRm94kxPKTr7-0mvJjVXjEt2NUBmBkWEz9o4WNWXadP-Bb-2UwpPA5QQZP23J68Q87dMv-te3qGZzSr9fN77ko5svMAs_DwxpajMltQ6id8nm9MpBHGZz4Sv5-D7znqKbp8DZXnu0FdyI__ZNeNrT3yoBR3cwc_pgU3ZEarsO6HosfPgguV4KYfr65clhe5VvXQYdpSoyHrP7MK56vE1mmfNfXxCA9gpMZjzreeoaCki9spJ4PZ3N4AhxJVn6ehn3RmMC_Hh6l7hSj1_B0neOtTv0Rw5fJdzoenwmtZqvVQMg97_KRGLTuYyTqtymak4VxLLYlyhfJEMvfrMLUvHX6PmH2Xy0Z_QhvKqjao-_-1EcnqHXtuJTs61BT9i33AkZ7C--gg8YyqGzX_LhZaQpwTIBynTpaK9xlDti7_ME0rBaTRCCgWrVWVhCk_-rUX9uxHjB6TfUgoFTaHeMKCmhNLIte3CvV8-5Yj9HrkDJ8GgwTl5IgnAsplIsRDUWEwrwKt6Et4DcU1_H_ois-hwPFVngso9o8Kv3SrPuY_NHvt0p9yMfjkfP-JYX6Ldb9NV_DZH3dctr-3hdsjvHeO8rfsq-6ztJtvIH-b-3Z9qGU6zwGLMvyd5XwAY7__SHG3gLMdK-xNLALWI9eYfbeRu-3RTiqoy9cYQsKjbYikd67iyY_tt56kVj84PNO9E_rBsfXLWON4caNVTMgW6SpSBAU8mk9cOq0y47BbXN5-Vd18cBHh2BaqFhJtmL-1SzEP_WseIWnjrfysXBfTwylOj1vBInsduZbWZ9vJnPFppFOv4TQaTVeuZ8JdkjzoPD6sCke4AnFUnxQ43d0wacu_MyVJLSHK8u7wtsg5Ffp6_J9kTrLRiTH6qxmWNjB6vbxivDms4HNvHphHWutEntrJEjT2rY0wy54L45XkPFXdzUFuaPyPgbAtrprS6vRcT3vTyTrEpBqiRFLEe1gkdThHk0g1JyJ6UfVN-AXSJQ2YqlPXTSWyQweK5uLVHoOFinqArpvYeMhlGb9jqaBshmR8-i_-YO-ZWOIZ6qchoJTtjS7y_6icbJ2n49aDwqo64rygysHnDIMiySDqj3LQ6D7r2J5McztBg1poXxHn3FtQNv_r4UIBTbjPcoS5CjlhLvrVInTvnwlgbnxMiWiv7FFE8MbkcW0xwaS_3g4NGpKx5KZGoUJhvQ5szg4lqehu0oDBOkudbvYqZdvRaXe6rKSEkOBpVNtu4QnTTCBA6Gixka2ZOggjRXbK3J-QVipsp-XVKfs1s6lCUJhpkvejoNvjtEATAHM2U2IpSGPiJaoMSkwu_xCBA_92_VJi-_6AhE1ooLuW_393T8M0IiurG6nMbDGjSuFzEJOCmLvh3ibPRbTlxFXsF4dzFucZruiR-5VW2qTGAg3pg5O22-O8xu4zIlemGPc4_mxTX8tlKEC1DkIetAIo6zxQ4Qq9ypuM9tw1Aooo_1vLacQvVyIgeaiMnQZYLYZMdDgpoLj-kiqxmmI6-iLzf_PJoTe8_V-YGWidFDvBDvzas_j91OL281e7NvCHy7_k_C9adJy9oWCBCIuqjStT8CZ03j31S-G0mAC0FeHzdjnnc-3pHEOtQK_EX5BODJvISnQLbSEruWiOx5FexftPCwbqUFzIzjnuPVR9VBqV7WDaoql4x79sOHPAy9fM-9aNhr_k7dNbDLiujAI6GWnHhBUIcBGs4FBlYz1aSwYibN8KCNtWYL_f4atIQkfFYubQAfIZOrQdnflLVjIrYypJzHVpG-pefC5GZNsXgPpbzp3WffCZ6GB9eM93L1waSEunicAjebaVtefAtX1Rs3NZ8ex4AdaDCvaRYmnEjPpmwHC7ZfABZLjk37ez3T-SuhYyHbqVYOaDYMrRf1smOW4tQo2pCbC1JNh54u4vyxEeZJnrLtDn63sRyZhYCRDvXE-rc5nIQRjz4wSs7lJb5BTnzoyw-sNGieK-5JqEI--Ljvo0hSIoxqKhNtChozCBa-hwjPVlQASCfpz7_4PhNG1ekz6ANxOP3A_7Hi13yn7Mf1nwjKowF6Sj1ZQ_ydCk9bzft_guVNmCyBumVnprlbUQfCru6cVfK53YktnS4WiI2IdtqrWixnmlFusnx9NvPzY3Izg1znq7y9axvloroTapLql-T9_boBOlS-cs7mHsVgnO3BUYbj0X_rk35iXr_vkE5rioiDGpDjEzme_xcVeXwsVyR8MzXQZOj6Ka_bkqzjgj78w7hmKMnrlPulj4T9PEVIV1FKh6_yR8u9s_uYdl2WcoFJDhFjpHx1qdUaJ3Tt4EYUJbKolGUp9PZS5dQAL6kE0dJFOIUeJ12WUkrPmkAqwnaQW00r9-4Xk8uz6NNtj0iQToGQseA_foxjK7laAYCChOWFR9qEfye-coD8hRGroz9hklrXQx1B9UL9Xrrc2XCMTeH79d9QXJqcD_gg9OT9UDIg_ID-kYFC0sBARkCT5YRcACsP-Ol6G48MOjqNnJD-KWOfK2ND7y11de0VRElWh-dtz3C7UiLMOZrAvUVPJNZJCnQUD0HwC2DtC2WWvZhPfh19u6Y2yq1qx21yZz2GfylO_hnhVjTe7LLnJ4T3_6d3zES5yYK4vNxOX1vv6NKSP8hSvAHX26ZCxeTfYXKxRMCzTkmazW2qIF1ufutU7g2d8U9MFl2mmkmozQAR9ConFOHYalCHF2S_E8Peq0knMBTpjgNEw20uLNvgWh2go2cGWSy9my6id7SwvtYs1u7BqPFvAVk1D7hKp2HJSzGRDBMxIakpK-6rVZNkw10KxPkudo8kFEEXhFeKde03LqKs_3cQEb5Cm77bp5A7lJsiVW6QG4tu0Dd5X1uwMVHA0DQuxmqFZS-23nRIS-7pAB_zA39r6xj3vG9VnASm_L4-ff4cAxMNF8QFEgLL49tBCD_atBDCCzvUPog1pCGyN1FpQ5BFlUFZB5A0NierLpYTh5Ex445hlkNnBZaQtdmeMoI_3BCXOU3Dwie_Th_56nkiPpccEJMoRuBj5oSjjn7CGkJSinK-57avZJZSi_9UcnijP6HqmBohhcGjs2KDC0XMgcKUOCIlcUaIB8GFHBjRFNl3J0sbYYfFvpXJ1eABdbCR3AMwhMevkUwTuiXavVrwFQnU_Hkyi_hWb1l4tSdiAthB17ATYqVx7QEalM8aD1DtBmwkVq6Lt5OtSw24aTCkpvelfGsqwBRl-f1FAH5DKmBfG1XpWsiJSsGnSgFjjOKMIs0ieQKFcfVoJiLIOxuSpWszecPk3NaD0nP6o2Pnx5P4tw1K2ZRikKFTC3fbh0jn_qrE_dJ2ECJFfVQS5ylnZAatvHkCCu9Fn-cuOGNC95lLCLa_EozMOqG6J-Upm041GUmmmREblRJmfn0y5gEpywoP_GnqJAd3riPwBH1EI53Bp57nCyQEQngKXRTWuv0LKPhjHicnSqnhj-uKbaJjTG4u2QJyV2rS540CwtXU1NIK183NY9hVBJFhTmu4E1ELV8lFtdyucS-jDZcMPxA62PXyKxHaKvidjqyC0MbL5G1-thuE4IXzvMFpeWssZTc4qwuIh3QiE_5TQKLr-k-V3FcC4s5GGfxRTS4pOo7tmdRx_uS1wdM6Cfdlf7l9-hQFgGc05uszd9fSS1WFc0qPtTXiNsQedclJuDB-lnX_PgYlVqUMyR4tApip6aNHFchc7RV_j7soSAHGGUM0wgcap64Bj-cOKq2jYvg99AlIhqRZNqQ2EvD2BlN7kw4nPtgTihIk0H4bfmhe-L66pIa3p3TNIaLKTBk5XFFk3-1oJRzf2dy0rP66WzVZHHVveV4cRnRACBiOtdzn4taaAxCD5O_Yh6-3QVdcXchwL0FrrhCPxY_8GsHA3wJqDlzkLYT2JW0FAIyap3YEpSXXMjyPRB_1lm85HJ3nBDFIXB-POxJxgEBhJK2mGiS9loBDwlHx7slxnL7PhN0l_hvuzVUaIQ3QUOpfUq_8-L76du5SLn-
+        - id: fc_057781a930a62013006b1b4faf3f6c87d2b23e0b0f9679b70d
+          type: function_call
+          status: completed
+          arguments: "{\"city\":\"Lima\"}"
+          call_id: call_LprSlK2Mxt8fhpOyVtTQxRwq
+          name: get_forecast
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: unavailable
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_057781a930a62013006b1b4fa86d1c87d2b12febf1ace9100c
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          name: load_capability
+          output_schema: null
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          strict: true
+        - type: function
+          description: null
+          name: get_forecast
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 11378
+          input_tokens_details:
+            cache_write_tokens: 11116
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 11116
+            cached_tokens: 0
+          output_tokens: 56
+          output_tokens_details:
+            reasoning_tokens: 56
+          total_tokens: 11434
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-11T01:19:43.785734+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "9165"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-luna
+        stream: false
+        context_management:
+        - type: compaction
+          compact_threshold: 5000
+        include:
+        - reasoning.encrypted_content
+        input:
+        - id: cmp_057781a930a62013006b1b4faddb4c87d292f273346c611b10
+          encrypted_content: >-
+            gAAAAABrG0-tmRywZd_L9aGgE9Sgr1UeUcAXlzUrWPgth7Oye2CDEJHlw5ael_o7Pi6BwGzkegjHrPINBAIpKf5dQ4ptQ4CQz1sBjiv9rgHW-ujhLCezwHpnsM4VkJMRRxqiR4na8nmYlBh0DCPLeeCO3Kc8RaQ94bZxI6tAE5cU9Kp4OHcn_HUC-jauKZa0RcNdq4vgeh5AXA8J-8z6rx7XaZzzbvACbe0kQIrKJ_9oEJKU586vkDLuUE5vSEyqe-Neb7e5xBcYun4CERApj2nU0Ycya9VaB6UtjLGTRgzHiZdMzKEI01RI1PSk0CEJ_AzhQXvwQQpyOCu1y1dzzV8b-h6vunR1RQX8qsUAN_yPz9IF_RIIVLYox9-duRWkgMhC_jbDpH_wvtC_VmD6_DR_ZHo_ScmQrmVNPEOmmt6ceatwai7PtzI_k8JyqRGT1D5aDU-5f2d_ZEGTP7ycirVDxtrglBT2xcN672OM4BwRSCYHdoH1QAC9u26LoMvjCdFEyUlEn-IHmiuoEHQfy3zThW8bDAq3hUDXdN-YwOXsbpzfMi8RWVfgmRbLF3F0xz7TeHGKDZd3AxT92EVSEIhdkRX3v2iQJQCHzEa1d-YBobGgvnplP-RMWK6BGTMtoz_uQws0DFQbeMzpMU-vD6KZfix56Tuhka_g7b8MY5Snc9cjd59BxI3pGV7dDb-tLw4ZU97C7MwLwnd2WWYEgpODdYJO8lusraLi-5KGf2hnHZBBdIzN0iWoPzG9fLtoMPwFKr1qUYZsKu3Q7kZl8zS3muFTYl4_EloYsgMYT8zH3UAS7k4w1GF8M3gLTumWWmioN1d446SPK-_vNkflRF4eVflyTUA9vQX93HLvJiBlFoEdCQTx1ZPm-tPZ4Pp7-06p9zCdEctAm-mCsz89Wfzid5wOJw8qQ53dx46Tpzi9x1wtbkLUEnA_ZmUJMBjhUVWgOXlvNCQongIWfYB8kQ582fBQsLrr1KfLOp-2XZ94TJmVLSCPwMqJ0VbbbGqFC3EkpZn9Y9CNmVDrT86UCRs43htHqHRyx88Wsp-xTX7nvPtUqCO3je9NZDCa6h0DApto-0v1pp7Kcp9EDGm5tUrPy_5pB6lf53PKICEfYy5WkmASUM0y9LjWl46HLnrdzCZxtWJRjIaybsYS8ePqp-Ewe2yKzIX42Oy5-MUqdl_S4DpA_DdsxP2MU8YnR3N2e9OG64JGMya1hYaHqNNzf8UKtxpVSwXryezPZUZXipMtx5AJg3mC_EO24Yv4ej9LsYm1L3ypTEPbzeBoIsiFLJoMAgx5Ex_3Hth-ER87oCqLZMpLX_-121-_OH0LyqOBF3lKQKo1LpWI9mW8faOeTJAiOpWxGfjDUKR9KikXz7vc7HtXR5ZGu8K44_tQfZjcBH1t88KgVKYWplewy_zeAOma6RlHlFdq-iqH9KiDlL-KQqPdF6yi_OMLKjCNF2N9_mguntmQtLDN4Fl0TqzfvU-XFvcZoW-Ok46FwIKgG4KymlDlqP3pYraVb0VHhK43pn7kw2yNvyo9MXpI264XeEj_lRtkYFbSO0qVQd8y5Zf8dW1JRpCo2Qd9HI6U1tSRpPQGo76jTMgSHwUVhaWfY4r_urO3sKHP4jcQveUYY1vpLEYcz6eOx0zUUwfPENEg-hmDyJ9J7RlQOVy6A2LVqWt-ha58-C0xZ_ZrS_ba0Hk9qpFWZ1TCXI-WgEAXEc6np17pj93jDChcOGG8UZC8w5gSjTYSpd-4aZ0_BGpfknBnI3-ZZiZeC1HP1wl7VuvkYxWNoiGG8slCLtDxZnEdyiRqSXtkOjRliDqJ_GmBaCtmTH-CXT6nblCGcvs1S0Pt3cYBnM-ChPnxSsjRigsEAnzQ7M6TJVUhUcbse9NJ_YSJa82HkfErmrqPNRU71FyXAdS4JHQ9Q-HnqVyeOY-erNGogqcny2KvE7kcxnIuXdQjgFW4ao6mjFkhW5v6aZzQsVutEYRzz1Li5Kwknlkk8dIPnKO9yOeJnX1v2O3hMSd9t50czUZdhIjj7JHAJjjgxtFFcnAP994KaD8i7Dj6LM_IY113o6riiIYM3NR7SifP7IH7ArtgWlZykpARk8U_BmLEDQ7HtFZD9ixQfoQmWgF5wktX-wGctOFqy6idv3dmnv31GYp1ApDEzo93qpYTnW6USm3l7ci24sYCn2vDe77kv0pNMqxYQh0gaSrGYUdyxK9Tp2W63PrEJwiqDAXCR0HnTfrfeV9crRY_R6Jt5udMFhq3i1-CJ1vdPt-xMMPIj30jpJCM8L_SFrBdEUVYYx7n6SgyAWMSM8C2l8brAcCtolhnhEOTYLm6VaWjGL6ZtpkTYRWpsT_rGXbBOi2_2jlIJVV8qI1xTnWrnUgZAgLt4XJuc_5DRuKVCoijhlkXbLfZsBp3NV4CUg6F-0PcNAjHorbrOWYg0sLdivEfKesQtvqH_eJpL44yOHx-C_GBqCelxNEAyh2iRslqRww2KH3DSlik-32E36aJGBnk-PLE_as7tzvcD0FZX8pone2xsi3xG44HCa8jr2yweWI0MtdadY0eaLO4nH51ph-tjYjnnl25-aVyrmSatButt_bauxIVnnRd2ELl7YGoNK-7qMlGEEbPRP9jNsAWar50Z__m5qlxMtlrDDj6cGcyELmzMbDbNoqotIuJE1K41eHn4HzKImWeJcRdWU8BpaEOkh5COdBPNeF9LIDVty4hL7TgttiznMoGiSChGH0Eor3orv620gf6qtG5hONi34AoVSPKa8wR53slrXGp6Rs7KLu23szbgnSSEi_myINXb1zfPEp1HuI5ZOH33yU8kKtW9r5RvW6ZP_lXoYIMVd7izrd9oRm94kxPKTr7-0mvJjVXjEt2NUBmBkWEz9o4WNWXadP-Bb-2UwpPA5QQZP23J68Q87dMv-te3qGZzSr9fN77ko5svMAs_DwxpajMltQ6id8nm9MpBHGZz4Sv5-D7znqKbp8DZXnu0FdyI__ZNeNrT3yoBR3cwc_pgU3ZEarsO6HosfPgguV4KYfr65clhe5VvXQYdpSoyHrP7MK56vE1mmfNfXxCA9gpMZjzreeoaCki9spJ4PZ3N4AhxJVn6ehn3RmMC_Hh6l7hSj1_B0neOtTv0Rw5fJdzoenwmtZqvVQMg97_KRGLTuYyTqtymak4VxLLYlyhfJEMvfrMLUvHX6PmH2Xy0Z_QhvKqjao-_-1EcnqHXtuJTs61BT9i33AkZ7C--gg8YyqGzX_LhZaQpwTIBynTpaK9xlDti7_ME0rBaTRCCgWrVWVhCk_-rUX9uxHjB6TfUgoFTaHeMKCmhNLIte3CvV8-5Yj9HrkDJ8GgwTl5IgnAsplIsRDUWEwrwKt6Et4DcU1_H_ois-hwPFVngso9o8Kv3SrPuY_NHvt0p9yMfjkfP-JYX6Ldb9NV_DZH3dctr-3hdsjvHeO8rfsq-6ztJtvIH-b-3Z9qGU6zwGLMvyd5XwAY7__SHG3gLMdK-xNLALWI9eYfbeRu-3RTiqoy9cYQsKjbYikd67iyY_tt56kVj84PNO9E_rBsfXLWON4caNVTMgW6SpSBAU8mk9cOq0y47BbXN5-Vd18cBHh2BaqFhJtmL-1SzEP_WseIWnjrfysXBfTwylOj1vBInsduZbWZ9vJnPFppFOv4TQaTVeuZ8JdkjzoPD6sCke4AnFUnxQ43d0wacu_MyVJLSHK8u7wtsg5Ffp6_J9kTrLRiTH6qxmWNjB6vbxivDms4HNvHphHWutEntrJEjT2rY0wy54L45XkPFXdzUFuaPyPgbAtrprS6vRcT3vTyTrEpBqiRFLEe1gkdThHk0g1JyJ6UfVN-AXSJQ2YqlPXTSWyQweK5uLVHoOFinqArpvYeMhlGb9jqaBshmR8-i_-YO-ZWOIZ6qchoJTtjS7y_6icbJ2n49aDwqo64rygysHnDIMiySDqj3LQ6D7r2J5McztBg1poXxHn3FtQNv_r4UIBTbjPcoS5CjlhLvrVInTvnwlgbnxMiWiv7FFE8MbkcW0xwaS_3g4NGpKx5KZGoUJhvQ5szg4lqehu0oDBOkudbvYqZdvRaXe6rKSEkOBpVNtu4QnTTCBA6Gixka2ZOggjRXbK3J-QVipsp-XVKfs1s6lCUJhpkvejoNvjtEATAHM2U2IpSGPiJaoMSkwu_xCBA_92_VJi-_6AhE1ooLuW_393T8M0IiurG6nMbDGjSuFzEJOCmLvh3ibPRbTlxFXsF4dzFucZruiR-5VW2qTGAg3pg5O22-O8xu4zIlemGPc4_mxTX8tlKEC1DkIetAIo6zxQ4Qq9ypuM9tw1Aooo_1vLacQvVyIgeaiMnQZYLYZMdDgpoLj-kiqxmmI6-iLzf_PJoTe8_V-YGWidFDvBDvzas_j91OL281e7NvCHy7_k_C9adJy9oWCBCIuqjStT8CZ03j31S-G0mAC0FeHzdjnnc-3pHEOtQK_EX5BODJvISnQLbSEruWiOx5FexftPCwbqUFzIzjnuPVR9VBqV7WDaoql4x79sOHPAy9fM-9aNhr_k7dNbDLiujAI6GWnHhBUIcBGs4FBlYz1aSwYibN8KCNtWYL_f4atIQkfFYubQAfIZOrQdnflLVjIrYypJzHVpG-pefC5GZNsXgPpbzp3WffCZ6GB9eM93L1waSEunicAjebaVtefAtX1Rs3NZ8ex4AdaDCvaRYmnEjPpmwHC7ZfABZLjk37ez3T-SuhYyHbqVYOaDYMrRf1smOW4tQo2pCbC1JNh54u4vyxEeZJnrLtDn63sRyZhYCRDvXE-rc5nIQRjz4wSs7lJb5BTnzoyw-sNGieK-5JqEI--Ljvo0hSIoxqKhNtChozCBa-hwjPVlQASCfpz7_4PhNG1ekz6ANxOP3A_7Hi13yn7Mf1nwjKowF6Sj1ZQ_ydCk9bzft_guVNmCyBumVnprlbUQfCru6cVfK53YktnS4WiI2IdtqrWixnmlFusnx9NvPzY3Izg1znq7y9axvloroTapLql-T9_boBOlS-cs7mHsVgnO3BUYbj0X_rk35iXr_vkE5rioiDGpDjEzme_xcVeXwsVyR8MzXQZOj6Ka_bkqzjgj78w7hmKMnrlPulj4T9PEVIV1FKh6_yR8u9s_uYdl2WcoFJDhFjpHx1qdUaJ3Tt4EYUJbKolGUp9PZS5dQAL6kE0dJFOIUeJ12WUkrPmkAqwnaQW00r9-4Xk8uz6NNtj0iQToGQseA_foxjK7laAYCChOWFR9qEfye-coD8hRGroz9hklrXQx1B9UL9Xrrc2XCMTeH79d9QXJqcD_gg9OT9UDIg_ID-kYFC0sBARkCT5YRcACsP-Ol6G48MOjqNnJD-KWOfK2ND7y11de0VRElWh-dtz3C7UiLMOZrAvUVPJNZJCnQUD0HwC2DtC2WWvZhPfh19u6Y2yq1qx21yZz2GfylO_hnhVjTe7LLnJ4T3_6d3zES5yYK4vNxOX1vv6NKSP8hSvAHX26ZCxeTfYXKxRMCzTkmazW2qIF1ufutU7g2d8U9MFl2mmkmozQAR9ConFOHYalCHF2S_E8Peq0knMBTpjgNEw20uLNvgWh2go2cGWSy9my6id7SwvtYs1u7BqPFvAVk1D7hKp2HJSzGRDBMxIakpK-6rVZNkw10KxPkudo8kFEEXhFeKde03LqKs_3cQEb5Cm77bp5A7lJsiVW6QG4tu0Dd5X1uwMVHA0DQuxmqFZS-23nRIS-7pAB_zA39r6xj3vG9VnASm_L4-ff4cAxMNF8QFEgLL49tBCD_atBDCCzvUPog1pCGyN1FpQ5BFlUFZB5A0NierLpYTh5Ex445hlkNnBZaQtdmeMoI_3BCXOU3Dwie_Th_56nkiPpccEJMoRuBj5oSjjn7CGkJSinK-57avZJZSi_9UcnijP6HqmBohhcGjs2KDC0XMgcKUOCIlcUaIB8GFHBjRFNl3J0sbYYfFvpXJ1eABdbCR3AMwhMevkUwTuiXavVrwFQnU_Hkyi_hWb1l4tSdiAthB17ATYqVx7QEalM8aD1DtBmwkVq6Lt5OtSw24aTCkpvelfGsqwBRl-f1FAH5DKmBfG1XpWsiJSsGnSgFjjOKMIs0ieQKFcfVoJiLIOxuSpWszecPk3NaD0nP6o2Pnx5P4tw1K2ZRikKFTC3fbh0jn_qrE_dJ2ECJFfVQS5ylnZAatvHkCCu9Fn-cuOGNC95lLCLa_EozMOqG6J-Upm041GUmmmREblRJmfn0y5gEpywoP_GnqJAd3riPwBH1EI53Bp57nCyQEQngKXRTWuv0LKPhjHicnSqnhj-uKbaJjTG4u2QJyV2rS540CwtXU1NIK183NY9hVBJFhTmu4E1ELV8lFtdyucS-jDZcMPxA62PXyKxHaKvidjqyC0MbL5G1-thuE4IXzvMFpeWssZTc4qwuIh3QiE_5TQKLr-k-V3FcC4s5GGfxRTS4pOo7tmdRx_uS1wdM6Cfdlf7l9-hQFgGc05uszd9fSS1WFc0qPtTXiNsQedclJuDB-lnX_PgYlVqUMyR4tApip6aNHFchc7RV_j7soSAHGGUM0wgcap64Bj-cOKq2jYvg99AlIhqRZNqQ2EvD2BlN7kw4nPtgTihIk0H4bfmhe-L66pIa3p3TNIaLKTBk5XFFk3-1oJRzf2dy0rP66WzVZHHVveV4cRnRACBiOtdzn4taaAxCD5O_Yh6-3QVdcXchwL0FrrhCPxY_8GsHA3wJqDlzkLYT2JW0FAIyap3YEpSXXMjyPRB_1lm85HJ3nBDFIXB-POxJxgEBhJK2mGiS9loBDwlHx7slxnL7PhN0l_hvuzVUaIQ3QUOpfUq_8-L76du5SLn-
+          type: compaction
+        - name: get_forecast
+          arguments: "{\"city\":\"Lima\"}"
+          call_id: call_LprSlK2Mxt8fhpOyVtTQxRwq
+          type: function_call
+          id: fc_057781a930a62013006b1b4faf3f6c87d2b23e0b0f9679b70d
+          namespace: get_forecast
+        - type: function_call_output
+          call_id: call_LprSlK2Mxt8fhpOyVtTQxRwq
+          output: Sunny in Lima
+        - type: additional_tools
+          role: developer
+          tools:
+          - name: get_forecast
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            type: function
+            description: null
+            strict: true
+        - role: system
+          content: |-
+            Answer in one short sentence.
+
+            <pyai:context id="capability:deferred_capabilities">
+            The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+            - weather: Weather forecasts.
+            </pyai:context>
+            A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        instructions: |-
+          Answer in one short sentence.
+
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+          - weather: Weather forecasts.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        prompt_cache_options:
+          comparison_response_id: resp_057781a930a62013006b1b4fab6c6087d293aed2ddfc7cf093
+        reasoning:
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - name: load_capability
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          strict: true
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "3100"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_057781a930a62013006b1b4fafe5a087d2987d0132e2fc12e5
+        object: response
+        created_at: 1796951983
+        status: completed
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1796951986
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: |-
+          Answer in one short sentence.
+
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+          - weather: Weather forecasts.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-luna
+        moderation: null
+        output:
+        - id: cmp_057781a930a62013006b1b4fb0c1f087d2b28be5ebf0fd51d6
+          type: compaction
+          encrypted_content: >-
+            gAAAAABrG0-wlEV6MIsNpb6MSJ1HTYbzyKQ2fUPmkyY5fIrB-TMNvN_8X90e7KQcNSZMiTDkFovDpD5AtdZ21g0vqx8rlbFgDzV3t24XzkjWLPeXU2AmbE3oXwf_JNtJ_XoBCato6ZpO8bXQRGxBkyW5vfEojb90jkHkXm9GroqWiYYu0i0LOdXfx4DE90lCyA27MrKTMQl07HYh1S6UOpk_0PJ7J3MHhxrsdx9BRuxime8SoRMGyyCXPGPnLKF51s7Sz3hw96zqXyV5F3f2tP0N8fFR129hu-KdJ_91m8X74EZHGsdUBTYYRE25p5q_NMnnP8Kq3bgxn5Cf9O7ITTY9rm3mxEjuFL1TCOjtKrSS5goS6uW6xiKXVuiyvT8AQabrzp9vLrgVL9IDqYyTWFS2TRoR2Zc-fxednydcjJ8ufuOuz_r1b7WM_9z8G3Q_CAVR3AvWPxRArsdOuKL2i6ueY8vRP6hoxTz7tDBObWMu5Smm-9gH4TIqigYsFiIFlcHH3eNzzqStg-SVi_B7YEynY1657FBWy7n01LrmwgBG6U2LBllAIUefrPMVM9coCtPFOpOlkiSgniAcvmGITmosaRPAuSZaa_kzaINtjfI-zrV-VL7zxCaSKuL52yCfJf7IdeKu0_v5od5lz6QoSzg9YUpK7MyfFc6-7594rdvQ9JSw2LJ-cWJGBIyYDZMAvttJZc1MKRYriUb7tJE_tc4bz90fefulUpn-_BmVdFaDYu5S7wfgNWVbD7u0a54UgiH2vD6rE50A9jVtk6Om4h9MfXOV_cJij0QSsxULX7ZzZRE3nmxD_QWegqI8pmRrmoihJvlLnTOLL8032V_qRTl_PNu1yS3TyM_l7fFyZu_-SxVBRfRgrEjudw5EqasC9i_FgnGyVDQlvGTlBe2otPGg-5ghYPVbhr3yDkADS4hvvzuVEvXn6VQLLu-GRLkgg7eiGhNZwNKpm8G9gLS5ncBPawyREsm7OY5-o73RW45JPnVD4b79jKVCzKOfRb_8KjRloqeiC_uFTNMjczUpKSmwwer65GsCZeJS6OtzHmMfJLrKNxDxTKjLfsSvobpZHsTasp3ag7DhxzJUuRqtYD5SRW-UKHk_UzhbPQpA0wL3uZPqMvsuVUDuHvGZpXyeYaXOIFXN6Hxqvj8IpdSVs6olYVqG8h5qvAc7pWVIZhaiCPPhWaTzkRfjnCrEj0CjyCLk1cD0s5kcAYdCjcRyVqkOcrfdqj3Hd3OVBtZVaF_SAcq7OrmXAusWpfh3U4cg5I0ckmbj0oWuSWPaAssZgnHxNskZwAIpF2E0AnR4cm3s669lDeGUsho8Al7-W0ZWObMFe3Qkn89bAUEhNXW89CxyLkmPmj7ktAkcVaGKm_pe6DNWgy_bQRz1_diMbplRzvjJeDhBBcYMMpgSFJd0ZmKGOs1jvVy0P5RTCqlD-vNX-xk3mfYjYSkF1Frt-UxAA_uQrxbtQbKugLhnhrqM8Fn4rj14zGkM_ObI-uv1YJ8Y9tTrsmf5d-mRbF6HGS7jwwTBN8TqkdgWKWgbnAS8hu-F3wW2Fe9m86SwcxugJl4nS4v7wD-DkGtPF2kFWInXmGar6P7CkSvcUytCacvIxiLxtBPyyv1I8pSgwni3DVOQDvcxj5DOKYiQCbVse7mTNLILSgf5KFVKqvuur4bBxZVV4n-mqxiWxfSb_m4EixIS5KagZzbXbIFR-5yLofXXaA_2uPd-LxbjW-bqsKsND8p7V8i-RaNVLP45WuaMVEzXkY_rPhm4k0nP8sHY-xu6y08fK2znaRaegWx8rpj73C-PBiMVvB2mXAjS2S4reoBac4N_cQ-froGldJuzISTcNB3P0Fah1o232wySHB5qfU2wlDET33qzQmbEow_mKZ8fPJqkl6CJP-wPCSfCtuH-RZ8ovUxqhL4sCS7EqcRjeLuYIaTCMx8BZfhTGsVL-jqmawMk4TPmv7c_uFxstaoMNwAsXHh7QHlqEJxOeeWU7RZc2nWyaGBeZ22DSNiGdBnekwPsGU_xZLlsaz8IRni1S2IDGseELG7_qsKqFqxnN8LO-fSQQdUppMxi57d4TF5RoDyUzJ0htnRFlmiagketZrD4684VVST1e5aQcpOdfzT3MLr5mvYxfFEsRJtWpZFKkkzOyNHtNmfZ0rzbwo1CPPRLY1GPE6xi7cuRrnvjKfTq0ejMgV9baT_Zskaoe5JH_6FCRXLEhfMg7wyOsVeQ29pWw5lb7Lwrr_pukYELX8Jn0tWoA6WQOxKHjfA49TEyveCTxhKqmLY54dSAtP5YaAArS7MGkyPdTiwaXVmzdzh-WZnquax3Jocx2jSKdLL3QKhSA07DcfWDvHYUEEXTmY2ybu0s-TEIuvTpUI5QaR7k-UAz0t4f2Mbagpif-rUBfdc0j7PpgQuQrVqCjGS3pmZjSuFtnD7R3TtpQZt3E7yW2AYbAEg7KVeER-gmlnO3xciXIZL9277ZiuaFLsJiueYrXbyV-u-RqIWp-OIPZbOUQ2ooAnHc6RwxgPUnjx3RWzkmXqAUgE1a3b-LzJ7fLKQPgsDsD9P6EIlKLvTmkEpq_DxdZUYxYMZOY5LPuwdtFoQIGTx38efIXSV0mqXar-m5WjSQ4Kx2K3-ixFWl0QztWonZAnCUKVD4Zb0DTGOiVZKR6PKJSl_3vst0G18xMQHkkY4mL2gaTE8rwvXSekyKzXRwnw2ez3AU45kaxTM4Bq9PA-bkFVPkmxW_XjecO789uc_Fri5Og2RpntwMKlRnbILdRG5dIB7EhBBF2zwT8QlPUclkdShL4qcrE47d5g_D-XbICXummgGdgqqy3TaRQJFWLppihmHvvgHDDbYhrRWd4balAOYKNBH0vrSC9mkaMsFhxxhskDbOBkXDskKLBGkIRD49WS-dxF2Qu5VlCZvEeat4QvPNm0Zxe3scb0R6UZPOsxPTRT2na8kzsD94GWWQxh5R29mbeCEwSg2O7yf1MUJOaqaBRCArMHqUJK0MNEjFcuIgUl4wPIsoHz7XFrHRAeC6WzNMCjjtfVKuIEp3oN1a6sltIKTflg6SlIa43M82IPa4yXO2hmesTZZoUmziSB4c7jqbd-K-Vr1T-oTjreRwbHSCtrY2vfV2-VpetfXFBwn42p9kQSITK759JSwHdhQRtYREsF8XKrmu7XV83rthJ27p7oGHi2UexpMm0d2wn1ETM1y9MtTvytfH_QouUttFTtrAlB73zk-iEH37A9_FHZ6V5UUHxyhXhNFJN1URPwsT3deQtjxVcN4e863sI71E_NnSTHu4jzcyfD5mthADllrxom9YR4xzTCSKVUrZCqWzmtx5BEtRxhpYuz7gLgVcEiLjkqW3Hm3OUcWpaujws9dUmb_bTLj75QHO7Ii8sNU6_O2efcK6IsytZhGP1O0PDqKJU4XlJGjsxwTH0oc2KDxXwXIwUnLvSaScdiadtiq5xm7eH8InJMV3eSrqAI7kLWtvSaZfZjKRLcRL5jGcCzvq6EIZQhJnVkcMxwQK2AqjbVQ5nJeU8Y8_s9duu479KqE1w8-fBWyYtC0yRvefIhHKYIO8DaUZ4TOp0--8hoUpyth3aHij0G3ryh1BYLggWflHRN0nkNq31EBC0jL6PNveZDKKjPxPR6ITpsYvFkxOHM7YB5MQLs6Mglk74hlQCOkQ-PnGdiJnYeq6lj8HAMUIThgaHKwqUPY435253PliCnccIaTHNHc5SlRJXbvZyfW7Wj9pPfeifruFsseeZsCZhW1KSZ8LO48e9Uba8yb38FR78aC6eY6JzHj3eUmvX2TrzUitUyofNRaCU7njupS9DwIXeg022UvMMPphpOrQneBaZX68qmz1TJL-7noKtvftUJ5UMkq2nrOAdaLxApSuxbJN5zhMfX-GQNBAjzZH9P037qSYwGJ77A-PMlLeej3zbR_kVtpHVQsXQIRZMb_-XJjqZTqLLmD9eDsncknjgee8XflEHuESim76WEAWL2D0eETdkdKQPvwkqcGYVi0YauQ4U3I_btzAeaxvNLj6Ruf5MLUx_o6iuHELccjuD_egNHOb8pHKazQgR6TE8HtQRAYtAKTcyHYe6rpbA37WvCsWC-aKe942Zg-D_gtTvMhSjtbutpi4_azavhUUvyBJVwQc54Q6F-T8bltwXZcfIc0GkQ6jIieGdl1fFyClCFw0gsZZqedEAM8xElykduCAkq6jv0AD2ftu7yeM72wXGEPA0ZJWs_0BOXO9L9aD_QtxmvsyLqM9azRFO6c5j_hCFVN9E3B27CT_DeOJcOMEGzf77g-N_v_CDqhng3U8CZCjeI3dEXFqaETgKjuN5AtmOc7KXj5ovNoc6guvFQvAOROXMK3fTQ87u2YF0NG2EYdW_KKzrc8pZEF6NXAN-M8qvpV9gq1ZQ8HMio7Pd1sNKEs38CxWLtMi9tg2fJ6kQqgapduIF32PTWwrKpLRJTW4UcRyFapjhHa23JAcUbmKWBOo_HRI7h5XAPB35VB3g3BvvWqGGFsRT7KmrGPLTnLgl4PemQ4e8S1zt8_EAyjMFpSRpNJn6xAZJgT0klDTvaYHBn_iRltZrAFdkh89c3t_iP0I4LPl1T59DGRkittIOpcAKytFzF8dBqfK3td-UNsBZPDRGG0zoSNB_r99b6suCrU3Ri_x5-MbkYnwFqx1OJD3kxy5lqGvNoeFLZg-KGZFjSpIJIeUVJ_95aOUPlaagvDwG5chC85S5wSdvOGgBrLYHC_ZqCWGzziYaRwZpXkR_ExEvZSytlVYacWZU-wH3fq964ANEzz-wpto8PHdNnZnJtSrJ7j9hm3OdiuYTieHKosCWNWDs-irZ0DaHAyAQitHI2BWeh5ex43VEBJtu42p9e1pl1I7PP5ImhDzvAZMqNzGRSBlbVT3SI6isZLazwBtW8VqFN2TSZexVdy98rE-7opP_5JhgUc9Y6cjnOO9unfCyfoy2RuCB0d5duPT5G1CJ_8wSDtw7DimqZQG-X3yw4Z_2wA4zBKug3i8IxpRXMhWu2APBsGbsXGoHzQGbaW71ei8gRgOAzvN9Az-WChu2uHiD8xikURvxNyvNSB8w1gTkOTxTpaKMYfBvCu9LuU_Ij1TYCTpYcby6J9s9nC2VUtwERp9SsFU4eG5C50FwqQCOUcE5D6Y29iGiWDYNNYJMS8l1BN9kGESk9fPmcBjxyQuMxXwSlEE6U9rAUPqZiFwqOK6Ov1o-XSXYYEpYudFrvx-z3Lkdyo9lXIGq0phWmsQTc0o31qJcguKt6jYUoIu8OqKpPp4rTQWTKK5zbkVXTKTU9GFqxSfcefr5uz0jp87CTBZKRD8VL8tWuizqV3ajnifQpsJuhnBmQ7PJTqzdZa9w0wukPXdeFu3gerRVI7swJ4rS4cclYBE8Jg3r_z5kWMK05u_bS-V21Gz1elMEJU8Sj7N0TYEbwIilfEBDu6V4guJHVHg53aNsxWJ5GjABW3TZiU8AK25c4UNGypgVS4iuhttHnmQD6Hh_aT5a-rUKTXXQgi1E_twrIQqrCcbC43w410QSeuE5pT_ZnopSh1Z2FjQu6u8d9zr7hd8RwjRi2BZzpEM-_p5E-f8QlPWidoRwLKH52otn8XspHly09Zf49ynuF8wU1GiXJx6l7vzYpZuyfzH8tATPbkAr_OQ2gkTG_-FUfHNXZ1EJrmPyg3PnzhSij6Fou3Bt_IzxivZEnuCnXgEGxZqDHXEsUD3Hp1rgcDCogH8Vwo6WYs8WXkYx7vnyJ6nxlN8R26pSYBN3STkmL0S69b3STueo3Itqj4ixYDk3qgsTTI23uefcNSQ1loWj45wvvOHHTIPDvZCgxpkLOOID0TWXmHZLqn60FYp-7hcQ4Brwd2nyyvSiaykPiAWHjfDVsynw2d_BS0xMXIrRZuDlCAfwh7Ao1AtU128k4BeGb912BCFv3uz60kJuP7NzQPc7HhfhG6PGIfXCbW9zs_Qr1qzyhRC4Kv41HobRS2PGwswQAdsGYiwaEWzE6LzgbZqVG3j-VOn6uNOTue0klhOYZiFBHSnTfeGY7FqHx69uTky3hJ3UA04mLxbJVVsOb2YsoomkP9ySXPt3FR5RQgwHEfY8blv3n23ie-VuRxPhaQFEsuycGIsL3alCcJX5UHpmhclgzAdCxZQwIG7ij3z3r5UVS5Ho2GFZO98HKLZ4jaPmHh_NAWJzHawEHunhvqQZiBISDg2s3EMBRk_k7d42GCbeomKwEAmk0LtDD0w8BTwWrQqefdw6oybWZcPXzOhkO0SV8ZSaYhRNv0qQU3MMMGuV0s0_jmRrPSLxrRhyEGoBtV1fE_GYNYzPC1hTfXVwThY8Zk3MhcsUR5LDGLTqxasRHH7AYV8b1P6nuIfZOOtcai7trbdjJiD3xo_7-pRBztB3TdtGIhxtOKUJID_Bkm4v2PuioWrSZ1MblkBAmtJrBzSPYrYCHWs-p4qJnx-EsapGVuuxOJjA9Fu029trJcy_PYjmZfCBt1nhaOi2a66RAuZgFUzLE4PdXN_mIFBpkosfvLA9dLaSbAKLChNkZN6a_HQ7axiXLlq491tNYpIPMSykTwPk9T_YvcJrIyl9CULQ7SxwRIRjBxEzX2wRYkolknJdUuP2moVteMFp9VNpgX1bD7ay4819X4imUjNLt_n3oD-g35Cxx4Ik2znkD4SIdhAJteJKC8dMh5mwmRMq7fCJ_7qwgr6V0umkGxy5WRZCRvezP86jOfBU1alEeIeJuc3MuTTW5qnPNILjQ20absHhWEXD1Dyq4R0kMm2sGu1uvykIXd3MMkgHs2s_rnzcLfFqHzf-0XYLKaAk6elTFsYUZeTPl8tiCBcyOxWeg4Ipq9fLEBuaPBGBaibNHq6xF89056s-bxRR_xurxLgg8ZBDnbmO8NRUCUidGT3dRIHBXU5OfLy-9x7DdZxRaCq4V3r_XcCpVs42rVG3Rvmvf3FF3uXZgvLh2Kh68rcxngkMdRmqWh52p44YWc0acDJn3q_CejZsjHogwmNGwY6zYfyPzMbp6yW4pZDEKFLhAOT_urg0AA3UrwjTdiHcnteI_xKzR_JeSw1-fuTe3YmdJ0cm2mcsg9Z_YzBt8irhd3biX9UoWVSbu6k2s-XqJG0gTnKu_11-3FD2QtSK31W59Nlt8mgGtJcbVnN_A_mplGVGha8w5oYiK2vZwrS5m7rl0vNEw0BLWmZu_XOa4R4Ixx7GTgzJgLCgq2Y4SOcgEfez9NK5j-rwAxyy3wHsuQqCMyN3APKh2gfRYG-J2GLzS6VaPxUFpWV2ARFkhgMMHNUhFLZ8i0fxg2K38nt74GBmB1gvP4jSqAO0iTJSJ27zWu5yqkDMXdYdScgVNtFtjC6oBPVw9Ef-tflI12E4LJcmA==
+        - id: rs_057781a930a62013006b1b4fb1292087d2ad4ba93261bde233
+          type: reasoning
+          content: []
+          encrypted_content: >-
+            gAAAAABrG0-yL66I6WLUyP9RKok8bUV4v41BYIyOnuGJWt-lORVHRjp4VyEw-7XfdWxzyGoZKGjoMxvXFMT7SDe8ICaEDAriQhEC1vTEMGQZwQ7KLt-vJME_39UIgMiLCpfCs6XYJU1syGAY4qk3XbpXYBq8pPLm9V8n_ibnWP5LXssO-Fw6exa6WkLz8_z3jPaNmn7SY1XBCaW0o5VurOkb95kHlNm-LzIu2MoCa9LjKcrA0zzeu-DQ6IySXn2dDIjb4LNmnjzPjsbWJ5P-g51tyHw8iYJ_tgfWLdS4NrSK47ci_hkKmEH6keKTAaeH9IGJoVmvl5vUJxvm6O5TaDNr_JdaV2A6tKGikrmolB5XjAmQRUxN8B-N-R13IMDpafOPNBQ6Jcwo2XfV_4GGg3XdqdsohS_xRysFoxt1Nu8xruIH7iENUrBEDo3y6Cqm53iD-AcNbERJbAdRGvL4oyeMxTlHww14cx6MRKFpEFz-oENtWORNaaQ0BQYwJZ9f-Adjsf5BNFrTFaWImoim0vPIoIApUeAawFS1wT0pM3YGhbPf_wTfK2NylRdBGkm7I_T1DNjJV0Codpzpg_K_6saB1lyj4o7ipxkmLJkt7z_HkUClre0to0NliggUxQxCog2Rz9ymm-EtHdhURSDrtEy-1EiSPBuIdx2enS4Ff1hlejZjOGNHyr8J8pQZDTI5eXRmagResWNfvKNgHEFDb4Cy_mHrNyloW4x-idwu8T7jy39FJKWEj2tUQYLTemTnIM1LPSAJ_7MGCf_DyfmUL-Rw5lxMhWt-0BxniWHD_OnoCXAl-0_2PJpyAmo3skLtCvRqWo9N7smUOapIgamsrwAl9mANnC3VTXYaeCS-Wi04APPz6jxwo4zzPu__t6X7omClm7WCa15sWC5JLUxKikpNUl_3pdcEjlZnZUy8byvy8XaxotdCWAIDLhYk-BfMbri7NZ1HF5C6QWTmic5VOzMyRv8XWzV-moJpekHEWRMUm19W0-tphRgoxiF1cFVlP8UtrjC0axg_vO35Snoe9xydQls0DvS3bhs6I_9hgLZbLG-pPmW90y_lbXH5j-oj_3eiNXLM70Fz_y4q-byXOedufE4gNx1dPxm9ceSpVlN6Zb4sEjdINX0Wip2zwP20ZSdL7rr6z0o1n4es8xm6A9Q7hNda8xeBBo_yfkI1jrv4sEeU5WnKqnPgkfvYDvOABfEVevptjhTOrMy_J05vJQ28trPN7w_olr9zCMVsz6i06u3iJXCiw0KLpvZz_vb_zfFxWaDZz8Xw9yTs4dwC3bkynRW_lSkfoSnSA22rrIMTcY80u5Ii_eJ8Pj9izj2FuaiXDeRx0eDmEYnMZWQ6Iqm1LRfkgBF25t7rSD9LOJufqtCif5ufWF4qK_UidQ_pw1OzJa2gcITPBka1-Sb3PtHJF78eQnS02ZmqGJzg2RLxfLGrPtRvmRdAxStWfE9rufsDPr0IGz6Jr9e4hie70Y13E-8PsyCyyqcQ08L4b55huqr6W7RKOiPeopLJMGLe5X334QZbjAYLN7g2vuoLfrv_6Va4Nyfpio_qG5IgOBb1GM0hBUA2On9e_6jj07mdynuP5rKOmmrk7vb6B_jIFoLNE3uTRWs_ancrN3kGW6h9C4w_hFTPvuxUzQh8FAaMIA4fdJynuM22e3qXcxqh5nJfGDFhgmrgY9BzjBe6gD-PssMlxcj4VKvMIH_ydNwTwq9dxO1TW2IzD0oHAzWppgA9g4fPeTBc2NO4Y5rEYiAewpX1svw9BUsNF0DLg1fHDRDojO01JXrUH2nqHaZdUhFkMJRPuTK3rAwyah7jAHhj09KN8h4-DMu-cuUZu6ppMeobYmBSC8TFg7SrQKpnkal1Np3B_hdfDx3Trqe4F1ULKxprK3ATj8heYoZA4IlUN3oli_G7MDgW8VwjZViga6BrULlF_NJzJdvG6demFsX8OuV2rOJUjoHMnkW81pHdFcVs470T0lxAVUg3BZunYADHbijgiXoM_5J5HT6PuXngs_E6714KnRzc_9lfAWEFa18i6Y8cDT9ibF3P63rczpC6ZS9R9ATvMhzsVzszwTaLdRxIz23YFtWU3TXSN0pdvpgbNszEc67IY7-x-hbEMkLaDrGwQwoVzQKLIdjN56vGpCwEGn-V9wjznV7GGAzucjBvgQL5sh95jvquBY2v7qcdUosuKwbgmtbbDfMevWNPhaWM2mFMD2q0E9pvWFUcA5dcumvzUtsYzzTJ_XkXfK2UYzOc43ZWNNIOr2Cw0-UpqEQ-tUA4UkGH8cue2Gj878Q4LgqRi2RWQvo9TrM4F0VM0ukEM4j_tLBLNbHHkDcJAF8bib2v471iOLC7jrw9IkUrMcbuSYrucGPYtKVROs7x4x16RQwmjMBFj7QXEFs2sZKhovKJP5Zuq7rLhXLpIAPIyi9aeY22RV8x9fiL145VliQugTJ7zMJHR3LhpiWb0yr_oA137GfYsjSZlvKPlcGLF6vMxQaDeDhAuSIj_jLGSe7AjcbpYXaXyH8fmRRo37SvMMa2h--Hu1iB5YsR9OBxAY36USWWXSWuOCZQPeROHkU1uwqTxo1Qf3DvbIYeTF7EzgpwMVaDZ5CMu_XxCM1R8XYxi8Yp-1J1pm6gkyXjx05l-DS-f7_PeI6CkWhZuTqF_Z7Z4JIRaiOSw4vE-jCFDq9Tfa3Eqf6yh1HtBIUOkcIhw0qqRFW36h6A0zYlz_ZHYRWX22dM3Fx9_-0hU8umPyla1rMeJjQAq2nbJiNyc3Z7nVHmVzf6JpoNxT5KUFkdrpu3GKL6_a5TjAoPus9DNThQTLqRwy35aWff0OXrwPy4VNoCc2T1lZ0w2Ix4DVM_SxGJU_TvimSDiMISZIeC6zDGrgpWxcJiCqyumKD29-om8wNl-kxZGAPoU3XytojqTEQRC69WttoncTpwUT90cSZBSaJZeOLS9TWj65-aenPHhCaYD9xd3f2puv-822aD2NAtFR8-1TBhBoOr8-uFv_MTs2XEzDuAdETvy-QvMVwhoxm2mZsE4H19XqAQeskB2MWP3Nq0BeM3bQX-_dZ5Qu8XVrEs1vgeJSTB6WDU5vnY_LZ9vVz1rTD6UAzEqz2AVmyI9bEV-Ys4Xwxwx96sutwGGH9qvNWYqGv5G5aZ-ACGyy3gcCkSjyJQhzsxQWPtoiWBmnyFr8F0nLXKvYoBTxZN4PYacRQXmW8-xETNUWqnK5llpYZkMWJ7eMjU-Xcr8bOTxYVdGoEVq0enVNJCaXKRolp6iIn6gYOBqAAMJNX2wXz54_jVN55XwSTsn4zlIN1bsCeSI5BFfdarS-bAWzhB8BCGsP51S-CKRWyTkkDRrwu-jSJqeHZL9F_KN7W1xlBPNOyucCraLcUnbe616CkgCaA5YOYuvx7PP9ObTM4AFPRwCcq6hQmvbCAUhKYhRDN-gUpigmkuI9xk3C7bRugSkn-C1DD1GBzyJ_ADa2z8c21muJwCcDMV1UpXdFRDqLtMCYtoZ-D_HhXMs3mA4jMtyzfupsFSSJRwF4a-ZUPF73L-1d_UV5k093Z9_p0sGlKLb50Ul_5L5qxPa5MxHprcW7dLmQMhzwYlHO8zm2P1ZxitW2Bq955ZGpDdmV6qXBk_WlsdoBQNju4zppfqlyioM-WC7oNNKsmHhx1lWXx3z-tLhrL0p5LlyMFPGVUbe20sGKTb0B-4E-JDGGjGqJn99mj2fPhaqavuuLBFouGJtNS3DX9vtjK5g9J0HaAdG2gDPMDJ0FRK_FFAhkEGppMA3CmVo5W9cn6hYtj39Lhlzm8GMz16E4uqCaiehHU0l6Y-ONu6UGmHmupXG3h5Cv1wbj99Q5EI550cG41yz8H1yjQuu-xuM8I_MEvWXUC59dVMDl09AFIh-dXvkCcc58etxDc5rMlluwAiOZkSUteFcKOKj9q8QGGzPcY1HdOM8lfRbKn8NamiUtd6Fsa-SoPAFDOl90pSNdc-QpVxFMmQr_Z8iqj7SzaPSmyrWT_DiGPbIfiQcl4JnmSvWxP4RdoNmhceZEMxbRMGqnbUL0hAQ_0zcEvWaWQp-84j5AISWGTgZ-DQ_Zp8M_eIjBIHudk2CajFxQGGr-fPxipRCcn4yyiburyEWE-bOK69FB_fYvgGuSkt70stEOrClfYBhAOoHM1FTXaxNk0JWbPm74O70kvhgKZNsHS2HkhUbLxW-vD_sv3kU3n2wd3KHa9hxQIdtbGf7EuDHJZRrULH07SO95quQ79z0jv8uF8y36rBBh3XlgEanPXg9PSgsnHi2bFjUBcT4EcHkV8MTQNcNT7YAvS2eA==
+          summary: []
+        - id: msg_057781a930a62013006b1b4fb1cf5887d2b72a0a548d662dc4
+          type: message
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: Lima's forecast is sunny.
+          phase: final_answer
+          role: assistant
+        - id: cmp_057781a930a62013006b1b4fb1deb087d288a7d28099a33480
+          type: compaction
+          encrypted_content: >-
+            gAAAAABrG0-yYtUem5wMn1oQYgPpasnw8-rcokfYLkXQmfTkfD8SyDuyn7pedvJCqTAac9I4IIP8xQ3nH7M6HU1uXhjaLUgJgQ6IbTR_-_CpWek4F3EwcyxpKF3rKUqeVjRaeHHyNAwghQjRyLoFgdoM_5E4kHtNiqsXz-aBrwi11nxjctQ2U4Mm7ZJe9cjKF3jbxdtqwP2TNqmHQ30rFapyhSJBosyjPUtgTBcFZtqrmMZBc0Ot1m-I_UNiunW3Si_b7vOst5mDMlbnRzM_f_FFSS2yZvIcrJzp5Hx0iZ-jVuOoGG-pEwQEGVJbMQkLNvVGxb4EEKfcdxngoQnyv9XrFAwe__-gauKj2o436cVL7hYtixdUZpV9zuFpavtSQy3HnPiiXcadSXQJE7PCnSZ80bd33RD2wrlEzi6H-amTMAYPuiYsQSEYkn6MyNHtf7A4r-8au0-Vuch_p2HiYUkFPLEiczxpg_8jPDQSv-OmcUHlLOhrYD2CbDSPDsHExrW1Q17qj1uXTQInY45K1IdSOzuVwNOQfqE_18cXKnSl2rwo6ToYENQKKi0mDtopjlr6kU3HYNs3iR0FDcnSVvvmwjPIdwDKaoTzWDLVinSNpotYw6QjP45KK4-nURShFhTwf9c8I4QA-A7ocJ_zA7dOakulL4S181qsxhGkSpMikbRPBAxPS9TWrsLtxvMWa6R242hfevxycrKf_chvnQreodqeRPgzAns41LTbs3suJ5ANU6piaQi_ZiEWxHZki4ohlC-3erGkZZg6MjWYQpLpV83MhJcJvhIEyeM33YrlZ3xWDmvqgUd_wZvKE8lI2g2sR4vh4A8khLK9171h2p7WpUx0fm4w2SiZQB0nvDD3659m1Db3P3u47GhqEACNjKimA5yI-s7pldYnB__nsjZQTFvi11zMJ-1EJWQGjTQ0a4rmDS5ccWDNd9Y9deamO16dDbay2l2_9T1EB26rKGQRRWDhQj6IBpnxi6PRN6XQrA41pa6480bYKct1M2VgpyqP3Og2bZ4LRw8tTeTYkByU-8A99buQgsrYe9nYZqV0rfQCIn5-Ie0jHieZU1ybmph2WFCSgXt1aJR7l8aNJjnwzPAeU9bunJUpYrnE4Qj1Oi5gNWLz-FAepaRD7ww8b7f2mPKT7dIEuksTwFbfvLoI_6nGVrTvkYOXlayitDaS7mA8ttfg3OBBM_i9f4fcjhl0B6T5jP3gy7XpExxLYG6tcQLFRsrEVvTg2cbVTwckMwGl-BnkI6uwW-AEpvtDT1nbRsX1azYHRvSOvINU3rGEj9FWXVeLy3s9revGXZvEAVsy_xLExfCHFTS_6Jywl7rAEna6lVqAtrZ-V-yNubKMR9mmcmdn_h5N0sM8201uw8BcfKl0Q0VhaIm0M-hgJJXYfq0WcxkGR258-Cif8TgVJm0XMFVYc609B6EB4JAVak4s4_UsYBylfoc3rjLsn0k8FGCX9ADjbN1D6aM5fWycBYfupLpG63-GiZQVq0JiiBZXpZ7RGltAmHuV9ZZRB-XrFoYFPWBWJWuJBZNJVQTYGMpj-egV8DU6ADSWnjnpFNJQ8g1vmK9P5lppEzQbXNoGnybexzu6en3v2zBArhQFfFCXw3LaIMiJZSPBZ5iuJcWeRtSgL3HDBK4z04R35-oeX7NX4dGNOiQaDOnKvQ7GOQn69rJZp1DXcV4b1CLfp04ygPNyjIPHqjXXKsKFkEYkcl_RxelH8zvIvDXq1rWm0nZpzTlVg8cdxDYGxsNtQ5sfrmgNkkPz1x-ZOmDz9lqJty0htuApDIR30FmYkns2hUZVGxNfpB60QNx8EnWxDY00Y1BQFVnrIMfb98hnQmpfIrQsYH9OjXKrYTsXQXE9t27oJMdDGXLrbZ6U20Vtf9-UAF4TAORdf1GBpyPzP1p-azMfelnrHJCuWzUbZ8MPiRGj_x6sLtvUpwl-fTkVkWEHKdqRFVHKDs-G5Kp8fTzcnW7rtjYuBKMXWlEAuXV_hzCnDmvv_Zy-XWosGYs50_hDibPSFTxCRT5Sfkq9priAU69xvct9LEU5bPLDGfwGwhoDaIyMK5o8n2Fiy44E1rneRWUwtO_tQTpUC_NhS-0YmOHS9MiseMwc_NG52MI4YDDx_rNO4cQ6muaCCjg5h2ROMwKJH00NiJ5CZ0i3d8EP7vbKeLRpI1ZWQWggeuHog0I3rJ9YhQvMD5D0lIpqJboC2losJyyBIoYoPaW4fz3jQVNSwz3lNcjJa3beAUw2fNdsFyQBP5L0nIacJs22EK0xC0UcBqEyt8dyMvGl5RD2aTjfpkIKVthHwb07J8HyL_BvaiuLh81GyIb2oSg-ATTShw2NerMSBQWVR6vdPh6zGd9NuzCPq376HhLXFBUiZfpIvyr7kw_75h9c1qh_CFSgg5rIPng8Bcs6cA-M0HFb6mYLT3JblKJ8bZJoR8gVJ0KheoLrSuZhqmie6tjZCKEDM1hRhtnGf4FDmkYNT4j4IiZg1Q8GdgW5h2Svm5WTMC1RYVImnhxddrtdcg2xXl6WGxo7wKj2KESL0PC2BWnfTk6XIl5oywuNqRYhjYlCsvjmFQZp2ZxNtsG05vSzm-GApgijhSDVEPElNOTbZk24dG00V55N1ZUmiNXD1AjXh_jk-l2FjFGBOAgnySlAeI47S0vVfhsl6JlQSvrIZp2O8jt6rQmOgRvsvdCVPXo_gMM91qZ5sEMigBSwoP3rkn50-9XCMucEXeo13eeauPrlFNFpLqZYEx0IeYKIAUa9kkESvQwGTwMBf0y8psZ-x7Ave9gXcIisI_wd4Wd7CQ3WpqGQaIE17uTW3zP5zCL3aUXpootndNIJTrY82o_xdg_UT6hRGVf3nlk05Ke7x7lah4haEUGufc276MTOQkx1uhjoEetB2F9yfpFMjKCrNUMR5znAm3PreDXA4Lu3KkBvqJitQRlEW23_iXJHUfy0pkRrSK8ofl9gkpUlOTP7eFcQ9cyrgk5i-_-Su_brXZfHAEG11ZqOT4-i7U9S1b1-nvY4kg2BXZhhEMh4bfO04qRRytG3GuM9ZMhNNiIsgD_0oHwZhPZtRcvLhtrq_Y9Iw-jeCo4C6KcZ4wN9yEjRiKR3nzrWgTml2HxdkHkySuFsyLWujQJK6UmC4vaNDsYZdntwoxqwi9J9AtmHlWLGJEb2wpWeAp9cvk4mO2j-bFVWQhnQcPaXBut103HpBDORm3QYfLwXgDMZoO6VNg4nCTgdEBs_oy5cpKPjZDxXJmFx5rSsZVHOYNumup2c-tpOb_3ifYwAKlh0iKj7VwlLeGIqJqHyDomK-LFtPb0-UiCOapV6wigDSMRZsotPuh_tI9Ac3HIEL2wqa18qkgbZOD_R8I8y_n6fO8iGP3LSy6rPJV26LurTZnlIOv7nxqYr25SZlVQR9KW61rzRoyb44RSpbx9vFua7_NlTyY3iz5w1iEzgWC4rETER-z-mzGuPI2BWgKxpfnlZKLXVyL5qtj7UZWO-q4HkLnj26TqIO8zyCjf3W-ragvQ1o0Lmcn2f3VW2vvtGE4lfBCnhvdZ9Z6tatY-0aQ2w6K0kiQ5MCaQ47JleqsduQ3D0UXrVYq6vI-WJkXcvY0ZB-bS_1j8bISJn-slm76EHFuTy3pnJfJqtu5cf1PpmGIcAY0amAudKiFq08_HuMLbb2CCi1B1k4LcsBYOgvEryjzNM-eUHtQkoO7lRoLveaZEq9-fxLzO3t7lfzXV1ZzpOi6uhH3rjjzuTmGDKe02EFJQFO3vLpO4HnCTfjfJgeRa9fXcZPIREB9iNI7d-KfGS0lh7Ozotq7kJGrfhG2sanh10iebtZB93SvJxuijKr9CwBxfld_AgWcBgfbecyT93ZQfiRBylgYLzLtsB-oWqVPV9D3MM8AKGk8k6DqTcMMaXBUrrcKUzIqbLQ0isr_piifkBBPQZdUZ7rejnXhK2ti7MEH4izvk-cLFl35Upl6pkWOxKoAyWYhm-jFx3m9gKNNGHMptaSEdCsFBeTLKG55VBU3YATwikHgMeBC8CweNeM-Bv9KqEvhe_rLUIA1m6VHdK7-pnK5AQ7ar--yCAZSFKUVqC-MMkbOi5t4ww-9Q9v_tWfgN9gLzjoQmlItLjkQoXef1mAebQ87eOoMNLD1-i8VoIazTDKEJRE_4DGXo64GKiclzggxYMaizIWZ089tvMlm6hRp2TMljko9DdStoK3yxNdfYrN9wjVz1LthALN1c4y01p6lf-MkYXwzaL3PhPZPc0pvu2iZYfLH-DTwvKlfvNKjiFY2e-BNPfvAHmOkLuGUUeyr7EYy4OgbKrSy6yIIVSjF0edYeghC1bk723dgg_Y_PV6sVn-xHMk3OxmoePE0QXxuq6JaE5efRRSN7A-a6XQUUdOtl2Hk9Iv-QiGoV8H31RPfkybcMhrnsmOZeIVQdNhb6T8Jo3h6KRAGHiZRJqsKG35pALko2yS7KqURvyhw-6HtKh8Dxj1fSRcDni-1UQeE1uljWutTQsY-CJZJ-8ICxMP9mbJ0Ft1AjrZCPfWWcvasNzKFUCgWaSOBKCHy8uMWLsBCA4HTrj7mMoQlXLMUreYQeQfBl1_UHSWxkOuOB2IFr_dfMFznISBK1OOnn_RWdQ6BPLb3BBPTJ-wTmirYJ0hYpHevXcvGM1f9Bzt2LwLWEQ-zWqCwXNGPZQbYDdsY5VsF-lg8qVPnAe_hprFlKXwAvlOiHzxo3fM_9wbT9yuFTowc08yOxChCEmho3QmQfyWiD78Sezgj60cNZRIaK_f-qfdQN6ENxv2fRw3cVoX-guZPg-DFoeFEyacgwiqQkSX63hT7C8GyS0d-i7AVAxszDbQk_YJe4NEXZzZ1cGl_KJOg3Tsg2RXlKQya708Fee-RaauUl0wSRTyQ1SZY__MPp6y2xlYEHWITKpgwK0G3YPPmEcmhgCLQiST_fqHP7TbVbpD6s3B8V0I3wUHqvQgptAure6ibq8EnMq0Yie9b8VTKCuc-g0BbxhiNUAbYKYh1c9FNclYAY9I4ZRZ4t2rsy_FYBxa5W-2-nQh054tQ9N_K1H8AjhwJnWBZRgmWsxXIy73assSjCDSH4T0pkyDczzhFj1ieQMgGC5akmcZiN2YyzWjH2YZlrQLiMsEvqGT8XaEYCGBHpjCl9Ai-v8tpOVtzXRmLxfmS4L2itrI07vlmtmM8monzgwPgYEXQRWc4RAJOUJqDEX_mUpUw611bsELcAQbJEhml2s7Cq2NeK116aLZcEComF9VfWYiv_DPjcQQE2QOFix7hRQ91BbahMMAdC9fm9gdWE1G3a3NLjRDIinJ6qOoEPTUL8q-4oh2jF7-YopbrXufjUUSPOP502psjxJC1fjYOZMjvuwpvezVqTZUf6jGD-qY0Sgf7rrX63NNbl2OojjkTWxSYFO7hehHHUECZscMzeGQAPYwCMROZYREdjIPjdSn4keBH5QmDeiWdm2FD2PvJN5hbL0GrIjxRKXa0lguNdBefOIfABL53xKCcwPMAc_Wv_8inpB3jfSrX0UOLqc9TiPo5JbJdXMDeZzTa05_6VIpM2Us_MaAdo2y3o9bkZYmz4o4YwJlU6NsLaPZqO0ubiyWI8_ESVORCGCA_RRgokL-UkQ1RHsSyRIMA3XunI9pZ3CCHq1CHJ2wsAsMHkIH_VmUSgJIDa3kNKvcgfxNZkKiCs_dA6X-nYP4eZW_kCakVkBomXrLAyo_-gyyGSNkz6MnmSODJjKygdPGUFpcFlZhr_SX5fg0kYYyxzw3VEpkj1mRfxJe8jjkOhTuyGXl7n1Ow4K5nY4pkoU1-BIwH-Gk7RAtRT7MUZqxnu51R1au17ULdHlbo4g6wYwUAv-_SROKw8TZPEQNgmgyJuhHtFROeSA-EyibPEP12H7gXWBVICBH2TQ5esrl4MlMdVz3hO_uATWtH0aemNrqFvdpuWM78VAwWzGKD74LytfKQpkaa8F-oIfNnN7Mj9eXqnlXNNnly-T94W_0jZkQxFFz3cAiNgKaZUBFUmixHXblaEvYT-Pf_92ixs6jKBUimAGEYS8GIopn6oan0F8gT3IjYUDPa_i6N2e6xUgZmPFVjCGtFFGMoitl4xE-NWH92TSAnJNu8h7rCm9S2BqmCBfP5N1oT0PQVVsiMJ7aywRS635YcrQEpXrKe7SqAn8OS8o2z3KHbB9laW_TRXoIgllulYkSeyhvRwOGeGI3ql80aKDK53xGKTnjOI60JImnURLMLdLLs2wexw_3SNmp7ls3TnDHVWsHSr6Rspo973A5nB8IL86e6E7eqAafuSkkLA9_pbGPU5L7YIFFXgGMSeEEpE0lORWrpU216EV-JMh5ciku2z1iZe2Ar1ypSwwAYO9YZBigc_vHLYkY_i1rRLk5xZbVGw1D44_Si69FnVWaNNNA9z5iJ-EoCG4MOQbczcyuBYuQwKVJXPhULgun0WamZB3lWtQTeVF65LTqARN4D4bTI8al9n-WJQdLkWA9C5qI1XWUt4qA4Ncm4Zc6NVpoScWBEywkYy-srxKaF-gy2JboV-3m5EC02lUWSBAmCCCUH38qMmzQrQNfd-t_tHC5XXEy-sg7c885Td8hOkPwVbyiqmEmd3lVduHNCcSdRibTrf42kHv5HY8mLQqnEJWZvLUGUZTZl4r5CoOPMRc73BoExQ0bXPFDZCkfCxacjr2XSjOV-aSRsfI_5phyOYNObn2cHCGCd77KJlT_fDJ-f-HYVVwCjjqC8xvqQh84SgpKi45B1Fg25dfQXuEhrwfXbUswI5DUL7n8Vz2ui_cBNDJPF13yhA871i4RtYLLU2pqa7jbX4ga7VT9ZxXM5vAkOjkyxxZ-3mJaUqYUq51nifBv1hCWu_b-cJz5FI77r7ZnUy0b1IUBc3dhqc2p4MRusERQLNaZiMdLbkH1X_936yJKKYHfzmu0jC0gyU7FC_1JUZUgCl2bVkuvpVflipJTNkUfq7TcvczH_25AkM5sYEniymq2x2s4VA1dxu8IIh4loR0FLhDAmrAEfmKFwQzf3S8ES29aNB1PoJP7MQZ2G2zNKtptSwD-KKpluWod_vn26ZXZ_hupXf6w4K10urroJCYpPIbtzkjpKDdP_26hbm8KlUKwExgN7V3H_edj3Mu_vB4IgWPqobnaRXYwNkx2xyj2QQLKRqPyEeRI5TEFPn8J5wyxGJBXCHYjYpl1aV3zCP8M1QQpumJY_B9TE6xMjThNaz8z_Xzjr-S5xIWU8ppY-n7Vgl_IiBvqlwY5-SrsAO23iRvGq83cbBPHE7wksttcYDb8rFqs3Hl1lKNsN5nZhrRFASLLrqQD_GNsrlqlKhLcKHr4--I9BftZ7JaQqqD_b1l9yxC3udWudZqP_iUyL5iyqGEsMWdh4bE-goVY_YK7QTxKVdIKgC0Za100yF9z8gTRdqnn391qNwC_7J5gbLj1gmlpE5P5A==
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: unavailable
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_057781a930a62013006b1b4fab6c6087d293aed2ddfc7cf093
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          name: load_capability
+          output_schema: null
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          strict: true
+        - type: function
+          description: null
+          name: get_forecast
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 11645
+          input_tokens_details:
+            cache_write_tokens: 11389
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 11389
+            cached_tokens: 0
+          output_tokens: 94
+          output_tokens_details:
+            reasoning_tokens: 81
+          total_tokens: 11739
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-11T01:19:47.260389+00:00

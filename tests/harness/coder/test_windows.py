@@ -65,7 +65,7 @@ class TestShellOnWindows:
         )
         assert 'héllo' in results[0] and 'oops' in results[0] and '"exit_code": 3}' in results[0]
         assert "stop.ps1'` to stop" in results[1] and '"exit_code": null}' in results[1]
-        assert results[2] == 'app.py:1:def main():'
+        assert results[2] == '[1 matching line in 1 file]\napp.py:1:def main():'
         assert results[3].startswith('[app.py | 2 lines]')
 
     async def test_working_dir_brings_a_windows_workspace(self, project: Path) -> None:

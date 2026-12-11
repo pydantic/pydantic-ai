@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "Compaction strategies run as core `compact_history` handlers instead of compacting from their own `before_model_request`/`before_run` hooks or a `compact()` method (#16582); core calls them on a trigger.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16582"
+}

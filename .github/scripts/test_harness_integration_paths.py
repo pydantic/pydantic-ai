@@ -6,8 +6,8 @@ the suite itself, a `pydantic_ai_harness` package or module the suite imports, o
 A name the suite imports from the package root, such as `from pydantic_ai_harness import Memory`, requires the package
 that defines it: the suite runs that package's code.
 They read the imports of the suite's own files and of the `tests/` helpers it imports, not those of the harness modules
-it reaches. So the line lists by hand the harness modules a store or backend imports, such as `_history.py` for the step
-stores, and the `pydantic_ai_slim` code a suite runs.
+it reaches. So the line lists by hand the harness modules a store or backend imports, such as
+`_mongo_driver_info.py` for the MongoDB stores, and the `pydantic_ai_slim` code a suite runs.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ VALUE_OPTIONS = {'-k', '-m', '-n', '-p'}
 class _Step(BaseModel):
     id: str = ''
     run: str = ''
+    inputs: dict[str, object] = Field(default_factory=dict[str, object], alias='with')
 
 
 class _Job(BaseModel):
@@ -223,6 +224,13 @@ def test_detect_line_covers_what_the_suite_imports(job: str, output: str, target
         if not any(path == entry or path.startswith(f'{entry.rstrip("/")}/') for entry in lines[output])
     }
     assert not missing, f'add these paths to `detect {output}` in `ci.yml`, path: importer: {missing}'
+
+
+def test_detect_needs_no_file_contents() -> None:
+    """The checkout omits file contents, so `detect` compares tree entries with `diff-tree`."""
+    checkout, detect = _jobs()[CHANGES_JOB].steps
+    assert checkout.inputs.get('filter') == 'blob:none'
+    assert 'git diff-tree -r --quiet' in detect.run
 
 
 def test_exempt_paths_exist() -> None:

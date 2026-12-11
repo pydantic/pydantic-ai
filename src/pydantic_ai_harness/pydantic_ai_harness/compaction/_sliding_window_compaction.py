@@ -3,44 +3,43 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING
+from dataclasses import KW_ONLY, dataclass, replace
 
-from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage, ModelRequest
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, SystemPromptPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._warn import positional_args_deprecated
-from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
+from pydantic_ai_harness.compaction._handler import (
+    TRIGGER_FIELDS,
+    current_standing,
+    handler_result,
+    latest_compaction,
+    left_out_note,
+    reject_trigger_fields,
+    split_standing_prompt,
+    traced_compaction,
+    with_part,
+)
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
     ReceiptInfo,
     discover_transcript_handle,
     format_receipt,
     is_receipt_part,
-    make_receipt_part,
-    receipt_capability_id,
     record_receipt,
 )
 from pydantic_ai_harness.compaction._shared import (
-    compact_with_span,
-    context_for_request,
     estimate_token_count,
-    exceeds,
+    find_first_user_message,
     find_safe_cutoff,
     find_token_cutoff,
-    keep_standing_system_prompt,
-    prepend_first_user_message,
-    record_compaction_reclaim,
-    require_trigger,
-    resolve_token_trigger,
-    validate_token_trigger,
+    is_harness_data,
+    leaves_out_workspace,
+    safe_cutoff_from,
 )
 
-if TYPE_CHECKING:
-    from pydantic_ai.models import ModelRequestContext
 
-
+@reject_trigger_fields(*TRIGGER_FIELDS)
 @positional_args_deprecated(
     'max_messages', 'max_tokens', 'keep_messages', 'keep_tokens', 'tokenizer', 'preserve_first_user_message', 'receipts'
 )
@@ -48,21 +47,19 @@ if TYPE_CHECKING:
 class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
     """Zero-cost sliding-window trimmer.
 
-    When the conversation exceeds a configurable threshold (message count or
-    estimated token count), the oldest messages are discarded while preserving
-    tool-call / tool-return pairs.  No LLM calls are made.
-
-    Trimming happens in `before_model_request` so it is transparent to the
-    rest of the agent run.
+    When compaction is requested, the oldest messages are left out while preserving tool-call / tool-return pairs,
+    and a note in their place says how many were left out. No LLM calls are made. It decides how much to keep, not
+    when: add `CompactionThreshold` to compact as the conversation grows.
 
     Example:
         ```python
         from pydantic_ai import Agent
+        from pydantic_ai.capabilities import CompactionThreshold
         from pydantic_ai_harness.compaction import SlidingWindowCompaction
 
         agent = Agent(
             'openai:gpt-4o',
-            capabilities=[SlidingWindowCompaction(max_messages=80, keep_messages=40)],
+            capabilities=[CompactionThreshold(fraction=0.8), SlidingWindowCompaction(keep_messages=40)],
         )
         ```
     """
@@ -70,37 +67,10 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
     strategy_id = 'sliding_window'
 
     _: KW_ONLY
-    max_messages: int | None = None
-    """Trigger trimming when message count exceeds this value. `None` disables."""
-
-    max_tokens: int | None = None
-    """Trigger trimming when estimated token count exceeds this value. `None` disables."""
-
-    max_fraction: float | None = field(default=None, kw_only=True)
-    """Trigger when estimated tokens exceed this fraction of the model's context window.
-
-    Resolved per request from the request's model, so one setting behaves correctly on any
-    model. Mutually exclusive with `max_tokens`."""
-
-    context_window: int | None = field(default=None, kw_only=True)
-    """Window override in tokens. `None` resolves it from the request's model.
-
-    Unlike `fallback_context_window`, this applies whether or not resolution succeeds. Reach
-    for it when the registry is confidently wrong: a beta- or tier-gated window it records as
-    the maximum, or a self-hosted endpoint whose model id describes someone else's
-    deployment. Only consulted alongside `max_fraction`."""
-
-    fallback_context_window: int = field(default=DEFAULT_CONTEXT_WINDOW, kw_only=True)
-    """Window assumed when the request's model is not in the pricing registry.
-
-    Only consulted alongside `max_fraction`. Supply the real number for a deployment the
-    registry cannot resolve."""
-
     keep_messages: int = 40
-    """Number of tail messages to retain after trimming (message-count trigger).
+    """Number of tail messages to retain after trimming.
 
-    The newest message is always kept, so `0` keeps one. With `receipts=True`, the receipt
-    counts as one of these, but never displaces the newest message.
+    The newest message is always kept, so `0` keeps one.
     """
 
     keep_tokens: int | None = None
@@ -119,121 +89,65 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
     """
 
     preserve_first_user_message: bool = True
-    """When `True`, the first `ModelRequest` containing a `UserPromptPart`
-    is always kept after trimming, in addition to system prompts.
-    """
-
-    preserve_loaded_capabilities: bool = field(default=True, kw_only=True)
-    """When `True`, a deferred capability loaded in the dropped messages stays loaded.
-
-    Core counts a capability as loaded while the record of its load is in the history, so dropping
-    the record would unload it. Each such load is recorded again ahead of the kept
-    messages instead, and the capability's tools and current instructions are sent again. When
-    `False`, those capabilities are unloaded, and a note names them so the model can load the ones
-    it still needs.
+    """When `True`, what the user wrote in the first `ModelRequest` containing a `UserPromptPart`
+    is always kept after trimming, right after the note, in addition to the standing system prompt.
     """
 
     receipts: bool = False
-    """When `True`, prepend a deterministic compaction receipt recording how much history
-    was dropped, with a transcript handle when a `TranscriptHandleProvider` capability is attached.
+    """When `True`, the note left in place of the dropped messages is the deterministic compaction receipt: it also
+    says to re-verify facts, and names a transcript handle when a `TranscriptHandleProvider` capability is attached.
     """
 
     def __post_init__(self) -> None:
-        if self.max_messages is not None and self.max_messages < 1:
-            raise ValueError('max_messages must be positive.')
-        validate_token_trigger(self.max_tokens, self.max_fraction, self.fallback_context_window, self.context_window)
         if self.keep_messages < 0:
             raise ValueError('keep_messages must be non-negative.')
         if self.keep_tokens is not None and self.keep_tokens < 0:
             raise ValueError('keep_tokens must be non-negative.')
 
-    async def compact(
-        self,
-        messages: list[ModelMessage],
-        ctx: RunContext[AgentDepsT],
-    ) -> list[ModelMessage]:
-        """Drop the oldest messages down to the configured tail."""
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        """Leave out the oldest messages, down to the configured tail. A `focus` is ignored: nothing is written."""
+        return await traced_compaction(
+            ctx,
+            strategy=self.strategy_id,
+            request=request,
+            compact=lambda: self._compact(ctx, request),
+            tokenizer=self.tokenizer,
+        )
+
+    async def _compact(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        messages = request.messages
         if self.keep_tokens is not None:
             cutoff = find_token_cutoff(messages, self.keep_tokens, self.tokenizer)
         else:
-            # The receipt takes one of the kept slots, but never the last one: keeping zero
-            # messages would drop the newest message, which in a run is the request being answered.
-            keep = self.keep_messages - 1 if self.receipts and self.keep_messages > 1 else self.keep_messages
-            cutoff = find_safe_cutoff(messages, keep)
-
+            cutoff = find_safe_cutoff(messages, self.keep_messages)
         if cutoff <= 0:
-            return messages
+            return None
+        if (latest := latest_compaction(messages)) is not None and latest[0] >= cutoff:
+            # Every model is sent the history from the latest compaction on, so the note can't go ahead of one in the
+            # tail, such as a provider's: that one is left out with the rest.
+            cutoff = safe_cutoff_from(messages, latest[0] + 1)
+            if cutoff >= len(messages) or leaves_out_workspace(messages, cutoff):
+                # The next run finds its workspace in the latest response, which can't be left out.
+                return None
+        standing, _ = split_standing_prompt(messages)
+        first = find_first_user_message(messages) if self.preserve_first_user_message else None
+        if first is not None and not any(first is message for message in messages[:cutoff]):
+            first = None
+        head = [] if first is None else _user_content(first, standing)
+        dropped = [message for message in messages[:cutoff] if message is not first]
+        if not any(not _only_bookkeeping(message, standing) for message in dropped):
+            return None
+        tail = messages[cutoff:]
+        part = CompactionPart(content=self._note(ctx, dropped))
+        compacted = [with_part(current_standing(standing, messages, [*head, *tail]), part), *head, *tail]
+        compacted = reinject_pinned(messages, compacted, protected_tail=len(tail))
+        return handler_result(self.strategy_id, request, compacted, part)
 
-        trimmed = messages[cutoff:]
-        if self.preserve_first_user_message:
-            trimmed = prepend_first_user_message(messages, cutoff, trimmed)
-        protected_tail = len(messages) - cutoff if self.keep_tokens else 0
-        trimmed = reinject_pinned(messages, trimmed, protected_tail=protected_tail)
-        if self.receipts:
-            trimmed = self._prepend_receipt(messages, trimmed, protected_tail, ctx)
-        kept = messages[cutoff:]
-        trimmed = keep_standing_system_prompt(messages, kept, trimmed)
-        kept_from = next(
-            (index for index, message in enumerate(trimmed) if any(message is k for k in kept)), len(trimmed) - 1
-        )
-        return keep_loaded_state(
-            messages,
-            trimmed,
-            kept_from=kept_from,
-            deferred_ids=deferred_capability_ids(ctx),
-            preserve=self.preserve_loaded_capabilities,
-        )
-
-    def _prepend_receipt(
-        self,
-        messages: list[ModelMessage],
-        trimmed: list[ModelMessage],
-        protected_tail: int,
-        ctx: RunContext[AgentDepsT],
-    ) -> list[ModelMessage]:
-        """*trimmed* without earlier receipts outside the protected tail, led by a receipt for what it dropped."""
-        if protected_tail:
-            trimmed = [*self._without_receipts(trimmed[:-protected_tail]), *trimmed[-protected_tail:]]
-        else:
-            trimmed = self._without_receipts(trimmed)
-        dropped = self._dropped_messages(messages, trimmed)
-        return [self._receipt_message(dropped, ctx), *trimmed]
-
-    @staticmethod
-    def _without_receipts(messages: list[ModelMessage]) -> list[ModelMessage]:
-        """Remove prior receipt-only requests before inserting the current receipt."""
-        return [
-            message
-            for message in messages
-            if not (
-                isinstance(message, ModelRequest)
-                and message.parts
-                and all(is_receipt_part(part) for part in message.parts)
-            )
-        ]
-
-    @staticmethod
-    def _dropped_messages(messages: list[ModelMessage], retained: list[ModelMessage]) -> list[ModelMessage]:
-        """Return original messages that are absent from the retained history."""
-        unmatched = list(retained)
-        dropped: list[ModelMessage] = []
-        for message in messages:
-            for index, survivor in enumerate(unmatched):
-                if message is survivor:
-                    del unmatched[index]
-                    break
-            else:
-                if not (
-                    isinstance(message, ModelRequest)
-                    and message.parts
-                    and all(is_receipt_part(part) for part in message.parts)
-                ):
-                    dropped.append(message)
-        return dropped
-
-    def _receipt_message(self, dropped: list[ModelMessage], ctx: RunContext[AgentDepsT]) -> ModelRequest:
-        """Build (and record for tracing) a receipt for the *dropped* prefix."""
+    def _note(self, ctx: RunContext[AgentDepsT], dropped: list[ModelMessage]) -> str:
+        """The text standing in for the *dropped* messages: how many, and how many tokens they held."""
         dropped_tokens = estimate_token_count(dropped, self.tokenizer)
+        if not self.receipts:
+            return left_out_note(len(dropped), dropped_tokens)
         handle = discover_transcript_handle(ctx)
         record_receipt(
             ReceiptInfo(
@@ -244,49 +158,33 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
                 handle=handle,
             )
         )
-        text = format_receipt(
+        return format_receipt(
             dropped_messages=len(dropped),
             dropped_tokens=dropped_tokens,
             by='the harness',
             handle=handle,
             has_summary=False,
         )
-        return ModelRequest(parts=[make_receipt_part(text, capability_id=receipt_capability_id(ctx, self))])
 
-    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Reject a registration without a trigger."""
-        require_trigger('SlidingWindowCompaction', self.max_messages, self.max_tokens, self.max_fraction)
 
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        """Trim the message list if it exceeds the configured threshold."""
-        messages: list[ModelMessage] = list(ctx.messages)
-        request_ctx = context_for_request(ctx, request_context)
-        token_trigger = resolve_token_trigger(
-            self.max_tokens, self.max_fraction, request_ctx.model, self.fallback_context_window, self.context_window
-        )
-        if not exceeds(
-            messages,
-            self.max_messages,
-            token_trigger,
-            self.tokenizer,
-            model_request_parameters=request_context.model_request_parameters,
-        ):
-            return request_context
-        compacted = await compact_with_span(
-            request_ctx,
-            strategy=self.strategy_id,
-            messages=messages,
-            compact=lambda: self.compact(messages, request_ctx),
-            tokenizer=self.tokenizer,
-        )
-        ctx.messages[:] = compacted
-        record_compaction_reclaim(
-            ctx,
-            estimate_token_count(messages, self.tokenizer),
-            estimate_token_count(compacted, self.tokenizer),
-        )
-        return replace(request_context, messages=compacted)
+def _only_bookkeeping(message: ModelMessage, standing: list[SystemPromptPart]) -> bool:
+    """Whether *message* holds only the standing system prompt or an earlier compaction's note: nothing to drop."""
+    return isinstance(message, ModelRequest) and all(
+        any(part is prompt for prompt in standing) or isinstance(part, CompactionPart) or is_receipt_part(part)
+        for part in message.parts
+    )
+
+
+def _user_content(first: ModelRequest, standing: list[SystemPromptPart]) -> list[ModelMessage]:
+    """The first user message as it's kept after the note: without the standing prompt, notes and harness data."""
+    parts = [
+        part
+        for part in first.parts
+        if not any(part is prompt for prompt in standing)
+        and not isinstance(part, CompactionPart)
+        and not is_receipt_part(part)
+        and not is_harness_data(part)
+    ]
+    if len(parts) == len(first.parts):
+        return [first]
+    return [replace(first, parts=parts)] if parts else []

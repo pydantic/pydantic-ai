@@ -129,6 +129,8 @@ from pydantic_ai_pax.runtime.session import (
     current_session_id,
     runs_unwrapped,
     shell_line_workspace,
+    supplies_workspace,
+    wrapped_shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
@@ -160,11 +162,17 @@ from pydantic_ai_pax.ui.menus.theme_picker import theme_command
 from pydantic_ai_pax.ui.menus.update_menu import update_menu
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.input_history import input_history
-from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
-from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptRewind, PromptWakeup
+from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptRewind
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
-from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, QueuedPrompt, can_steer, find_queued, input_kind
+from pydantic_ai_pax.ui.prompt.prompt_queue import (
+    PromptInbox,
+    PromptWakeup,
+    QueuedPrompt,
+    can_steer,
+    find_queued,
+    input_kind,
+)
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
@@ -312,7 +320,9 @@ def _attach_trust(
         )
     )
     if not needs_folder_trust(
-        session.configured_capabilities, folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder)
+        session.configured_capabilities,
+        folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder),
+        workspaceless=session.agent_folder is not None and not supplies_workspace(session.configured_capabilities),
     ):
         session.folder_trust = process.trust_for(Path(session.workspace))
         return
@@ -335,7 +345,7 @@ def _attach_trust(
 
 PINNED_TRUST_NOTE = (
     "Your agent's own workspace keeps the authority it declares; "
-    'this decision applies to what Pax copies from this folder, such as `/sandbox` and `!` lines.'
+    'this decision applies to what Pax copies from this folder, such as `/workspace` and `!` lines.'
 )
 
 
@@ -732,6 +742,7 @@ def create_shell(
         append_to_draft=lambda text: shell.append_to_draft(text),
         inputs=lambda: shell,
         forks=lambda: shell.forks.listing(),
+        title_state=lambda: shell.terminal.title_state if shell.terminal is not None else None,
     )
     footer = _ConversationFooter(
         status=status,
@@ -793,12 +804,22 @@ def create_shell(
         interrupts=Interrupts(signals=signals),
         screen=screen,
         sessions=sessions,
-        speculation=Speculation(context=context, console=console, repl_states=session.repl_states),
+        speculation=Speculation(
+            context=context,
+            console=console,
+            repl_states=session.repl_states,
+            session_id=lambda: session.summary.id,
+        ),
         session_settings=session_settings,
         spinners=spinners,
         updates=updates,
     )
-    footer.on_switch = shell.plan_mode.reset
+
+    async def on_conversation_switch() -> None:
+        shell.plan_mode.reset()
+        await shell.speculation.close()
+
+    footer.on_switch = on_conversation_switch
 
     async def on_delete(event: ConversationDeleted) -> None:
         await shell.plan_mode.clear_conversation(event.conversation_id)
@@ -943,6 +964,10 @@ def _preview(text: str) -> str:
     return line if len(line) <= _PREVIEW_CHARS else f'{line[: _PREVIEW_CHARS - 3]}...'
 
 
+async def _no_switch() -> None:
+    """Default no-op conversation-switch hook before `create_shell` binds session cleanup."""
+
+
 @dataclass(kw_only=True)
 class _ConversationFooter:
     """Tells plugins about a conversation change, starting the footer afresh when the ID changed."""
@@ -952,13 +977,13 @@ class _ConversationFooter:
     shown: str
     history: Callable[[], Sequence[ModelMessage]]
     refresh_cost: Callable[[], None] = lambda: None
-    on_switch: Callable[[], None] = lambda: None
+    on_switch: Callable[[], Awaitable[None]] = _no_switch
 
     async def changed(self, event: ConversationChanged) -> None:
         # The footer belongs to one conversation: any switch, by command or plugin, starts it afresh.
         if event.conversation_id != self.shown:
             self.shown = event.conversation_id
-            self.on_switch()
+            await self.on_switch()
             self.status.clear_conversation()
             self.status.restore_text_age(self.history(), keep_live=False)
             self.refresh_cost()
@@ -1172,9 +1197,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         try:
             try:
                 try:
-                    await self.session.save_unsaved_turn()
+                    try:
+                        await self.session.save_unsaved_turn()
+                    finally:
+                        await self.session.close_models()
                 finally:
-                    await self.session.close_models()
+                    await self.speculation.close()
             finally:
                 await self.loader.close(reason)
         finally:
@@ -1424,7 +1452,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Capture only after an explicit action; the editor remains the sole input reader."""
         if self.editor is None:
             raise ValueError('Key testing needs the terminal composer.')
-        self.editor.key_test = KeyTest()
+        self.editor.calibration.start()
 
     async def input_command(self, args: list[str]) -> str:
         """Open setup, or explicitly start safe key capture after the command releases the screen."""
@@ -1481,6 +1509,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             raise ValueError("Usage: /monty CODE runs your own cell in Monty, this session's run_code sandbox.")
         if not (self.speculation.enabled or self.context.settings.code_mode):
             raise ValueError('Code mode is off, so there is no Monty sandbox. Turn it on with /set run.code_mode true.')
+        if self.context.settings.code_mode_backend == 'ipython':
+            raise ValueError(
+                'Code mode is using the IPython backend, so there is no Monty sandbox. '
+                'Switch back with /set run.code_mode_backend monty.'
+            )
         if self.session.repl_states is None:
             raise ValueError('This Pax saves no sessions, so no Monty state outlives a run.')
         self.session.plugins = self.run_plugins()
@@ -1830,9 +1863,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.status.status_segments = tuple(self.loader.status_segments())
 
     def _live_segment(self) -> str:
-        """How many sessions are live in this Pax, shown in the terminal once the browser opened others."""
-        live = len(self.process.live.listing())
-        return f'{live} live' if self.terminal is not None and live > 1 else ''
+        """How many sessions are live in this Pax, and how many other ones wait on the user."""
+        sessions = self.process.live.listing()
+        if self.terminal is None or len(sessions) <= 1:
+            return ''
+        waiting = sum(session.id != self.live_session.id and session.waiting_for is not None for session in sessions)
+        return f'{len(sessions)} live · {waiting} waiting' if waiting else f'{len(sessions)} live'
 
     async def _rewind(self) -> None:
         assert self.editor is not None
@@ -1917,32 +1953,52 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await self._command(text)
         return await self._prompt(text)
 
-    def _workspace_capabilities(self) -> list[AgentCapability[DepsT]]:
-        """The capabilities a run's workspace is chosen from: the agent's own, then the next run's."""
-        return [*(agent_capabilities(self.session.agent) or ()), *self.run_plugins()]
-
     def runs_unwrapped(self) -> bool:
         """Whether the conversation's next run works straight in this machine's folder, with no sandbox around it.
 
         Read on every footer paint, so it skips `run_plugins`: what it adds besides the supplied capabilities,
         such as speculation's code mode, supplies no workspace.
         """
-        supplied = (*(agent_capabilities(self.session.agent) or ()), *self.plugins, *self.loader.run_capabilities())
-        return runs_unwrapped(supplied, self.session.messages)
+        run_level = (*self.plugins, *self.loader.run_capabilities())
+        supplied = (*(agent_capabilities(self.session.agent) or ()), *run_level)
+        folder = folder_pax_picked(Path(self.session.workspace), agent_folder=self.session.agent_folder)
+        return runs_unwrapped(
+            supplied,
+            self.session.messages,
+            folder=folder,
+            attaches=self.session.agent_folder is None,
+            run_level=run_level,
+            linked=self.session.linked_root(folder),
+        )
 
     async def _shell_line(self, command: str) -> str | None:
-        """Run a `!` line where the conversation's runs work, its sandbox or this machine; return what to save."""
-        configured = self._workspace_capabilities()
+        """Run a `!` line where the conversation's runs work, its sandbox, wrapper or this machine; return what to save."""
+        session = self.session
+        # What a run's workspace is chosen from: the agent's own capabilities, then the next run's.
+        run_level = self.run_plugins()
+        configured = [*(agent_capabilities(session.agent) or ()), *run_level]
         try:
-            with self.session.shell_line_scope():
-                place = shell_line_workspace(configured, self.session.messages)
+            with session.shell_line_scope():
+                place = shell_line_workspace(configured, session.messages)
+            if place is None:
+                place = await to_thread.run_sync(
+                    partial(
+                        wrapped_shell_line_workspace,
+                        configured,
+                        folder_pax_picked(Path(session.workspace), agent_folder=session.agent_folder),
+                        session.workspace,
+                        session.messages,
+                        attaches=session.agent_folder is None,
+                        run_level=run_level,
+                    )
+                )
         except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None
         if place is not None:
             return await run_workspace_command(command, place=place, console=self.console, interrupts=self.interrupts)
         return await run_shell_command(
-            command, console=self.console, interrupts=self.interrupts, cwd=Path(self.session.workspace)
+            command, console=self.console, interrupts=self.interrupts, cwd=Path(session.workspace)
         )
 
     async def _prompt(self, text: str) -> bool:
@@ -2235,12 +2291,10 @@ async def _prompt_with_steering(
     session: Session[DepsT, OutputT],
     text: str | None,
     images: Sequence[BinaryContent],
-    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None,
+    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     echo: Callable[[str], Awaitable[None]],
 ) -> AgentRunResult[OutputT]:
     """Own feedback alongside the prompt, draining accepted messages at normal EOF."""
-    if steering is None:
-        return await session.prompt(text, images=images)
     send, receive = steering
 
     async def consume() -> None:
@@ -2326,9 +2380,9 @@ async def _run_prompt(
     renderers: Sequence[Renderer],
     screen: Screen,
     spinner: Callable[[], Spinner],
+    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     images: Sequence[BinaryContent] = (),
     tasks: Tasks | None = None,
-    steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None = None,
 ) -> TurnEnd:
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
     renderer = _stream_renderer(

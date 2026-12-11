@@ -49,9 +49,10 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
     """Capability that makes an agent durable by checkpointing its I/O into Absurd steps.
 
     Run the agent inside an async Absurd task handler: every model request, MCP call, and function
-    tool call becomes a step, so a retried task resumes from the last completed step. The waits
-    between polls of a background response or a `BatchModelRequests` batch are Absurd sleeps, which
-    suspend the task until they're over. Outside a task the capability is transparent.
+    or dynamic toolset tool call becomes a step, so a retried task resumes from the last completed
+    step. The waits between polls of a background response or a `BatchModelRequests` batch are
+    Absurd sleeps, which suspend the task until they're over. Outside a task the capability is
+    transparent.
 
     Example:
         ```python {test="skip"}
@@ -76,8 +77,8 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         durable_unit_noun='step',
         durable_container_noun='task',
         codec=JSON_CODEC,
-        wrapped_toolset_kinds=frozenset({'function', 'mcp'}),
-        toolset_lifecycles={'function': 'enter-never', 'mcp': 'enter-never'},
+        wrapped_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
+        toolset_lifecycles={'function': 'enter-never', 'mcp': 'enter-never', 'dynamic': 'enter-never'},
         unsupported_runtime_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
         control_flow_error_types=(SuspendTask,),
         # A retried run re-runs the task handler, which finds each step's checkpoint by name and occurrence count.
