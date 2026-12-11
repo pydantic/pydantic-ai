@@ -15,7 +15,7 @@ Tell the model, on every model request, how much of the run's usage limits and t
 pip/uv-add pydantic-ai-harness
 ```
 
-```python
+```python {run_agent="skip - TestModel responses are unpriced, which SpendLimits warns about"}
 from decimal import Decimal
 
 from pydantic_ai import Agent

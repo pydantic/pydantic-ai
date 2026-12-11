@@ -88,6 +88,7 @@ from .._inline_snapshot import snapshot
 from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
+from ..hatchet_utils import EMBEDDED_ENGINE_CHECKSUMS, EMBEDDED_ENGINE_VERSION
 
 with try_import() as imports_successful:
     import grpc
@@ -148,14 +149,6 @@ pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='hatchet-sdk not installed'),
     pytest.mark.xdist_group(name='hatchet'),
 ]
-
-
-EMBEDDED_ENGINE_VERSION = 'v0.114.2'
-"""The engine release the tests run against, pinned so CI doesn't pick up a new release on its own.
-
-Pinning also skips the SDK's lookup of the latest release, which leaks the redirect response it reads
-(`ResourceWarning: Implicitly cleaning up <HTTPError 302: 'Found'>` on Python 3.14+).
-"""
 
 
 class Prompt(BaseModel):
@@ -1172,7 +1165,11 @@ def app(tmp_path_factory: pytest.TempPathFactory) -> Iterator[App]:
     data_dir = tmp_path_factory.mktemp('hatchet') / 'postgres'
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setenv('SERVER_DEFAULT_TENANT_ENTITLEMENT_DURABLE_STREAMS', 'true')
-        embedded_config = EmbeddedHatchetConfig(version=EMBEDDED_ENGINE_VERSION, postgres_data_dir=str(data_dir))
+        embedded_config = EmbeddedHatchetConfig(
+            version=EMBEDDED_ENGINE_VERSION,
+            checksum=EMBEDDED_ENGINE_CHECKSUMS[embedded._sidecar_asset_name()],  # pyright: ignore[reportPrivateUsage]
+            postgres_data_dir=str(data_dir),
+        )
         hatchet = Hatchet.from_embedded(ClientConfig(embedded=embedded_config))
     app, workflows = _build_app(hatchet, tmp_path_factory.mktemp('workspace'))
     # The worker installs its own signal handlers; put pytest's back once it's done.

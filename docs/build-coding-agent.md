@@ -5,7 +5,7 @@ description: "Build your own coding agent in Python with Pydantic AI: start from
 
 # Build your own coding agent in Python
 
-Build your own coding agent in Python with [Pydantic AI](index.md) and [Pydantic AI Harness](harness/index.md): an agent that reads your code, edits files, runs commands and tests, works with any model that can call tools, and is yours to change down to the last tool. Pydantic AI is the agent framework; Pydantic AI Harness is its library of [capabilities](capabilities/overview.md), plus complete agents built from them, such as [`Coder`](harness/coder.md). A *harness* is everything around the model that turns it into an agent: the loop, the tools, the workspace, and the context management.
+Build your own coding agent in Python with [Pydantic AI](index.md) and [Pydantic AI Harness](harness/index.md): an agent that reads your code, edits files, runs commands and tests, works with any model that can call tools, and is yours to change down to the last tool. Pydantic AI is the agent framework; Pydantic AI Harness is its [capability](capabilities/overview.md) SDK, plus complete agents built from those capabilities, such as [`Coder`](harness/coder.md). A *harness* is everything around the model that turns it into an agent: the loop, the tools, the workspace, and the context management.
 
 This guide starts from `Coder` in a few lines, takes it apart into the capabilities it is made of, swaps and adds pieces, and then runs the result where you use coding agents: the terminal, your editor, a web UI, and CI.
 
@@ -53,7 +53,7 @@ It also loads the repository's `AGENTS.md` and `CLAUDE.md` into the instructions
 
 ```python {title="coding_agent.py"}
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import Caching, LocalWorkspace
+from pydantic_ai.capabilities import Caching, CompactionThreshold, LocalWorkspace
 from pydantic_ai_harness import (
     ClearToolResults,
     DetectLoops,
@@ -83,7 +83,8 @@ agent = Agent(
         Shell(denied_commands=[], allow_interactive=True, default_timeout=270, tools=['shell']),  # shell
         RepoContext(walk_up='repo_root'),  # AGENTS.md and CLAUDE.md, from the repo root down
         SubAgents(include_self=True),  # delegate_task to a fresh run of this agent
-        ClearToolResults(max_fraction=0.7),  # clear old tool results as the context fills
+        CompactionThreshold(fraction=0.7),  # compact once the context is 70% full
+        ClearToolResults(),  # by clearing old tool results
         ToolOutputLimits(bands=[Band(over=64_000, action=Truncate(max_chars=64_000))]),  # cap tool output
         RepairToolArguments(),  # fix malformed JSON tool arguments
         DetectLoops(repeated_call_threshold=None),  # steer the model out of repeated calls and text
