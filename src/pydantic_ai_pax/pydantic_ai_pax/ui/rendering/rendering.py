@@ -475,7 +475,7 @@ class StreamRenderer:
         """Where the console printed when the open part started."""
         self._buffer = ''
         self._index: int | None = None
-        self.rendered_text = False
+        self.rendered_text: bool = False
 
     def _before_event(self) -> None:
         """Hook called at the start of every stream event before dispatch."""

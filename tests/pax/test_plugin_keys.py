@@ -2,6 +2,7 @@
 
 import asyncio
 
+import anyio
 import pytest
 from anyio import to_thread
 from pydantic import SecretStr
@@ -12,6 +13,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.plugins import keys as keys_module
 from pydantic_ai_pax.plugins.keys import KeySlot, choose_key, on_loop
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
@@ -292,3 +294,18 @@ async def test_key_slot_isolates_namespace_and_validates_account() -> None:
     assert await to_thread.run_sync(lambda: load_codex_credentials(account='openai')) == '{"token": "provider-login"}'
     await to_thread.run_sync(slot.clear)
     assert await to_thread.run_sync(lambda: load_codex_credentials(account='openai')) == '{"token": "provider-login"}'
+
+
+async def test_a_stopping_menu_worker_cancels_its_flow(monkeypatch: pytest.MonkeyPatch) -> None:
+    cancelled = anyio.Event()
+
+    async def flow() -> None:
+        try:
+            await anyio.sleep_forever()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(keys_module, 'worker_stopping', lambda: True)
+    loop = asyncio.get_running_loop()
+    assert await to_thread.run_sync(on_loop, flow, loop) is None
+    assert cancelled.is_set()
