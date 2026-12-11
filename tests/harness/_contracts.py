@@ -31,13 +31,14 @@ def contract_cases(contract: Contract, *, runs_calls: bool = False) -> list[Para
     also marked `subprocess`; a test that only builds the case launches none.
     """
     return [
-        pytest.param(name, marks=_marks(case, runs_calls=runs_calls))
+        pytest.param(name, marks=case_marks(case, runs_calls=runs_calls))
         for name, case in sorted(CASES.items())
         if name in PUBLIC and contract.applies(name, case)
     ]
 
 
-def _marks(case: CapabilityCase, *, runs_calls: bool) -> list[pytest.MarkDecorator]:
+def case_marks(case: CapabilityCase, *, runs_calls: bool) -> list[pytest.MarkDecorator]:
+    """The marks `contract_cases` gives `case`'s param, for a test that parametrizes the cases itself."""
     if case.calls is None:
         return []
     marks: list[pytest.MarkDecorator] = []

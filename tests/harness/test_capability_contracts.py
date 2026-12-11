@@ -72,7 +72,7 @@ from ..capability_cases import (
     shipped_capability_types,
 )
 from ..function_model_prefix import RequestRecorder, patch_models
-from ._contracts import CASES, PUBLIC, assert_holds as _assert_holds, contract_cases as _cases
+from ._contracts import CASES, PUBLIC, assert_holds as _assert_holds, case_marks, contract_cases as _cases
 from ._counting_clients import REQUESTS
 from ._durable_cases import PROMPT, UNPROMPTED_REQUEST, journal_breaks, one_call_per_response
 from .capability_cases import (
@@ -610,19 +610,7 @@ async def test_a_nested_run_on_a_durable_case_model_is_answered_and_counted() ->
 @pytest.mark.parametrize(
     'name',
     [
-        pytest.param(
-            name,
-            marks=[
-                *([pytest.mark.moves_cache_prefix(reason=reason)] if (reason := case.calls.moves_cache_prefix) else []),
-                # The test runs the calls, so a case whose calls launch a Python interpreter is marked like in
-                # `contract_cases(..., runs_calls=True)`.
-                *(
-                    [pytest.mark.subprocess(reason=launches, conditional=True)]
-                    if (launches := case.calls.launches_python)
-                    else []
-                ),
-            ],
-        )
+        pytest.param(name, marks=case_marks(case, runs_calls=True))
         for name, case in sorted(CASES.items())
         if name in PUBLIC and case.calls is not None
     ],
