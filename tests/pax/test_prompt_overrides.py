@@ -1337,8 +1337,8 @@ async def test_override_turn_refused_for_sandbox_group_workspace(tmp_path: Path)
 
 async def test_second_prompt_during_running_turn_leaves_it_intact(tmp_path: Path) -> None:
     # No VCR test applies: the fakes fail/complete before any request leaves the process.
-    # A second `prompt()` during a running turn is refused; it must close only its own
-    # pre-resolved models and leave the running turn (and its stack) untouched, so the
+    # A second `prompt()` during a running turn raises without touching the running turn's models:
+    # the refused caller still owns its own pre-resolved models and closes them itself, and the
     # running turn still completes on its resolved model.
     started = anyio.Event()
     release = anyio.Event()
@@ -1362,9 +1362,13 @@ async def test_second_prompt_during_running_turn_leaves_it_intact(tmp_path: Path
 
         tg.start_soon(run_first)
         await started.wait()
-        with session._scoped_turn_override(TurnOverride(model='other', resolved_models={'other': refused_model})):  # pyright: ignore[reportPrivateUsage]
-            with pytest.raises(RuntimeError, match='one prompt at a time'):
-                await session.prompt('second')
+        with pytest.raises(RuntimeError, match='one prompt at a time'):
+            await session.prompt(
+                'second', override=TurnOverride(model='other', resolved_models={'other': refused_model})
+            )
+        assert refused_model.enters == 0 and refused_model.exits == 0
+        async with refused_model:
+            pass
         assert refused_model.enters == 1 and refused_model.exits == 1
         assert running_model.enters == 1 and running_model.exits == 0
         release.set()
@@ -1663,7 +1667,7 @@ async def test_compact_after_refused_override_keeps_session_settings(tmp_path: P
 
 async def test_prompt_model_arg_never_gets_session_model_settings(tmp_path: Path) -> None:
     # No VCR test applies: the fakes answer locally; the claim is which settings the run sends with.
-    # An embedder's `prompt(model=other)` (no scoped `_turn_override`) must not receive the session model's
+    # An embedder's `prompt(model=other)` (no `override=` handoff) must not receive the session model's
     # settings, while a plain `prompt` on the session model still does.
     capture = _SettingsCapturingRun()
     session = Session(

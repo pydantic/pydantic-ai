@@ -2167,6 +2167,25 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return TurnEnd(text=start.text, outcome='cancelled')
         self.session.plugins = self.run_plugins()
         session_model = self.session.model or _model_label(self.agent)
+        prepared = await self._prepare_turn(start, session_model=session_model, images=images, automated=automated)
+        if isinstance(prepared, TurnEnd):
+            return prepared
+        turn_override, override = prepared
+        try:
+            if headless:
+                return await self._run_headless_turn(
+                    start, override, turn_override, automated=automated, images=images
+                )
+            return await self._run_interactive_turn(
+                start, override, turn_override, session_model=session_model, images=images, automated=automated
+            )
+        finally:
+            await override.close()
+
+    async def _prepare_turn(
+        self, start: TurnStart, *, session_model: str, images: Sequence[BinaryContent], automated: bool
+    ) -> tuple[TurnOverride[DepsT], PromptOverrides] | TurnEnd:
+        """Parse one turn's override words and settings; a `TurnEnd` is already reported as failed or cancelled."""
         try:
             override = (
                 PromptOverrides(text=start.text)
@@ -2228,15 +2247,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             model_defaults=turn_defaults if override.active else None,
             resolved_models=override.take_models(),
         )
-        try:
-            with self.session._scoped_turn_override(turn_override):  # pyright: ignore[reportPrivateUsage]
-                if headless:
-                    return await self._run_headless_turn(start, override, automated=automated, images=images)
-                return await self._run_interactive_turn(
-                    start, override, session_model=session_model, images=images, automated=automated
-                )
-        finally:
-            await override.close()
+        return turn_override, override
 
     def _report_effort_error(self, exc: InlineEffortError, session_model: str) -> None:
         """Report a refused inline effort: invalid saved settings get the friendly settings failure."""
@@ -2262,12 +2273,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self,
         start: TurnStart,
         override: PromptOverrides,
+        turn_override: TurnOverride[DepsT],
         *,
         automated: bool,
         images: Sequence[BinaryContent],
     ) -> TurnEnd:
         try:
-            result = await self.session.prompt(None if automated else override.text, images=images)
+            result = await self.session.prompt(None if automated else override.text, images=images, override=turn_override)
         except Exception as exc:  # noqa: BLE001 -- report a failed headless turn to the CLI.
             return TurnEnd(text=start.text, outcome='failed', error=exc)
         return TurnEnd(text=start.text, outcome='completed', result=result)
@@ -2276,6 +2288,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self,
         start: TurnStart,
         override: PromptOverrides,
+        turn_override: TurnOverride[DepsT],
         *,
         session_model: str,
         images: Sequence[BinaryContent],
@@ -2304,6 +2317,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                         ended = await _run_prompt(
                             self.session,
                             None if automated else override.text,
+                            override=turn_override,
                             turn_text=start.text,
                             images=images,
                             console=self.console,
@@ -2404,6 +2418,8 @@ async def _prompt_with_steering(
     images: Sequence[BinaryContent],
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     echo: Callable[[str], Awaitable[None]],
+    *,
+    override: TurnOverride[DepsT] | None = None,
 ) -> AgentRunResult[OutputT]:
     """Own feedback alongside the prompt, draining accepted messages at normal EOF."""
     send, receive = steering
@@ -2418,7 +2434,7 @@ async def _prompt_with_steering(
     async with create_task_group() as feedback:
         feedback.start_soon(consume)
         try:
-            result = await session.prompt(text, images=images)
+            result = await session.prompt(text, images=images, override=override)
         except Exception as exc:  # noqa: BLE001 -- preserve the prompt error outside the task group.
             error = exc
         finally:
@@ -2485,6 +2501,7 @@ async def _run_prompt(
     session: Session[DepsT, OutputT],
     text: str | None,
     *,
+    override: TurnOverride[DepsT] | None = None,
     console: Console,
     settings: Settings,
     status: Status,
@@ -2538,7 +2555,7 @@ async def _run_prompt(
         try:
             with screen.bound(take_screen):
                 async with status_line:
-                    result = await _prompt_with_steering(session, text, images, steering, echo_steering)
+                    result = await _prompt_with_steering(session, text, images, steering, echo_steering, override=override)
                     await renderer.finish()
             status.output_tokens = result.usage.output_tokens
             for message in reversed(result.all_messages()):  # pragma: no branch -- successful runs contain a response.

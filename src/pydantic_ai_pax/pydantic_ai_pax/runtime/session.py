@@ -148,8 +148,8 @@ copy, which shares the token). Delegated tasks run under a child id and keep the
 class TurnOverride(Generic[DepsT]):
     """One turn's override handoff from `SessionRuntime` to `Session.prompt`.
 
-    `SessionRuntime` scopes it onto the session for the one `prompt` call (see
-    `Session._scoped_turn_override`); `prompt` reads it once, then owns the resolved models until
+    The shell passes it as `Session.prompt(override=...)` for the one turn it was resolved for;
+    `prompt` reads it once, then owns the resolved models until
     the turn ends.
     """
 
@@ -1253,8 +1253,8 @@ class Session(Generic[DepsT, OutputT]):
         callable is resolved before every model request, so it can change mid-run."""
         self.model_defaults: FamilyDefaults | None = None
         """Pax's default settings for a model name, beneath the agent's capabilities' settings."""
-        self._turn_override: TurnOverride[DepsT] | None = None
-        """The running turn's override handoff, scoped by `_scoped_turn_override` for its one `prompt` call.
+        self._running: bool = False
+        """Whether a prompt is running; a second one is refused instead of closing the first turn's models.
 
         `prompt` reads all of it once at turn start. See `TurnOverride`."""
         self.tool_retries: int | None = None
@@ -2106,16 +2106,6 @@ class Session(Generic[DepsT, OutputT]):
             raise ValueError(script.refused)
 
     @contextmanager
-    def _scoped_turn_override(self, override: TurnOverride[DepsT]) -> Generator[None]:
-        """Scope one turn's override handoff to the `prompt` call the shell is about to make."""
-        previous = self._turn_override
-        self._turn_override = override
-        try:
-            yield
-        finally:
-            self._turn_override = previous
-
-    @contextmanager
     def _folder_authority(self) -> Generator[None]:
         """Keep the folder and level that `_add_local_workspace` sets for `folder_authority` to one run."""
         token = _FOLDER_AUTHORITY.set(_FOLDER_AUTHORITY.get())
@@ -2275,20 +2265,19 @@ class Session(Generic[DepsT, OutputT]):
         *,
         images: Sequence[BinaryContent] = (),
         model: str | None = None,
+        override: TurnOverride[DepsT] | None = None,
     ) -> AgentRunResult[OutputT]:
         """Execute the complete native agent loop, including tool calls.
 
-        `model` runs this one turn on another model; it must be a model name, not a chain/pool/group. The
-        turn's settings come from `self._turn_override` when the shell set it (an override model's own); with
-        an explicit `model=` and no override they stay unset, so the session model's `model_settings`/
-        `model_defaults` never reach another model's turn (`_run_settings`, `_per_run_capabilities`).
+        `model` (or `override.model`) runs this one turn on another model, chain, pool or group, with
+        a `SelectionFallback` through its members. `override` also carries that turn's own settings and
+        pre-resolved models, where an explicit `model=` alone leaves them unset, so the session model's
+        `model_settings`/`model_defaults` never reach another model's turn (`_run_settings`,
+        `_per_run_capabilities`).
         """
         if self._running:
-            # A second prompt must not tear down the running turn: close only this call's models, directly.
-            if self._turn_override is not None and self._turn_override.resolved_models:
-                await close_unentered_models(self._turn_override.resolved_models.values())
+            # A second prompt got no handoff of its own to close; it must not tear down the running turn.
             raise RuntimeError('A conversation can only run one prompt at a time')
-        override = self._turn_override
         override_active = (override is not None and override.model is not None) or model is not None
         model_settings = override.model_settings if override is not None else None
         model_defaults = override.model_defaults if override is not None else None
@@ -2304,6 +2293,7 @@ class Session(Generic[DepsT, OutputT]):
                 _refuse_override_if_group(self._base_agent, self.plugins)
         except BaseException:
             await self._end_turn_models()
+            await close_unentered_models(resolved_models.values() if resolved_models else ())
             raise
         content = self._prompt_content(text, images)
         submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
