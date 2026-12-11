@@ -280,6 +280,49 @@ class TestLogfireHistorySource:
         assert "strpos(lower(attributes->>'pydantic_ai.all_messages'), 'weight') > 0" in search_sql
         assert 'WHERE best = 1 ORDER BY hits DESC, start_timestamp DESC' in search_sql
 
+    @pytest.mark.parametrize(
+        'hostile',
+        [
+            "'",
+            "''",
+            "\\'",
+            "' OR 1=1 --",
+            "x') OR (service_name = 'other-svc",
+            "'; SELECT * FROM records; --",
+            "/* ' */ OR TRUE",
+            '\u2019 OR \uff07 OR \u02bc',
+            "\x00'\n",
+        ],
+    )
+    async def test_hostile_input_never_changes_the_query(self, hostile: str) -> None:
+        """Model and caller input only fills string literals: the query around them, with its scope, stays the same."""
+        client = FakeClient()
+        source = LogfireHistorySource(client, service_name='svc')
+        words = f'courier {hostile}'
+        await source.search(words, conversation_id=hostile, run_id='00000000000000a9', limit=3, context_lines=0)
+        # A run id that isn't a span id is rejected, so it makes no query.
+        await source.search(words, conversation_id=None, run_id=hostile, limit=3, context_lines=0)
+        await source.run_history(run_id=hostile)
+        ((sql, _),) = client.calls
+
+        terms = _selecting_terms(sql)
+        assert terms[0] == 'courier'
+        assert all(re.fullmatch(r'\w+', term) for term in terms)
+        assert f"(attributes->>'gen_ai.conversation.id' = '{hostile.replace(chr(39), chr(39) * 2)}')" in sql
+
+        # The same number of plain words and a plain id give the same query once the literals are blanked out.
+        plain = FakeClient()
+        await LogfireHistorySource(plain, service_name='svc').search(
+            ' '.join(f'word{i}' for i in range(len(terms))),
+            conversation_id='c1',
+            run_id='00000000000000a9',
+            limit=3,
+            context_lines=0,
+        )
+        literal = re.compile(r"'(?:[^']|'')*'")
+        assert literal.sub('?', sql) == literal.sub('?', plain.calls[0][0])
+        assert re.search(r"WHERE \(span_name LIKE 'invoke_agent%' AND service_name = 'svc' AND [^()]*\) AND \(", sql)
+
     async def test_short_words_do_not_select_runs(self) -> None:
         client = FakeClient()
         source = LogfireHistorySource(client, service_name='svc')

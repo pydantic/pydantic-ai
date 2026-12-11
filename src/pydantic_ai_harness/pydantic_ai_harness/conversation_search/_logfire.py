@@ -390,11 +390,12 @@ class LogfireHistorySource:
         return [self._environment] if isinstance(self._environment, str) else list(self._environment)
 
     def _where(self, conversation_id: str | None, run_id: str | None) -> str:
-        where = self._scope
+        # The scope and each filter are parenthesized, so a filter can only narrow the scope, never widen it.
+        where = f'({self._scope})'
         if conversation_id is not None:
-            where += f" AND attributes->>'gen_ai.conversation.id' = {_literal(conversation_id)}"
+            where += f" AND (attributes->>'gen_ai.conversation.id' = {_literal(conversation_id)})"
         if run_id is not None:
-            where += f' AND span_id = {_literal(run_id)}'
+            where += f' AND (span_id = {_literal(run_id)})'
         return where
 
     async def search(
@@ -425,7 +426,7 @@ class LogfireHistorySource:
             f"SELECT span_id, attributes->>'gen_ai.conversation.id' AS conversation_id, "
             f"attributes->'pydantic_ai.all_messages' AS messages, start_timestamp, {hits} AS hits, "
             f'row_number() OVER (PARTITION BY {conversation} ORDER BY {hits} DESC, start_timestamp DESC) AS best '
-            f'FROM records WHERE {self._where(conversation_id, run_id)} AND {hits} > 0'
+            f'FROM records WHERE {self._where(conversation_id, run_id)} AND ({hits} > 0)'
             ') AS runs WHERE best = 1 ORDER BY hits DESC, start_timestamp DESC'
         )
         rows = await self._query(sql, self._max_runs)
@@ -437,7 +438,7 @@ class LogfireHistorySource:
         sql = (
             "SELECT span_id, attributes->>'gen_ai.conversation.id' AS conversation_id, "
             "attributes->>'gen_ai.agent.name' AS agent_name, start_timestamp "
-            f'FROM records WHERE {self._scope} ORDER BY start_timestamp DESC'
+            f'FROM records WHERE {self._where(None, None)} ORDER BY start_timestamp DESC'
         )
         return [
             RunRecord(
