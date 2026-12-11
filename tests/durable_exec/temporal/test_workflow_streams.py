@@ -48,8 +48,6 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 
-from ...conftest import IsDatetime, IsStr
-
 try:
     from temporalio import activity, workflow
     from temporalio.client import (
@@ -94,6 +92,8 @@ if sys.version_info >= (3, 14):  # pragma: lax no cover
     )
 
 with workflow.unsafe.imports_passed_through():
+    # Loads `vcr`, which Temporal doesn't like without passing through the import.
+    from ...conftest import IsDatetime, IsStr
     from ...rejected_response_utils import ANSWER, announce_then_answer, reject_announcements
     from ._shared import BASE_ACTIVITY_CONFIG, TASK_QUEUE
 
