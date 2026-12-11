@@ -886,9 +886,6 @@ Available sub-agents:
         """The delegate's text is rebuilt alongside the parent's, so it too leaves the instruction-file sentences out."""
         seen: dict[str, str] = {}
 
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return _finish_or_delegate(seen, messages, info)
-
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
             response = _finish_or_delegate(seen, messages, info)
             part = response.parts[0]
@@ -898,7 +895,7 @@ Available sub-agents:
                 yield 'done'
 
         workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
-        agent = Agent(FunctionModel(respond, stream_function=stream), capabilities=[Coder()])
+        agent = Agent(FunctionModel(stream_function=stream), capabilities=[Coder()])
         result = await agent.run('Delegate it', workspace=workspace)
         assert result.output == 'done'
         for prompt in ('Delegate it', 'Run it'):
