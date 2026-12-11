@@ -428,6 +428,7 @@ Answer with [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults], or r
     - a [`ToolDenied`][pydantic_ai.tools.ToolDenied] with the `message` the model is shown;
     - a [`ToolApproved`][pydantic_ai.tools.ToolApproved] with `override_args` to run the tool with instead of the model's arguments.
 - An external call's result or a question's answer is any JSON value the model is shown, or a [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] (`"kind": "tool-failed"`) or [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] (`"kind": "model-retry"`).
+- A JSON value is data: one shaped like a file reaches the model as the data it is, and so do the `return_value` and `content` of a serialized [`ToolReturn`][pydantic_ai.messages.ToolReturn] (`"kind": "tool-return"`) outside its typed `files`. A `ToolReturn` built in Python and serialized with `DeferredToolResults` stores its files in its typed `files`; loaded, a URL file keeps only an HTTP(S) URL with `force_download` reset, and an uploaded file or a provider file URL is dropped, as [`sanitize_messages`](../ui/overview.md#trust-model-for-client-submitted-messages) does for client-sent history.
 - `metadata` reaches the tool as [`RunContext.tool_call_metadata`][pydantic_ai.tools.RunContext.tool_call_metadata].
 - `answered_by` says who answered each call, and is reported in the run's `DeferredToolResultsEvent` and on the `execute_tool` span of an approved call.
 
