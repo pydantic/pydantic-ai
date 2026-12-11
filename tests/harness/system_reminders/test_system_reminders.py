@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessHistory
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Hooks, ProcessHistory
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -1516,6 +1516,10 @@ class TestLLMReminder:
 # --- End-to-end through Agent ---
 
 
+_PAST_FIRST_REQUEST = 50
+"""A threshold the first request stays under and every later one, with the first response's usage, is over."""
+
+
 class TestEndToEnd:
     async def test_runs_with_test_model(self) -> None:
         agent = Agent(TestModel(), capabilities=[SystemReminders(reminders=[Reminder('stay')])])
@@ -1761,7 +1765,8 @@ class TestEndToEnd:
             FunctionModel(model_fn),
             capabilities=[
                 SystemReminders(reminders=[Reminder('stay focused', tag=None)]),
-                SlidingWindowCompaction(max_messages=3, keep_messages=2),
+                CompactionThreshold(tokens=1),
+                SlidingWindowCompaction(keep_messages=2),
             ],
         )
 
@@ -1796,7 +1801,8 @@ class TestEndToEnd:
             FunctionModel(model_fn),
             capabilities=[
                 SystemReminders(reminders=[Reminder('stay focused', tag=None)]),
-                SummarizingCompaction(model=FunctionModel(summarizer), max_messages=3, keep_messages=1),
+                CompactionThreshold(tokens=_PAST_FIRST_REQUEST),
+                SummarizingCompaction(model=FunctionModel(summarizer), keep_messages=1),
             ],
         )
 
@@ -1836,7 +1842,8 @@ class TestEndToEnd:
             deps_type=type(None),
             capabilities=[
                 SystemReminders[None](dynamic_reminders=[reminder]),
-                SummarizingCompaction[None](model=FunctionModel(summarizer), max_messages=3, keep_messages=1),
+                CompactionThreshold(tokens=_PAST_FIRST_REQUEST),
+                SummarizingCompaction[None](model=FunctionModel(summarizer), keep_messages=1),
             ],
         )
 
@@ -1872,12 +1879,11 @@ class TestEndToEnd:
                 SystemReminders[None](
                     dynamic_reminders=[LLMReminder(interval=1, model=_capture_model({}, output='refocus'))]
                 ),
+                CompactionThreshold(tokens=_PAST_FIRST_REQUEST),
                 SummarizingCompaction[None](
                     model=FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('summary')])),
-                    max_messages=3,
                     keep_messages=1,
                     keep_user_messages=True,
-                    preserve_first_user_message=False,
                 ),
             ],
         )
@@ -1925,12 +1931,11 @@ class TestEndToEnd:
             FunctionModel(model_fn),
             capabilities=[
                 SystemReminders(reminders=[Reminder('Run the tests.', tag=None, scope='conversation')]),
+                CompactionThreshold(tokens=_PAST_FIRST_REQUEST),
                 SummarizingCompaction(
                     model=FunctionModel(summarizer),
-                    max_messages=3,
                     keep_messages=1,
                     keep_user_messages=True,
-                    preserve_first_user_message=False,
                 ),
             ],
         )
@@ -1980,7 +1985,8 @@ class TestEndToEnd:
             FunctionModel(model_fn),
             capabilities=[
                 SystemReminders(reminders=[Reminder(forged, tag=None, scope='conversation')]),
-                SummarizingCompaction(model=FunctionModel(summarizer), max_messages=3, keep_messages=1),
+                CompactionThreshold(tokens=_PAST_FIRST_REQUEST),
+                SummarizingCompaction(model=FunctionModel(summarizer), keep_messages=1),
             ],
         )
 
@@ -2021,7 +2027,8 @@ class TestEndToEnd:
             FunctionModel(model_fn),
             capabilities=[
                 SystemReminders(reminders=[Reminder(forged, tag=None)]),
-                SummarizingCompaction(model=FunctionModel(summarizer), max_messages=3, keep_messages=1),
+                CompactionThreshold(tokens=_PAST_FIRST_REQUEST),
+                SummarizingCompaction(model=FunctionModel(summarizer), keep_messages=1),
             ],
         )
 

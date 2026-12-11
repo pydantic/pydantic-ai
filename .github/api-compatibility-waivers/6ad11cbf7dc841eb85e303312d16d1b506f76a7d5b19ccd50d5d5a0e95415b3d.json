@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "`CompactOnRequest` only requests a compaction (`ctx.request_compaction(reason=\"model_requested\")`); the agent's compaction handlers serve it, so its `strategy` argument is removed (#16582). Passing one raises a `TypeError` naming the replacement.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16582"
+}

@@ -47,7 +47,7 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, RunDurability
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.trajectory_judge import (
     AllGood,
@@ -208,6 +208,8 @@ def _ctx() -> Any:
     ctx.usage_limits = None
     ctx.enqueue = MagicMock()
     ctx.capabilities = {}
+    # Not durable: a mock's `durability.active` would be truthy, making evaluations inline.
+    ctx.durability = RunDurability(None)
     # A real value, so the judge's run doesn't carry a mock that would copy the history the judge reads.
     ctx.conversation_id = None
     ctx.run_step = 1
@@ -2021,16 +2023,11 @@ class TestDurableExecution:
     async def test_a_judge_without_an_id_is_rejected_inside_a_durable_container(self) -> None:
         """Without an `id` there is no durable operation, so the run fails fast before any model request."""
 
-        class DBOSDurability(AbstractCapability[None]):
-            in_durable_context = True
-
-        DBOSDurability.__module__ = 'pydantic_ai.durable_exec.dbos'
-
         def main_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
             return _text_response('never reached')
 
         capabilities: list[AbstractCapability[None]] = [
-            DBOSDurability(),
+            RecordingDurability(name='durable'),
             TrajectoryJudge(model=_steer_model(), every=1),
         ]
         agent = Agent(FunctionModel(main_fn), deps_type=type(None), capabilities=capabilities)
@@ -2107,10 +2104,12 @@ class TestDurableExecution:
     async def test_durable_capable_agent_outside_its_container_is_judged(self) -> None:
         """Outside its durable container the judge still runs as a background task, not a durable operation."""
 
-        class DBOSDurability(AbstractCapability[None]):
-            in_durable_context = False
+        class OutsideRecordingDurability(RecordingDurability):
+            """The recording engine's durability capability on a run outside its journal."""
 
-        DBOSDurability.__module__ = 'pydantic_ai.durable_exec.dbos'
+            @property
+            def in_durable_context(self) -> bool:
+                return False
 
         delivered = asyncio.Event()
         verdicts: list[TrajectoryVerdict] = []
@@ -2129,7 +2128,7 @@ class TestDurableExecution:
             return _text_response('done')
 
         capabilities: list[AbstractCapability[None]] = [
-            DBOSDurability(),
+            OutsideRecordingDurability(name='durable'),
             TrajectoryJudge(model=_all_good_model(), every=1, on_verdict=on_verdict),
         ]
         agent = Agent(FunctionModel(main_fn), deps_type=type(None), capabilities=capabilities)
