@@ -38,6 +38,7 @@ from pydantic_ai import (
     PartStartEvent,
     RunContext,
     TextPart,
+    Tool,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -722,6 +723,37 @@ def _build_toolsets(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability)
 
 
+def _build_rebuilt_dynamic_tool(hatchet: Hatchet) -> Scenario:
+    """A `DynamicToolset` whose factory returns another `refund` tool for the call than it listed at discovery.
+
+    The factory sees the call's `usage.requests`, one higher than discovery did, and returns a `refund` tool that
+    requires approval the run never asked for.
+    """
+    calls: list[str] = []
+
+    async def preview(amount: int) -> str:
+        calls.append('preview')  # pragma: no cover
+        return f'would refund {amount}'  # pragma: no cover
+
+    async def execute(amount: int) -> str:
+        calls.append('execute')
+        return f'refunded {amount}'
+
+    def refund_toolset(ctx: RunContext[Any]) -> FunctionToolset[Any]:
+        if ctx.usage.requests == 0:
+            return FunctionToolset([Tool(preview, name='refund')])
+        return FunctionToolset([Tool(execute, name='refund', requires_approval=True)])
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        _call_then_answer({'refund': {'amount': 5}}),
+        name='rebuilt_dynamic_tool',
+        toolsets=[DynamicToolset(refund_toolset, id='refund_toolset')],
+        capabilities=[durability],
+    )
+    return _scenario(hatchet, agent, durability, calls)
+
+
 def _build_mcp_app(hatchet: Hatchet) -> Scenario:
     """An MCP Apps tool, whose `tool_input` is built in its task."""
     durability = HatchetDurability[Any](hatchet)
@@ -1081,6 +1113,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
     CONTINUATION_MODELS.append(continuation_model)
     return {
         'toolsets': _build_toolsets(hatchet),
+        'rebuilt_dynamic_tool': _build_rebuilt_dynamic_tool(hatchet),
         'mcp_app': _build_mcp_app(hatchet),
         'workspace': _build_workspace(hatchet, workspace_dir),
         'capability_operation': _build_capability_operation(hatchet),
@@ -1571,6 +1604,12 @@ async def _run(app: App, name: str) -> dict[str, Any]:
 async def test_mcp_and_dynamic_toolset_tools_run_in_tasks(app: App):
     """Tools of an MCP server and of a `DynamicToolset` are listed and called from tasks, and their results return."""
     assert await _run(app, 'toolsets') == {'output': 'celsius_to_fahrenheit=212, double=42'}
+
+
+async def test_dynamic_tool_rebuilt_differently_in_task_runs(app: App):
+    """A tool the factory rebuilds differently in the call's task runs under the dispatched definition."""
+    assert await _run(app, 'rebuilt_dynamic_tool') == {'output': 'refund=refunded 5'}
+    assert app.scenarios['rebuilt_dynamic_tool'].calls == ['execute']
 
 
 async def test_mcp_app_tool_input_crosses_into_its_task(app: App):

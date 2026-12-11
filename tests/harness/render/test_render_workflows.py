@@ -15,7 +15,7 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 from render.workflows import TaskContext, TaskDefinition, TaskRunMetadata, Workflows
 
-from pydantic_ai import Agent, FunctionToolset, RunContext
+from pydantic_ai import Agent, FunctionToolset, RunContext, Tool
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -376,6 +376,45 @@ async def test_prefixed_dynamic_tool_child_tasks_keep_context_snapshots() -> Non
             ],
         )
     )
+
+
+async def test_dynamic_tool_rebuilt_differently_in_child_task_runs() -> None:
+    """A tool the factory rebuilds differently in the call's child task runs under the dispatched definition.
+
+    The factory sees the call's `usage.requests`, one higher than discovery did, and returns another `refund` tool,
+    one that requires approval the run never asked for.
+    """
+    ran: list[str] = []
+
+    async def preview(amount: int) -> str:
+        ran.append('preview')  # pragma: no cover
+        return f'would refund {amount}'  # pragma: no cover
+
+    async def execute(amount: int) -> str:
+        ran.append('execute')
+        return f'refunded {amount}'
+
+    def refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+        if ctx.usage.requests == 0:
+            return FunctionToolset([Tool(preview, name='refund')])
+        return FunctionToolset([Tool(execute, name='refund', requires_approval=True)])
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        FunctionModel(model),
+        name='rebuilt-dynamic-tool',
+        deps_type=type(None),
+        toolsets=[DynamicToolset(refund_toolset, id='refund_toolset')],
+        capabilities=[runtime],
+    )
+
+    assert await run_agent_in_task(agent, runtime, RecordingTaskContext()) == 'done'
+    assert ran == ['execute']
 
 
 @pytest.mark.parametrize('metadata', [False, True])

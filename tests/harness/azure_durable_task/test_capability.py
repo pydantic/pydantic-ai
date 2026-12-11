@@ -22,6 +22,7 @@ from pydantic_ai import (
     DeferredToolResults,
     ModelRetry,
     RunContext,
+    Tool,
     ToolApproved,
     ToolDenied,
 )
@@ -880,6 +881,42 @@ class TestAzureDurableTaskDurability:
             assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
         assert observed == ['called']
         assert 'dynamic--agent__dynamic_toolset__dynamic.get_tools' in durable_worker.activity_calls
+
+    def test_dynamic_tool_rebuilt_differently_in_activity_runs(self, durable_worker: InMemoryWorker) -> None:
+        """A tool the factory rebuilds differently in the call's activity runs under the dispatched definition.
+
+        The factory sees the call's `usage.requests`, one higher than discovery did, and returns another `refund`
+        tool, one that requires approval the run never asked for.
+        """
+        ran: list[str] = []
+
+        def preview(amount: int) -> str:
+            ran.append('preview')  # pragma: no cover
+            return f'would refund {amount}'  # pragma: no cover
+
+        def execute(amount: int) -> str:
+            ran.append('execute')
+            return f'refunded {amount}'
+
+        def refund_toolset(ctx: RunContext[object]) -> FunctionToolset[object]:
+            if ctx.usage.requests == 0:
+                return FunctionToolset([Tool(preview, name='refund')])
+            return FunctionToolset([Tool(execute, name='refund', requires_approval=True)])
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model),
+            name='rebuilt-dynamic-tool',
+            toolsets=[DynamicToolset(refund_toolset, id='refund_toolset')],
+            capabilities=[AzureDurableTaskDurability()],
+        )
+        with registered_agent(durable_worker, agent):
+            assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
+        assert ran == ['execute']
 
     def test_dynamic_capability_tools_are_not_repeated_on_a_new_worker(self, durable_worker: InMemoryWorker) -> None:
         # The capability's tools reach the run through the `DynamicToolset` it contributes, so their calls are activities.
