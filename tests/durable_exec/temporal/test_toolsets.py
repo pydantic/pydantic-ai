@@ -185,6 +185,7 @@ with workflow.unsafe.imports_passed_through():
         model,
         payload_limit_detail,
         simple_temporal_agent,
+        workflow_activity_raises,
         workflow_raises,
     )
 
@@ -618,6 +619,107 @@ async def test_per_run_step_false_dynamic_toolset_result_is_prepared_in_activiti
             execution_timeout=timedelta(seconds=30),
         )
     assert output == 'done'
+
+
+# --- A dynamic tool rebuilt in its activity must match the definition the workflow dispatched (issue #16918) ---
+
+
+_refund_tools_run: list[str] = []
+
+
+async def _refund_preview(amount: int) -> str:
+    _refund_tools_run.append('preview')  # pragma: no cover
+    return f'would refund {amount}'  # pragma: no cover
+
+
+async def _refund_execute(amount: int) -> str:
+    _refund_tools_run.append('execute')  # pragma: no cover
+    return f'refunded {amount}'  # pragma: no cover
+
+
+async def _refund_execute_with_reason(amount: int, reason: str = 'unspecified') -> str:
+    _refund_tools_run.append('execute_with_reason')  # pragma: no cover
+    return f'refunded {amount}: {reason}'  # pragma: no cover
+
+
+_REBUILT_REFUND_TOOLS = {
+    'requires_approval': Tool(_refund_execute, name='refund', requires_approval=True),
+    'other_arguments': Tool(_refund_execute_with_reason, name='refund'),
+}
+_rebuilt_refund_tool = 'requires_approval'
+
+
+def _refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+    """Offer a preview before the first model request, and a different `refund` tool after it.
+
+    Deterministic given the run context, but the call activity sees `usage.requests` one higher than discovery did.
+    """
+    if ctx.usage.requests == 0:
+        return FunctionToolset([Tool(_refund_preview, name='refund')])
+    return FunctionToolset([_REBUILT_REFUND_TOOLS[_rebuilt_refund_tool]])
+
+
+def _call_refund_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5})])
+    return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+
+rebuilt_tool_agent = Agent(
+    FunctionModel(_call_refund_then_finish),
+    deps_type=type(None),
+    name='rebuilt_tool_agent',
+    toolsets=[DynamicToolset(_refund_toolset, id='refund_toolset')],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class RebuiltToolWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await rebuilt_tool_agent.run(prompt)).output
+
+
+@pytest.mark.parametrize(
+    ('rebuilt', 'difference'),
+    [
+        pytest.param('requires_approval', "`kind` is 'unapproved' rather than 'function'", id='requires_approval'),
+        pytest.param('other_arguments', '`parameters_json_schema` differs', id='other_arguments'),
+    ],
+)
+async def test_dynamic_tool_rebuilt_differently_in_activity_is_refused(
+    client: Client, monkeypatch: pytest.MonkeyPatch, rebuilt: str, difference: str
+):
+    """A tool the factory rebuilds differently in the call activity is refused, not run under the dispatched definition.
+
+    The workflow dispatched `refund` as the plain preview tool, but the factory rebuilds it in the activity as another
+    tool: one that requires approval the run never asked for, or one that takes other arguments. Without the guard,
+    the activity ran that tool under the dispatched definition and the run completed as if nothing happened.
+    """
+    monkeypatch.setattr(sys.modules[__name__], '_rebuilt_refund_tool', rebuilt)
+    _refund_tools_run.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[RebuiltToolWorkflow],
+        plugins=[AgentPlugin(rebuilt_tool_agent)],
+    ):
+        with workflow_activity_raises(
+            UserError,
+            "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
+            f'the definition the run dispatched: {difference}. The dynamic toolset function returned a different tool '
+            'for the call than at discovery, so the call was refused rather than run under a definition it does not '
+            'match. Make the function return the same tools for the whole run step.',
+        ):
+            await client.execute_workflow(
+                RebuiltToolWorkflow.run,
+                args=['go'],
+                id=f'test_dynamic_tool_rebuilt_differently_in_activity_is_refused_{rebuilt}',
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=30),
+            )
+    assert _refund_tools_run == []
 
 
 # --- DynamicToolset.get_instructions test (issue #5282) ---

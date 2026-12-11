@@ -320,10 +320,35 @@ async def _dynamic_tool(
         ) from e
     if tool_def is None:
         return tool
+    _check_rebuilt_tool_def(toolset, tool.tool_def, tool_def)
     tool = replace(tool, tool_def=tool_def)
     if isinstance(tool, FunctionToolsetTool):
         tool = replace(tool, timeout=tool_def.timeout)
     return tool
+
+
+def _check_rebuilt_tool_def(toolset: AbstractToolset[Any], rebuilt: ToolDefinition, dispatched: ToolDefinition) -> None:
+    """Refuse a tool the unit rebuilt differently from the definition the run dispatched.
+
+    The factory reruns in the unit with the call's context, so it can return a different same-named tool than it did
+    at discovery: one that needs approval the run never asked for, or that takes other arguments. Wrappers outside the
+    dynamic toolset may legitimately change the dispatched definition, so only what they can't is compared: the
+    argument schema, and whether the rebuilt tool needs approval or is deferred when the dispatched one isn't. A
+    dispatched definition that needs approval the rebuilt tool doesn't (such as one a `prepare_tools` added) was
+    approved, so it still runs.
+    """
+    differences: list[str] = []
+    if rebuilt.kind != dispatched.kind and rebuilt.kind != 'function':
+        differences.append(f'`kind` is {rebuilt.kind!r} rather than {dispatched.kind!r}')
+    if rebuilt.parameters_json_schema != dispatched.parameters_json_schema:
+        differences.append('`parameters_json_schema` differs')
+    if differences:
+        raise UserError(
+            f'Tool {dispatched.name!r} in dynamic toolset {toolset.id!r} was rebuilt inside the durable unit '
+            f'differently from the definition the run dispatched: {"; ".join(differences)}. The dynamic toolset '
+            'function returned a different tool for the call than at discovery, so the call was refused rather than '
+            'run under a definition it does not match. Make the function return the same tools for the whole run step.'
+        )
 
 
 async def call_dynamic_tool(
