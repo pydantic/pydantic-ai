@@ -1911,8 +1911,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         recorded them. A run that starts on code with the change, or that got past the point where this was first
         asked, returns `True`. The answer is deterministic on replay, and the engine records it as its own
         versioning does, so the first call for a `patch_id` must come at the same point of the run every time and
-        not race other durable units. Called in workflow code: capabilities ask through `ctx.durability._patched`,
-        which answers `True` anywhere else.
+        not race other durable units. Called in workflow code: capabilities ask through
+        `pydantic_ai.durable_exec._patches.replay_patched`, which answers `True` anywhere else. Async because some engines, like DBOS, can only look up a recorded marker
+        asynchronously from workflow code.
 
         Engines with no deterministic way to tell a run recorded before the change apart answer `True`.
         """
