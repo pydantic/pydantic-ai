@@ -1484,15 +1484,20 @@ async def test_chat_opens_sessions_for_the_browser_beside_the_terminal(tmp_path:
     assert 'Showing session' in '\n'.join([*screen.history, *screen.lines()])
 
 
+@pytest.mark.parametrize(
+    'error, hinted',
+    [(RuntimeError('broken source'), False), (ImportError('broken source', name='pydantic_ai_harness.coder'), True)],
+)
 async def test_a_failed_reload_from_a_shown_session_keeps_its_conversation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception, hinted: bool
 ) -> None:
+    """Only a harness that failed to import points at a restart: `/reload` doesn't refresh it."""
     Opener.live.clear()
     Opener.started = anyio.Event()
     screen = SurfaceTerminal(width=100, height=30)
 
     def broken(build: Callable[[], object]) -> object:
-        raise RuntimeError('broken source')
+        raise error
 
     monkeypatch.setattr('pydantic_ai_pax.app.reload_clai', broken)
     conversations: list[str] = []
@@ -1532,4 +1537,6 @@ async def test_a_failed_reload_from_a_shown_session_keeps_its_conversation(
                 store=SettingsStore(tmp_path / 'config.db'),
                 builtin_plugins=[PluginSettings(id='opener', factory=f'{__name__}:Opener')],
             )
-    assert 'Reload failed: RuntimeError: broken source' in '\n'.join([*screen.history, *screen.lines()])
+    shown = '\n'.join([*screen.history, *screen.lines()])
+    assert f'Reload failed: {type(error).__name__}: broken source' in shown
+    assert ('Harness is not refreshed by /reload.' in shown) is hinted

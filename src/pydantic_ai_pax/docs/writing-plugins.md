@@ -815,7 +815,23 @@ class Fancy(Plugin[Options]):
 `Plugin.from_host` passes `cls.requires` to `host.settings(cls.settings_type, requires=...)`
 automatically, so subclasses do not need to override `from_host` just to tag
 settings. When tags depend on the saved values themselves (as in `MCPPlugin`),
-override `from_host` and call `host.settings(Options, requires=...)` directly.
+override `from_host` and pass `host.settings` a function that returns the tags
+for the settings it is given:
+
+```python
+def tags(options: Options) -> dict[str, list[str]]:
+    return {'mode': ['fancy-mode']} if options.mode == 'fancy' else {}
+
+
+class Fancy(Plugin[Options]):
+    @classmethod
+    def from_host(cls, host: PluginHost[None]) -> Self:
+        return cls(host, host.settings(Options, requires=tags))
+```
+
+Pax calls the function again for every later save, so a setting is tagged for the
+value being saved. A dict passed as `requires` is fixed until the plugin loads
+again, so never compute one from the settings.
 
 The contract:
 
@@ -823,7 +839,8 @@ The contract:
   `stock-bound-delegation`. A build lists the ones it supports in
   `SUPPORTED_FEATURES` (`pydantic_ai_pax/config/features.py`). Never rename or reuse one.
 - **Keys** are the saved names, aliases included. An unknown key or a badly formed
-  name raises `ValueError` at activation.
+  name raises `ValueError` at activation, or from `host.save_settings` when a
+  function returns it for the settings being saved.
 - **Writers attach tags for you.** `host.save_settings`, `/plugins add`,
   `/plugins enable` and `disable`, and the settings menus store them beside the
   declaration, in their own table. Your settings JSON never holds them.
@@ -1398,7 +1415,8 @@ the model; the run fails with that message.
 
 The prefix starts with a lowercase letter, followed by lowercase letters, digits,
 and hyphens. It cannot be one Pydantic AI or Pax already runs, aliases included
-(`anthropic`, `openai-chat`, `azure`, `openai-codex`, `vllm`, ...): that raises
+(`anthropic`, `openai-chat`, `azure`, `openai-codex`, `vllm`, `deepinfra`,
+`orcarouter`, `refuseless`, `synthetic`, ...): that raises
 `ValueError` during activation. Only a name with a colon is looked up, so a bare
 `my-service` is never routed to the plugin. When two plugins register one prefix, the later one
 wins. Unloading the plugin removes the prefix; a saved model under it stays in

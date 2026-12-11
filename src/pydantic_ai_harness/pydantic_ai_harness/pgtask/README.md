@@ -255,7 +255,7 @@ call of a tool gets which number, so after a crash a call could get another call
 With the harness `CodeMode` capability, each tool call made from `run_code` is saved as its own step. After a
 crash the code in `run_code` runs again, but its tool calls return their saved results.
 
-## Tracing
+## Telemetry
 
 `PGTaskDurability` adds no spans of its own: the usual agent run, model request, and tool spans
 cover the work. pgtask carries the OpenTelemetry trace from the code that added the task to the

@@ -12,7 +12,6 @@ from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, n
 from contextvars import ContextVar
 from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
-from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path
 from typing import Generic, Literal, TypeVar, cast
@@ -61,7 +60,6 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -90,6 +88,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     usage_from_messages,
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
+from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.processes import git_executable
@@ -559,7 +558,7 @@ class _WindowsFallback(_LocalFallback[DepsT], WindowsWorkspace[DepsT]):
     """`_LocalFallback` on Windows."""
 
 
-def _requested_model(ctx: RunContext[DepsT]) -> str:
+def requested_model(ctx: RunContext[DepsT]) -> str:
     """The name a request's model goes by: what it was selected as, or its own name for an instance."""
     return ctx.model_id or ctx.model.model_name
 
@@ -581,7 +580,7 @@ class ModelDefaults(AbstractCapability[DepsT]):
         return CapabilityOrdering(position='outermost', wraps=[AbstractCapability])
 
     def get_model_settings(self) -> Callable[[RunContext[DepsT]], ModelSettings]:
-        return lambda ctx: self.defaults(_requested_model(ctx)) or ModelSettings()
+        return lambda ctx: self.defaults(requested_model(ctx)) or ModelSettings()
 
 
 @dataclass
@@ -601,7 +600,7 @@ class SavedContextWindows(AbstractCapability[DepsT]):
     async def before_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        name = request_context.model_id or _requested_model(ctx)
+        name = request_context.model_id or requested_model(ctx)
         window = await to_thread.run_sync(self.window, name, abandon_on_cancel=True)
         if window is None:
             return request_context
@@ -726,11 +725,7 @@ def command_env() -> dict[str, str]:
     clai is a local coding CLI, so the model's commands see the user's shell environment the way
     the user's own commands would; only provider credentials are held back.
     """
-    return {
-        name: value
-        for name, value in os.environ.items()
-        if not any(fnmatchcase(name, pattern) for pattern in LLM_API_KEY_ENV_PATTERNS)
-    }
+    return without_api_keys(os.environ)
 
 
 def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> dict[str, Authority] | None:
@@ -1743,7 +1738,7 @@ class Session(Generic[DepsT, OutputT]):
             return settings
 
         def for_own_model(ctx: RunContext[DepsT]) -> ModelSettings:
-            if _requested_model(ctx) not in names:
+            if requested_model(ctx) not in names:
                 return ModelSettings()
             return settings(ctx) if callable(settings) else settings
 
@@ -2193,7 +2188,7 @@ class Session(Generic[DepsT, OutputT]):
     async def _context_window(self, ctx: RunContext[DepsT]) -> int | None:
         """The streamed request's window: the one `/model settings` saved for its model, else its profile's."""
         if self.saved_context_window is not None:
-            name = _requested_model(ctx)
+            name = requested_model(ctx)
             if saved := await to_thread.run_sync(self.saved_context_window, name, abandon_on_cancel=True):
                 return saved
         return ctx.model.context_window
