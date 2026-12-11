@@ -688,7 +688,7 @@ def _shell_job_reports(
     @asynccontextmanager
     async def watching() -> AsyncGenerator[None]:
         async with watcher.opened():
-            watcher.on_job_started(job)  # pyright: ignore[arg-type]
+            watcher.on_job_started(job)
             yield
 
     async def settle() -> None:
@@ -747,7 +747,7 @@ UNBUILDABLE = {name for name, case in CASES.items() if isinstance(case.build, Un
 def test_every_table_entry_names_a_capability():
     """Every table entry names a capability that still exists, so renames and removals don't leave dead rows."""
     tables = SCENARIOS.keys() | KNOWN.keys() | ALLOWED.keys()
-    stale = tables - CAPABILITIES.keys() - VARIANTS.keys() - CONVERSATIONS.keys() - UNBUILDABLE
+    stale = tables - CAPABILITIES.keys() - VARIANTS.keys() - CONVERSATIONS.keys()
     assert not stale, f'entries for capabilities that no longer exist: {sorted(stale)}'
 
 
@@ -770,8 +770,7 @@ def test_only_coder_repairs_tool_arguments_by_default(name: str, tmp_path: Path,
 @pytest.mark.parametrize('provider', PROVIDERS)
 @pytest.mark.parametrize(
     'name',
-    sorted(CAPABILITIES.keys() - UNBUILDABLE)
-    + sorted((VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys()) - (UNBUILDABLE - CONVERSATIONS.keys())),
+    sorted(CAPABILITIES.keys() - UNBUILDABLE) + sorted(VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys()),
 )
 async def test_conversation_only_appends(
     name: str, provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None

@@ -481,8 +481,7 @@ async def test_wake_reaches_the_editor(tmp_path: Path, monkeypatch: pytest.Monke
         )
     monkeypatch.setattr(editor, 'wake', lambda: woken.append(True))
     runtime.editor = editor
-    runtime.wake()
-    assert woken == [True]
+    assert runtime.wake() and woken == [True]
 
 
 async def test_fork_without_saved_conversations_has_no_repl_states(tmp_path: Path) -> None:

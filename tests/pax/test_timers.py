@@ -311,7 +311,7 @@ async def test_timers_plugin_disabled_in_line_mode(tmp_path: Path) -> None:
     assert terminal.lines is True
     shell.shown_in(terminal)
     assert shell.can_wake is False
-    shell.wake()  # no-op in line mode; can_wake above is the gate
+    assert shell.wake() is False
     assert plugin.host.can_wake is False
     assert plugin.get_capabilities() == ()
 
