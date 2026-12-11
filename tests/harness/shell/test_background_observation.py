@@ -17,8 +17,8 @@ import pytest
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
-from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, on_event
-from pydantic_ai.messages import CapabilityEvent
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WrapRunHandler, on_event
+from pydantic_ai.messages import CapabilityEvent, ToolReturnPart
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.output import PendingModelResponse
@@ -42,6 +42,7 @@ from pydantic_ai_harness.shell import (
     ShellJobFinishedPart,
     ShellJobWatcher,
     ShellLaunchTool,
+    ShellToolset,
 )
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
@@ -703,6 +704,70 @@ class TestShellBackgroundEvents:
         finally:
             fail_run = False
             _release_fifo(gate)
+
+
+def _parse_command_id(result: str) -> str:
+    assert 'ID: ' in result, f'Expected "ID: " in result: {result!r}'
+    return result.split('ID: ')[1].strip()
+
+
+def _tool_return_text(messages: list[ModelMessage], tool_name: str) -> str:
+    for message in reversed(messages):
+        if isinstance(message, ModelRequest):
+            for part in reversed(message.parts):
+                if isinstance(part, ToolReturnPart) and part.tool_name == tool_name and isinstance(part.content, str):
+                    return _parse_command_id(part.content) if tool_name == 'start_command' else part.content
+    raise AssertionError(f'no {tool_name} return in messages')
+
+
+async def test_bare_toolset_lifecycle_is_best_effort_without_events(tmp_path: Path) -> None:
+    """A bare `ShellToolset` in `toolsets=` runs the lifecycle tools but emits no lifecycle events.
+
+    Unlike the direct-call neighbours, this drives a real `Agent` run: core refuses capability
+    events from unstamped tools, and the tools skip best-effort instead of raising `UserError`.
+    """
+    recorder = _RecordingEvents()
+
+    ts = ShellToolset(
+        allowed_commands=[],
+        denied_commands=[],
+        denied_operators=[],
+        default_timeout=10.0,
+        max_output_chars=50_000,
+        persist_cwd=False,
+        allow_interactive=False,
+    )
+    steps = 0
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal steps
+        steps += 1
+        if steps == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('start_command', {'command': 'sleep 100'}, tool_call_id='start_1')]
+            )
+        if steps == 2:
+            command_id = _tool_return_text(messages, 'start_command')
+            return ModelResponse(
+                parts=[ToolCallPart('check_command', {'command_id': command_id}, tool_call_id='check_1')]
+            )
+        if steps == 3:
+            command_id = _tool_return_text(messages, 'start_command')
+            return ModelResponse(
+                parts=[ToolCallPart('stop_command', {'command_id': command_id}, tool_call_id='stop_1')]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    result = await Agent(
+        streamed(respond),
+        deps_type=type(None),
+        toolsets=[ts],
+        capabilities=[LocalWorkspace(tmp_path), recorder],
+    ).run('run background lifecycle', message_history=[])
+    assert result.output == 'done'
+    assert recorder.backgrounded == [] and recorder.collected == []
+    stopped = _tool_return_text(result.all_messages(), 'stop_command')
+    assert stopped.splitlines()[-2:] == ['[stopped]', '[exit code: 143]']
 
 
 class TestShellJobWatcherAndReports:
