@@ -4,6 +4,7 @@ import warnings
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from inline_snapshot import snapshot
@@ -904,63 +905,48 @@ Available sub-agents:
             assert "if any, are already in your context; don't search for them" not in seen[prompt]
             assert "A subdirectory's instruction files are added to your context" not in seen[prompt]
 
-    async def test_a_path_authority_zone_with_no_instruction_file_keeps_the_plain_sentence(
+    async def test_a_path_authority_zone_below_operator_qualifies_the_sentence_without_looking_anything_up(
         self, tmp_path: Path
     ) -> None:
-        """With no instruction file in the working directory, a `path_authority` layer withholds nothing."""
-        model = TestModel(call_tools=[])
-        workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)),
-            authority='operator',
-            path_authority={str(tmp_path / 'vendor'): 'none'},
-        )
-        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
-        assert model.last_model_request_parameters is not None
-        text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
-        assert (
-            "(AGENTS.md, CLAUDE.md) for the project, if any, are already in your context; don't search for them."
-            in text
-        )
-        assert 'that it loads as instructions' not in text
+        """The guidance follows the configured zones, so no file is read and no workspace method is called in `for_run`."""
+        calls: list[str] = []
 
-    async def test_a_path_authority_zone_for_something_else_keeps_the_plain_sentence(self, tmp_path: Path) -> None:
-        """Only the instruction file `RepoContext` loads decides it, not the mere presence of a `path_authority` layer."""
-        (tmp_path / 'AGENTS.md').write_text('Be terse.\n')
-        model = TestModel(call_tools=[])
-        workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)),
-            authority='operator',
-            path_authority={str(tmp_path / 'vendor'): 'none'},
-        )
-        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
-        assert model.last_model_request_parameters is not None
-        text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
-        assert (
-            "(AGENTS.md, CLAUDE.md) for the project, if any, are already in your context; don't search for them."
-            in text
-        )
-        assert 'that it loads as instructions' not in text
+        class ProbeFreeWorkspace(AuthorityWorkspace):
+            async def working_dir(self) -> str:
+                calls.append('working_dir')
+                raise AssertionError('`for_run` must not probe the workspace')
 
-    async def test_only_the_instruction_file_that_is_loaded_has_its_authority_looked_up(self, tmp_path: Path) -> None:
-        """`RepoContext` never looks at `CLAUDE.md` once `AGENTS.md` exists, so `Coder` doesn't resolve it either."""
-        (tmp_path / 'AGENTS.md').write_text('Be terse.\n')
-        (tmp_path / 'CLAUDE.md').write_text('Be verbose.\n')
-        looked_up: list[str] = []
-
-        class RecordingWorkspace(AuthorityWorkspace):
             async def authority_of(self, path: str) -> Authority:
-                looked_up.append(Path(path).name)
-                return await super().authority_of(path)
+                calls.append('authority_of')
+                raise AssertionError('`for_run` must not probe the workspace')
 
-        workspace = RecordingWorkspace(
+        workspace = ProbeFreeWorkspace(
             Workspace(LocalWorkspaceBackend(tmp_path)),
             authority='operator',
             path_authority={str(tmp_path / 'vendor'): 'none'},
         )
-        await Agent(TestModel(call_tools=[]), capabilities=[Coder()]).run('go', workspace=workspace)
-        assert 'CLAUDE.md' not in looked_up
-        # Once for `RepoContext`'s autoload of the walk-up candidate, and once for `Coder`'s own lookup.
-        assert looked_up.count('AGENTS.md') == 2
+        guidance = next(item for item in Coder().capabilities if type(item).__name__ == '_CoderGuidance')
+        ctx = SimpleNamespace(workspace=workspace, model=TestModel())
+        run_guidance = await guidance.for_run(ctx)  # pyright: ignore[reportArgumentType]
+        assert calls == []
+        text = '\n'.join(str(part) for part in run_guidance.get_instructions() or [] if isinstance(part, str))
+        assert "if any, that it loads as instructions are already in your context; don't search for them." in text
+
+    async def test_a_workspace_without_a_path_authority_zone_below_operator_keeps_the_plain_sentence(
+        self, tmp_path: Path
+    ) -> None:
+        model = TestModel(call_tools=[])
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={str(tmp_path): 'operator'}
+        )
+        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+        assert (
+            "(AGENTS.md, CLAUDE.md) for the project, if any, are already in your context; don't search for them."
+            in text
+        )
+        assert 'that it loads as instructions' not in text
 
     async def test_instructions_name_the_configured_instruction_files(self, tmp_path: Path) -> None:
         model = TestModel(call_tools=[])

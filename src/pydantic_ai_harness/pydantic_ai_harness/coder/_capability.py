@@ -30,7 +30,6 @@ from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.repo_context import RepoContext
-from pydantic_ai_harness.repo_context._loader import dir_context_file_path
 from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
 from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
 from pydantic_ai_harness.sub_agents._tasks import ASK_PARENT_TOOL_NAME
@@ -170,11 +169,9 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
     withheld_guidance: tuple[str, str] | None = None
     """The same two texts with the instruction-file sentence naming only the files loaded as instructions.
 
-    For an `'operator'` run where per-path authority withholds one of the configured files, or sends it as data. `None`
+    For an `'operator'` run whose workspace sets a `path_authority` zone below `'operator'`, which may withhold a configured file or send it as data. `None`
     when the texts carry no such sentence.
     """
-    filenames: tuple[str, ...] = ()
-    """The instruction file names whose authority decides whether `withheld_guidance` applies."""
     delegate: bool = False
     lowered: bool = False
     withheld: bool = False
@@ -197,20 +194,24 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
             # Python's default warning filter shows this once per process: it's raised from one line.
             warnings.warn(_FALLBACK_MODEL_WARNING, UserWarning, stacklevel=1)
         lowered = self.bare_guidance is not None and ctx.workspace.authority != 'operator'
-        withheld = not lowered and self.withheld_guidance is not None and await self._withholds(ctx.workspace)
+        withheld = not lowered and self.withheld_guidance is not None and self._withholds(ctx.workspace)
         delegate = delegation_depth() > 1
         if not lowered and not withheld and not delegate:
             return self
         return replace(self, delegate=delegate, lowered=lowered, withheld=withheld)
 
-    async def _withholds(self, workspace: Workspace) -> bool:
-        """Whether per-path authority puts a configured instruction file in the working directory below `'operator'`."""
-        # Without any `path_authority` there is nothing to look up, so a plain run asks the workspace nothing.
-        if not any(path_authority for _, path_authority in workspace._authority_layers()):  # pyright: ignore[reportPrivateUsage]
-            return False
-        # `RepoContext` loads only the first of the files that exists, so that is the only one to look up.
-        loaded = await dir_context_file_path(workspace, Path(await workspace.working_dir()), self.filenames)
-        return loaded is not None and await workspace.authority_of(str(loaded)) != 'operator'
+    def _withholds(self, workspace: Workspace) -> bool:
+        """Whether the workspace is configured with a `path_authority` zone below `'operator'`.
+
+        Decided from configuration alone: no file is looked up and no workspace method is called, since `for_run`
+        runs before the run is authorized and a call could provision a sandbox. Such a zone may or may not cover an
+        instruction file, so the sentence names only the files loaded as instructions, which is true either way.
+        """
+        return any(
+            level != 'operator'
+            for _, path_authority in workspace._authority_layers()  # pyright: ignore[reportPrivateUsage]
+            for level in path_authority.values()
+        )
 
 
 _FALLBACK_MODEL_WARNING = (
@@ -420,7 +421,6 @@ class Coder(CombinedCapability[AgentDepsT]):
                     )
                 ),
                 withheld_guidance=withheld_guidance,
-                filenames=tuple(bundled_repo_context.filenames) if bundled_repo_context is not None else (),
             ),
             _file_system(unrestricted=unrestricted_filesystem, max_image_side=max_image_side),
             Shell[AgentDepsT](
