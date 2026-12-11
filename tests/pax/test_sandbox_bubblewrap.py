@@ -16,7 +16,13 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, LocalWorkspace
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CombinedCapability,
+    DynamicCapability,
+    LocalWorkspace,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
@@ -656,6 +662,14 @@ def test_a_conversation_workspace_wraps_nothing_by_default(folder: Path) -> None
     assert runs_unwrapped([plain], [], folder=None, attaches=True)
     assert shell_line_workspace([plain], []) is None
     assert wrapped_shell_line_workspace([plain], folder, folder) is None
+
+
+def test_a_capability_function_first_runs_unwrapped_only_beside_a_bare_workspace(folder: Path) -> None:
+    """What a capability function supplies is known only once the run starts, so a bare workspace beside it counts."""
+    dynamic = DynamicCapability[None](lambda ctx: LocalWorkspace[None](folder))
+    own = LocalWorkspace[None](folder)
+    assert runs_unwrapped([dynamic, own], [], folder=folder, attaches=True)
+    assert not runs_unwrapped([dynamic, BubblewrappedWorkspace[None](own)], [], folder=folder, attaches=True)
 
 
 def test_a_wrapper_that_does_not_wrap_shell_lines_refuses_them(folder: Path) -> None:
