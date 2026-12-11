@@ -33,6 +33,7 @@ from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ImageUrl, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Toolset, durable_operation
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
 from pydantic_ai.mcp import MCPToolset
@@ -1514,3 +1515,118 @@ IN_FLIGHT_REFUSALS = {
     'sequential': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
     'parallel_ordered_events': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
 }
+
+
+@dataclass
+class _AsksReplayPatch(AbstractCapability[None]):
+    """Asks whether the run takes a patched path as it starts, as code that adds steps behind a patch would.
+
+    `asks=False` stands in for the code before the patch, which never asked.
+    """
+
+    asks: bool = True
+    answers: list[bool] | None = None
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        if self.asks:
+            assert self.answers is not None
+            self.answers.append(await replay_patched(ctx, 'tests:replay_patch'))
+
+
+def _replay_patch_agent(capability: _AsksReplayPatch) -> Agent[None, str]:
+    return Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='fn'),
+        name='patched',
+        deps_type=type(None),
+        capabilities=[capability, AbsurdDurability()],
+    )
+
+
+@pytest.mark.parametrize(
+    'started_with_patch', [True, False], ids=['started with the patch', 'recorded before the patch']
+)
+async def test_replay_patch_answers_from_a_recorded_marker(absurd: AsyncAbsurd, started_with_patch: bool) -> None:
+    """A task recorded before the patch replays with `False`; one started with it records `True` and replays it.
+
+    The task recorded before the patch has its model request checkpointed ahead of where the replay asks, so the
+    replay keeps the old path. Either answer is recorded under the patch's own step name, which shifts no other step.
+    """
+    answers: list[bool] = []
+    capability = _AsksReplayPatch(asks=started_with_patch, answers=answers)
+    agent = _replay_patch_agent(capability)
+
+    async with running_task_context(absurd, 'patched', max_attempts=3) as ctx:
+        assert (await agent.run('go')).output == 'done'
+    assert answers == ([True] if started_with_patch else [])
+
+    capability.asks = True
+    answers.clear()
+    async with reenter_running_task(absurd, ctx.task_id):
+        assert (await agent.run('go')).output == 'done'
+    async with reenter_running_task(absurd, ctx.task_id):
+        assert (await agent.run('go')).output == 'done'
+    assert answers == [started_with_patch, started_with_patch]
+
+    stored = await checkpoints(absurd, ctx.task_id)
+    assert stored['pydantic_ai:patch:tests:replay_patch'] is started_with_patch
+    assert 'pydantic_ai:patch:tests:replay_patch#2' not in stored
+
+
+async def test_replay_patch_answer_is_shared_by_the_runs_in_an_attempt(absurd: AsyncAbsurd) -> None:
+    """The first run to ask records the answer; later runs in the same attempt get it without another step."""
+    answers: list[bool] = []
+    agent = _replay_patch_agent(_AsksReplayPatch(answers=answers))
+
+    async with running_task_context(absurd, 'patched') as ctx:
+        assert (await agent.run('go')).output == 'done'
+        assert (await agent.run('go')).output == 'done'
+
+    assert answers == [True, True]
+    assert [name for name in await checkpoints(absurd, ctx.task_id) if name.startswith('pydantic_ai:patch:')] == [
+        'pydantic_ai:patch:tests:replay_patch'
+    ]
+
+
+async def test_replay_patch_is_applied_outside_a_task() -> None:
+    """Outside a task nothing replays the run, so the patch applies without a marker."""
+    answers: list[bool] = []
+    assert (await _replay_patch_agent(_AsksReplayPatch(answers=answers)).run('go')).output == 'done'
+    assert answers == [True]
+
+
+async def test_replay_patch_reads_the_sdk_attributes_it_relies_on(absurd: AsyncAbsurd) -> None:
+    """`AbsurdDurability._patched` reads two private attributes of `absurd_sdk.AsyncTaskContext`.
+
+    If an `absurd_sdk` release renames them, this fails before a task in flight across an upgrade replays wrong.
+    """
+    async with running_task_context(absurd) as ctx:
+        await ctx.step('first', _answer_one)
+        cache: dict[str, JsonValue] = ctx._checkpoint_cache  # pyright: ignore[reportPrivateUsage]
+        counter: dict[str, int] = ctx._step_name_counter  # pyright: ignore[reportPrivateUsage]
+        assert (cache, counter) == ({'first': 1}, {'first': 1})
+
+
+async def _answer_one() -> JsonValue:
+    return 1
+
+
+async def test_replay_patch_applies_after_steps_the_attempt_reached(absurd: AsyncAbsurd) -> None:
+    """Checkpoints this attempt already reached, numbered ones included, aren't ahead of it, so the patch applies."""
+    quiet = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='fn'),
+        name='quiet',
+        capabilities=[AbsurdDurability()],
+    )
+    answers: list[bool] = []
+
+    async with running_task_context(absurd, 'patched') as ctx:
+        await quiet.run('go')
+        await quiet.run('go')
+        assert (await _replay_patch_agent(_AsksReplayPatch(answers=answers)).run('go')).output == 'done'
+
+    assert answers == [True]
+    assert list(await checkpoints(absurd, ctx.task_id))[:3] == [
+        'quiet__model.request',
+        'quiet__model.request#2',
+        'pydantic_ai:patch:tests:replay_patch',
+    ]

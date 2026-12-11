@@ -43,6 +43,25 @@ excluded because it emits tool events in completion order, which can differ on r
 _default_run_counts: WeakKeyDictionary[AsyncTaskContext, Counter[str]] = WeakKeyDictionary()
 """Agent runs that drew a default `run_id`, per agent name, in each attempt of a task."""
 
+_patch_answers: WeakKeyDictionary[AsyncTaskContext, dict[str, bool]] = WeakKeyDictionary()
+"""Each replay patch's recorded answer, per patch ID, in each attempt of a task, shared by the agent runs in it."""
+
+
+def _has_unreached_checkpoints(task: AsyncTaskContext) -> bool:
+    """Whether the task recorded a checkpoint that this attempt hasn't reached yet.
+
+    Absurd loads every checkpoint the task recorded when an attempt starts, and names the `n`th step of a name
+    `name#n` (the first just `name`), counting the steps this attempt has started per name.
+    """
+    reached = task._step_name_counter  # pyright: ignore[reportPrivateUsage]
+    for checkpoint_name in task._checkpoint_cache:  # pyright: ignore[reportPrivateUsage]
+        name, separator, occurrence = checkpoint_name.rpartition('#')
+        if not separator or not occurrence.isdigit():
+            name, occurrence = checkpoint_name, '1'
+        if int(occurrence) > reached.get(name, 0):
+            return True
+    return False
+
 
 @dataclass(init=False)
 class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
@@ -135,6 +154,25 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         index = counts[self.name]
         counts[self.name] += 1
         return f'{task.task_id}:{self.name}:{index}'
+
+    async def _patched(self, patch_id: str) -> bool:
+        task = current_async_task_context()
+        # Only asked in the durable context, which guarantees a task.
+        assert task is not None
+        answers = _patch_answers.setdefault(task, {})
+        if (answer := answers.get(patch_id)) is not None:
+            return answer
+
+        # Steps are found by name and occurrence, so a step the patch adds can take a recorded step's place. A task
+        # recorded past this point without the patch has checkpoints ahead of this attempt, and keeps its old path; a
+        # task with none ahead takes the new one. The answer is recorded under a name only this patch uses, which
+        # shifts no other step, so later attempts get it back.
+        async def decide() -> bool:
+            return not _has_unreached_checkpoints(task)
+
+        answer = await task.step(f'pydantic_ai:patch:{patch_id}', decide)
+        answers[patch_id] = answer
+        return answer
 
     def get_default_conversation_id(self, run_id: str) -> str | None:
         return conversation_id_from_run_id(run_id) if self.in_durable_context else None
