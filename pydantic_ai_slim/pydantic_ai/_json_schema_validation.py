@@ -280,7 +280,7 @@ def _unique_key(value: Any) -> Hashable:
     As in `jsonschema`, `1` and `1.0` are equal, `true` and `1` are not, and object key order doesn't matter.
     Numbers are keyed by their bytes, whose hash is randomized, because Python hashes integers deterministically and
     chosen distinct integers would all collide. A number is keyed as a float when a float equals it, so `1` and `1.0`
-    match, and as an integer otherwise.
+    match, and as an integer otherwise: the two are tagged apart so their bytes can't coincide.
     """
     if isinstance(value, bool):
         return ('boolean', value)
@@ -289,7 +289,7 @@ def _unique_key(value: Any) -> Hashable:
     if isinstance(value, float):
         return ('number', struct.pack('<d', value + 0.0))  # `+ 0.0` turns `-0.0` into `0.0`, which it equals.
     if isinstance(value, int):
-        return ('number', value.to_bytes(value.bit_length() // 8 + 1, 'little', signed=True))
+        return ('integer', value.to_bytes(value.bit_length() // 8 + 1, 'little', signed=True))
     if isinstance(value, dict):
         return ('object', frozenset((key, _unique_key(item)) for key, item in cast(dict[Any, Any], value).items()))
     if isinstance(value, list):

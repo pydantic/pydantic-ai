@@ -4141,6 +4141,7 @@ def test_output_type_structured_dict_refuses_numbers_too_large_to_check():
         pytest.param([0.5, 0.5], False, id='duplicate-fractions'),
         pytest.param([2**53, float(2**53)], False, id='large-int-and-equal-float'),
         pytest.param([2**53 + 1, float(2**53)], True, id='large-int-and-nearest-float'),
+        pytest.param([2**60 + 1, 1.288229753919427e-231], True, id='int-and-float-with-the-same-bytes'),
         pytest.param([10**400, 10**400], False, id='duplicate-ints-beyond-float-range'),
         pytest.param([0, 2**61 - 1, 2 * (2**61 - 1)], True, id='ints-with-equal-python-hashes'),
         pytest.param('not an array', True, id='not-an-array'),
