@@ -87,10 +87,10 @@ class HandlerProgressEvent(CapabilityEvent, namespace='test_external_events'):
 
 
 def _recorded_tool_return() -> dict[str, JsonValue]:
-    """A tool return as its public dump writes it, with the file record the dump adds for its file."""
+    """A tool return as its public dump writes it, with its file stored apart under `files`."""
     file = DocumentUrl('http://10.0.0.5/admin', media_type='text/plain', force_download='allow-local')
     dumped: dict[str, JsonValue] = TypeAdapter(ToolReturn).dump_python(ToolReturn([file]), mode='json')
-    assert dumped['content_file_digests']
+    assert dumped['files']
     return dumped
 
 

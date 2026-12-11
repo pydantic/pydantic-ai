@@ -19,6 +19,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai_harness.media import MediaContext, SqliteMediaStore
+from tests.conftest import inline_stored_files
 
 
 class CountingMediaStore(SqliteMediaStore):
@@ -80,7 +81,7 @@ def record_less_json(messages: list[ModelMessage]) -> str:
     stored = json.loads(ModelMessagesTypeAdapter.dump_json(messages))
     for message in stored:
         for part in message['parts']:
-            part.pop('content_file_digests', None)
+            inline_stored_files(part)
     return json.dumps(stored)
 
 
@@ -91,7 +92,7 @@ def assert_record_less_tool_files_loaded(messages: list[ModelMessage]) -> None:
     uploaded file come back as the mappings they were saved as. A file item never equals a dict, so comparing
     whole values also checks that those stayed dicts.
     """
-    saved_others = json.loads(ModelMessagesTypeAdapter.dump_json(tool_files_history()))[-1]['parts'][1]['content'][1:]
+    saved_others = json.loads(record_less_json(tool_files_history()))[-1]['parts'][1]['content'][1:]
     rebuilt = ImageUrl('https://example.com/chart.png', media_type='image/png', identifier=_LOCAL_IMAGE.identifier)
     request = messages[-1]
     assert isinstance(request, ModelRequest)
