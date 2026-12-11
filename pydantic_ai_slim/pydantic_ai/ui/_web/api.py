@@ -18,6 +18,7 @@ from pydantic_ai.native_tools import SUPPORTED_NATIVE_TOOLS, AbstractNativeTool
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.ui._adapter import validation_error_response
 from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+from pydantic_ai.usage import UsageLimits
 
 AgentDepsT = TypeVar('AgentDepsT')
 OutputDataT = TypeVar('OutputDataT')
@@ -109,6 +110,8 @@ def create_api_app(
     model_settings: ModelSettings | None = None,
     instructions: str | None = None,
     sdk_version: Literal[5, 6, 7] = BUNDLED_UI_SDK_VERSION,
+    *,
+    usage_limits: UsageLimits | None = None,
 ) -> Starlette:
     """Create API app for the web chat UI.
 
@@ -131,6 +134,8 @@ def create_api_app(
         sdk_version: Vercel AI SDK version to target on the chat endpoint: 5, 6, or 7. Defaults to
             `7` to match the bundled v7 UI, which enables tool-approval streaming (7 emits the same
             wire as 6, since v7's data-stream protocol equals v6's).
+        usage_limits: Optional limits on model request count or token usage, applied to each agent run.
+            Defaults to `UsageLimits()`, which allows 50 model requests per run.
 
     Returns:
         A Starlette application with the API endpoints.
@@ -199,6 +204,7 @@ def create_api_app(
             capabilities=request_capabilities,
             deps=deps,
             model_settings=model_settings,
+            usage_limits=usage_limits,
             instructions=instructions,
         )
         return streaming_response

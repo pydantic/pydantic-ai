@@ -5327,6 +5327,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         models: ModelsParam = None,
         deps: AgentDepsT = None,
         model_settings: ModelSettings | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
         instructions: str | None = None,
         html_source: str | Path | None = None,
         allowed_hosts: Sequence[str] | None = None,
@@ -5340,7 +5341,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         The returned Starlette application can be mounted into a FastAPI app or run directly
         with any ASGI server (uvicorn, hypercorn, etc.).
 
-        Note that the `deps` and `model_settings` will be the same for each request.
+        Note that the `deps`, `model_settings` and `usage_limits` will be the same for each request.
         To provide different `deps` for each request use the lower-level adapters directly.
 
         The agent's configured native tools (registered via `capabilities=[NativeTool(...)]`
@@ -5356,6 +5357,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 determined from each model's profile.
             deps: Optional dependencies to use for all requests.
             model_settings: Optional settings to use for all model requests.
+            usage_limits: Optional limits on model request count or token usage, applied to each agent run.
+                Defaults to [`UsageLimits()`][pydantic_ai.usage.UsageLimits], which allows 50 model requests per run.
             instructions: Optional extra instructions to pass to each agent run.
             html_source: Path or URL for the chat UI HTML. Can be:
                 - None (default): Fetches from CDN and caches locally
@@ -5399,6 +5402,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             instructions=instructions,
             html_source=html_source,
             allowed_hosts=allowed_hosts,
+            usage_limits=usage_limits,
         )
 
 

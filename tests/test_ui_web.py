@@ -28,10 +28,11 @@ from pydantic_ai.profiles.google import GoogleModelProfile
 from pydantic_ai.profiles.groq import GroqModelProfile
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.tools import DeferredToolRequests
+from pydantic_ai.usage import UsageLimits
 
 from ._inline_snapshot import snapshot
 from ._timeouts import READINESS_WAIT_TIMEOUT
-from .conftest import try_import
+from .conftest import IsStr, try_import
 
 with try_import() as starlette_import_successful:
     import httpx2
@@ -544,13 +545,18 @@ async def test_post_chat_endpoint():
         assert response.status_code == 200
 
 
-def _parse_sse_chunk_types(body: str) -> list[str]:
-    """Extract the ordered `type` of each `data:` chunk from a Vercel AI SSE stream body."""
-    types: list[str] = []
+def _parse_sse_chunks(body: str) -> list[dict[str, Any]]:
+    """Extract the ordered `data:` chunks from a Vercel AI SSE stream body."""
+    chunks: list[dict[str, Any]] = []
     for line in body.splitlines():
         if line.startswith('data: ') and (payload := line.removeprefix('data: ')) != '[DONE]':
-            types.append(json.loads(payload)['type'])
-    return types
+            chunks.append(json.loads(payload))
+    return chunks
+
+
+def _parse_sse_chunk_types(body: str) -> list[str]:
+    """Extract the ordered `type` of each `data:` chunk from a Vercel AI SSE stream body."""
+    return [chunk['type'] for chunk in _parse_sse_chunks(body)]
 
 
 @pytest.mark.parametrize('sdk_version', [None, 5, 6, 7])
@@ -602,6 +608,61 @@ async def test_post_chat_streams_tool_approval(allow_model_requests: None, sdk_v
         assert 'tool-input-available' in chunk_types
         assert 'tool-approval-request' in chunk_types
         assert chunk_types.index('tool-input-available') < chunk_types.index('tool-approval-request')
+
+
+@pytest.mark.parametrize(
+    ('usage_limits', 'exceeded'),
+    [
+        pytest.param(None, False, id='default'),
+        pytest.param(UsageLimits(request_limit=2), True, id='request_limit_2'),
+    ],
+)
+def test_agent_to_web_usage_limits(usage_limits: UsageLimits | None, exceeded: bool):
+    """`to_web(usage_limits=...)` applies to each chat run, and leaving it out keeps the default limits.
+
+    The model calls a tool twice before answering, so a run makes three model requests: within the
+    default `request_limit` of 50, but over a `request_limit` of 2.
+    """
+
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[DeltaToolCalls | str]:
+        if len(messages) < 5:
+            yield {0: DeltaToolCall(name='get_number', json_args='{}')}
+        else:
+            yield 'Done'
+
+    agent = Agent(FunctionModel(stream_function=stream_function))
+
+    @agent.tool_plain
+    def get_number() -> int:
+        return 42
+
+    app = agent.to_web() if usage_limits is None else agent.to_web(usage_limits=usage_limits)
+
+    with TestClient(app, base_url=LOCAL_BASE_URL) as client:
+        response = client.post(
+            '/api/chat',
+            json={
+                'trigger': 'submit-message',
+                'id': 'test-id',
+                'messages': [{'id': 'msg-1', 'role': 'user', 'parts': [{'type': 'text', 'text': 'Hello'}]}],
+                'builtinTools': [],
+            },
+        )
+        assert response.status_code == 200
+
+    chunks = _parse_sse_chunks(response.text)
+    errors = [chunk['errorText'] for chunk in chunks if chunk['type'] == 'error']
+    if exceeded:
+        assert errors == snapshot(
+            [
+                'The next request would exceed the request_limit of 2. Consider raising the limit, or see the docs on usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits'
+            ]
+        )
+    else:
+        assert errors == []
+        assert {'type': 'text-delta', 'delta': 'Done', 'id': IsStr()} in chunks
 
 
 def test_chat_app_options_endpoint():
