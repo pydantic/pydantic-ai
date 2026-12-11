@@ -98,7 +98,7 @@ separately.
   discovery, dynamic client registration, PKCE, and a browser sign-in through a
   loopback callback, behind a waiting screen that Esc cancels. On Windows, the
   sign-in stops when any browser Python's `webbrowser` could try is a program
-  named without a folder, as `BROWSER` can name one, and its file is in the
+  named without a drive or folder, as `BROWSER` can name one, and its file is in the
   folder Pax runs in: move it out, or start Pax from another folder. Connecting
   never opens the browser. A server that is not signed in shows as `error` with
   `Not signed in to NAME. Run /mcp auth NAME to sign in.`, and the prompt goes on

@@ -320,6 +320,8 @@ def use_browsers(monkeypatch: pytest.MonkeyPatch, *controllers: webbrowser.BaseB
         ('win32', [webbrowser.Chrome('MicrosoftEdge.exe')], 'MicrosoftEdge.exe', 'MicrosoftEdge.exe'),
         ('win32', [webbrowser.GenericBrowser(['opener.cmd', '%s'])], 'opener.cmd', 'opener.cmd'),
         ('win32', [webbrowser.BackgroundBrowser('firefox')], 'firefox', None),
+        # A drive alone is no folder: Windows reads `C:firefox` from that drive's working directory.
+        ('win32', [webbrowser.BackgroundBrowser('C:firefox')], 'firefox.exe', 'firefox.exe'),
         # A program given with its folder is not looked up.
         ('win32', [webbrowser.BackgroundBrowser('./firefox')], 'firefox.exe', None),
         # Windows' default browser has no program name.

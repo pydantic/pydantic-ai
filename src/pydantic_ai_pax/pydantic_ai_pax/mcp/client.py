@@ -105,7 +105,8 @@ class Shown(SignIn):
             await to_thread.run_sync(webbrowser.get)
             # FastMCP opens the browser itself and has no opener hook, so the whole try order is checked here.
             for registered in webbrowser._tryorder:  # pyright: ignore[reportPrivateUsage]
-                program = webbrowser.get(registered).name
+                # A drive alone, as in `C:firefox`, names no folder: Windows reads it from that drive's working directory.
+                program = ntpath.splitdrive(webbrowser.get(registered).name)[1]
                 if program and not ntpath.dirname(program):
                     if (file := await to_thread.run_sync(working_directory_program, program)) is not None:
                         raise RuntimeError(
