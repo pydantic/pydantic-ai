@@ -1974,6 +1974,28 @@ async def test_a_wrapped_capabilitys_durable_hook_dispatches(
     assert _capability_units(agent) == snapshot(['wrapped__capability__reminder.before_model_request'])
 
 
+async def test_an_explicitly_renamed_wrappers_wrapped_durable_hook_runs_inline() -> None:
+    """A wrapper given an `id` of its own doesn't stand in for the wrapped capability, so its hook stays inline.
+
+    Nothing binds under the wrapper's `id` either: binding the wrapped capability's operations there would dispatch
+    them under an identity that isn't theirs.
+
+    Not a VCR test: the dispatch decision is made against the run's dispatcher table, which only the
+    in-process `RecordingDurability` exposes, and no model API is involved.
+    """
+    reminder = Reminder()
+    wrapper = WrapperCapability[Any](reminder, id='renamed')
+    agent = Agent(TestModel(call_tools=[]), name='wrapped', capabilities=[wrapper, RecordingDurability()])
+
+    await agent.run('test')
+
+    assert reminder.ran_in_unit == [False]
+    assert _capability_units(agent) == snapshot([])
+    durability = RecordingDurability.from_agent(agent)
+    assert durability is not None
+    assert durability._bound_capability_operations == {}  # pyright: ignore[reportPrivateUsage]
+
+
 @dataclass
 class EchoWithSpare(Echo):
     """Holds a field-equal copy of itself that the run doesn't register, and calls the copy's operation from a hook."""
