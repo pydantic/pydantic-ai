@@ -20,6 +20,7 @@ from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenie
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, ValidatedToolArgs
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
+    DeferredToolResultsEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -1302,7 +1303,7 @@ async def test_partial_settle_deletes_checkpoint_before_approved_call_runs(tmp_p
         ran.append(command)
         if command == 'rm -rf first':
             executed.set()
-        await release.wait()
+            await release.wait()
         return f'ran {command}'
 
     tool = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
@@ -1335,9 +1336,9 @@ async def test_partial_settle_deletes_checkpoint_before_approved_call_runs(tmp_p
     async with anyio.create_task_group() as tg:
         tg.start_soon(shell.run)
         shell.send_input('clean up')
-        shell.send_input('/exit')
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await executed.wait()
+        shell.send_input('/exit')
         # The approved call is executing now; the strict delete must already have removed the row
         # the run saved when both calls were held.
         assert await store.get(conversation_id) is None
@@ -1348,6 +1349,24 @@ async def test_partial_settle_deletes_checkpoint_before_approved_call_runs(tmp_p
     assert len(seen) == 1 and len(seen[0]) == 2
     assert [req.subject for req in asked] == ['rm -rf second']
     assert ran == ['rm -rf first']
+
+    # Drive one more command through the same tool body so its non-first branch runs:
+    # a fresh shell whose model emits a different command.
+    def respond_ls(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if returned:
+            return ModelResponse(parts=[TextPart(f'Tool said: {returned[0].content}')])
+        return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'ls docs'}, tool_call_id='cmd-3')])
+
+    ls_agent = Agent(
+        streamed(respond_ls),
+        deps_type=type(None),
+        tools=[tool],
+    )
+    shell_ls, _ = _shell(workspace, tmp_path / 'partial_after', ls_agent)
+    await shell_ls.session.prompt('list docs')
+    assert ran == ['rm -rf first', 'ls docs']
+    await shell_ls.close('exit')
 
 
 async def test_locked_pre_run_delete_blocks_restored_approved_call(
@@ -1528,6 +1547,10 @@ async def test_resumed_answer_crash_snapshot_has_no_row(tmp_path: Path, approved
         resumed.send_input('/exit')
     await resumed.close('exit')
     assert ran == ([COMMAND] if approved else [])
+    # Drive one more prompt through this agent so `respond` runs both of its branches
+    # (fresh call, then the return) on the resumed session.
+    await resumed.session.prompt('again')
+    assert answered.is_set()
     # The crash snapshot itself holds no checkpoint row, so resuming from it cannot re-ask the call.
     crashed, crash_output = _shell(workspace, crash_dir, _removing_agent(ran))
     crash_store = crashed.session.pending_deferred_store
@@ -1720,3 +1743,158 @@ async def test_resume_without_any_model_does_not_reask_pending(tmp_path: Path) -
     assert asked_after == []
     assert resumed.session.pending_deferred is not None
     assert 'Choose a model first' not in output.getvalue()
+
+
+async def test_pending_row_on_non_running_summary_is_not_restored_but_flags_clear(tmp_path: Path) -> None:
+    """A live pending row whose summary already settled to a non-`running` outcome is not restored.
+
+    The outcome guard in `_load_pending_deferred` falls back to interrupted history (never re-asks)
+    while still flagging the checkpoint, so the next turn-path clear deletes the row instead of
+    leaving it forever.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'outcome_before', tmp_path / 'outcome_after', _removing_agent(ran)
+    )
+    probe, _ = _shell(workspace, tmp_path / 'outcome_after', _removing_agent(ran))
+    store = probe.session.pending_deferred_store
+    assert store is not None
+    pending = await store.get(conversation_id)
+    assert pending is not None and not pending.cancelled
+    # The pause was checkpointed mid-run, but the saved summary already settled: only the outcome
+    # guard can keep this row from being restored as a re-askable pause.
+    with closing(sqlite3.connect(tmp_path / 'outcome_after' / 'sessions.db')) as conn:
+        row = conn.execute('SELECT metadata FROM conversations WHERE id = ?', (conversation_id,)).fetchone()
+        assert row is not None
+        meta = json.loads(row[0])
+        meta['outcome'] = 'completed'
+        conn.execute('UPDATE conversations SET metadata = ? WHERE id = ?', (json.dumps(meta), conversation_id))
+        conn.commit()
+    await probe.sessions.resume(conversation_id)
+    assert probe.session.pending_deferred is None
+    # The saved history is kept as-is (`completed` outcome): the pause is simply never re-asked.
+    assert probe.session.messages[-1].state == 'complete'
+    assert ran == []
+    # Flagged, not restored: the row survives until a turn-path clear deletes it.
+    assert await store.get(conversation_id) is not None
+    await probe.session.commit_messages([ModelRequest(parts=[UserPromptPart('continued')])])
+    assert await store.get(conversation_id) is None
+    await probe.close('exit')
+
+
+async def test_clear_retries_settle_on_still_pending_row_after_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A settle that lost to a lock is retried by the next clear once the row is still `pending`.
+
+    The cancel-time settle degrades on a lock (row stays `pending`, flag held); the next turn-path
+    clear must settle it and then delete the now-cancelled row, instead of leaving a re-askable pause.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'retry_before', tmp_path / 'retry_after', _removing_agent(ran)
+    )
+    probe, _ = _shell(workspace, tmp_path / 'retry_after', _removing_agent(ran))
+    store = probe.session.pending_deferred_store
+    assert store is not None
+    pending = await store.get(conversation_id)
+    assert pending is not None and not pending.cancelled
+    # Resume flags the live row for the next clear without restoring it as in-memory pending here:
+    # drive the flag through the public restore, then simulate the lost settle by leaving the row
+    # `pending` with the flag held (the state a locked cancel-settle leaves behind).
+    await probe.sessions.resume(conversation_id)
+    assert probe.session.pending_deferred is not None
+    probe.session._pending_deferred = None
+    settled: list[str] = []
+    real_settle = store.settle
+
+    async def recording_settle(target: str) -> bool:
+        settled.append(target)
+        return await real_settle(target)
+
+    monkeypatch.setattr(store, 'settle', recording_settle)
+    await probe.session._clear_pending_deferred()
+    assert settled == [conversation_id]
+    row = await store.get(conversation_id)
+    assert row is None
+    assert probe.session._pending_checkpoint is False
+    await probe.close('exit')
+
+
+async def test_inline_settle_without_saved_checkpoint_leaves_row_alone(tmp_path: Path) -> None:
+    """An inline results event with no saved checkpoint in this process leaves the row alone.
+
+    `_settle_saved_checkpoint` guards on `_pending_checkpoint`: a results event from a run whose
+    requests Pax never saved (no `DeferredToolRequestsEvent` preceded it in this process) must not
+    delete anything, so the owning run still settles its own row.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    shell, _ = _shell(workspace, tmp_path / 'guard_db', _removing_agent([]))
+    store = shell.session.pending_deferred_store
+    assert store is not None
+    conversation_id = shell.session.summary.id
+    # Simulate a checkpoint this process never saved: the guard must leave it (and the flag) alone
+    # when an inline results event arrives without `_pending_checkpoint` set.
+    await store.save(
+        conversation_id,
+        run_id='foreign-run',
+        requests=DeferredToolRequests(
+            approvals=[ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='foreign-1')]
+        ),
+        messages=[ModelRequest(parts=[UserPromptPart('held elsewhere')])],
+    )
+    assert shell.session._pending_checkpoint is False
+    await shell.session._settle_saved_checkpoint(
+        DeferredToolResultsEvent(results=DeferredToolResults(approvals={'foreign-1': ToolApproved()}))
+    )
+    row = await store.get(conversation_id)
+    assert row is not None and row.run_id == 'foreign-run'
+    assert shell.session._pending_checkpoint is False
+    await shell.close('exit')
+
+
+async def test_disjoint_inline_results_leave_checkpoint_alone(tmp_path: Path) -> None:
+    """An inline results event for other ids leaves a saved checkpoint for its own settle.
+
+    `_settle_saved_checkpoint` guards on `_pending_checkpoint` and on id overlap: a
+    `DeferredToolResultsEvent` whose settled ids are disjoint from `_checkpoint_ids` must not
+    delete a checkpoint saved for a different call (the still-pending call owns the row until
+    its own results arrive). This drives the disjoint branch directly, since a normal second
+    turn re-checkpoints before it settles and the overlap branch covers it.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    shell, _ = _shell(workspace, tmp_path / 'disjoint_db', _removing_agent([]))
+    store = shell.session.pending_deferred_store
+    assert store is not None
+    conversation_id = shell.session.summary.id
+    await store.save(
+        conversation_id,
+        run_id='saved-run',
+        requests=DeferredToolRequests(
+            approvals=[ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='saved-1')]
+        ),
+        messages=[ModelRequest(parts=[UserPromptPart('held elsewhere')])],
+    )
+    shell.session._pending_checkpoint = True
+    shell.session._checkpoint_ids = frozenset({'saved-1'})
+    # A results event for a different call must not delete the saved checkpoint.
+    await shell.session._settle_saved_checkpoint(
+        DeferredToolResultsEvent(results=DeferredToolResults(approvals={'other-1': ToolApproved()}))
+    )
+    row = await store.get(conversation_id)
+    assert row is not None and row.run_id == 'saved-run'
+    assert shell.session._pending_checkpoint is True
+    assert shell.session._checkpoint_ids == frozenset({'saved-1'})
+    # ...while a matching settle deletes it (the overlap branch the passing tests already cover).
+    await shell.session._settle_saved_checkpoint(
+        DeferredToolResultsEvent(results=DeferredToolResults(approvals={'saved-1': ToolApproved()}))
+    )
+    assert await store.get(conversation_id) is None
+    assert shell.session._pending_checkpoint is False
+    await shell.close('exit')

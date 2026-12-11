@@ -1761,6 +1761,9 @@ class Session(Generic[DepsT, OutputT]):
             self._pending_checkpoint = True
             return None
         if summary.outcome != 'running':
+            # Same cleanup flag as the cancelled branch: a live row on a settled summary is never
+            # re-asked, so the next clear deletes it instead of leaving it in the table forever.
+            self._pending_checkpoint = True
             return None
         self._pending_checkpoint = True
         return pending
