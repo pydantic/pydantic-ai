@@ -361,6 +361,7 @@ include = [
     "scripts/check_test_waits.py",
     "scripts/test_check_test_waits.py",
     "scripts/durable_exec_contract.py",
+    "scripts/durable_exec_support.py",
     "scripts/update_openrouter_input_modalities.py",
     "scripts/generate_spec_providers.py",
     ".github/scripts/ci_duration.py",
