@@ -185,7 +185,17 @@ def _agents_left_unrun(source: str, run_agent: str) -> list[str]:
     """
     if run_agent.startswith('skip - ') and run_agent.removeprefix('skip - ').strip():
         return []
-    return [name for name in _agents_built_but_not_run(source) if name != run_agent]
+    # The example runner skips any setting that starts with `skip`, so such a setting never runs a same-named agent.
+    ran = '' if run_agent.startswith('skip') else run_agent
+    return [name for name in _agents_built_but_not_run(source) if name != ran]
+
+
+def _allowlist_violations(found: list[tuple[str, int, str]], allowlist: dict[str, int]) -> tuple[list[str], list[str]]:
+    """The unrun agents on pages over their allowed count, and the pages now under it, as the fixes to make."""
+    counts = Counter(page for page, _, _ in found)
+    offenders = [f'{page}:{line} ({name})' for page, line, name in found if counts[page] > allowlist.get(page, 0)]
+    stale = [f"'{page}': {counts[page]}," for page, allowed in sorted(allowlist.items()) if counts[page] < allowed]
+    return offenders, stale
 
 
 def test_agents_left_unrun():
@@ -199,6 +209,25 @@ def test_agents_left_unrun():
     # The example runner skips any value starting with `skip`, so only the documented form may opt out here.
     assert _agents_left_unrun(two, 'skip_agent') == ['router', 'delegate']
     assert _agents_left_unrun(two, 'skip: needs a real sandbox') == ['router', 'delegate']
+    # A malformed skip names no agent to run, even one with the same name.
+    assert _agents_left_unrun('skip_agent = Agent("test")', 'skip_agent') == ['skip_agent']
+
+
+def test_allowlist_violations():
+    """No cassette is needed: this only compares counts, and no provider request can reach it."""
+    found = [('docs/a.md', 3, 'agent'), ('docs/a.md', 9, 'other'), ('docs/b.md', 5, 'agent')]
+    assert _allowlist_violations(found, {'docs/a.md': 2, 'docs/b.md': 1}) == ([], [])
+    # A new page, or a listed page over its count, names every unrun agent on it.
+    assert _allowlist_violations(found, {'docs/a.md': 2}) == (['docs/b.md:5 (agent)'], [])
+    assert _allowlist_violations(found, {'docs/a.md': 1, 'docs/b.md': 1}) == (
+        ['docs/a.md:3 (agent)', 'docs/a.md:9 (other)'],
+        [],
+    )
+    # A page under its count asks for the lower count, and one with none left for its removal.
+    assert _allowlist_violations(found, {'docs/a.md': 3, 'docs/b.md': 1, 'docs/c.md': 1}) == (
+        [],
+        ["'docs/a.md': 2,", "'docs/c.md': 0,"],
+    )
 
 
 def test_agents_built_but_not_run():
@@ -249,19 +278,11 @@ def test_examples_that_build_an_agent_run_it():
         page = ex.path.absolute().relative_to(Path(__file__).parent.parent.absolute()).as_posix()
         found.extend((page, ex.start_line, name) for name in names)
 
-    counts = Counter(page for page, _, _ in found)
-    offenders = [
-        f'{page}:{line} ({name})' for page, line, name in found if counts[page] > AGENTS_NOT_RUN_ALLOWLIST.get(page, 0)
-    ]
+    offenders, stale = _allowlist_violations(found, AGENTS_NOT_RUN_ALLOWLIST)
     assert not offenders, (
         'These examples build an `Agent` without running it. Add `run_agent="<variable>"` to the fence, or '
         '`run_agent="skip - <reason>"` with a reason:\n' + '\n'.join(offenders)
     )
-    stale = [
-        f"'{page}': {counts[page]},"
-        for page, allowed in sorted(AGENTS_NOT_RUN_ALLOWLIST.items())
-        if counts[page] < allowed
-    ]
     assert not stale, (
         'These pages have fewer unrun agents than `AGENTS_NOT_RUN_ALLOWLIST` allows, so lower their counts '
         '(and remove a page at 0):\n' + '\n'.join(stale)
