@@ -1265,6 +1265,40 @@ def test_codex_compaction_kept_message_splits_typed_text_from_context(tmp_path: 
     ]
 
 
+def test_codex_compaction_kept_message_keeps_every_typed_block_as_the_users(tmp_path: Path) -> None:
+    """A kept message's later typed blocks stay the user's own words, around Codex's context."""
+
+    def item(payload: dict[str, object]) -> dict[str, object]:
+        return {'type': 'response_item', 'payload': payload}
+
+    def block(text: str) -> dict[str, object]:
+        return {'type': 'input_text', 'text': text}
+
+    mixed = {
+        'type': 'message',
+        'role': 'user',
+        'content': [
+            block('first half'),
+            block('<environment_context>cwd</environment_context>'),
+            block('second half'),
+        ],
+    }
+    summary = 'Another language model started to solve this problem. Summary'
+    lines = [
+        item({'type': 'message', 'role': 'user', 'content': [block('fix the parser')]}),
+        item({'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'on it'}]}),
+        {'type': 'compacted', 'payload': {'replacement_history': [mixed, {**mixed, 'content': [block(summary)]}]}},
+    ]
+    path = write_jsonl(tmp_path / 'mixed_three.jsonl', lines)
+    requests = [part for m in codex_sessions.messages(path) if isinstance(m, ModelRequest) for part in m.parts]
+    kept = [p for p in requests if (imported_kind(p) or '').startswith('compaction_retained')]
+    assert [(type(p).__name__, context(p)[1]) for p in kept] == [
+        ('UserPromptPart', 'first half'),
+        ('CodexContextPart', '<environment_context>cwd</environment_context>'),
+        ('UserPromptPart', 'second half'),
+    ]
+
+
 def test_codex_compaction_kept_message_skips_a_block_with_no_text(tmp_path: Path) -> None:
     """A kept block that is neither an image with a URL nor text adds nothing to the history."""
 
