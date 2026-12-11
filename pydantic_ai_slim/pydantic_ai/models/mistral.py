@@ -894,7 +894,9 @@ class MistralModel(Model[Mistral]):
                         )
                     case UploadedFile():
                         raise _FeatureUnsupportedNotImplementedError(
-                            self.model_name, 'file_url_input', 'UploadedFile is not supported in Mistral user prompts'
+                            self.model_name,
+                            'uploaded_file_input',
+                            'UploadedFile is not supported in Mistral user prompts',
                         )
                     case CachePoint():
                         pass

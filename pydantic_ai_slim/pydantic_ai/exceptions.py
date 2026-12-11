@@ -969,7 +969,7 @@ ModelFeature: TypeAlias = Literal[
     'audio_input',
     'video_input',
     'document_input',
-    'file_url_input',
+    'uploaded_file_input',
 ]
 """A feature a request can ask of a model, which the model may not support; see
 [`ModelFeatureUnsupportedError.feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature].
@@ -984,7 +984,7 @@ ModelFeature: TypeAlias = Literal[
 - `'audio_input'`: [`AudioUrl`][pydantic_ai.messages.AudioUrl] or audio [`BinaryContent`][pydantic_ai.messages.BinaryContent] in a user prompt or tool return.
 - `'video_input'`: [`VideoUrl`][pydantic_ai.messages.VideoUrl] or video [`BinaryContent`][pydantic_ai.messages.BinaryContent] in a user prompt or tool return.
 - `'document_input'`: [`DocumentUrl`][pydantic_ai.messages.DocumentUrl] or document [`BinaryContent`][pydantic_ai.messages.BinaryContent] in a user prompt or tool return.
-- `'file_url_input'`: a reference to a file the API can't take, like an [`UploadedFile`][pydantic_ai.messages.UploadedFile], or a file URL it can't fetch.
+- `'uploaded_file_input'`: an [`UploadedFile`][pydantic_ai.messages.UploadedFile], a file the provider holds by ID, that the API can't take.
 """
 
 

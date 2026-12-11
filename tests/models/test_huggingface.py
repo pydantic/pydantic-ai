@@ -1148,7 +1148,7 @@ text 2\
         (
             UploadedFile(file_id='file-123', provider_name='anthropic'),
             'UploadedFile is not supported for Hugging Face',
-            'file_url_input',
+            'uploaded_file_input',
         ),
     ],
 )

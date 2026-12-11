@@ -607,7 +607,7 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
                         )
                     case UploadedFile():
                         raise _FeatureUnsupportedNotImplementedError(
-                            model_name, 'file_url_input', 'UploadedFile is not supported for Hugging Face'
+                            model_name, 'uploaded_file_input', 'UploadedFile is not supported for Hugging Face'
                         )
                     case CachePoint():
                         # Hugging Face doesn't support prompt caching via CachePoint

@@ -696,7 +696,7 @@ async def test_multimodal(allow_model_requests: None):
     [
         (ImageUrl(url='https://example.com/image.png'), 'image_input'),
         (DocumentUrl(url='https://example.com/document.pdf'), 'document_input'),
-        (UploadedFile(file_id='file-abc', provider_name='openai'), 'file_url_input'),
+        (UploadedFile(file_id='file-abc', provider_name='openai'), 'uploaded_file_input'),
     ],
 )
 def test_multimodal_tool_return(file: MultiModalContent, feature: str):

@@ -863,7 +863,7 @@ class GroqModel(Model[AsyncGroq]):
                         )
                     case UploadedFile():
                         raise _FeatureUnsupportedNotImplementedError(
-                            self.model_name, 'file_url_input', 'UploadedFile is not supported in Groq user prompts'
+                            self.model_name, 'uploaded_file_input', 'UploadedFile is not supported in Groq user prompts'
                         )
                     case CachePoint():
                         pass

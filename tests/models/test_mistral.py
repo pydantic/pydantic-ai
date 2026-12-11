@@ -3185,7 +3185,7 @@ async def test_uploaded_file_input(allow_model_requests: None):
     with pytest.raises(NotImplementedError, match='UploadedFile is not supported in Mistral user prompts') as exc_info:
         await agent.run(['hello', UploadedFile(file_id='file-123', provider_name='anthropic')])
     assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
-    assert exc_info.value.feature == 'file_url_input'
+    assert exc_info.value.feature == 'uploaded_file_input'
 
 
 class _StreamBreakingOff(httpx2.AsyncByteStream):

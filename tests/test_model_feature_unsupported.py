@@ -463,7 +463,7 @@ async def test_model_fallback_moves_past_an_unsupported_file():
         (BinaryContent(b'x', media_type='audio/wav'), 'audio_input'),
         (BinaryContent(b'x', media_type='video/mp4'), 'video_input'),
         (BinaryContent(b'x', media_type='application/pdf'), 'document_input'),
-        (UploadedFile(file_id='file-1', provider_name='openai'), 'file_url_input'),
+        (UploadedFile(file_id='file-1', provider_name='openai'), 'uploaded_file_input'),
     ],
 )
 async def test_file_input_feature(

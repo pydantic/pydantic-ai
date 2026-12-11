@@ -110,7 +110,7 @@ def file_input_feature(item: SendableFile | UploadedFile) -> ModelFeature:
         case DocumentUrl() | BinaryContent():
             return 'document_input'
         case _:
-            return 'file_url_input'
+            return 'uploaded_file_input'
 
 
 def _unsupported_media_type(media_type: str, kind: FileInputKind, supported: frozenset[str]) -> str | None:
