@@ -54,6 +54,20 @@ waited on is left running for the replayed run. An engine without a durable time
 it and keeps plain in-process sleeps: say so in its docs, with what it costs (the process stays up,
 recovery waits again).
 
+Override the private `_patched(patch_id)` with the engine's versioning when it replays container code: a
+change that adds or removes durable units asks it through `replay_patched(ctx, patch_id)` from the internal
+`durable_exec/_patches.py`, so a run recorded before the change keeps its old path on replay. An engine with
+no deterministic way to tell a run recorded before the change apart keeps the base answer, `True`. Where each
+engine stands:
+
+- Temporal answers with `workflow.patched`, and DBOS with `DBOS.patch_async` (`dbos/_function_toolset.py`'s
+  `patch_taken`).
+- Prefect and Render need no gate. Prefect doesn't replay flow code: a unit's cache key comes from its
+  inputs, plus an ordinal among identical inputs, so a new unit doesn't shift an earlier one's key. A
+  retried Render run starts over with no recorded progress.
+- Absurd, AWS Lambda, Azure Durable Task, Hatchet and pgtask replay container code but answer `True` for
+  now: a run they recorded before a gated change replays along the new path.
+
 Persisted operation names are compatibility data, independent of Python class names. Prefer
 `JournalOperationNamer` when its convention fits. Otherwise implement `DurableOperationNamer` and
 keep its output stable. Before refactoring agent, model, toolset, or capability identity, pin the
