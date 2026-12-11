@@ -38,6 +38,8 @@ from pydantic_ai_harness.shell._jobs import (
     Job,
     past_secrets,
     secret_spans,
+    settle_job,
+    track_job,
 )
 from pydantic_ai_harness.shell._temporal import unit_abandoned, unit_time_left
 
@@ -243,9 +245,11 @@ async def run_persistent_command(
     job = await Job.launch(
         ctx.workspace, command, base=base, cwd=cwd, env=env, combined=True, log_limit=log_limit, job_id=job_id
     )
+    command_id = ctx.workspace.paths.basename(job.directory)
     output = _CommandOutput(job, events, log_limited=log_limit is not None, secrets=secrets, redact=redact)
 
     try:
+        track_job(ctx, command_id, command)
         if output.ctx is not None:
             await output.ctx.emit(CommandStartedEvent(tool_call_id=ctx.tool_call_id, command=command, pid=job.pid))
         if mode == 'foreground':
@@ -258,12 +262,31 @@ async def run_persistent_command(
         # and the event, result text, and return metadata all report the same snapshot.
         status, exit_code = await job.read_status()
         await output.finish(exit_code=exit_code)
-        result = await _format_result(job, mode=mode, secrets=secrets, status=status)
+
+        # Handles last: `ShellToolset.call_tool` keeps the tail of an over-long
+        # result, and the PID and paths are what the model must not lose.
+        result = ''
+        if mode == 'foreground':
+            result = await _output_tail(job, secrets)
+            if result and not result.endswith('\n'):
+                result += '\n'
+        result += (
+            f'{_handles_start(job.pid)}supervisor; use `{job.stop_command}` to stop the whole process tree)\n'
+            f'Output: {job.output_path}\nStatus: {job.status_path}'
+        )
+        if status is not None:
+            result += f'\n{status}'
+        # Settled from the read above rather than from a poll of its own, so a call makes the same workspace calls
+        # whether or not it settles: a durable engine records each one. It also sees a job that exited during the
+        # wait's last sleep.
+        if job.exited:
+            settle_job(ctx, command_id)
     except BaseException as error:
         # A cancelled or failed call cannot hand back its handles, so it stops the job it started, unless the engine
         # gave up on this attempt to run it again: the next attempt names the same job and attaches to it.
         if not unit_abandoned(ctx):
             await _stop_failed_call(job, error)
+            settle_job(ctx, command_id)
         raise
     if output.ctx is not None and (mode == 'background' or exit_code is None):
         job_name = job.workspace.paths.basename(job.directory)

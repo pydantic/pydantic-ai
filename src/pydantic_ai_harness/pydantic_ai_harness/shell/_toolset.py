@@ -34,7 +34,7 @@ from pydantic_ai_harness.shell._events import (
     CommandCollectedEvent,
     make_background_shell_job,
 )
-from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans
+from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans, settle_job, track_job
 from pydantic_ai_harness.shell._limits import (
     JOB_DIR_CLEANUP_DENIED,
     format_exit_code,
@@ -640,6 +640,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             job_id=_job_id(ctx),
         )
         job_name = ctx.workspace.paths.basename(job.directory)
+        track_job(ctx, job_name, command)
         if events is not None:
             await events.emit(
                 CommandBackgroundedEvent(
@@ -689,6 +690,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             return f'[Error: unknown command ID {command_id!r}]'
 
         running, exit_code = await job.status()
+        if not running:
+            settle_job(ctx, command_id)
         stdout, stderr = await self._read_bg_output(job)
 
         parts = [
@@ -724,6 +727,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                 # A group that ignored SIGTERM is killed with SIGKILL, which its wrapper cannot
                 # outlive to publish a status: the command is stopped, with no exit code to report.
                 _, exit_code = await job.status()
+        settle_job(ctx, command_id)
 
         stdout, stderr = await self._read_bg_output(job)
         parts = [_labelled(stdout, stderr, empty='(no output)'), '[stopped]']

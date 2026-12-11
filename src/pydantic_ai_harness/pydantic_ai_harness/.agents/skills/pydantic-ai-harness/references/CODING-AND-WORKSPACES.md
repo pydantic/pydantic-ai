@@ -352,7 +352,7 @@ model reads with file tools; short values are masked everywhere).
 - `denied_env_patterns` does **not** filter `LocalWorkspace(env=)`.
 - For output pushed to the model when a command ends, add `BackgroundTools(tools=['run_command'])`.
   Commands get stdin at EOF; there is no tool to send input.
-- Background commands **outlive the run**; a later run on the same workspace can check or stop them.
+- Background commands **outlive the run**; a later run on the same workspace can check or stop them. Each job is listed on `ctx.in_flight` as `'detach'` work of kind `'shell_job'` until it's seen to exit or is stopped.
   Clean up with `stop_command` or your own code. They need `mv` and `base64` in the workspace, and
   `setsid` for process-group stops.
 - `persist_cwd` does not apply to `shell`. A read-only workspace gets no Shell tools.
