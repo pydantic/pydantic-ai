@@ -95,10 +95,11 @@ class TestAnnotations:
         )
 
     async def test_both_delivery_paths_give_the_model_the_same_request(self) -> None:
-        """A capability delivery and a hand-built one put the prompt, then the quotes and replies, in the same order."""
+        """Given reactions before replies, a capability delivery and a hand-built one give the model the same request."""
+        # Reactions first, the order `build_annotation_parts` uses for any list it is given.
         pending = [
-            Annotation(id='q1', quote='drop the old column', reply='no, split it'),
             Annotation(id='q2', quote='behind a flag', reaction='thumbs_up'),
+            Annotation(id='q1', quote='drop the old column', reply='no, split it'),
         ]
 
         async def read(ctx: RunContext[object]) -> list[Annotation]:
@@ -110,9 +111,8 @@ class TestAnnotations:
         )
         await Agent(FunctionModel(hand_built), capabilities=[Annotations()]).run(message_history=[*HISTORY, delivery()])
 
-        # The capability orders a reply's quote after a reaction only by the order `pending` returns them in.
-        assert sorted(built.requests[0][2:]) == sorted(hand_built.requests[0][2:])
-        assert built.requests[0][2] == hand_built.requests[0][2] == 'user: go ahead with step 1'
+        assert built.requests[0][2:] == hand_built.requests[0][2:]
+        assert built.requests[0][2] == 'user: go ahead with step 1'
 
     async def test_restart_from_any_point(self) -> None:
         """Every prefix of a saved conversation that holds the delivery shows it to the model as the run did."""
