@@ -4403,7 +4403,7 @@ async def test_dbos_runs_dynamic_tool_whose_schema_or_kind_a_prepare_tools_chang
     returned at discovery, not with the definition the `prepare_tools` changed. A toolset that builds the tool from
     the dispatched definition itself, like `MCPToolset`, rebuilds nothing to compare.
     """
-    ran: list[dict[str, Any]] = []
+    ran: list[dict[str, int | str]] = []
 
     async def refund(amount: int, reason: str = 'unspecified') -> str:
         ran.append({'amount': amount, 'reason': reason})
