@@ -53,6 +53,7 @@ from pydantic_ai import Agent, ModelRequestNode, capture_run_messages
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 from pydantic_ai.native_tools import AbstractNativeTool
+from pydantic_ai.output import OutputMode
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolResults, ToolDefinition
 from pydantic_graph import End
@@ -110,7 +111,7 @@ class SentRequest:
     output_tools: list[ToolDefinition]
     instructions: str | None
     native_tools: list[AbstractNativeTool] = field(default_factory=list[AbstractNativeTool])
-    output_mode: str | None = None
+    output_mode: OutputMode | None = None
     allow_text_output: bool = True
     model_settings: ModelSettings | None = None
 
