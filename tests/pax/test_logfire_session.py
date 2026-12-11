@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import anyio
+import logfire
 import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
@@ -20,13 +21,15 @@ from prompt_toolkit.output import DummyOutput
 from pydantic import JsonValue
 from rich.console import Console
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.builtin_plugins import logfire_session
+from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing
 from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import Command
@@ -705,3 +708,42 @@ async def test_git_email_gives_up_while_git_is_looked_up(monkeypatch: pytest.Mon
     monkeypatch.setattr(logfire_session, 'run_process', run_process)
     monkeypatch.setattr(logfire_session, 'move_on_after', timeout)
     assert await logfire_session.git_email(cwd=Path()) is None
+
+
+async def test_a_tracing_started_twice_records_a_run_error_once() -> None:
+    tracing = SessionTracing(instance=logfire.Logfire(), session_id=lambda: None)
+    tracing.start(None)
+    tracing.start(None)
+    error = ValueError('boom')
+
+    async def handler() -> AgentRunResult[None]:
+        raise error
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run')
+    with pytest.raises(ValueError, match='boom'):
+        await tracing.wrap_run(ctx, handler=handler)
+    # A duplicate registration would record the error twice, so a second match would still succeed.
+    assert tracing.raised_in_run(error)
+    assert not tracing.raised_in_run(error)
+    tracing.end('exit')
+
+
+async def test_raised_in_run_matches_only_errors_that_left_a_run() -> None:
+    tracing = SessionTracing(instance=logfire.Logfire(), session_id=lambda: None)
+    tracing.start(None)
+    first, second = ValueError('first'), ValueError('second')
+
+    async def failing(error: Exception) -> None:
+        async def handler() -> AgentRunResult[None]:
+            raise error
+
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run')
+        with pytest.raises(type(error)):
+            await tracing.wrap_run(ctx, handler=handler)
+
+    await failing(first)
+    await failing(second)
+    assert tracing.raised_in_run(second)
+    assert not tracing.raised_in_run(second)
+    assert tracing.raised_in_run(first)
+    tracing.end('exit')

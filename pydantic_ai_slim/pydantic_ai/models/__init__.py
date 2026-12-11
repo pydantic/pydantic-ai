@@ -315,6 +315,7 @@ OpenAIChatCompatibleProvider = TypeAliasType(
         'crusoe',
         'deepseek',
         'fireworks',
+        # TODO(v3): remove `'github'`
         'github',
         'github-copilot',
         'heroku',
@@ -487,6 +488,24 @@ class ModelRequestParameters:
 
     Its ids are those in [`deferred_capability_ids`][pydantic_ai.models.ModelRequestParameters.deferred_capability_ids],
     which tool visibility reads. Change both together.
+    """
+
+    # Left out of serialized parameters while `False`, so durable engines that compare a task's input on replay, such
+    # as Hatchet, see the same input as before the field was added for every run without a deferred capability.
+    may_add_deferred_tools: Annotated[bool, Field(exclude_if=lambda value: not value)] = field(
+        default=False, repr=False
+    )
+    """Whether the run can reveal deferred tools that this request's `tools` don't declare yet.
+
+    `True` on every request of a run that has a [deferred capability](../../capabilities/on-demand.md) that may
+    contribute tools, whether or not the conversation has loaded one: one with a toolset, including an MCP server
+    whose tools aren't known until it connects, or a wrapper toolset. A deferred capability that only loads
+    instructions or settings doesn't count. Decided once at the run's first request and kept for the run, so a tool added
+    to a capability mid-run doesn't change it. A model that has to declare something up front to take deferred tools later
+    without moving the cached prefix reads it: Anthropic models that take standalone `defer_loading` send a
+    placeholder deferred tool, which adds a one-time preamble to the prefix from the first request rather than
+    on the request where the first real deferred tool appears. Depends only on the run's configuration, so every
+    request of a conversation, including those of later runs, renders alike.
     """
 
     output_mode: OutputMode = 'text'

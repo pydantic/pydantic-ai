@@ -99,6 +99,19 @@ def rolls_up_child_workflow_usage() -> bool:
     return _child_workflow_usage_patched.get(workflow_context()) is True
 
 
+REPLAY_STABLE_WORKSPACE_TOKEN_PATCH = 'pydantic_ai:replay_stable_workspace_token'
+"""`DBOS.patch_async()` name marking workflows in which an `ensure` that may create an environment drew its create token."""
+
+_replay_stable_workspace_token_patched: WeakKeyDictionary[DBOSContext, asyncio.Task[bool] | bool] = WeakKeyDictionary()
+"""Each workflow execution's `DBOS.patch_async()` result for the workspace create token."""
+
+
+async def patched_replay_stable_workspace_token() -> bool:
+    """Whether this workflow execution draws a workspace create token, probing the patch marker the first time."""
+    await _patch_once(_replay_stable_workspace_token_patched, REPLAY_STABLE_WORKSPACE_TOKEN_PATCH)
+    return _replay_stable_workspace_token_patched.get(workflow_context()) is True
+
+
 def workflow_context() -> DBOSContext:
     """The DBOS context of the workflow execution this code runs in."""
     from dbos._context import get_local_dbos_context

@@ -3,7 +3,6 @@
 import asyncio
 import io
 import math
-import re
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -29,6 +28,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, Render, T
 from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text
 from pydantic_ai_pax.ui.prompt.transcript_view import SCROLLED_HINT, TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
 
 ENTER = '\x1b[?1049h\x1b[?25l\x1b[?7l'
 """Alternate screen, hidden cursor, and no autowrap, which `render_diff` assumes."""
@@ -49,10 +49,6 @@ INLINE_ON = '\x1b[?25l\x1b[?7l'
 INLINE_OFF = '\x1b[0m\x1b[?7h\x1b[?25h'
 FRAME_INTERVAL = 1 / 60
 """Writes repaint at most this often; the editor's refresh loop paints what is left."""
-# Palette and other non-hyperlink OSC commands are meant for the terminal, not the transcript.
-_TERMINAL_OSC = re.compile(r'\x1b\](?!8;)[^\x07\x1b]*(?:\x07|\x1b\\)')
-_UNFINISHED_OSC = re.compile(r'(?:\x1b\][^\x07\x1b]*\x1b?|\x1b)\Z')
-"""An OSC, or a lone ESC that may start one, still waiting for its terminator at the end of a write."""
 MAX_HELD_OSC = 4096
 """An unterminated control longer than this is malformed and dropped, as the transcript does."""
 TRANSCRIPT_KEYS = frozenset({'pageup', 'pagedown', 'mouse'})
@@ -174,21 +170,17 @@ class PromptSurface(io.StringIO):
         arrives as several writes, and a frame painted between them would split the sequence.
         """
         with self._lock:
-            data = self._held + text
-            unfinished = _UNFINISHED_OSC.search(data)
-            cut = unfinished.start() if unfinished else len(data)
-            data, self._held = data[:cut], data[cut:]
+            controls, content, self._held = scan_terminal_controls(self._held + text)
             if len(self._held) > MAX_HELD_OSC:
                 self._held = ''
-            controls = _TERMINAL_OSC.findall(data)
             for control in controls:
                 self.output.write(control)
             if controls:
                 self.output.flush()
                 # Every cell's colours changed, so the next frame repaints them all.
                 self._previous = None
-            self.transcript.write(text)
-            if content := _TERMINAL_OSC.sub('', data):
+            if content:
+                self.transcript.write(content)
                 self._partial = not content.endswith('\n')
                 self.changed()
             elif controls:
@@ -379,6 +371,10 @@ class PromptSurface(io.StringIO):
                 self._paint(modes=True)
 
     def _paint(self, *, modes: bool = False) -> None:
+        with self.transcript.painting():
+            self._paint_inner(modes=modes)
+
+    def _paint_inner(self, *, modes: bool = False) -> None:
         width, height = self._geometry()
         if not self.full_screen and self._paint_compact(modes=modes, width=width, height=height):
             return
@@ -442,10 +438,11 @@ class PromptSurface(io.StringIO):
     def _unprinted(self, *, width: int, limit: int) -> list[str] | None:
         """The transcript rows not yet in the terminal's scrollback, or `None` once there are `limit` of them."""
         shown: list[str] = []
-        for item in self.transcript.unprinted():
-            shown += self.transcript.rows(item, width=width)
-            if len(shown) >= limit:
-                return None
+        with self.transcript.painting():
+            for item in self.transcript.unprinted():
+                shown += self.transcript.rows(item, width=width)
+                if len(shown) >= limit:
+                    return None
         return shown
 
     def _paint_inline(self, lines: list[str], *, modes: bool, width: int, height: int) -> None:

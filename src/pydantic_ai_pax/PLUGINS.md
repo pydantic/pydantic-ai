@@ -387,13 +387,13 @@ No herdr-side integration install is needed. The plugin requires `HERDR_ENV=1`,
 Outside herdr, on Windows, or in a session without a terminal (such as `pax --web`),
 it contributes nothing and starts no worker.
 
-It reports `working` while agent runs are in flight, `blocked` while `AskUser`
-waits for an answer, and `idle` otherwise. Failed and cancelled runs return to
-`idle` too. Nested runs are counted; concurrent question waits are tracked by
-request ID. Tool names supply activity text, never tool arguments or results.
-User-opened menus do not report `blocked`. `AskUser` is the only built-in
-question that waits for the user during a run, since Pax asks for no tool
-approvals; a third-party plugin's own approval UI is not tracked. Herdr owns
+It reports `working` while agent runs are in flight, `blocked` while `/permissions`
+holds a tool call for approval or `AskUser` waits for an answer, and `idle` otherwise.
+Failed and cancelled runs return to `idle` too. Nested runs are counted; concurrent
+approval and question waits are tracked per run. Tool names supply activity text, never
+tool arguments or results. User-opened menus do not report `blocked`. Only `/permissions`
+approvals are tracked; other approval prompts, built-in or from a third-party plugin, are
+not. Herdr owns
 attention notifications; this plugin sends none. Pax's separate `notifications`
 plugin remains enabled by default and is not automatically disabled inside herdr.
 To avoid duplicate desktop alerts, use `/plugins disable notifications` if you
@@ -491,7 +491,7 @@ pane, such as from a `!` shell command, stays quiet so the outer one keeps repor
 the plugin writes it the way AoE's own hooks do, refusing a directory that is a
 symlink, owned by another user, or open to group or others. It reports `running`
 while a prompt's agent run is in progress (rewritten every minute, as AoE ignores an
-older `running`), `waiting` while an `ask_user` question is open, `error` after a
+older `running`), `waiting` while a `/permissions` approval or `ask_user` question is open, `error` after a
 failed turn until the next prompt's agent run starts, and `idle` otherwise. Background
 `/fork` runs do not count as `running`, but a failed fork is a failed turn and shows
 `error`; a fork starting or completing does not clear it.
@@ -564,16 +564,22 @@ promise an automatic wake-up. Settings: `max_timers` (default `10`), `max_recurr
 ## Desktop notifications
 
 The default-enabled `notifications` plugin (`pydantic_ai_pax.builtin_plugins.notifications`)
-observes `turn_end` for completed and failed turns and `AskUserRequestedEvent`
-before the answer picker waits. Cancelled turns do not notify. It registers no
+observes `turn_end` for completed and failed turns, `AskUserRequestedEvent`
+before the answer picker waits, and `DeferredToolRequestsEvent` when `/permissions`
+holds a tool call for approval. Cancelled turns do not notify. It registers no
 tools or instructions and has no plugin settings. Its title is `Pax`; its
 messages contain only generic status text, never conversation content or errors.
 
 macOS uses `/usr/bin/osascript`; enable Script Editor notifications in System
 Settings > Notifications. Linux uses `/usr/bin/notify-send` when installed and a desktop
 notification service is available. OS permissions and Focus settings determine
-delivery. Windows, SSH, headless mode, and redirected output are skipped. Local
-tmux needs no passthrough because delivery uses the OS, not terminal escapes.
+delivery. Over SSH (`SSH_CONNECTION` or `SSH_TTY`), on Windows, or when the
+local OS notifier is missing, times out, or exits nonzero (such as in a
+container without D-Bus), the plugin falls back to an OSC 9 terminal
+notification written to `host.console.file` (wrapped in tmux DCS passthrough
+when `$TMUX` is set). Redirected output, headless mode, `TERM=dumb`, and legacy
+Windows consoles receive no OSC 9 escapes. Local desktop sessions where the OS
+notifier succeeds do not also emit OSC 9.
 The plugin does not detect focus and submits notifications even in the active
 terminal. Submission is awaited with a two-second timeout; missing services,
 nonzero exits, and timeouts are nonfatal. Cancellation still propagates. It emits
@@ -587,48 +593,61 @@ there are no background workers to stop.
 ## Terminal status
 
 The default-enabled `terminal_status` plugin (`pydantic_ai_pax.builtin_plugins.terminal_status`)
-writes [OSC 7501](https://control-codes.page/proposals/osc-7501/) Program Status
-reports to the session's console, which Ghostty-based terminals such as cmux show
-per pane. Each one is for the terminal's root record and carries `app=pax`. `msg`
-is base64, as the protocol requires, and holds only generic status text, never
-conversation content or errors. It registers no tools or instructions and has no
-plugin settings.
+writes terminal-emulator status escape sequences to `host.console.file`:
+[OSC 7501](https://control-codes.page/proposals/osc-7501/) Program Status reports,
+OSC 0 tab/window titles, and OSC 9;4 tab progress bars. It registers no tools or
+instructions and exposes `TerminalStatusSettings` (`status: bool = True`,
+`title: Literal['auto', 'on', 'off'] = 'auto'`,
+`progress: Literal['auto', 'on', 'off'] = 'auto'`, tagged with
+`terminal-status-osc` in `SUPPORTED_FEATURES`) through `/plugins configure terminal_status`.
 
-It observes `session_start`, `turn_start`, `turn_end`, and `session_end`, and
-contributes one capability that wraps each run and observes
-`AskUserRequestedEvent`, `AskUserAnsweredEvent`, and core's
-`DeferredToolRequestsEvent` and `DeferredToolResultsEvent`. It also follows its
-session's user waits, where `wait_for_sign_in` (`pydantic_ai_pax.plugins.sign_in`)
-reports `SIGNING_IN` while its waiting screen is open. At each change it reports
-the state they add up to, the first that applies:
+It observes `session_start`, `conversation_changed`, `turn_start`, `turn_end`,
+and `session_end`, and contributes one capability that wraps each run and observes
+`AskUserRequestedEvent`, `AskUserAnsweredEvent`, core's
+`DeferredToolRequestsEvent` and `DeferredToolResultsEvent`, and harness
+`PlanCreatedEvent`, `PlanUpdatedEvent`, and `PlanDeletedEvent` for the current
+conversation. It also follows its session's user waits, where `wait_for_sign_in`
+(`pydantic_ai_pax.plugins.sign_in`) reports `SIGNING_IN` while its waiting screen
+is open.
 
-- `blocked` with `kind=permission` while `/permissions` holds a tool call for
-  the user to approve
-- `blocked` with `kind=question` while any `ask_user` question waits
-- `blocked` with `kind=auth` while a sign-in waits for the browser
-- `working` while any turn is open; a `/fork` runs one beside the foreground
-- otherwise how the last turn to end finished: `done` when it completed, `error`
-  when it failed, and `idle` when it was cancelled or before the first turn
-- `clear` on `session_end`
+- **OSC 7501 (`status`)**: reports the root record with `app=pax` and generic
+  base64 `msg` (never conversation content or errors) in precedence order:
+  `blocked` (`permission`, `question`, `auth`), `working`, `done`/`error`/`idle`
+  after the last running turn ends, and `clear` on `session_end`.
+- **OSC 0 (`title`)**: saves the shell's title (`CSI 22;0t`) before setting the
+  tab title to the active plan step (while a turn runs) or the conversation title,
+  and restores it (`CSI 23;0t`) when cleared or on `session_end`. In `auto` mode
+  it is sent only to terminals known to honour the title stack (Ghostty, WezTerm,
+  iTerm2, Kitty, VS Code/xterm.js, Windows Terminal, VTE 0.56+, xterm). Under
+  `title='on'` on terminals that ignore `CSI 22;0t`/`23;0t` (such as Apple
+  Terminal), inside tmux with `set-titles on`, or if Pax is killed before
+  `on_session_end`, the last title stays on the tab until the shell prompt next
+  sets one. Sent unwrapped inside tmux.
+- **OSC 9;4 (`progress`)**: sends `4;4` (paused) while blocked, `4;1;<pct>` from
+  completed non-cancelled plan steps or `4;3` (indeterminate) while working,
+  `4;2;100` (error) after a failed turn, and `4;0` (clear) when idle, completed,
+  cancelled, or on `session_end`. In `auto` mode it is sent only to terminals
+  known to draw it (explicitly excluding iTerm2 before 3.6.6); inside tmux it
+  sends both DCS passthrough and raw sequences.
 
 A cancelled run's open questions and approvals get no answer event, so they end
 with the run.
 
-Reports need a terminal console but not a local desktop, so SSH sessions send
-them. Headless runs, redirected output, a terminal with `TERM=dumb` (or
-`unknown`), and a legacy Windows console without VT processing get none, since
-the last two would print the sequence as text. They are sent without
-querying support first, since terminals ignore an OSC they do not know. tmux and
-screen drop OSC sequences they do not know, so a session inside them does not
-update the outer terminal.
-
-A live session the terminal does not show writes nothing. It follows its
-session's changes, so when the terminal switches to it, it reports its current
-state at once.
+Reports need a terminal console (`terminal_writable`), not a local desktop, so
+SSH sessions and containers send them. Headless runs, redirected output
+(including under `FORCE_COLOR`), `TERM=dumb`, and legacy Windows consoles get
+none. tmux and screen drop OSC sequences they do not know: OSC 7501 is sent
+unwrapped and does not reach the outer terminal through tmux or screen, while
+OSC 9;4 (and OSC 9 in `notifications`) wrap in tmux DCS passthrough, which
+requires `allow-passthrough on` in tmux (tmux 3.7+ also forwards raw OSC 9;4
+for the active pane). A live session the terminal does not show writes nothing;
+when the terminal switches to it, it reports its current status, progress, and
+title (restoring any previous session's title if the newly shown session is
+untitled).
 
 `/plugins disable terminal_status` persists an off override, and
 `/plugins remove terminal_status` restores the built-in default. Disabling it
-sends `clear`.
+clears status/progress and restores any saved title.
 
 ## Lifecycle hooks: commands from settings
 
@@ -1329,7 +1348,7 @@ also stops the automatic removal. By default, removal uses Git
 without `--force` and keeps the branch; dirty or locked checkouts stay on disk.
 Headless runs, piped input, and startup errors do not prompt. `/new`, `/resume`,
 and `/reload` keep the checkout in use, except under `pax --web`, where opening a session saved
-elsewhere, or `/workspace`, moves the session to its own directory. Resuming a Claude Code or Codex
+elsewhere, or `/cd`, moves the session to its own directory. Resuming a Claude Code or Codex
 session also moves the session, to the directory that session ran in. Plugins do not own worktree cleanup.
 See [Git worktrees](docs/reference.md#git-worktrees) for naming and cleanup, including configuration for a user-defined removal command.
 
@@ -1363,9 +1382,10 @@ settings using the former import paths are redirected to the new modules.
 | `diffs` | `pydantic_ai_pax.builtin_plugins.diffs` | `{}` | `/diffs`: browse Git diffs with review checkpoints and line-anchored notes added to the prompt draft; see [Reviewing diffs](docs/reference.md#reviewing-diffs-diffs) |
 | `planning` (off until enabled) | `pydantic_ai_pax.builtin_plugins.planning` | `{}` | harness `Planning`: a todo plan the model keeps per saved conversation, in `plan.db` beside `sessions.db`, drawn under each plan tool call that changes it; see [Planning](docs/reference.md#planning-a-todo-plan-per-conversation) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
-| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/sandbox`: runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/sandbox bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-sandbox), [Bubblewrap](docs/reference.md#bubblewrap-sandbox-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
+| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
 | `web_search` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web_search` | `{}` | web search and page reading through [Keenable](https://keenable.ai), with no key; your queries go to Keenable; see [below](#web_search-keyless-web-search-through-keenable) |
+| `macroscope` (off until enabled) | `pydantic_ai_pax.builtin_plugins.macroscope` | `{}` | deferred harness `Macroscope` (`run_macroscope_review` tool, held outside `full` or in plan mode) and `/review`: runs the local `macroscope` CLI on the current branch, uploading its diff to Macroscope; see [below](#macroscope-local-code-review-through-macroscope) |
 
 [`day_ai`](#day_ai-day-ai-crm-tools) and [`grain`](#grain-meetings-with-a-saved-sign-in)
 are built in too, but start disabled because they need your Day AI or Grain
@@ -1378,9 +1398,10 @@ deferred-capability catalog instead of its tools and instructions. The model
 loads one with `load_capability` when a task needs it, and its tools and the
 server's instructions arrive then. Each still connects at the start of every
 run, so a missing key or sign-in is reported as before.
-[`web_search`](#web_search-keyless-web-search-through-keenable) and
-[`browser`](#browser-a-headless-chromium-the-model-drives) are deferred the same
-way.
+[`web_search`](#web_search-keyless-web-search-through-keenable),
+[`browser`](#browser-a-headless-chromium-the-model-drives), and
+[`macroscope`](#macroscope-local-code-review-through-macroscope) are deferred
+the same way.
 
 ### Other harness capabilities
 
@@ -1536,18 +1557,21 @@ in precedence order. It defaults to `["~/.agents/skills", "~/.claude/skills",
 ".agents/skills", ".claude/skills"]`, including for saved `coder`
 declarations that omit it; `~/` means your home directory, a relative path is in
 the project, and `[]` turns skills off. Relative folders are searched in the
-launch directory and then in each directory above it, up to the git root,
+run's local workspace directory (the launch directory unless the run works
+elsewhere, such as an ACP session) and then in each directory above it, up to the git root,
 nearest directory first: every relative folder in one directory comes before any
 in the next, so `src/.claude/skills` wins over the repository's `.agents/skills`
 (`CoderSettings.skill_libraries(parents=...)`). Consecutive relative folders are
 searched together, so they keep their place relative to `~/` and absolute
-folders. Outside a git repository only the launch directory is used. `coder`
+folders. Outside a git repository only that directory is used. A non-local
+workspace, or a `Skills` combined with `coder`'s, keeps the launch directory's
+folders. `coder`
 binds harness `Skills` with `missing_directories='skip'` and
 `duplicate_names='keep_first'`, so a missing folder is skipped, a folder that is
 a file, a single skill package, or unreadable is skipped with a notice, and the
 earlier of two skills with one name wins. It reads the folders once when it
-loads, in `prepare`, for the `/skill-name` commands and the startup notices, and
-harness reads them again at the start of every turn for the model's catalog. A
+loads, in `prepare`, from the launch directory, for the `/skill-name` commands
+and the startup notices, and harness reads them again at the start of every turn for the model's catalog. A
 `/skill-name` command reads them again when it runs, so it sends the current
 `SKILL.md`, and fails with a message when the skill is gone.
 Only skills with `user_invocable` (no `user-invocable: false`) get a command;
@@ -1557,7 +1581,9 @@ other clients sharing the folders, so `coder` does not report them, and Pax
 hides harness's run-start warning about them. A skill directory or `SKILL.md`
 that cannot be read is skipped with a notice, and the other skills still load.
 Any other error reading the folders when `coder` loads prints
-`Skills are off: ...` and leaves skills out. The
+`Skills are off: ...` and leaves skills out of runs in the launch directory; a
+run elsewhere still loads its own, and if those fail it warns `Skills are off:
+...` and leaves skills out of that run only. The
 setting is tagged `coder-skill-folders`, so a Pax build without it
 ignores a saved value instead of failing to load `coder`.
 
@@ -1694,6 +1720,49 @@ for the next turn. A declaration under the same name changes them too:
 ```text
 /plugins add compaction pydantic_ai_pax.builtin_plugins.compaction '{"threshold": 0.7, "context_window": 200000}'
 ```
+
+#### Custom tool guardrails
+
+To apply a custom Python policy to Pax's stock `Coder` agent alongside
+[`/permissions`](docs/reference.md#permissions), return a harness
+`ToolGuardrail` from a small plugin module and target the stock shell tool name
+`shell` (not `run_command` or `run_shell`):
+
+```python
+from collections.abc import Sequence
+
+from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai_harness.guardrails import GuardrailResult, ToolCallInfo, ToolGuardrail
+
+from pydantic_ai_pax.plugins import Plugin
+
+
+def block_prod_kubectl(call: ToolCallInfo) -> GuardrailResult:
+    # Illustrative check only; parse flags/context properly for real enforcement.
+    command = str(call.args.get('command', ''))
+    if 'kubectl' in command and 'prod' in command:
+        return GuardrailResult.block('Production kubectl commands are blocked by shell_gate.')
+    return GuardrailResult.allow()
+
+
+class ShellGate(Plugin):
+    def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        return (ToolGuardrail(guard=block_prod_kubectl, tools=['shell']),)
+```
+
+Register an importable module with `/plugins add` (or drop the file into
+`~/.config/pydantic-ai-pax/plugins/`):
+
+```text
+/plugins add shell_gate my_package.shell_gate:ShellGate
+```
+
+Loaded plugin capabilities bind onto the stock agent on the next prompt,
+including `self` delegations, and `ToolGuardrail` still runs even after a
+`/permissions` prompt is approved. When your policy is already an external CLI
+program, use a [`before_tool` hook](#lifecycle-hooks-commands-from-settings) in
+settings instead of wrapping a subprocess in Python: exit code `2` blocks the
+call and sends stderr back to the model.
 
 ### `ask_user`: questions answered from the terminal
 
@@ -1853,7 +1922,7 @@ above the composer from
 prompt rewind its conversation while it is not `LiveSession.busy`, which the `live` message tells the page. A steered
 message shows in the transcript once core delivers it (`EnqueuedMessagesEvent`). The process's working directory never changes: each session reads its own as
 `host.workspace`. `/resume ID` typed in a session still moves that session to the directory `ID`
-was saved in, and `/workspace DIRECTORY` (an existing absolute path) starts a new conversation
+was saved in, and `/cd DIRECTORY` (an existing absolute path) starts a new conversation
 there (`host.sessions.follows_workspace`); its session-scoped plugins load again, each getting
 `on_session_end` and then `on_session_start`, as on `/plugins reload`, and process-scoped ones
 stay loaded. Nothing moves while a turn, a background
@@ -2168,6 +2237,10 @@ closes, idle or from the sidebar, opens again from its saved state on the next t
 you switch with `/new` or `/resume` is followed into its new conversation. A tool
 card that names a workspace has an **Open** button that shows that session in the main pane.
 
+`session_start` and `session_send` track the session's work on the run's `ctx.in_flight` as detached
+work (kind `pax_session_turn`), settled once that session is no longer busy. The run lists it but
+neither waits for nor cancels it; a later run that prompts the same workspace takes it over.
+
 | Tool | Does |
 |---|---|
 | `workspace_list()` | every workspace, and the kinds the model may make |
@@ -2176,7 +2249,7 @@ card that names a workspace has an **Open** button that shows that session in th
 | `session_start(workspace, prompt)` | open its session, starting one in the checkout if it has none, and send `prompt` |
 | `session_send(workspace, text)` | another prompt, queued behind a running turn |
 | `session_read(workspace, last=5)` | in short: whether a turn runs, how the last one ended, what is asked, and the last items, each cut to 600 characters |
-| `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer), the session asks something, or an approval first waits for you |
+| `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer), the session asks something, or an approval first waits for you; also names the other workspaces this run prompted that are still busy |
 | `session_interrupt(workspace)` | stop the running turn |
 | `session_answer(workspace, request, answers=None)` | answer a question request, not an approval (below); no `answers` declines |
 | `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, archived |
@@ -2333,7 +2406,7 @@ and the products checklist open as dialogs in the page.
 | Read-only tools | `read_only` | `true` | keep only the tools Google marks as read-only |
 | Server instructions | `include_instructions` | `true` | pass the Google servers' own instructions to the agent |
 
-Pax runs tools without asking first, so `read_only` defaults to `true`. Set it to
+Pax runs MCP tools without asking first, so `read_only` defaults to `true`. Set it to
 `false` to also get the tools that send, change, and delete.
 
 **The token.** It lives in the [saved API keys](#saved-api-keys) store, never in
@@ -2904,7 +2977,7 @@ approval outside `full` mode and while plan mode is on. Set `allowed_domains` wh
 the model reads pages you do not control and you want it kept to known sites.
 
 **In a sandbox.** Chromium runs where Pax runs, also for a
-[`/sandbox`](docs/reference.md#sandboxes-sandbox) conversation: pages load over
+[`/workspace`](docs/reference.md#sandboxes-workspace) conversation: pages load over
 this machine's network, not the sandbox's, and a server the model starts in the
 sandbox is out of the browser's reach. Chromium's own renderer sandbox stays on
 unless you set `chromium_sandbox: false`.
@@ -2933,6 +3006,28 @@ timeouts), you can declare `pydantic_ai_harness.playwright:PlaywrightBrowser` un
 the same id, which takes the built-in's place. Replacing the built-in bypasses
 Pax's approval hold and Chromium check, and puts its tools in every request unless
 you add `"defer_loading": true`. `/plugins remove browser` brings the built-in back.
+
+### `macroscope`: local code review through Macroscope
+
+`macroscope` (`pydantic_ai_pax.builtin_plugins.macroscope`) gives the agent harness's
+[`Macroscope`](../pydantic_ai_harness/pydantic_ai_harness/macroscope/README.md)
+capability (`run_macroscope_review` tool), deferred under the `macroscope` catalog
+entry, plus a `/review [base or focus]` command that asks the model to run a
+review on the current branch, validate each finding against the real code, and fix
+confirmed issues.
+
+It starts disabled; `/plugins enable macroscope` turns it on for the next prompt. Like the
+browser built-ins, the review tool is held for approval outside `full` permission mode or
+while plan mode is on. It needs the `macroscope` CLI installed and signed in, in the workspace
+(run `macroscope` once to finish setup). The harness runs it through a POSIX `sh`, so the
+workspace needs one. Loading never installs the CLI or opens a sign-in flow, and a missing or
+unsigned-in CLI surfaces harness `UserError` when the tool runs.
+Running a review uploads the current branch's diff to Macroscope's service.
+
+The plugin has no settings. To pass `Macroscope` options such as `base`, `command`,
+or `timeout`, declare `pydantic_ai_harness.macroscope:Macroscope` under the same id
+(which replaces the built-in and its `/review` command, and is eager unless you add
+`"defer_loading": true`); `/plugins remove macroscope` brings the built-in back.
 
 ## Managing plugins
 
@@ -3206,6 +3301,10 @@ requests, hooks, or telemetry.
 `/model settings` opens a searchable list of added models. Enter configures a
 model without changing the active model. Esc returns from settings to this list;
 Esc again closes it. `/model settings PROVIDER:NAME` opens that model directly.
+If it is neither saved nor the configured decision model, Pax asks **Create model**
+or **Cancel**. Creating it saves it and opens its settings without changing the
+active model; **Cancel** or Esc leaves it unsaved. A missing provider SDK or unknown
+fallback chain is reported before the prompt opens.
 Tab completes added models.
 `Tab` in `/model add` opens the same editor. Edits save immediately and apply
 from the model's next request, even in a running turn. Space cycles fields with
@@ -3339,8 +3438,17 @@ pairs. Do not put credentials here: values are stored as plaintext in SQLite.
 Use `await self.host.conversation.commit_messages(messages)` for between-turn history
 changes. It commits to storage before replacing the live history, and rejects
 changes while an operation is running. `replace_messages(...)` remains an
-in-memory compatibility API; it does not save by itself. `Transcript` implements
-`commit_messages` without disk IO for headless plugin tests.
+in-memory compatibility API; it does not save by itself.
+`await self.host.conversation.compact_history(focus=..., reason='manual', capabilities=())`
+runs core's `AbstractAgent.compact_history` with the session's agent, model, settings,
+and instructions, committing and persisting the result only when a capability compacts
+the history. `capabilities` is typed
+`AgentCapability[object]` (deps are contravariant), so pass a capability that does not
+depend on deps, such as an inline `NativeCompaction()`; a capability typed for the
+session's deps, such as one stored from `get_capabilities`, must be constructed so it
+infers as `object` here or it will not type-check. `Transcript` implements
+`commit_messages` and `compact_history` (against an isolated `Agent` on `model`)
+without disk IO for headless plugin tests.
 
 `host.conversation.step_store` is the configured Harness `StepStore`, or `None`
 for an in-memory host. The built-in `persistence` plugin binds
@@ -3415,3 +3523,36 @@ plugins never load. Each plugin gets `session_start` when the context opens and
 `session_end` when it closes, with reason `error` if the block raised. No turn hooks
 fire, no `/commands` run, and nothing renders: the host runs the agent. See
 [The stock agent in your own code](docs/reference.md#the-stock-agent-in-your-own-code).
+
+## Serving over ACP
+
+`pax acp` loads the user's enabled saved plugins, drop-in plugins, and `-x` / `--plugin`
+launches using the same `SessionPlugins` loader as the shell, excluding `ask_user` and
+`project_hooks`, without reading project `.pax/settings.json` (each ACP session opens a folder of its own).
+`coder`'s `sub_agents` is overridden to `false` unless the user-only `acp.sub_agents`
+setting is `true`. Pass `--stock` to opt out to `open_stock_agent` alone.
+
+What applies under `pax acp`:
+
+- `prepare()`, `get_capabilities()` (tools, instructions, agent-run hooks, and workspaces;
+  a plugin-supplied workspace is preserved instead of replaced by a local workspace), and
+  `get_model_providers()`
+- Loaded per ACP session with `host.workspace` set to the folder the client opened
+  (`session.cwd`): `on_session_start` fires when the session opens (once for process-scoped
+  plugins) and `on_session_end` fires on `session/close` or when the ACP server stops
+
+What does not apply under `pax acp`:
+
+- `ask_user` (skipped before loading), plus any plugin `ApprovalHandler` (such as `web`'s) or
+  `AskUser` capability (including wrapped, combined, or per-run callable capabilities), which are
+  stripped; other `HandleDeferredToolCalls` capabilities stay active for external `CallDeferred`
+  calls, with `approvals` masked so held writes and commands always reach the ACP client
+- `get_commands()`, `render()`, `get_status_segments()`, `get_spinners()`, `get_side_panels()`,
+  and `configure()`
+- Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`,
+  `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`), so plugins
+  that rely on them (such as `hooks`'s turn hooks, `persistence`, and `notifications`) are inert
+- Project `.pax/settings.json` declarations and overrides, including previously approved `project_hooks`
+  (skipped before loading and rejected via `-x project_hooks`)
+
+See [Serving it over ACP](docs/reference.md#serving-it-over-acp).

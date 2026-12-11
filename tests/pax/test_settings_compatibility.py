@@ -11,8 +11,10 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationEr
 from rich.console import Console
 
 from pydantic_ai import Agent, FunctionToolCallEvent, FunctionToolResultEvent
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.messages import ToolCallPart, ToolReturnPart
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.compaction import FallbackCompaction
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileWrittenEvent
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_pax import DEFAULT_PLUGINS, StreamRenderer
@@ -49,6 +51,7 @@ from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
+from tests.pax.compaction_triggers import compacts_past_share
 from tests.pax.dialog_script import Pick, ScriptedDialogs, Type
 from tests.pax.test_logfire import Recorder, observability_loader, recorder as recorder
 
@@ -296,8 +299,9 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
 
     store = SettingsStore(path)
     assert store.load() == Settings(model='test', thinking=False)
-    # Databases from before speculative execution keep it off.
+    # Databases from before speculative execution keep it off, and default code mode backend to monty.
     assert store.load().speculative_code_mode is False
+    assert store.load().code_mode_backend == 'monty'
     # Databases from before `/spinner` keep the braille they always showed.
     assert store.load().spinner == 'working'
     # Databases from before `/update` follow stable releases.
@@ -430,6 +434,25 @@ def test_full_screen_preference_defaults_off_and_survives_reopen(tmp_path: Path)
     assert reopened.overrides() == {'display.thinking': False, 'display.full_screen': True}
     reopened.reset('display.full_screen')
     assert SettingsStore(path).overrides() == {'display.thinking': False}
+
+
+def test_diff_blocks_defaults_off_and_survives_reopen(tmp_path: Path) -> None:
+    path = tmp_path / 'config.db'
+    with closing(sqlite3.connect(path)) as connection, connection:
+        # A database from a build without the setting.
+        connection.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+        connection.execute('INSERT INTO settings VALUES (?, ?)', ('display.thinking', 'false'))
+    store = SettingsStore(path)
+    assert store.load().diff_blocks is False
+    assert store.overrides() == {'display.thinking': False}
+    store.set('display.diff_blocks', True)
+    reopened = SettingsStore(path)
+    assert reopened.load().diff_blocks is True
+    assert reopened.overrides() == {'display.thinking': False, 'display.diff_blocks': True}
+    reopened.reset('display.diff_blocks')
+    reset = SettingsStore(path)
+    assert reset.load().diff_blocks is False
+    assert reset.overrides() == {'display.thinking': False}
 
 
 def test_task_model_display_preference_survives_reopen(tmp_path: Path) -> None:
@@ -710,6 +733,7 @@ def test_unknown_saved_settings_survive_edits(tmp_path: Path, key: str, value_js
         ('display.theme', '"light"'),
         ('display.spinner', '""'),
         ('display.spinner', '3'),
+        ('run.code_mode_backend', '"invalid"'),
         ('run.speculative_code_mode', '"yes"'),
         ('run.instructions', '42'),
         ('run.permissions', '"sometimes"'),
@@ -1389,8 +1413,9 @@ async def test_saved_background_compaction_loads_in_builds_with_and_without_the_
 
     [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
-    chain = entry.loaded.plugin.chain
-    assert (chain.max_fraction, chain.background_start) == (0.7, background_start)
+    threshold, chain, *_ = entry.loaded.capabilities
+    assert await compacts_past_share(threshold, 0.7)
+    assert isinstance(chain, FallbackCompaction) and chain.background_start == background_start
     assert entry.ignored == (
         None
         if supported
@@ -1404,9 +1429,9 @@ async def test_saved_background_compaction_loads_in_builds_with_and_without_the_
 @pytest.mark.parametrize(
     ('stored', 'supported', 'trigger'),
     [
-        ('{"threshold": 0.7}', True, (None, 0.7)),
-        ('{"threshold": 0.7, "threshold_tokens": 150000}', True, (150_000, None)),
-        ('{"threshold": 0.7, "threshold_tokens": 150000}', False, (None, 0.7)),
+        ('{"threshold": 0.7}', True, 0.7),
+        ('{"threshold": 0.7, "threshold_tokens": 150000}', True, CompactionThreshold(tokens=150_000)),
+        ('{"threshold": 0.7, "threshold_tokens": 150000}', False, 0.7),
     ],
     ids=['saved-before-threshold-tokens', 'this-build', 'build-without-threshold-tokens'],
 )
@@ -1415,7 +1440,7 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
     monkeypatch: pytest.MonkeyPatch,
     stored: str,
     supported: bool,
-    trigger: tuple[int | None, float | None],
+    trigger: CompactionThreshold | float,
 ) -> None:
     """A build lacking the feature drops a saved `threshold_tokens` and compacts at `threshold` again."""
     store = SettingsStore(tmp_path / 'settings.db')
@@ -1446,8 +1471,12 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
 
     [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
-    chain = entry.loaded.plugin.chain
-    assert (chain.max_tokens, chain.max_fraction) == trigger
+    threshold = entry.loaded.capabilities[0]
+    if isinstance(trigger, float):
+        # Of the model's window, or of 200k for a model without one.
+        assert await compacts_past_share(threshold, trigger)
+    else:
+        assert threshold == trigger
     assert entry.ignored == (
         None
         if supported
@@ -2353,6 +2382,25 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     inputs = {key: value for key, value in saved.items() if key.startswith('input.')}
     assert len(inputs) == 5
     assert SettingsStore(store.path).overrides() == inputs
+
+
+def test_acp_sub_agents_setting_defaults_false_and_survives_older_builds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    assert store.load().acp_sub_agents is False
+    store.set('acp.sub_agents', True)
+    assert SettingsStore(store.path).load().acp_sub_agents is True
+
+    older = {key: field for key, field in SETTING_FIELDS.items() if key != 'acp.sub_agents'}
+    with monkeypatch.context() as build:
+        build.setattr('pydantic_ai_pax.config.SETTING_FIELDS', older)
+        build.setattr('pydantic_ai_pax.config.settings_store.SETTING_FIELDS', older)
+        older_store = SettingsStore(store.path)
+        assert older_store.overrides() == {}
+        older_store.set('display.thinking', False)
+        older_store.reset('display.thinking')
+    assert SettingsStore(store.path).overrides() == {'acp.sub_agents': True}
 
 
 async def test_extended_input_bindings_stay_compatible_with_v278_and_future_builds(tmp_path: Path) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
@@ -89,7 +90,9 @@ the execution attempt goes on growing across the runs a model error's `retry_aft
 
 
 def _returning_retry_after(
-    step: Callable[..., Awaitable[object]], config: StepConfig
+    step: Callable[..., Awaitable[object]],
+    config: StepConfig,
+    should_retry: _ShouldRetry,
 ) -> Callable[..., Awaitable[object]]:
     """Make a model step return the wait a model error asked for, rather than fail into DBOS's in-step retry.
 
@@ -97,7 +100,7 @@ def _returning_retry_after(
     doesn't remember. Returning the wait instead records the failed attempt, and lets workflow code wait it with a
     durable `DBOS.sleep_async` before attempting the step again; see `DBOSBoundOperation._step_waiting_retry_after`.
     The wait is capped at the step's own backoff for the attempt or a minute, whichever is longer. On the step's last
-    attempt, or for an error that asked for no wait or that a retry can't fix, the step fails as before.
+    attempt, or for an error that asked for no wait or that `should_retry` won't retry, the step fails as before.
     """
     interval = config.get('interval_seconds', _DBOS_DEFAULT_INTERVAL_SECONDS)
     backoff_rate = config.get('backoff_rate', _DBOS_DEFAULT_BACKOFF_RATE)
@@ -113,7 +116,6 @@ def _returning_retry_after(
             status = DBOS.step_status
             if (
                 attempts_before is None
-                or is_non_retryable(error)
                 or status is None
                 or status.current_attempt is None
                 or status.max_attempts is None
@@ -123,7 +125,8 @@ def _returning_retry_after(
             attempt = attempts_before + status.current_attempt
             backoff = min(interval * backoff_rate**attempt, _DBOS_MAX_RETRY_INTERVAL_SECONDS)
             delay = model_error_retry_after(error, maximum=max(backoff, _MINIMUM_RETRY_AFTER_CAP))
-            if delay is None:
+            # Without a wait to return, DBOS's own retry loop asks `should_retry`, so it isn't asked here as well.
+            if delay is None or not await should_retry.allows_retry(error):
                 raise
             return _RetryAfterWait(pydantic_ai_retry_after=delay, attempts=status.current_attempt + 1)
         finally:
@@ -133,9 +136,29 @@ def _returning_retry_after(
     return model_step
 
 
-def _should_retry(error: BaseException) -> bool:
-    """DBOS's `should_retry` for a step with `retries_allowed`: a retry can't fix a non-retryable error."""
-    return not is_non_retryable(error)
+class _ShouldRetry:
+    """DBOS's `should_retry` for a step with `retries_allowed`: a retry can't fix a non-retryable error.
+
+    Any other error is retried if the `should_retry` from the user's `StepConfig`, if any, allows it.
+    """
+
+    def __init__(self, user_should_retry: Callable[[BaseException], bool | Awaitable[bool]] | None) -> None:
+        self._user_should_retry = user_should_retry
+
+    def __call__(self, error: BaseException) -> bool | Awaitable[bool]:
+        if is_non_retryable(error):
+            return False
+        return True if self._user_should_retry is None else self._user_should_retry(error)
+
+    async def allows_retry(self, error: BaseException) -> bool:
+        """Whether to attempt a model step again after `error`, for the model step to decide before DBOS does.
+
+        An error this declines is re-raised into DBOS's retry loop, which asks `should_retry` about it again.
+        """
+        retry = self(error)
+        if inspect.isawaitable(retry):
+            return await retry
+        return retry
 
 
 def _retry_after_wait(payload: object) -> tuple[float, int] | None:
@@ -270,14 +293,14 @@ class DBOSOperationBackend(RegisteredOperationBackend[StepConfig]):
             # step signatures shipped. New operation ids use this generic shape and need no edits here.
             step, dispatch = self._bind_generic(operation)
 
-        retry_after_max_attempts: int | None = None
-        if isinstance(operation.operation_id, _MODEL_OPERATION_IDS) and config.get('retries_allowed'):
-            step = _returning_retry_after(step, config)
-            retry_after_max_attempts = config.get('max_attempts', _DBOS_DEFAULT_MAX_ATTEMPTS)
-
         step_options: StepOptions = {'name': name, **config}
+        retry_after_max_attempts: int | None = None
         if config.get('retries_allowed'):
-            step_options['should_retry'] = _should_retry
+            should_retry = _ShouldRetry(config.get('should_retry'))
+            step_options['should_retry'] = should_retry
+            if isinstance(operation.operation_id, _MODEL_OPERATION_IDS):
+                step = _returning_retry_after(step, config, should_retry)
+                retry_after_max_attempts = config.get('max_attempts', _DBOS_DEFAULT_MAX_ATTEMPTS)
         bound_operation = DBOSBoundOperation(
             operation,
             step=step,

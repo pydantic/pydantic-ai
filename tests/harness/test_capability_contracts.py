@@ -108,6 +108,10 @@ _GENERATED_ID = re.compile(r'\b[0-9a-f]{8}\b')
 """An ID a tool generates at random, such as a `Planning` step's, which no two runs share."""
 
 
+_PREFIX = 'p'
+"""The prefix the `renamed` contract runs a case's tools under."""
+
+
 def _comparable(content: object, directory: Path) -> object:
     """`content` with the run's directory written as `<dir>` and each generated ID as `<id>`."""
     if not isinstance(content, str):
@@ -132,24 +136,36 @@ async def _run_calls(
     assert case.calls is not None
     capabilities = await build_calls(case.calls.build, directory)
     if prefixed:
-        capabilities = [capability.prefix_tools('p') for capability in capabilities]
+        capabilities = [capability.prefix_tools(_PREFIX) for capability in capabilities]
     if authority is not None:
         capabilities = [capability.with_authority(authority) for capability in capabilities]
-    model = OneCallPerResponse(case.calls.made, prefix='p_' if prefixed else '').model
+    model = OneCallPerResponse(case.calls.made, prefix=f'{_PREFIX}_' if prefixed else '').model
     # Streamed, so a tool that emits a capability event has a handler to deliver it to.
     return await Agent(model, capabilities=capabilities).run(
         'go', event_stream_handler=drain_events, usage_limits=usage_limits
     )
 
 
+def _unprefixed(content: object, names: dict[str, str]) -> object:
+    if not isinstance(content, str):
+        return content
+    for prefixed, plain in names.items():
+        content = content.replace(prefixed, plain)
+    return content
+
+
 async def _tool_results(case: CapabilityCase, directory: Path, *, prefixed: bool) -> list[tuple[str, str, object]]:
     """How each call ended, and what it returned or the retry it asked for, as `_comparable` writes it."""
     result = await _run_calls(case, directory, prefixed=prefixed)
+    assert case.calls is not None
+    # A reply that quotes its tool by the name the model sees, as `BackgroundTools`' acknowledgement does, is the same
+    # reply under a prefix.
+    names = {f"'{_PREFIX}_{name}'": f"'{name}'" for name, _ in case.calls.made} if prefixed else {}
     return [
         (
             part.tool_call_id,
             part.outcome,
-            _comparable(part.content, directory),
+            _comparable(_unprefixed(part.content, names), directory),
         )
         for message in result.all_messages()
         if isinstance(message, ModelRequest)
@@ -591,6 +607,30 @@ async def test_a_nested_run_on_a_durable_case_model_is_answered_and_counted() ->
         REQUESTS.clear()
 
 
+@pytest.mark.parametrize(
+    'name',
+    [
+        pytest.param(name, marks=pytest.mark.moves_cache_prefix(reason=reason))
+        if (reason := case.calls.moves_cache_prefix)
+        else pytest.param(name)
+        for name, case in sorted(CASES.items())
+        if name in PUBLIC and case.calls is not None
+    ],
+)
+async def test_follow_ups_counts_the_requests_past_the_calls(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that makes a case's calls one per response sends one request per call, one per follow-up and one to
+    answer, which is what `journal_breaks` expects of a durable run: checked here without an engine installed."""
+    case = CASES[name]
+    for key, value in case.env.items():
+        monkeypatch.setenv(key, value)
+    result = await _run_calls(case, tmp_path / 'run')
+    assert case.calls is not None
+    responses = sum(isinstance(message, ModelResponse) for message in result.all_messages())
+    assert responses == len(case.calls.made) + case.calls.follow_ups + 1
+
+
 async def test_each_nested_run_request_of_a_durable_case_is_counted_under_its_own_key() -> None:
     """A second request is numbered, so a case pins how many its calls make, and a repeated one adds a key.
 
@@ -619,18 +659,32 @@ def test_a_drifted_journal_breaks_the_durable_contracts() -> None:
 
     def read(units: list[str]) -> list[str]:
         return journal_breaks(
-            units, prefix='a__', model_request='model.request', calls=1, expected=expected, engine='dbos'
+            units, prefix='a__', model_request='model.request', calls=1, follow_ups=0, expected=expected, engine='dbos'
         )
 
     assert read(recorded) == []
+    # A follow-up adds a request: one per call, one per follow-up and one to answer.
+    follow_up = journal_breaks(
+        [*recorded, 'a__model.request'],
+        prefix='a__',
+        model_request='model.request',
+        calls=1,
+        follow_ups=1,
+        expected=expected,
+        engine='dbos',
+    )
+    assert follow_up == []
+    assert journal_breaks(
+        recorded, prefix='a__', model_request='model.request', calls=1, follow_ups=1, expected=expected, engine='dbos'
+    ) == ['the run recorded 2 `model.request` units, not one per call, one per follow-up and one to answer']
     renamed = ['a__model.request', 'a__capability__memory.write', 'a__model.request']
     assert len(read(renamed)) == 1
     assert len(read(['a__model.request', 'a__model.request'])) == 1, 'a dropped unit breaks them'
     assert read(['a__capability__memory.write_memory', 'a__model.request']) == [
-        'the run recorded 1 `model.request` units, not one per call and one to answer'
+        'the run recorded 1 `model.request` units, not one per call, one per follow-up and one to answer'
     ]
     assert read([*recorded, 'a__model.request', 'a__capability__memory.read_memory']) == [
-        'the run recorded 3 `model.request` units, not one per call and one to answer',
+        'the run recorded 3 `model.request` units, not one per call, one per follow-up and one to answer',
         "the calls record `dbos=('capability__memory.write_memory', 'capability__memory.read_memory')`, not "
         "('capability__memory.write_memory',). A recorded name is what a workflow from an earlier release replays by: "
         'change the case only with a compatibility note (agent_docs/capability-conformance.md, "Durable execution")',
@@ -702,7 +756,7 @@ def test_pending_calls_backfill() -> None:
     no PR raises it.
     """
     pending = sorted(name for name, exempt in DECLARES_CALLS.exempt.items() if exempt.reason.startswith(PENDING_CALLS))
-    assert len(pending) == 11, pending
+    assert len(pending) == 9, pending
 
 
 KEYWORD_ONLY_AFTER_THE_SUBJECT = (

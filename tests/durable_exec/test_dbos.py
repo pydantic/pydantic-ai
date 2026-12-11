@@ -168,7 +168,6 @@ from pydantic_ai.durable_exec.dbos._operation_backend import (
     _DBOS_DEFAULT_BACKOFF_RATE,  # pyright: ignore[reportPrivateUsage]
     _DBOS_DEFAULT_INTERVAL_SECONDS,  # pyright: ignore[reportPrivateUsage]
     _DBOS_DEFAULT_MAX_ATTEMPTS,  # pyright: ignore[reportPrivateUsage]
-    _should_retry,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 
@@ -762,7 +761,7 @@ async def test_complex_agent_run_in_workflow(allow_model_requests: None, dbos: D
                             children=[
                                 BasicSpan(content='ctx.run_step=1'),
                                 BasicSpan(
-                                    content='{"part": {"tool_name": "get_country", "content": "Mexico", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
+                                    content='{"part": {"tool_name": "get_country", "content": "Mexico", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
                                 ),
                             ],
                         ),
@@ -771,7 +770,7 @@ async def test_complex_agent_run_in_workflow(allow_model_requests: None, dbos: D
                             children=[
                                 BasicSpan(content='ctx.run_step=1'),
                                 BasicSpan(
-                                    content='{"part": {"tool_name": "get_product_name", "content": "Pydantic AI", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
+                                    content='{"part": {"tool_name": "get_product_name", "content": "Pydantic AI", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
                                 ),
                             ],
                         ),
@@ -825,7 +824,7 @@ async def test_complex_agent_run_in_workflow(allow_model_requests: None, dbos: D
                             children=[
                                 BasicSpan(content='ctx.run_step=2'),
                                 BasicSpan(
-                                    content='{"part": {"tool_name": "get_weather", "content": "sunny", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
+                                    content='{"part": {"tool_name": "get_weather", "content": "sunny", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
                                 ),
                             ],
                         ),
@@ -983,7 +982,7 @@ async def test_complex_agent_run_in_workflow(allow_model_requests: None, dbos: D
                             children=[
                                 BasicSpan(content='ctx.run_step=3'),
                                 BasicSpan(
-                                    content='{"part": {"tool_name": "final_result", "content": "Final result processed.", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "event_kind": "output_tool_result"}'
+                                    content='{"part": {"tool_name": "final_result", "content": "Final result processed.", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "event_kind": "output_tool_result"}'
                                 ),
                             ],
                         ),
@@ -6309,7 +6308,14 @@ def test_dbos_durability_event_stream_handler_step_config(monkeypatch: pytest.Mo
         capabilities=[DBOSDurability(event_stream_handler=handler, event_stream_handler_step_config=config)],
     )
     # A step that allows retries gets a `should_retry` that refuses to retry a non-retryable error.
-    assert ('event_handler_config__event_stream_handler', {**config, 'should_retry': _should_retry}) in registered_steps
+    [registered] = [
+        step_config for name, step_config in registered_steps if name == 'event_handler_config__event_stream_handler'
+    ]
+    should_retry = registered.pop('should_retry')
+    assert registered == config
+    assert callable(should_retry)
+    assert should_retry(RuntimeError('connection lost')) is True
+    assert should_retry(UserError('misconfigured')) is False
 
 
 async def test_dbos_durability_event_stream_handler(dbos: DBOS) -> None:
@@ -9370,6 +9376,8 @@ async def test_dbos_compaction_threshold_decides_the_same_on_recovery(
 ) -> None:
     """`CompactionThreshold` decides in the workflow with the context window the model step recorded.
 
+    It's scoped to the native compaction, so the capability ahead of it is never asked, on recovery too.
+
     The first request has no recorded window, so it measures with the one the model reports and warns once. Its step
     records the window on its response, and the tool call it made reported 880 tokens of a 1000-token window, past the
     default 85%, so the run compacts before its next request. Recovering from the compaction step after the model's
@@ -9401,10 +9409,18 @@ async def test_dbos_compaction_threshold_decides_the_same_on_recovery(
             context_window=1000, supports_compaction_on_demand=True, compaction_instructions='replaces_prompt'
         ),
     )
+
+    class Unasked(AbstractCapability[Any]):
+        async def compact_history(
+            self, ctx: RunContext[Any], request: CompactionRequest
+        ) -> CompactionResult | None:  # pragma: no cover
+            raise AssertionError('the threshold is scoped to the native compaction')
+
+    native = NativeCompaction()
     agent = Agent(
         model,
         name='durability_compaction_threshold',
-        capabilities=[CompactionThreshold(), NativeCompaction(), DBOSDurability()],
+        capabilities=[CompactionThreshold(capability=native), Unasked(), native, DBOSDurability()],
     )
 
     @agent.tool_plain

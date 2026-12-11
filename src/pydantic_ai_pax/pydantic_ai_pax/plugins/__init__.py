@@ -17,11 +17,11 @@ from rich.console import Console, RenderableType
 from termflow.tui.completion import CompleteEvent, Completion, Document
 from typing_extensions import TypeVar as DefaultTypeVar, deprecated, get_original_bases
 
-from pydantic_ai import AgentRunResult, AgentStreamEvent
+from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, CompactionRunResult
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
-from pydantic_ai.messages import BinaryContent, ModelMessage
+from pydantic_ai.messages import BinaryContent, CompactionReason, ModelMessage
 from pydantic_ai.models import Model
 from pydantic_ai.providers import infer_provider_class
 from pydantic_ai.settings import ModelSettings
@@ -196,6 +196,26 @@ class Conversation(Protocol):
 
     async def commit_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Persist and publish a between-turn history replacement."""
+        ...
+
+    async def compact_history(
+        self,
+        *,
+        focus: str | None = None,
+        reason: CompactionReason = 'manual',
+        capabilities: Sequence[AgentCapability[object]] = (),
+    ) -> CompactionRunResult:
+        """Compact the retained history through the conversation's agent, committing only when compacted.
+
+        Runs `AbstractAgent.compact_history` with the conversation's messages, instructions, tools, model,
+        and settings, plus any extra `capabilities`. Commits and persists the result only when at least one
+        capability compacts (`result.compactions` is non-empty). Raises `RuntimeError` during a running turn.
+
+        `capabilities` is typed `AgentCapability[object]` because deps are contravariant: a capability that
+        does not depend on deps (such as an inline `NativeCompaction()`) is accepted by either `Session` or
+        `Transcript`. A capability typed for the session's deps, such as one a plugin stores from
+        `get_capabilities`, must be constructed so it infers as `object` here, or it will not type-check.
+        """
         ...
 
     @property
@@ -780,6 +800,25 @@ class Transcript:
     async def commit_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Publish an in-memory history replacement."""
         self.replace_messages(messages)
+
+    async def compact_history(
+        self,
+        *,
+        focus: str | None = None,
+        reason: CompactionReason = 'manual',
+        capabilities: Sequence[AgentCapability[None]] = (),
+    ) -> CompactionRunResult:
+        """Compact the retained history with an isolated `Agent` on `model`, committing only when compacted."""
+        async with Agent(self.model, deps_type=type(None), capabilities=capabilities) as agent:
+            result = await agent.compact_history(
+                self._messages,
+                focus=focus,
+                reason=reason,
+                conversation_id=self.conversation_id,
+            )
+        if result.compactions:
+            await self.commit_messages(result.all_messages())
+        return result
 
     async def resolved_model(self) -> Model | str | None:
         """The `model` given at construction."""

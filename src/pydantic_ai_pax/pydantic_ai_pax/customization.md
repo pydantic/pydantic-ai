@@ -731,9 +731,9 @@ or deps_schema and no deps is refused at launch. For that session only (without
 changing saved settings), Pax loads no plugins (no built-in Coder/ask_user,
 user, or project plugins) and /plugins reports them off. The agent keeps its
 model unless -m or PAX_MODEL/CLAI_MODEL overrides it (saved/project models do
-not). Code mode starts off until /set run.code_mode true. -p, --resume, and
---worktree work as usual; --agent cannot combine with the config or plugins
-subcommands. Use a launcher to pass plugins or builtin_plugins.
+not). Code mode starts off until /set run.code_mode true. -p and --resume work
+as usual; --worktree, config and plugins reject --agent. Use a launcher to pass
+plugins or builtin_plugins. Pax adds no workspace: use LocalWorkspace('.').
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
@@ -766,7 +766,7 @@ without the prefix and runs in a worker thread before every run with that
 model, so it may read the keyring; raise UserError with setup instructions
 when it cannot build the model. The prefix starts with a lowercase letter,
 followed by lowercase letters, digits, and hyphens. A prefix Pydantic AI or
-Pax already runs, aliases like openai-chat included, is rejected with
+Pax runs (openai-chat, deepinfra, orcarouter, refuseless, synthetic) raises
 ValueError.
 
 `/effort` shows the active model's configured reasoning effort and supported values.
