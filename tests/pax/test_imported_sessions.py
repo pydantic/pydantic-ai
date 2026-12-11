@@ -345,8 +345,10 @@ def parts(messages: Sequence[ModelMessage]) -> list[tuple[str, list[str]]]:
 def context(part: ModelRequestPart | ModelResponsePart) -> tuple[str, str]:
     """The kind and text of imported context, whether a part from `imported_parts` or the metadata form."""
     # Every imported context is one of these, which narrows out the response parts.
-    assert isinstance(part, ImportNotePart | ImportedPart | UserPromptPart) and is_imported_context(part)
-    kind = imported_kind(part)
+    assert isinstance(part, ImportNotePart | ImportedPart | UserPromptPart)
+    request_part: ModelRequestPart = part
+    assert is_imported_context(request_part)
+    kind = imported_kind(request_part)
     assert kind is not None
     if isinstance(part, CapabilityPart):
         content = part.model_content()
