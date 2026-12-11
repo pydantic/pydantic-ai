@@ -428,6 +428,7 @@ class TestSnapshotHistorySource:
                 ),
                 id='wrong-marker',
             ),
+            # Core rejects a provider's compaction part in a request, so it only appears in a response.
             pytest.param(
                 ModelResponse(
                     parts=[
