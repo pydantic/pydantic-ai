@@ -39,6 +39,7 @@ from pydantic_ai_pax.plugins import (
     _HANDLERS,  # pyright: ignore[reportPrivateUsage] -- same package
     ComposerAnswerer,
     Conversation,
+    Decoration,
     DepsT,
     ForkInfo,
     FullScreen,
@@ -64,6 +65,7 @@ from pydantic_ai_pax.plugins import (
     TaskCatalog,
     TaskRenderer,
     Transcript,
+    TranscriptBlock,
     TurnStart,
     bare_screen,
     collect,
@@ -93,6 +95,7 @@ from pydantic_ai_pax.plugins.process_plugins import (
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
@@ -701,6 +704,11 @@ class SessionPlugins(Generic[DepsT]):
         def here() -> PluginHost[None]:
             return here_plugins()._base
 
+        def here_decorate(owner: str, block: TranscriptBlock, decoration: Decoration | None) -> None:
+            surface = here().console.file
+            if isinstance(surface, PromptSurface):
+                surface.transcript.decorate(owner, decoration, part=block.part)
+
         async def ask_here(
             request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
         ) -> AskUserResponse | None:
@@ -743,6 +751,7 @@ class SessionPlugins(Generic[DepsT]):
             composer=ask_here if process else self._composer,
             append_to_draft=(lambda text: here().append_to_draft(text)) if process else self._append_to_draft,
             transcript_blocks=(lambda: here().transcript_blocks()) if process else None,
+            decorate=(lambda block, decoration: here_decorate(name, block, decoration)) if process else None,
         )
         return host
 
@@ -915,6 +924,8 @@ class SessionPlugins(Generic[DepsT]):
                     await self.end(name, loaded, reason=reason)
 
     def _drop(self, entry: PluginEntry[DepsT]) -> None:
+        if isinstance(surface := self._console.file, PromptSurface):
+            surface.transcript.decorate(entry.name, None)
         if entry.loaded is not None:
             self._commands.unregister(entry.loaded.commands)
         entry.loaded = None

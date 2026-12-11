@@ -50,6 +50,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     merge_auxiliary_usage,
     usage_from_messages,
 )
+from pydantic_ai_pax.ui.prompt.decoration import Decoration
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
@@ -86,6 +87,7 @@ __all__ = (
     'Conversation',
     'ConversationChanged',
     'ConversationDeleted',
+    'Decoration',
     'ConversationDeletedReason',
     'DepsT',
     'Dialogs',
@@ -1261,6 +1263,7 @@ class PluginHost(Generic[DepsT]):
         composer: ComposerAnswerer | None = None,
         append_to_draft: Callable[[str], bool] | None = None,
         transcript_blocks: Callable[[], Sequence[TranscriptBlock]] | None = None,
+        decorate: Callable[[TranscriptBlock, Decoration | None], None] | None = None,
     ) -> None:
         """`settings` is the raw JSON from `plugins add`; validate it with `settings(Model)`.
 
@@ -1320,11 +1323,12 @@ class PluginHost(Generic[DepsT]):
         self._composer = composer
         self._append_to_draft = append_to_draft
         self._transcript_blocks = transcript_blocks
+        self._decorate = decorate
         self.live = live
         """Every live session of this Pax, for a plugin with `scope = 'process'`; `None` for any other.
 
         Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
-        `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`, `idle`,
+        `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `decorate`, `wake`, `can_wake`, `idle`,
         `interrupt`, `full_screen`, and `ask_in_composer` follow `live.current()`, the session whose moment, command,
         or run is being handled, else the session that loaded it. Its other attributes, such as `conversation`,
         `status` and `console`, name the session that loaded it. Once that one has closed, both follow the oldest live
@@ -1399,6 +1403,19 @@ class PluginHost(Generic[DepsT]):
             return ()
         messages = self.conversation.messages
         return [block for part in surface.transcript.parts() if (block := transcript_block(part, messages))]
+
+    def decorate(self, block: TranscriptBlock, decoration: Decoration | None) -> None:
+        """Draw this plugin's highlights and notes on `block`, replacing what it drew before; `None` removes them.
+
+        Decorations last as long as the block is on screen and the plugin is loaded, and are not saved:
+        draw them again in `on_conversation_changed`. Without a live transcript this does nothing.
+        """
+        if self._decorate is not None:
+            self._decorate(block, decoration)
+            return
+        surface = self.console.file
+        if isinstance(surface, PromptSurface):
+            surface.transcript.decorate(self.name, decoration, part=block.part)
 
     def append_to_draft(self, text: str, /) -> bool:
         """Append `text` to the prompt's draft, after any text already there.

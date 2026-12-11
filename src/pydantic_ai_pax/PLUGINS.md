@@ -3522,6 +3522,15 @@ tool output, or a part still streaming, and not text the compact view folded int
 Mouse selection exists only on the alternate screen, and a selection whose words Pax cannot find in
 the Markdown source is not reported. The selection is copied to the clipboard either way.
 
+### Drawing on an answer
+
+`host.decorate(block, Decoration(highlights=..., notes=...))` underlines ranges of an answer already
+on screen and shows dimmed lines under it. `block` comes from `host.transcript_blocks()` or
+`event.block` in `on_transcript_selection`, and `highlights` are ranges of its Markdown source. Each
+call replaces what this plugin drew on the block before; pass `None` to remove it. Decorations last
+while the block is on screen and the plugin is loaded, and are not saved with the conversation, so
+draw them again after resuming one.
+
 ## Image input
 
 Clipboard and image-path paste are part of the shell's prompt editor, not a plugin

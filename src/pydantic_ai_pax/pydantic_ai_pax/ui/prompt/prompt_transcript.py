@@ -16,6 +16,7 @@ from rich.text import Text
 from termflow.ansi.utils import ANSI_ESCAPE_RE, visible_length
 
 from pydantic_ai.messages import TextPart
+from pydantic_ai_pax.ui.prompt.decoration import Decoration, underline
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.recolor import recolor
 from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
@@ -326,6 +327,8 @@ class MarkdownBlock(io.StringIO):
         self.details = False
         self.part: TextPart | None = None
         """The assistant text part this block shows, set once the part ends."""
+        self.decorations: dict[str, Decoration] = {}
+        """What each plugin draws on the part, by plugin name."""
         self._key = (width, theme.name())
         self._stream = _Lines(max_chars=max_chars, max_lines=max_lines)
         self.changed: Callable[[], None] = _ignore
@@ -353,6 +356,7 @@ class MarkdownBlock(io.StringIO):
         vars(block).setdefault('expanded', None)
         vars(block).setdefault('details', False)
         vars(block).setdefault('part', None)
+        vars(block).setdefault('decorations', {})
         vars(block).setdefault('_revision', 0)
         vars(block).setdefault('_extra_chars', 0)
         # Blocks from before a reload have no wrap flags, so render their rows again.
@@ -415,6 +419,7 @@ class MarkdownBlock(io.StringIO):
         """Drop this block's rows, e.g. when provisional text folds into a compact process block."""
         self.source = None
         self.part = None
+        self.decorations = {}
         self._stream = _Lines(max_chars=self._stream.max_chars, max_lines=self._stream.max_lines)
         self.streaming = False
         self._resized_while_streaming = False
@@ -447,7 +452,7 @@ class MarkdownBlock(io.StringIO):
         expanded = self.details and self.expanded is not None
         key = (width, theme.name(), source, self._stream.revision, self._revision, self.streaming, expanded)
         if self._rows[0] != key:
-            lines = self._lines(width=width)
+            lines = self._decorated(self._lines(width=width))
             self._rows = (key, tuple(row for line in lines for row in line.rows(width=width)))
             self._continued = tuple(flag for line in lines for flag in line.continued(width=width))
         return self._rows[1]
@@ -458,7 +463,30 @@ class MarkdownBlock(io.StringIO):
         return self._continued
 
     def printed(self, *, width: int) -> str:
-        return ''.join(line.printed(width=width) for line in self._lines(width=width))
+        return ''.join(line.printed(width=width) for line in self._decorated(self._lines(width=width)))
+
+    def _decorated(self, lines: list[_Line]) -> list[_Line]:
+        if not self.decorations or self.part is None:
+            return lines
+        ranges = [found for decoration in self.decorations.values() for found in decoration.highlights]
+        texts = underline([line.text for line in lines], source=self.part.content, ranges=ranges)
+        notes = [note for decoration in self.decorations.values() for note in decoration.notes]
+        return [
+            *(_Line(text, theme_name=line.theme_name) for text, line in zip(texts, lines)),
+            *(
+                _Line(Text(f'  {_strip_terminal_controls(note)}', style='dim'), theme_name=theme.name())
+                for note in notes
+            ),
+        ]
+
+    def decorate(self, owner: str, decoration: Decoration | None) -> None:
+        """Replace what `owner` draws on this block; `None` removes it."""
+        if decoration is None:
+            if self.decorations.pop(owner, None) is None:
+                return
+        else:
+            self.decorations[owner] = decoration
+        self.invalidate()
 
 
 _Item = _Line | MarkdownBlock
@@ -712,6 +740,12 @@ class TranscriptBuffer:
         """The finished assistant text parts retained, oldest first."""
         parts = {id(part): part for item in self.ids() if (part := self.part(item)) is not None}
         return list(parts.values())
+
+    def decorate(self, owner: str, decoration: Decoration | None, *, part: TextPart | None = None) -> None:
+        """Draw `decoration` for `owner` on the blocks showing `part`, or on every block without one."""
+        for item in self._items:
+            if isinstance(item, MarkdownBlock) and (part is None or item.part is part or item.part == part):
+                item.decorate(owner, decoration)
 
     def toggle_details(self) -> bool:
         """Switch every retained block, and those started later, between its expanded and usual rendering.
