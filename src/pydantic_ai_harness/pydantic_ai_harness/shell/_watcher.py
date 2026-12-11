@@ -35,7 +35,7 @@ from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
 from pydantic_ai.workspaces import WorkspaceError
-from pydantic_ai_harness._report_delivery import DeliveryTracker, enqueue_while_open
+from pydantic_ai_harness._report_delivery import enqueue_while_open, unregister_from_stack
 from pydantic_ai_harness.shell._capability import Shell
 from pydantic_ai_harness.shell._events import (
     BackgroundShellJob,
@@ -171,7 +171,8 @@ class ShellJobWatcher:
         self._watched: dict[str, _WatchedJob] = {}
         self._settled_jobs: dict[str, set[str]] = {}
         self._pending: dict[str, list[_CompletedJob]] = {}
-        self._delivery: DeliveryTracker[str, _CompletedJob, _RunReceiver] = DeliveryTracker()
+        self._receivers: dict[str, list[_RunReceiver]] = {}
+        self._in_flight: dict[str, tuple[str, _CompletedJob, _RunReceiver]] = {}
         self._observed: dict[str, set[str]] = {}
         self._known: dict[str, dict[str, BackgroundShellJob]] = {}
 
@@ -179,6 +180,10 @@ class ShellJobWatcher:
     def active(self) -> bool:
         """Whether this watcher is open and able to wake the session."""
         return self._group is not None and self._can_wake()
+
+    def _matches_run(self, ctx: RunContext[object]) -> bool:
+        """Whether run `ctx` is for this watcher's bound conversation, so its jobs get watched."""
+        return ctx.conversation_id is None or ctx.conversation_id == self._conversation_id()
 
     @asynccontextmanager
     async def opened(self) -> AsyncGenerator[ShellJobWatcher]:
@@ -276,7 +281,7 @@ class ShellJobWatcher:
     ) -> Generator[None]:
         """Attach an active run to drain pending job notices as `'asap'` at start and `'when_idle'` at run end."""
         receiver = _RunReceiver(deliver=deliver, dequeue=dequeue)
-        self._delivery.register(conversation_id, receiver)
+        self._receivers.setdefault(conversation_id, []).append(receiver)
         failed = False
         queue_closed_at_start = False
         try:
@@ -288,12 +293,17 @@ class ShellJobWatcher:
         finally:
             if failed:
                 self._observed.pop(conversation_id, None)
-            for cid, completion in self._delivery.unregister(conversation_id, receiver):
+            unregister_from_stack(self._receivers, conversation_id, receiver)
+            for cid, completion in [
+                (entry[0], entry[1])
+                for enqueue_id, entry in list(self._in_flight.items())
+                if entry[2] is receiver and self._in_flight.pop(enqueue_id, None) is not None
+            ]:
                 self._pending.setdefault(cid, []).append(completion)
             if (
                 not failed
                 and not queue_closed_at_start
-                and not self._delivery.has_receivers(conversation_id)
+                and not self._receivers.get(conversation_id)
                 and self._pending.get(conversation_id)
             ):
                 self._wake_if_active(conversation_id)
@@ -308,7 +318,7 @@ class ShellJobWatcher:
         cid = conversation_id or self._conversation_id()
         for job_id in self._observed.pop(cid, set()):
             self.on_job_collected(job_id, conversation_id=cid)
-        receiver = self._delivery.active(cid)
+        receiver = (self._receivers.get(cid) or [None])[-1]
         if receiver is None or not self._pending.get(cid):
             return
         self._drain_pending(cid, receiver, priority='when_idle')
@@ -371,7 +381,8 @@ class ShellJobWatcher:
 
     def _acknowledge(self, enqueue_id: str) -> None:
         """Mark an enqueued `ShellJobFinishedPart` as delivered into message history."""
-        acked = self._delivery.acknowledge(enqueue_id)
+        acked_entry = self._in_flight.pop(enqueue_id, None)
+        acked = acked_entry[:2] if acked_entry else None
         if acked is not None:
             conversation_id, completion = acked
             self._settled_jobs.setdefault(conversation_id, set()).add(completion.job_id)
@@ -434,7 +445,7 @@ class ShellJobWatcher:
         if completion.job_id in self._settled_jobs.get(conversation_id, set()):
             return
         self._pending.setdefault(conversation_id, []).append(completion)
-        if not self._delivery.has_receivers(conversation_id):
+        if not self._receivers.get(conversation_id):
             self._wake_if_active(conversation_id)
 
     def _deliver_to_receiver(
@@ -447,7 +458,7 @@ class ShellJobWatcher:
     ) -> bool:
         enqueue_id = receiver.deliver(completion, priority)
         if enqueue_id is not None:
-            self._delivery.record(enqueue_id, key=conversation_id, item=completion, receiver=receiver)
+            self._in_flight[enqueue_id] = (conversation_id, completion, receiver)
             return True
         return False
 
@@ -473,13 +484,10 @@ class ShellJobWatcher:
         job_id: str | None,
         conversation_id: str | None,
     ) -> None:
-        matching = self._delivery.drop(
-            lambda cid, item: (
-                (job_id is None or item.job_id == job_id) and (conversation_id is None or cid == conversation_id)
-            )
-        )
-        for enqueue_id, _cid, _completion, receiver in matching:
-            receiver.dequeue(enqueue_id)
+        for enqueue_id, (cid, item, receiver) in list(self._in_flight.items()):
+            if (job_id is None or item.job_id == job_id) and (conversation_id is None or cid == conversation_id):
+                del self._in_flight[enqueue_id]
+                receiver.dequeue(enqueue_id)
 
 
 class ShellJobReports(AbstractCapability[object]):
@@ -533,7 +541,9 @@ class ShellJobReports(AbstractCapability[object]):
         """Tell the model about automatic background-job notifications when active, cache-safely."""
 
         def _instructions(ctx: RunContext[object]) -> InstructionPart:
-            has_shell, has_start = _launch_tool_kinds(ctx) if self.watcher.active else (False, False)
+            has_shell, has_start = (
+                _launch_tool_kinds(ctx) if (self.watcher.active and self.watcher._matches_run(ctx)) else (False, False)
+            )
             text = _JOB_NOTIFICATION_HINT if (has_shell or has_start) else ''
             return InstructionPart(text, dynamic=True, name='notifications', on_change='append')
 
@@ -541,7 +551,7 @@ class ShellJobReports(AbstractCapability[object]):
 
     async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         """Replace the `shell` description's no-notification sentence while this watcher notifies."""
-        if not self.watcher.active:
+        if not self.watcher.active or not self.watcher._matches_run(ctx):
             return tool_defs
         has_shell, _has_start = _launch_tool_kinds(ctx)
         if not has_shell:

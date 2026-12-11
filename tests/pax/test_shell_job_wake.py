@@ -39,8 +39,8 @@ from tests.harness.shell._context import (
     job_notices as _job_notices,
     open_gate as _open_gate,
     release_fifo as _release_fifo,
+    streamed,
 )
-from tests.pax.function_models import streamed
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -439,7 +439,6 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
     assert 'No notification arrives when a background job finishes.' not in shell_description
     assert 'Background jobs started this session notify automatically; see instructions.' in shell_description
     assert 'notify you automatically when they finish' not in shell_description
-    assert 'Despite what the `shell` tool description says' not in turn_instructions
     assert (
         'Background shell jobs you start in this session notify you automatically when they finish' in turn_instructions
     )

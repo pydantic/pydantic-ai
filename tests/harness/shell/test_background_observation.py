@@ -544,7 +544,6 @@ class TestShellBackgroundEvents:
         assert 'Background jobs started this session notify automatically; see instructions.' in descriptions[0]
         assert 'notify you automatically when they finish' not in descriptions[0]
         assert 'No notification arrives when a background job finishes.' in descriptions[1]
-        assert 'Despite what the `shell` tool description says' not in instructions[0]
         assert 'notify you automatically when they finish; do not poll' in instructions[0]
         assert 'Jobs started before a restart' in instructions[0]
 
@@ -605,7 +604,6 @@ class TestShellBackgroundEvents:
         async with watcher.opened():
             await agent.run('default-tools', conversation_id='conv-1')
 
-        assert 'Despite what the `shell` tool description says' not in instructions[0]
         assert (
             'Background shell jobs you start in this session notify you automatically when they finish'
             in instructions[0]

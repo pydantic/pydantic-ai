@@ -1,30 +1,21 @@
 """Function-models shared by the Pax plugin tests."""
 
-from collections.abc import AsyncIterator, Awaitable, Callable
-from inspect import isawaitable
+from collections.abc import AsyncIterator, Callable
 
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
 
-def streamed(
-    respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse | Awaitable[ModelResponse]],
-) -> FunctionModel:
+def streamed(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) -> FunctionModel:
     """Speculative runs stream, so replay each response as one delta per part."""
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-        result = respond(messages, info)
-        response = await result if isawaitable(result) else result
-        for index, part in enumerate(response.parts):
+        for index, part in enumerate(respond(messages, info).parts):
             if isinstance(part, TextPart):
                 yield part.content
             else:
                 assert isinstance(part, ToolCallPart)
-                yield {
-                    index: DeltaToolCall(
-                        name=part.tool_name, json_args=part.args_as_json_str(), tool_call_id=part.tool_call_id
-                    )
-                }
+                yield {index: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
 
     return FunctionModel(respond, stream_function=stream)
 
