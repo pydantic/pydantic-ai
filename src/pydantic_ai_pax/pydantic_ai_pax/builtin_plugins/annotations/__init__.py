@@ -94,7 +94,8 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
         if self._store is None:
             return
         shown = ' '.join(terminal_text(event.text).split())
-        quote = shown if len(shown) <= 40 else shown[:39] + '…'
+        shown_chars = 40
+        quote = shown if len(shown) <= shown_chars else shown[: shown_chars - 1] + '…'
         async with self._asking:
             async with self.host.full_screen():
                 answer = await read_line(f'"{quote}"  + - ? :name react, or type a reply: ', console=self.host.console)
@@ -145,7 +146,7 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
         assert self._store is not None
         delivered = _delivered(messages)
         texts = [
-            part.content
+            (message.run_id, part.content)
             for message in messages
             if isinstance(message, ModelResponse)
             for part in message.parts
@@ -157,7 +158,12 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
         for annotation in await self._store.pending(conversation_id):
             if annotation.id in delivered:
                 done.append(annotation.id)
-            elif not any(annotation.quote in text for text in texts):
+            elif not any(
+                annotation.quote in text
+                # A rewind cuts whole runs, so a note holds only while the run it quotes does.
+                for run_id, text in texts
+                if annotation.target is None or annotation.target.run_id in (None, run_id)
+            ):
                 done.append(annotation.id)
                 cut += 1
             else:
@@ -178,8 +184,13 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
         return f'q{1 + max((int(m[1]) for id_ in taken if (m := _ID.fullmatch(id_))), default=0)}'
 
     async def _recount(self, conversation_id: str) -> None:
-        if self._store is not None:
+        if self._store is None:
+            return
+        try:
             self._counts[conversation_id] = len(await self._store.pending(conversation_id))
+        except UserError as exc:
+            # Raising would fail the plugin's load at session start, and every later session's.
+            self.host.warn(f'Pending notes not read. {exc}')
 
     def _status_segment(self) -> str:
         count = self._counts.get(self.host.conversation.conversation_id, 0)

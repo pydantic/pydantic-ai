@@ -307,6 +307,28 @@ async def test_a_store_that_fails_costs_the_run_nothing(tmp_path: Path) -> None:
     assert 'Pending notes not delivered. Could not read or save pending annotations' in printed(plugin)
 
 
+async def test_a_rewind_drops_a_note_whose_run_was_cut_though_another_run_repeats_its_words(tmp_path: Path) -> None:
+    kept = [ModelRequest.user_text_prompt('one'), ModelResponse(parts=[TextPart('Shared words here.')], run_id='run-1')]
+    cut = [ModelRequest.user_text_prompt('two'), ModelResponse(parts=[TextPart('Shared words here.')], run_id='run-2')]
+    plugin, _, store = loaded(tmp_path, messages=[*kept, *cut])
+    for id_, run_id in (('q1', 'run-1'), ('q2', 'run-2'), ('q3', None)):
+        target = QuoteTarget(run_id=run_id, response_index=0, part_index=0, start=0, end=6)
+        await store.add('c1', Annotation(id=id_, quote='Shared words', reaction='thumbs_up', target=target))
+    await store.add('c1', Annotation(id='q4', quote='Shared words', reaction='thumbs_up'))
+    seen: list[list[ModelMessage]] = []
+    await agent_with(plugin, recording(seen)).run('again', message_history=kept, conversation_id='c1')
+    assert shown_quotes(seen[0]) == [f'<quote id="{n}" reaction="thumbs_up">' for n in ('q1', 'q3', 'q4')]
+    assert [a.id for a in await store.pending('c1')] == ['q1', 'q3', 'q4']
+
+
+async def test_a_store_that_fails_at_session_start_does_not_fail_the_plugin(tmp_path: Path) -> None:
+    plugin, _, _ = loaded(tmp_path)
+    (tmp_path / 'sessions.db').write_bytes(b'not a database' * 100)
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
+    assert 'Pending notes not read. Could not read or save pending annotations' in printed(plugin)
+    assert plugin.status_segments[0]() == ''
+
+
 async def test_a_rewind_past_a_delivery_does_not_bring_the_note_back(tmp_path: Path) -> None:
     plugin, conversation, store = loaded(tmp_path, messages=history(ANSWER))
     await store.add('c1', Annotation(id='q1', quote='Run the', reaction='thumbs_up'))
