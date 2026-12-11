@@ -1104,12 +1104,14 @@ class TestShellJobWatcherAndReports:
             # poll is parked on the gate (a duplicate watch would have polled in parallel).
             assert polls == 2
 
-            # Backoff grows: successive running polls take measurably longer than `poll_min`.
+            # Backoff doubles per running poll (poll_min, 2×, capped at poll_max): record each poll's time.
             run_polls = 0
+            run_times: list[float] = []
 
             async def always_running() -> tuple[bool, int | None]:
                 nonlocal run_polls
                 run_polls += 1
+                run_times.append(anyio.current_time())
                 return True, None
 
             watcher.on_job_started(_fake_job(job_id='f' * 32, conversation_id='conv-a', status=always_running))
@@ -1118,6 +1120,11 @@ class TestShellJobWatcherAndReports:
                 while run_polls < 4:
                     await anyio.sleep(0.005)
             watcher.on_job_collected('f' * 32, conversation_id='conv-a')
+
+            assert run_times == sorted(run_times)
+            assert run_times[1] - run_times[0] >= 0.009
+            assert run_times[2] - run_times[1] >= 0.019
+            assert run_times[3] - run_times[2] >= 0.039
 
             # A job that finishes during a run whose queue is already closed re-pends and wakes.
             def respond_ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

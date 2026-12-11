@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncGenerator, Callable, Generator
-from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Protocol
 
 import anyio
 from anyio import CancelScope, create_task_group
@@ -128,6 +128,20 @@ def _completion_part(completion: _CompletedJob) -> ShellJobFinishedPart:
     )
 
 
+class _Receiving(Protocol):
+    """Receiver attachment with the watcher's exact keyword signature, for `ShellJobReports.wrap_run`."""
+
+    def __call__(
+        self, *, conversation_id: str, deliver: _DeliverCompletion, dequeue: Callable[[str], bool]
+    ) -> Generator[None]: ...
+
+
+class _OnCollected(Protocol):
+    """`ShellJobWatcher.on_job_collected` as a plain callable, for `ShellJobReports.job_collected`."""
+
+    def __call__(self, job_id: str, *, conversation_id: str | None) -> None: ...
+
+
 def _launch_tool_kinds(ctx: RunContext[object]) -> tuple[bool, bool]:
     """Which background launch tools an active `Shell` capability on `ctx` offers: (`shell`, `start_command`)."""
     active = ctx.active_capability_ids
@@ -230,16 +244,17 @@ class ShellJobWatcher:
 
     def reports(self) -> ShellJobReports:
         """The run capability that delivers this watcher's completion notices into a run."""
-        return ShellJobReports(
+        reports = ShellJobReports(
             _drain_when_idle=self._drain_when_idle,
             _acknowledge=self._acknowledge,
             _note_observed=self._note_shell_observed,
-            _receiving=self._receiving,
             _conversation_id=self._conversation_id,
             _is_active=lambda: self.active,
             _on_backgrounded=self.on_job_started,
-            _on_collected=self.on_job_collected,
         )
+        object.__setattr__(reports, '_receiving', self._receiving)
+        object.__setattr__(reports, '_on_collected', self.on_job_collected)
+        return reports
 
     def wake_if_waiting(self) -> None:
         """Wake the active conversation when it already has pending completion notices (e.g. after resume)."""
@@ -495,11 +510,11 @@ class ShellJobReports(AbstractCapability[object]):
     _drain_when_idle: Callable[[str | None], None] = field(repr=False)
     _acknowledge: Callable[[str], None] = field(repr=False)
     _note_observed: Callable[[str | None, ToolCallPart, object], None] = field(repr=False)
-    _receiving: Callable[..., AbstractContextManager[None]] = field(repr=False)
+    _receiving: _Receiving = field(init=False, repr=False)
     _conversation_id: Callable[[], str] = field(repr=False)
     _is_active: Callable[[], bool] = field(repr=False)
     _on_backgrounded: Callable[[BackgroundShellJob], None] = field(repr=False)
-    _on_collected: Callable[..., None] = field(repr=False)
+    _on_collected: _OnCollected = field(init=False, repr=False)
     id: str | None = 'shell_job_reports'
 
     async def after_node_run(

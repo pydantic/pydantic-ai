@@ -211,10 +211,25 @@ async def test_turn_ending_with_job_still_running_keeps_watch_until_finish(tmp_p
     first_turn_done = anyio.Event()
     woken_done = anyio.Event()
 
+    async def status_fn() -> tuple[bool, int | None]:
+        if not finished.is_set():
+            return True, None
+        return False, 0
+
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal turn_step
         turn_step += 1
         if turn_step == 1:
+            # Register before the tail runs, so the watched job's output is what this run's `shell` result shows.
+            shell.shell_jobs.on_job_started(
+                _fake_job(
+                    job_id='1' * 32,
+                    conversation_id=shell.session.summary.id,
+                    tool_call_id='bg_check',
+                    output_path=str(output_path),
+                    status=status_fn,
+                )
+            )
             return ModelResponse(
                 parts=[
                     ToolCallPart(
@@ -238,23 +253,6 @@ async def test_turn_ending_with_job_still_running_keeps_watch_until_finish(tmp_p
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             shell.send_input('run build and check progress')
             await first_turn_done.wait()
-            # No step ran, so the watcher settles nothing: the watch registered below must start from this drive task.
-            cid = shell.session.summary.id
-
-            async def status_fn() -> tuple[bool, int | None]:
-                if not finished.is_set():
-                    return True, None
-                return False, 0
-
-            shell.shell_jobs.on_job_started(
-                _fake_job(
-                    job_id='1' * 32,
-                    conversation_id=cid,
-                    tool_call_id='bg_check',
-                    output_path=str(output_path),
-                    status=status_fn,
-                )
-            )
             await _wait_until_idle(shell)
             # The turn ended while the job was still running; no notice yet and the watch survives: finishing it wakes below.
             assert _job_notices(shell.session.messages) == []
