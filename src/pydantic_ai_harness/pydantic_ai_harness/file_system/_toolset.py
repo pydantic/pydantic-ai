@@ -2551,10 +2551,28 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         return entry
 
     async def _check_destination(
-        self, scope: _Scope, ctx: RunContext[AgentDepsT] | None, source_real: str, real: str, resolved: str, path: str
+        self,
+        scope: _Scope,
+        ctx: RunContext[AgentDepsT] | None,
+        source: tuple[str, str],
+        real: str,
+        resolved: str,
+        path: str,
+        *,
+        moving: bool,
     ) -> str | None:
-        """Refuse a move or copy onto its source or a directory, then check the parent as `write_file` does."""
-        if real == source_real:
+        """Refuse a move or copy onto its source or a directory, then check the parent as `write_file` does.
+
+        `source` is the source's resolved and real path. A move whose destination is spelled like its source but for
+        case, on a platform that folds case, is a case-only rename and goes ahead, as `Workspace.move` allows; one
+        reached another way, such as through a symlinked directory, is still the file itself.
+        """
+        source_resolved, source_real = source
+        paths = scope.paths
+        renames_case = (
+            moving and resolved != source_resolved and paths.normcase(resolved) == paths.normcase(source_resolved)
+        )
+        if real == source_real and not renames_case:
             raise ModelRetry(f'{path!r} is the file being moved or copied; choose another destination.')
         entry = await self._stat(scope, resolved)
         if entry is not None and entry.is_dir:
@@ -2719,7 +2737,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             if expected_hash is not None:
                 await self._check_guard(scope, source_resolved, source, expected_hash)
             if (
-                refusal := await self._check_destination(scope, ctx, source_real, real, resolved, destination)
+                refusal := await self._check_destination(
+                    scope, ctx, (source_resolved, source_real), real, resolved, destination, moving=moving
+                )
             ) is not None:
                 return refusal
             if ctx is not None:

@@ -201,6 +201,17 @@ class CaseFoldingDrive(DriveBackend):
         return super().host(ntpath.join(directory, self.names.get(name.lower(), name)))
 
 
+class RenamingCaseFoldingDrive(CaseFoldingDrive):
+    """A `CaseFoldingDrive` with a native move, which records each rename rather than making it."""
+
+    def __init__(self, drive: Path, *, names: Sequence[str]) -> None:
+        super().__init__(drive, names=names)
+        self.moves: list[tuple[str, str]] = []
+
+    async def move(self, src: str, dst: str) -> None:
+        self.moves.append((src, dst))
+
+
 class TestFileSystemOnACaseInsensitiveDrive:
     async def test_a_source_named_in_another_case_is_not_taken_for_a_symlink(self, drive: Path) -> None:
         """Windows resolves `NOTES.TXT` to `notes.txt`, its case on disk: the same file, not a link to it."""
@@ -215,3 +226,28 @@ class TestFileSystemOnACaseInsensitiveDrive:
 
         assert result.startswith('Copied')
         assert (drive / 'project' / 'copy.txt').read_text() == 'main notes\n'
+
+    async def test_a_case_only_rename_moves_the_file(self, drive: Path) -> None:
+        """`notes.txt` and `Notes.txt` are one file on Windows: renaming it is a move, not a move onto itself."""
+        backend = RenamingCaseFoldingDrive(drive, names=['notes.txt'])
+        tools = FileSystem[None](tools=['move_file'], content_hashes=False)
+
+        result = await call_tool(
+            [tools], 'move_file', {'source': 'notes.txt', 'destination': 'Notes.txt'}, workspace=backend
+        )
+
+        assert result.startswith('Moved')
+        assert backend.moves == [('C:\\project\\notes.txt', 'C:\\project\\Notes.txt')]
+
+    async def test_a_case_only_copy_is_refused(self, drive: Path) -> None:
+        """A copy onto the same file in another case would copy it onto itself."""
+        tools = FileSystem[None](tools=['copy_file'], content_hashes=False)
+
+        result = await call_tool(
+            [tools],
+            'copy_file',
+            {'source': 'notes.txt', 'destination': 'Notes.txt'},
+            workspace=CaseFoldingDrive(drive, names=['notes.txt']),
+        )
+
+        assert "'Notes.txt' is the file being moved or copied" in result
