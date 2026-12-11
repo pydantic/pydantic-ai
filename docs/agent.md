@@ -1166,6 +1166,11 @@ except UsageLimitExceeded as e:
     """
 ```
 
+A response that goes over this limit is kept and the run interrupted once it arrives, since a response's output
+cost isn't known until then. Output usage carried into the next request — from earlier runs of the conversation,
+or from tools like agent delegation that share the run's usage — is refused up front instead.
+The refusal also applies to a step that would send no request, such as a [hook](hooks.md) that submits the output itself or a `compact_history()` run that declines to compact. To keep running after earlier turns pushed usage over the limit, raise it or [limit each turn](#limiting-each-turn-of-a-conversation).
+
 Token and cost limits are checked once a response has arrived and been billed, so the response that crosses one is kept in the run's messages, which [`capture_run_messages`][pydantic_ai.capture_run_messages] returns, and counts towards [`RunUsage.requests`][pydantic_ai.usage.RunUsage.requests]. The run stopped before acting on it, so it's kept with `state='interrupted'`, like the [partial messages of a failed run](#model-errors).
 
 Neither way of continuing from those messages requests that response again. A run given them and no new prompt acts on it, running any tool calls it made. A run given them with a new prompt closes out its tool calls as interrupted and sends the prompt. While streaming, token limits are also checked as the response arrives, so a response a limit cuts short is kept with only the parts streamed so far. If a hook rejected the response that crosses a limit with [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], that response isn't kept, so resuming requests it again.
@@ -1504,6 +1509,7 @@ and read it after completion via [`AgentRun.metadata`][pydantic_ai.agent.AgentRu
 [`StreamedRunResult.metadata`][pydantic_ai.result.StreamedRunResult].
 The resolved metadata is attached to the [`RunContext`][pydantic_ai.tools.RunContext] during the run and,
 when instrumentation is enabled, added to the run span attributes for observability tools.
+To also record chosen keys on every model request and tool execution span of the run, see [run metadata on model and tool spans](logfire.md#run-metadata-on-model-and-tool-spans).
 
 Configure metadata on an [`Agent`][pydantic_ai.agent.Agent] or pass it to a run.
 Both accept either a static dictionary or a callable that receives the [`RunContext`][pydantic_ai.tools.RunContext].

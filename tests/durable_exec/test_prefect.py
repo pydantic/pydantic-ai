@@ -979,7 +979,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=1'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"get_country","content":"Mexico","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"get_country","content":"Mexico","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"answered_by":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -1058,7 +1058,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=2'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"get_weather","content":"sunny","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"get_weather","content":"sunny","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"answered_by":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -1078,7 +1078,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=2'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"get_product_name","content":"Pydantic AI","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"get_product_name","content":"Pydantic AI","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"answered_by":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -1238,7 +1238,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=3'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"final_result","content":"Final result processed\.","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","tool_kind":"output","ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"event_kind":"output_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"final_result","content":"Final result processed\.","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","tool_kind":"output","ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"answered_by":null,"part_kind":"tool-return"\},"event_kind":"output_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -2742,6 +2742,23 @@ def test_cache_policy_keeps_user_dataclass_fields():
     }
 
 
+def test_cache_policy_keys_answered_by_only_when_set():
+    """`answered_by` stays out of a tool return's key while unset, so keys of runs that don't use it are unchanged, and
+    is part of the key when set, so a result cached for one answerer isn't replayed for another.
+
+    A unit test, because the claim is what the cache key is made of: no model request carries the field, so a
+    recorded run can't show the key forking on it.
+    """
+
+    def projected_part(answered_by: str | None) -> dict[str, Any]:
+        part = ToolReturnPart('approve', 'approved', tool_call_id='call-1', answered_by=answered_by)
+        [projected] = projected_cache_inputs({'messages': [ModelRequest(parts=[part])]})['messages']
+        return projected['parts'][0]
+
+    assert 'answered_by' not in projected_part(None)
+    assert projected_part('alice')['answered_by'] == 'alice'
+
+
 def test_cache_policy_excludes_timestamps_on_parts_outside_messages_module():
     """Framework parts outside `pydantic_ai.messages` still exclude per-run fields.
 
@@ -2836,6 +2853,28 @@ def test_cache_policy_keys_for_instruction_ids_are_pinned():
             'd080d54547ecfe63be80e0edb1942c8c',
         ]
     )
+
+
+def test_cache_policy_keys_for_workspace_calls_without_a_destination_are_pinned():
+    """An unset `WorkspaceCall.destination` stays out of the key, so a flow retried across the upgrade that added it
+    hits for every workspace call other than `move` and `copy`.
+
+    The digests were computed before the field existed.
+    """
+    from pydantic_ai.durable_exec._workspace import WorkspaceCall
+
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(value: WorkspaceCall) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    assert key_for(WorkspaceCall(method='read_bytes', path='a.txt')) == snapshot('77de69984577c5c5c67721a018bb986f')
+    assert key_for(WorkspaceCall(method='write_bytes', path='a.txt', data=b'x')) == snapshot(
+        'adafb8e0986c982b7c2b6b9d43c640f8'
+    )
+    move = WorkspaceCall(method='move', path='a.txt', destination='b.txt')
+    assert key_for(move) != key_for(replace(move, destination='c.txt'))
 
 
 def test_cache_policy_key_for_an_operator_instruction_change_is_pinned():
@@ -3687,6 +3726,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         # input the task's own resolution wouldn't reach, so they must not fork the key.
         '_run_held_toolsets',
         '_dispatched_tool_name',  # only read by `emit` to resolve attribution via the live `tool_manager`
+        '_answered_by',  # read only by the `Instrumentation` span opened by the run's hooks; no input to a task
     }
     projected_via_derived_key = {
         'workspace',  # projected as `workspace_id`, known without connecting a deferred workspace
