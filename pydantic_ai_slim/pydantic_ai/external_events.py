@@ -15,16 +15,19 @@ same process (such as your approval endpoint), ends it. The wait only lives as l
 Inside a durable run, the durable engine supplies the wait instead, so it survives restarts and
 holds no compute while it lasts. Engines whose API hands out tokens map onto it directly: AWS Lambda
 durable functions call it a callback, Restate an awakeable, Trigger.dev a waitpoint token, Vercel
-Workflow a hook. An engine installs an [`ExternalEventWaiter`][pydantic_ai.external_events.ExternalEventWaiter]
-for each durable agent run with [`external_event_scope`][pydantic_ai.external_events.external_event_scope].
+Workflow a hook. An engine returns an [`ExternalEventWaiter`][pydantic_ai.external_events.ExternalEventWaiter]
+from its durability capability's
+[`external_event_waiter()`][pydantic_ai.durable_exec.BaseDurabilityCapability.external_event_waiter], and
+`BaseDurabilityCapability.wrap_run` installs it for each durable agent run with
+[`external_event_scope`][pydantic_ai.external_events.external_event_scope].
 In the durable runs of an engine that installs none, such as Prefect so far, the wait is refused:
 a wait in process would not be recorded, so a replay would ask again, could get a different answer than
 the one the run already acted on, and diverge from the engine's history.
 Engines whose external events are addressed by name rather than by token (Temporal signals, Azure
 Durable Task external events, DBOS messages) can implement the same contract by encoding the
 execution's ID and an event key in the token they hand out, as Temporal's and DBOS's do.
-A waiter that has handed the token on and is about to suspend announces the wait to the run with
-`_announce_wait`, so stream consumers see it while it lasts.
+A waiter that has handed the token on and is about to park the run calls `_before_park`, which announces the wait
+to the run, so stream consumers see it while it lasts.
 """
 
 from __future__ import annotations
@@ -72,8 +75,8 @@ class ExternalEventError(Exception):
 class ExternalEventWaiter(ABC):
     """What a durable engine implements so a run can wait for an external event durably.
 
-    An engine installs one for each durable agent run with
-    [`external_event_scope`][pydantic_ai.external_events.external_event_scope]. See
+    An engine returns one from its durability capability's
+    [`external_event_waiter()`][pydantic_ai.durable_exec.BaseDurabilityCapability.external_event_waiter]. See
     [Waiting for external events](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/#waiting-for-external-events).
     """
 
@@ -110,10 +113,24 @@ _on_wait: ContextVar[Callable[[str], Awaitable[None]] | None] = ContextVar('_on_
 """What to call with the token once `ask` handed it on and the run is about to wait, for the current wait."""
 
 
-async def _announce_wait(token: str) -> None:
-    """Called by a waiter after `ask` returned `None` and before it suspends, unless the token is already resolved.
+async def _before_park(token: str) -> None:
+    """The step a waiter takes after `ask` returned `None` and before it parks the run, unless the token is already resolved.
 
-    Waiters that don't call it still work; the run then waits without announcing it.
+    It announces the wait to the run, so a stream consumer sees that it's pending: `HandleDeferredToolCalls` emits
+    `DeferredToolCallsWaitStartEvent`. The in-process waiter and Temporal's call it. The DBOS, AWS Lambda, Absurd and
+    pgtask waiters don't yet (https://github.com/pydantic/pydantic-ai/issues/13207): announcing adds an event
+    dispatch, a durable unit of its own, to the history those engines identify units by the order of, so it needs a
+    way to keep histories recorded without it replaying, as Temporal's `workflow.patched` does. Waiters that don't call
+    it still work; the run then waits without announcing it.
+
+    On an engine that parks a run by ending it (`DurabilityEngineSpec._suspends_by_ending_run`), this is also where the
+    run's `'drain'` in-flight work is to finish before the run parks, each piece bounded by its tool's timeout, once
+    `ctx.in_flight` is available there (https://github.com/pydantic/pydantic-ai/issues/16537): that is the decided
+    behavior for Absurd and pgtask. Until then `ctx.in_flight` is refused on those engines, so no such work exists.
+    Making it live takes two changes: the Absurd and pgtask waiters have to call this, which needs the same answer
+    for histories recorded without it as announcing does (#13207), and `InFlightRegistry._durable_wait`, which drains
+    `'drain'` work after the wait, has to drain it here instead when `ctx.durability.keeps_tasks_across_waits` is
+    `False`.
     """
     if (on_wait := _on_wait.get()) is not None:
         await on_wait(token)
@@ -207,7 +224,7 @@ class _InProcessWaiter(ExternalEventWaiter):
                     return answer
                 # A resolver called from inside `ask` already settled the wait: there's nothing to announce.
                 if not pending.resolved:
-                    await _announce_wait(token)
+                    await _before_park(token)
                 await pending.done.wait()
         finally:
             with _pending_events_lock:
@@ -247,7 +264,7 @@ class _UnsupportedWaiter(ExternalEventWaiter):
 
 @contextmanager
 def _refuse_unsupported_external_events(engine_name: str) -> Generator[None]:
-    """Refuse waits inside, unless the engine already installed a waiter that supports them.
+    """Refuse waits inside, unless the code around the run already installed a waiter that supports them.
 
     Installed by `BaseDurabilityCapability.wrap_run` around every durable run, so that every engine
     refuses a wait it can't record instead of waiting in process.

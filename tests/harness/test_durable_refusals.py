@@ -4,6 +4,9 @@ Each of the four holds an in-process resource a durable engine can neither recor
 with a durability capability when the agent is built, in a `UserError` naming the engine. None of that needs a
 browser, a peer, a kernel or an engine server. Each test is skipped, before its body runs, when its engine's SDK
 isn't installed.
+
+The last test pins, for every engine, what `ctx.durability` says a run can do while it waits, so a new engine has to
+decide.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunDurability
 from pydantic_ai_harness.cdp_browser import CDPBrowser
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
 from tests.conftest import try_import
@@ -168,3 +172,44 @@ def test_a_durable_agent_is_refused_when_it_is_built(engine: _Engine, capability
             deps_type=type(None),
             capabilities=[_REFUSING[capability](), durability],
         )
+
+
+_WAITS: dict[_Engine, tuple[bool, bool]] = {
+    # Each is `(waits_for_external_events, keeps_tasks_across_waits)`, with why.
+    # A signal ends the wait, which `workflow.wait_condition` holds in the running workflow.
+    'temporal': (True, True),
+    # A DBOS message ends the wait, which `DBOS.recv_async` holds in the workflow's own coroutine.
+    'dbos': (True, True),
+    # No waiter yet (#12975); a durable sleep is a plain sleep in the flow's process.
+    'prefect': (False, True),
+    # A callback ends the wait, but waiting raises `SuspendExecution`, which ends the invocation and the run.
+    'aws_lambda': (True, False),
+    # An event ends the wait, but waiting raises `SuspendTask`, which ends the run.
+    'absurd': (True, False),
+    # A signal ends the wait, but waiting raises `TaskSuspended`, which ends the run.
+    'pgtask': (True, False),
+    # No waiter yet; a timer yields the orchestration, which the SDK replays with its tasks on the next dispatch.
+    'azure_durable_task': (False, True),
+    # No waiter: Render has no wait for an outside event. A sleep is a plain sleep in the task's process.
+    'render': (False, True),
+    # No waiter yet (#12975); `aio_sleep_for` waits in the durable task's own coroutine.
+    'hatchet': (False, True),
+}
+"""What a run can do while it waits, under each engine."""
+
+
+@pytest.mark.parametrize('engine', ENGINES)
+def test_what_a_durable_run_can_do_while_it_waits(engine: _Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`ctx.durability` says whether the engine records a wait for an external event, and whether tasks run on meanwhile.
+
+    Read as in the engine's durable container, without an engine server: both come from the capability itself.
+    """
+    unbound = _durability(engine)
+    agent = Agent(TestModel(), name=f'{engine}_waits', deps_type=type(None), capabilities=[unbound])
+    # The agent binds a copy of the capability to itself, as it runs it.
+    durability = type(unbound).from_agent(agent)
+    assert durability is not None
+    monkeypatch.setattr(type(durability), 'in_durable_context', property(lambda self: True))
+
+    run = RunDurability(durability)
+    assert (run.waits_for_external_events, run.keeps_tasks_across_waits) == _WAITS[engine]

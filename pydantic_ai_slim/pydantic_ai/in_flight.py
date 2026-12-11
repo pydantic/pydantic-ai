@@ -663,10 +663,12 @@ class InFlightRegistry:
     async def _durable_wait(self) -> AsyncGenerator[None]:
         """Cancel `'cancel'` work before a durable wait, and wait for `'drain'` work after it.
 
-        The engine keeps the run's tasks running while it waits, so `'drain'` work goes on alongside the wait,
-        and the run continues once both have finished. A wait that raises, like one that timed out or one the
-        engine refuses, raises straight away, and the run's end rule then handles the work as it would after any
-        other step. Unlike the wait to end the run, this wait emits no events and opens no span.
+        On an engine that keeps the run's tasks across a wait (`RunDurability.keeps_tasks_across_waits`), `'drain'`
+        work goes on alongside the wait, and the run continues once both have finished. The engines that don't
+        refuse `ctx.in_flight` for now, so there is no such work there (see `external_events._before_park`). A wait
+        that raises, like one that timed out or one the engine refuses, raises straight away, and the run's end rule
+        then handles the work as it would after any other step. Unlike the wait to end the run, this wait emits no
+        events and opens no span.
         """
         # Work that reaches the wait itself, from its own task or one it started, like a call it makes that needs
         # approval, is neither cancelled nor waited for: it would wait for itself.

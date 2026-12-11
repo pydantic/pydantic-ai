@@ -56,7 +56,11 @@ from pydantic_ai.exceptions import (
     UserError,
     _TokenCountingUnavailableError,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.external_events import _refuse_unsupported_external_events  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.external_events import (
+    ExternalEventWaiter,
+    _refuse_unsupported_external_events,  # pyright: ignore[reportPrivateUsage]
+    external_event_scope,
+)
 from pydantic_ai.messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     AgentStreamEvent,
@@ -1813,10 +1817,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         *,
         handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
-        """Refuse external-event waits the engine can't record, wait with `durable_sleep`, and force sequential tool execution when required by a sequence-keyed durable engine.
+        """Wait for external events with `external_event_waiter`, wait with `durable_sleep`, and force sequential tool execution when required by a sequence-keyed durable engine.
 
-        An engine that supports waiting for external events installs its own waiter with
-        `external_event_scope` before calling this, and that waiter is kept.
+        Without a waiter from `external_event_waiter`, a wait for an external event is refused with a `UserError`,
+        unless the code around the run already installed one with `external_event_scope`.
         """
         if not self.in_durable_context:
             return await handler()
@@ -1827,7 +1831,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         sleep_scope = (
             set_agent_graph_sleep(partial(self._sleep_in_container, ctx.run_id)) if has_timer else nullcontext()
         )
-        with _refuse_unsupported_external_events(self.engine_name), sleep_scope:
+        waiter = self.external_event_waiter()
+        waiter_scope = (
+            external_event_scope(waiter)
+            if waiter is not None
+            else _refuse_unsupported_external_events(self.engine_name)
+        )
+        with waiter_scope, sleep_scope:
             if not self.engine_spec.sequential_tools_in_durable_context or agent is None:
                 return await handler()
             with agent.parallel_tool_call_execution_mode('sequential'):
@@ -1852,6 +1862,25 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         is that plain sleep.
         """
         await anyio.sleep(max(seconds, 0))  # workflow-nondeterminism-ok: the default without a durable timer
+
+    def external_event_waiter(self) -> ExternalEventWaiter | None:
+        """The waiter that records a run's waits for an external event, such as an approval or an answer, or `None`.
+
+        [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event] waits through it in the
+        durable container, as [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] does for a
+        handler that takes a resume token. Override this to return the engine's
+        [`ExternalEventWaiter`][pydantic_ai.external_events.ExternalEventWaiter], which records the wait and suspends
+        the run until the token is resolved. `wrap_run` installs it for each run with
+        [`external_event_scope`][pydantic_ai.external_events.external_event_scope], and
+        [`RunDurability.waits_for_external_events`][pydantic_ai.tools.RunDurability.waits_for_external_events] reports
+        whether it returns one. It's only called in container code, and may be called more than once per run, so
+        build the waiter without side effects.
+
+        The default `None` refuses the wait with a [`UserError`][pydantic_ai.exceptions.UserError]: a wait in process
+        would not be recorded, so a replay would ask again and could get a different answer than the one the run
+        already acted on.
+        """
+        return None
 
     async def _sleep_in_container(self, run_id: str | None, seconds: float) -> None:
         """The agent graph's sleep for the run `run_id`: `durable_sleep` in container code, a plain sleep in a unit.

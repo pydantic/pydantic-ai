@@ -313,16 +313,21 @@ waits in process, and [`resolve_external_event`][pydantic_ai.external_events.res
 ends the wait. In a durable run, an in-process wait would not be recorded: a replay would ask again,
 could get a different answer than the one the run already acted on and diverge from the recorded
 history, and a restart would lose the wait. So in the durable context,
-`BaseDurabilityCapability.wrap_run` installs a waiter that refuses with a `UserError`, unless your
-engine installed its own first. Overriding `wrap_run`, call `super().wrap_run(ctx, handler=handler)`
-rather than `handler()` to keep that guard.
+`BaseDurabilityCapability.wrap_run` installs the waiter your capability's
+[`external_event_waiter()`][pydantic_ai.durable_exec.BaseDurabilityCapability.external_event_waiter]
+returns, and one that refuses with a `UserError` when it returns `None`, as it does by default.
+Overriding `wrap_run`, call `super().wrap_run(ctx, handler=handler)` rather than `handler()` to keep
+both.
 
 To implement it, subclass [`ExternalEventWaiter`][pydantic_ai.external_events.ExternalEventWaiter] and
-install an instance for each durable agent run with
-[`external_event_scope`][pydantic_ai.external_events.external_event_scope] in your capability's
-`wrap_run` when it is in the durable context, around the call to `super().wrap_run(...)`. Both are re-exported from
-`pydantic_ai.durable_exec` with [`ExternalEventError`][pydantic_ai.external_events.ExternalEventError],
-and live in `pydantic_ai.external_events`. The `wait` method receives a stable `name`, an async
+return an instance from `external_event_waiter()`. It's only called in the durable context, and may be
+called more than once per run, so build the waiter without side effects:
+[`ctx.durability.waits_for_external_events`][pydantic_ai.tools.RunDurability.waits_for_external_events]
+also calls it, to tell capabilities whether a run can wait. `ExternalEventWaiter` is re-exported from
+`pydantic_ai.durable_exec` with [`ExternalEventError`][pydantic_ai.external_events.ExternalEventError]
+and [`external_event_scope`][pydantic_ai.external_events.external_event_scope], which installs a waiter
+around any code, as the example below does, and all three live in `pydantic_ai.external_events`. The
+`wait` method receives a stable `name`, an async
 `ask` callback, and an optional `timeout`, and must journal three things so a replay returns the
 recorded payload without side effects:
 
@@ -367,7 +372,7 @@ async def main():
 1. A real engine creates a resume token through its API and records it.
 2. Run inside a durable unit the engine records, so a replay does not ask again and reuses an answer `ask` gave.
 3. A real engine suspends the run here until the token is resolved, then returns the recorded payload.
-4. An engine enters the scope for each durable agent run, such as in its capability's `wrap_run`.
+4. An engine returns its waiter from `external_event_waiter()` instead, and `BaseDurabilityCapability.wrap_run` enters this scope for each durable agent run.
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
@@ -383,6 +388,25 @@ encodes the workflow ID and an event key, calls `ask` in a local activity, or, w
 [`resolve_external_event`][pydantic_ai.durable_exec.temporal.resolve_external_event] sends. The
 [DBOS one](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py)
 does the same with steps and a DBOS message.
+
+An engine that installs its waiter itself with `external_event_scope` around
+`super().wrap_run(...)` still waits through it, but
+`ctx.durability.waits_for_external_events` reads `False` for it: return the waiter from
+`external_event_waiter()` instead.
+
+The in-process waiter and Temporal's announce the wait once `ask` returned `None` and before they
+suspend the run, so a stream consumer sees a
+[`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] while it
+lasts. Other waiters, including the DBOS, AWS Lambda, Absurd and pgtask ones, can't yet
+([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)); the run then waits without the event.
+
+AWS Lambda, Absurd and pgtask park a run by ending it, which cancels any task the run still has
+running, so [`ctx.durability.keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits]
+is `False` on them. It reads a private spec field set on those three engines, so it's `True` for an
+engine outside Pydantic AI and Pydantic AI Harness even if that engine parks by ending the run; ask on
+the [issue tracker](https://github.com/pydantic/pydantic-ai/issues) if yours needs it.
+[`ctx.durability.suspends_by_ending_run`][pydantic_ai.tools.RunDurability.suspends_by_ending_run] is
+read from `control_flow_error_types` instead, the errors an engine suspends the container with.
 
 Code inside a durable unit, such as a tool, can't wait: the wait has to be recorded in the run
 itself. `wait_for_external_event` rejects a call made inside

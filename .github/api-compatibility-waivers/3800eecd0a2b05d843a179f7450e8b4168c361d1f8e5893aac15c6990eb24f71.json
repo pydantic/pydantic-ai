@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "False positive: `AWSLambdaDurability.wrap_run` still exists with the same signature, inherited from `BaseDurabilityCapability.wrap_run`. The override only installed the Lambda callback waiter, which `AWSLambdaDurability.external_event_waiter()` now returns for the base `wrap_run` to install, so runs behave the same.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/17426"
+}

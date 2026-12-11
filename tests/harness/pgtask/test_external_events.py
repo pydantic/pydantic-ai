@@ -20,14 +20,16 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 import anyio
+import anyio.lowlevel
 import pytest
+from inline_snapshot import snapshot
 
 pytest.importorskip('pgtask')
 
 from pgtask import Client
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -235,6 +237,45 @@ async def test_an_answer_from_ask_does_not_suspend(pgtask_db: PGTaskDatabase) ->
     stored = await checkpoints(pgtask_db, task_id)
     assert ('approvals__external_event.deferred_tool_calls.ask', 0) in stored
     assert ('approvals__external_event.deferred_tool_calls.signal', 0) not in stored
+
+
+class _StartsBackgroundWork(AbstractCapability[None]):
+    """Starts work to keep running alongside the run while it waits for an answer on the deferred calls."""
+
+    async def handle_deferred_tool_calls(
+        self, ctx: RunContext[None], *, requests: DeferredToolRequests
+    ) -> DeferredToolResults | None:
+        ctx.in_flight.start(anyio.lowlevel.checkpoint, kind='report', name='report', id='report')
+
+
+async def test_background_work_across_the_wait_is_refused(pgtask_db: PGTaskDatabase) -> None:
+    """Waiting suspends the task by ending the run, so no work can keep running alongside it across the wait.
+
+    This pins the documented refusal of a wait combined with background work. The `UserError` from `ctx.in_flight`
+    comes before the run reaches the wait, so no token is handed out and no approver is asked about a run that then
+    fails.
+    """
+    records = _Records()
+    agent = _agent(records)
+    errors: list[str] = []
+
+    async def body(attempt: int) -> None:
+        with pytest.raises(UserError) as error:
+            await agent.run('delete a.txt', capabilities=[_StartsBackgroundWork()])
+        errors.append(str(error.value))
+
+    task_id = await run_in_task(pgtask_db, body)
+
+    assert errors == snapshot(
+        [
+            '`ctx.in_flight` is not supported in pgtask runs yet: pgtask identifies each recorded step by the order it '
+            'starts in, so on recovery work running alongside the run could start its steps in a different order and '
+            'read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the '
+            'work in the tool call itself instead.'
+        ]
+    )
+    assert records.tokens == []
+    assert list(await checkpoints(pgtask_db, task_id)) == [('approvals__model.request', 0)]
 
 
 async def test_a_signal_not_emitted_by_resolve_external_event_fails_the_wait(pgtask_db: PGTaskDatabase) -> None:
