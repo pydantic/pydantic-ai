@@ -392,9 +392,7 @@ def _construction_stacklevel() -> int:
     return level
 
 
-def _reject_scan_options(
-    source: SearchableHistorySource, *, max_scanned_messages: int, bm25_k1: float, bm25_b: float
-) -> None:
+def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: float) -> None:
     """Raise if an option that only configures the scan was set for a `SearchableHistorySource`."""
     scan_options = (
         ('max_scanned_messages', max_scanned_messages, DEFAULT_MAX_SCANNED_MESSAGES),
@@ -403,13 +401,10 @@ def _reject_scan_options(
     )
     ignored = ', '.join(f'`{name}`' for name, value, default in scan_options if value != default)
     if ignored:
-        # Imported here: the source's module imports this one's ranking.
-        from pydantic_ai_harness.conversation_search._store_source import ConversationStoreHistorySource
-
-        hint = ''
-        if isinstance(source, ConversationStoreHistorySource) and max_scanned_messages != DEFAULT_MAX_SCANNED_MESSAGES:
-            hint = ' To bound this source, pass `max_scanned_messages` to the source.'
-        raise UserError(f'{ignored} cannot be set with a `SearchableHistorySource`, which ranks its own matches.{hint}')
+        raise UserError(
+            f'{ignored} cannot be set with a `SearchableHistorySource`, which ranks its own matches; '
+            'configure the source itself instead.'
+        )
 
 
 class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
@@ -459,7 +454,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             raise ValueError(f'max_scanned_messages must be positive, got {max_scanned_messages!r}.')
         searchable = isinstance(source, SearchableHistorySource)
         if searchable:
-            _reject_scan_options(source, max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
+            _reject_scan_options(max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
         self._source = source
         self._max_scanned_messages = max_scanned_messages
         self._max_matches = max_matches

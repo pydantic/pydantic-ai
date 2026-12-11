@@ -220,5 +220,5 @@ def test_max_scanned_messages_belongs_to_the_source() -> None:
         ConversationStoreHistorySource(store, conversation_scope=None, max_scanned_messages=0)
 
     source = ConversationStoreHistorySource(store, conversation_scope=None)
-    with pytest.raises(UserError, match='To bound this source, pass `max_scanned_messages`'):
+    with pytest.raises(UserError, match='configure the source itself instead'):
         ConversationSearch(source, scope='all', max_scanned_messages=5).get_toolset()
