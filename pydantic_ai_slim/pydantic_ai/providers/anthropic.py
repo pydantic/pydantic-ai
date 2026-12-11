@@ -330,6 +330,10 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
 def _removed_keywords(before: JsonValue, after: JsonValue, keyword: str, *, name_map: bool = False) -> set[str]:
     """The schema keywords whose information `after` lost from `before`.
 
+    Mirrors the rewrites of the SDK's `transform_schema()` (`anthropic/lib/_parse/_transform.py`, checked against
+    1.15.0): `oneOf` becomes `anyOf`, an object's `additionalProperties` becomes `false`, a `$ref` drops its siblings,
+    and unsupported keywords fold into the description. Compare against that file when an SDK bump changes them.
+
     `keyword` names the keyword `before` is the value of, and `name_map` marks a map of names to schemas, like
     `properties`.
     """

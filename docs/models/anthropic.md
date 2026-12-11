@@ -826,6 +826,12 @@ When the rejected schema is the Native Output that a bare structured `output_typ
 
 To stay within the limits, simplify the schema following [Anthropic's tips](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#tips-for-reducing-schema-complexity), such as making fields required and flattening nested models, and set `strict=True` only on the tools that need it. For a large output schema, wrap the output type in [`ToolOutput`][pydantic_ai.output.ToolOutput] without `strict=True` or in [`PromptedOutput`][pydantic_ai.output.PromptedOutput]: neither is compiled, so the model isn't constrained to the schema, and Pydantic AI validates its output and asks it to try again when validation fails.
 
+## Constraints in strict schemas {#strict-schema-constraints}
+
+Anthropic's strict-schema transformation moves constraints such as `pattern` or `minLength` into the field's description instead of the schema. For a function or output tool with `strict=True`, Pydantic AI warns with a `UserWarning` that names the tool and the keywords. The warning is silent for annotations such as `default` or `description`, and for a tool that goes out without `strict`, like one on a model without structured output.
+
+Function and output tools built from annotated functions or models still validate those constraints locally, and a failed validation goes back to the model as a [retry](../tools-advanced.md#tool-retries). Tools whose schema you wrote yourself (`Tool.from_schema`, `ToolDefinition`) and [external tools](../deferred-tools.md#external-tool-execution) get no such check. To drop the warning, remove the constraint or leave `strict` unset.
+
 ## Thinking block binding
 
 **Claude Fable 5.1** and **5.2**, **Claude Mythos 5.2**, **Claude Opus 5.5**, **Claude Sonnet 5.5**, and **Claude Haiku 5.5** bind each thinking block to the conversation prefix that produced it. Anthropic [documents a 400](https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting) (`The block is bound to a different conversation`) when replaying history after `system`, `tools`, or earlier `messages` change. Two ordinary Pydantic AI features change the prefix:
