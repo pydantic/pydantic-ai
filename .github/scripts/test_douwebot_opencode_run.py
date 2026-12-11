@@ -713,7 +713,7 @@ def test_refuseless_quota_handover_does_not_warn(
 def test_default_chain_without_a_refuseless_key_runs_go_alone(
     review_env: Path, monkeypatch: pytest.MonkeyPatch, refuseless_key: str | None
 ) -> None:
-    """A caller that passes no Refuseless key, as gh-aw threat detection does, starts on Go."""
+    """A caller that passes no Refuseless key, starts on Go."""
     if refuseless_key is None:
         monkeypatch.delenv('REFUSELESS_API_KEY')
     else:
