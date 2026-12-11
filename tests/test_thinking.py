@@ -214,6 +214,11 @@ def _rejecting_client(capture: RequestCapture) -> httpx2.AsyncClient:
     return capture.http_client(transport=reject)
 
 
+def _request_fields(body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Everything but the conversation, so that a field no test expects fails it too."""
+    return {k: v for k, v in body.items() if k not in ('messages', 'model', 'stream')}
+
+
 async def _sent(capture: RequestCapture, model: Model, settings: ModelSettings) -> dict[str, JsonValue]:
     with pytest.raises(ModelHTTPError):
         await Agent(model).run('hi', model_settings=settings)
@@ -489,12 +494,19 @@ async def test_cerebras_reasoning_effort_overrides(allow_model_requests: None, r
     )
     gpt_oss = CerebrasModel('gpt-oss-120b', provider=provider)
     glm = CerebrasModel('zai-glm-4.7', provider=provider)
-    by_level: dict[str, list[object]] = {}
+    by_level: dict[str, list[JsonValue]] = {}
+    other_fields: dict[str, dict[str, JsonValue]] = {}
     for model in (gpt_oss, glm, CerebrasModel('zai-glm-5.3', provider=provider)):
-        by_level[model.model_name] = [
-            (await _sent(request_capture, model, settings)).get('reasoning_effort')
-            for settings in _THINKING_SETTINGS.values()
-        ]
+        efforts: list[JsonValue] = []
+        by_level[model.model_name] = efforts
+        for label, settings in _THINKING_SETTINGS.items():
+            fields = _request_fields(await _sent(request_capture, model, settings))
+            efforts.append(fields.pop('reasoning_effort', None))
+            # `thinking` changes the effort alone: every other field matches the `'unset'` request, which comes first.
+            assert fields == other_fields.setdefault(model.model_name, fields), label
+    assert other_fields == snapshot(
+        {'gpt-oss-120b': {}, 'zai-glm-4.7': {'clear_thinking': False}, 'zai-glm-5.3': {'clear_thinking': False}}
+    )
     # Columns follow `_THINKING_SETTINGS`, as above.
     assert by_level == snapshot(
         {
@@ -516,10 +528,13 @@ async def test_cerebras_reasoning_effort_overrides(allow_model_requests: None, r
             request_capture, glm, {'cerebras_disable_reasoning': True, 'openai_reasoning_effort': 'low'}
         )
 
-    assert [
-        {k: b[k] for k in ('reasoning_effort', 'disable_reasoning') if k in b}
-        for b in (explicit, disable_over_thinking, disable_over_effort)
-    ] == snapshot([{'reasoning_effort': 'high'}, {'reasoning_effort': 'none'}, {'reasoning_effort': 'none'}])
+    assert [_request_fields(b) for b in (explicit, disable_over_thinking, disable_over_effort)] == snapshot(
+        [
+            {'reasoning_effort': 'high'},
+            {'reasoning_effort': 'none', 'clear_thinking': False},
+            {'reasoning_effort': 'none', 'clear_thinking': False},
+        ]
+    )
 
 
 @_SKIP_WITHOUT_OPENAI
@@ -540,7 +555,7 @@ async def test_cerebras_model_settings_survive_repeated_requests(
         with pytest.warns(PydanticAIDeprecationWarning, match='`cerebras_disable_reasoning` is deprecated'):
             with pytest.raises(ModelHTTPError):
                 await model_request(model, [ModelRequest.user_text_prompt('hi')])
-    sent = [{k: b.get(k) for k in ('clear_thinking', 'reasoning_effort')} for b in request_capture.bodies()]
+    sent = [_request_fields(b) for b in request_capture.bodies()]
     assert sent == snapshot(
         [{'clear_thinking': True, 'reasoning_effort': 'none'}, {'clear_thinking': True, 'reasoning_effort': 'none'}]
     )
@@ -561,9 +576,9 @@ async def test_snowflake_and_zai_thinking(allow_model_requests: None, request_ca
         model = ZaiModel(name, provider=zai)
         for label, settings in _THINKING_SETTINGS.items():
             body = await _sent(request_capture, model, settings)
-            sent[f'{name} {label}'] = {k: v for k, v in body.items() if k not in ('messages', 'model', 'stream')}
+            sent[f'{name} {label}'] = _request_fields(body)
     body = await _sent(request_capture, ZaiModel('glm-4-32b-0414-128k', provider=zai), ModelSettings(thinking=True))
-    sent['glm-4-32b (no thinking) True'] = {k: v for k, v in body.items() if k not in ('messages', 'model', 'stream')}
+    sent['glm-4-32b (no thinking) True'] = _request_fields(body)
     snowflake_gpt = SnowflakeModel(
         'openai-gpt-5', provider=SnowflakeProvider(account='probe', token='key', http_client=client)
     )
@@ -640,8 +655,7 @@ async def test_chat_thinking_summary_body_fields(allow_model_requests: None, req
     sent: dict[str, object] = {}
     for label, (model, settings) in cases.items():
         body = await _sent(request_capture, model, settings)
-        # Everything but the conversation, so that a field no row expects fails too.
-        sent[label] = {k: v for k, v in body.items() if k not in ('messages', 'model', 'stream')}
+        sent[label] = _request_fields(body)
     assert sent == snapshot(
         {
             'vllm false': {'include_reasoning': False},
