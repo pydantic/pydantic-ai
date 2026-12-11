@@ -1210,7 +1210,7 @@ def queued_pull(
         expected=expected,
         merge_failure=merge_failure,
         comments=comments or [],
-        **({} if current_reviews is None else {'current_reviews': current_reviews}),
+        current_reviews=[review()] if current_reviews is None else current_reviews,
     )
 
 
