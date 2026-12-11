@@ -19,7 +19,9 @@ written. Text from a user, a tool or a file that resembles a framework frame get
 application's voice saying whose text it is ([`lookalike_frame_note`][pydantic_ai._framing.lookalike_frame_note]),
 and the model is told once what those notes mean
 ([`lookalike_note_announcement`][pydantic_ai._framing.lookalike_note_announcement]). Nothing the framework
-didn't write is rewritten, so content fidelity holds byte for byte.
+didn't write is rewritten, so content fidelity holds byte for byte, with one exception: in the framed body of a
+capability part, the tags registered with [`register_tag`][pydantic_ai.framing.register_tag] are escaped
+([`neutralize_registered_tags`][pydantic_ai._framing.neutralize_registered_tags]), since no note covers them.
 
 The public [`wrap`][pydantic_ai.framing.wrap] and [`neutralize_tags`][pydantic_ai.framing.neutralize_tags]
 keep escaping the framing tags in a body, for extensions that rely on it. The public subset is
@@ -28,6 +30,7 @@ re-exported from `pydantic_ai.framing`.
 
 from __future__ import annotations as _annotations
 
+import functools
 import html
 import re
 import threading
@@ -199,8 +202,9 @@ def register_tag(name: str) -> RegisteredTag:
     Once registered, every opening and closing spelling of `<name>` is escaped in the body of every data
     tag you render with [`wrap`][pydantic_ai.framing.wrap], so text you frame that contains `</name>` can't
     close your frame. [`neutralize_tags`][pydantic_ai.framing.neutralize_tags] escapes it too. A `<system>`
-    body still escapes only `<system>`. The frames Pydantic AI renders itself send their content as written and
-    don't escape registered tags.
+    body still escapes only `<system>`. Pydantic AI escapes it in the framed body of every capability part as well,
+    such as a [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]'s; its other frames send their content
+    as written and don't escape registered tags.
 
     Registration is process-wide and applies to every later `wrap` and `neutralize_tags` call, whichever
     code makes it, so register a tag before you render it.
@@ -250,6 +254,23 @@ def neutralize_tags(text: str) -> str:
     [`wrap`][pydantic_ai.framing.wrap], such as a value interpolated into a statement that a later step wraps.
     """
     return _data_tag_openers.sub('&lt;', text)
+
+
+@functools.cache
+def _registered_tag_openers(tags: tuple[RegisteredTag, ...]) -> re.Pattern[str]:
+    return _tag_openers(*tags)
+
+
+def neutralize_registered_tags(text: str) -> str:
+    """Escape the `<` of every opening or closing tag registered with `register_tag` in `text` as `&lt;`.
+
+    Pydantic AI's own tags are left as written: in text from a user, a tool or a file they get a lookalike note
+    instead (`lookalike_frame_note`), which reads an escaped `<` as a `<`, so the two never disagree. A registered
+    tag gets no note unless it's the part's own, so in a capability part's framed body it's escaped, and the body
+    can't open or close a frame another capability renders. Text that holds no registered tag goes in as written.
+    """
+    tags = _registered_tags
+    return _registered_tag_openers(tags).sub('&lt;', text) if tags else text
 
 
 def neutralize_voice_tag(text: str) -> str:
@@ -334,8 +355,9 @@ def check_capability_frame(tag: str, attribute_names: Iterable[str]) -> None:
     The tag is lowercase snake_case, doesn't end in the reserved `_diff`, and isn't one of the system-voice tags the
     lookalike check looks for, such as `system` or `pyai:context`: data must not look like the application's voice. The
     plain name of one of Pydantic AI's own frames, such as `'tool_result'`, is fine: those carry the reserved `pyai:`
-    prefix, which no capability's tag can. It isn't registered with `register_tag`: a capability
-    part's body is never escaped, so there's no escape set for it to join.
+    prefix, which no capability's tag can. It isn't registered with `register_tag`: a capability part's body escapes
+    only the registered tags (`neutralize_registered_tags`), and text in it that opens or closes the part's own tag
+    gets a lookalike note instead.
     """
     if error := model_visible_name_error(tag, what='Framing tag names'):
         raise UserError(error)

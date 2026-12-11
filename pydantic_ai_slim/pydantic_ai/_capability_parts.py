@@ -23,6 +23,7 @@ from ._framing import (
     capability_frame_tags,
     frame_tag_lookalike,
     lookalike_tags,
+    neutralize_registered_tags,
     neutralize_tags,
     resembles_frame,
 )
@@ -202,10 +203,12 @@ def render_capability_part(
       when that isn't the application.
 
     A data part's frame is its kind's tag; a downgraded instruction part's is its kind's name. The body is the content
-    as written: text in it that resembles a framework frame, or opens or closes its own frame, gets a lookalike note
-    from `prepare_messages` naming the author its source gives. `inlines_text_file` is the adapter's answer for each
-    text file in the body (`Model._inlines_text_file`), which decides whether the file is checked with its frame, and
-    `file_texts` its texts about the body's files (`Model._file_texts`), which are checked as the source's author's.
+    as written, except that every tag registered with [`register_tag`][pydantic_ai.framing.register_tag] in its text is
+    escaped (`neutralize_registered_tags`), so it can't open or close another capability's frame. Text in it that
+    resembles a framework frame, or opens or closes its own frame, gets a lookalike note from `prepare_messages` naming
+    the author its source gives. `inlines_text_file` is the adapter's answer for each text file in the body
+    (`Model._inlines_text_file`), which decides whether the file is checked with its frame, and `file_texts` its texts
+    about the body's files (`Model._file_texts`), which are checked as the source's author's.
     """
     rendering = part.rendering
     content = part.model_content()
@@ -215,6 +218,7 @@ def render_capability_part(
         assert isinstance(content, str)
         system = SystemPromptPart(content, timestamp=part.timestamp, scope=part.scope)
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
+    content = _neutralized_content(content, neutralize_registered_tags)
     if rendering.voice == 'instruction':
         tag = part.kind.rpartition('.')[2]
         attrs: dict[str, str | None] = {}
@@ -469,20 +473,25 @@ def _neutralized(part: ModelRequestPart) -> ModelRequestPart:
     """`part` with the framing tags in its body neutralized, if it's a capability part below operator authority."""
     if not isinstance(part, CapabilityPart) or effective_authority(part) == 'operator':
         return part
-    content = part.model_content()
+    return replace(part, content=_neutralized_content(part.model_content(), neutralize_tags))
+
+
+def _neutralized_content(
+    content: str | StructuredContent | Sequence[UserContent], neutralize: Callable[[str], str]
+) -> str | StructuredContent | Sequence[UserContent]:
+    """`content` with `neutralize` applied to its text, and files left as they are."""
     if isinstance(content, str):
-        return replace(part, content=neutralize_tags(content))
+        return neutralize(content)
     if isinstance(content, StructuredContent):
-        return replace(part, content=replace(content, content=neutralize_tags(content.content)))
-    items = [
-        neutralize_tags(item)
+        return replace(content, content=neutralize(content.content))
+    return [
+        neutralize(item)
         if isinstance(item, str)
-        else replace(item, content=neutralize_tags(item.content))
+        else replace(item, content=neutralize(item.content))
         if isinstance(item, TextContent)
         else item
         for item in content
     ]
-    return replace(part, content=items)
 
 
 def _has_capability_parts(message: ModelMessage) -> bool:
