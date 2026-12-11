@@ -217,6 +217,34 @@ async def _crash_while_waiting_approval(
     return conversation_id
 
 
+async def _crash_while_waiting_question(
+    workspace: Path,
+    db_dir: Path,
+    crashed_db_dir: Path,
+    agent: Agent[None, str],
+) -> str:
+    """Start a turn that blocks on `ask_user_question`, snapshot `sessions.db` mid-wait, return the conversation ID."""
+    waiting = anyio.Event()
+
+    async def park_question(request: AskUserRequest) -> AskUserResponse:
+        waiting.set()
+        await anyio.sleep_forever()
+        return AskUserResponse(cancelled=True)  # pragma: no cover
+
+    shell, _ = _shell(workspace, db_dir, agent, plugins=(AskUser(answerer=park_question),))
+    conversation_id = shell.session.summary.id
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(shell.run)
+        shell.send_input('deploy it')
+        await waiting.wait()
+        crashed_db_dir.mkdir(parents=True, exist_ok=True)
+        _snapshot_database(db_dir / 'sessions.db', crashed_db_dir / 'sessions.db')
+        shell.interrupts.cancel(exit_on_repeat=False)
+        shell.send_input('/exit')
+    await shell.close('exit')
+    return conversation_id
+
+
 @pytest.mark.parametrize('approved', [True, False], ids=['approved', 'denied'])
 async def test_resume_after_crash_reasks_pending_approval(tmp_path: Path, approved: bool) -> None:
     """A session killed while waiting on approval re-asks on `/resume` and runs or denies the call."""
@@ -352,30 +380,10 @@ async def test_resume_after_crash_reasks_pending_question(tmp_path: Path) -> Non
     """A session killed while waiting on `ask_user_question` re-asks on resume and delivers the answer."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
-    waiting = anyio.Event()
     seen_answers: list[object] = []
-
-    async def park_question(request: AskUserRequest) -> AskUserResponse:
-        waiting.set()
-        await anyio.sleep_forever()
-        return AskUserResponse(cancelled=True)  # pragma: no cover
-
-    shell, _ = _shell(
-        workspace,
-        tmp_path / 'before',
-        _question_agent(seen_answers),
-        plugins=(AskUser(answerer=park_question),),
+    conversation_id = await _crash_while_waiting_question(
+        workspace, tmp_path / 'before', tmp_path / 'after', _question_agent(seen_answers)
     )
-    conversation_id = shell.session.summary.id
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(shell.run)
-        shell.send_input('deploy it')
-        await waiting.wait()
-        (tmp_path / 'after').mkdir(parents=True, exist_ok=True)
-        _snapshot_database(tmp_path / 'before' / 'sessions.db', tmp_path / 'after' / 'sessions.db')
-        shell.interrupts.cancel(exit_on_repeat=False)
-        shell.send_input('/exit')
-    await shell.close('exit')
     assert seen_answers == []
 
     asked_after: list[AskUserRequest] = []
@@ -512,6 +520,54 @@ async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
     assert [req.subject for req in asked] == [COMMAND]
     assert ran == [COMMAND]  # only the second prompt runs the tool; the first reports the interruption
     assert f'Tool said: ran {COMMAND}' in output.getvalue()
+
+
+async def test_stale_run_pending_row_is_not_restored_or_previewed_as_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A checkpoint from an earlier run of the same conversation is never restored or previewed as pending.
+
+    If the next prompt started a new run before the paused run's row was deleted, the row's `run_id` no
+    longer matches the conversation's saved `run_id`; resume must fall back to the interrupted history
+    (never re-ask) and the `/sessions` preview must show the recovery text, not `Pending approvals:`.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'stale_before', tmp_path / 'stale_after', _removing_agent(ran)
+    )
+    # Supersede the paused run: the row now belongs to an earlier run than the conversation's saved one.
+    with closing(sqlite3.connect(tmp_path / 'stale_after' / 'sessions.db')) as conn:
+        conn.execute(
+            "UPDATE pending_deferred SET run_id = 'superseded-run' WHERE conversation_id = ?", (conversation_id,)
+        )
+        conn.commit()
+
+    asked: list[PermissionRequest] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        asked.append(held)
+        return PermissionDecision(approved=True)
+
+    resumed, _ = _shell(workspace, tmp_path / 'stale_after', _removing_agent(ran), plugins=(approval_handler(approve),))
+    await resumed.sessions.resume(conversation_id)
+    assert resumed.session.pending_deferred is None
+    assert resumed.session.messages[-1].state == 'interrupted'
+    assert asked == []
+    assert ran == []
+    previews: list[str] = []
+
+    def inspect_preview(browser: SessionBrowser) -> str:
+        previews.append(browser.preview(conversation_id))
+        return ''
+
+    monkeypatch.setattr(SessionBrowser, 'run', inspect_preview)
+    assert await resumed.sessions.command([]) == ''
+    assert len(previews) == 1
+    assert 'Pending approvals:' not in previews[0]
+    assert 'Unknown effects:' in previews[0]
+    await resumed.close('exit')
 
 
 async def test_late_clear_retries_delete_and_settle_under_lock(
@@ -952,30 +1008,10 @@ async def test_resumed_question_runs_native_token_answerer_inside_real_run(tmp_p
     """Resuming a pending `ask_user_question` runs `AskUser`'s native `TokenAnswerer` with the run's real model."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
-    waiting = anyio.Event()
     seen_answers: list[object] = []
-
-    async def park_question(request: AskUserRequest) -> AskUserResponse:
-        waiting.set()
-        await anyio.sleep_forever()
-        return AskUserResponse(cancelled=True)  # pragma: no cover
-
-    shell, _ = _shell(
-        workspace,
-        tmp_path / 'tok_before',
-        _question_agent(seen_answers),
-        plugins=(AskUser(answerer=park_question),),
+    conversation_id = await _crash_while_waiting_question(
+        workspace, tmp_path / 'tok_before', tmp_path / 'tok_after', _question_agent(seen_answers)
     )
-    conversation_id = shell.session.summary.id
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(shell.run)
-        shell.send_input('deploy it')
-        await waiting.wait()
-        (tmp_path / 'tok_after').mkdir(parents=True, exist_ok=True)
-        _snapshot_database(tmp_path / 'tok_before' / 'sessions.db', tmp_path / 'tok_after' / 'sessions.db')
-        shell.interrupts.cancel(exit_on_repeat=False)
-        shell.send_input('/exit')
-    await shell.close('exit')
 
     tokens: list[str] = []
     handed_on = anyio.Event()
@@ -1410,30 +1446,10 @@ async def test_pending_question_row_previews_zero_approvals_one_question(
     """
     workspace = tmp_path / 'work'
     workspace.mkdir()
-    waiting = anyio.Event()
     seen_answers: list[object] = []
-
-    async def park_question(request: AskUserRequest) -> AskUserResponse:
-        waiting.set()
-        await anyio.sleep_forever()
-        return AskUserResponse(cancelled=True)  # pragma: no cover
-
-    shell, _ = _shell(
-        workspace,
-        tmp_path / 'before',
-        _question_agent(seen_answers),
-        plugins=(AskUser(answerer=park_question),),
+    conversation_id = await _crash_while_waiting_question(
+        workspace, tmp_path / 'before', tmp_path / 'after', _question_agent(seen_answers)
     )
-    conversation_id = shell.session.summary.id
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(shell.run)
-        shell.send_input('deploy it')
-        await waiting.wait()
-        (tmp_path / 'after').mkdir(parents=True, exist_ok=True)
-        _snapshot_database(tmp_path / 'before' / 'sessions.db', tmp_path / 'after' / 'sessions.db')
-        shell.interrupts.cancel(exit_on_repeat=False)
-        shell.send_input('/exit')
-    await shell.close('exit')
     assert seen_answers == []
 
     probe, _ = _shell(workspace, tmp_path / 'after', _question_agent(seen_answers))
