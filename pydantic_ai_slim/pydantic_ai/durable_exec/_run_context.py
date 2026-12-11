@@ -457,7 +457,7 @@ def _restore_workspace(ctx: RunContext[Any], agent: AbstractAgent[Any, Any], eng
 
 def _dispatched_tool_def(ctx: RunContext[Any]) -> ToolDefinition | None:
     """The definition of the tool the tool manager dispatched this context for, or `None` outside a tool call."""
-    if (tool_manager := ctx.tool_manager) is None or (tool_name := ctx._dispatched_tool_name) is None:
+    if (tool_manager := ctx.tool_manager) is None or (tool_name := ctx._dispatched_tool_name) is None:  # pyright: ignore[reportPrivateUsage]
         return None
     return tool_manager.get_tool_def(tool_name)
 

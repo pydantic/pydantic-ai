@@ -8570,7 +8570,7 @@ async def test_dbos_child_workflow_tool_attributed_to(dbos: DBOS) -> None:
 
     The child workflow rebuilds the tool's run context without a tool manager, so the tool's capability crosses with it.
     """
-    child_workflow = {'dbos': {'child_workflow': {}}}
+    child_workflow: dict[str, Any] = {'dbos': {'child_workflow': {}}}
 
     async def borrow(ctx: RunContext[object]) -> str:
         try:

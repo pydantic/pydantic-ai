@@ -556,6 +556,7 @@ def _attributing_agent(name: str, *, capability_tool: bool) -> Agent[None, str]:
     return Agent(
         TestModel(call_tools=['_borrow']),
         name=name,
+        deps_type=type(None),
         toolsets=[] if capability_tool else [FunctionToolset([_borrow], id='application')],
         capabilities=[owner, TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
     )

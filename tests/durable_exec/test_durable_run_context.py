@@ -130,7 +130,7 @@ async def test_tool_call_payload_carries_the_tools_capability():
 
     owner = Capability[None](id='owner')
     owner.tool(owned)
-    agent = Agent(TestModel(), name='example', tools=[application], capabilities=[owner])
+    agent = Agent(TestModel(), name='example', deps_type=type(None), tools=[application], capabilities=[owner])
     await agent.run('hello')
     payloads['no-tool'] = _round_trip(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()))
 

@@ -2024,7 +2024,7 @@ async def test_tool_capability_without_an_id_serializes_its_stable_key():
         payloads.append(HatchetRunContext.serialize_run_context(ctx))
         return 'ok'
 
-    await Agent(TestModel(), capabilities=[owner]).run('hello')
+    await Agent(TestModel(), deps_type=type(None), capabilities=[owner]).run('hello')
     [payload] = payloads
     assert re.fullmatch(r'<[a-z0-9_]+:0>', payload['_tool_capability_id'])
     assert payload['_tool_capability_id'] in payload['active_capability_ids']
