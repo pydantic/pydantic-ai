@@ -13667,22 +13667,24 @@ def test_processed_history_drops_evicted_audio_from_a_rebuilt_copy() -> None:
     """
     seed = _request('seed')
     audio = BinaryContent(data=b'\x00\x01' * 8, media_type='audio/pcm')
-    turn = ModelRequest(parts=[SpeechPart(speaker='user', transcript='my code is 7', audio=audio)])
+    turn = ModelRequest(
+        parts=[SpeechPart(speaker='user', transcript='my code is 7', audio=audio), UserPromptPart('typed too')]
+    )
     history = ProcessedHistory([seed])
     run = history.start_run([seed, turn])
     assert run is not None
-    redacted = replace(turn, parts=[replace(turn.parts[0], transcript='[redacted]')])
+    redacted = replace(turn, parts=[replace(turn.parts[0], transcript='[redacted]'), turn.parts[1]])
     history.finish_run(run, [seed, redacted])
     reply = _response('reply')
     run = history.start_run([seed, turn, reply])
     assert run is not None
     history.finish_run(run, run.messages)
 
-    evicted = replace(turn, parts=[replace(turn.parts[0], audio=None)])
+    evicted = replace(turn, parts=[replace(turn.parts[0], audio=None), turn.parts[1]])
     assert history.swapped(turn, evicted) is False
     view = history.view([seed, evicted, reply])
     assert view[0] is seed and view[2] is reply
-    assert view[1].parts == [SpeechPart(speaker='user', transcript='[redacted]')]
+    assert view[1].parts == [SpeechPart(speaker='user', transcript='[redacted]'), turn.parts[1]]
 
 
 def test_processed_history_follows_a_message_taken_out() -> None:
