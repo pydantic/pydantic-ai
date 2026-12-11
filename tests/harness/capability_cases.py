@@ -400,7 +400,7 @@ async def _decline(request: AskUserRequest) -> AskUserResponse:
 
 
 async def _pick_first(request: AskUserRequest) -> AskUserResponse:
-    """An answerer that picks each question's first option, counting the question it was asked."""
+    """An answerer that picks each question's first option, counting each call, which may hold several questions."""
     REQUESTS['ask_user.answer'] += 1
     return AskUserResponse(
         answers=tuple(AskUserAnswer(header=q.header, selected=(q.options[0].label,)) for q in request.questions)
@@ -678,6 +678,11 @@ def _check_sub_agents(merged: SubAgents[None]) -> None:
     assert [entry.agent.name for entry in merged.agents] == ['alpha', 'beta']
 
 
+def _computer_use(_: Path) -> list[AbstractCapability[None]]:
+    """`ComputerUse` on a fake screen, which never changes, so settling after an action would only wait it out."""
+    return [ScreenProvider().capability(), ComputerUse(settle_seconds=0)]
+
+
 def _check_computer_use(merged: ComputerUse[None]) -> None:
     # One display: the later configuration wins, defaults included.
     assert (merged.settle_seconds, merged.native) == (2, False)
@@ -918,11 +923,10 @@ CASES: dict[str, CapabilityCase] = {
             lambda: (ComputerUse[None](native=False, settle_seconds=1), ComputerUse[None](native=False)),
             _check_computer_use,
         ),
-        # The fake screen never changes, so settling after an action would only wait out its interval.
-        build=lambda _: [ScreenProvider().capability(), ComputerUse(settle_seconds=0)],
+        build=_computer_use,
         calls=Calls(
             (('computer', {'actions': [{'type': 'click', 'x': 3, 'y': 4}]}),),
-            lambda _: [ScreenProvider().capability(), ComputerUse(settle_seconds=0)],
+            _computer_use,
             # The screen is a provider workspace, which DBOS creates under a replay-stable token, from workflow code.
             durable_steps=DurableSteps(
                 dbos=(
@@ -1029,7 +1033,8 @@ CASES: dict[str, CapabilityCase] = {
                 ]
             ),
             # Under DBOS the delegation runs inline in the workflow, so recovery sends the helper's request again: its
-            # `ENGINE_SUPPORT` cell is `broken`.
+            # `ENGINE_SUPPORT` cell is `broken`, and `test_dbos_recovery_sends_the_sub_agents_delegate_request_again`
+            # pins the repeat (#16919).
             durable_steps=DurableSteps(temporal=('toolset__sub_agents__call_tool',), requests=('sub_agents.helper',)),
         ),
     ),
