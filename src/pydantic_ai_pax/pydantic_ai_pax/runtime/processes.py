@@ -39,7 +39,7 @@ def windows_program(name: str, *, pathext: bool = False) -> str | None:
 
 
 def _program_files(name: str, *, pathext: bool) -> list[str]:
-    """The file names `windows_program` looks for in each directory, in order."""
+    """The file names to look for in one directory for the program `name`, in order."""
     if not pathext:
         return [name if ntpath.splitext(name)[1] else f'{name}.exe']
     # What `shutil.which` assumes when `PATHEXT` is unset.
@@ -61,6 +61,16 @@ def program_executable(program: str, *, pathext: bool = False, windows: bool = o
             f'`{program}` was not found in an absolute PATH directory outside the working directory.'
         )
     return executable
+
+
+def working_directory_program(name: str) -> str | None:
+    """The file Windows would start from the process's working directory for the bare program `name`, if it is there.
+
+    For a program an SDK starts by name, taking no path to it, so Pax can refuse instead. As Windows does, a name
+    without an extension gets `.exe`.
+    """
+    filename = _program_files(name, pathext=False)[0]
+    return filename if Path(filename).is_file() else None
 
 
 def git_executable(*, windows: bool = os.name == 'nt') -> str:

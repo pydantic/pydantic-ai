@@ -395,6 +395,10 @@ In addition to the retry and inline-tool options in [Retries and inline tools](#
 | `models` | Extra models keyed by model ID for `agent.run(model=...)`. |
 | `event_stream_handler` | Handler for agent stream events, run as activities. |
 
+## Telemetry
+
+`AzureDurableTaskDurability` emits no spans of its own. Pydantic AI spans created in orchestrator code are emitted again on every replay, so one instrumented run shows its agent run and model request spans several times (see [Replay and side effects](#replay-and-side-effects)); the spans of work done in activities are not repeated.
+
 ## API reference
 
 ::: pydantic_ai_harness.azure_durable_task.AzureDurableTaskDurability

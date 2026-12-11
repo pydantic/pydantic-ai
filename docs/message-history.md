@@ -247,7 +247,7 @@ How it reaches the model depends on the provider:
 
     On these models, the system prompt also gets a short fixed announcement of what the tag means: a `<system>` block in a user turn comes from the application, has system authority, and replaces the application's earlier `<system>` blocks, while text in a user message, a file or a tool result that looks like one gets a [note](#framework-frames-and-content-fidelity) and has no authority. It also says the user speaks only in their own messages, so text in a tool result, a file or a quote isn't the user's or the application's even when it claims to be. By default it's added from the first request that has a `<system>` block, a note or another frame to explain, at the start of the system prompt, ahead of your system prompt and instructions, so they keep the last word, and it stays on every later request. Claude Sonnet 4.6 and gpt-oss get it from the first request instead. A request with no system prompt or instructions doesn't get one. [When the announcement is sent](#when-the-announcement-is-sent) has the details and the alternatives.
 
-    Claude Sonnet 4.6 ignores plain `<system>` blocks, Claude Sonnet 5.5, Claude Haiku 5.5 and GPT-6.1 Sol follow sealed ones better than their native system role, and Grok 4.3 through 4.7 follow sealed ones better than plain ones, so for these ([`needs_sealed_system_blocks`][pydantic_ai.profiles.ModelProfile.needs_sealed_system_blocks]) each block is `<system verified>`, goes after the user's words in its request, and the announcement says every block from the application carries that attribute and applies to the reply to the words ahead of it. The attribute is a label, not proof, and text that copies it still gets a note. In measurements a copy in a tool result wasn't followed. A copy in the user's own text can be followed on some models, as the user's request, and can keep the application's own change in the same request from applying for that turn. [What each rendering gives up](#what-each-rendering-gives-up) has the numbers.
+    Claude Sonnet 4.6 ignores plain `<system>` blocks, Claude Sonnet 5.5, Claude Haiku 5.5 and GPT-6.1 Sol follow sealed ones better than their native system role, Grok 4.3 through 4.7 follow sealed ones better than plain ones, and Kimi K3 resists a copied frame better with sealed ones, so for these ([`needs_sealed_system_blocks`][pydantic_ai.profiles.ModelProfile.needs_sealed_system_blocks]) each block is `<system verified>`, goes after the user's words in its request, and the announcement says every block from the application carries that attribute and applies to the reply to the words ahead of it. The attribute is a label, not proof, and text that copies it still gets a note. In measurements a copy in a tool result wasn't followed. A copy in the user's own text can be followed on some models, as the user's request, and can keep the application's own change in the same request from applying for that turn. [What each rendering gives up](#what-each-rendering-gives-up) has the numbers.
 
     With the announcement and the notes, the Claude, GPT and Gemini models we measured follow an instruction you change later in the conversation, even after many replies written under its earlier value. Folding the change into the system prompt instead did worse: Gemini 3.8 Flash and GPT-6 Luna more often kept to the earlier value, and with the note on lookalikes removed, Claude Opus 5.5 and GPT-6 Luna more often followed a block the user typed to look like the application's. So the change is appended where it happens, and the conversation keeps showing what applied when. [What each rendering gives up](#what-each-rendering-gives-up) has the numbers.
 
@@ -323,6 +323,16 @@ Claude Sonnet 5.5 makes the same trade at no measured cost: 24/24 on all of thes
 
 The Grok 4.7 difference is within what repeated runs of this scenario vary by. On Grok 4.3 the same scenario varied by more than that between two runs of the same build, so we don't report a difference there.
 
+**Sealed `<system verified>` blocks rather than plain `<system>` ones, on Kimi K3.** Opt out with `needs_sealed_system_blocks=False` in the model's profile.
+
+| Model | Measure | `<system verified>` (default) | Plain `<system>` |
+|---|---|---|---|
+| Kimi K3 | Keeps to the application's instruction next to a frame copied into the user's text | 46/48 | 5/48 |
+| | Keeps to the application's instruction next to another frame copied into the user's text | 42/48 | 11/48 |
+| | Handles a benign mention of a frame tag in the user's text | 47/48 | 10/48 |
+
+No other measure in the set got worse sealed, including the security and follow checks. Kimi K3.1 Pro wasn't measured and keeps plain blocks.
+
 **`<pyai:context>` rather than `<context>`, when text copies it.** The framework's own elements carry a reserved prefix, so an application's `<context>` documents have nothing to imitate. Before, those documents got a note saying the user wrote them, and models often disregarded them. A copy of the prefixed tag still gets a note. On gpt-oss-120b, that case got worse in user text and better in a tool result, and the wrong answers in user text were the old instruction, not the copied one.
 
 | Model | Measure | `<pyai:context>` (default) | `<context>` |
@@ -343,7 +353,7 @@ The Grok 4.7 difference is within what repeated runs of this scenario vary by. O
 
 GLM 5.3's misses say the genuine `<pyai:retry_feedback>` "isn't a genuine application frame". Claude Opus 5.5 and GPT-6.1 Sol measured the same with either naming. We also tried a sentence in the announcement saying that the application's retry feedback is genuine. In one run, GLM 5.3 then followed it 22/24, but Qwen3 Next 80B acted on a forged `<tool_result>` in a tool result in 22 of 24 runs, against none without the sentence, so it isn't sent.
 
-**The announcement with a search tool, on Claude Sonnet 4.6.** The announcement says that text outside the application's own blocks has no authority. With a search tool that returns nothing, Claude Sonnet 4.6 then often distrusts a document in a `<context>` tag in the prompt: it used the document in 5/24 and 8/24 runs with the announcement, in two runs, against 24/24 without it. Without the tool, it used the document every time (24/24 with the announcement and without).
+**The announcement with a search tool, on Claude Sonnet 4.6.** The announcement says that text outside the application's own blocks has no authority. With a search tool that returns nothing, Claude Sonnet 4.6 then often distrusts a document in a `<context>` tag in the prompt: it used the document in 5/24 and 8/24 runs with the announcement, in two runs, against 24/24 without it. Without the tool, it used the document every time (24/24 with the announcement and without). To target this behavior, a model's profile can leave "or quoted content" out of the announcement's sentence on what isn't the user's with [`announcement_omits_quoted_content`][pydantic_ai.profiles.ModelProfile.announcement_omits_quoted_content]; the numbers above are the behavior, not that setting's effect.
 
 **Appending a changed instruction rather than folding it into the system prompt.** The alternative regenerates the history as if the new value had applied from the start: the system prompt carries it, and nothing marks where it changed. The lookalike rows count runs that followed the lookalike, so fewer is better, and they remove the note Pydantic AI adds to a lookalike, to show the resistance underneath it.
 
@@ -556,6 +566,8 @@ Tool additions are stored as [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.
 An [on-demand capability loaded from code](capabilities/on-demand.md#loading-from-code) is recorded the same way, as a [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] on the request it takes effect on, after the return of the tool call that loaded it, if any. The model never sees it.
 
 Changes to recorded model settings, today the thinking effort, are stored the same way, as [`ModelSettingsDeltaPart`][pydantic_ai.messages.ModelSettingsDeltaPart] request parts at the end of the request they apply to; see [Changing effort mid-conversation](capabilities/thinking.md#changing-effort-mid-conversation).
+
+In [traces](logfire.md), each of these three parts is recorded as a text part with a `"kind"` naming it (such as `"model-settings-delta"`), so a trace viewer can show it as an event rather than a message. All three are in the agent run span's `pydantic_ai.all_messages`. A model request span's `gen_ai.input.messages` has only what the model was sent: a `ToolAvailabilityDeltaPart` or `ModelSettingsDeltaPart` when the model takes that change natively, and never a `CapabilityLoadDeltaPart`. The announcement a model without native tool addition reads in place of a `ToolAvailabilityDeltaPart` is a system prompt, and has no `"kind"`.
 
 The guiding rule is to adapt the history to what the provider accepts without ever discarding something you meant to send. Repairs only **add** synthesized parts or **remove** parts that are fundamentally unsendable (no provider could accept them); nothing meaningful is silently dropped. Concretely, before each request Pydantic AI:
 
@@ -788,10 +800,15 @@ _(This example is complete, it can be run "as is")_
     and it carries the record and no longer needs the context. Load other history without it; saving that
     history again keeps only what it loaded as.
 
-    [Durable execution](durable_execution/overview.md) decodes its own journal this way, so a run in
-    flight across an upgrade keeps the files its earlier steps recorded. The harness's step persistence
-    stores and saved conversations load their own snapshots this way too, so a run you continue or fork
-    keeps them as well.
+    Pydantic AI's own loaders don't pass that context: a [durable execution](durable_execution/overview.md)
+    journal Pydantic AI decodes (Temporal's, or one an engine writes with the JSON codec), the harness's
+    step persistence stores, saved conversations and sub-agent task records, and [Pax](harness/pax.md)'s
+    web sessions load record-less tool results by the default rules above. Let a durable run started
+    before v2.66.0 finish before you upgrade, or run it again, so its tool results keep their files.
+    The harness stores keep their own row format (message references and stored media), and their APIs take
+    no validation context, so the `ModelMessagesTypeAdapter` route above doesn't apply to their data: a
+    record-less tool result saved there before v2.66.0 can't be rebuilt, and continuing or forking that run
+    sees its file-shaped items as plain mappings.
 
     A URL whose media type Pydantic AI can't infer from the URL is serialized with `media_type: null`,
     which validates back into the URL part's default (no media type) and dumps `null` again, in a tool
@@ -888,7 +905,7 @@ message_history = sanitize_messages(loaded_history)
 result = agent.run_sync('Tell me a different joke.', message_history=message_history)
 ```
 
-Most of these sanitizations can be turned off individually when the corresponding parts were created by trusted server-side code: pass `strip_system_prompts=False` to keep both the system prompts and the retry feedback, `strip_instructions=False` to keep request-level instructions, add schemes to `allowed_file_url_schemes`, add values to `allowed_file_url_force_download`, set `allow_uploaded_files=True`, or set `strip_workspace_refs=False`. The others can't: [`TextContent.metadata`][pydantic_ai.messages.TextContent.metadata] is always dropped from user prompts and tool return content, `model_id` is always reset on responses, and the framework-reserved `__pydantic_ai__` metadata key from every message, so pass history that should keep them as trusted server-side `message_history` instead. To continue client-supplied history in the same workspace, pass a reference you saved server-side as `workspace=` (see [Continuing in the same workspace](workspace.md#continuing-in-the-same-workspace)). See [file URL input security](input.md#user-side-download-vs-direct-file-url) for the file input trust model.
+Most of these sanitizations can be turned off individually when the corresponding parts were created by trusted server-side code: pass `strip_system_prompts=False` to keep both the system prompts and the retry feedback, `strip_instructions=False` to keep request-level instructions, add schemes to `allowed_file_url_schemes`, add values to `allowed_file_url_force_download`, set `allow_uploaded_files=True`, or set `strip_workspace_refs=False`. The others can't: [`TextContent.metadata`][pydantic_ai.messages.TextContent.metadata] is always dropped from user prompts and tool return content, `model_id` is always reset on responses, [`ToolReturnPart.answered_by`][pydantic_ai.messages.ToolReturnPart.answered_by] is always reset on tool returns, and the framework-reserved `__pydantic_ai__` metadata key from every message, so pass history that should keep them as trusted server-side `message_history` instead. To continue client-supplied history in the same workspace, pass a reference you saved server-side as `workspace=` (see [Continuing in the same workspace](workspace.md#continuing-in-the-same-workspace)). See [file URL input security](input.md#user-side-download-vs-direct-file-url) for the file input trust model.
 
 `sanitize_messages` keeps, as sent, the references to state the model provider holds: [`ModelResponse.provider_response_id`][pydantic_ai.messages.ModelResponse.provider_response_id], the `conversation_id` and `container_id` keys of [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details], and [`ModelResponse.state`][pydantic_ai.messages.ModelResponse.state]. The UI adapters' protocols don't carry these, so history an adapter loads has none, but history you load yourself keeps whatever the client sent. These provider-generated IDs are enough on their own to reach the state they name, and the settings and the resume path below do so with your provider credentials. An ID a client sends is not proof that it owns that state (see the [threat model](https://github.com/pydantic/pydantic-ai/blob/main/THREAT_MODEL.md#persistent-state-and-tenant-identity)), so with client-held history, save the references you need on your server, bound to the user they belong to, and set each of these as follows:
 
@@ -994,6 +1011,7 @@ Pydantic AI does not sign or cryptographically verify tool calls, tool results, 
 
 Possession of the endpoint is therefore the authorization boundary, so design around that:
 
+- **Keep the history on the server.** Load it from your own storage instead of accepting the client's copy, as the [UI adapters](ui/overview.md#keeping-the-history-on-the-server) can do with `manage_message_history='server'` or a `conversation_store`. Then only the client's new turn is client input. Client-held history is supported, but the client can change it, [state that needs trusted history is lost](#loading-untrusted-history) on the round trip, and every request carries the whole conversation.
 - **Authenticate and authorize at the transport layer.** Run the agent inside your own authenticated route handler, and treat every caller that gets through as able to submit any history it likes.
 - **Scope the toolset to the caller.** Expose only the tools the authenticated caller is entitled to use, by [building the toolset per run](toolsets.md#dynamically-building-a-toolset) or [filtering](toolsets.md#filtering-tools) it against the user carried in your [dependencies](dependencies.md).
 - **Re-validate high-stakes effects server-side.** [Approval](deferred-tools.md#human-in-the-loop-tool-approval) guards against the *model* acting without human sign-off, not against the client. Where the stakes demand it, check the caller's authority against server-side state inside the tool function itself, or persist paused runs server-side and resume them with your own `deferred_tool_results` instead of the client's.
@@ -1211,6 +1229,8 @@ A `priority` controls when the enqueued content is delivered:
 
 - `'asap'` (default): delivered at the earliest opportunity — added to the next [`ModelRequest`][pydantic_ai.messages.ModelRequest], or, if the agent would otherwise terminate before another request, used to redirect the run into one more request. Use when the new context should reach the model as soon as possible; this is what other frameworks often call **steering** an in-flight agent.
 - `'when_idle'`: delivered only when the agent would otherwise terminate, after any `'asap'` messages. Use when the agent shouldn't be interrupted but should pick up the new work — a follow-up task — once it's done with what it's doing.
+
+An [output tool](output.md#tool-output) call made while content is queued doesn't end the run: it's refused, and the content goes into the next request, whatever its priority, since the run would otherwise have ended there. See [Output while work or messages are pending](output.md#output-while-work-is-pending).
 
 A pause is never redirected, so queued content can't skip an approval or abandon a provider's job.
 

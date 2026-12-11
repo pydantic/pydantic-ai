@@ -591,7 +591,8 @@ def _request_http_options(client: Client, model_settings: ModelSettings, headers
         http_options['api_version'] = api_version
     if (timeout := model_settings.get('timeout')) is not None:
         if isinstance(timeout, int | float):
-            http_options['timeout'] = int(1000 * timeout)
+            # google-genai reads `0` as no timeout, so a timeout under 1 ms must not truncate to it.
+            http_options['timeout'] = int(1000 * timeout) or 1
         else:
             raise UserError('Google does not support setting ModelSettings.timeout to a httpx.Timeout')
     if (max_retries := model_settings.get('max_retries')) is not None:
@@ -1308,8 +1309,6 @@ class GoogleModel(Model[Client]):
         model_request_parameters: ModelRequestParameters,
     ) -> tuple[list[ContentUnionDict], GenerateContentConfigDict]:
         tools, tool_config, image_config = self._get_tool_config(model_request_parameters, model_settings)
-        if model_request_parameters.function_tools and not self.profile.get('supports_tools', True):
-            raise UserError('Tools are not supported by this model.')
 
         # `google_cached_content` will strip `tools` (and `tool_config` / `system_instruction`)
         # below — resolve it up front so `prompted` output-mode sees the post-strip tool set

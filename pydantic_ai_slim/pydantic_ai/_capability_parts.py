@@ -477,7 +477,7 @@ def _neutralized(part: ModelRequestPart) -> ModelRequestPart:
     if isinstance(content, str):
         return replace(part, content=neutralize_tags(content))
     if isinstance(content, StructuredContent):
-        return part
+        return replace(part, content=replace(content, content=neutralize_tags(content.content)))
     items = [
         neutralize_tags(item)
         if isinstance(item, str)

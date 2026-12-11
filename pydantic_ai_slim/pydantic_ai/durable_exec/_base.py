@@ -158,6 +158,7 @@ from ._toolset import (
     ToolConfig,
     apply_unit_side_effects,
     call_dynamic_tool,
+    discovered_fingerprint_of,
     get_dynamic_tools,
     guard_run_context,
     opts_out_of_durable_unit,
@@ -367,6 +368,14 @@ RUN_STREAM_DEFERRED_HANDLERS_PATCH = 'pydantic_ai:run_stream_deferred_handlers'
 A history recorded before ended the run on the call there, so its next recorded unit is the caller's, not the
 handler's, tool call's or next model request's. Engines with a patch primitive (Temporal, DBOS) take the new path
 only where it is set.
+"""
+
+REFUSE_OUTPUT_WHILE_PENDING_PATCH = 'pydantic_ai:refuse_output_while_pending'
+"""Patch ID marking durable histories in which an output tool call is refused while work runs or content is queued.
+
+A history recorded before ended the run on that output, and its end-of-run drain sent the queued content in another
+model request. The same units follow, but the request carries a refusal in place of the accepted output, so engines
+with a patch primitive (Temporal, DBOS) refuse only where it is set. Probed only when the refusal would apply.
 """
 
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
@@ -920,7 +929,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return
 
         async def handler(params: WorkspaceCallParams) -> WorkspaceCallResult:
-            return await execute_call(self._unit_workspace(params), params.call)
+            # So the backend, which takes no `ctx`, finds the run's context inside the unit, as it does in-process.
+            with self._tool_run_context_scope(params.run_context):
+                return await execute_call(self._unit_workspace(params), params.call, create_token=params.create_token)
 
         backend = self.get_durable_operation_backend()
         self._bound_workspace_operation = backend.bind(
@@ -937,6 +948,18 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     async def _call_workspace(self, params: WorkspaceCallParams) -> WorkspaceCallResult:
         assert self._bound_workspace_operation is not None
         return await self._bound_workspace_operation(params)
+
+    async def _replay_stable_token(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        """A random token that every retry and replay of this point in the run gets again, or `None`.
+
+        Drawn in workflow code for an `ensure` that may create an environment, and carried in its unit's
+        input, so a backend can name what it creates from it and a retried `ensure` finds it. Engines that can
+        record a random value override this. Engines that replay workflow code gate the draw by a patch marker,
+        so a history recorded before replays without it. An engine that returns a token must carry
+        `WorkspaceCallParams.create_token` across its workspace transport. `None` leaves the backend to name a
+        new environment itself.
+        """
+        return None
 
     def _unit_workspace(self, params: WorkspaceCallParams) -> Workspace:
         """The workspace a unit calls, without the durable wrapper.
@@ -1910,6 +1933,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         params.tool_args,
                         durable_ctx,
                         tool_def=params.tool_def,
+                        discovered_fingerprint=params.discovered_fingerprint,
                     )
                 )
 
@@ -2070,6 +2094,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         params.tool_args,
                         durable_ctx,
                         tool_def=params.tool_def,
+                        discovered_fingerprint=params.discovered_fingerprint,
                     )
                 )
 
@@ -2120,7 +2145,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ) -> Any:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
-                    DynamicToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool_def=tool.tool_def),
+                    DynamicToolsetCallToolParams(
+                        name,
+                        tool_args=tool_args,
+                        ctx=ctx,
+                        tool_def=tool.tool_def,
+                        discovered_fingerprint=discovered_fingerprint_of(tool),
+                    ),
                     config=config,
                 )
             return await self._recorded_tool_result(payload, ctx, run_here=run_here)
@@ -2135,7 +2166,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ) -> None:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
-                    DynamicToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool_def=tool.tool_def),
+                    DynamicToolsetCallToolParams(
+                        name,
+                        tool_args=tool_args,
+                        ctx=ctx,
+                        tool_def=tool.tool_def,
+                        discovered_fingerprint=discovered_fingerprint_of(tool),
+                    ),
                     config=config,
                 )
             await self._recorded_tool_result(payload, ctx, run_here=run_here)

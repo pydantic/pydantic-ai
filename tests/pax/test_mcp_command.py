@@ -37,6 +37,7 @@ from pydantic_ai_pax.plugins import PluginHost, collect
 from pydantic_ai_pax.runtime.processes import program_executable
 from pydantic_ai_pax.ui.menus import text_editor
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
 from tests.pax.planted_programs import plant_programs
@@ -282,9 +283,13 @@ async def test_edit_restarts_a_running_server(tmp_path: Path) -> None:
         'server = MCPServer("t")\n'
         '@server.tool()\ndef ping() -> str:\n    return "pong"\nserver.run()\n'
     )
-    config = json.dumps({'command': sys.executable, 'args': [str(server)], 'cwd': str(tmp_path)})
+    config = json.dumps(
+        {'command': sys.executable, 'args': [str(server)], 'cwd': str(tmp_path), 'timeout': READINESS_WAIT_TIMEOUT}
+    )
     command, store = make(tmp_path, Script(lists=[], choices=[pick('json'), pick('save')], texts=[]), edits=[config])
-    store.put('local', stdio(sys.executable, str(server)))
+    store.put(
+        'local', StdioServer(type='stdio', command=sys.executable, args=[str(server)], timeout=READINESS_WAIT_TIMEOUT)
+    )
     await command(['start', 'local'])
     lines = (await command(['edit', 'local'])).splitlines()
     assert lines[0].startswith('Updated local.')
@@ -605,7 +610,18 @@ async def test_revoke_disconnects_project_servers(tmp_path: Path) -> None:
     project = tmp_path / 'repo' / PROJECT_MCP_FILE
     project.parent.mkdir()
     project.write_text(
-        json.dumps({'servers': {'team': {'type': 'stdio', 'command': sys.executable, 'args': [str(server)]}}})
+        json.dumps(
+            {
+                'servers': {
+                    'team': {
+                        'type': 'stdio',
+                        'command': sys.executable,
+                        'args': [str(server)],
+                        'timeout': READINESS_WAIT_TIMEOUT,
+                    }
+                }
+            }
+        )
     )
     await command(['trust', 'accept'])
     assert 'Started team' in await command(['start', 'team'])

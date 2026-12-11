@@ -1,5 +1,5 @@
-# gh-aw-metadata: {"schema_version":"v4","frontmatter_hash":"2ed14bae5c79b951778a723754063cc40c2cb2a7b538e9b5d384535b32b810ae","body_hash":"ba980c528e32d64d2bce770f787965b5afd53533eedb136ebc95a5e6f0da421d","compiler_version":"v1.3.1","strict":true,"agent_id":"pydantic-ai","agent_model":"anthropic/${{ vars.GH_AW_ZAI_MODEL }}","engine_versions":{"pydantic-ai":"0.79.0"}}
-# gh-aw-manifest: {"version":1,"secrets":["COPILOT_GITHUB_TOKEN","DOCS_APP_PRIVATE_KEY","GH_AW_CI_TRIGGER_TOKEN","GH_AW_GITHUB_MCP_SERVER_TOKEN","GH_AW_GITHUB_TOKEN","GITHUB_TOKEN","LOGFIRE_TOKEN","OPENCODE_API_KEY","ZAI_API_KEY"],"actions":[{"repo":"actions/checkout","sha":"3d3c42e5aac5ba805825da76410c181273ba90b1","version":"3d3c42e5aac5ba805825da76410c181273ba90b1"},{"repo":"actions/checkout","sha":"de0fac2e4500dabe0009e67214ff5f5447ce83dd","version":"v6.0.2"},{"repo":"actions/create-github-app-token","sha":"64ab729a6294000f5aa4a4bc0b73d1f32bc45510","version":"v3.3.0"},{"repo":"actions/download-artifact","sha":"3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c","version":"v8.0.1"},{"repo":"actions/download-artifact","sha":"9000827ccba6bdab643e8b6fd33ac0654aef8333","version":"v8.0.2"},{"repo":"actions/github-script","sha":"3a2844b7e9c422d3c10d287c895573f7108da1b3","version":"3a2844b7e9c422d3c10d287c895573f7108da1b3"},{"repo":"actions/setup-node","sha":"949feb2413d6458794dcd2491c4babbbce0c15c1","version":"v7.1.0"},{"repo":"actions/setup-python","sha":"6d4fd22b20465ccc0f7354476588e8df7c9ca0e0","version":"v7.1.0"},{"repo":"actions/upload-artifact","sha":"043fb46d1a93c77aae656e7c1c64a875d1fc6a0a","version":"v7.0.1"},{"repo":"actions/upload-artifact","sha":"cf430e030ddbb5b0abf93d22962f4752f3646cd9","version":"v7.0.2"},{"repo":"astral-sh/setup-uv","sha":"68559e99cc807c1eb7e9238fd43a15bba460eec2","version":"v10.3.3"},{"repo":"github/gh-aw-actions/setup","sha":"dfe97a19c8249d41e2adfc95f92db2b8facea58f","version":"v1.3.1"}],"containers":[{"image":"ghcr.io/github/gh-aw-firewall/agent:0.29.14","digest":"sha256:7f649a02f2cc235325ab512f546854e0fad32b7abdc6c24c5475ddc0639e0aaa","pinned_image":"ghcr.io/github/gh-aw-firewall/agent:0.29.14@sha256:7f649a02f2cc235325ab512f546854e0fad32b7abdc6c24c5475ddc0639e0aaa"},{"image":"ghcr.io/github/gh-aw-firewall/api-proxy:0.29.14","digest":"sha256:136785634c9207d7328c701d31d53941542ef307840bda6b348274c8842557c0","pinned_image":"ghcr.io/github/gh-aw-firewall/api-proxy:0.29.14@sha256:136785634c9207d7328c701d31d53941542ef307840bda6b348274c8842557c0"},{"image":"ghcr.io/github/gh-aw-firewall/cli-proxy:0.29.14","digest":"sha256:3f9cf5c56bfea6f845ac7a213f4bbbac8c5e16ea1587599fae898da3ab6a6e12","pinned_image":"ghcr.io/github/gh-aw-firewall/cli-proxy:0.29.14@sha256:3f9cf5c56bfea6f845ac7a213f4bbbac8c5e16ea1587599fae898da3ab6a6e12"},{"image":"ghcr.io/github/gh-aw-firewall/squid:0.29.14","digest":"sha256:878b9c1aaeca076004bf2157dd2be28586b68b2b3d69c3ff8fd2b5add2a3126c","pinned_image":"ghcr.io/github/gh-aw-firewall/squid:0.29.14@sha256:878b9c1aaeca076004bf2157dd2be28586b68b2b3d69c3ff8fd2b5add2a3126c"},{"image":"ghcr.io/github/gh-aw-mcpg:v0.5.10","digest":"sha256:629ddcd68a48ab02e7db8af527d2756c6db563b00c1d31d8aa8fcbac96f01c59","pinned_image":"ghcr.io/github/gh-aw-mcpg:v0.5.10@sha256:629ddcd68a48ab02e7db8af527d2756c6db563b00c1d31d8aa8fcbac96f01c59"},{"image":"ghcr.io/github/gh-aw-node","digest":"sha256:8735428c2d4e602f90781ba0c571c400e8ff93c7ee1508a75d71f87e34e415cc","pinned_image":"ghcr.io/github/gh-aw-node@sha256:8735428c2d4e602f90781ba0c571c400e8ff93c7ee1508a75d71f87e34e415cc"},{"image":"ghcr.io/github/github-mcp-server:v2.1.0","digest":"sha256:f6056fc10bfffcc8c81a6417a2e9ca12808647e8dd6049642a4feaadee0e0f8a","pinned_image":"ghcr.io/github/github-mcp-server:v2.1.0@sha256:f6056fc10bfffcc8c81a6417a2e9ca12808647e8dd6049642a4feaadee0e0f8a"}],"mcp_servers":[{"name":"safeoutputs","tools":["create_pull_request","noop","report_incomplete","report_missing_data","report_missing_tool"]}],"threat_detection":{"mode":"enabled"},"admission":false,"agent_metadata":{}}
+# gh-aw-metadata: {"schema_version":"v4","frontmatter_hash":"e7e54ca5288d8bbb1fef9e115ed1b3f448d2b393e20bd9888a7c4e4346854098","body_hash":"ba980c528e32d64d2bce770f787965b5afd53533eedb136ebc95a5e6f0da421d","compiler_version":"v1.3.1","strict":true,"agent_id":"pydantic-ai","agent_model":"anthropic/${{ vars.GH_AW_ZAI_MODEL }}","engine_versions":{"pydantic-ai":"0.79.0"}}
+# gh-aw-manifest: {"version":1,"secrets":["COPILOT_GITHUB_TOKEN","DOCS_APP_PRIVATE_KEY","GH_AW_CI_TRIGGER_TOKEN","GH_AW_GITHUB_MCP_SERVER_TOKEN","GH_AW_GITHUB_TOKEN","GITHUB_TOKEN","LOGFIRE_TOKEN","MISTRAL_API_KEY","MISTRAL_API_KEY_2","OPENCODE_API_KEY","OPENCODE_API_KEY_2","ZAI_API_KEY"],"actions":[{"repo":"actions/checkout","sha":"3d3c42e5aac5ba805825da76410c181273ba90b1","version":"3d3c42e5aac5ba805825da76410c181273ba90b1"},{"repo":"actions/checkout","sha":"de0fac2e4500dabe0009e67214ff5f5447ce83dd","version":"v6.0.2"},{"repo":"actions/create-github-app-token","sha":"64ab729a6294000f5aa4a4bc0b73d1f32bc45510","version":"v3.3.0"},{"repo":"actions/download-artifact","sha":"3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c","version":"v8.0.1"},{"repo":"actions/download-artifact","sha":"9000827ccba6bdab643e8b6fd33ac0654aef8333","version":"v8.0.2"},{"repo":"actions/github-script","sha":"3a2844b7e9c422d3c10d287c895573f7108da1b3","version":"3a2844b7e9c422d3c10d287c895573f7108da1b3"},{"repo":"actions/setup-node","sha":"949feb2413d6458794dcd2491c4babbbce0c15c1","version":"v7.1.0"},{"repo":"actions/setup-python","sha":"6d4fd22b20465ccc0f7354476588e8df7c9ca0e0","version":"v7.1.0"},{"repo":"actions/upload-artifact","sha":"043fb46d1a93c77aae656e7c1c64a875d1fc6a0a","version":"v7.0.1"},{"repo":"actions/upload-artifact","sha":"cf430e030ddbb5b0abf93d22962f4752f3646cd9","version":"v7.0.2"},{"repo":"astral-sh/setup-uv","sha":"68559e99cc807c1eb7e9238fd43a15bba460eec2","version":"v10.3.3"},{"repo":"github/gh-aw-actions/setup","sha":"dfe97a19c8249d41e2adfc95f92db2b8facea58f","version":"v1.3.1"}],"containers":[{"image":"ghcr.io/github/gh-aw-firewall/agent:0.29.14","digest":"sha256:7f649a02f2cc235325ab512f546854e0fad32b7abdc6c24c5475ddc0639e0aaa","pinned_image":"ghcr.io/github/gh-aw-firewall/agent:0.29.14@sha256:7f649a02f2cc235325ab512f546854e0fad32b7abdc6c24c5475ddc0639e0aaa"},{"image":"ghcr.io/github/gh-aw-firewall/api-proxy:0.29.14","digest":"sha256:136785634c9207d7328c701d31d53941542ef307840bda6b348274c8842557c0","pinned_image":"ghcr.io/github/gh-aw-firewall/api-proxy:0.29.14@sha256:136785634c9207d7328c701d31d53941542ef307840bda6b348274c8842557c0"},{"image":"ghcr.io/github/gh-aw-firewall/cli-proxy:0.29.14","digest":"sha256:3f9cf5c56bfea6f845ac7a213f4bbbac8c5e16ea1587599fae898da3ab6a6e12","pinned_image":"ghcr.io/github/gh-aw-firewall/cli-proxy:0.29.14@sha256:3f9cf5c56bfea6f845ac7a213f4bbbac8c5e16ea1587599fae898da3ab6a6e12"},{"image":"ghcr.io/github/gh-aw-firewall/squid:0.29.14","digest":"sha256:878b9c1aaeca076004bf2157dd2be28586b68b2b3d69c3ff8fd2b5add2a3126c","pinned_image":"ghcr.io/github/gh-aw-firewall/squid:0.29.14@sha256:878b9c1aaeca076004bf2157dd2be28586b68b2b3d69c3ff8fd2b5add2a3126c"},{"image":"ghcr.io/github/gh-aw-mcpg:v0.5.10","digest":"sha256:629ddcd68a48ab02e7db8af527d2756c6db563b00c1d31d8aa8fcbac96f01c59","pinned_image":"ghcr.io/github/gh-aw-mcpg:v0.5.10@sha256:629ddcd68a48ab02e7db8af527d2756c6db563b00c1d31d8aa8fcbac96f01c59"},{"image":"ghcr.io/github/gh-aw-node","digest":"sha256:8735428c2d4e602f90781ba0c571c400e8ff93c7ee1508a75d71f87e34e415cc","pinned_image":"ghcr.io/github/gh-aw-node@sha256:8735428c2d4e602f90781ba0c571c400e8ff93c7ee1508a75d71f87e34e415cc"},{"image":"ghcr.io/github/github-mcp-server:v2.1.0","digest":"sha256:f6056fc10bfffcc8c81a6417a2e9ca12808647e8dd6049642a4feaadee0e0f8a","pinned_image":"ghcr.io/github/github-mcp-server:v2.1.0@sha256:f6056fc10bfffcc8c81a6417a2e9ca12808647e8dd6049642a4feaadee0e0f8a"}],"mcp_servers":[{"name":"safeoutputs","tools":["create_pull_request","noop","report_incomplete","report_missing_data","report_missing_tool"]}],"threat_detection":{"mode":"enabled"},"admission":false,"agent_metadata":{}}
 # This file was automatically generated by gh-aw (v1.3.1). DO NOT EDIT. To debug this workflow, load the skill at https://github.com/github/gh-aw/blob/main/debug.md
 #
 #    ___                   _   _
@@ -46,7 +46,10 @@
 #   - GH_AW_GITHUB_TOKEN
 #   - GITHUB_TOKEN
 #   - LOGFIRE_TOKEN
+#   - MISTRAL_API_KEY
+#   - MISTRAL_API_KEY_2
 #   - OPENCODE_API_KEY
+#   - OPENCODE_API_KEY_2
 #   - ZAI_API_KEY
 #
 # Custom actions used:
@@ -2820,6 +2823,8 @@ jobs:
         id: detector_tools
         if: always() && steps.detector_checkout.outcome == 'success'
         uses: ./.gh-aw-detector/.github/actions/setup-douwebot-tools
+        with:
+          vibe: ${{ contains(vars.PR_REVIEW_MODEL_CHAIN, '"mistral/') }}
         continue-on-error: true
       - name: Run OpenCode threat detection
         id: detection_agentic_execution
@@ -2829,7 +2834,13 @@ jobs:
           python3 .gh-aw-detector/.github/scripts/gh_aw_opencode_detect.py
         env:
           GH_AW_HARNESS_MAX_RETRIES: "3"
+          LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }}
+          LOGFIRE_URL: ${{ vars.LOGFIRE_URL }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          MISTRAL_API_KEY_2: ${{ secrets.MISTRAL_API_KEY_2 }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OPENCODE_API_KEY_2: ${{ secrets.OPENCODE_API_KEY_2 }}
+          PR_REVIEW_MODEL_CHAIN: ${{ vars.PR_REVIEW_MODEL_CHAIN }}
           PYTHONPATH: ${{ runner.temp }}/douwebot-tools/python
           ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
         continue-on-error: true
@@ -2851,12 +2862,16 @@ jobs:
             const directory = '/tmp/gh-aw/threat-detection';
             const read = name => fs.existsSync(name) ? fs.readFileSync(name, 'utf8') : '';
             const log = read(path.join(directory, 'detection.log'));
-            // One stream per OpenCode attempt. Read only step counters: the streams' text is model-authored.
+            // One stream per attempt. Read only step counters: the streams' text is model-authored.
             const streams = fs.readdirSync(process.env.RUNNER_TEMP).filter(name => /^gh-aw-opencode-detector-\d+\.ndjson$/.test(name));
             // A killed run can leave an unterminated last line; every complete event ends in a newline.
             const steps = streams.flatMap(name => read(path.join(process.env.RUNNER_TEMP, name)).split('\n').slice(0, -1))
               .filter(line => line.includes('"step_finish"')).map(line => JSON.parse(line))
               .filter(event => event.type === 'step_finish').map(event => event.part);
+            // `gh_aw_opencode_detect.py` also totals OpenCode + Vibe attempts into this summary file (Vibe writes no
+            // `step_finish` events to its stream). Fall back to `steps` if the process died before writing it.
+            const summaryText = read(path.join(process.env.RUNNER_TEMP, 'gh-aw-opencode-detector-usage.json'));
+            const summary = summaryText ? JSON.parse(summaryText) : null;
             const marker = log.match(/THREAT_DETECTION_STATUS: reason=(\w+) exit=(\d+)/);
             const verdictText = read(path.join(directory, 'detection_result.json'));
             const verdict = verdictText ? JSON.parse(verdictText) : null;
@@ -2864,6 +2879,7 @@ jobs:
             const valid = verdict && ['prompt_injection', 'secret_leak', 'malicious_patch'].every(key => typeof verdict[key] === 'boolean');
             const failed = outcome !== 'success' || !valid;
             const sum = value => steps.reduce((total, step) => total + value(step), 0);
+            const requests = summary ? summary.requests : steps.length;
             const attributes = {
               'gh-aw.telemetry.source': 'detector-evidence',
               'gh-aw.detector.outcome': outcome,
@@ -2871,14 +2887,14 @@ jobs:
               'gh-aw.detector.verdict': valid ? verdict.prompt_injection || verdict.secret_leak || verdict.malicious_patch ? 'blocked' : 'clean' : 'missing',
               'gh-aw.detector.provider': process.env.DETECTOR_PROVIDER || 'unknown',
               'gh-aw.detector.plan': process.env.DETECTOR_PLAN || 'unknown',
-              'gh-aw.detector.attempts': streams.length,
-              'gh-aw.detector.requests': steps.length,
-              'gh-aw.detector.usage_available': steps.length > 0,
-              'gh-aw.detector.usage.input_tokens': sum(step => step.tokens?.input ?? 0),
-              'gh-aw.detector.usage.output_tokens': sum(step => step.tokens?.output ?? 0),
-              'gh-aw.detector.usage.reasoning_tokens': sum(step => step.tokens?.reasoning ?? 0),
-              'gh-aw.detector.usage.cache_read_tokens': sum(step => step.tokens?.cache?.read ?? 0),
-              'gh-aw.detector.usage.cache_write_tokens': sum(step => step.tokens?.cache?.write ?? 0),
+              'gh-aw.detector.attempts': summary ? summary.attempts : streams.length,
+              'gh-aw.detector.requests': requests,
+              'gh-aw.detector.usage_available': requests > 0,
+              'gh-aw.detector.usage.input_tokens': summary ? summary.input_tokens : sum(step => step.tokens?.input ?? 0),
+              'gh-aw.detector.usage.output_tokens': summary ? summary.output_tokens : sum(step => step.tokens?.output ?? 0),
+              'gh-aw.detector.usage.reasoning_tokens': summary ? summary.reasoning_tokens : sum(step => step.tokens?.reasoning ?? 0),
+              'gh-aw.detector.usage.cache_read_tokens': summary ? summary.cache_read_tokens : sum(step => step.tokens?.cache?.read ?? 0),
+              'gh-aw.detector.usage.cache_write_tokens': summary ? summary.cache_write_tokens : sum(step => step.tokens?.cache?.write ?? 0),
               'gh-aw.detector.cost': sum(step => step.cost ?? 0),
               'gh-aw.detector.log_available': Boolean(log),
             };
@@ -2893,9 +2909,12 @@ jobs:
         if: always() && steps.detection_guard.outputs.run_detection == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          GH_AW_SECRET_NAMES: 'LOGFIRE_TOKEN,OPENCODE_API_KEY,ZAI_API_KEY'
+          GH_AW_SECRET_NAMES: 'LOGFIRE_TOKEN,MISTRAL_API_KEY,MISTRAL_API_KEY_2,OPENCODE_API_KEY,OPENCODE_API_KEY_2,ZAI_API_KEY'
           SECRET_LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }}
+          SECRET_MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          SECRET_MISTRAL_API_KEY_2: ${{ secrets.MISTRAL_API_KEY_2 }}
           SECRET_OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          SECRET_OPENCODE_API_KEY_2: ${{ secrets.OPENCODE_API_KEY_2 }}
           SECRET_ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
         with:
           script: |
@@ -2930,9 +2949,12 @@ jobs:
         if: always() && steps.detection_guard.outputs.run_detection == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          GH_AW_SECRET_NAMES: 'LOGFIRE_TOKEN,OPENCODE_API_KEY,ZAI_API_KEY'
+          GH_AW_SECRET_NAMES: 'LOGFIRE_TOKEN,MISTRAL_API_KEY,MISTRAL_API_KEY_2,OPENCODE_API_KEY,OPENCODE_API_KEY_2,ZAI_API_KEY'
           SECRET_LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }}
+          SECRET_MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          SECRET_MISTRAL_API_KEY_2: ${{ secrets.MISTRAL_API_KEY_2 }}
           SECRET_OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          SECRET_OPENCODE_API_KEY_2: ${{ secrets.OPENCODE_API_KEY_2 }}
           SECRET_ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
         with:
           script: |

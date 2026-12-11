@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from pr_review_checks import CHECKS, ChangedFile, ReviewCheck, changed_files, select
+from pr_review_checks import CHECKS, ChangedFile, ReviewCheck, changed_files, select, select_checks
 
 PROMPTS = Path(__file__).parents[1] / 'pr-review-checks' / 'prompts'
 
@@ -229,3 +229,11 @@ def test_instruction_file_renamed_into_another_checks_path_runs_the_general_chec
     """Moving an instruction file away drops its guidance, which another check's rubric does not cover."""
     path = 'pydantic_ai_slim/pydantic_ai/_ssrf.py'
     assert select([_file(path, previous='AGENTS.md')]) == {'general': [path], 'url-fetch': [path]}
+
+
+def test_area_labeler_reads_every_changed_file_and_only_when_something_changed() -> None:
+    """Docs and tests belong to an area too, so even a content-only change gets labeled."""
+    files = [_file('docs/agent.md'), _file('tests/test_x.py')]
+    assert select_checks(files)['area-labeler'] == ['docs/agent.md', 'tests/test_x.py']
+    assert select_checks([]) == {}
+    assert 'area-labeler' not in select(files)

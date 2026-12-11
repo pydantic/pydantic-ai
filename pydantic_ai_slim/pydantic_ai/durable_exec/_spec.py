@@ -159,8 +159,8 @@ class DurabilityEngineSpec:
 
     Work running alongside such a run, through [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight], could then
     start its units in a different order on recovery than the run's own, and read their recorded results, so
-    `ctx.in_flight` refuses it (#14500). Set on DBOS, AWS Lambda, Absurd and pgtask. The last three also suspend a
-    run by ending it, which would stop such work too (#14493).
+    `ctx.in_flight` refuses it (#14500). Set on DBOS, Hatchet, AWS Lambda, Absurd and pgtask. The last three also
+    suspend a run by ending it, which would stop such work too (#14493).
     """
 
     def __post_init__(self) -> None:

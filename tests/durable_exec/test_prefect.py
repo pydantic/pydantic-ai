@@ -64,6 +64,7 @@ from pydantic_ai import (
     RunTimedOut,
     TextPart,
     TextPartDelta,
+    Tool,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
@@ -109,6 +110,7 @@ from pydantic_ai.durable_exec._toolset import (
     DurableDynamicToolset,
     DurableFunctionToolset,
     DurableMCPToolset,
+    tool_def_fingerprint,
     wrap_tool_call_result,
 )
 from pydantic_ai.exceptions import (
@@ -163,7 +165,13 @@ from pydantic_ai.realtime import (
     WebRTCSession,
 )
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolAnnotations, ToolDefinition
+from pydantic_ai.tools import (
+    DeferredToolRequests,
+    DeferredToolResults,
+    SpanReference,
+    ToolAnnotations,
+    ToolDefinition,
+)
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets._instruction_collection import flatten_instruction_contributions, make_contribution
@@ -789,6 +797,74 @@ async def test_prefect_durability_submit_output_needs_the_tool_in_flow_code(wher
             await run_durable_agent()
 
 
+@pytest.mark.parametrize(
+    ('rebuilt', 'difference'),
+    [
+        pytest.param('requires_approval', "`kind` is 'unapproved' rather than 'function'", id='requires_approval'),
+        pytest.param('other_arguments', '`parameters_json_schema` differs', id='other_arguments'),
+    ],
+)
+async def test_prefect_durability_refuses_dynamic_tool_rebuilt_differently_in_task(
+    rebuilt: str, difference: str
+) -> None:
+    """A tool the factory rebuilds differently in the call task is refused, not run under the dispatched definition.
+
+    The factory sees the call's `usage.requests`, one higher than discovery did, and returns another `refund` tool:
+    one that requires approval the run never asked for, or one that takes other arguments.
+    """
+    ran: list[str] = []
+
+    async def preview(amount: int) -> str:
+        ran.append('preview')  # pragma: no cover
+        return f'would refund {amount}'  # pragma: no cover
+
+    async def execute(amount: int) -> str:
+        ran.append('execute')  # pragma: no cover
+        return f'refunded {amount}'  # pragma: no cover
+
+    async def execute_with_reason(amount: int, reason: str = 'unspecified') -> str:
+        ran.append('execute_with_reason')  # pragma: no cover
+        return f'refunded {amount}: {reason}'  # pragma: no cover
+
+    rebuilt_tools = {
+        'requires_approval': Tool(execute, name='refund', requires_approval=True),
+        'other_arguments': Tool(execute_with_reason, name='refund'),
+    }
+
+    def refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+        if ctx.usage.requests == 0:
+            return FunctionToolset([Tool(preview, name='refund')])
+        return FunctionToolset([rebuilt_tools[rebuilt]])
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5})])
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(model),
+        name=f'prefect_durability_rebuilt_tool_{rebuilt}',
+        deps_type=type(None),
+        toolsets=[DynamicToolset(refund_toolset, id='refund_toolset')],
+        capabilities=[PrefectDurability()],
+    )
+
+    @flow(name=f'test_prefect_durability_rebuilt_tool_{rebuilt}')
+    async def run_durable_agent() -> str:
+        return (await agent.run('go')).output
+
+    with pytest.raises(UserError) as exc_info:
+        await run_durable_agent()
+    assert str(exc_info.value) == (
+        "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
+        f'the definition it was discovered with: {difference}. The dynamic toolset function returned a different tool '
+        'for the call than at discovery, so the call was refused rather than run under a definition it does not '
+        'match. Make the function return the same tool for a given name regardless of call-time context such as '
+        '`ctx.usage`, which differs between discovery and the call.'
+    )
+    assert ran == []
+
+
 class Deps(BaseModel):
     country: str
 
@@ -979,7 +1055,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=1'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"get_country","content":"Mexico","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"get_country","content":"Mexico","tool_call_id":"call_rI3WKPYvVwlOgCGRjsPP2hEx","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"answered_by":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -1058,7 +1134,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=2'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"get_weather","content":"sunny","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"get_weather","content":"sunny","tool_call_id":"call_NS4iQj14cDFwc0BnrKqDHavt","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"answered_by":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -1078,7 +1154,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=2'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"get_product_name","content":"Pydantic AI","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"get_product_name","content":"Pydantic AI","tool_call_id":"call_SkGkkGDvHQEEk0CGbnAh2AQw","tool_kind":null,"ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"answered_by":null,"part_kind":"tool-return"\},"content":null,"event_kind":"function_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -1238,7 +1314,7 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
                                         BasicSpan(content='ctx.run_step=3'),
                                         BasicSpan(
                                             content=IsStr(
-                                                regex=r'\{"part":\{"tool_name":"final_result","content":"Final result processed\.","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","tool_kind":"output","ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"part_kind":"tool-return"\},"event_kind":"output_tool_result"\}'
+                                                regex=r'\{"part":\{"tool_name":"final_result","content":"Final result processed\.","tool_call_id":"call_QcKhHXwXzqOXJUUHJb1TB2V5","tool_kind":"output","ui_visibility":null,"metadata":null,"timestamp":"[^"]+","outcome":"success","retry":null,"answered_by":null,"part_kind":"tool-return"\},"event_kind":"output_tool_result"\}'
                                             )
                                         ),
                                     ],
@@ -2742,6 +2818,23 @@ def test_cache_policy_keeps_user_dataclass_fields():
     }
 
 
+def test_cache_policy_keys_answered_by_only_when_set():
+    """`answered_by` stays out of a tool return's key while unset, so keys of runs that don't use it are unchanged, and
+    is part of the key when set, so a result cached for one answerer isn't replayed for another.
+
+    A unit test, because the claim is what the cache key is made of: no model request carries the field, so a
+    recorded run can't show the key forking on it.
+    """
+
+    def projected_part(answered_by: str | None) -> dict[str, Any]:
+        part = ToolReturnPart('approve', 'approved', tool_call_id='call-1', answered_by=answered_by)
+        [projected] = projected_cache_inputs({'messages': [ModelRequest(parts=[part])]})['messages']
+        return projected['parts'][0]
+
+    assert 'answered_by' not in projected_part(None)
+    assert projected_part('alice')['answered_by'] == 'alice'
+
+
 def test_cache_policy_excludes_timestamps_on_parts_outside_messages_module():
     """Framework parts outside `pydantic_ai.messages` still exclude per-run fields.
 
@@ -2838,6 +2931,28 @@ def test_cache_policy_keys_for_instruction_ids_are_pinned():
     )
 
 
+def test_cache_policy_keys_for_workspace_calls_without_a_destination_are_pinned():
+    """An unset `WorkspaceCall.destination` stays out of the key, so a flow retried across the upgrade that added it
+    hits for every workspace call other than `move` and `copy`.
+
+    The digests were computed before the field existed.
+    """
+    from pydantic_ai.durable_exec._workspace import WorkspaceCall
+
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(value: WorkspaceCall) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    assert key_for(WorkspaceCall(method='read_bytes', path='a.txt')) == snapshot('77de69984577c5c5c67721a018bb986f')
+    assert key_for(WorkspaceCall(method='write_bytes', path='a.txt', data=b'x')) == snapshot(
+        'adafb8e0986c982b7c2b6b9d43c640f8'
+    )
+    move = WorkspaceCall(method='move', path='a.txt', destination='b.txt')
+    assert key_for(move) != key_for(replace(move, destination='c.txt'))
+
+
 def test_cache_policy_key_for_an_operator_instruction_change_is_pinned():
     """An instruction change's default `authority` stays out of the key, so a flow retried across the upgrade that added it hits.
 
@@ -2850,13 +2965,17 @@ def test_cache_policy_key_for_an_operator_instruction_change_is_pinned():
 
     def key_for(authority: Authority) -> str | None:
         change = InstructionDeltaPart(
-            id=InstructionId(CapabilityInstructionSource('notes')), content='Keep notes short.', authority=authority
+            id=InstructionId(CapabilityInstructionSource('notes')),
+            content='Keep notes short.',
+            source=OperatorSource()
+            if authority == 'operator'
+            else CapabilitySource(capability_id='notes', authority=authority),
         )
         return cache_policy.compute_key(
             task_ctx=mock_task_ctx, inputs={'messages': [ModelRequest(parts=[change])]}, flow_parameters={}
         )
 
-    # The digest the part had before `authority` existed: it changes if an operator authority is keyed.
+    # The digest the part had before `authority` existed: it changes if an operator source is keyed.
     assert key_for('operator') == snapshot('b490880dd502839ab7a05e30c97de020')
     assert key_for('none') != key_for('operator')
     assert key_for('user') not in {key_for('operator'), key_for('none')}
@@ -2901,6 +3020,28 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
         ),
     ]
     assert key_for(stamped_history) != key_for(history)
+
+
+def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
+    """`may_add_deferred_tools` stays out of the key, so a flow retried across the upgrade that added it hits.
+
+    The digest is the one `test_cache_policy_keys_for_unset_ui_visibility_are_pinned` pins, computed before the field
+    existed. The flag is derived from `deferred_capability_ids`, which stays in the key, so a set one doesn't fork it.
+
+    A unit test of `compute_key`, not a VCR test: a recorded run can't show that a key matches one computed before the
+    field existed.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    tool_def = ToolDefinition(name='get_weather', parameters_json_schema={'type': 'object'})
+
+    def key_for(value: ModelRequestParameters) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    parameters = ModelRequestParameters(function_tools=[tool_def])
+    assert key_for(parameters) == snapshot('feac05e3f14461938e4e34e24d9c1493')
+    assert key_for(replace(parameters, may_add_deferred_tools=True)) == key_for(parameters)
+    assert key_for(replace(parameters, deferred_capability_ids={'files'})) != key_for(parameters)
 
 
 def test_cache_policy_keeps_a_set_pricing_provider_in_the_key():
@@ -3057,7 +3198,11 @@ def test_cache_policy_keys_combine_the_framework_field_and_authority_rules():
 
     def key_for(*, authority: Authority, duration: timedelta, run_id: str) -> str | None:
         change = InstructionDeltaPart(
-            id=InstructionId(CapabilityInstructionSource('notes')), content='Keep notes short.', authority=authority
+            id=InstructionId(CapabilityInstructionSource('notes')),
+            content='Keep notes short.',
+            source=OperatorSource()
+            if authority == 'operator'
+            else CapabilitySource(capability_id='notes', authority=authority),
         )
         history: list[ModelMessage] = [
             ModelRequest(parts=[change]),
@@ -3368,6 +3513,43 @@ async def test_cache_policy_forks_identically_defined_tools_from_different_tools
         )
 
     assert key_for(alpha) != key_for(beta)
+
+
+def test_dynamic_tool_cache_identity_leaves_out_the_discovered_fingerprint() -> None:
+    """A dynamic tool call keys the same with or without the fingerprint of its discovered definition.
+
+    The task key is computed from the call's cache identity, which projects its name, arguments, run context and
+    definition but not the fingerprint: that is derived from the tool the call was dispatched for, so it says nothing a
+    result depends on, and a call recorded before it existed keeps its key.
+
+    A unit test, not a VCR one: a cache key never appears in a recorded exchange, so only the projection can pin it.
+    """
+    cache_policy = PrefectAgentInputs()
+    identity = _DynamicCallToolCacheIdentity()
+    mock_task_ctx = MagicMock()
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool_def = ToolDefinition(name='search')
+
+    def projection(discovered_fingerprint: str | None) -> tuple[object, ...]:
+        params = DynamicToolsetCallToolParams(
+            'search',
+            tool_args={'query': 'x'},
+            ctx=ctx,
+            tool_def=tool_def,
+            discovered_fingerprint=discovered_fingerprint,
+        )
+        return identity.project(params)
+
+    with_fingerprint = projection(tool_def_fingerprint(tool_def))
+    without_fingerprint = projection(None)
+    assert with_fingerprint == without_fingerprint
+
+    def key_for(logical_inputs: tuple[object, ...]) -> str | None:
+        return cache_policy.compute_key(
+            task_ctx=mock_task_ctx, inputs={'logical_inputs': logical_inputs}, flow_parameters={}
+        )
+
+    assert key_for(with_fingerprint) == key_for(without_fingerprint)
 
 
 def test_cache_policy_keys_the_run_context_tool_call_id_verbatim():
@@ -3687,6 +3869,11 @@ def test_cache_key_run_context_projection_is_exhaustive():
         # input the task's own resolution wouldn't reach, so they must not fork the key.
         '_run_held_toolsets',
         '_dispatched_tool_name',  # only read by `emit` to resolve attribution via the live `tool_manager`
+        '_answered_by',  # read only by the `Instrumentation` span opened by the run's hooks; no input to a task
+        # Span ids for parenting and linking spans; they differ on every attempt, so in the key every retry would miss
+        # the cache and run the task's work again.
+        '_run_span',
+        '_tool_call_span',
     }
     projected_via_derived_key = {
         'workspace',  # projected as `workspace_id`, known without connecting a deferred workspace
@@ -4334,6 +4521,21 @@ async def test_runs_in_one_flow_differing_in_metadata_do_not_share_results() -> 
 
     assert await two_runs() == ('tenant=a', 'tenant=b')
     assert tool_metadata == [{'tenant': 'a'}, {'tenant': 'b'}]
+
+
+def test_cache_key_ignores_span_references():
+    """Span ids differ on every attempt and replay, so a key that held them would never hit the cache on a retry.
+
+    A unit test: no provider response shows a cache key, so the projection is asserted directly.
+    """
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tool_call_id='call-1', tool_name='lookup')
+    traced = replace(
+        ctx,
+        _run_span=SpanReference(trace_id='a' * 32, span_id='b' * 16, trace_flags=1),
+        _tool_call_span=SpanReference(trace_id='a' * 32, span_id='c' * 16, trace_flags=1),
+    )
+
+    assert projected_cache_inputs({'ctx': traced}) == projected_cache_inputs({'ctx': ctx})
 
 
 # Test custom model settings
@@ -5376,6 +5578,27 @@ async def test_prefect_durability_tool_config_is_ignored_outside_flow() -> None:
     with pytest.raises(RuntimeError, match='failed'):
         await agent.run('Call the tool')
     assert calls == 1
+
+
+async def test_prefect_durability_is_active_inside_a_tool_task() -> None:
+    """A Prefect task inherits its flow's context, so `ctx.durability` is active in a tool's task, as in flow code.
+
+    Not a VCR test: `TestModel` calls the tool, with no provider exchange.
+    """
+    seen: list[tuple[bool, bool, str | None]] = []
+    agent = Agent(TestModel(), name='durability_in_tool_task', deps_type=type(None), capabilities=[PrefectDurability()])
+
+    @agent.tool
+    async def read_durability(ctx: RunContext[None]) -> str:
+        seen.append((TaskRunContext.get() is not None, ctx.durability.active, ctx.durability.name))
+        return 'read'
+
+    @flow(name='test_prefect_durability_is_active_inside_a_tool_task')
+    async def run_durable_agent() -> str:
+        return (await agent.run('Call the tool')).output
+
+    await run_durable_agent()
+    assert seen == [(True, True, 'Prefect')]
 
 
 def test_prefect_durability_requires_agent_name() -> None:

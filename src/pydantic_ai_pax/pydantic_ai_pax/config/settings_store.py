@@ -143,7 +143,7 @@ class SettingsStore:
 
     def __init__(self, path: Path | None = None) -> None:
         """Open or initialize a settings database at an explicit or user path."""
-        self.path = path or config_dir() / 'config.db'
+        self.path: Path = path or config_dir() / 'config.db'
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
             version = connection.execute('PRAGMA user_version').fetchone()[0]
