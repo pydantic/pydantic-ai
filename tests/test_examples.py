@@ -1070,10 +1070,8 @@ def test_examples_that_build_an_agent_run_it():
             continue
         if not names:
             continue
-        try:
-            page = ex.path.relative_to(Path(__file__).parent.parent).as_posix()
-        except ValueError:  # pragma: no cover
-            page = ex.path.as_posix()
+        # Some runs collect paths relative to the working directory, the repository root.
+        page = ex.path.absolute().relative_to(Path(__file__).parent.parent.absolute()).as_posix()
         found.extend((page, ex.start_line, name) for name in names)
 
     offenders = [f'{page}:{line} ({name})' for page, line, name in found if page not in AGENTS_NOT_RUN_ALLOWLIST]
