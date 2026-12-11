@@ -353,7 +353,11 @@ async def _dynamic_tool(
 
 
 def tool_def_fingerprint(tool_def: ToolDefinition) -> str:
-    """A fingerprint of what a run decides a tool call on: whether it needs approval or is deferred, and its arguments."""
+    """A fingerprint of what a run decides a tool call on: whether it needs approval or is deferred, and its arguments.
+
+    `capability_id` is left out on purpose: wrappers outside the dynamic toolset stamp it, so it isn't part of what the
+    factory decides, and the raw definitions compared on both sides don't carry it.
+    """
     return _fingerprint(tool_def.kind, tool_def.parameters_json_schema)
 
 
