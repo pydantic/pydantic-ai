@@ -62,8 +62,8 @@ REVIEWER_LOGINS: dict[str, str] = {
 }
 # gh-aw reviews share `github-actions[bot]`; each run's receipt names its workflow.
 GH_AW_REVIEWERS: dict[str, str] = {
+    # Both retired, but an open PR's head can still carry their comments.
     'pydantic/pydantic-ai/pydantic-ai-pr-review': 'CI Review',
-    # Retired, but an open PR's head can still carry its comments.
     'pydantic/pydantic-ai/pydantic-ai-ui-security-review': 'UI security review',
 }
 # Resolving a thread settled a finding started before this time. GitHub records no resolution time.
@@ -451,7 +451,7 @@ def douwebot_approval(
         if marker and marker[2] == pull.head.sha:
             marked_ids.add(review.id)
             body = review.body[: marker.start()]
-            if (engine := marker[3]) in ('claude', 'opencode', 'opencode-zai', 'opencode-deepinfra'):
+            if (engine := marker[3]) in REVIEW_ENGINES:
                 attributions = (REVIEW_ENGINES[engine], *EARLIER_REVIEW_ATTRIBUTIONS.get(engine, ()))
                 suffix = next((f'\n\n{text}' for text in attributions if body.endswith(f'\n\n{text}')), None)
                 if suffix:

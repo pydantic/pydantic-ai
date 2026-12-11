@@ -2,10 +2,14 @@
 
 import io
 import os
+import queue
+import subprocess
 import time
 import webbrowser
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Literal, Self
 
 import anyio
 import pytest
@@ -265,6 +269,47 @@ async def test_a_login_that_shows_no_code_gives_up(
 def test_start_login_stops_when_asked(fake_gh: FakeGh) -> None:
     fake_gh.next_login('silent')
     assert start_login('github.com', stopping=lambda: True) is None
+
+
+@pytest.mark.parametrize('failure', ['stopping', 'interrupt'])
+def test_start_login_terminates_child_on_error(
+    monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh, failure: Literal['stopping', 'interrupt']
+) -> None:
+    fake_gh.next_login('silent')
+    spawned: list[subprocess.Popen[str]] = []
+
+    class TrackedPopen(subprocess.Popen[str]):
+        def __new__(cls, *args: object, **kwargs: object) -> Self:
+            instance = super().__new__(cls)
+            spawned.append(instance)
+            return instance
+
+    monkeypatch.setattr('pydantic_ai_pax.gh_cli.subprocess.Popen', TrackedPopen)
+    try:
+        if failure == 'stopping':
+
+            def fail() -> bool:
+                raise RuntimeError('stop failed')
+
+            with pytest.raises(RuntimeError, match='stop failed'):
+                start_login('github.com', stopping=fail)
+        else:
+
+            class InterruptingQueue(queue.Queue[str | None]):
+                def get(self, block: bool = True, timeout: float | None = None) -> str | None:
+                    raise KeyboardInterrupt
+
+            monkeypatch.setattr(
+                'pydantic_ai_pax.gh_cli.queue', SimpleNamespace(Queue=InterruptingQueue, Empty=queue.Empty)
+            )
+            with pytest.raises(KeyboardInterrupt):
+                start_login('github.com')
+        assert len(spawned) == 1
+        assert spawned[0].returncode is not None
+    finally:
+        for process in spawned:
+            process.terminate()
+            process.wait()
 
 
 async def cancel_once_gh_starts(shell: Shell, fake_gh: FakeGh) -> None:

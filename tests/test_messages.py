@@ -4302,7 +4302,13 @@ def test_tool_availability_delta_otel_message_uses_system_role():
         [
             {
                 'role': 'system',
-                'parts': [{'type': 'text', 'content': 'Tool availability changed: +new_tool'}],
+                'parts': [
+                    {
+                        'type': 'text',
+                        'content': 'Tool availability changed: +new_tool',
+                        'kind': 'tool-availability-delta',
+                    }
+                ],
             }
         ]
     )
@@ -4315,25 +4321,38 @@ def test_capability_load_delta_otel_message_names_the_capability():
     ]
 
     assert InstrumentationSettings().messages_to_otel_messages(messages) == snapshot(
-        [{'role': 'system', 'parts': [{'type': 'text', 'content': 'Loaded capabilities changed: +refunds'}]}]
+        [
+            {
+                'role': 'system',
+                'parts': [
+                    {
+                        'type': 'text',
+                        'content': 'Loaded capabilities changed: +refunds',
+                        'kind': 'capability-load-delta',
+                    }
+                ],
+            }
+        ]
     )
 
 
 def test_capability_load_delta_round_trips_and_leaves_tool_deltas_unchanged():
-    """The part survives serialization under its own `part_kind`, and a tool reveal serializes as before."""
+    """The part survives serialization under its own `part_kind`, an unload included, and a tool reveal serializes as before."""
     messages: list[ModelMessage] = [
         ModelRequest(
             parts=[
                 CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='open'),
                 ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='open'),
+                CapabilityLoadDeltaPart(unloaded=['policy']),
             ]
         )
     ]
     assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
     assert ModelMessagesTypeAdapter.dump_python(messages, mode='json')[0]['parts'] == snapshot(
         [
-            {'loaded': ['refunds'], 'tool_call_id': 'open', 'part_kind': 'capability-load-delta'},
+            {'loaded': ['refunds'], 'unloaded': [], 'tool_call_id': 'open', 'part_kind': 'capability-load-delta'},
             {'tools_added': ['refund_status'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'},
+            {'loaded': [], 'unloaded': ['policy'], 'tool_call_id': None, 'part_kind': 'capability-load-delta'},
         ]
     )
 

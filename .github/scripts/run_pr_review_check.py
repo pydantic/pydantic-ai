@@ -9,28 +9,31 @@ import secrets
 import shutil
 import signal
 import subprocess
-import threading
 import time
 import urllib.request
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field
 from pathlib import Path
-from types import FrameType
-from typing import Literal, TextIO
+from typing import Literal
 from urllib.parse import quote
 
-import mistral_vibe
-from douwebot_opencode_result import final_text, rejection_reason, unfenced
+from douwebot_opencode_result import rejection_reason, unfenced
 from douwebot_opencode_run import (
+    RESTART_ERRORS,
+    TOOLS,
     AnswerInvalid,
     AnswerRejected,
     Attempt,
+    Usage,
+    attempt_span_fields,
     check_symlinks,
+    cli_runner,
+    correction_runner,
     export_spans,
+    final_text_for,
+    interrupt,
     otlp_span,
     run_with_fallback,
-    step_tokens,
 )
 from pr_review_checks import (
     AREA_LABELER,
@@ -55,12 +58,6 @@ _TSV_ESCAPES: dict[str, str] = {'\\': '\\', 't': '\t', 'n': '\n', 'r': '\r'}
 # Slack reads `<url|label>`, `<!channel>` and entities in webhook text as formatting, so model text arrives escaped.
 _SLACK_ESCAPES = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;'})
 PRIVATE_REPORT_LIMIT = 3000
-# The tools each CLI gives the reviewer, as the prompt states them: Vibe 3.2.0 has no search tool, and runs with only
-# `read_file`.
-TOOLS = {
-    'opencode': 'You have read, grep and glob tools only.',
-    'vibe': 'You have `read_file` only, which reads a file, or lists a directory when given one. You have no search tool.',
-}
 # The correction turn's message. The rejection names only validation error types and a parse position, never answer
 # text.
 CORRECTION = (
@@ -78,30 +75,6 @@ class ModelResult(BaseModel):
     areas: list[AreaClaim] = Field(default_factory=list[AreaClaim])
     coverage: str
     private_report: str
-
-
-@dataclass
-class Usage:
-    """Steps and tokens the stream reported, and whether the runner stopped it at its time budget."""
-
-    steps: int = 0
-    tokens: int = 0
-    tokens_by_kind: Counter[str] = field(default_factory=Counter[str])
-    """The tokens by kind, as `step_tokens` names them."""
-    stopped: bool = False
-    seconds: int = 0
-    cli: Literal['opencode', 'vibe'] = 'opencode'
-    """The CLI that ran the review, which decides the format of its stream."""
-
-    def __add__(self, other: Usage) -> Usage:
-        return Usage(
-            self.steps + other.steps,
-            self.tokens + other.tokens,
-            self.tokens_by_kind + other.tokens_by_kind,
-            self.stopped or other.stopped,
-            self.seconds + other.seconds,
-            self.cli,
-        )
 
 
 def strip_instructions(head: Path) -> None:
@@ -207,91 +180,6 @@ def build_prompt(
     return prompt
 
 
-def run_opencode(
-    command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
-) -> Usage:
-    """Stream the event log to `log`, counting steps and tokens, and stop the run at its time budget."""
-    usage = Usage()
-    started = time.monotonic()
-    with subprocess.Popen(
-        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=cwd, env=env, encoding='utf-8'
-    ) as process:
-
-        def stop() -> None:
-            usage.stopped = True
-            process.kill()
-
-        timer = threading.Timer(seconds, stop)
-        timer.start()
-        try:
-            assert process.stdin is not None and process.stdout is not None
-            process.stdin.write(prompt)
-            process.stdin.close()
-            for line in process.stdout:
-                log.write(line)
-                tokens = step_tokens(line) if line.strip() else None
-                if tokens is None:
-                    continue
-                usage.steps += 1
-                usage.tokens += tokens.total()
-                usage.tokens_by_kind += tokens
-            process.wait()
-        finally:
-            timer.cancel()
-    usage.seconds = round(time.monotonic() - started)
-    if not usage.stopped and process.returncode:
-        raise subprocess.CalledProcessError(process.returncode, command)
-    return usage
-
-
-def run_vibe(command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float) -> Usage:
-    """Stream Vibe's entries to `log`, stop the run at its time budget, and read its usage from its export."""
-    usage = Usage(cli='vibe')
-    home = Path(env['VIBE_HOME'])
-    # A correction turn shares its first turn's output directory, so a turn that exports nothing, such as one killed at
-    # the time budget, would count the first turn's export again.
-    (home / mistral_vibe.EXPORT).unlink(missing_ok=True)
-    started = time.monotonic()
-    # Vibe's stderr repeats the provider's error body, and job logs are public; the error is printed from its records.
-    with subprocess.Popen(
-        command,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        cwd=cwd,
-        env=env,
-        encoding='utf-8',
-    ) as process:
-
-        def stop() -> None:
-            usage.stopped = True
-            # SIGTERM stops Vibe 3.2.0 as its own time limit does, so it still exports its usage.
-            process.terminate()
-            try:
-                process.wait(30)
-            except subprocess.TimeoutExpired:
-                process.kill()
-
-        timer = threading.Timer(seconds, stop)
-        timer.start()
-        try:
-            assert process.stdin is not None and process.stdout is not None
-            process.stdin.write(prompt)
-            process.stdin.close()
-            for line in process.stdout:
-                log.write(line)
-            process.wait()
-        finally:
-            timer.cancel()
-    usage.seconds = round(time.monotonic() - started)
-    usage.steps, usage.tokens_by_kind = mistral_vibe.usage(home)
-    usage.tokens = usage.tokens_by_kind.total()
-    if not usage.stopped:
-        mistral_vibe.check_exit(home, process.returncode, command)
-    return usage
-
-
 def check_result(
     check: ReviewCheck,
     files: list[str],
@@ -312,7 +200,7 @@ def check_result(
     else:
         text: str | None = None
         try:
-            text = (mistral_vibe.final_text if usage.cli == 'vibe' else final_text)(stream)
+            text = final_text_for(usage.cli, stream)
             result = ModelResult.model_validate_json(unfenced(text))
         except (ValueError, ValidationError) as error:
             if not at_step_budget:
@@ -367,13 +255,6 @@ def report_privately(webhook: str, check: str, pr_number: int, repository: str, 
         pass
 
 
-def _interrupt(signum: int, frame: FrameType | None) -> None:
-    """Raise `KeyboardInterrupt` once, then ignore the cancellation's later signals while the spans export."""
-    for each in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(each, signal.SIG_IGN)
-    raise KeyboardInterrupt
-
-
 def main() -> None:
     """Review one check and write its publishable result for the publisher job."""
     env = os.environ
@@ -394,7 +275,7 @@ def main() -> None:
     # SIGTERM 7.5 s later, and kills it 2.5 s after that. The first raises `KeyboardInterrupt`, so the `finally` below
     # exports the review's span, and the rest cannot cut that export short.
     for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, _interrupt)
+        signal.signal(signum, interrupt)
     started = time.time_ns()
     # The review's span, which each OpenCode run's span names as its parent.
     trace_id, span_id = secrets.token_hex(16), secrets.token_hex(8)
@@ -419,9 +300,7 @@ def main() -> None:
         # A run on the fallback provider gets only what is left of the time budget.
         deadline = time.monotonic() + check.max_minutes * 60
         usage, _ = run_with_fallback(
-            lambda command, cli_env, log, provider: (run_vibe if provider.cli == 'vibe' else run_opencode)(
-                command, prompts[provider.cli], cwd=workspace, env=cli_env, log=log, seconds=deadline - time.monotonic()
-            ),
+            cli_runner(prompts, cwd=workspace, deadline=deadline),
             agent='reviewer',
             output=stream,
             steps=check.max_steps,
@@ -432,31 +311,11 @@ def main() -> None:
             trace_id=trace_id,
             parent_id=span_id,
             configured_chain=env.get('PR_REVIEW_MODEL_CHAIN', ''),
-            # OpenCode 2.2.5 retries a failed step up to 10 times when `isRetryable` accepts its error, so such an error
-            # in the stream either outlasted those retries or was one OpenCode does not retry, and the next link's
-            # provider can still serve. See `isRetryable` in
-            # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts, and its callers in
-            # packages/core/src/session/runner/step.ts and packages/core/src/model-retry.ts. Vibe, which runs a Mistral
-            # link, retries such a failure for up to 5 minutes, and `mistral_vibe.failure` gives it OpenCode's type. A
-            # quota spent mid-review, such as Mistral's Vibe budget, is not the next link's quota, so the next link can
-            # still serve.
-            restart_errors=frozenset(
-                {'provider.transport', 'provider.internal', 'provider.invalid-output', 'provider.quota'}
-            ),
+            restart_errors=RESTART_ERRORS,
             # A rejected answer hands the review to the next link; the last link's answer fails it below.
             validate=lambda served: check_result(check, files, stream, served, changed=changed),
             # An answer that fails the schema first gets one correction turn on its own link, in the rest of the budget.
-            correct=lambda command, cli_env, log, served, rejection: (
-                served
-                + (run_vibe if served.cli == 'vibe' else run_opencode)(
-                    command,
-                    CORRECTION.format(rejection=rejection),
-                    cwd=workspace,
-                    env=cli_env,
-                    log=log,
-                    seconds=deadline - time.monotonic(),
-                )
-            ),
+            correct=correction_runner(CORRECTION, cwd=workspace, deadline=deadline),
         )
         values = {
             'pr_review_checks.steps': usage.steps,
@@ -478,24 +337,7 @@ def main() -> None:
         values |= {'pr_review_checks.outcome': 'FAILED', 'pr_review_checks.exception': type(error).__name__}
         raise
     finally:
-        if attempts:
-            # The provider, model and plan of the last OpenCode run, which served the review or failed it.
-            last = attempts[-1]
-            failure = {'error_type': last.error_type, 'error_status': last.status, 'error_code': last.code}
-            values |= {
-                'pr_review_checks.provider': last.provider.name,
-                'pr_review_checks.model': last.provider.model,
-                'pr_review_checks.plan': last.provider.plan,
-                'pr_review_checks.attempts': len(attempts),
-                **{f'pr_review_checks.{key}': value for key, value in failure.items() if value is not None},
-                **({} if last.finished is None else {'pr_review_checks.step_finish': last.finished}),
-                # Only a restart moves the chain past a run that finished a step or served a rejected answer.
-                **(
-                    {'pr_review_checks.restarted': True}
-                    if any(run.finished or run.rejected for run in attempts[:-1])
-                    else {}
-                ),
-            }
+        values |= attempt_span_fields(attempts, 'pr_review_checks')
         if token := env.get('LOGFIRE_TOKEN', ''):
             # OpenCode's own spans carry no model, token or step counts.
             span = otlp_span(
