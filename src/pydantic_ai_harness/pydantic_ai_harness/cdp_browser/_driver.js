@@ -266,6 +266,17 @@
     return false
   }
 
+  const cleanUrl = () => {
+    try {
+      const parsed = new URL(location.href)
+      parsed.search = ''
+      parsed.hash = ''
+      return parsed.href.slice(0, MAX_URL)
+    } catch {
+      return location.href.split('#')[0].split('?')[0].slice(0, MAX_URL)
+    }
+  }
+
   function snapshot() {
     if (!document.body || document.readyState === 'loading') return { loading: true }
     if (!cache.watching) {
@@ -302,9 +313,11 @@
         if (takesText) {
           element.editable = !readOnly
           const held = 'value' in el ? String(el.value) : el.innerText
-          // a password's value stays in the page; only whether it is filled goes back
-          element.value = el.type === 'password' ? (held ? '(filled, hidden)' : '') : tidy(held, 200)
-          if (el.type === 'password') element.secret = true
+          const autocomplete = (el.getAttribute('autocomplete') || '').trim().toLowerCase().split(/\s+/)
+          const isSecret = el.type === 'password' || autocomplete.includes('one-time-code')
+          // a password or one-time-code's value stays in the page; only whether it is filled goes back
+          element.value = isSecret ? (held ? '(filled, hidden)' : '') : tidy(held, 200)
+          if (isSecret) element.secret = true
           // The field's id or name (`destinationInput`) tells apart fields with the same label, or with a label that
           // is only their current value.
           const called = tidy(el.id || el.getAttribute('name') || '', 40)
@@ -416,7 +429,7 @@
     }
     const height = document.documentElement.scrollHeight
     return {
-      url: location.href.slice(0, MAX_URL),
+      url: cleanUrl(),
       title: document.title.slice(0, MAX_TITLE),
       text: [...inDialog, ...elsewhere].join('\n').slice(0, MAX_TEXT),
       elements,
@@ -502,13 +515,16 @@
   }
 
   /**
-   * The banner's button that shares least: reject or necessary-only, then close, accept only if there's nothing else.
+   * The banner's button that shares least: reject or necessary-only, then close/dismiss.
+   * Accept buttons are never auto-clicked; when only an accept button is found, `acceptOnly` is returned so
+   * `driver.py` stops for user input instead of accepting cookies silently.
    * Settings and preferences buttons are never chosen: they open more dialogs instead of dismissing one.
    */
   function consentButton(banner) {
     const roots = [banner, banner.shadowRoot].filter(Boolean)
     let best = null
     let bestScore = 0
+    let acceptOnly = null
     for (const root of roots) {
       for (const b of root.querySelectorAll(BUTTONS)) {
         const rect = b.getBoundingClientRect()
@@ -518,11 +534,14 @@
         if (/settings|preferences|manage|customi[sz]e|options|more info|learn more|details|policy/i.test(text)) score = 0
         else if (/reject|decline|deny|refuse|disagree|necessary|essential|required only|only required/i.test(text)) score = 3
         else if (/^(close|dismiss|no,? thanks|not now|×|✕|x)$/i.test(text)) score = 2
-        else if (/accept|agree|allow|^ok$|got it|understand|continue/i.test(text)) score = 1
+        else if (/accept|agree|allow|^ok$|got it|understand|continue/i.test(text)) {
+          acceptOnly ||= { e: b, text }
+          continue
+        }
         if (score > bestScore) [best, bestScore] = [{ e: b, text }, score]
       }
     }
-    return best
+    return best ? { ...best, acceptOnly: false } : acceptOnly ? { ...acceptOnly, acceptOnly: true } : null
   }
 
   /** Where to click to dismiss the consent banner, and the button's text; `{}` if there's none. */
@@ -530,6 +549,7 @@
     const banner = consentBanner()
     const button = banner && consentButton(banner)
     if (!button) return {}
+    if (button.acceptOnly) return { acceptOnly: true, label: button.text }
     if (!inViewport(button.e.getBoundingClientRect())) button.e.scrollIntoView({ block: 'center', behavior: 'instant' })
     const rect = button.e.getBoundingClientRect()
     return { ...toCdpPoint(rect.x + rect.width / 2, rect.y + rect.height / 2), label: button.text }
@@ -579,7 +599,7 @@
     case 'text':
       // `id` is how many characters the report keeps, so a page's whole text never crosses the connection
       return {
-        url: location.href.slice(0, MAX_URL),
+        url: cleanUrl(),
         title: document.title.slice(0, MAX_TITLE),
         text: (document.body ? document.body.innerText : '').slice(0, id),
       }

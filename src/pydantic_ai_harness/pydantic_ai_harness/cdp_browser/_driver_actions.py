@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, Field, TypeAdapter
 
@@ -84,6 +85,7 @@ class ConsentResult(BaseModel):
     x: float | None = None
     y: float | None = None
     label: str | None = None
+    accept_only: bool = Field(default=False, alias='acceptOnly')
 
 
 class OpResult(BaseModel):
@@ -262,6 +264,17 @@ def tiebreak_candidates(picked: str, probs: dict[str, float] | None, *, below: f
     return candidates if len(candidates) >= 2 else []
 
 
+def strip_url_query(url: str) -> str:
+    """Strip query string and fragment from a URL so tokens do not reach model-facing text."""
+    if '?' not in url and '#' not in url:
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url.split('#', 1)[0].split('?', 1)[0]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, '', ''))
+
+
 def format_report(
     *,
     status: ReportStatus,
@@ -274,7 +287,7 @@ def format_report(
     lines = [
         f'status: {status}',
         f'goal: {goal}',
-        f'url: {page.url}',
+        f'url: {strip_url_query(page.url)}',
         f'title: {page.title}',
         f'steps ({len(steps)}):',
     ]

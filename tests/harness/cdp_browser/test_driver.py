@@ -13,6 +13,7 @@ from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPDriver, _driver as driver_module
+from pydantic_ai_harness.cdp_browser._driver_actions import strip_url_query
 from tests.harness.cdp_browser._driver_helpers import (
     base_snapshot,
     choice_model,
@@ -565,3 +566,117 @@ class TestCDPDriver:
         assert 'status: done' in report
         assert 'Typed \'shoes\' into "Search" + Enter' in report
         assert any(m == 'Page.handleJavaScriptDialog' and p == {'accept': False} for _, m, p in chrome.received)
+
+    async def test_drive_stops_for_input_when_cookie_banner_only_offers_accept(self, chrome: FakeChrome) -> None:
+        def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
+            if op == 'snapshot':
+                return base_snapshot(elements=[{'id': 1, 'role': 'button', 'label': 'Buy'}])
+            if op == 'locate':
+                return {'error': 'covered', 'detail': 'covered by banner', 'consent': True}
+            if op == 'consent':
+                return {'acceptOnly': True, 'label': 'Accept all'}
+            return {'url': 'https://example.com/', 'title': 'Example', 'text': 'Banner still up'}
+
+        chrome.driver_op_handler = handle_op
+        agent = Agent(
+            outer_agent_model('Click Buy'),
+            capabilities=[CDPBrowser(driver=choice_model(['click_1', 'done']))],
+        )
+        report = drive_report(await agent.run('go'))
+        assert 'status: stuck' in report
+        assert 'Accept all' in report
+        assert 'Dismissed cookie banner' not in report
+        assert not [m for _, m, _ in chrome.received if m == 'Input.dispatchMouseEvent']
+
+    async def test_drive_strips_url_query_and_fragment_from_model_facing_text(self, chrome: FakeChrome) -> None:
+        secret_url = 'https://example.com/callback?token=secret123#access_token=frag456'
+
+        def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
+            if op == 'snapshot':
+                return base_snapshot(url=secret_url, title='Callback', text='Signed in')
+            return {'url': secret_url, 'title': 'Callback', 'text': 'Signed in'}
+
+        chrome.driver_op_handler = handle_op
+        seen_prompts: list[str] = []
+
+        def decide(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_prompts.append(str(messages))
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'done'})])
+
+        agent = Agent(
+            outer_agent_model('Check login', url=secret_url),
+            capabilities=[CDPBrowser(driver=CDPDriver(FunctionModel(decide)))],
+        )
+        report = drive_report(await agent.run('go'))
+        nav_urls = [p.get('url') for _, m, p in chrome.received if m == 'Page.navigate']
+        assert nav_urls == [secret_url]
+        assert seen_prompts and 'https://example.com/callback' in seen_prompts[0]
+        assert 'secret123' not in seen_prompts[0]
+        assert 'frag456' not in seen_prompts[0]
+        assert 'url: https://example.com/callback' in report
+        assert 'Navigated to https://example.com/callback' in report
+        assert 'secret123' not in report
+        assert 'frag456' not in report
+
+    async def test_drive_strips_url_query_in_navigation_error(self, chrome: FakeChrome) -> None:
+        secret_url = 'https://example.com/auth?code=topsecret#frag'
+        chrome.driver_op_handler = lambda op, element_id, value: base_snapshot() if op == 'snapshot' else {}
+        chrome.redirects = {secret_url: 'http://10.0.0.1/'}
+        agent = Agent(
+            outer_agent_model('Open auth', url=secret_url),
+            capabilities=[CDPBrowser(driver=CDPDriver(choice_model(['done'])))],
+        )
+        report = drive_report(await agent.run('go'))
+        assert 'status: error' in report
+        assert 'Navigation to https://example.com/auth failed: net::ERR_BLOCKED_BY_CLIENT' in report
+        assert 'topsecret' not in report
+        assert 'frag' not in report
+
+    async def test_drive_hides_secret_one_time_code_in_history(self, chrome: FakeChrome) -> None:
+        def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:
+            if op == 'snapshot':
+                return base_snapshot(
+                    elements=[
+                        {
+                            'id': 1,
+                            'role': 'textbox',
+                            'label': 'Verification code',
+                            'editable': True,
+                            'secret': True,
+                            'value': '(filled, hidden)',
+                        }
+                    ]
+                )
+            if op == 'locate':
+                return {'x': 20.0, 'y': 30.0}
+            return {'url': 'https://example.com/verify', 'title': 'Verify', 'text': 'Done'}
+
+        chrome.driver_op_handler = handle_op
+        driver_cfg = CDPDriver(
+            model=choice_model(['type_1', 'done']),
+            text_model=text_entry_model('987654'),
+        )
+        report = drive_report(
+            await Agent(outer_agent_model('Enter code'), capabilities=[CDPBrowser(driver=driver_cfg)]).run('go')
+        )
+        assert 'status: done' in report
+        assert 'Typed (hidden) into "Verification code"' in report
+        assert '987654' not in report
+
+
+@pytest.mark.parametrize(
+    ('raw', 'expected'),
+    [
+        ('https://example.com/path?token=abc#frag', 'https://example.com/path'),
+        ('https://example.com/path?token=abc', 'https://example.com/path'),
+        ('https://example.com/path#frag', 'https://example.com/path'),
+        ('https://example.com/path?', 'https://example.com/path'),
+        ('https://example.com/path#', 'https://example.com/path'),
+        ('https://example.com/path', 'https://example.com/path'),
+        ('about:blank', 'about:blank'),
+        ('', ''),
+        ('http://[?secret=1#frag', 'http://['),
+    ],
+)
+def test_strip_url_query(raw: str, expected: str) -> None:
+    assert strip_url_query(raw) == expected

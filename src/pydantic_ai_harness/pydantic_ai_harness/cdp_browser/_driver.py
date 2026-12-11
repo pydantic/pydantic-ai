@@ -50,6 +50,7 @@ from pydantic_ai_harness.cdp_browser._driver_actions import (
     format_report,
     page_fingerprint,
     step_signature,
+    strip_url_query,
     tiebreak_candidates,
 )
 from pydantic_ai_harness.cdp_browser._driver_config import (
@@ -102,6 +103,14 @@ class _StepFailed(Exception):
     def __init__(self, summary: str, detail: str) -> None:
         super().__init__(detail)
         self.summary = summary
+        self.detail = detail
+
+
+class _StopDrive(Exception):
+    """A condition that stops the drive immediately with `status: stuck` for user input."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
         self.detail = detail
 
 
@@ -294,7 +303,8 @@ class PageDriver:
     async def _page_text(self) -> PageText:
         try:
             # One character over the cap, so the report can tell the text was cut.
-            return await self._call_js('text', PageText, arg=self.config.max_page_chars + 1)
+            page = await self._call_js('text', PageText, arg=self.config.max_page_chars + 1)
+            return page.model_copy(update={'url': strip_url_query(page.url)})
         except BROWSER_ERRORS:
             return PageText()
 
@@ -309,18 +319,19 @@ class PageDriver:
             with anyio.move_on_after(STOP_LOADING_SECONDS), suppress(CDPError, *CLOSED_ERRORS):
                 await self.tab.send('Page.stopLoading')
             snap = await self._call_js('snapshot', Snapshot)
-        return snap
+        return snap.model_copy(update={'url': strip_url_query(snap.url)})
 
     async def _navigate(self, url: str) -> None:
         event = self.tab.wait_for_event('Page.loadEventFired')
         committed = False
+        safe_url = strip_url_query(url)
         try:
             # Under `_deadline`, so a `beforeunload` dialog the old page raises pauses it while it is decided.
             with self._deadline(NAV_LOAD_TIMEOUT_SECONDS) as scope:
                 result = await self.tab.send('Page.navigate', {'url': url})
                 # A refused or unreachable page is an answer, not a protocol error.
                 if error := result.get('errorText'):
-                    raise CDPError(f'Navigation to {url} failed: {error}')
+                    raise CDPError(f'Navigation to {safe_url} failed: {error}')
                 committed = True
                 # A page that commits but never finishes loading is still driven, from what has loaded.
                 await event
@@ -328,7 +339,7 @@ class PageDriver:
             event.cancel()
         self._context_id = None
         if scope.cancelled_caught and not committed:
-            raise CDPError(f'Navigation to {url} did not start within {NAV_LOAD_TIMEOUT_SECONDS:g}s')
+            raise CDPError(f'Navigation to {safe_url} did not start within {NAV_LOAD_TIMEOUT_SECONDS:g}s')
 
     async def _input(self, method: str, params: dict[str, object]) -> None:
         """Send one input event, which Chrome answers only once the page has handled it.
@@ -358,6 +369,12 @@ class PageDriver:
         hit = await self._call_js('locate', LocateResult, arg=el.id)
         if hit.error == 'covered' and hit.consent:
             consent = await self._call_js('consent', ConsentResult)
+            if consent.accept_only:
+                label = f' ("{consent.label}")' if consent.label else ''
+                raise _StopDrive(
+                    f'Stopped: a cookie banner covers "{el.label}" and offers no reject or dismiss option, '
+                    f'only accept{label}; ask the user before accepting cookies.'
+                )
             if consent.x is not None and consent.y is not None:
                 await self._click_point(consent.x, consent.y)
                 self._history.append(f'Dismissed cookie banner ({consent.label or "button"})')
@@ -550,6 +567,8 @@ class PageDriver:
         tag = f' [{note}]' if note else ''
         try:
             summary = await self._execute(action, snap)
+        except _StopDrive as exc:
+            return await self._finish('stuck', exc.detail)
         except _StepFailed as exc:
             self._history.append(f'{exc.summary}{tag}: {exc.detail}')
             return None
@@ -589,7 +608,7 @@ class PageDriver:
                 await self._navigate(url)
             except BROWSER_ERRORS as exc:
                 return await self._finish('error', f'Browser error: {exc}')
-            self._history.append(f'Navigated to {url}')
+            self._history.append(f'Navigated to {strip_url_query(url)}')
         for _ in range(limit):
             finished = await self._step()
             if self._dialog_error is not None:
