@@ -286,9 +286,22 @@ def test_a_positional_argument_in_a_removed_slot_raises(construct: Callable[[], 
         construct()
 
 
-def test_a_positional_and_keyword_value_for_one_argument_raises() -> None:
-    with pytest.raises(TypeError, match="Shell\\(\\) got multiple values for argument 'cwd'"):
-        Shell(None, cwd='.')  # pyright: ignore[reportCallIssue]
+@pytest.mark.parametrize(
+    'construct, message',
+    [
+        # `Shell` records its arguments in `__new__`, which checks them first.
+        pytest.param(lambda: Shell(None, cwd='.'), "Shell\\(\\) got multiple values for argument 'cwd'", id='Shell'),  # pyright: ignore[reportCallIssue]
+        # `CodeMode` doesn't, so its `__init__` shim checks a positional it moved to keyword-only.
+        pytest.param(
+            lambda: CodeMode(None, 1, max_retries=1),  # pyright: ignore[reportCallIssue]
+            "CodeMode\\(\\) got multiple values for argument 'max_retries'",
+            id='CodeMode',
+        ),
+    ],
+)
+def test_a_positional_and_keyword_value_for_one_argument_raises(construct: Callable[[], object], message: str) -> None:
+    with pytest.raises(TypeError, match=message):
+        construct()
 
 
 def test_more_positional_arguments_than_the_old_order_took_raise() -> None:
