@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Literal, TypeAlias
 
 import anyio
 
-from pydantic_ai._utils import ScopedTask
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, WrapModelRequestHandler
 from pydantic_ai.exceptions import AgentRunError, ModelRetry
 from pydantic_ai.messages import (
@@ -463,14 +462,20 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
         handler: WrapModelRequestHandler,
     ) -> ModelResponse:
         """Run the request while acting on each loop the stream hands over, stopping the request when an action raises."""
-
-        async def run_request() -> ModelResponse:
-            return await handler(request_context)
-
-        # A `ScopedTask` takes the cancellation that stops it as a cancel of its own scope, so the agent's shielded
-        # teardown of the model stream inside it finishes.
-        request = ScopedTask(run_request())
         errors: list[Exception] = []
+        response: ModelResponse | None = None
+
+        # A child of the task group, so the cancellation that stops the run reaches the request as a cancel of the
+        # group's scope, which the agent's shielded teardown of the model stream holds against. A native cancel
+        # would cut that teardown short and leave the stream open.
+        async def run_request(stop: anyio.CancelScope) -> None:
+            nonlocal response
+            # Raised outside the task group, which would wrap it in an `ExceptionGroup`.
+            try:
+                response = await handler(request_context)
+            except Exception as error:
+                errors.append(error)
+            stop.cancel()
 
         async def act_on_loops(stop: anyio.CancelScope) -> None:
             while True:
@@ -488,16 +493,10 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
                 self._reported_in_stream = True
                 check.release(stopped=False)
 
-        response: ModelResponse | None = None
         try:
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(act_on_loops, tasks.cancel_scope)
-                # Raised outside the task group, which would wrap it in an `ExceptionGroup`.
-                try:
-                    response = await request.result()
-                except Exception as error:
-                    errors.append(error)
-                tasks.cancel_scope.cancel()
+                tasks.start_soon(run_request, tasks.cancel_scope)
         finally:
             # Only now that the request has stopped, and with it the agent's pull of the stream, is the stream released.
             check.release(stopped=True)
