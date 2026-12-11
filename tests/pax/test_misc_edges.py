@@ -106,7 +106,7 @@ class LibraryWarning(Warning):
 def test_entry_point_quiets_warnings_unless_requested(
     monkeypatch: pytest.MonkeyPatch, warnoptions: list[str], shown: list[str]
 ) -> None:
-    def run(*, splash: Splash | None = None) -> None:
+    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
         warnings.warn('for developers', UserWarning)
         warnings.warn('from a library', LibraryWarning)
 
@@ -144,7 +144,7 @@ def test_entry_point_keeps_telemetry_export_logs_off_stderr(monkeypatch: pytest.
             if configured:
                 logging.root.removeHandler(configured)
 
-    def run(*, splash: Splash | None = None) -> None:
+    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
         log_exports(None)
         log_exports(Collect())
         logging.getLogger('pydantic_ai_pax.example').warning('not telemetry')
