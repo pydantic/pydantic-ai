@@ -112,6 +112,17 @@ from .function_model_prefix import RecordedRequest, render_anthropic_bodies
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
 
 
+def drop_load_exchange(messages: list[ModelMessage]) -> list[ModelMessage]:
+    kept: list[ModelMessage] = []
+    for message in messages:
+        parts = [
+            part for part in message.parts if not isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart))
+        ]
+        if parts:
+            kept.append(replace(message, parts=parts))
+    return kept
+
+
 def loaded_instructions(messages: list[ModelMessage], capability_id: str) -> str | None:
     """The instructions the request after `capability_id`'s load stated for it."""
     return next(
@@ -1721,18 +1732,6 @@ async def test_processor_removed_load_leaves_advertisement_and_gate_in_agreement
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         advertised.append(sorted(tool.name for tool in info.function_tools))
         return _call_secret_op_once(messages, info)
-
-    def drop_load_exchange(messages: list[ModelMessage]) -> list[ModelMessage]:
-        kept: list[ModelMessage] = []
-        for message in messages:
-            parts = [
-                part
-                for part in message.parts
-                if not isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart))
-            ]
-            if parts:
-                kept.append(replace(message, parts=parts))
-        return kept
 
     agent = Agent(
         FunctionModel(model_fn),
@@ -4559,18 +4558,6 @@ async def test_deferred_group_member_instructions_are_not_sent_once_history_proc
         def get_instructions(self) -> str:
             return 'USER-MEMBER-INSTRUCTION'
 
-    def drop_load_exchange(messages: list[ModelMessage]) -> list[ModelMessage]:
-        kept: list[ModelMessage] = []
-        for message in messages:
-            parts = [
-                part
-                for part in message.parts
-                if not isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart))
-            ]
-            if parts:
-                kept.append(replace(message, parts=parts))
-        return kept
-
     seen: list[str] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -4644,18 +4631,6 @@ async def test_a_deferred_group_member_does_not_gate_an_always_on_instance_of_it
         def get_instructions(self) -> str:
             return self.text
 
-    def drop_load_exchange(messages: list[ModelMessage]) -> list[ModelMessage]:
-        kept: list[ModelMessage] = []
-        for message in messages:
-            parts = [
-                part
-                for part in message.parts
-                if not isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart))
-            ]
-            if parts:
-                kept.append(replace(message, parts=parts))
-        return kept
-
     seen: list[str] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -4727,3 +4702,50 @@ async def test_a_hook_loading_a_group_keeps_its_redactions_of_an_unrelated_alway
     assert 'ALWAYS-ON [redacted]' in seen[0]
     assert 'secret' not in seen[0]
     assert 'secret' not in repr(result.all_messages())
+
+
+async def test_a_hook_loading_a_group_resolves_only_the_blocks_the_load_changes():
+    """A hook that loads a deferred group makes the request resolve the group's blocks again, not unrelated ones.
+
+    An unrelated always-on block's instructions can be a dynamic function or a toolset's, so resolving them
+    twice per step would repeat that work.
+
+    Not a VCR test: the claim is about how often instructions are resolved, which no provider response shows.
+    """
+    resolved: list[str] = []
+
+    @dataclass
+    class AlwaysNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            resolved.append('always')
+            return 'ALWAYS-ON'
+
+    @dataclass
+    class GatedNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            resolved.append('gated')
+            return 'GATED-MEMBER-INSTRUCTION'
+
+    @dataclass
+    class LoadNotes(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('notes')
+            return request_context
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([GatedNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[AlwaysNote(), group, LoadNotes()]).run('hi')
+
+    assert 'GATED-MEMBER-INSTRUCTION' in seen[0]
+    assert resolved == ['always', 'gated']

@@ -2270,14 +2270,16 @@ async def _get_lowered_instructions(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     run_context: RunContext[DepsT],
     loaded: Collection[str],
+    only: Collection[str] | None = None,
 ) -> tuple[dict[str, list[_messages.InstructionPart]], dict[str, _messages.Authority], dict[str | None, set[str]]]:
     """Resolve the instructions of the capabilities below operator authority, each as one block, by the block's id.
 
     They reach the model through history, as framed data at their authority, rather than in the prefix: like a loaded
     capability's, they go into `instruction_parts` marked `'via_history'`, and `update_lowered_instruction_history`
     records their changes. Also returns each block's authority: the lowest of the capabilities stating it, and the
-    deferred groups that hold back some of them, by id, with the blocks they hold. A source in a deferred group is left out unless the group is
-    among the `loaded` capabilities.
+    deferred groups that hold back some of them, by id, with the blocks they hold. A source in a deferred group is
+    left out unless the group is among the `loaded` capabilities. With `only`, just those blocks are resolved, but the
+    authorities and groups are still returned for all of them.
     """
     parts: dict[str, list[_messages.InstructionPart]] = {}
     authorities: dict[str, _messages.Authority] = {}
@@ -2298,11 +2300,12 @@ async def _get_lowered_instructions(
             if gate_id not in loaded:
                 continue  # Held back until the deferred group it belongs to is loaded.
         block_id = lowered_block_id(capability)
-        parts.setdefault(block_id, []).extend(
-            await resolve_capability_block_instructions(
-                capability, block_id, ctx.deps.tool_manager.toolset, run_context, own=source.own
+        if only is None or block_id in only:
+            parts.setdefault(block_id, []).extend(
+                await resolve_capability_block_instructions(
+                    capability, block_id, ctx.deps.tool_manager.toolset, run_context, own=source.own
+                )
             )
-        )
         authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
         authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
     return parts, authorities, gate_ids
@@ -4753,13 +4756,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         loaded_gates = self._lowered_gate_ids.keys() & loaded
         if loaded_gates == self._lowered_loaded_gates:
             return []
-        lowered_parts, self._lowered_authorities, _ = await _get_lowered_instructions(ctx, run_context, loaded)
         held_blocks = {
             block_id
             for gate_id in loaded_gates ^ self._lowered_loaded_gates
             for block_id in self._lowered_gate_ids[gate_id]
         }
-        lowered_parts = {block_id: parts for block_id, parts in lowered_parts.items() if block_id in held_blocks}
+        lowered_parts, self._lowered_authorities, _ = await _get_lowered_instructions(
+            ctx, run_context, loaded, only=held_blocks
+        )
         replaced_parts = [part for block_id in lowered_parts for part in self._resolved_loaded_parts.get(block_id, [])]
         self._resolved_loaded_parts |= lowered_parts
         self._lowered_loaded_gates = loaded_gates
