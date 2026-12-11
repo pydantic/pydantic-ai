@@ -33,6 +33,7 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'aoe-titles',
         'sandbox-bubblewrap',
         'repo-context-global-files',
+        'terminal-status-osc',
     }
 )
 """Feature names this build implements. Add a name in the change that adds the code behind it."""

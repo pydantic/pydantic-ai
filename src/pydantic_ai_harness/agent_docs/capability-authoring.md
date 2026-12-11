@@ -32,7 +32,8 @@ Each capability package should normally have:
   docs with relative `.md` links (`../toolsets.md`), links its
   source module, and -- where the capability exposes a public class -- may end
   with a `::: pydantic_ai_harness.<Class>` autodoc block. The README and this
-  page are kept in sync (see [Semantic Parity](docs-conventions.md#semantic-parity)).
+  page are kept in sync (see [Semantic Parity](docs-conventions.md#semantic-parity)),
+  and each has a `## Telemetry` section (see [Telemetry](#telemetry)).
 - an entry in the `pydantic-ai-harness` agent skill
   (`src/pydantic_ai_harness/pydantic_ai_harness/.agents/skills/pydantic-ai-harness/`): a row in the
   `SKILL.md` routing tables and a section in the matching `references/` file
@@ -475,8 +476,12 @@ operator reading a trace and a developer reading the code name the same outcome 
 Code that still calls `ctx.tracer.start_span` or `start_as_current_span` predates these functions and
 moves onto them in follow-ups; don't copy it.
 
-Document the spans and their attributes in both the capability README and the docs page, and cover
-them in tests like any other public behavior.
+Document the spans and their attributes in a `## Telemetry` section of both the capability README and
+the docs page, and cover them in tests like any other public behavior. List the spans, span attributes
+(and which need `include_content`), decisions, `execute_tool` attributes, events and callbacks, and extra
+model or network calls. A capability that adds nothing says so in the section and why, for example "its
+work is ordinary tool calls, which the core `execute_tool` spans show". `tests/harness/test_docs_parity.py`
+requires the heading.
 
 ## CI And Dependency Footprint
 
@@ -500,7 +505,7 @@ When a capability needs machinery of that weight:
 - List on the job's `detect` line every path whose change can change what the
   suite tests: each harness package and `tests/` helper the suite imports, and
   each harness module that the suite's store or backend imports, such as
-  `_history.py` for the step stores.
+  `_mongo_driver_info.py` for the MongoDB stores.
   `.github/scripts/test_harness_integration_paths.py` fails when the suite
   imports a harness package or `tests/` helper that the line misses. It does not
   read the store's or backend's own imports, so add those by hand.

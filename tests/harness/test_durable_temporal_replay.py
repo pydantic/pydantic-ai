@@ -104,7 +104,8 @@ async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_T
     _BUILD_ERRORS.clear()
 
 
-def _causes(error: BaseException) -> str:
+# Only for a case `ENGINE_SUPPORT` marks broken under Temporal, and none is today.
+def _causes(error: BaseException) -> str:  # pragma: no cover
     """The messages of `error`'s cause chain: the workflow's failure wraps the activity's, which wraps the error."""
     messages: list[str] = []
     cause: BaseException | None = error.__cause__ or getattr(error, 'cause', None)
@@ -129,7 +130,8 @@ async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], C
             task_queue=TASK_QUEUE,
             execution_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
         )
-    except WorkflowFailureError as error:
+    # Only a case `ENGINE_SUPPORT` marks broken under Temporal fails, and none does today.
+    except WorkflowFailureError as error:  # pragma: no cover
         return [f'the workflow fails: {_causes(error)}']
     assert output == 'done'
     history = await temporal.client.get_workflow_handle(workflow_id).fetch_history()
@@ -155,6 +157,7 @@ async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], C
         prefix=f'agent__{AGENTS[name].name}__',
         model_request='model_request',
         calls=len(calls.made),
+        follow_ups=calls.follow_ups_under('temporal'),
         expected=calls.durable_steps.temporal,
         engine='temporal',
     )

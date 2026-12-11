@@ -20,11 +20,17 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capabi
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.sub_agents import SubAgents
+from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.builtin_plugins.logfire import LogfirePlugin
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
+from pydantic_ai_pax.builtin_plugins.terminal_status import (
+    OSC_SETTINGS_FEATURE,
+    TerminalStatusPlugin,
+    TerminalStatusSettings,
+)
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, features
 from pydantic_ai_pax.config.features import check_feature_name
@@ -531,6 +537,7 @@ async def test_forks_report_setup_errors_like_the_foreground(tmp_path: Path) -> 
     assert (await shell.fork_session(None, [])).on_setup_error == shell.capability_failed
 
 
+# Coder compacts past a share of the context window, which `TestModel` doesn't know, so it warns.
 async def test_coder_delegation_saved_by_another_build_is_ignored(tmp_path: Path) -> None:
     """The incident: a branch saved `sub_agents: true`, which this build cannot run."""
     output = io.StringIO()
@@ -653,8 +660,64 @@ def test_plugin_class_requires_passes_tags_through_from_host() -> None:
 
 
 def test_builtin_plugins_declare_supported_requires() -> None:
-    for plugin_cls in (AoePlugin, CoderPlugin, CompactionPlugin, LogfirePlugin, RepoContextPlugin):
+    for plugin_cls in (
+        AoePlugin,
+        CoderPlugin,
+        CompactionPlugin,
+        LogfirePlugin,
+        RepoContextPlugin,
+        TerminalStatusPlugin,
+    ):
         assert plugin_cls.requires
         for required_features in plugin_cls.requires.values():
             for feature in required_features:
                 assert feature in features.SUPPORTED_FEATURES
+
+
+async def test_terminal_status_settings_requirements_and_legacy_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    builtin = tuple(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'terminal_status')
+    harness = Harness(tmp_path, builtin=builtin)
+    await harness.loader.load_all()
+    try:
+        await harness.loader.save_settings(
+            'terminal_status', TerminalStatusSettings(status=False, title='off', progress='on')
+        )
+        assert tags(harness.store, 'terminal_status') == {
+            'status': [OSC_SETTINGS_FEATURE],
+            'title': [OSC_SETTINGS_FEATURE],
+            'progress': [OSC_SETTINGS_FEATURE],
+        }
+        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {OSC_SETTINGS_FEATURE})
+        reopened = Harness(tmp_path, builtin=builtin)
+        await reopened.loader.load_all()
+        try:
+            entry = next(entry for entry in reopened.loader.entries() if entry.name == 'terminal_status')
+            assert entry.loaded is not None
+            assert isinstance(entry.loaded.plugin, TerminalStatusPlugin)
+            assert entry.loaded.plugin.settings == TerminalStatusSettings()
+            assert (
+                entry.ignored
+                == 'terminal_status: ignored saved progress, status, title (needs terminal-status-osc); using defaults.'
+            )
+        finally:
+            await reopened.loader.close('exit')
+    finally:
+        await harness.loader.close('exit')
+
+    legacy = Harness(tmp_path / 'legacy', builtin=builtin)
+    save_raw(
+        legacy.store,
+        'terminal_status',
+        '{"id": "terminal_status", "factory": "pydantic_ai_pax.builtin_plugins.terminal_status", "settings": {}}',
+        None,
+    )
+    await legacy.loader.load_all()
+    try:
+        loaded = next(entry for entry in legacy.loader.entries() if entry.name == 'terminal_status').loaded
+        assert loaded is not None
+        assert isinstance(loaded.plugin, TerminalStatusPlugin)
+        assert loaded.plugin.settings == TerminalStatusSettings()
+    finally:
+        await legacy.loader.close('exit')
