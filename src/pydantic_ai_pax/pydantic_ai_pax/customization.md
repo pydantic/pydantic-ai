@@ -450,25 +450,24 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset({'stock-bound-delegation'})
 ### Tag the setting
 
 A Plugin subclass declares tags on the class with `requires`. `Plugin.from_host` passes
-them to `host.settings(...)` automatically so requirements are recorded before the plugin
-is built. Keys are the saved names, aliases included:
+them to `host.settings(...)`, which records them before the plugin is built. Keys are the
+saved names, aliases included:
 
 ```python
 class Fancy(Plugin[Options]):
     requires = {'mode': ['fancy-mode']}
 ```
 
-When tags depend on the saved settings themselves, override `from_host` and call
-`host.settings(Options, requires=...)` directly.
+When tags depend on the saved values, override `from_host` and pass a function of the settings,
+`host.settings(Options, requires=tags)`: every save calls it again. A dict is fixed at load.
 
 A capability class declared as module:Class has no Plugin subclass, so list its tags in
 CAPABILITY_REQUIREMENTS in config/features.py, keyed by the factory string.
 
-That is all. Writers attach the tags for you: host.save_settings, /plugins add, /plugins
-enable and disable, and the settings menus all store them beside the declaration, in a separate
-plugin_requirements table. Never put tags in the settings JSON or in PluginSettings: builds
-before this feature pass settings to the plugin and validate declarations strictly, so an
-unknown key would break their plugin loading.
+Writers attach the tags for you: host.save_settings, /plugins add, enable and disable, and the
+settings menus store them beside the declaration, in the plugin_requirements table. Never put
+tags in the settings JSON or in PluginSettings: builds before this feature pass settings to the
+plugin and validate declarations strictly, so an unknown key would break their plugin loading.
 
 ### What each build does with a tag
 
@@ -731,9 +730,9 @@ or deps_schema and no deps is refused at launch. For that session only (without
 changing saved settings), Pax loads no plugins (no built-in Coder/ask_user,
 user, or project plugins) and /plugins reports them off. The agent keeps its
 model unless -m or PAX_MODEL/CLAI_MODEL overrides it (saved/project models do
-not). Code mode starts off until /set run.code_mode true. -p, --resume, and
---worktree work as usual; --agent cannot combine with the config or plugins
-subcommands. Use a launcher to pass plugins or builtin_plugins.
+not). Code mode starts off until /set run.code_mode true. -p and --resume work
+as usual; --worktree, config and plugins reject --agent. Use a launcher to pass
+plugins or builtin_plugins. Pax adds no workspace: use LocalWorkspace('.').
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
@@ -766,7 +765,7 @@ without the prefix and runs in a worker thread before every run with that
 model, so it may read the keyring; raise UserError with setup instructions
 when it cannot build the model. The prefix starts with a lowercase letter,
 followed by lowercase letters, digits, and hyphens. A prefix Pydantic AI or
-Pax already runs, aliases like openai-chat included, is rejected with
+Pax runs (openai-chat, deepinfra, orcarouter, refuseless, synthetic) raises
 ValueError.
 
 `/effort` shows the active model's configured reasoning effort and supported values.

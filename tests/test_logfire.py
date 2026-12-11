@@ -1,10 +1,11 @@
 from __future__ import annotations as _annotations
 
 import asyncio
+import base64
 import copy
 import json
 import warnings
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, NotRequired, ParamSpec, Self, TypeVar
 
@@ -13,6 +14,8 @@ from dirty_equals import IsJson, IsList
 
 # `StatusCode` lives in `opentelemetry-api`, a core dependency, so it needs no guard.
 from opentelemetry import baggage as otel_baggage, context as otel_context
+from opentelemetry.baggage import set_baggage
+from opentelemetry.context import attach, detach
 from opentelemetry.trace import StatusCode
 from pydantic import BaseModel, TypeAdapter, ValidationError, model_serializer
 from typing_extensions import TypedDict
@@ -20,6 +23,8 @@ from typing_extensions import TypedDict
 from pydantic_ai import (
     Agent,
     AgentRunResult,
+    BinaryContent,
+    EndStrategy,
     MessageHistoryMutatedWarning,
     ModelMessage,
     ModelRequest,
@@ -39,6 +44,7 @@ from pydantic_ai.capabilities import (
     Hooks,
     ProcessHistory,
     WrapModelRequestHandler,
+    WrapRunHandler,
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.conversation import Conversation
@@ -57,7 +63,14 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import OutputContext, PromptedOutput, TextOutput
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition, ToolDenied
+from pydantic_ai.tools import (
+    DeferredToolRequests,
+    DeferredToolResults,
+    RunContext,
+    ToolApproved,
+    ToolDefinition,
+    ToolDenied,
+)
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.toolsets.wrapper import WrapperToolset
@@ -65,13 +78,13 @@ from pydantic_ai.usage import RequestUsage
 from tests.function_model_prefix import HOOK_REWRITES_REQUEST, INSTRUCTIONS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
-from .conftest import IsDatetime, IsInt, IsStr, strip_logfire_metrics, try_import
+from .conftest import IsDatetime, IsInt, IsStr, approval_decision_events, strip_logfire_metrics, try_import
 from .continuation_utils import ScriptedContinuationModel, StreamSegment
 
 with try_import():
     # `opentelemetry-sdk` arrives with the `logfire` extra, so it is not importable in the
     # `pydantic-ai-slim` / `pydantic-evals` install groups either.
-    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
     from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
@@ -587,6 +600,132 @@ def test_logfire_metadata_override(get_logfire_summary: Callable[[], LogfireSumm
 
     summary = get_logfire_summary()
     assert summary.attributes[0]['metadata'] == '{"env":"override"}'
+
+
+def _run_with_span_metadata_keys(
+    capfire: CaptureLogfire, settings: InstrumentationSettings, metadata: dict[str, Any]
+) -> dict[str, list[dict[str, Any]]]:
+    def final_output(x: int) -> int:
+        return x
+
+    agent = Agent(
+        model=TestModel(),
+        output_type=final_output,
+        capabilities=[Instrumentation(settings=settings)],
+        metadata=metadata,
+    )
+
+    @agent.tool_plain
+    def get_number() -> int:
+        return 1
+
+    agent.run_sync('Hello')
+
+    by_operation: dict[str, list[dict[str, Any]]] = {}
+    for span in capfire.exporter.exported_spans_as_dict():
+        by_operation.setdefault(span['attributes']['gen_ai.operation.name'], []).append(span['attributes'])
+    return by_operation
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('include_content', [True, False])
+def test_span_metadata_keys(capfire: CaptureLogfire, include_content: bool) -> None:
+    """Named run metadata keys are recorded on the run, model request and tool spans, with or without content.
+
+    This is not a VCR test: it checks which attributes the run's spans carry, which no provider response changes.
+    """
+    settings = InstrumentationSettings(
+        include_content=include_content, span_metadata_keys=['tenant', 'attempts', 'tags', 'missing', 'unset']
+    )
+    by_operation = _run_with_span_metadata_keys(
+        capfire, settings, {'tenant': 'acme', 'attempts': 3, 'tags': ['a', 'b'], 'unset': None, 'unlisted': 'x'}
+    )
+
+    # `invoke_agent`, `chat`, `execute_tool` for the plain tool and for the output tool
+    assert {op: len(spans) for op, spans in by_operation.items()} == {'invoke_agent': 1, 'chat': 2, 'execute_tool': 2}
+    for spans in by_operation.values():
+        for attrs in spans:
+            assert attrs['pydantic_ai.run.metadata.tenant'] == 'acme'
+            assert attrs['pydantic_ai.run.metadata.attempts'] == 3
+            assert attrs['pydantic_ai.run.metadata.tags'] == '["a","b"]'
+            assert 'pydantic_ai.run.metadata.missing' not in attrs
+            assert 'pydantic_ai.run.metadata.unset' not in attrs
+            assert 'pydantic_ai.run.metadata.unlisted' not in attrs
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('include_binary_content', [True, False])
+def test_span_metadata_keys_honor_include_binary_content(capfire: CaptureLogfire, include_binary_content: bool) -> None:
+    """A metadata value holding binary content follows `include_binary_content`.
+
+    This is not a VCR test: it checks which attributes the run's spans carry, which no provider response changes.
+    """
+    settings = InstrumentationSettings(include_binary_content=include_binary_content, span_metadata_keys=['files'])
+    image = BinaryContent(data=b'secret-bytes', media_type='image/png')
+    by_operation = _run_with_span_metadata_keys(capfire, settings, {'files': [image]})
+
+    encoded = base64.b64encode(b'secret-bytes').decode()
+    for spans in by_operation.values():
+        for attrs in spans:
+            value = attrs['pydantic_ai.run.metadata.files']
+            assert 'image/png' in value
+            assert (encoded in value) is include_binary_content
+
+
+def test_span_metadata_keys_rejects_a_single_string() -> None:
+    """A string is a sequence of characters, so it would silently record nothing: it raises instead.
+
+    This is not a VCR test: it checks the settings' constructor, which makes no request.
+    """
+    with pytest.raises(TypeError, match=r"not a single string: use `\('tenant',\)`"):
+        InstrumentationSettings(span_metadata_keys='tenant')
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_span_metadata_keys_default_records_nothing(capfire: CaptureLogfire) -> None:
+    """Without `span_metadata_keys`, no span records run metadata attributes.
+
+    This is not a VCR test: it checks which attributes the run's spans carry, which no provider response changes.
+    """
+    by_operation = _run_with_span_metadata_keys(capfire, InstrumentationSettings(), {'tenant': 'acme'})
+
+    assert {op: len(spans) for op, spans in by_operation.items()} == {'invoke_agent': 1, 'chat': 2, 'execute_tool': 2}
+    for spans in by_operation.values():
+        for attrs in spans:
+            assert not any(key.startswith('pydantic_ai.run.metadata.') for key in attrs)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_span_metadata_keys_tool_validation_error_span(capfire: CaptureLogfire) -> None:
+    """A tool call that fails validation still records the named keys on its span.
+
+    This is not a VCR test: it checks which attributes the run's spans carry, which no provider response changes.
+    """
+    agent = Agent(
+        model=TestModel(),
+        capabilities=[Instrumentation(settings=InstrumentationSettings(span_metadata_keys=['tenant']))],
+        metadata={'tenant': 'acme'},
+    )
+
+    @agent.tool_plain
+    def get_number(x: int) -> int:
+        return x  # pragma: no cover
+
+    def call_with_bad_args(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('get_number', {'x': 'not-an-int'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    with agent.override(model=FunctionModel(call_with_bad_args)):
+        agent.run_sync('Hello')
+
+    tool_spans = [
+        span['attributes']
+        for span in capfire.exporter.exported_spans_as_dict()
+        if span['attributes'].get('gen_ai.operation.name') == 'execute_tool'
+    ]
+    assert tool_spans
+    assert all(attrs['pydantic_ai.run.metadata.tenant'] == 'acme' for attrs in tool_spans)
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
@@ -4583,6 +4722,483 @@ async def test_handler_answered_by_on_a_call_approved_inline(capfire: CaptureLog
         if s['attributes'].get('gen_ai.operation.name') == 'execute_tool'
     }
     assert tool_spans == {'outer': None, 'inner': 'policy'}
+
+
+def _approval_test_agent(
+    executed: list[bool], capabilities: Sequence[AbstractCapability[None]] | None = None
+) -> Agent[None, str | DeferredToolRequests]:
+    """An agent whose only tool requires approval, instrumented unless `capabilities` says otherwise."""
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('Done!')])
+
+    agent = Agent(
+        FunctionModel(llm),
+        output_type=[str, DeferredToolRequests],
+        deps_type=type(None),
+        capabilities=[Instrumentation(settings=InstrumentationSettings())] if capabilities is None else capabilities,
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        executed.append(True)
+        return x * 42
+
+    return agent
+
+
+def _execute_tool_span_names(spans: Sequence[ReadableSpan]) -> list[str]:
+    """The names of the exported `execute_tool` spans, in the order they finished."""
+    return [
+        span.name
+        for span in spans
+        if (span.attributes or {}).get('gen_ai.operation.name') == 'execute_tool'
+        # Logfire also exports a snapshot of each span as it starts.
+        and (span.attributes or {}).get('logfire.span_type') != 'pending_span'
+    ]
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_deferred_tool_approval_recorded_on_tool_span(capfire: CaptureLogfire):
+    """An approved deferred call records the decision as an event on the resumed run's `execute_tool` span.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+    executed: list[bool] = []
+    agent = _approval_test_agent(executed)
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    capfire.exporter.clear()
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolApproved()}),
+    )
+    assert result.output == 'Done!'
+    assert executed == [True]
+    assert approval_decision_events(capfire.exporter.exported_spans, 'execute_tool') == snapshot(
+        [
+            (
+                'execute_tool my_tool',
+                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'pydantic_ai.approval.approved': True},
+            )
+        ]
+    )
+    assert approval_decision_events(capfire.exporter.exported_spans, 'invoke_agent') == []
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
+def test_deferred_tool_denial_recorded_on_run_span(capfire: CaptureLogfire, end_strategy: EndStrategy):
+    """A denied deferred call records the decision as an event on the run span, and gets no tool span.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+    executed: list[bool] = []
+    agent = _approval_test_agent(executed)
+    agent.end_strategy = end_strategy
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    capfire.exporter.clear()
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied()}),
+    )
+    assert result.output == 'Done!'
+    assert executed == []
+    assert approval_decision_events(capfire.exporter.exported_spans, 'invoke_agent') == snapshot(
+        [
+            (
+                'invoke_agent agent',
+                {
+                    'gen_ai.tool.call.id': 'call-1',
+                    'gen_ai.tool.name': 'my_tool',
+                    'pydantic_ai.approval.approved': False,
+                },
+            )
+        ]
+    )
+    assert _execute_tool_span_names(capfire.exporter.exported_spans) == []
+
+
+def _approval_batch_test_agent(
+    executed: list[str], *, sibling_raises: bool = False
+) -> Agent[None, str | DeferredToolRequests]:
+    """An instrumented agent whose model requests two approval-required tools in one batch."""
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1'),
+                    ToolCallPart('other_tool', {'y': 2}, tool_call_id='call-2'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('Done!')])
+
+    agent = Agent(
+        FunctionModel(llm),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[Instrumentation(settings=InstrumentationSettings())],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        executed.append('my_tool')
+        return x * 42
+
+    @agent.tool_plain(requires_approval=True)
+    def other_tool(y: int) -> int:
+        executed.append('other_tool')
+        if sibling_raises:
+            raise RuntimeError('boom')
+        return y * 10
+
+    return agent
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_approval_decision_not_recorded_for_a_call_early_skips(capfire: CaptureLogfire):
+    """A call `end_strategy='early'` skips because an output succeeded gets no decision event.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('final_result', {'response': 1}, tool_call_id='output'),
+                ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1'),
+            ]
+        )
+
+    agent = Agent(
+        FunctionModel(llm),
+        output_type=[int, DeferredToolRequests],
+        end_strategy='early',
+        capabilities=[Instrumentation(settings=InstrumentationSettings())],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:  # pragma: no cover
+        raise AssertionError('a skipped call never runs')
+
+    assert agent.run_sync('Hello').output == 1
+    assert [event.name for span in capfire.exporter.exported_spans for event in span.events] == []
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_deferred_tool_denial_recorded_when_sibling_tool_raises(capfire: CaptureLogfire):
+    """A denied call's decision is recorded even when another call in the batch raises.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+    executed: list[str] = []
+    agent = _approval_batch_test_agent(executed, sibling_raises=True)
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    capfire.exporter.clear()
+
+    with pytest.raises(RuntimeError, match='boom'):
+        agent.run_sync(
+            message_history=result.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied(), 'call-2': ToolApproved()}),
+        )
+    assert executed == ['other_tool']
+    assert approval_decision_events(capfire.exporter.exported_spans, 'invoke_agent') == snapshot(
+        [
+            (
+                'invoke_agent agent',
+                {
+                    'gen_ai.tool.call.id': 'call-1',
+                    'gen_ai.tool.name': 'my_tool',
+                    'pydantic_ai.approval.approved': False,
+                },
+            )
+        ]
+    )
+    assert approval_decision_events(capfire.exporter.exported_spans, 'execute_tool') == snapshot(
+        [
+            (
+                'execute_tool other_tool',
+                {
+                    'gen_ai.tool.call.id': 'call-2',
+                    'gen_ai.tool.name': 'other_tool',
+                    'pydantic_ai.approval.approved': True,
+                },
+            )
+        ]
+    )
+    assert 'execute_tool my_tool' not in _execute_tool_span_names(capfire.exporter.exported_spans)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_deferred_tool_denial_recorded_before_sibling_tool_runs(capfire: CaptureLogfire):
+    """A denied call's decision event is timestamped no later than the start of the batch's other tool span.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+    executed: list[str] = []
+    agent = _approval_batch_test_agent(executed)
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    capfire.exporter.clear()
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied(), 'call-2': ToolApproved()}),
+    )
+    assert result.output == 'Done!'
+    assert executed == ['other_tool']
+    spans = capfire.exporter.exported_spans
+    denial_event_times = [
+        event.timestamp
+        for span in spans
+        if (span.attributes or {}).get('gen_ai.operation.name') == 'invoke_agent'
+        for event in span.events
+        if event.name == 'pydantic_ai.approval.decision'
+    ]
+    sibling_span_starts = [
+        span.start_time
+        for span in spans
+        if span.name == 'execute_tool other_tool'
+        # Logfire also exports a snapshot of each span as it starts.
+        and (span.attributes or {}).get('logfire.span_type') != 'pending_span'
+    ]
+    assert len(denial_event_times) == 1
+    assert len(sibling_span_starts) == 1
+    assert 'execute_tool my_tool' not in _execute_tool_span_names(capfire.exporter.exported_spans)
+    sibling_span_start = sibling_span_starts[0]
+    assert sibling_span_start is not None
+    assert denial_event_times[0] <= sibling_span_start
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_deferred_tool_approvals_recorded_for_whole_batch(capfire: CaptureLogfire):
+    """Approving every call in a batch runs them all and records each approval on its own span.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+    executed: list[str] = []
+    agent = _approval_batch_test_agent(executed)
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    capfire.exporter.clear()
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolApproved(), 'call-2': ToolApproved()}),
+    )
+    assert result.output == 'Done!'
+    assert sorted(executed) == ['my_tool', 'other_tool']
+    events = approval_decision_events(capfire.exporter.exported_spans, 'execute_tool')
+    assert len(events) == 2
+    assert (
+        'execute_tool my_tool',
+        {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'pydantic_ai.approval.approved': True},
+    ) in events
+    assert (
+        'execute_tool other_tool',
+        {'gen_ai.tool.call.id': 'call-2', 'gen_ai.tool.name': 'other_tool', 'pydantic_ai.approval.approved': True},
+    ) in events
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_approval_decision_recorded_on_validation_failure_span(capfire: CaptureLogfire):
+    """An approved call whose `override_args` fail validation records the approval on that failure's span.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+    executed: list[bool] = []
+    agent = _approval_test_agent(executed)
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    capfire.exporter.clear()
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolApproved(override_args={'x': 'nope'})}),
+    )
+    assert result.output == 'Done!'
+    assert executed == []
+    assert approval_decision_events(capfire.exporter.exported_spans, 'execute_tool') == snapshot(
+        [
+            (
+                'execute_tool my_tool',
+                {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'my_tool', 'pydantic_ai.approval.approved': True},
+            )
+        ]
+    )
+
+
+def _deny_all_deferred(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+    """A deferred handler that denies every approval request it is given."""
+    return requests.build_results(approvals={call.tool_call_id: False for call in requests.approvals})
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_deferred_tool_denial_recorded_when_handler_denies_inline(capfire: CaptureLogfire):
+    """A denial returned by an inline `HandleDeferredToolCalls` handler is recorded.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+    executed: list[bool] = []
+
+    agent = _approval_test_agent(
+        executed, [Instrumentation(settings=InstrumentationSettings()), HandleDeferredToolCalls(_deny_all_deferred)]
+    )
+
+    result = agent.run_sync('Hello')
+    assert result.output == 'Done!'
+    assert executed == []
+    assert approval_decision_events(capfire.exporter.exported_spans, 'invoke_agent') == snapshot(
+        [
+            (
+                'invoke_agent agent',
+                {
+                    'gen_ai.tool.call.id': 'call-1',
+                    'gen_ai.tool.name': 'my_tool',
+                    'pydantic_ai.approval.approved': False,
+                },
+            )
+        ]
+    )
+    assert _execute_tool_span_names(capfire.exporter.exported_spans) == []
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_deferred_tool_denial_recorded_on_single_call_path(capfire: CaptureLogfire):
+    """A denial resolved for one call through `ToolManager.handle_call` is recorded.
+
+    The event goes on the span the run has open at that point — the calling tool's
+    `execute_tool` span — and the denied call gets no `execute_tool` span of its own.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+    executed: list[str] = []
+
+    def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('outer', {}, tool_call_id='call-0')])
+        return ModelResponse(parts=[TextPart('Done!')])
+
+    agent = Agent(
+        FunctionModel(llm),
+        output_type=[str, DeferredToolRequests],
+        deps_type=type(None),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings()),
+            HandleDeferredToolCalls(_deny_all_deferred),
+        ],
+    )
+
+    @agent.tool
+    async def outer(ctx: RunContext[None]) -> str:
+        assert ctx.tool_manager is not None
+        outcome = await ctx.tool_manager.handle_call(ToolCallPart('my_tool', {'x': 1}, tool_call_id='inner-1'))
+        return 'denied' if isinstance(outcome, ToolDenied) else 'not denied'
+
+    @agent.tool_plain(requires_approval=True)
+    def my_tool(x: int) -> int:
+        executed.append('my_tool')
+        return x * 42
+
+    result = agent.run_sync('Hello')
+    assert result.output == 'Done!'
+    assert executed == []
+    assert approval_decision_events(capfire.exporter.exported_spans, 'execute_tool') == snapshot(
+        [
+            (
+                'execute_tool outer',
+                {
+                    'gen_ai.tool.call.id': 'inner-1',
+                    'gen_ai.tool.name': 'my_tool',
+                    'pydantic_ai.approval.approved': False,
+                },
+            )
+        ]
+    )
+    assert 'execute_tool my_tool' not in _execute_tool_span_names(capfire.exporter.exported_spans)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_deferred_tool_denial_not_recorded_without_instrumentation():
+    """Without instrumentation, a denial is not recorded on an enclosing host application's span.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+    exporter = InMemorySpanExporter()
+    executed: list[bool] = []
+
+    agent = _approval_test_agent(executed, [])
+
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    with tracer_provider.get_tracer('host').start_as_current_span('host span'):
+        result = agent.run_sync('Hello')
+        assert isinstance(result.output, DeferredToolRequests)
+        result = agent.run_sync(
+            message_history=result.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied()}),
+        )
+    assert result.output == 'Done!'
+    assert executed == []
+    assert [
+        event.name
+        for span in exporter.get_finished_spans()
+        for event in span.events
+        if event.name == 'pydantic_ai.approval.decision'
+    ] == []
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_deferred_tool_denial_not_recorded_when_context_names_another_run(capfire: CaptureLogfire):
+    """An instrumented denial is not recorded when the current context names another run.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+    executed: list[bool] = []
+    hooks = Hooks()
+
+    @hooks.on.run
+    async def replace_run_identifier(ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        token = attach(set_baggage('gen_ai.agent.call.id', 'another-run'))
+        try:
+            return await handler()
+        finally:
+            detach(token)
+
+    agent = _approval_test_agent(executed, [Instrumentation(settings=InstrumentationSettings()), hooks])
+
+    result = agent.run_sync('Hello')
+    assert isinstance(result.output, DeferredToolRequests)
+    capfire.exporter.clear()
+
+    result = agent.run_sync(
+        message_history=result.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': ToolDenied()}),
+    )
+    assert result.output == 'Done!'
+    assert executed == []
+    assert any(
+        (span.attributes or {}).get('gen_ai.operation.name') == 'invoke_agent'
+        for span in capfire.exporter.exported_spans
+    )
+    assert [
+        event.name
+        for span in capfire.exporter.exported_spans
+        for event in span.events
+        if event.name == 'pydantic_ai.approval.decision'
+    ] == []
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

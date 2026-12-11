@@ -15,9 +15,10 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai_pax.cli.shell_passthrough import run_shell_command
-from pydantic_ai_pax.cli.shell_terminal import PtyRun, Terminal, TerminalText, attached_terminal
+from pydantic_ai_pax.cli.shell_terminal import PtyRun, Terminal, TerminalText, attached_terminal, ctrl_c_as_key
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Windows has no pseudo-terminal')
 
@@ -290,3 +291,26 @@ def test_attached_terminal(
     monkeypatch.setattr(sys, 'platform', platform)
     monkeypatch.setattr(os, 'isatty', lambda fd: tty)  # pyright: ignore[reportUnknownLambdaType,reportUnknownArgumentType]
     assert attached_terminal() == expected
+
+
+async def test_only_ctrl_c_interrupts_while_keys_are_read_as_keys(
+    terminal: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user, clai = terminal
+    interrupted, consumed = anyio.Event(), anyio.Event()
+    read = os.read
+
+    def reading(fd: int, size: int) -> bytes:
+        data = read(fd, size)
+        consumed.set()
+        return data
+
+    monkeypatch.setattr(os, 'read', reading)
+    with ctrl_c_as_key(Terminal(input=clai, output=clai), interrupted.set):
+        os.write(user, b'x')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await consumed.wait()
+        assert not interrupted.is_set()  # The command reads no keys, so this one is dropped.
+        os.write(user, b'\x03')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await interrupted.wait()

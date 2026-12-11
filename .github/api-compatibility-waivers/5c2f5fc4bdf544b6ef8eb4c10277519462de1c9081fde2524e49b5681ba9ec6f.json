@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "The `CompactionStrategy` base is replaced by core compaction handlers (`compact_history` on a capability), so a custom strategy implements `compact_history` instead (#16582).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16582"
+}

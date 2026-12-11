@@ -614,8 +614,9 @@ Gotchas:
 
 - `run_stream()`/`run_stream_sync()` wait for background tools but do not deliver results; use
   `run()`, `run_sync()`, `run_stream_events()`, or fully consume `agent.iter()`.
-- The run waits for pending tools; a pause or early stop cancels them. Async tools must honour
-  cancellation; sync tools cannot be interrupted.
+- The run waits for pending tools, also while it refuses an output tool call made as they run (a free retry), so a
+  background tool that waits for the run itself to end deadlocks it. A pause or early stop cancels them. Async tools must
+  honour cancellation; sync tools cannot be interrupted.
 - Delivered results skip tool-result/tool-error hooks; an unexpected tool failure shows the model only the error type.
 - Sequential tools and realtime sessions run normally. A tool's `ctx.enqueue()` inside its durable
   activity, step or task is queued when the tool finishes (on replay too), not while it runs.
@@ -624,6 +625,8 @@ Gotchas:
   gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.
   With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
   no warning.
+- DBOS runs refuse `ctx.in_flight` until https://github.com/pydantic/pydantic-ai/issues/14500, so background tools
+  run in the foreground there with the same warning and no instructions.
 - Inside an Absurd or pgtask task with `parallel_execution_mode='parallel_ordered_events'`, a run raises `UserError`
   as soon as it prepares a tool that would run in the background (usually before the first model request, later if
   the tool appears mid-run): suspending ends the run, which would cancel background tasks and lose their results.

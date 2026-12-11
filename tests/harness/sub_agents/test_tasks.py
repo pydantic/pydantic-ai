@@ -63,6 +63,11 @@ from pydantic_ai_harness.sub_agents import (
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.conftest import CountingModel, IsDatetime, IsStr
+from tests.harness.step_persistence._histories import (
+    assert_record_less_tool_files_loaded,
+    record_less_json,
+    tool_files_history,
+)
 from tests.realtime_connections import InferredConnection
 
 WAIT = 10
@@ -981,6 +986,22 @@ def blank(path: Path) -> None:
     stat = path.stat()
     path.write_bytes(b' ' * stat.st_size)
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
+async def test_tasks_saved_without_tool_file_records_load_by_the_default_rules(tmp_path: Path) -> None:
+    """A task saved before tool results recorded their files loads them as any record-less history does.
+
+    Opening the directory reads an interrupted task's history; `history` reads a settled one's from its file.
+    """
+    settled, interrupted = settled_task('a' * 32), replace(settled_task('b' * 32), status='running')
+    record_less = json.loads(record_less_json(tool_files_history()))
+    for record in (settled, interrupted):
+        (tmp_path / f'{record.id}.json').write_text(
+            json.dumps(json.loads(TASK.dump_json(record)) | {'messages': record_less})
+        )
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        assert_record_less_tool_files_loaded(owner.records[interrupted.id].messages)
+        assert_record_less_tool_files_loaded(await saved_history(owner, settled.id))
 
 
 async def test_an_owner_reads_only_task_files_changed_since_indexed(tmp_path: Path) -> None:

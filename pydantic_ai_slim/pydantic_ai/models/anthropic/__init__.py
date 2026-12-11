@@ -258,6 +258,7 @@ try:
     from ._containers import is_tool_result_only
     from ._deferred_loading import (
         append_revealed_tool_params,
+        declare_deferred_tools_placeholder,
         revealed_deferred_tool_order,
         validate_wire_tools_not_all_deferred,
     )
@@ -270,6 +271,7 @@ try:
         thread_error_code,
     )
     from ._message_passes import (
+        THINKING_BLOCK_TYPES,
         anchor_system_messages,
         drop_unpaired_native_tool_calls,
         end_tool_results_before_system_messages,
@@ -2135,6 +2137,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             model_settings,
             code_execution_in_open_turn=open_turn_has_code_execution(messages, self.system),
         )
+        declare_deferred_tools_placeholder(
+            tools, model_request_parameters, standalone=self.tool_deferral_mode == 'standalone'
+        )
         append_revealed_tool_params(tools, revealed_tool_order)
         # Without a server tool, a request whose function tools are all deferred can't be counted either: the endpoint
         # rejects a `tools` list in which every tool is deferred. A count is judged on the request's `tools`, which also
@@ -3676,7 +3681,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         if not advisor_gap or len(assistant_content_params) == emitted:
             return advisor_gap
         last_two = assistant_content_params[-2:]
-        if len(last_two) == 2 and all(block['type'] in ('thinking', 'redacted_thinking') for block in last_two):
+        if len(last_two) == 2 and all(block['type'] in THINKING_BLOCK_TYPES for block in last_two):
             assistant_content_params.pop()
             return True
         return False

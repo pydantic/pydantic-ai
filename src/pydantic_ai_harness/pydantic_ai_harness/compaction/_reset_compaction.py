@@ -6,10 +6,16 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
 from typing import TYPE_CHECKING
 
-from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    CompactionRequest,
+    CompactionResult,
+    durable_operation,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CompactionPart,
     DataCapabilityPart,
     InstructionCapabilityPart,
     ModelMessage,
@@ -19,37 +25,37 @@ from pydantic_ai.messages import (
     NativeToolReturnPart,
     OperatorSource,
     OperatorText,
+    SystemPromptPart,
     ToolResultSource,
     ToolReturnPart,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
-from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
+from pydantic_ai_harness.compaction._handler import (
+    TRIGGER_FIELDS,
+    current_standing,
+    handler_result,
+    latest_compaction,
+    reject_trigger_fields,
+    split_standing_prompt,
+    traced_compaction,
+)
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._receipts import receipt_capability_id
 from pydantic_ai_harness.compaction._shared import (
-    compact_with_span,
-    context_for_request,
-    estimate_token_count,
-    exceeds,
     find_first_user_message,
     find_safe_cutoff,
+    is_harness_data,
     is_user_part,
     iter_tool_pairs,
-    keep_standing_system_prompt,
-    prepend_first_user_message,
-    record_compaction_reclaim,
+    leaves_out_workspace,
     record_span_attributes,
-    require_trigger,
-    resolve_token_trigger,
+    safe_cutoff_from,
     user_turn_starts,
-    validate_token_trigger,
 )
 from pydantic_ai_harness.planning import Planning
 
 if TYPE_CHECKING:
-    from pydantic_ai.models import ModelRequestContext
-
     # Not imported at runtime: importing `work_log` imports this package, so a runtime import would cycle.
     from pydantic_ai_harness.work_log import WorkLog
 
@@ -174,28 +180,35 @@ def default_reset_notice(notice: ResetNotice) -> str:
     )
 
 
+@reject_trigger_fields(*TRIGGER_FIELDS)
 @dataclass
 class ResetCompaction(AbstractCapability[AgentDepsT]):
     """Clear the conversation down to a small kept shape, and leave a notice pointing the model at its work log.
 
-    When the history passes a trigger, everything is cleared except the first user request, what
+    When compaction is requested, everything is cleared except the first user request, what
     the user wrote in later turns, pinned content, loaded capabilities and the last `keep_messages`
     messages. A notice in the application's voice says the conversation was cleared and names the
     `WorkLog`'s tools, so the model can search and read the full results of its earlier work instead
     of running it again. No model is called. A later reset replaces the notice rather than adding
-    another.
+    another, and a reset with no model response since the last one does nothing, as it would only
+    clear what that reset kept. It decides how to compact, not when: add `CompactionThreshold` to
+    reset as the conversation grows.
 
     `work_log` must be the `WorkLog` registered on the same agent. It is passed explicitly because
-    used as a strategy, such as through `compact_now`, the reset has no agent to find it on.
+    used as a tier of another strategy, the reset isn't registered on the agent to find it on.
 
     Example:
         ```python
         from pydantic_ai import Agent
+        from pydantic_ai.capabilities import CompactionThreshold
         from pydantic_ai_harness.compaction import ResetCompaction
         from pydantic_ai_harness.work_log import FileWorkLogStore, WorkLog
 
         work_log = WorkLog(FileWorkLogStore('work-logs'))
-        agent = Agent('openai:gpt-5', capabilities=[work_log, ResetCompaction(work_log, max_fraction=0.6)])
+        agent = Agent(
+            'openai:gpt-5',
+            capabilities=[work_log, CompactionThreshold(fraction=0.6), ResetCompaction(work_log)],
+        )
         ```
     """
 
@@ -205,30 +218,6 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
     """The `WorkLog` registered on the same agent, whose log the notice points at."""
 
     _: KW_ONLY
-
-    max_messages: int | None = None
-    """Reset when the history has more messages than this. `None` disables."""
-
-    max_tokens: int | None = None
-    """Reset when the history's estimated tokens exceed this. `None` disables."""
-
-    max_fraction: float | None = None
-    """Reset when estimated tokens exceed this fraction of the request's model's context window.
-
-    Resolved per request from the request's model. Mutually exclusive with `max_tokens`. Registered on an
-    agent, it needs one of `max_messages`, `max_tokens` or `max_fraction`, and a run raises `UserError` at its
-    start without one; as a strategy (a `TieredCompaction` tier, a `FallbackCompaction` entry, or the strategy
-    of `CompactOnRequest` or `compact_now`) it needs none."""
-
-    context_window: int | None = None
-    """Window override in tokens. `None` resolves it from the request's model.
-
-    Only consulted alongside `max_fraction`."""
-
-    fallback_context_window: int = DEFAULT_CONTEXT_WINDOW
-    """Window assumed when the request's model is not in the pricing registry.
-
-    Only consulted alongside `max_fraction`."""
 
     keep_messages: int = 2
     """Messages kept at the end of the conversation, after the notice.
@@ -256,22 +245,13 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
     `OperatorSource()` for text your application wrote. `None` or an empty string adds nothing. Runs as a durable
     operation, and an error it raises fails the request."""
 
-    preserve_loaded_capabilities: bool = True
-    """When `True`, a deferred capability loaded in the cleared messages stays loaded.
-
-    Its load is recorded again ahead of the kept messages. When `False`, a note names the capabilities that
-    were unloaded, so the model can load the ones it still needs."""
-
     tokenizer: Callable[[str], int] | None = None
-    """Optional tokenizer for the token trigger and the span. When `None`, uses a ~4 characters-per-token heuristic."""
+    """Optional tokenizer for the span's token counts. When `None`, uses a ~4 characters-per-token heuristic."""
 
     id: str | None = 'reset_compaction'
     """Stable capability ID: durable execution names the `restate` operation by it."""
 
     def __post_init__(self) -> None:
-        if self.max_messages is not None and self.max_messages < 1:
-            raise ValueError('max_messages must be positive.')
-        validate_token_trigger(self.max_tokens, self.max_fraction, self.fallback_context_window, self.context_window)
         if self.keep_messages < 0:
             raise ValueError('keep_messages must be non-negative.')
 
@@ -286,11 +266,10 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         return CapabilityOrdering(wraps=[Planning], requires=[type(self.work_log)])
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Reject a registration without a trigger, or with a `work_log` the agent doesn't register under its id.
+        """Reject a `work_log` the agent doesn't register under its id.
 
         With another `WorkLog`, the notice would name a log that nothing writes to.
         """
-        require_trigger('ResetCompaction', self.max_messages, self.max_tokens, self.max_fraction)
         work_log = self.work_log
         if work_log.id is None:
             raise UserError(
@@ -304,24 +283,49 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
                 f'{work_log.id!r}. Pass the `WorkLog` registered on the agent, so the notice names the log it writes.'
             )
 
-    async def compact(self, messages: list[ModelMessage], ctx: RunContext[AgentDepsT]) -> list[ModelMessage]:
-        """Clear all but the first request, the notice, pins, loaded state, the user's later turns and the tail.
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        """Clear all but the first request, the notice, pins, the user's later turns and the tail. A `focus` is ignored.
 
-        The notice is built here, not enqueued, so a use as a strategy gets it too. It checks the cleared tool calls
-        against the work log, so it doesn't promise the model results the log lacks.
+        Unless asked for by hand (`'manual'`), returns `None` when the model hasn't responded since the last reset,
+        which would only clear what it kept: a `'model_requested'` compaction declines then too.
         """
+        new_responses = responses_past_kept(request.messages)
+        if request.reason != 'manual' and new_responses is not None and new_responses <= 0:
+            return None
+        return await traced_compaction(
+            ctx,
+            strategy=self.strategy_id,
+            request=request,
+            compact=lambda: self._compact(ctx, request),
+            tokenizer=self.tokenizer,
+        )
+
+    async def _compact(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        """The notice is built here, not enqueued, so a use as a tier gets it too.
+
+        It checks the cleared tool calls against the work log, so it doesn't promise the model results the log lacks.
+        Every model is sent the history from the compaction's part on, so the part and the notice open the history,
+        after the standing system prompt, and the first request's user content follows them.
+        """
+        messages = request.messages
         cutoff = find_safe_cutoff(messages, self.keep_messages)
         if cutoff <= 0:
-            return messages
+            return None
+        if (latest := latest_compaction(messages)) is not None and latest[0] >= cutoff:
+            # Every model is sent the history from the latest compaction on, so the notice can't go ahead of one in
+            # the tail, such as a provider's: that one is cleared with the rest.
+            cutoff = safe_cutoff_from(messages, latest[0] + 1)
+            if cutoff >= len(messages) or leaves_out_workspace(messages, cutoff):
+                # The next run finds its workspace in the latest response, which can't be cleared.
+                return None
+        standing, _ = split_standing_prompt(messages)
         first = find_first_user_message(messages)
+        if first is not None and not any(first is message for message in messages[:cutoff]):
+            first = None
         # Core can merge an earlier notice into the first request; a reset replaces the notice rather than adding one.
-        head = without_reset_parts(prepend_first_user_message(messages, cutoff, []))
-        kept_turns = [
-            message
-            for index in (user_turn_starts(messages) if self.keep_user_prompts else [])
-            if index < cutoff and (message := messages[index]) is not first and isinstance(message, ModelRequest)
-        ]
-        # One request for every kept turn, so a message-count trigger can't be crossed by the turns alone. The
+        head = [] if first is None else _first_user_content(first, standing)
+        kept_turns = self._kept_turns(messages, cutoff, first)
+        # One request for every kept turn, so the kept history doesn't grow by a message per turn. The
         # user's parts only: tool results merged into a turn's request would have lost their calls.
         kept_prompts = [part for turn in kept_turns for part in turn.parts if is_user_part(part)]
         turns: list[ModelMessage] = [replace(kept_turns[-1], parts=kept_prompts)] if kept_turns else []
@@ -329,13 +333,14 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         log_id = ctx.conversation_id or next(
             (message.conversation_id for message in reversed(messages) if message.conversation_id), None
         )
+        cleared = cutoff - (first is not None) - len(kept_turns)
         facts = ResetNotice(
             number=reset_count(messages) + 1,
             work_log=None if log_id is None else self.work_log.store.locate(log_id),
             search_tool=ctx.tool_name_for_kind(WORK_LOG_SEARCH_KIND) or 'search_work_log',
             read_tool=ctx.tool_name_for_kind(WORK_LOG_READ_KIND) or 'read_work_log',
             replies_logged=self.work_log.record_text,
-            cleared_messages=cutoff - len(head) - len(kept_turns),
+            cleared_messages=cleared,
             kept_first_request=first is not None,
             kept_user_prompts=len(kept_prompts),
             kept_messages=len(tail),
@@ -343,7 +348,28 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             work_log_incomplete=await self._work_log_incomplete(ctx, messages, cutoff, log_id),
         )
         record_span_attributes({'compaction.reset.number': facts.number})
-        kept_responses = sum(isinstance(message, ModelResponse) for message in tail)
+        cleared_text = '1 earlier message was' if cleared == 1 else f'{cleared} earlier messages were'
+        part = CompactionPart(content=f'{cleared_text} cleared.')
+        notice = await self._notice_parts(ctx, facts, kept_responses=sum(isinstance(m, ModelResponse) for m in tail))
+        kept = [*head, *turns, *tail]
+        parts: list[ModelRequestPart] = [*current_standing(standing, messages, kept), part, *notice]
+        compacted = reinject_pinned(messages, [ModelRequest(parts=parts), *head, *turns, *tail], insert_at=1)
+        return handler_result(self.strategy_id, request, compacted, part)
+
+    def _kept_turns(self, messages: list[ModelMessage], cutoff: int, first: ModelRequest | None) -> list[ModelRequest]:
+        """The requests before *cutoff* that start a user turn after the first, with `keep_user_prompts`."""
+        if not self.keep_user_prompts:
+            return []
+        return [
+            message
+            for index in user_turn_starts(messages)
+            if index < cutoff and (message := messages[index]) is not first and isinstance(message, ModelRequest)
+        ]
+
+    async def _notice_parts(
+        self, ctx: RunContext[AgentDepsT], facts: ResetNotice, *, kept_responses: int
+    ) -> list[ModelRequestPart]:
+        """The notice, and the current state `restate` returns, if any."""
         parts: list[ModelRequestPart] = [
             ResetNoticePart(
                 # The capability's own wording, or the operator's `notice`, with only facts filled in.
@@ -364,17 +390,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
                 source = ToolResultSource(tool_name=name if isinstance(name, str) else 'restate')
                 state = CurrentStatePart(content=state, source=source)
             parts.append(state)
-        compacted = reinject_pinned(
-            messages, [*head, ModelRequest(parts=parts), *turns, *tail], insert_at=len(head) + 1
-        )
-        compacted = keep_standing_system_prompt(messages, tail, compacted)
-        return keep_loaded_state(
-            messages,
-            compacted,
-            kept_from=len(compacted) - len(tail) - len(turns),
-            deferred_ids=deferred_capability_ids(ctx),
-            preserve=self.preserve_loaded_capabilities,
-        )
+        return parts
 
     async def _work_log_incomplete(
         self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage], cutoff: int, log_id: str | None
@@ -417,43 +433,20 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         assert self.restate is not None
         return await self.restate(ctx)
 
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        """Reset when the history passes the trigger and the model has responded since the last reset."""
-        messages: list[ModelMessage] = list(ctx.messages)
-        request_ctx = context_for_request(ctx, request_context)
-        token_trigger = resolve_token_trigger(
-            self.max_tokens, self.max_fraction, request_ctx.model, self.fallback_context_window, self.context_window
-        )
-        if not exceeds(
-            messages,
-            self.max_messages,
-            token_trigger,
-            self.tokenizer,
-            model_request_parameters=request_context.model_request_parameters,
-        ):
-            return request_context
-        # Nothing new since the last reset: resetting again would clear only what that reset kept.
-        new_responses = responses_past_kept(messages)
-        if new_responses is not None and new_responses <= 0:
-            return request_context
-        compacted = await compact_with_span(
-            request_ctx,
-            strategy=self.strategy_id,
-            messages=messages,
-            compact=lambda: self.compact(messages, request_ctx),
-            tokenizer=self.tokenizer,
-        )
-        ctx.messages[:] = compacted
-        record_compaction_reclaim(
-            ctx,
-            estimate_token_count(messages, self.tokenizer),
-            estimate_token_count(compacted, self.tokenizer),
-        )
-        return replace(request_context, messages=compacted)
+
+def _first_user_content(first: ModelRequest, standing: list[SystemPromptPart]) -> list[ModelMessage]:
+    """The first user request as a reset keeps it: without the standing prompt, an earlier reset's parts, harness data."""
+    parts = [
+        part
+        for part in first.parts
+        if not any(part is prompt for prompt in standing)
+        and not isinstance(part, CompactionPart)
+        and not is_reset_part(part)
+        and not is_harness_data(part)
+    ]
+    if len(parts) == len(first.parts):
+        return [first]
+    return [replace(first, parts=parts)] if parts else []
 
 
 def is_reset_part(part: ModelRequestPart) -> bool:
