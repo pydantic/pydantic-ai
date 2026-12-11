@@ -7481,8 +7481,10 @@ def sanitize_messages(
       `reasoning_content` for thinking sent back in tags or in a Chat Completions field.
     - Every key of those parts' `provider_details` except `phase`, `tool_plan`, `type`, `format`, `index` and
       `thought_signature`: the keys models send back that hold a label or the provider's own signature rather
-      than a reference to its state. Keys such as `citations`, which can name provider files, and
-      `extra_content`, which is sent to the provider as it is, are dropped.
+      than a reference to its state, and `extra_content` when it holds nothing but Gemini's thought signature
+      (`{'google': {'thought_signature': '...'}}`), which Gemini's OpenAI-compatible API returns on a tool call.
+      Other keys are dropped, such as `citations`, which can name provider files, and any other `extra_content`,
+      which is sent to the provider as it is.
 
     A [`ThinkingPart.signature`][pydantic_ai.messages.ThinkingPart.signature] and
     [`CompactionPart`][pydantic_ai.messages.CompactionPart]s are kept. Every round trip of a conversation that
@@ -8270,7 +8272,7 @@ def _without_provider_part_state(parts: Sequence[ModelResponsePart]) -> list[Mod
     thinking_kind_ids = {'redacted_thinking', 'redacted_content', 'content', 'reasoning', 'reasoning_content'}
     # Keys models send back that hold a label or the provider's own signature, not a reference to its state:
     # OpenAI Responses' `phase`, Cohere's `tool_plan`, `reasoning_details`' `type`, `format` and `index`, and
-    # Gemini's `thought_signature`.
+    # Gemini's `thought_signature`. Gemini's signature in a Chat Completions `extra_content` is kept below.
     kept_details_keys = {'phase', 'tool_plan', 'type', 'format', 'index', 'thought_signature'}
     kept: list[ModelResponsePart] = []
     for part in parts:
@@ -8279,12 +8281,29 @@ def _without_provider_part_state(parts: Sequence[ModelResponsePart]) -> list[Mod
             continue
         if isinstance(part, TextPart | ThinkingPart | FilePart | SpeechPart | ToolCallPart):
             keeps_id = isinstance(part, ThinkingPart) and part.id in thinking_kind_ids
-            provider_details = {
-                key: value for key, value in (part.provider_details or {}).items() if key in kept_details_keys
-            }
+            details = part.provider_details or {}
+            provider_details = {key: value for key, value in details.items() if key in kept_details_keys}
+            if _is_thought_signature_extra_content(details.get('extra_content')):
+                provider_details['extra_content'] = details['extra_content']
             part = replace(part, id=part.id if keeps_id else None, provider_details=provider_details or None)
         kept.append(part)
     return kept
+
+
+def _is_thought_signature_extra_content(value: object) -> bool:
+    """Whether `value` is a Chat Completions `extra_content` holding only Gemini's thought signature.
+
+    That's `{'google': {'thought_signature': '...'}}`, which Gemini's OpenAI-compatible API returns on a tool call and
+    rejects the next request without. Any other `extra_content` is sent to the provider as it is.
+    """
+    if not _utils.is_str_dict(value) or value.keys() != {'google'}:
+        return False
+    google = value['google']
+    return (
+        _utils.is_str_dict(google)
+        and google.keys() == {'thought_signature'}
+        and isinstance(google['thought_signature'], str)
+    )
 
 
 @dataclass(repr=False)

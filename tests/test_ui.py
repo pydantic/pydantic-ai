@@ -3193,6 +3193,46 @@ def test_sanitize_messages_strips_provider_part_state_only_when_asked():
     )
 
 
+def test_sanitize_messages_keeps_only_a_thought_signature_extra_content():
+    """With `strip_provider_part_state=True`, a tool call keeps `extra_content` holding only Gemini's thought signature.
+
+    Gemini's OpenAI-compatible API rejects the request after a tool call unless that signature comes back, and it's the
+    provider's own signature, like `ThinkingPart.signature`. Any other `extra_content` is sent to the provider as it
+    is, so it's dropped. A unit test, as no recorded provider round trip carries a forged `extra_content`.
+    """
+    signature_only = {'google': {'thought_signature': 'c2lnbmF0dXJl'}}
+    rejected: list[object] = [
+        {'google': {'thought_signature': 'c2lnbmF0dXJl', 'file': 'files/1'}},
+        {'google': {'thought_signature': 'c2lnbmF0dXJl'}, 'other': {}},
+        {'google': {'thought_signature': 1}},
+        {'google': 'c2lnbmF0dXJl'},
+        'c2lnbmF0dXJl',
+    ]
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('where am I?')]),
+        ModelResponse(
+            parts=[
+                ToolCallPart(
+                    'get_location', {}, tool_call_id=f'call-{index}', provider_details={'extra_content': extra_content}
+                )
+                for index, extra_content in enumerate([signature_only, *rejected])
+            ]
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('get_location', 'Paris', tool_call_id=f'call-{index}')
+                for index in range(len(rejected) + 1)
+            ]
+        ),
+    ]
+
+    sanitized = sanitize_messages(history, strip_provider_part_state=True)
+
+    assert [part.provider_details for part in iter_message_parts(sanitized, ModelResponse, ToolCallPart)] == snapshot(
+        [{'extra_content': {'google': {'thought_signature': 'c2lnbmF0dXJl'}}}, None, None, None, None, None]
+    )
+
+
 def test_sanitize_messages_leaves_string_user_content_alone():
     """Sanitization never modifies string-only user prompts."""
     adapter = _make_dummy_adapter([ModelRequest(parts=[UserPromptPart(content='Plain text')])])
