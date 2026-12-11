@@ -5249,7 +5249,7 @@ class TestReceiptSpanEvent:
         ctx.trace_include_content = True
         ctx.capabilities = {'sp': _FakeTranscriptStore('run-77')}
         await _handle(sw, ctx, _make_request_context(messages))
-        assert _receipt_event_attributes(capfire)['compaction.receipt.handle'] == 'run-77'
+        assert _receipt_event_attributes(capfire)['pydantic_ai.compaction.receipt.handle'] == 'run-77'
 
     async def test_receipt_event_leaves_out_the_handle_without_content_capture(self, capfire: CaptureLogfire) -> None:
         """Without content capture the span event leaves the handle out.
