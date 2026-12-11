@@ -113,6 +113,8 @@ class ProcessedHistory:
         self._base: _Processed = self._initial
         """What the latest run started from, which it runs from again when a message it rebuilt is swapped."""
         self._rerun_latest = False
+        self._rerun_all = False
+        """Whether the next run goes over the whole session again, as one taken out still has an earlier run's copy."""
         self._run_swaps: list[tuple[ModelMessage, ModelMessage | None]] | None = None
         """The swaps made while a run is under way, which its output gets too; `None` while none is."""
 
@@ -151,9 +153,9 @@ class ProcessedHistory:
     def start_run(self, raw: list[ModelMessage]) -> ProcessingRun | None:
         """Start a run over the core's history `raw`, or return `None` if there's nothing new to process."""
         start = self._base if self._rerun_latest else self._latest
-        if start.interleaved(raw):
-            # A message went in ahead of what the processors saw, which only they can put in their output: they run
-            # over the whole session again, from the processed seed.
+        if self._rerun_all or start.interleaved(raw):
+            # A message went in ahead of what the processors saw, which only they can put in their output, or one went
+            # out that an earlier run rebuilt: they run over the whole session again, from the processed seed.
             start = self._initial
         unseen = start.unseen(raw)
         if not unseen and start is self._latest:
@@ -166,7 +168,7 @@ class ProcessedHistory:
         swaps, self._run_swaps = self._run_swaps or [], None
         self._base = run.start
         self._latest = _Processed(list(messages), run.raw)
-        self._rerun_latest = False
+        self._rerun_latest = self._rerun_all = False
         rerun = False
         for old, new in swaps:
             rerun = self._swap(old, new) or rerun
@@ -194,10 +196,18 @@ class ProcessedHistory:
             return False
         passed_through = any(message is old for message in latest.messages)
         self._latest = latest.swapped(old, new)
-        if passed_through or not latest_run_had_it:
-            # Swapped in the output too; or, for a message an earlier run rebuilt, its version stands, as running every
-            # run since again isn't worth a late change to one message (a cut, or retained audio evicted).
+        if passed_through:
+            # Swapped in the output too.
             return False
+        if not latest_run_had_it:
+            if new is not None:
+                # An earlier run rebuilt it, so its version stands, as running every run since again isn't worth a late
+                # change to one message (a cut, or retained audio evicted, which `_Processed.swapped` drops from it).
+                return False
+            # An earlier run rebuilt one that's gone (an evicted image, a refused input), and only running over the
+            # whole session again takes its copy out, along with what it holds.
+            self._rerun_all = True
+            return True
         # The latest run rebuilt (or dropped) it, so only the processors can say what to make of the updated copy.
         self._rerun_latest = True
         return True

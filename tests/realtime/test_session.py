@@ -13660,6 +13660,32 @@ def test_processed_history_reruns_when_the_latest_run_rebuilt_what_the_run_befor
     assert run.messages == [seed, cut, second]
 
 
+def test_processed_history_reruns_the_session_when_a_message_an_earlier_run_rebuilt_goes() -> None:
+    """A message taken out (an evicted image, a refused input) that an earlier run rebuilt doesn't live on as its copy.
+
+    The processors run over the whole session again, from the processed seed, so the copy and what it holds go.
+    """
+    seed = _request('seed')
+    image = BinaryImage(data=b'image', media_type='image/png')
+    turn = ModelRequest(parts=[UserPromptPart(['look', image])])
+    history = ProcessedHistory([seed])
+    run = history.start_run([seed, turn])
+    assert run is not None
+    history.finish_run(run, [seed, ModelRequest(parts=[UserPromptPart(['LOOK', image])])])
+    reply = _response('reply')
+    run = history.start_run([seed, turn, reply])
+    assert run is not None
+    history.finish_run(run, run.messages)
+
+    assert history.swapped(turn, None) is True
+    run = history.start_run([seed, reply])
+    assert run is not None
+    assert run.messages == [seed, reply]
+    assert history.finish_run(run, run.messages) is False
+    assert history.view([seed, reply]) == [seed, reply]
+    assert history.start_run([seed, reply]) is None
+
+
 def test_processed_history_drops_evicted_audio_from_a_rebuilt_copy() -> None:
     """Audio the retained-audio budget evicts goes from the processors' copy too, even one an earlier run rebuilt.
 

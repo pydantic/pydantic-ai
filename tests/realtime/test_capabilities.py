@@ -1042,6 +1042,8 @@ async def test_process_history_runs_over_what_the_session_records() -> None:
     assert session.result is not None
     assert 'secret' not in str(session.result.all_messages())
     assert session.result.new_messages() == session.new_messages() == session.all_messages()
+    # The output is what the model said, as a standard run's is: the processors only change the history.
+    assert session.result.output == 'Your code is secret-7.'
 
 
 async def test_process_history_gets_its_previous_output() -> None:
