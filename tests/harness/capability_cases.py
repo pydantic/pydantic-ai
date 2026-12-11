@@ -702,18 +702,28 @@ _EXA_KEY = {'EXA_API_KEY': 'test-key'}
 _YOU_KEY = {'YDC_API_KEY': 'test-key'}
 
 
-_SHELL_JOB_WATCHER_FIRST = ShellJobWatcher(conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: None)
-_SHELL_JOB_WATCHER_SECOND = ShellJobWatcher(conversation_id=lambda: 'c2', can_wake=lambda: True, wake=lambda: None)
+_SHELL_JOB_WATCHER_FIRST = ShellJobWatcher(
+    conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: _SHELL_JOB_WATCHER_WAKES.append('first')
+)
+_SHELL_JOB_WATCHER_SECOND = ShellJobWatcher(
+    conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: _SHELL_JOB_WATCHER_WAKES.append('second')
+)
+_SHELL_JOB_WATCHER_WAKES: list[str] = []
 
 
 def _check_shell_job_reports(merged: ShellJobReports) -> None:
-    # The last watcher wins. `ShellJobReports` is a plain capability whose every delivery call goes
-    # through `merged.watcher` (`_receiving`/`_drain_when_idle`/`_acknowledge`/`on_job_collected`/
-    # `on_job_started` in `wrap_run`/`after_node_run`/`delivered`/`job_collected`/`job_backgrounded`),
-    # so the watcher identity IS the delivery surface: a merge keeping the first watcher fails here.
-    # `merged.watcher` is the capability's own public owner attribute (the `DelegationReports.owner`
-    # pattern), not watcher internals.
+    # Two reports for one conversation are one delivery surface stated twice; the last watcher wins.
+    # Both fixtures share conversation 'c1', so the merge is the same-configuration case the reason
+    # states. Observable effect: a completion recorded on the first watcher does not wake through the
+    # merged surface, while one on the second does. (Two watchers for DIFFERENT conversations merging
+    # to one surface is a host misconfiguration the capability contract does not bless: each host
+    # attaches one watcher per conversation; cross-conversation pairing is not a supported shape.)
     assert merged.watcher is _SHELL_JOB_WATCHER_SECOND
+    _SHELL_JOB_WATCHER_WAKES.clear()
+    _SHELL_JOB_WATCHER_FIRST._record_completion_for_test('c1', 'job-first')
+    assert _SHELL_JOB_WATCHER_WAKES == []
+    _SHELL_JOB_WATCHER_SECOND._record_completion_for_test('c1', 'job-second')
+    assert _SHELL_JOB_WATCHER_WAKES == ['second']
 
 
 CASES: dict[str, CapabilityCase] = {

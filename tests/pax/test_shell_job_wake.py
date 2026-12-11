@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import shlex
 import sys
-from contextlib import suppress
 from io import StringIO
 from pathlib import Path
 
@@ -35,7 +34,12 @@ from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
-from tests.harness.shell._context import fake_job as _fake_job, job_notices as _job_notices
+from tests.harness.shell._context import (
+    fake_job as _fake_job,
+    job_notices as _job_notices,
+    open_gate as _open_gate,
+    release_fifo as _release_fifo,
+)
 from tests.pax.function_models import streamed
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
@@ -98,19 +102,6 @@ async def _wait_until_conversation_changes(shell: SessionRuntime[None, str], old
         await changed.wait()
     finally:
         unsubscribe()
-
-
-def _release_fifo(path: Path) -> None:
-    with suppress(OSError):
-        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
-
-
-async def _open_gate(path: Path) -> None:
-    def _write() -> None:
-        with path.open('wb'):
-            pass
-
-    await anyio.to_thread.run_sync(_write)
 
 
 def _make_shell(

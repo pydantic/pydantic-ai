@@ -255,6 +255,13 @@ class ShellJobWatcher:
             self._observed.pop(conversation_id, None)
         self._drop_in_flight(job_id=None, conversation_id=conversation_id)
 
+    def _record_completion_for_test(self, conversation_id: str, job_id: str) -> None:
+        """Record a finished job under `conversation_id` (test seam: delivery without a live watch)."""
+        self._record_completion(
+            conversation_id,
+            _CompletedJob(job_id=job_id, pid=0, launch_tool='shell', tool_call_id=None, output_path='', exit_code=0),
+        )
+
     def waiting(self, conversation_id: str) -> bool:
         """Whether at least one finished shell job notice awaits delivery for `conversation_id`."""
         return bool(self._pending.get(conversation_id))

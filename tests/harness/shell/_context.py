@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from inspect import isawaitable
 from pathlib import Path
+
+import anyio
 
 from pydantic_ai import ModelMessage, ModelRequest, RunContext, TextPart, ToolCallPart
 from pydantic_ai.messages import ToolReturnPart
@@ -93,6 +97,22 @@ def fake_job(
         status_fn=status,
         alive_fn=is_alive,
     )
+
+
+def release_fifo(path: Path) -> None:
+    """Release a FIFO reader parked in `cat` by opening the write end (non-blocking)."""
+    with suppress(OSError):
+        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+
+
+async def open_gate(path: Path) -> None:
+    """Open the FIFO write end in a thread so a parked `cat` reader sees EOF."""
+
+    def _write() -> None:
+        with path.open('wb'):
+            pass
+
+    await anyio.to_thread.run_sync(_write)
 
 
 def job_notices(messages: Sequence[ModelMessage]) -> list[ShellJobFinishedPart]:

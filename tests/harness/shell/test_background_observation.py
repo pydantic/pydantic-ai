@@ -7,7 +7,7 @@ import shlex
 import signal
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal, NoReturn
 
@@ -46,6 +46,8 @@ from ..._timeouts import READINESS_WAIT_TIMEOUT
 from ._context import (
     fake_job as _fake_job,
     job_notices as _job_notices,
+    open_gate as _open_gate,
+    release_fifo as _release_fifo,
     streamed,
     tool_return_text as _tool_return_text,
 )
@@ -126,19 +128,6 @@ class _WindowsWorkspaceBackend:
         if isinstance(command, str) and command.startswith('$started = 134000000000000000'):
             return CommandResult(stdout='', stderr='', exit_code=0 if self.alive else 1)
         return CommandResult(stdout='42 -\n', stderr='', exit_code=0)
-
-
-def _release_fifo(path: Path) -> None:
-    with suppress(OSError):
-        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
-
-
-async def _open_gate(path: Path) -> None:
-    def _write() -> None:
-        with path.open('wb'):
-            pass
-
-    await anyio.to_thread.run_sync(_write)
 
 
 async def _wait_finished(job: BackgroundShellJob) -> int | None:
