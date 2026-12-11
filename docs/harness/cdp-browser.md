@@ -270,7 +270,7 @@ browser = CDPBrowser(policy=EgressPolicy(allowed_domains=['example.com'], blocke
 The guard sits in Chrome itself. Every target Chrome opens, the tab and its out-of-process frames, popups and
 workers, is held until CDP's `Fetch` interception is on for it, and each request it makes is paused until the
 policy allows or refuses it. That covers navigations a page script starts and requests the page makes on its own,
-not only `Page.navigate`. Opening a URL the policy refuses returns the policy's refusal; other requests it
+not only `Page.navigate`. Opening a URL the egress policy refuses returns the policy's refusal; other requests it
 refuses, such as a redirect or a page script's navigation, fail with `net::ERR_BLOCKED_BY_CLIENT`. Pages cannot register
 service workers. A target whose requests cannot be intercepted is never resumed, so it makes none.
 

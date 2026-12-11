@@ -293,7 +293,7 @@ class TestCDPBrowser:
         assert seen[0].splitlines()[-1] == snapshot(
             "Hosts that top-level navigation and page scripts' data requests (`fetch`, XHR, EventSource, `sendBeacon`, "
             'WebSocket) may reach: example.com (and their subdomains) (private/internal addresses blocked). '
-            "Opening a URL the policy refuses returns the policy's refusal; "
+            "Opening a URL the egress policy refuses returns the policy's refusal; "
             "other requests it refuses, such as a redirect or a page script's navigation, "
             'fail with `net::ERR_BLOCKED_BY_CLIENT`.'
         )
@@ -312,7 +312,7 @@ class TestCDPBrowser:
         assert seen[0].splitlines()[-1] == snapshot(
             'Hosts the browser may reach: example.com (and their subdomains) (allowlist bounds subresource) '
             '(private/internal addresses blocked). '
-            "Opening a URL the policy refuses returns the policy's refusal; "
+            "Opening a URL the egress policy refuses returns the policy's refusal; "
             "other requests it refuses, such as a redirect or a page script's navigation, "
             'fail with `net::ERR_BLOCKED_BY_CLIENT`.'
         )
@@ -440,7 +440,7 @@ class TestCDPBrowser:
         assert seen[0].splitlines()[-1] == snapshot(
             "Hosts that top-level navigation and page scripts' data requests (`fetch`, XHR, EventSource, `sendBeacon`, "
             'WebSocket) may reach: example.com, other.org (and their subdomains) (private/internal addresses blocked). '
-            "Opening a URL the policy refuses returns the policy's refusal; "
+            "Opening a URL the egress policy refuses returns the policy's refusal; "
             "other requests it refuses, such as a redirect or a page script's navigation, "
             'fail with `net::ERR_BLOCKED_BY_CLIENT`.'
         )
