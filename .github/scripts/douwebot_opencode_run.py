@@ -441,8 +441,8 @@ TOOLS = {
     'opencode': 'You have read, grep and glob tools only.',
     'vibe': 'You have `read_file` only, which reads a file, or lists a directory when given one. You have no search tool.',
 }
-# Errors that hand a run on from an OpenCode Go, Mistral or Refuseless link of a configured chain, before or after steps.
-# OpenCode 2.2.5 retries retryable errors up to 10 times and Vibe retries for up to 5 minutes, so an error here
+# Errors that hand a run on from an OpenCode Go, Mistral or Refuseless link of a configured chain, before or after
+# steps. OpenCode 2.2.5 retries retryable errors up to 10 times and Vibe retries for up to 5 minutes, so an error here
 # either outlasted those retries or is not retryable on that provider, and the next link can still serve.
 RESTART_ERRORS = frozenset({'provider.transport', 'provider.internal', 'provider.invalid-output', 'provider.quota'})
 
@@ -825,9 +825,9 @@ def run_with_fallback(
     leaves no link, warns and leaves the chain as it is. A provider hands the run to the next link only when it refused
     the run with one of its `handover_errors`, or answered 410 Gone, before the run finished a step, or, with
     `restart_on_rate_limit`, rate-limited it after. A link with `restart_on_failure`, OpenCode Go's, Mistral's or
-    Refuseless's, also hands it on after an error in `restart_errors`, whether or not the run finished a step. Every link but the last
-    passes the result it served to `validate`, which raises `AnswerRejected` to hand the run on too; the caller checks
-    the last link's result itself. When `validate` raises `AnswerInvalid` and `correct` is set, the link first continues
+    Refuseless's, also hands it on after an error in `restart_errors`, whether or not the run finished a step. Every
+    link but the last passes the result it served to `validate`, which raises `AnswerRejected` to hand the run on too;
+    the caller checks the last link's result itself. When `validate` raises `AnswerInvalid` and `correct` is set, the link first continues
     the run's session once: `correct` runs the command it is given, which continues the session, in the same environment
     and stream, sends its own message, and returns the served result with its own added. That turn runs with what is
     left of `steps`, and `validate` checks its result. The next link runs the run from scratch, and each link runs it at

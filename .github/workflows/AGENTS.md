@@ -694,8 +694,10 @@ the `PR Review Checks` cases included:
   (`PROVIDER_DECLARATIONS`), so the run does not depend on the catalog OpenCode 2.2.5 fetches while it runs. It hands a
   run on after `provider.quota`, its [402 codes](https://docs.refuseless.com/guides/errors.md), or
   `provider.rate-limit`, its 429 codes, before the run's first step, and restarts it after a `provider.rate-limit` once
-  it took steps. Its string error codes do not print in the job log. Threat detection does not pass
-  `REFUSELESS_API_KEY`, so it leaves a Refuseless link out.
+  it took steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
+  mid-run included. Its string error codes do not print in the job log. Threat detection does not pass
+  `REFUSELESS_API_KEY`, so it leaves a Refuseless link out. A Refuseless run sends Refuseless the same content a Go run
+  sends Go, and Refuseless's [docs](https://docs.refuseless.com) state no data retention or training terms.
 - A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key of the Mistral Pro subscription its
   entry's `secret` names. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
   declares. Mistral bills usage through Vibe to the subscription's Vibe allowance, and the same key's usage through any
