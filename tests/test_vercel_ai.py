@@ -13489,13 +13489,14 @@ def test_tool_availability_delta_ui_round_trip():
 
 
 def test_capability_load_record_ui_round_trip():
-    """A capability loaded from code keeps its record through the UI, with or without tools."""
+    """A capability loaded from code keeps its record through the UI, with or without tools, and so does an unload."""
     messages = [
         ModelRequest(
             parts=[
                 CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='open'),
                 ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='open'),
                 CapabilityLoadDeltaPart(loaded=['policy'], tool_call_id='open'),
+                CapabilityLoadDeltaPart(unloaded=['refunds']),
             ]
         )
     ]
@@ -13931,6 +13932,109 @@ async def test_mixed_custody_drops_client_compaction() -> None:
     async for _ in adapter.run_stream_native():
         pass
     assert any(isinstance(part, CompactionPart) for message in received[0] for part in message.parts)
+
+
+async def test_mixed_custody_drops_client_supplied_capability_unloads() -> None:
+    """An unload in client-supplied history can't deactivate a capability the server's history loaded.
+
+    Loads in the client's messages stay, but an `unloaded` entry is stripped when trusted server-side
+    history precedes it, as compaction boundaries are.
+    """
+    tools_seen: list[list[str]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        tools_seen.append([tool.name for tool in info.function_tools])
+        yield 'ok'
+
+    def guarded() -> str:
+        return 'guarded'  # pragma: no cover
+
+    guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[guarded], defer_loading=True)
+    agent = Agent(FunctionModel(stream_function=stream_function), deps_type=type(None), capabilities=[guardrail])
+    request = SubmitMessage(
+        id='chat-1',
+        messages=[
+            UIMessage(
+                id='u1',
+                role='user',
+                parts=[
+                    DataUIPart(type='data-capability-load-delta', data={'loaded': [], 'unloaded': ['guardrail']}),
+                    TextUIPart(text='hi'),
+                ],
+            ),
+        ],
+    )
+    server_history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(loaded=['guardrail']),
+                ToolAvailabilityDeltaPart(tools_added=['guarded']),
+                UserPromptPart('server context'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('server reply')]),
+    ]
+
+    adapter = VercelAIAdapter(agent, request)
+    async for _ in adapter.run_stream_native(message_history=server_history):
+        pass
+    assert 'guarded' in tools_seen[0]
+
+
+@pytest.mark.parametrize('with_history', [True, False])
+async def test_a_client_supplied_unload_has_no_effect(with_history: bool) -> None:
+    """An unload is never taken from a client's messages, with or without trusted history before them.
+
+    The server enforces an unload from the history it holds, so a client's record of one leaves the capability loaded,
+    whether the server's history or the client's own messages loaded it, and a part left with no loads is dropped.
+    """
+    tools_seen: list[list[str]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        tools_seen.append([tool.name for tool in info.function_tools])
+        yield 'ok'
+
+    def guarded() -> str:
+        return 'guarded'  # pragma: no cover
+
+    guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[guarded], defer_loading=True)
+    agent = Agent(FunctionModel(stream_function=stream_function), deps_type=type(None), capabilities=[guardrail])
+    load = DataUIPart(type='data-capability-load-delta', data={'loaded': ['guardrail']})
+    unload = DataUIPart(type='data-capability-load-delta', data={'loaded': [], 'unloaded': ['guardrail']})
+    request = SubmitMessage(
+        id='chat-1',
+        messages=[
+            UIMessage(id='u1', role='user', parts=[*([] if with_history else [load]), TextUIPart(text='hi')]),
+            UIMessage(id='a1', role='assistant', parts=[TextUIPart(text='hello')]),
+            UIMessage(id='u2', role='user', parts=[unload, TextUIPart(text='more')]),
+        ],
+    )
+    server_history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(loaded=['guardrail']),
+                ToolAvailabilityDeltaPart(tools_added=['guarded']),
+                UserPromptPart('server context'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('server reply')]),
+    ]
+
+    results: list[AgentRunResult[Any]] = []
+    adapter = VercelAIAdapter(agent, request)
+    async for _ in adapter.run_stream(
+        message_history=server_history if with_history else None, on_complete=results.append
+    ):
+        pass
+
+    [result] = results
+    assert 'guarded' in tools_seen[0]
+    assert parse_loaded_capabilities(result.all_messages()) == {'guardrail'}
+    assert not any(
+        isinstance(part, CapabilityLoadDeltaPart) and part.unloaded
+        for message in result.all_messages()
+        for part in message.parts
+    )
 
 
 async def test_compaction_stream_matches_dumped_data_part() -> None:

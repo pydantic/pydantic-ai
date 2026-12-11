@@ -18,6 +18,7 @@ from pydantic_ai.messages import (
     BaseToolCallPart,
     BaseToolReturnPart,
     CapabilityInstructionSource,
+    CapabilityLoadDeltaPart,
     CapabilityPart,
     CapabilitySource,
     InstructionDeltaPart,
@@ -303,6 +304,8 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
     if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
         # A set stamp stays in the key, since the model task's cached response carries it.
         unset.add('ui_visibility')
+    if isinstance(obj, CapabilityLoadDeltaPart) and not obj.unloaded:
+        unset.add('unloaded')
     if isinstance(obj, WorkspaceCall) and not obj.destination:
         # Only `move` and `copy` set it.
         unset.add('destination')
