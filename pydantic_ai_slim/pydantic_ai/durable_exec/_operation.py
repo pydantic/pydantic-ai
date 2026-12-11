@@ -260,6 +260,13 @@ class DynamicToolsetCallToolParams:
     tool_args: dict[str, Any]
     ctx: RunContext[Any]
     tool_def: ToolDefinition | None = None
+    discovered_fingerprint: str | None = None
+    """An opaque fingerprint of the definition the dynamic toolset itself returned when the run discovered the tool.
+
+    The unit refuses the call when the tool it rebuilds doesn't match it. A custom transport passes it through to the
+    unit unchanged and never builds one itself. A transport that doesn't carry it leaves the check out, as for
+    payloads recorded before it existed.
+    """
 
 
 DurableOperationId: TypeAlias = (

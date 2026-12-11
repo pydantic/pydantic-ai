@@ -118,6 +118,8 @@ Without one, or once the policy's reconnects are used up, the session raises a
 
 ## Provider-specific quirks
 
+- Grok Voice doesn't follow the instruction line for [long-running tools](tools.md#long-running-tools): in our
+  testing it announced every tool call either way.
 - Grok Voice always speaks: its profile reports `supports_text_output=False`, so `output_modality='text'`
   raises a `UserError` before connecting. Read the answer from the transcript on the `SpeechPart`.
 - xAI documents `conversation.item.truncate` and confirms it with `conversation.item.truncated`,

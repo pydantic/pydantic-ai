@@ -240,6 +240,7 @@ def test_instrumentation_spec_covers_every_serializable_setting() -> None:
         Instrumentation.from_spec(include_model_request_parameters=False).settings.include_model_request_parameters
         is False
     )
+    assert Instrumentation.from_spec(span_metadata_keys=['tenant']).settings.span_metadata_keys == ('tenant',)
 
 
 def test_instrumentation_spec_will_not_name_the_capability() -> None:
@@ -268,6 +269,29 @@ def test_agent_from_spec_basic():
         }
     )
     assert agent.model is not None
+
+
+@pytest.mark.parametrize('via', ['from_spec', 'from_file'])
+def test_agent_from_spec_constructs_subclass(tmp_path: Path, via: str) -> None:
+    """A subclass is constructed through its own `__init__`, so the defaults it adds there apply."""
+
+    class DefaultedAgent(Agent):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs['capabilities'] = [*(kwargs.get('capabilities') or ()), TopLevelCapability(instructions='Default.')]
+            super().__init__(*args, **kwargs)
+
+    if via == 'from_file':
+        path = tmp_path / 'agent.json'
+        path.write_text('{"model": "test"}')
+        agent = DefaultedAgent.from_file(path)
+    else:
+        agent = DefaultedAgent.from_spec({'model': 'test'})
+
+    assert type(agent) is DefaultedAgent
+    result = agent.run_sync('Hello')
+    request = result.all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert request.instructions == 'Default.'
 
 
 def test_agent_from_spec_no_capabilities():
@@ -2970,6 +2994,11 @@ def test_model_json_schema_with_capabilities():
                         'use_aggregated_usage_attribute_names': {
                             'title': 'Use Aggregated Usage Attribute Names',
                             'type': 'boolean',
+                        },
+                        'span_metadata_keys': {
+                            'items': {'type': 'string'},
+                            'title': 'Span Metadata Keys',
+                            'type': 'array',
                         },
                     },
                     'title': 'spec_params_Instrumentation',

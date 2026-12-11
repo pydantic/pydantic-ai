@@ -852,6 +852,8 @@ class ForgedInstructionPart(InstructionCapabilityPart, namespace='sanitize_field
 
 _LAST = _request(_prompt('Next.'))
 """A request that ends a history, so no tool call is left dangling at its end."""
+_UNSTATED_LOADS: dict[str, object] = {'__pydantic_ai__': {'unstated_loads': True}}
+"""The mark `sanitize_messages` puts on a request with client-supplied loads, so their instructions are stated again."""
 
 _UI_VISIBILITY = Rewrite(
     'reset',
@@ -863,6 +865,25 @@ _UI_VISIBILITY = Rewrite(
             before=[
                 _response(ToolCallPart('look', tool_call_id='call-1', ui_visibility='public')),
                 _request(ToolReturnPart('look', 'Seen.', tool_call_id='call-1', ui_visibility='public', timestamp=_T)),
+            ],
+            after=[
+                _response(ToolCallPart('look', tool_call_id='call-1')),
+                _request(ToolReturnPart('look', 'Seen.', tool_call_id='call-1', timestamp=_T)),
+            ],
+        ),
+    ),
+)
+
+
+_ANSWERED_BY = Rewrite(
+    'reset',
+    'Says who answered a deferred tool call, which only the server records from the results it was given, so a client '
+    'must not be able to name an approver: it is reset to `None` (docs/deferred-tools.md).',
+    (
+        Sentinel(
+            before=[
+                _response(ToolCallPart('look', tool_call_id='call-1')),
+                _request(ToolReturnPart('look', 'Seen.', tool_call_id='call-1', answered_by='alice', timestamp=_T)),
             ],
             after=[
                 _response(ToolCallPart('look', tool_call_id='call-1')),
@@ -1164,7 +1185,7 @@ POLICY: dict[type, Fields | Dropped] = {
         typed_call: Fields({'tool_name': _KIND, 'args': _CONVERSATION, 'tool_kind': _KIND})
         for typed_call in (ToolSearchCallPart, LoadCapabilityCallPart, NativeToolSearchCallPart)
     },
-    ToolReturnPart: Fields({'retry': _CONVERSATION, 'part_kind': _KIND}),
+    ToolReturnPart: Fields({'retry': _CONVERSATION, 'answered_by': _ANSWERED_BY, 'part_kind': _KIND}),
     NativeToolReturnPart: Fields(
         {'provider_name': _CONVERSATION, 'provider_details': _CONVERSATION, 'part_kind': _KIND}
     ),
@@ -1234,6 +1255,22 @@ POLICY: dict[type, Fields | Dropped] = {
             'loaded': Keep(
                 'Loads on-demand capabilities, which a client could equally do by fabricating the `load_capability` '
                 'exchange. The request holding it is marked so its instructions are stated again (`ModelRequest.metadata`).'
+            ),
+            'unloaded': Rewrite(
+                'reset',
+                "The server enforces an unload from the history it holds, so a client's record of one is never taken, "
+                'whatever the options: it could deactivate a capability the server loaded. A part left with no loads '
+                'is dropped.',
+                (
+                    Sentinel(
+                        before=[_request(CapabilityLoadDeltaPart(loaded=['skills'], unloaded=['styles'])), _LAST],
+                        after=[_request(CapabilityLoadDeltaPart(loaded=['skills']), metadata=_UNSTATED_LOADS), _LAST],
+                    ),
+                    Sentinel(
+                        before=[_request(CapabilityLoadDeltaPart(unloaded=['styles']), _prompt('Hi.')), _LAST],
+                        after=[_request(_prompt('Hi.')), _LAST],
+                    ),
+                ),
             ),
             'tool_call_id': _CONVERSATION,
             'part_kind': _KIND,

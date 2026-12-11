@@ -40,6 +40,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/scripts/publish_pr_review_checks.py
+            .github/scripts/review_areas.py
             .github/scripts/pr_gates.py
             .github/scripts/check_api_compatibility.py
             .github/scripts/requirements.txt
@@ -327,8 +328,8 @@ jobs:
           python3 .github/scripts/category_classify_opencode.py
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          # Serve the classification on the Coding Plan when OpenCode Go refuses it before its first step.
-          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
+          # Serve the classification on Refuseless first, and on OpenCode Go when Refuseless refuses it.
+          REFUSELESS_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
           # A write-only ingest token for OpenCode's own telemetry; OpenCode has no tool that reads its environment.
           LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }}
           LOGFIRE_URL: ${{ vars.LOGFIRE_URL }}
@@ -396,14 +397,15 @@ jobs:
             | [$reviews[0][][]
                 | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and .commit_id == $head)
                 | (.body // "") as $body
-                | select($body | test("\n\n<!-- douwebot:review run=[1-9][0-9]* head=" + $head + "( engine=(claude|opencode|opencode-zai|opencode-deepinfra))? -->\\z"))
-                | (($body | capture(" engine=(?<engine>claude|opencode|opencode-zai|opencode-deepinfra) -->\\z") | .engine) // "") as $engine
-                | ($body | sub("\n\n<!-- douwebot:review run=[0-9]+ head=[a-f0-9]{40}( engine=(claude|opencode|opencode-zai|opencode-deepinfra))? -->\\z"; "")) as $marked
+                | select($body | test("\n\n<!-- douwebot:review run=[1-9][0-9]* head=" + $head + "( engine=(claude|opencode|opencode-zai|opencode-deepinfra|opencode-refuseless))? -->\\z"))
+                | (($body | capture(" engine=(?<engine>claude|opencode|opencode-zai|opencode-deepinfra|opencode-refuseless) -->\\z") | .engine) // "") as $engine
+                | ($body | sub("\n\n<!-- douwebot:review run=[0-9]+ head=[a-f0-9]{40}( engine=(claude|opencode|opencode-zai|opencode-deepinfra|opencode-refuseless))? -->\\z"; "")) as $marked
                 # Each engine attribution, then those of its earlier models (`EARLIER_REVIEW_ATTRIBUTIONS`).
                 | (if $engine == "claude" then ["\n\nReviewer: Claude Code (claude-opus-5-5)"]
                    elif $engine == "opencode" then ["\n\nReviewer: OpenCode (opencode-go/deepseek-v4.1-flash)"]
                    elif $engine == "opencode-zai" then ["\n\nReviewer: OpenCode (zai-coding-plan/glm-5.4)", "\n\nReviewer: OpenCode (zai-coding-plan/glm-5.3-flash)"]
                    elif $engine == "opencode-deepinfra" then ["\n\nReviewer: OpenCode (deepinfra/deepseek-ai/DeepSeek-V4.1-Flash)"]
+                   elif $engine == "opencode-refuseless" then ["\n\nReviewer: OpenCode (refuseless/deepseek-v4.1-flash-fast)"]
                    else [] end) as $attributions
                 | (first($attributions[] | select(. as $text | $marked | endswith($text))) // "") as $attribution
                 | (if $attributions == [] then $marked
@@ -777,7 +779,7 @@ jobs:
               - Include the reasoning, but don't quote specific rules from the `AGENTS.md` files.
               - Include a concrete suggestion if appropriate (but to not use ` ```suggestion ` blocks as they can render incorrectly when the line numbers are off)
               - If the same issue shows up in multiple places, identify each instance in the comment body.
-            - Put important feedback without a commentable line in the structured discussion field.
+            - Put blocking feedback without a commentable line in the structured discussion field. An optional note always goes inline: anchor it on the most relevant commentable line, even when it is about the PR as a whole.
 
             Your comments should be:
             - actionable: they should request a change, flag a concern that needs discussion, and/or suggest an improvement; don't comment on positive aspects of the PR like "excellent design choices".
@@ -795,8 +797,9 @@ jobs:
             Set verdict to APPROVE only after a complete review with no blocking findings.
             Set verdict to INCOMPLETE when review coverage is incomplete for another reason.
             Keep optional findings in comments with an Optional: prefix. Repository-rule violations are blocking.
+            Never put an optional finding in discussion: discussion has no thread, and the author settles an optional finding by resolving its inline thread.
             Each inline comment needs path, line, side (LEFT or RIGHT), and body.
-            Put important feedback without a commentable line in discussion; otherwise use an empty string.
+            Put blocking feedback without a commentable line in discussion; otherwise use an empty string. With an APPROVE verdict, discussion is always an empty string.
             Do not duplicate earlier findings; assess them when choosing the verdict.
 
             You are meant to be helpful to the contributor and the maintainer, so your comments should never add noise to the conversation:
@@ -874,8 +877,8 @@ jobs:
           python3 .github/scripts/douwebot_opencode_run.py
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          # Serve the review on the Coding Plan when OpenCode Go refuses it before its first step.
-          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
+          # Serve the review on Refuseless first, and on OpenCode Go when Refuseless refuses it.
+          REFUSELESS_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
           # A write-only ingest token for OpenCode's own telemetry; OpenCode has no tool that reads its environment.
           LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }}
           LOGFIRE_URL: ${{ vars.LOGFIRE_URL }}

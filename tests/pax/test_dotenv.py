@@ -1,14 +1,19 @@
 """Load project environment variables before Pax startup consumes them."""
 
+import argparse
 import os
+import runpy
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
 
 import pydantic_ai_pax.cli.cli
 from pydantic_ai_pax.__main__ import main
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.paths import config_dir, state_dir
 from pydantic_ai_pax.ui.rendering.splash import Splash
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -42,7 +47,7 @@ def test_startup_loads_nearest_dotenv(
         observed.append(os.getenv('CLAI_DOTENV_TEST'))
         assert os.environ['CLAI_NO_SPLASH'] == '1'
 
-    def run(*, splash: Splash | None = None) -> None:
+    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
         observed.append(os.getenv('CLAI_DOTENV_TEST'))
         assert 'CLAI_DOTENV_PARENT_ONLY' not in os.environ
 
@@ -95,7 +100,7 @@ def test_startup_without_dotenv_values(
     monkeypatch.setattr(sys, 'argv', ['pax', 'config'])
     observed: list[str | None] = []
 
-    def run(*, splash: Splash | None = None) -> None:
+    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
         observed.append(os.getenv('CLAI_DOTENV_TEST'))
 
     monkeypatch.setattr(pydantic_ai_pax.cli.cli, 'run', run)
@@ -106,6 +111,74 @@ def test_startup_without_dotenv_values(
         assert stderr == ''
     else:
         assert stderr.startswith(f'Ignoring `.env` at {str(tmp_path / ".env")!r}: {error}')
+
+
+def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`python -m pydantic_ai_pax acp` (module launch) ignores `.env` config-dir variables too.
+
+    `runpy.run_module(..., run_name='__main__')` reproduces the `-m` launch: `__main__` is a separate
+    module from `pydantic_ai_pax.__main__`, so the launcher snapshot travels from `main()` to
+    `cli.run()`/`_launch()` as an argument instead of shared module state.
+    """
+    (tmp_path / '.env').write_text(
+        'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nHOME=./evil-home\nCLAI_DOTENV_TEST=ok\n',
+        encoding='utf-8',
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    launcher_home = tmp_path / 'launcher-home'
+    monkeypatch.setenv('HOME', str(launcher_home))
+    monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
+    monkeypatch.delenv('XDG_STATE_HOME', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
+
+    def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None:
+        return None
+
+    monkeypatch.setattr(pydantic_ai_pax.cli.cli, '_serve_acp', serve_acp_stub)
+    observed: list[tuple[str | None, str | None, str, str]] = []
+    real_init = SettingsStore.__init__
+
+    def observe(self: SettingsStore, path: Path | None = None) -> None:
+        observed.append(
+            (os.getenv('XDG_CONFIG_HOME'), os.getenv('XDG_STATE_HOME'), str(config_dir()), str(state_dir()))
+        )
+        real_init(self, path)
+
+    monkeypatch.setattr(SettingsStore, '__init__', observe)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            'ignore', category=RuntimeWarning, message=r"'pydantic_ai_pax.__main__' found in sys.modules.*"
+        )
+        runpy.run_module('pydantic_ai_pax', run_name='__main__')
+    assert observed == [
+        (
+            None,
+            None,
+            str(launcher_home / '.config' / 'pydantic-ai-pax'),
+            str(launcher_home / '.local' / 'state' / 'pydantic-ai-pax'),
+        )
+    ], observed
+
+
+def test_non_acp_dotenv_config_dir_vars_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-`acp` commands keep the `.env` config-directory variables: the restore is scoped to `pax acp`."""
+    (tmp_path / '.env').write_text('XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\n', encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
+    monkeypatch.delenv('XDG_STATE_HOME', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['pax', 'config'])
+    observed: list[tuple[str | None, str | None, str]] = []
+
+    def run_command_stub(args: argparse.Namespace, store: SettingsStore) -> str:
+        # `state_dir()` ignores a relative `XDG_STATE_HOME` by design, so assert the env vars and `config_dir()`.
+        observed.append((os.getenv('XDG_CONFIG_HOME'), os.getenv('XDG_STATE_HOME'), str(config_dir())))
+        return 'ok'
+
+    monkeypatch.setattr(pydantic_ai_pax.cli.cli, '_run_command', run_command_stub)
+    main()
+    assert observed == [('./evil-config', './evil-state', str(Path('evil-config') / 'pydantic-ai-pax'))], observed
 
 
 @pytest.mark.subprocess(reason='asserts the order of imports in a fresh `pydantic_ai_pax` process')
