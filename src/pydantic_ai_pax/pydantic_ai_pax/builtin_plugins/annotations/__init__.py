@@ -85,6 +85,7 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
         if self._store is not None:
             await self._store.delete(event.conversation_id)
         self._counts.pop(event.conversation_id, None)
+        self._last_id.pop(event.conversation_id, None)
 
     async def on_turn_end(self, event: TurnEnd) -> None:
         if self._store is None:
@@ -183,11 +184,12 @@ class AnnotationsPlugin(Plugin[NoSettings, DepsT]):
     async def _next_id(self, conversation_id: str, messages: Sequence[ModelMessage]) -> str:
         assert self._store is not None
         taken = [*_delivered(messages), *(annotation.id for annotation in await self._store.pending(conversation_id))]
-        # A note delivered into the running turn is in neither the saved history nor the store yet, so ids already
-        # handed out are remembered: a reused id would be dropped as delivered.
+        # A note sent into the running turn leaves the store once a later request holds it, and the saved history
+        # holds it only after the turn: ids handed out are remembered, or a reused id would be dropped as delivered.
         highest = max((int(m[1]) for id_ in taken if (m := _ID.fullmatch(id_))), default=0)
-        self._last_id[conversation_id] = highest = max(highest, self._last_id.get(conversation_id, 0)) + 1
-        return f'q{highest}'
+        next_id = max(highest, self._last_id.get(conversation_id, 0)) + 1
+        self._last_id[conversation_id] = next_id
+        return f'q{next_id}'
 
     async def _recount(self, conversation_id: str) -> None:
         if self._store is None:

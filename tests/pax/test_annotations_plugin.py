@@ -268,14 +268,14 @@ async def test_a_note_made_while_the_agent_works_joins_its_next_request(
 
 
 async def test_a_second_note_in_the_same_turn_gets_a_fresh_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The first note reaches the running turn before the history saves it, so its id must not be handed out again."""
+    """A delivered note leaves the store a request later, and the history only after the turn: its id is not free."""
     plugin, conversation, store = loaded(tmp_path, messages=history(ANSWER))
-    answering(monkeypatch, '+', '-')
+    answering(monkeypatch, '+', None, '-')
     seen: list[list[ModelMessage]] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         seen.append(list(messages))
-        return ModelResponse(parts=[ToolCallPart('step', {})] if len(seen) < 3 else [TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('step', {})] if len(seen) < 4 else [TextPart('done')])
 
     agent = agent_with(plugin, FunctionModel(respond))
 
@@ -285,7 +285,7 @@ async def test_a_second_note_in_the_same_turn_gets_a_fresh_id(tmp_path: Path, mo
         return 'stepped'
 
     result = await agent.run('next', message_history=conversation.messages, conversation_id='c1')
-    assert shown_quotes(seen[2]) == [
+    assert shown_quotes(seen[3]) == [
         '<quote id="q1" reaction="thumbs_up" sent="mid_turn">',
         '<quote id="q2" reaction="thumbs_down" sent="mid_turn">',
     ]
