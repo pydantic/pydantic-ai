@@ -749,6 +749,55 @@ async def test_a_deferred_lowered_wrapper_over_one_capability_states_one_block_o
     ]
 
 
+async def test_a_deferred_lowered_wrapper_over_a_wrapper_states_each_of_its_containers_children_once_loaded():
+    """A deferred wrapper relays through the wrappers in between, so only the container's children state their own blocks."""
+    received = Received()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.messages.append(messages)
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'w'}, tool_call_id='load')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    children = [Capability[None](id=name, instructions=f'Note {name}.') for name in ('a', 'b')]
+    wrapper = WrapperCapability[None](
+        WrapperCapability[None](CombinedCapability[None](children)), id='w', defer_loading=True, description='Children.'
+    ).with_authority('none')
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[wrapper])
+    result = await agent.run('Hi')
+
+    assert statements(received.messages[0]) == []
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(result.all_messages())] == [
+        (InstructionId(CapabilityInstructionSource('a')), 'Note a.', 'none'),
+        (InstructionId(CapabilityInstructionSource('b')), 'Note b.', 'none'),
+    ]
+
+
+async def test_a_wrapper_class_with_less_authority_than_what_it_wraps_states_one_block_at_its_own():
+    """Without `with_authority`, the wrapped tree isn't lowered: the wrapper relays it as one block at its own authority."""
+
+    class UntrustedWrapper(WrapperCapability[None]):
+        authority = 'none'
+
+    received = Received()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    children = [Capability[None](id=name, instructions=f'Note {name}.') for name in ('a', 'b')]
+    wrapper = UntrustedWrapper(CombinedCapability[None](children), id='untrusted')
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE), deps_type=type(None), instructions='Be brief.', capabilities=[wrapper]
+    )
+    result = await agent.run('Hi')
+
+    assert received.instructions == ['Be brief.']
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(result.all_messages())] == [
+        (InstructionId(CapabilityInstructionSource('untrusted')), 'Note a.\n\nNote b.', 'none')
+    ]
+
+
 def _loading_agent(authority: Authority) -> Agent[None, str]:
     """An agent whose model loads a deferred `plugin` capability at `authority` on its first request."""
 
