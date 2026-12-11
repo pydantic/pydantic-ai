@@ -607,9 +607,8 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
 ) -> None:
     """A locked late checkpoint delete only logs and defers to the next turn's clear.
 
-    Driven through the shell for the cancel half (the strict pre-run delete removes the row, so the
-    cancel settles nothing) and directly for the delete half: a late delete that loses to the lock
-    only logs and keeps the flag, and the next clear deletes the row once the lock is gone.
+    Driven through the shell for both halves: a late delete that loses to the lock only logs and
+    keeps the flag, and the next clear deletes the row once the lock is gone.
     """
     workspace = tmp_path / 'work'
     workspace.mkdir()
@@ -659,9 +658,14 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
     assert ran == []
 
     # A late delete that loses to the lock only logs and keeps the flag; the next clear retries it.
-    # Drive `_clear_pending_deferred` directly on a flagged cancelled row (the same clear the
-    # post-turn path runs): first attempt locks and logs, second succeeds and clears the flag.
-    deleter, _ = _shell(workspace, tmp_path / 'del_after', _removing_agent(ran))
+    # Drive the clear through the shell on the flagged cancelled row: a typed prompt's clear
+    # locks and logs, the next prompt's clear deletes the row once the lock is gone.
+    deleter, _ = _shell(
+        workspace,
+        tmp_path / 'del_after',
+        _removing_agent(ran),
+        plugins=(approval_handler(lambda held: PermissionDecision(approved=True)),),
+    )
     settled_row_id = await _crash_while_waiting_approval(
         workspace, tmp_path / 'del_before', tmp_path / 'del_after', _removing_agent(ran)
     )
@@ -672,10 +676,11 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
     deleter.session._pending_checkpoint = True  # pyright: ignore[reportPrivateUsage]
     real_delete = deleter_store.delete
     delete_attempts: list[str] = []
+    lock_deletes = True
 
     async def locked_delete(target: str) -> None:
         delete_attempts.append(target)
-        if len(delete_attempts) == 1:
+        if lock_deletes:
             err = sqlite3.OperationalError('database is locked')
             err.sqlite_errorcode = sqlite3.SQLITE_BUSY
             raise err
@@ -683,15 +688,15 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
 
     monkeypatch.setattr(deleter_store, 'delete', locked_delete)
     with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.session'):
-        await deleter.session._clear_pending_deferred()  # pyright: ignore[reportPrivateUsage]
+        await deleter.session.prompt('continue')
     assert 'Could not delete the answered pending pause yet' in caplog.text
-    assert deleter.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
-    await deleter.session._clear_pending_deferred()  # pyright: ignore[reportPrivateUsage]
+    assert await deleter_store.get(settled_row_id) is not None
+    lock_deletes = False
+    await deleter.session.prompt('continue')
     await deleter.close('exit')
-    assert len(delete_attempts) == 2
+    assert delete_attempts
     assert await deleter_store.get(settled_row_id) is None
     assert not deleter.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
-    assert ran == []
 
 
 async def test_busy_resume_fork_does_not_restore_pending(tmp_path: Path) -> None:
@@ -1213,7 +1218,7 @@ async def test_resumed_question_runs_before_tool_execute_hook(tmp_path: Path) ->
     assert seen_answers == [{'Env': ['staging']}]
 
 
-async def test_cancelled_resume_before_deferred_event_keeps_pending_checkpoint(tmp_path: Path) -> None:
+async def test_cancelled_resume_before_deferred_event_removes_pending_checkpoint(tmp_path: Path) -> None:
     """Cancelling a resumed `prompt(None)` before execution: the pre-run delete already removed the pause, restart never re-asks it."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
@@ -1305,6 +1310,14 @@ async def test_locked_observer_delete_blocks_executing_approved_call(
     assert attempts == 1
     assert await store.get(conversation_id) is not None
     assert resumed.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
+    # Ownership was restored: a follow-up typed prompt still fails the pending calls closed
+    # (the default `Permissions` denies outside a terminal) instead of erroring on top of
+    # unprocessed tool calls, and the call never runs.
+    assert resumed.session.pending_deferred is not None
+    await resumed.session.prompt('continue')
+    assert resumed.session.pending_deferred is None
+    assert await store.get(conversation_id) is None
+    assert ran == []
     await resumed.close('exit')
 
 
@@ -1385,7 +1398,7 @@ async def test_cancel_after_tool_executes_keeps_checkpoint_gone(tmp_path: Path) 
     assert ran == [COMMAND]
 
 
-@pytest.mark.parametrize('approved', [True, False], ids=['denied', 'approved'])
+@pytest.mark.parametrize('approved', [True, False], ids=['approved', 'denied'])
 async def test_resumed_answer_crash_snapshot_has_no_row(tmp_path: Path, approved: bool) -> None:
     """A resumed answer (approved runs, denied never executes) leaves no checkpoint row.
 

@@ -2200,15 +2200,22 @@ class Session(Generic[DepsT, OutputT]):
             try:
                 previous = self._messages
                 run_id = str(uuid4())
-                await self._begin_turn(
-                    run_id=run_id,
-                    text=text,
-                    content=content,
-                    previous=previous,
-                    submitted=submitted,
-                    pending=pending,
-                    deferred_results=deferred_results,
-                )
+                try:
+                    await self._begin_turn(
+                        run_id=run_id,
+                        text=text,
+                        content=content,
+                        previous=previous,
+                        submitted=submitted,
+                        pending=pending,
+                        deferred_results=deferred_results,
+                    )
+                except Exception:
+                    # Ownership stays with the caller until `_begin_turn` succeeds: a strict-delete lock
+                    # error (or a locked running-turn save) must keep the pause in memory, so a follow-up
+                    # prompt still fails it closed instead of running on top of unprocessed tool calls.
+                    self._pending_deferred = pending
+                    raise
                 with (
                     capture_run_messages() as messages,
                     self.delegations.bind() if self.delegations is not None else nullcontext(),
