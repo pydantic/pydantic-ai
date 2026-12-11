@@ -381,7 +381,9 @@ requests, so the providers warn about it.
 `X-Server-Timeout` header: the client's read timeout, or 20 minutes if that's longer. A read timeout only bounds the wait between bytes, so a response that
 streams for longer than it isn't cut off by the server. A per-request [`timeout`][pydantic_ai.settings.ModelSettings.timeout]
 doesn't change the header. To set a different server deadline, send the header yourself in
-[`extra_headers`][pydantic_ai.settings.ModelSettings.extra_headers].
+[`extra_headers`][pydantic_ai.settings.ModelSettings.extra_headers]. `GoogleModel` and
+[`GoogleDecisionsModel`](#decisions-api) send that `timeout` in whole milliseconds, so anything under 1 ms, including
+`0`, is sent as 1 ms and times the request out almost at once.
 
 A user-agent you send in `extra_headers`, in any spelling, replaces Pydantic AI's on
 [`GoogleModel`][pydantic_ai.models.google.GoogleModel] and

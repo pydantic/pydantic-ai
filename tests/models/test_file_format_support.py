@@ -325,8 +325,7 @@ KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {
     # PPTX stays: `DocumentMediaType` doesn't list it, so the profile can't refuse it.
     'google_vertex': _PPTX_NOT_JUDGED,
     'google_vertex_interactions': {'image.tiff', 'document.pptx'},
-    # OpenAI Chat Completions rejects Office documents.
-    'openai_chat': {'document.docx', 'document.xlsx', 'document.pptx'},
+    'openai_chat': _PPTX_NOT_JUDGED,
     'anthropic': _PPTX_NOT_JUDGED,
     'bedrock_claude': _PPTX_NOT_JUDGED,
     'bedrock_nova': _PPTX_NOT_JUDGED,
