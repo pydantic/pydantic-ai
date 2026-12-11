@@ -170,8 +170,9 @@ async def _run_and_recover(
 
         steps = await dbos.list_workflow_steps_async(workflow_id)
         # Re-execute the workflow function from after its last step, the way recovery does. Calling it
-        # again under the same ID is no replay: DBOS returns the stored result without running it.
-        handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+        # again under the same ID is no replay: DBOS returns the stored result without running it. Step IDs start at 1,
+        # and a fork reuses the steps before `start_step`, so starting past the last one reuses every recorded step.
+        handle = await DBOS.fork_workflow_async(workflow_id, len(steps) + 1)
         # The default 1s result poll would add up to a second on top of the internal queue's own poll.
         assert await handle.get_result(polling_interval_sec=0.01) == 'done'
     return first_run, count_requests(), [step['function_name'] for step in steps]

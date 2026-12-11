@@ -33,6 +33,7 @@ import threading
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from decimal import Decimal
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -143,6 +144,7 @@ from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
+from pydantic_ai_harness.spend_limits import Budget
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_harness.system_reminders import Reminder
@@ -417,6 +419,26 @@ def _check_planning(merged: Planning[None]) -> None:
 
 def _check_spend_limits(merged: SpendLimits[None]) -> None:
     assert merged.expose_tools is False
+
+
+def _flat_price(response: ModelResponse) -> Decimal:
+    """A price for the scripted model, which `genai-prices` doesn't know: an unpriced response would warn."""
+    return Decimal('0.01')
+
+
+def _spend_steps(*operations: str, separator: str) -> tuple[str, ...]:
+    """The names of `SpendLimits`' durable operations, as an engine that joins them with `separator` records them."""
+    return tuple(f'capability__spend_limits{separator}{operation}' for operation in operations)
+
+
+_SPEND_REQUEST = ('now', 'read', 'now', 'accrue')
+"""What `SpendLimits` records around each model request: the clock and counter read that checks the budget, then the
+clock read and accrual that record the response."""
+
+
+def _spend_limits(_: Path) -> SpendLimits[None]:
+    """`SpendLimits` with a daily counter and its `get_spend` tool, so the tool reads a budget the run accrues to."""
+    return SpendLimits[None](budgets=[Budget(window='day', name='daily')], price=_flat_price, expose_tools=True)
 
 
 def _check_step_persistence(merged: StepPersistence[None]) -> None:
@@ -769,7 +791,22 @@ CASES: dict[str, CapabilityCase] = {
             'one spend authority per agent',
             lambda: (SpendLimits[None](), SpendLimits[None](expose_tools=False)),
             _check_spend_limits,
-        )
+        ),
+        calls=Calls(
+            (('get_spend', {}),),
+            _spend_limits,
+            # Each request reads the clock and the counter before it's sent, and accrues its response after.
+            durable_steps=DurableSteps(
+                # Under DBOS, `get_spend` reads the clock and the counter in workflow code too.
+                dbos=_spend_steps(*_SPEND_REQUEST, 'now', 'read', *_SPEND_REQUEST, separator='.'),
+                temporal=(
+                    *_spend_steps(*_SPEND_REQUEST, separator='__'),
+                    'toolset__spend__call_tool',
+                    *_spend_steps(*_SPEND_REQUEST, separator='__'),
+                ),
+                requests=('spend.accrue',) * 2,
+            ),
+        ),
     ),
     'WrapUpAtLimits': CapabilityCase(
         Combines(

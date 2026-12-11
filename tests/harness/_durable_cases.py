@@ -36,6 +36,7 @@ from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.dynamic_output import OutputModelStore
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.planning import SqlitePlanStore
+from pydantic_ai_harness.spend_limits import InMemorySpendStore
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLogEntry
 
 from ..append_only import ToolCall
@@ -178,6 +179,8 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
     monkeypatch.setattr(
         SnapshotHistorySource, 'list_runs', _counted('history.list_runs', SnapshotHistorySource.list_runs)
     )
+    # Each response's spend is accrued to the store once; recovery must not accrue it again.
+    monkeypatch.setattr(InMemorySpendStore, 'add_many', _counted('spend.accrue', InMemorySpendStore.add_many))
 
     original_log_read = InMemoryWorkLogStore.read
 
