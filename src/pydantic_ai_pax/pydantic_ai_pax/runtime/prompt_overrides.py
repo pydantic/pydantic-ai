@@ -11,7 +11,11 @@ from pydantic import JsonValue, ValidationError
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, infer_model
 from pydantic_ai_pax.models.profiles import parse_model
-from pydantic_ai_pax.runtime.session import ModelNameResolver, close_models as _close_models, resolve_model_name
+from pydantic_ai_pax.runtime.session import (
+    ModelNameResolver,
+    close_unentered_models as _close_models,
+    resolve_model_name,
+)
 
 _TOKEN = re.compile(r'\S+')
 _URL_NAME = re.compile(r'[a-z][a-z0-9+.-]*://', re.IGNORECASE)

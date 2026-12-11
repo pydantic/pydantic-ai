@@ -1362,9 +1362,9 @@ async def test_second_prompt_during_running_turn_leaves_it_intact(tmp_path: Path
 
         tg.start_soon(run_first)
         await started.wait()
-        session.turn_override = TurnOverride(model='other', resolved_models={'other': refused_model})
-        with pytest.raises(RuntimeError, match='one prompt at a time'):
-            await session.prompt('second')
+        with session._scoped_turn_override(TurnOverride(model='other', resolved_models={'other': refused_model})):  # pyright: ignore[reportPrivateUsage]
+            with pytest.raises(RuntimeError, match='one prompt at a time'):
+                await session.prompt('second')
         assert refused_model.enters == 1 and refused_model.exits == 1
         assert running_model.enters == 1 and running_model.exits == 0
         release.set()
@@ -1395,6 +1395,36 @@ async def test_inline_model_without_credentials_fails_turn_instead_of_staying_te
         assert calls == []
         plain = await shell.run_turn(TurnStart(text='Show $foo:bar and $USD:50 here'))
         assert plain.outcome == 'completed', plain.error
+    finally:
+        await shell.close('exit')
+
+
+async def test_resolver_failure_outside_user_error_fails_turn_for_both_kinds(tmp_path: Path) -> None:
+    # No VCR test applies: the resolver fails before any request is made.
+    # `parse_prompt_overrides` resolves models before the turn starts, so a resolver failure that is
+    # not a `UserError`/`ValueError`/`ImportError` (`RuntimeError`, `KeyError`, ...) must still come
+    # back as a failed `TurnEnd` on both paths, not raise past `run_turn`; nothing is saved.
+    shell, _buf, calls, _built = _recording_shell(tmp_path, session_model='openai:gpt-5')
+    builtin = shell.session.resolve_model
+
+    def exploding(name: str) -> Model | str:
+        if name == 'anthropic:claude-opus-4-6':
+            raise RuntimeError('plugin resolver boom')
+        resolved = builtin(name)
+        return resolved  # pyright: ignore[reportReturnType] -- the shell's resolver is sync here.
+
+    shell.session.resolve_model = exploding
+    try:
+        interactive = await shell.run_turn(TurnStart(text='$anthropic:claude-opus-4-6 review this'))
+        assert interactive.outcome == 'failed', interactive.error
+        assert isinstance(interactive.error, RuntimeError), interactive.error
+        headless_end = await shell.run_turn(
+            TurnStart(text='$anthropic:claude-opus-4-6 review this'), headless=True
+        )
+        assert headless_end.outcome == 'failed', headless_end.error
+        assert isinstance(headless_end.error, RuntimeError), headless_end.error
+        assert calls == []
+        assert shell.context.store.model_settings('anthropic:claude-opus-4-6') == {}
     finally:
         await shell.close('exit')
 
@@ -1633,7 +1663,7 @@ async def test_compact_after_refused_override_keeps_session_settings(tmp_path: P
 
 async def test_prompt_model_arg_never_gets_session_model_settings(tmp_path: Path) -> None:
     # No VCR test applies: the fakes answer locally; the claim is which settings the run sends with.
-    # An embedder's `prompt(model=other)` (no `turn_override`) must not receive the session model's
+    # An embedder's `prompt(model=other)` (no scoped `_turn_override`) must not receive the session model's
     # settings, while a plain `prompt` on the session model still does.
     capture = _SettingsCapturingRun()
     session = Session(

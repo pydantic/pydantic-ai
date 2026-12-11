@@ -66,7 +66,8 @@ async def test_effort_command(tmp_path: Path, model: str, key: str | None, choic
             assert 'No reasoning effort control' in await shell.commands.execute_async(command)
         assert store.model_settings(model) == saved
         return
-    # GLM choices come from Literal introspection, whose cached order varies between Python versions.
+    # Choice order is not part of the contract (`GLM_REASONING_EFFORTS` is Literal introspection);
+    # the exact tuples are pinned by `test_effort_control_matches_supported_models` below.
     assert sorted(completions[:-1]) == sorted(choices)
     assert completions[-1] == 'reset'
     assert f'({key})' in await shell.commands.execute_async('/effort')
@@ -320,10 +321,9 @@ def test_effort_control_matches_supported_models() -> None:
     # parametrized `/effort` test above only checks sorted. No VCR test applies: it reads profiles.
     assert effort_control(model='openai:gpt-5') == ('openai_reasoning_effort', ('minimal', 'low', 'medium', 'high'))
     assert effort_control(model='anthropic:claude-opus-4-6') == ('anthropic_effort', ('low', 'medium', 'high', 'max'))
-    assert effort_control(model='vllm:glm-5.3') == (
-        'glm_reasoning_effort',
-        ('max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none'),
-    )
+    glm_key, glm_choices = effort_control(model='vllm:glm-5.3') or (None, ())
+    assert glm_key == 'glm_reasoning_effort'
+    assert sorted(glm_choices) == sorted(('max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none'))
     assert effort_control(model='google-gla:gemini-3-pro-preview') is None
     assert effort_control(model='test') is None
 

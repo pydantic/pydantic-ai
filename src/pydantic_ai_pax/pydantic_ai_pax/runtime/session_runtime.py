@@ -79,7 +79,6 @@ from pydantic_ai_pax.errors import error_message
 from pydantic_ai_pax.models import login_names
 from pydantic_ai_pax.models.chains import settings_model as chain_settings_model
 from pydantic_ai_pax.models.context_window import saved_context_window
-from pydantic_ai_pax.models.model_settings import live_model_overrides
 from pydantic_ai_pax.models.profiles import base_model, provider_of
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import (
@@ -2189,6 +2188,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             self.console.print()
             return TurnEnd(text=start.text, outcome='failed', error=exc)
+        except Exception as exc:  # noqa: BLE001 -- the parser resolves models outside the turn's own boundary.
+            self.console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
+            self.console.print()
+            return TurnEnd(text=start.text, outcome='failed', error=exc)
         target_model = override.model or session_model
         if override.needs_prompt and not images:
             await override.close()
@@ -2197,6 +2200,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print()
             return TurnEnd(text=start.text, outcome='failed', error=error)
         try:
+            from pydantic_ai_pax.models.model_settings import (
+                live_model_overrides,  # Loaded here, not at import time: model_settings is a first-use module.
+            )
             turn_settings = live_model_overrides(self.context.store, target_model, extra=override.extra_settings)
             turn_defaults = self.context.model_defaults(target_model)
         except ValidationError as exc:
@@ -2216,20 +2222,20 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         else:
             self.session.model_settings = turn_settings
             self.session.model_defaults = turn_defaults
-        self.session.turn_override = TurnOverride(
+        turn_override: TurnOverride[DepsT] = TurnOverride(
             model=override.model,
             model_settings=turn_settings if override.active else None,
             model_defaults=turn_defaults if override.active else None,
             resolved_models=override.take_models(),
         )
         try:
-            if headless:
-                return await self._run_headless_turn(start, override, automated=automated, images=images)
-            return await self._run_interactive_turn(
-                start, override, session_model=session_model, images=images, automated=automated
-            )
+            with self.session._scoped_turn_override(turn_override):  # pyright: ignore[reportPrivateUsage]
+                if headless:
+                    return await self._run_headless_turn(start, override, automated=automated, images=images)
+                return await self._run_interactive_turn(
+                    start, override, session_model=session_model, images=images, automated=automated
+                )
         finally:
-            self.session.turn_override = None
             await override.close()
 
     def _report_effort_error(self, exc: InlineEffortError, session_model: str) -> None:

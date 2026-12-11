@@ -148,8 +148,9 @@ copy, which shares the token). Delegated tasks run under a child id and keep the
 class TurnOverride(Generic[DepsT]):
     """One turn's override handoff from `SessionRuntime` to `Session.prompt`.
 
-    The runtime sets it on the session before the turn and clears it after (see `run_turn`); `prompt`
-    reads it once, then owns the resolved models until the turn ends.
+    `SessionRuntime` scopes it onto the session for the one `prompt` call (see
+    `Session._scoped_turn_override`); `prompt` reads it once, then owns the resolved models until
+    the turn ends.
     """
 
     model: str | None = None
@@ -158,7 +159,7 @@ class TurnOverride(Generic[DepsT]):
     resolved_models: dict[str, Model] | None = None
 
 
-async def close_models(models: Iterable[Model]) -> None:
+async def close_unentered_models(models: Iterable[Model]) -> None:
     """Close models a call resolved but will not run (a refused turn's pre-resolved models).
 
     Shared by `Session.prompt`'s refusals and `prompt_overrides`' builds, so the two can't drift.
@@ -1252,8 +1253,8 @@ class Session(Generic[DepsT, OutputT]):
         callable is resolved before every model request, so it can change mid-run."""
         self.model_defaults: FamilyDefaults | None = None
         """Pax's default settings for a model name, beneath the agent's capabilities' settings."""
-        self.turn_override: TurnOverride[DepsT] | None = None
-        """The next turn's override handoff, set by `SessionRuntime` before a turn and cleared after it.
+        self._turn_override: TurnOverride[DepsT] | None = None
+        """The running turn's override handoff, scoped by `_scoped_turn_override` for its one `prompt` call.
 
         `prompt` reads all of it once at turn start. See `TurnOverride`."""
         self.tool_retries: int | None = None
@@ -1940,7 +1941,7 @@ class Session(Generic[DepsT, OutputT]):
     ) -> list[AgentCapability[DepsT]]:
         """What each run adds whether or not the agent is rebound: model defaults and windows, project instructions."""
         capabilities: list[AgentCapability[DepsT]] = []
-        # `model_defaults` here is the turn's (an override model's own), or the session's for the session model only: another model's run must not get the session model's defaults (and `model_settings` likewise, via `_run_settings`). `override_active` is this run's own (a `turn_override` or an explicit `prompt(model=...)`), passed in rather than kept on the session, so runs beside a turn keep the session defaults.
+        # `override_active` is passed per run, not kept on the session, so runs beside a turn keep the session defaults.
         defaults = model_defaults if model_defaults is not None or override_active else self.model_defaults
         if defaults is not None:
             capabilities.append(ModelDefaults[DepsT](defaults))
@@ -2103,6 +2104,16 @@ class Session(Generic[DepsT, OutputT]):
             await self._settle_models(models, known)
         if script.refused is not None:
             raise ValueError(script.refused)
+
+    @contextmanager
+    def _scoped_turn_override(self, override: TurnOverride[DepsT]) -> Generator[None]:
+        """Scope one turn's override handoff to the `prompt` call the shell is about to make."""
+        previous = self._turn_override
+        self._turn_override = override
+        try:
+            yield
+        finally:
+            self._turn_override = previous
 
     @contextmanager
     def _folder_authority(self) -> Generator[None]:
@@ -2268,16 +2279,16 @@ class Session(Generic[DepsT, OutputT]):
         """Execute the complete native agent loop, including tool calls.
 
         `model` runs this one turn on another model; it must be a model name, not a chain/pool/group. The
-        turn's settings come from `self.turn_override` when the shell set it (an override model's own); with
+        turn's settings come from `self._turn_override` when the shell set it (an override model's own); with
         an explicit `model=` and no override they stay unset, so the session model's `model_settings`/
         `model_defaults` never reach another model's turn (`_run_settings`, `_per_run_capabilities`).
         """
         if self._running:
             # A second prompt must not tear down the running turn: close only this call's models, directly.
-            if self.turn_override is not None and self.turn_override.resolved_models:
-                await close_models(self.turn_override.resolved_models.values())
+            if self._turn_override is not None and self._turn_override.resolved_models:
+                await close_unentered_models(self._turn_override.resolved_models.values())
             raise RuntimeError('A conversation can only run one prompt at a time')
-        override = self.turn_override
+        override = self._turn_override
         override_active = (override is not None and override.model is not None) or model is not None
         model_settings = override.model_settings if override is not None else None
         model_defaults = override.model_defaults if override is not None else None
