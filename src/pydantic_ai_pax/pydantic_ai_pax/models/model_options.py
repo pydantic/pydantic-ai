@@ -6,7 +6,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
 from pydantic_ai.profiles.openai import openai_model_profile
 from pydantic_ai_pax.models import hosted
-from pydantic_ai_pax.models.model_settings import ModelSettingsForm, gpt_defaults
+from pydantic_ai_pax.models.model_settings import GLM_REASONING_EFFORTS, ModelSettingsForm, gpt_defaults
 from pydantic_ai_pax.models.profiles import base_model, provider_of
 
 
@@ -49,8 +49,18 @@ def _glm_options(*, name: str) -> dict[str, tuple[str, ...]]:
         return {}
     options: dict[str, tuple[str, ...]] = {'glm_thinking': (), 'glm_clear_thinking': ()}
     if glm >= (5, 2):
-        options['glm_reasoning_effort'] = ()
+        options['glm_reasoning_effort'] = GLM_REASONING_EFFORTS
     return options
+
+
+def effort_control(*, model: str) -> tuple[str, tuple[str, ...]] | None:
+    """The native reasoning effort setting key and its supported choices for `model`, or `None`."""
+    options = model_options(model=model)
+    # GLM's native effort wins over a control offered by its OpenAI-compatible transport.
+    for key in ('glm_reasoning_effort', 'anthropic_effort', 'openai_reasoning_effort'):
+        if key in options:
+            return key, options[key]
+    return None
 
 
 def _anthropic_options(*, name: str) -> dict[str, tuple[str, ...]]:

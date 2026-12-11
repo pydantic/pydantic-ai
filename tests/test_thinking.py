@@ -14,13 +14,16 @@ from dataclasses import dataclass
 from typing import Any, Literal, get_args
 from unittest.mock import MagicMock
 
+import httpx2
 import pytest
+from pydantic import JsonValue
 
-from pydantic_ai import Agent, DeprecatedModelWarning, ModelRetry, RunContext
+from pydantic_ai import Agent, DeprecatedModelWarning, ModelHTTPError, ModelRetry, RunContext
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability, SelectModel, Thinking
+from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -32,11 +35,12 @@ from pydantic_ai.profiles.google import GoogleModelProfile, google_model_profile
 from pydantic_ai.profiles.grok import GrokModelProfile, grok_model_profile
 from pydantic_ai.profiles.groq import GROQ_GPT_OSS_REASONING_EFFORT_MAP, groq_model_profile
 from pydantic_ai.profiles.mistral import mistral_model_profile
-from pydantic_ai.profiles.openai import OpenAIModelProfile, OpenAIReasoningEffort, openai_model_profile
+from pydantic_ai.profiles.openai import openai_model_profile
 from pydantic_ai.settings import ModelSettings, ThinkingEffort, ThinkingLevel
+from pydantic_ai.tools import ToolDefinition
 
 from ._inline_snapshot import snapshot
-from .conftest import try_import
+from .conftest import RequestCapture, try_import
 from .models.test_model_settings_support import (
     PROBE_KEY,
     Probe,
@@ -51,14 +55,10 @@ with try_import() as anthropic_imports:
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
 with try_import() as openai_imports:
-    from openai import AsyncOpenAI, omit as openai_omit
+    from openai import AsyncOpenAI
     from openai.types.chat import ChatCompletionMessage
 
-    from pydantic_ai.models.cerebras import (
-        CerebrasModel,
-        CerebrasModelSettings,
-        _cerebras_settings_to_openai_settings,
-    )
+    from pydantic_ai.models.cerebras import CerebrasModel, CerebrasModelSettings
     from pydantic_ai.models.ollama import OllamaModel
     from pydantic_ai.models.openai import (
         OpenAIChatModel,
@@ -66,20 +66,11 @@ with try_import() as openai_imports:
         OpenAIResponsesModel,
         OpenAIResponsesModelSettings,
     )
-    from pydantic_ai.models.openrouter import (
-        _OPENROUTER_EFFORT_MAP,
-        OpenRouterModel,
-        OpenRouterModelSettings,
-        _openrouter_settings_to_openai_settings,
-    )
-    from pydantic_ai.models.snowflake import (
-        _REASONING_EFFORT_MAP as _SNOWFLAKE_REASONING_EFFORT_MAP,
-        SnowflakeModel,
-        SnowflakeModelSettings,
-    )
-    from pydantic_ai.models.zai import ZaiModel, _zai_settings_to_openai_settings
-    from pydantic_ai.profiles.zai import _GLM_5_3_REASONING_EFFORT_MAPPING
+    from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterModelSettings
+    from pydantic_ai.models.snowflake import SnowflakeModel, SnowflakeModelSettings
+    from pydantic_ai.models.zai import ZaiModel
     from pydantic_ai.providers.cerebras import CerebrasProvider
+    from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
@@ -115,6 +106,8 @@ with try_import() as cohere_imports:
     from pydantic_ai.models.cohere import _THINKING_TOKEN_BUDGETS
 
 pytestmark = []
+
+_SKIP_WITHOUT_OPENAI = pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 
 
 # ---------------------------------------------------------------------------
@@ -208,251 +201,617 @@ class TestPrepareRequestThinkingResolution:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
-class TestOpenAIChatThinkingTranslation:
-    """Test OpenAI Chat model _translate_thinking translation."""
+_THINKING_SETTINGS: dict[str, ModelSettings] = {
+    'unset': ModelSettings(),
+    **{repr(level): ModelSettings(thinking=level) for level in (False, True, *get_args(ThinkingEffort))},
+}
+"""Every unified `thinking` value, `'unset'` included: iterating `ThinkingEffort` catches a level a mapping skips."""
 
-    def test_thinking_true(self):
-        params = ModelRequestParameters(thinking=True)
-        settings: ModelSettings = {}
 
-        # We need a model-like object to call the method; use a FunctionModel with the right profile
-        model = FunctionModel(_echo)
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-        assert result == 'medium'
+def _rejecting_client(capture: RequestCapture) -> httpx2.AsyncClient:
+    """Answers every request with an error, for tests that only read the request.
 
-    def test_thinking_high(self):
-        params = ModelRequestParameters(thinking='high')
-        settings: ModelSettings = {}
+    Not VCR tests: cassettes match on method and URI only, so a request body that changed would still replay. These
+    assert on the request the code builds, which is decided before any response.
+    """
+    reject = httpx2.MockTransport(lambda _: httpx2.Response(400, json={'error': {'message': 'no'}}))
+    return capture.http_client(transport=reject)
 
-        model = FunctionModel(_echo)
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-        assert result == 'high'
 
-    def test_thinking_false(self):
-        params = ModelRequestParameters(thinking=False)
-        settings: ModelSettings = {}
+def _request_fields(body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Everything but the conversation, so that a field no test expects fails it too."""
+    return {k: v for k, v in body.items() if k not in ('messages', 'model', 'stream')}
 
-        model = FunctionModel(_echo)
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-        assert result == 'none'
 
-    def test_thinking_minimal_maps_to_low_for_gpt_5_6(self):
-        """Not a VCR test: pins the pre-request fallback for an effort GPT-5.6 does not support."""
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        model = FunctionModel(_echo, profile=openai_model_profile('gpt-5.6-sol'))
+async def _sent(capture: RequestCapture, model: Model, settings: ModelSettings) -> dict[str, JsonValue]:
+    with pytest.raises(ModelHTTPError):
+        await Agent(model).run('hi', model_settings=settings)
+    return capture.bodies()[-1]
 
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
 
-        assert result == 'low'
+@_SKIP_WITHOUT_OPENAI
+@pytest.mark.filterwarnings("ignore:Model 'openai.gpt-5.3-chat-latest' is deprecated")
+async def test_openai_chat_reasoning_effort(allow_model_requests: None, request_capture: RequestCapture):
+    """The `reasoning_effort` each unified `thinking` value sends over Chat Completions, per model profile."""
+    client = _rejecting_client(request_capture)
+    openai = OpenAIProvider(api_key='key', http_client=client)
+    vllm = VLLMProvider(base_url='http://localhost:8000/v1', api_key='key', http_client=client)
+    models: dict[str, Model] = {
+        # No accepted efforts known: levels map one to one, `'max'` to `'xhigh'`.
+        'vllm-qwen3': OpenAIChatModel('Qwen/Qwen3-32B', provider=vllm),
+        # Always on with no accepted efforts known: `thinking=False` keeps the model's default.
+        'vllm-qwen3-thinking': OpenAIChatModel('Qwen/Qwen3-235B-A22B-Thinking-2507', provider=vllm),
+        # Chat Completions takes `'max'`.
+        'deepseek-flash': OpenAIChatModel(
+            'deepseek-flash', provider=DeepSeekProvider(api_key='key', http_client=client)
+        ),
+        # Built through `openai_client=`, the other way to hand the provider a client.
+        'ollama-gemma4': OllamaModel(
+            'gemma4:31b',
+            provider=OllamaProvider(
+                openai_client=AsyncOpenAI(base_url='http://localhost:11434/v1', api_key='key', http_client=client)
+            ),
+        ),
+        # `minimal` unsupported, no accepted efforts pinned.
+        'gpt-5.6-sol': OpenAIChatModel('gpt-5.6-sol', provider=openai),
+        'gpt-6.1-terra': OpenAIChatModel('gpt-6.1-terra', provider=openai),
+        # Accepted efforts pinned.
+        'o3': OpenAIChatModel('o3', provider=openai),
+        'gpt-5': OpenAIChatModel('gpt-5', provider=openai),
+        'gpt-5-pro': OpenAIChatModel('gpt-5-pro', provider=openai),
+        'gpt-5.5-pro': OpenAIChatModel('gpt-5.5-pro', provider=openai),
+        'gpt-6-astra': OpenAIChatModel('gpt-6-astra', provider=openai),
+        'gpt-5.3-chat-latest': OpenAIChatModel('gpt-5.3-chat-latest', provider=openai),
+        # No effort knob at all.
+        'gpt-5-search-api': OpenAIChatModel('gpt-5-search-api', provider=openai),
+    }
 
-    def test_thinking_minimal_passes_through_when_supported(self):
-        """Not a VCR test: pins the capability-on side using a model that supports minimal effort."""
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        model = FunctionModel(_echo, profile=openai_model_profile('gpt-5'))
+    sent: dict[str, JsonValue] = {}
+    for name, model in models.items():
+        for label, settings in _THINKING_SETTINGS.items():
+            sent[f'{name} {label}'] = (await _sent(request_capture, model, settings)).get('reasoning_effort')
 
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-
-        assert result == 'minimal'
-
-    def test_thinking_minimal_passes_through_with_sparse_profile(self):
-        """Not a VCR test: pins the default for sparse OpenAI-compatible profiles."""
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        model = FunctionModel(_echo, profile=OpenAIModelProfile())
-
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-
-        assert result == 'minimal'
-
-    def test_thinking_none_returns_omit(self):
-        params = ModelRequestParameters(thinking=None)
-        settings: ModelSettings = {}
-
-        model = FunctionModel(_echo)
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-        assert result is openai_omit
-
-    def test_provider_specific_takes_precedence(self):
-        params = ModelRequestParameters(thinking=True)
-        settings = {'openai_reasoning_effort': 'low'}
-
-        model = FunctionModel(_echo)
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-        assert result == 'low'
-
-    def test_provider_specific_minimal_is_not_clamped(self):
-        params = ModelRequestParameters(thinking=True)
-        settings = {'openai_reasoning_effort': 'minimal'}
-        model = FunctionModel(
-            _echo,
-            profile=OpenAIModelProfile(openai_supports_minimal_reasoning_effort=False),
-        )
-
-        result = OpenAIChatModel._translate_thinking(model, settings, params)
-
-        assert result == 'minimal'
-
-    @pytest.mark.parametrize(
-        ('model_name', 'thinking', 'expected'),
-        [
-            # `thinking=False` on a model that can't stop reasoning sends its lowest effort.
-            pytest.param('o3', False, 'low', id='o-series-false'),
-            pytest.param('gpt-5', False, 'minimal', id='gpt-5-false'),
-            pytest.param('gpt-5-pro', False, 'high', id='gpt-5-pro-false'),
-            pytest.param('gpt-5.5-pro', False, 'medium', id='gpt-5.5-pro-false'),
-            pytest.param('gpt-6-astra', False, 'low', id='gpt-6-astra-false'),
-            pytest.param('gpt-5.3-chat-latest', False, 'medium', id='chat-latest-false'),
-            # A model that can turn reasoning off still gets `'none'`.
-            pytest.param('gpt-5.6-sol', False, 'none', id='can-disable-false'),
-            pytest.param('gpt-6.1-terra', False, 'none', id='gpt-6.1-terra-false'),
-            # Other levels resolve to the lowest accepted effort at or above them, else the highest.
-            pytest.param('o3', 'minimal', 'low', id='o-series-minimal'),
-            pytest.param('o3', 'xhigh', 'high', id='o-series-xhigh'),
-            pytest.param('gpt-5-pro', True, 'high', id='gpt-5-pro-true'),
-            pytest.param('gpt-5.5-pro', 'low', 'medium', id='gpt-5.5-pro-low'),
-            pytest.param('gpt-5.5-pro', 'xhigh', 'xhigh', id='gpt-5.5-pro-xhigh'),
-            pytest.param('gpt-6-astra', 'minimal', 'low', id='gpt-6-astra-minimal'),
-            pytest.param('gpt-6.1-terra', 'minimal', 'low', id='gpt-6.1-terra-minimal'),
-            # `'max'` resolves like `'xhigh'` where the API doesn't take `max` (OpenAI's Chat Completions never does).
-            pytest.param('o3', 'max', 'high', id='o-series-max'),
-            pytest.param('gpt-6-astra', 'max', 'xhigh', id='gpt-6-astra-max'),
-            pytest.param('gpt-6.1-terra', 'max', 'xhigh', id='gpt-6.1-terra-max'),
-        ],
+    assert sent == snapshot(
+        {
+            'vllm-qwen3 unset': None,
+            'vllm-qwen3 False': 'none',
+            'vllm-qwen3 True': 'medium',
+            "vllm-qwen3 'minimal'": 'minimal',
+            "vllm-qwen3 'low'": 'low',
+            "vllm-qwen3 'medium'": 'medium',
+            "vllm-qwen3 'high'": 'high',
+            "vllm-qwen3 'xhigh'": 'xhigh',
+            "vllm-qwen3 'max'": 'xhigh',
+            'vllm-qwen3-thinking unset': None,
+            'vllm-qwen3-thinking False': None,
+            'vllm-qwen3-thinking True': 'medium',
+            "vllm-qwen3-thinking 'minimal'": 'minimal',
+            "vllm-qwen3-thinking 'low'": 'low',
+            "vllm-qwen3-thinking 'medium'": 'medium',
+            "vllm-qwen3-thinking 'high'": 'high',
+            "vllm-qwen3-thinking 'xhigh'": 'xhigh',
+            "vllm-qwen3-thinking 'max'": 'xhigh',
+            'deepseek-flash unset': None,
+            'deepseek-flash False': 'none',
+            'deepseek-flash True': 'medium',
+            "deepseek-flash 'minimal'": 'minimal',
+            "deepseek-flash 'low'": 'low',
+            "deepseek-flash 'medium'": 'medium',
+            "deepseek-flash 'high'": 'high',
+            "deepseek-flash 'xhigh'": 'xhigh',
+            "deepseek-flash 'max'": 'max',
+            'ollama-gemma4 unset': None,
+            'ollama-gemma4 False': 'none',
+            'ollama-gemma4 True': 'medium',
+            "ollama-gemma4 'minimal'": 'minimal',
+            "ollama-gemma4 'low'": 'low',
+            "ollama-gemma4 'medium'": 'medium',
+            "ollama-gemma4 'high'": 'high',
+            "ollama-gemma4 'xhigh'": 'xhigh',
+            "ollama-gemma4 'max'": 'xhigh',
+            'gpt-5.6-sol unset': None,
+            'gpt-5.6-sol False': 'none',
+            'gpt-5.6-sol True': 'medium',
+            "gpt-5.6-sol 'minimal'": 'low',
+            "gpt-5.6-sol 'low'": 'low',
+            "gpt-5.6-sol 'medium'": 'medium',
+            "gpt-5.6-sol 'high'": 'high',
+            "gpt-5.6-sol 'xhigh'": 'xhigh',
+            "gpt-5.6-sol 'max'": 'xhigh',
+            'gpt-6.1-terra unset': None,
+            'gpt-6.1-terra False': 'none',
+            'gpt-6.1-terra True': 'medium',
+            "gpt-6.1-terra 'minimal'": 'low',
+            "gpt-6.1-terra 'low'": 'low',
+            "gpt-6.1-terra 'medium'": 'medium',
+            "gpt-6.1-terra 'high'": 'high',
+            "gpt-6.1-terra 'xhigh'": 'xhigh',
+            "gpt-6.1-terra 'max'": 'xhigh',
+            'o3 unset': None,
+            'o3 False': 'low',
+            'o3 True': 'medium',
+            "o3 'minimal'": 'low',
+            "o3 'low'": 'low',
+            "o3 'medium'": 'medium',
+            "o3 'high'": 'high',
+            "o3 'xhigh'": 'high',
+            "o3 'max'": 'high',
+            'gpt-5 unset': None,
+            'gpt-5 False': 'minimal',
+            'gpt-5 True': 'medium',
+            "gpt-5 'minimal'": 'minimal',
+            "gpt-5 'low'": 'low',
+            "gpt-5 'medium'": 'medium',
+            "gpt-5 'high'": 'high',
+            "gpt-5 'xhigh'": 'high',
+            "gpt-5 'max'": 'high',
+            'gpt-5-pro unset': None,
+            'gpt-5-pro False': 'high',
+            'gpt-5-pro True': 'high',
+            "gpt-5-pro 'minimal'": 'high',
+            "gpt-5-pro 'low'": 'high',
+            "gpt-5-pro 'medium'": 'high',
+            "gpt-5-pro 'high'": 'high',
+            "gpt-5-pro 'xhigh'": 'high',
+            "gpt-5-pro 'max'": 'high',
+            'gpt-5.5-pro unset': None,
+            'gpt-5.5-pro False': 'medium',
+            'gpt-5.5-pro True': 'medium',
+            "gpt-5.5-pro 'minimal'": 'medium',
+            "gpt-5.5-pro 'low'": 'medium',
+            "gpt-5.5-pro 'medium'": 'medium',
+            "gpt-5.5-pro 'high'": 'high',
+            "gpt-5.5-pro 'xhigh'": 'xhigh',
+            "gpt-5.5-pro 'max'": 'xhigh',
+            'gpt-6-astra unset': None,
+            'gpt-6-astra False': 'low',
+            'gpt-6-astra True': 'medium',
+            "gpt-6-astra 'minimal'": 'low',
+            "gpt-6-astra 'low'": 'low',
+            "gpt-6-astra 'medium'": 'medium',
+            "gpt-6-astra 'high'": 'high',
+            "gpt-6-astra 'xhigh'": 'xhigh',
+            "gpt-6-astra 'max'": 'xhigh',
+            'gpt-5.3-chat-latest unset': None,
+            'gpt-5.3-chat-latest False': 'medium',
+            'gpt-5.3-chat-latest True': 'medium',
+            "gpt-5.3-chat-latest 'minimal'": 'medium',
+            "gpt-5.3-chat-latest 'low'": 'medium',
+            "gpt-5.3-chat-latest 'medium'": 'medium',
+            "gpt-5.3-chat-latest 'high'": 'medium',
+            "gpt-5.3-chat-latest 'xhigh'": 'medium',
+            "gpt-5.3-chat-latest 'max'": 'medium',
+            'gpt-5-search-api unset': None,
+            'gpt-5-search-api False': None,
+            'gpt-5-search-api True': None,
+            "gpt-5-search-api 'minimal'": None,
+            "gpt-5-search-api 'low'": None,
+            "gpt-5-search-api 'medium'": None,
+            "gpt-5-search-api 'high'": None,
+            "gpt-5-search-api 'xhigh'": None,
+            "gpt-5-search-api 'max'": None,
+        }
     )
-    def test_thinking_resolves_to_accepted_effort(self, model_name: str, thinking: ThinkingLevel, expected: str):
-        """Not a VCR test: pins the resolution against each model's accepted efforts, which were verified live."""
-        params = ModelRequestParameters(thinking=thinking)
-        model = FunctionModel(_echo, profile=openai_model_profile(model_name))
 
-        assert OpenAIChatModel._translate_thinking(model, {}, params) == expected
 
-    def test_thinking_max_resolves_to_max_where_accepted(self):
-        """An accepted `max` is sent where the API takes it, and skipped where it doesn't."""
-        params = ModelRequestParameters(thinking='max')
-        efforts = frozenset[OpenAIReasoningEffort](('low', 'high', 'max'))
-        with_max = FunctionModel(
-            _echo,
-            profile=OpenAIModelProfile(
-                openai_reasoning_efforts=efforts, openai_chat_supports_max_reasoning_effort=True
-            ),
+@_SKIP_WITHOUT_OPENAI
+async def test_openai_chat_explicit_effort_and_sampling(allow_model_requests: None, request_capture: RequestCapture):
+    """An explicit `openai_reasoning_effort` goes out as given, and `thinking=False` keeps sampling parameters only
+    where it turns reasoning off."""
+    provider = OpenAIProvider(api_key='key', http_client=_rejecting_client(request_capture))
+    sol = OpenAIChatModel('gpt-5.6-sol', provider=provider)
+    o3 = OpenAIChatModel('o3', provider=provider)
+
+    explicit_low = await _sent(
+        request_capture, sol, OpenAIChatModelSettings(thinking=True, openai_reasoning_effort='low')
+    )
+    explicit_minimal = await _sent(
+        request_capture, sol, OpenAIChatModelSettings(thinking=True, openai_reasoning_effort='minimal')
+    )
+    disabled = await _sent(request_capture, sol, ModelSettings(thinking=False, temperature=0.5))
+    with pytest.warns(UserWarning, match='Sampling parameters'):
+        always_on = await _sent(request_capture, o3, ModelSettings(thinking=False, temperature=0.5))
+
+    assert [_request_fields(b) for b in (explicit_low, explicit_minimal, disabled, always_on)] == snapshot(
+        [
+            {'reasoning_effort': 'low'},
+            {'reasoning_effort': 'minimal'},
+            {'reasoning_effort': 'none', 'temperature': 0.5},
+            {'reasoning_effort': 'low'},
+        ]
+    )
+
+
+@_SKIP_WITHOUT_OPENAI
+async def test_openai_responses_reasoning(allow_model_requests: None, request_capture: RequestCapture):
+    """The Responses API's `reasoning`: effort per unified level, `context`, `'max'`, and `thinking_summary`."""
+    client = _rejecting_client(request_capture)
+    openai = OpenAIProvider(api_key='key', http_client=client)
+    vllm = VLLMProvider(base_url='http://localhost:8000/v1', api_key='key', http_client=client)
+    by_level: dict[str, Model] = {
+        'vllm-qwen3': OpenAIResponsesModel('Qwen/Qwen3-32B', provider=vllm),
+        'gpt-5.6-sol': OpenAIResponsesModel('gpt-5.6-sol', provider=openai),
+        'gpt-5': OpenAIResponsesModel('gpt-5', provider=openai),
+    }
+    sent: dict[str, JsonValue] = {}
+    for name, model in by_level.items():
+        for label, settings in _THINKING_SETTINGS.items():
+            sent[f'{name} {label}'] = (await _sent(request_capture, model, settings)).get('reasoning')
+
+    sol_61 = OpenAIResponsesModel('gpt-6.1-sol', provider=openai)
+    gpt_56 = OpenAIResponsesModel('gpt-5.6', provider=openai)
+    cases: dict[str, tuple[Model, ModelSettings]] = {
+        'explicit effort wins': (
+            by_level['gpt-5'],
+            OpenAIResponsesModelSettings(thinking=True, openai_reasoning_effort='high'),
+        ),
+        'explicit minimal not clamped': (
+            by_level['gpt-5.6-sol'],
+            OpenAIResponsesModelSettings(thinking=True, openai_reasoning_effort='minimal'),
+        ),
+        'summary with thinking': (sol_61, ModelSettings(thinking='high', thinking_summary=True)),
+        'summary, reasons by default': (sol_61, ModelSettings(thinking_summary=True)),
+        'summary, reasoning off': (gpt_56, ModelSettings(thinking=False, thinking_summary=True)),
+        'summary, cannot stop reasoning': (sol_61, ModelSettings(thinking=False, thinking_summary=True)),
+        'summary unset': (sol_61, ModelSettings(thinking=True)),
+        'summary false': (sol_61, ModelSettings(thinking=True, thinking_summary=False)),
+        'openai_reasoning_summary wins': (
+            sol_61,
+            OpenAIResponsesModelSettings(thinking=True, thinking_summary=True, openai_reasoning_summary='detailed'),
+        ),
+    }
+    for label, (model, settings) in cases.items():
+        sent[label] = (await _sent(request_capture, model, settings)).get('reasoning')
+
+    assert sent == snapshot(
+        {
+            'vllm-qwen3 unset': None,
+            'vllm-qwen3 False': {'effort': 'none'},
+            'vllm-qwen3 True': {'effort': 'medium'},
+            "vllm-qwen3 'minimal'": {'effort': 'minimal'},
+            "vllm-qwen3 'low'": {'effort': 'low'},
+            "vllm-qwen3 'medium'": {'effort': 'medium'},
+            "vllm-qwen3 'high'": {'effort': 'high'},
+            "vllm-qwen3 'xhigh'": {'effort': 'xhigh'},
+            "vllm-qwen3 'max'": {'effort': 'xhigh'},
+            'gpt-5.6-sol unset': {'context': 'all_turns'},
+            'gpt-5.6-sol False': {'effort': 'none', 'context': 'all_turns'},
+            'gpt-5.6-sol True': {'effort': 'medium', 'context': 'all_turns'},
+            "gpt-5.6-sol 'minimal'": {'effort': 'low', 'context': 'all_turns'},
+            "gpt-5.6-sol 'low'": {'effort': 'low', 'context': 'all_turns'},
+            "gpt-5.6-sol 'medium'": {'effort': 'medium', 'context': 'all_turns'},
+            "gpt-5.6-sol 'high'": {'effort': 'high', 'context': 'all_turns'},
+            "gpt-5.6-sol 'xhigh'": {'effort': 'xhigh', 'context': 'all_turns'},
+            "gpt-5.6-sol 'max'": {'effort': 'max', 'context': 'all_turns'},
+            'gpt-5 unset': None,
+            'gpt-5 False': {'effort': 'minimal'},
+            'gpt-5 True': {'effort': 'medium'},
+            "gpt-5 'minimal'": {'effort': 'minimal'},
+            "gpt-5 'low'": {'effort': 'low'},
+            "gpt-5 'medium'": {'effort': 'medium'},
+            "gpt-5 'high'": {'effort': 'high'},
+            "gpt-5 'xhigh'": {'effort': 'high'},
+            "gpt-5 'max'": {'effort': 'high'},
+            'explicit effort wins': {'effort': 'high'},
+            'explicit minimal not clamped': {'effort': 'minimal', 'context': 'all_turns'},
+            'summary with thinking': {'effort': 'high', 'context': 'all_turns', 'summary': 'auto'},
+            'summary, reasons by default': {'context': 'all_turns', 'summary': 'auto'},
+            'summary, reasoning off': {'effort': 'none', 'context': 'all_turns'},
+            'summary, cannot stop reasoning': {'effort': 'low', 'context': 'all_turns', 'summary': 'auto'},
+            'summary unset': {'effort': 'medium', 'context': 'all_turns'},
+            'summary false': {'effort': 'medium', 'context': 'all_turns'},
+            'openai_reasoning_summary wins': {'effort': 'medium', 'context': 'all_turns', 'summary': 'detailed'},
+        }
+    )
+
+
+@_SKIP_WITHOUT_OPENAI
+async def test_openrouter_reasoning(allow_model_requests: None, request_capture: RequestCapture):
+    """OpenRouter's `reasoning` body field from `thinking`, `thinking_summary` and `openrouter_reasoning`."""
+    provider = OpenRouterProvider(api_key='key', http_client=_rejecting_client(request_capture))
+    hybrid = OpenRouterModel('anthropic/claude-sonnet-5', provider=provider)
+
+    sent: dict[str, JsonValue] = {}
+    for label, settings in _THINKING_SETTINGS.items():
+        sent[f'claude-sonnet-5 {label}'] = _request_fields(await _sent(request_capture, hybrid, settings))
+    routes = [
+        'moonshotai/kimi-k2.6',
+        'qwen/qwen3-235b-a22b',
+        'z-ai/glm-4.6',
+        'anthropic/claude-sonnet-4.5',
+        'x-ai/grok-3-mini',
+        'openai/o3',
+        'openai/gpt-5',
+        'mistralai/magistral-medium-2509',
+        'deepseek/deepseek-r1',
+        'openai/gpt-oss-120b',
+    ]
+    for route in routes:
+        body = await _sent(request_capture, OpenRouterModel(route, provider=provider), ModelSettings(thinking=False))
+        sent[f'{route} False'] = _request_fields(body)
+
+    cases: dict[str, ModelSettings] = {
+        'summary false, no thinking': ModelSettings(thinking_summary=False),
+        'summary false, high': ModelSettings(thinking='high', thinking_summary=False),
+        'summary true': ModelSettings(thinking_summary=True),
+        'openrouter_reasoning wins over summary': OpenRouterModelSettings(
+            thinking_summary=False, openrouter_reasoning={'effort': 'low'}
+        ),
+    }
+    for label, settings in cases.items():
+        sent[label] = _request_fields(await _sent(request_capture, hybrid, settings))
+    body = await _sent(request_capture, hybrid, OpenAIChatModelSettings(thinking='high', openai_reasoning_effort='low'))
+    sent['openai_reasoning_effort beside thinking'] = _request_fields(body)
+
+    assert sent == snapshot(
+        {
+            'claude-sonnet-5 unset': {},
+            'claude-sonnet-5 False': {'reasoning': {'effort': 'none'}},
+            'claude-sonnet-5 True': {'reasoning': {'effort': 'medium', 'enabled': True}},
+            "claude-sonnet-5 'minimal'": {'reasoning': {'effort': 'low', 'enabled': True}},
+            "claude-sonnet-5 'low'": {'reasoning': {'effort': 'low', 'enabled': True}},
+            "claude-sonnet-5 'medium'": {'reasoning': {'effort': 'medium', 'enabled': True}},
+            "claude-sonnet-5 'high'": {'reasoning': {'effort': 'high', 'enabled': True}},
+            "claude-sonnet-5 'xhigh'": {'reasoning': {'effort': 'high', 'enabled': True}},
+            "claude-sonnet-5 'max'": {'reasoning': {'effort': 'max', 'enabled': True}},
+            'moonshotai/kimi-k2.6 False': {'reasoning': {'effort': 'none'}},
+            'qwen/qwen3-235b-a22b False': {'reasoning': {'effort': 'none'}},
+            'z-ai/glm-4.6 False': {'reasoning': {'effort': 'none'}},
+            'anthropic/claude-sonnet-4.5 False': {'reasoning': {'effort': 'none'}},
+            'x-ai/grok-3-mini False': {'reasoning': {'effort': 'none'}},
+            'openai/o3 False': {'reasoning': {'effort': 'low'}},
+            'openai/gpt-5 False': {'reasoning': {'effort': 'low'}},
+            'mistralai/magistral-medium-2509 False': {'reasoning': {'effort': 'low'}},
+            'deepseek/deepseek-r1 False': {'reasoning': {'effort': 'low'}},
+            'openai/gpt-oss-120b False': {'reasoning': {'effort': 'minimal'}},
+            'summary false, no thinking': {'reasoning': {'exclude': True}},
+            'summary false, high': {'reasoning': {'effort': 'high', 'enabled': True, 'exclude': True}},
+            'summary true': {},
+            'openrouter_reasoning wins over summary': {'reasoning': {'effort': 'low'}},
+            'openai_reasoning_effort beside thinking': {
+                'reasoning': {'effort': 'high', 'enabled': True},
+                'reasoning_effort': 'low',
+            },
+        }
+    )
+
+
+@_SKIP_WITHOUT_OPENAI
+async def test_cerebras_reasoning_effort_overrides(allow_model_requests: None, request_capture: RequestCapture):
+    """What wins on Cerebras: an explicit effort on a model that always reasons, and the deprecated disable."""
+    client = _rejecting_client(request_capture)
+    # Built through `openai_client=`, the other way to hand the provider a client.
+    provider = CerebrasProvider(
+        openai_client=AsyncOpenAI(base_url='https://api.cerebras.ai/v1', api_key='key', http_client=client)
+    )
+    gpt_oss = CerebrasModel('gpt-oss-120b', provider=provider)
+    glm = CerebrasModel('zai-glm-4.7', provider=provider)
+    by_level: dict[str, JsonValue] = {}
+    other_fields: dict[str, dict[str, JsonValue]] = {}
+    for model in (gpt_oss, glm, CerebrasModel('zai-glm-5.3', provider=provider)):
+        for label, settings in _THINKING_SETTINGS.items():
+            fields = _request_fields(await _sent(request_capture, model, settings))
+            by_level[f'{model.model_name} {label}'] = fields.pop('reasoning_effort', None)
+            # `thinking` changes the effort alone: every other field matches the `'unset'` request, which comes first.
+            assert fields == other_fields.setdefault(model.model_name, fields), label
+    assert other_fields == snapshot(
+        {'gpt-oss-120b': {}, 'zai-glm-4.7': {'clear_thinking': False}, 'zai-glm-5.3': {'clear_thinking': False}}
+    )
+    assert by_level == snapshot(
+        {
+            'gpt-oss-120b unset': None,
+            'gpt-oss-120b False': 'low',
+            'gpt-oss-120b True': None,
+            "gpt-oss-120b 'minimal'": None,
+            "gpt-oss-120b 'low'": None,
+            "gpt-oss-120b 'medium'": None,
+            "gpt-oss-120b 'high'": None,
+            "gpt-oss-120b 'xhigh'": None,
+            "gpt-oss-120b 'max'": None,
+            'zai-glm-4.7 unset': None,
+            'zai-glm-4.7 False': 'none',
+            'zai-glm-4.7 True': None,
+            "zai-glm-4.7 'minimal'": None,
+            "zai-glm-4.7 'low'": None,
+            "zai-glm-4.7 'medium'": None,
+            "zai-glm-4.7 'high'": None,
+            "zai-glm-4.7 'xhigh'": None,
+            "zai-glm-4.7 'max'": None,
+            'zai-glm-5.3 unset': None,
+            'zai-glm-5.3 False': 'low',
+            'zai-glm-5.3 True': 'high',
+            "zai-glm-5.3 'minimal'": 'low',
+            "zai-glm-5.3 'low'": 'low',
+            "zai-glm-5.3 'medium'": 'high',
+            "zai-glm-5.3 'high'": 'high',
+            "zai-glm-5.3 'xhigh'": 'max',
+            "zai-glm-5.3 'max'": 'max',
+        }
+    )
+
+    explicit = await _sent(
+        request_capture, gpt_oss, OpenAIChatModelSettings(thinking=False, openai_reasoning_effort='high')
+    )
+    with pytest.warns(PydanticAIDeprecationWarning, match='`cerebras_disable_reasoning` is deprecated'):
+        disable_over_thinking = await _sent(
+            request_capture, glm, CerebrasModelSettings(thinking=True, cerebras_disable_reasoning=True)
         )
-        without_max = FunctionModel(_echo, profile=OpenAIModelProfile(openai_reasoning_efforts=efforts))
-
-        assert OpenAIChatModel._translate_thinking(with_max, {}, params) == 'max'
-        assert OpenAIChatModel._translate_thinking(without_max, {}, params) == 'high'
-
-    def test_thinking_false_omitted_without_known_efforts_on_always_on_model(self):
-        """An always-on model whose accepted efforts aren't known (e.g. Qwen3 Thinking on vLLM) keeps its default."""
-        params = ModelRequestParameters(thinking=False)
-        model = FunctionModel(_echo, profile=OpenAIModelProfile(supports_thinking=True, thinking_always_enabled=True))
-
-        assert OpenAIChatModel._translate_thinking(model, {}, params) is openai_omit
-
-    def test_thinking_omitted_without_effort_knob(self):
-        """An empty set of accepted efforts means the model has no effort knob, so no level is sent."""
-        model = FunctionModel(
-            _echo,
-            profile=OpenAIModelProfile(
-                supports_thinking=True, thinking_always_enabled=True, openai_reasoning_efforts=frozenset()
-            ),
+    with pytest.warns(PydanticAIDeprecationWarning, match='`cerebras_disable_reasoning` is deprecated'):
+        disable_over_effort = await _sent(
+            request_capture, glm, {'cerebras_disable_reasoning': True, 'openai_reasoning_effort': 'low'}
         )
 
-        assert OpenAIChatModel._translate_thinking(model, {}, ModelRequestParameters(thinking=False)) is openai_omit
-        assert OpenAIChatModel._translate_thinking(model, {}, ModelRequestParameters(thinking='high')) is openai_omit
-
-    def test_thinking_false_keeps_reasoning_active_on_always_on_model(self):
-        """`thinking=False` on a model that can't stop reasoning still reasons, so it counts as thinking."""
-        params = ModelRequestParameters(thinking=False)
-        always_on = FunctionModel(_echo, profile=openai_model_profile('o3'))
-        can_disable = FunctionModel(_echo, profile=openai_model_profile('gpt-5.6-sol'))
-
-        assert OpenAIChatModel._request_thinks(always_on, {}, params) is True
-        assert OpenAIChatModel._request_thinks(can_disable, {}, params) is False
+    assert [_request_fields(b) for b in (explicit, disable_over_thinking, disable_over_effort)] == snapshot(
+        [
+            {'reasoning_effort': 'high'},
+            {'reasoning_effort': 'none', 'clear_thinking': False},
+            {'reasoning_effort': 'none', 'clear_thinking': False},
+        ]
+    )
 
 
-@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
-class TestOpenAIResponsesThinkingTranslation:
-    """Test OpenAI Responses model _translate_thinking translation."""
+@_SKIP_WITHOUT_OPENAI
+async def test_cerebras_model_settings_survive_repeated_requests(
+    allow_model_requests: None, request_capture: RequestCapture
+):
+    """The model's own `cerebras_*` settings reach every request, not only the first.
 
-    def test_thinking_true(self):
-        params = ModelRequestParameters(thinking=True)
-        settings: ModelSettings = {}
+    Through `direct.model_request`, which hands the model its own settings dict, so an in-place pop shows on the
+    second request. `Agent.run` hands it a copy, which hides that.
+    """
+    model = CerebrasModel(
+        'zai-glm-4.7',
+        provider=CerebrasProvider(api_key='key', http_client=_rejecting_client(request_capture)),
+        settings=CerebrasModelSettings(cerebras_clear_thinking=True, cerebras_disable_reasoning=True),
+    )
+    for _ in range(2):
+        with pytest.warns(PydanticAIDeprecationWarning, match='`cerebras_disable_reasoning` is deprecated'):
+            with pytest.raises(ModelHTTPError):
+                await model_request(model, [ModelRequest.user_text_prompt('hi')])
+    sent = [_request_fields(b) for b in request_capture.bodies()]
+    assert sent == snapshot(
+        [{'clear_thinking': True, 'reasoning_effort': 'none'}, {'clear_thinking': True, 'reasoning_effort': 'none'}]
+    )
 
-        model = FunctionModel(_echo)
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
-        assert result == snapshot({'effort': 'medium'})
 
-    def test_thinking_high(self):
-        params = ModelRequestParameters(thinking='high')
-        settings: ModelSettings = {}
+@_SKIP_WITHOUT_OPENAI
+async def test_snowflake_and_zai_thinking(allow_model_requests: None, request_capture: RequestCapture):
+    """Snowflake's Claude `reasoning` and Z.AI's `thinking`/`reasoning_effort`, per unified level."""
+    client = _rejecting_client(request_capture)
+    snowflake = SnowflakeModel(
+        'claude-sonnet-4-5', provider=SnowflakeProvider(account='probe', token='key', http_client=client)
+    )
+    zai = ZaiProvider(api_key='key', http_client=client)
+    sent: dict[str, JsonValue] = {}
+    for label, settings in _THINKING_SETTINGS.items():
+        sent[f'snowflake-claude {label}'] = _request_fields(await _sent(request_capture, snowflake, settings))
+    for name in ('glm-5.2', 'glm-5.3'):
+        model = ZaiModel(name, provider=zai)
+        for label, settings in _THINKING_SETTINGS.items():
+            body = await _sent(request_capture, model, settings)
+            sent[f'{name} {label}'] = _request_fields(body)
+    body = await _sent(request_capture, ZaiModel('glm-4-32b-0414-128k', provider=zai), ModelSettings(thinking=True))
+    sent['glm-4-32b (no thinking) True'] = _request_fields(body)
+    snowflake_gpt = SnowflakeModel(
+        'openai-gpt-5', provider=SnowflakeProvider(account='probe', token='key', http_client=client)
+    )
+    body = await _sent(request_capture, snowflake_gpt, ModelSettings(thinking='high'))
+    sent['snowflake-gpt-5 high'] = _request_fields(body)
+    assert sent == snapshot(
+        {
+            'snowflake-claude unset': {},
+            'snowflake-claude False': {},
+            'snowflake-claude True': {'temperature': 1, 'reasoning': {'effort': 'medium'}},
+            "snowflake-claude 'minimal'": {'temperature': 1, 'reasoning': {'effort': 'low'}},
+            "snowflake-claude 'low'": {'temperature': 1, 'reasoning': {'effort': 'low'}},
+            "snowflake-claude 'medium'": {'temperature': 1, 'reasoning': {'effort': 'medium'}},
+            "snowflake-claude 'high'": {'temperature': 1, 'reasoning': {'effort': 'high'}},
+            "snowflake-claude 'xhigh'": {'temperature': 1, 'reasoning': {'effort': 'high'}},
+            "snowflake-claude 'max'": {'temperature': 1, 'reasoning': {'effort': 'high'}},
+            'glm-5.2 unset': {'thinking': {'clear_thinking': False}},
+            'glm-5.2 False': {'thinking': {'type': 'disabled', 'clear_thinking': False}},
+            'glm-5.2 True': {'thinking': {'type': 'enabled', 'clear_thinking': False}},
+            "glm-5.2 'minimal'": {
+                'thinking': {'type': 'enabled', 'clear_thinking': False},
+                'reasoning_effort': 'minimal',
+            },
+            "glm-5.2 'low'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'low'},
+            "glm-5.2 'medium'": {
+                'thinking': {'type': 'enabled', 'clear_thinking': False},
+                'reasoning_effort': 'medium',
+            },
+            "glm-5.2 'high'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'high'},
+            "glm-5.2 'xhigh'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'xhigh'},
+            "glm-5.2 'max'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'max'},
+            'glm-5.3 unset': {'thinking': {'clear_thinking': False}},
+            'glm-5.3 False': {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'low'},
+            'glm-5.3 True': {'thinking': {'type': 'enabled', 'clear_thinking': False}},
+            "glm-5.3 'minimal'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'low'},
+            "glm-5.3 'low'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'low'},
+            "glm-5.3 'medium'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'high'},
+            "glm-5.3 'high'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'high'},
+            "glm-5.3 'xhigh'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'max'},
+            "glm-5.3 'max'": {'thinking': {'type': 'enabled', 'clear_thinking': False}, 'reasoning_effort': 'max'},
+            'glm-4-32b (no thinking) True': {},
+            'snowflake-gpt-5 high': {'reasoning_effort': 'high'},
+        }
+    )
 
-        model = FunctionModel(_echo)
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
-        assert result == snapshot({'effort': 'high'})
 
-    def test_thinking_false(self):
-        """thinking=False -> reasoning_effort='none'."""
-        params = ModelRequestParameters(thinking=False)
-        settings: ModelSettings = {}
+@_SKIP_WITHOUT_OPENAI
+async def test_chat_thinking_summary_body_fields(allow_model_requests: None, request_capture: RequestCapture):
+    """`thinking_summary=False` on Chat Completions hosts that declare a switch, and what an explicit body wins."""
+    client = _rejecting_client(request_capture)
+    vllm = OpenAIChatModel(
+        'Qwen/Qwen3-32B', provider=VLLMProvider(base_url='http://localhost:8000/v1', api_key='key', http_client=client)
+    )
+    cerebras = CerebrasProvider(api_key='key', http_client=client)
+    cases: dict[str, tuple[Model, ModelSettings]] = {
+        'vllm false': (vllm, ModelSettings(thinking_summary=False)),
+        'vllm explicit extra_body wins': (
+            vllm,
+            ModelSettings(thinking_summary=False, extra_body={'include_reasoning': True, 'top_k': 5}),
+        ),
+        'vllm unset': (vllm, ModelSettings()),
+        'vllm true': (vllm, ModelSettings(thinking_summary=True)),
+        'openai false': (
+            OpenAIChatModel('gpt-6.1-sol', provider=OpenAIProvider(api_key='key', http_client=client)),
+            ModelSettings(thinking_summary=False),
+        ),
+        'cerebras gpt-oss false': (
+            CerebrasModel('gpt-oss-120b', provider=cerebras),
+            ModelSettings(thinking_summary=False),
+        ),
+        'cerebras glm false': (CerebrasModel('zai-glm-4.7', provider=cerebras), ModelSettings(thinking_summary=False)),
+    }
+    sent: dict[str, JsonValue] = {}
+    for label, (model, settings) in cases.items():
+        body = await _sent(request_capture, model, settings)
+        sent[label] = _request_fields(body)
+    assert sent == snapshot(
+        {
+            'vllm false': {'include_reasoning': False},
+            'vllm explicit extra_body wins': {'include_reasoning': True, 'top_k': 5},
+            'vllm unset': {},
+            'vllm true': {},
+            'openai false': {},
+            'cerebras gpt-oss false': {'reasoning_format': 'hidden'},
+            'cerebras glm false': {'clear_thinking': False},
+        }
+    )
 
-        model = FunctionModel(_echo)
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
-        # 'none' is falsy for dict truthiness check, but the effort_map maps False -> 'none'
-        # which gets set as reasoning_effort. Then `if reasoning_effort:` is truthy for 'none'.
-        assert result == snapshot({'effort': 'none'})
 
-    def test_thinking_minimal_maps_to_low_for_gpt_5_6(self):
-        """Not a VCR test: pins the pre-request fallback for an effort GPT-5.6 does not support."""
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        model = FunctionModel(_echo, profile=openai_model_profile('gpt-5.6-sol'))
+@_SKIP_WITHOUT_OPENAI
+async def test_vllm_leaves_an_extra_body_it_cannot_merge_alone(allow_model_requests: None):
+    """A non-dict `extra_body` reaches the SDK as given. A mocked client, as the SDK can't send it."""
+    client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
+    model = OpenAIChatModel('Qwen/Qwen3-32B', provider=VLLMProvider(openai_client=client))
+    await Agent(model).run('hello', model_settings=ModelSettings(thinking_summary=False, extra_body=['opaque']))
+    assert get_mock_chat_completion_kwargs(client)[0]['extra_body'] == ['opaque']
 
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
 
-        assert result == snapshot({'effort': 'low', 'context': 'all_turns'})
-
-    def test_thinking_minimal_passes_through_when_supported(self):
-        """Not a VCR test: pins the capability-on side using a model that supports minimal effort."""
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        model = FunctionModel(_echo, profile=openai_model_profile('gpt-5'))
-
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
-
-        assert result == snapshot({'effort': 'minimal'})
-
-    def test_thinking_minimal_passes_through_with_sparse_profile(self):
-        """Not a VCR test: pins the default for sparse OpenAI-compatible profiles."""
-        params = ModelRequestParameters(thinking='minimal')
-        settings: ModelSettings = {}
-        model = FunctionModel(_echo, profile=OpenAIModelProfile())
-
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
-
-        assert result == snapshot({'effort': 'minimal'})
-
-    def test_provider_specific_takes_precedence(self):
-        params = ModelRequestParameters(thinking=True)
-        settings = {'openai_reasoning_effort': 'high'}
-
-        model = FunctionModel(_echo)
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
-        assert result == snapshot({'effort': 'high'})
-
-    def test_provider_specific_minimal_is_not_clamped(self):
-        params = ModelRequestParameters(thinking=True)
-        settings = {'openai_reasoning_effort': 'minimal'}
-        model = FunctionModel(
-            _echo,
-            profile=OpenAIModelProfile(openai_supports_minimal_reasoning_effort=False),
+@_SKIP_WITHOUT_OPENAI
+async def test_openrouter_summary_false_does_not_read_as_reasoning(
+    allow_model_requests: None, request_capture: RequestCapture
+):
+    """`thinking_summary=False` alone keeps an explicit forcing `tool_choice` on a Claude route."""
+    model = OpenRouterModel(
+        'anthropic/claude-opus-5',
+        provider=OpenRouterProvider(api_key='key', http_client=_rejecting_client(request_capture)),
+    )
+    tool = ToolDefinition(name='get_weather')
+    output_tool = ToolDefinition(name='final_result', kind='output')
+    with pytest.raises(ModelHTTPError):
+        await model_request(
+            model,
+            [ModelRequest.user_text_prompt('hi')],
+            model_settings=OpenRouterModelSettings(thinking_summary=False, tool_choice='required'),
+            model_request_parameters=ModelRequestParameters(function_tools=[tool], output_tools=[output_tool]),
         )
-
-        result = OpenAIResponsesModel._translate_thinking(model, settings, params)
-
-        assert result == snapshot({'effort': 'minimal'})
+    body = request_capture.body()
+    assert {k: body.get(k) for k in ('tool_choice', 'reasoning')} == snapshot(
+        {'tool_choice': 'required', 'reasoning': {'exclude': True}}
+    )
 
 
 @pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
@@ -803,199 +1162,6 @@ def _bedrock_model(profile: ModelProfile) -> BedrockConverseModel:
     client = MagicMock()
     client.meta.endpoint_url = 'https://bedrock-runtime.us-east-1.amazonaws.com'
     return BedrockConverseModel('test-model', provider=BedrockProvider(bedrock_client=client), profile=profile)
-
-
-@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
-class TestOpenRouterThinkingTranslation:
-    """Test OpenRouter unified thinking fallback in _openrouter_settings_to_openai_settings."""
-
-    def test_thinking_true(self):
-        settings = OpenRouterModelSettings()
-        params = ModelRequestParameters(thinking=True)
-        result = _openrouter_settings_to_openai_settings(settings, params)
-        extra_body: dict[str, Any] = result.get('extra_body') or {}  # type: ignore[assignment]
-        assert extra_body.get('reasoning') == {'effort': 'medium', 'enabled': True}
-
-    def test_thinking_high(self):
-        settings = OpenRouterModelSettings()
-        params = ModelRequestParameters(thinking='high')
-        result = _openrouter_settings_to_openai_settings(settings, params)
-        extra_body: dict[str, Any] = result.get('extra_body') or {}  # type: ignore[assignment]
-        assert extra_body.get('reasoning') == {'effort': 'high', 'enabled': True}
-
-    def test_thinking_false_emits_effort_none(self):
-        """`thinking=False` is forwarded as `reasoning.effort='none'` — the documented OpenRouter disable signal."""
-        settings = OpenRouterModelSettings()
-        params = ModelRequestParameters(thinking=False)
-        result = _openrouter_settings_to_openai_settings(settings, params)
-        extra_body: dict[str, Any] = result.get('extra_body') or {}  # type: ignore[assignment]
-        assert extra_body.get('reasoning') == {'effort': 'none'}
-
-    def test_thinking_false_emits_lowest_effort_when_always_enabled(self):
-        """A route that can't stop reasoning gets the lowest effort, without asking for reasoning to be enabled."""
-        settings = OpenRouterModelSettings()
-        params = ModelRequestParameters(thinking=False)
-        result = _openrouter_settings_to_openai_settings(settings, params, thinking_always_enabled=True)
-        extra_body: dict[str, Any] = result.get('extra_body') or {}  # type: ignore[assignment]
-        assert extra_body.get('reasoning') == {'effort': 'low'}
-
-    @pytest.mark.parametrize(
-        ('model_name', 'expected_always_enabled'),
-        [
-            # Hybrid routes — upstream can honor `effort='none'`; gate forwards `thinking=False`.
-            pytest.param('moonshotai/kimi-k2.6', False, id='kimi-k2-hybrid'),
-            pytest.param('qwen/qwen3-235b-a22b', False, id='qwen3-hybrid'),
-            pytest.param('z-ai/glm-4.6', False, id='glm-hybrid'),
-            pytest.param('anthropic/claude-sonnet-4.5', False, id='claude-hybrid'),
-            # Grok 3 Mini takes Grok 4.3's efforts, `'none'` included (verified live on xAI).
-            pytest.param('x-ai/grok-3-mini', False, id='grok-3-mini-hybrid'),
-            # Always-on routes — upstream cannot disable, so `thinking=False` sends the lowest effort,
-            # matching the same model's direct-route behavior.
-            pytest.param('openai/o3', True, id='o3-always-on'),
-            pytest.param('openai/gpt-5', True, id='gpt-5-always-on'),
-            pytest.param('mistralai/magistral-medium-2509', True, id='magistral-always-on'),
-            pytest.param('deepseek/deepseek-r1', True, id='deepseek-r1-always-on'),
-            # OpenRouter makes reasoning mandatory on gpt-oss, though it takes `effort='none'` elsewhere.
-            pytest.param('openai/gpt-oss-120b', True, id='gpt-oss-mandatory-on-openrouter'),
-        ],
-    )
-    def test_provider_profile_propagates_thinking_capability(self, model_name: str, expected_always_enabled: bool):
-        """OpenRouter's base profile sets `supports_thinking=True` so the gate forwards
-        `thinking` to the transformer for every routed model; `thinking_always_enabled`
-        propagates from the sub-profile via `merge_profile` so always-on upstream routes
-        send their lowest effort for `thinking=False` — matching their direct-route behavior
-        per the `ModelProfile.thinking_always_enabled` docstring."""
-        profile = OpenRouterProvider.model_profile(model_name)
-        assert profile is not None
-        assert profile.get('supports_thinking', False) is True
-        assert profile.get('thinking_always_enabled', False) is expected_always_enabled
-
-    def test_openai_reasoning_effort_passthrough(self):
-        """Explicit openai_reasoning_effort on OpenRouter is passed through."""
-        model = OpenRouterModel(
-            'openai/gpt-5',
-            provider=OpenRouterProvider(api_key='mock-api-key'),
-            profile=ModelProfile(supports_thinking=True),
-        )
-
-        settings: dict[str, Any] = {'openai_reasoning_effort': 'low'}
-        params = ModelRequestParameters(thinking='high')
-        result = model._translate_thinking(settings, params)
-        assert result == 'low'
-
-
-@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
-class TestCerebrasThinkingTranslation:
-    """Test Cerebras unified thinking fallback.
-
-    Disabling is emitted as the standard `reasoning_effort='none'` rather than the upstream-deprecated
-    `extra_body['disable_reasoning']`; other unified thinking levels are omitted because Cerebras reasons by default.
-    """
-
-    def test_thinking_false_sets_reasoning_effort_none(self):
-        settings = CerebrasModelSettings()
-        params = ModelRequestParameters(thinking=False)
-        result = _cerebras_settings_to_openai_settings(settings, params)
-        assert result.get('openai_reasoning_effort') == 'none'
-        assert 'extra_body' not in result
-
-    def test_thinking_false_sets_lowest_effort_when_always_enabled(self):
-        """gpt-oss can't turn reasoning off, so `thinking=False` sends its lowest documented effort."""
-        settings = CerebrasModelSettings()
-        params = ModelRequestParameters(thinking=False)
-        result = _cerebras_settings_to_openai_settings(settings, params, thinking_always_enabled=True)
-        assert result.get('openai_reasoning_effort') == 'low'
-
-    def test_thinking_false_keeps_explicit_effort_when_always_enabled(self):
-        """An explicit `openai_reasoning_effort` wins over the lowest effort `thinking=False` would send."""
-        settings: dict[str, Any] = {'openai_reasoning_effort': 'high'}
-        params = ModelRequestParameters(thinking=False)
-        result = _cerebras_settings_to_openai_settings(settings, params, thinking_always_enabled=True)
-        assert result.get('openai_reasoning_effort') == 'high'
-
-    def test_thinking_true_omits_reasoning_effort(self):
-        settings = CerebrasModelSettings()
-        params = ModelRequestParameters(thinking=True)
-        result = _cerebras_settings_to_openai_settings(settings, params)
-        assert 'openai_reasoning_effort' not in result
-
-    def test_thinking_effort_omits_reasoning_effort(self):
-        settings = CerebrasModelSettings()
-        params = ModelRequestParameters(thinking='high')
-        result = _cerebras_settings_to_openai_settings(settings, params)
-        assert 'openai_reasoning_effort' not in result
-
-    def test_explicit_cerebras_disable_takes_precedence(self):
-        settings = CerebrasModelSettings(cerebras_disable_reasoning=True)
-        params = ModelRequestParameters(thinking=True)
-        with pytest.warns(PydanticAIDeprecationWarning, match=r'`cerebras_disable_reasoning` is deprecated'):
-            result = _cerebras_settings_to_openai_settings(settings, params)
-        assert result.get('openai_reasoning_effort') == 'none'
-
-    def test_disable_overrides_explicit_reasoning_effort(self):
-        """Disabling reasoning wins over an explicit `openai_reasoning_effort`, forcing `'none'`."""
-        settings: dict[str, Any] = {'cerebras_disable_reasoning': True, 'openai_reasoning_effort': 'low'}
-        params = ModelRequestParameters()
-        with pytest.warns(PydanticAIDeprecationWarning, match=r'`cerebras_disable_reasoning` is deprecated'):
-            result = _cerebras_settings_to_openai_settings(settings, params)
-        assert result.get('openai_reasoning_effort') == 'none'
-
-    def test_explicit_openai_reasoning_effort_passthrough(self):
-        """Explicit openai_reasoning_effort on Cerebras is passed through."""
-        model = CerebrasModel(
-            'zai-glm-4.7',
-            provider=CerebrasProvider(api_key='mock-api-key'),
-            profile=ModelProfile(supports_thinking=True),
-        )
-
-        settings: dict[str, Any] = {'openai_reasoning_effort': 'low'}
-        params = ModelRequestParameters(thinking='high')
-        result = model._translate_thinking(settings, params)
-        assert result == 'low'
-
-    def test_clear_thinking_survives_repeated_requests(self):
-        """`prepare_request` must not mutate the model's own `settings` dict.
-
-        `merge_model_settings(self.settings, None)` returns `self.settings` by identity when there's no
-        run-level override, so popping `cerebras_clear_thinking` in place would drop it on the next request.
-        Driven through `prepare_request` rather than VCR because the footgun is a cross-request mutation of
-        in-memory settings that no single recorded request can exercise.
-        """
-        model = CerebrasModel(
-            'zai-glm-4.7',
-            provider=CerebrasProvider(api_key='mock-api-key'),
-            settings=CerebrasModelSettings(cerebras_clear_thinking=False),
-        )
-        params = ModelRequestParameters()
-
-        first, _ = model.prepare_request(None, params)
-        second, _ = model.prepare_request(None, params)
-
-        assert first is not None and second is not None
-        assert first.get('extra_body') == {'clear_thinking': False}
-        assert second.get('extra_body') == {'clear_thinking': False}
-        assert model._settings is not None
-        assert 'cerebras_clear_thinking' in model._settings
-
-    def test_disable_reasoning_survives_repeated_requests(self):
-        """Same non-mutation guarantee for the deprecated `cerebras_disable_reasoning` pop."""
-        model = CerebrasModel(
-            'zai-glm-4.7',
-            provider=CerebrasProvider(api_key='mock-api-key'),
-            settings=CerebrasModelSettings(cerebras_disable_reasoning=True),
-        )
-        params = ModelRequestParameters()
-
-        with pytest.warns(PydanticAIDeprecationWarning, match=r'`cerebras_disable_reasoning` is deprecated'):
-            first, _ = model.prepare_request(None, params)
-        with pytest.warns(PydanticAIDeprecationWarning, match=r'`cerebras_disable_reasoning` is deprecated'):
-            second, _ = model.prepare_request(None, params)
-
-        assert first is not None and second is not None
-        assert first.get('openai_reasoning_effort') == 'none'
-        assert second.get('openai_reasoning_effort') == 'none'
-        assert model._settings is not None
-        assert 'cerebras_disable_reasoning' in model._settings
 
 
 @pytest.mark.skipif(not xai_imports(), reason='xai_sdk not installed')
@@ -1739,134 +1905,10 @@ class TestGroqThinkingSummary:
         assert GroqModel._translate_thinking(reasoning_model, settings, ModelRequestParameters(), False) == 'raw'
 
 
-@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
-class TestOpenAIThinkingSummary:
-    """`thinking_summary` as the Responses API's `reasoning.summary`, and as provider fields on Chat Completions."""
-
-    @staticmethod
-    def _responses_model(model_name: str) -> OpenAIResponsesModel:
-        return OpenAIResponsesModel(model_name, provider=OpenAIProvider(api_key='mock-api-key'))
-
-    def test_responses_true_when_reasoning(self):
-        model = self._responses_model('gpt-6.1-sol')
-        result = model._translate_thinking({'thinking_summary': True}, ModelRequestParameters(thinking='high'))
-        assert result == snapshot({'effort': 'high', 'context': 'all_turns', 'summary': 'auto'})
-
-    def test_responses_true_on_a_model_that_reasons_by_default(self):
-        model = self._responses_model('gpt-6.1-sol')
-        result = model._translate_thinking({'thinking_summary': True}, ModelRequestParameters())
-        assert result == snapshot({'context': 'all_turns', 'summary': 'auto'})
-
-    def test_responses_true_without_reasoning_sends_nothing(self):
-        model = self._responses_model('gpt-5.6')
-        result = model._translate_thinking({'thinking_summary': True}, ModelRequestParameters(thinking=False))
-        assert result == snapshot({'effort': 'none', 'context': 'all_turns'})
-
-    def test_responses_true_on_a_model_that_cant_stop_reasoning(self):
-        """`thinking=False` still reasons at the lowest effort on GPT-6.1 Sol, so the summary is asked for."""
-        model = self._responses_model('gpt-6.1-sol')
-        result = model._translate_thinking({'thinking_summary': True}, ModelRequestParameters(thinking=False))
-        assert result == snapshot({'effort': 'low', 'context': 'all_turns', 'summary': 'auto'})
-
-    @pytest.mark.parametrize('thinking_summary', [None, False], ids=['unset', 'false'])
-    def test_responses_unset_or_false_sends_nothing(self, thinking_summary: bool | None):
-        """Summaries may require organization verification, so they're only requested with `True`."""
-        model = self._responses_model('gpt-6.1-sol')
-        settings: dict[str, Any] = {} if thinking_summary is None else {'thinking_summary': thinking_summary}
-        result = model._translate_thinking(settings, ModelRequestParameters(thinking=True))
-        assert result == snapshot({'effort': 'medium', 'context': 'all_turns'})
-
-    def test_responses_openai_reasoning_summary_wins(self):
-        model = self._responses_model('gpt-6.1-sol')
-        settings: dict[str, Any] = {'thinking_summary': True, 'openai_reasoning_summary': 'detailed'}
-        result = model._translate_thinking(settings, ModelRequestParameters(thinking=True))
-        assert result == snapshot({'effort': 'medium', 'context': 'all_turns', 'summary': 'detailed'})
-
-    @staticmethod
-    async def _chat_extra_body(model: OpenAIChatModel, settings: ModelSettings) -> object:
-        await Agent(model, model_settings=settings).run('hello')
-        return get_mock_chat_completion_kwargs(model.client)[0].get('extra_body')
-
-    async def test_vllm_false_excludes_reasoning(self, allow_model_requests: None):
-        mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
-        model = OpenAIChatModel('Qwen/Qwen3-32B', provider=VLLMProvider(openai_client=mock_client))
-        extra_body = await self._chat_extra_body(model, ModelSettings(thinking_summary=False))
-        assert extra_body == {'include_reasoning': False}
-
-    async def test_vllm_explicit_extra_body_wins(self, allow_model_requests: None):
-        mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
-        model = OpenAIChatModel('Qwen/Qwen3-32B', provider=VLLMProvider(openai_client=mock_client))
-        settings = ModelSettings(thinking_summary=False, extra_body={'include_reasoning': True, 'top_k': 5})
-        assert await self._chat_extra_body(model, settings) == {'include_reasoning': True, 'top_k': 5}
-
-    async def test_vllm_leaves_an_extra_body_it_cannot_merge_alone(self, allow_model_requests: None):
-        mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
-        model = OpenAIChatModel('Qwen/Qwen3-32B', provider=VLLMProvider(openai_client=mock_client))
-        settings = ModelSettings(thinking_summary=False, extra_body=['opaque'])
-        assert await self._chat_extra_body(model, settings) == ['opaque']
-
-    @pytest.mark.parametrize('thinking_summary', [None, True], ids=['unset', 'true'])
-    async def test_vllm_unset_or_true_sends_nothing(self, allow_model_requests: None, thinking_summary: bool | None):
-        mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
-        model = OpenAIChatModel('Qwen/Qwen3-32B', provider=VLLMProvider(openai_client=mock_client))
-        settings = ModelSettings() if thinking_summary is None else ModelSettings(thinking_summary=thinking_summary)
-        assert await self._chat_extra_body(model, settings) is None
-
-    async def test_openai_chat_false_sends_nothing(self, allow_model_requests: None):
-        """OpenAI's Chat Completions API has no switch, so only providers that declare one send anything."""
-        mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
-        model = OpenAIChatModel('gpt-6.1-sol', provider=OpenAIProvider(openai_client=mock_client))
-        assert await self._chat_extra_body(model, ModelSettings(thinking_summary=False)) is None
-
-    @pytest.mark.parametrize(
-        ('model_name', 'expected'),
-        [('gpt-oss-120b', {'reasoning_format': 'hidden'}), ('zai-glm-4.7', {'clear_thinking': False})],
-    )
-    async def test_cerebras_false_hides_reasoning_only_on_gpt_oss(
-        self, allow_model_requests: None, model_name: str, expected: dict[str, object]
-    ):
-        """Cerebras' other models reject `reasoning_format`."""
-        mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
-        model = CerebrasModel(model_name, provider=CerebrasProvider(openai_client=mock_client))
-        assert await self._chat_extra_body(model, ModelSettings(thinking_summary=False)) == expected
-
-
-@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
-class TestOpenRouterThinkingSummary:
-    """`thinking_summary=False` as OpenRouter's `reasoning.exclude`."""
-
-    def test_false_without_thinking(self):
-        result = _openrouter_settings_to_openai_settings(
-            OpenRouterModelSettings(thinking_summary=False), ModelRequestParameters()
-        )
-        assert result.get('extra_body') == {'reasoning': {'exclude': True}}
-        # Kept off `openrouter_reasoning`, where it would read as a request to reason.
-        assert 'openrouter_reasoning' not in result
-
-    def test_false_with_thinking(self):
-        result = _openrouter_settings_to_openai_settings(
-            OpenRouterModelSettings(thinking_summary=False), ModelRequestParameters(thinking='high')
-        )
-        assert result.get('extra_body') == {'reasoning': {'effort': 'high', 'enabled': True, 'exclude': True}}
-
-    def test_true_sends_nothing(self):
-        """OpenRouter returns reasoning unless excluded."""
-        result = _openrouter_settings_to_openai_settings(
-            OpenRouterModelSettings(thinking_summary=True), ModelRequestParameters()
-        )
-        assert result.get('extra_body') == {}
-
-    def test_openrouter_reasoning_wins(self):
-        settings = OpenRouterModelSettings(thinking_summary=False, openrouter_reasoning={'effort': 'low'})
-        result = _openrouter_settings_to_openai_settings(settings, ModelRequestParameters())
-        assert result.get('extra_body') == {'reasoning': {'effort': 'low'}}
-
-
 # ---------------------------------------------------------------------------
 # Every effort level through every provider mapping
 # ---------------------------------------------------------------------------
 
-_SKIP_WITHOUT_OPENAI = pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 _SKIP_WITHOUT_ANTHROPIC = pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed')
 _SKIP_WITHOUT_GOOGLE = pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
 _SKIP_WITHOUT_BEDROCK = pytest.mark.skipif(not bedrock_imports(), reason='boto3 not installed')
@@ -1881,64 +1923,6 @@ class EffortMapping:
 
 
 EFFORT_MAPPINGS = [
-    pytest.param(
-        EffortMapping(
-            lambda level: OpenAIChatModel._translate_thinking(
-                FunctionModel(_echo), {}, ModelRequestParameters(thinking=level)
-            ),
-            {'minimal': 'minimal', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'xhigh', 'max': 'xhigh'},
-        ),
-        id='openai-chat',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: OpenAIChatModel._translate_thinking(
-                FunctionModel(_echo, profile=OpenAIModelProfile(openai_chat_supports_max_reasoning_effort=True)),
-                {},
-                ModelRequestParameters(thinking=level),
-            ),
-            {'minimal': 'minimal', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'xhigh', 'max': 'max'},
-        ),
-        id='openai-chat-max',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: OpenAIResponsesModel._translate_thinking(
-                FunctionModel(_echo), {}, ModelRequestParameters(thinking=level)
-            ),
-            {
-                'minimal': {'effort': 'minimal'},
-                'low': {'effort': 'low'},
-                'medium': {'effort': 'medium'},
-                'high': {'effort': 'high'},
-                'xhigh': {'effort': 'xhigh'},
-                'max': {'effort': 'xhigh'},
-            },
-        ),
-        id='openai-responses',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: OpenAIResponsesModel._translate_thinking(
-                FunctionModel(_echo, profile=OpenAIModelProfile(openai_responses_supports_max_reasoning_effort=True)),
-                {},
-                ModelRequestParameters(thinking=level),
-            ),
-            {
-                'minimal': {'effort': 'minimal'},
-                'low': {'effort': 'low'},
-                'medium': {'effort': 'medium'},
-                'high': {'effort': 'high'},
-                'xhigh': {'effort': 'xhigh'},
-                'max': {'effort': 'max'},
-            },
-        ),
-        id='openai-responses-max',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
     pytest.param(
         EffortMapping(
             lambda level: resolve_anthropic_effort(level, supports_xhigh=True, supports_max=True),
@@ -2029,61 +2013,6 @@ EFFORT_MAPPINGS = [
         ),
         id='cohere',
         marks=pytest.mark.skipif(not cohere_imports(), reason='cohere not installed'),
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: _SNOWFLAKE_REASONING_EFFORT_MAP[level],
-            {'minimal': 'low', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'high', 'max': 'high'},
-        ),
-        id='snowflake',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: _OPENROUTER_EFFORT_MAP[level],
-            {'minimal': 'low', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'high', 'max': 'max'},
-        ),
-        id='openrouter',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: _zai_settings_to_openai_settings(
-                {},
-                ModelRequestParameters(thinking=level),
-                supports_thinking=False,
-                thinking_always_enabled=False,
-                supports_reasoning_effort=True,
-            ).get('extra_body'),
-            {
-                level: {'thinking': {'type': 'enabled'}, 'reasoning_effort': level}
-                for level in ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
-            },
-        ),
-        id='zai-glm-5.2',
-        marks=_SKIP_WITHOUT_OPENAI,
-    ),
-    pytest.param(
-        EffortMapping(
-            lambda level: _zai_settings_to_openai_settings(
-                {},
-                ModelRequestParameters(thinking=level),
-                supports_thinking=False,
-                thinking_always_enabled=True,
-                supports_reasoning_effort=True,
-                reasoning_effort_mapping=_GLM_5_3_REASONING_EFFORT_MAPPING,
-            ).get('extra_body'),
-            {
-                'minimal': {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'low'},
-                'low': {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'low'},
-                'medium': {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'high'},
-                'high': {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'high'},
-                'xhigh': {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'max'},
-                'max': {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'max'},
-            },
-        ),
-        id='zai-glm-5.3',
-        marks=_SKIP_WITHOUT_OPENAI,
     ),
     pytest.param(
         EffortMapping(
@@ -2543,6 +2472,16 @@ async def test_cross_scope_thinking_override_warning_matches_the_wire(
         assert cross_scope_warnings == []
 
 
+def _vllm_probe(settings: ModelSettings | None) -> Probe:
+    return http_probe(
+        lambda c: OpenAIChatModel(
+            'qwen3',
+            provider=VLLMProvider(base_url='http://localhost:8000/v1', api_key=PROBE_KEY, http_client=c),
+            settings=settings,
+        )
+    )
+
+
 _CROSS_SCOPE_SUMMARY_CASES = [
     _CrossScopeCase(
         'anthropic-thinking-display',
@@ -2651,6 +2590,34 @@ _CROSS_SCOPE_SUMMARY_CASES = [
         marks=_SKIP_WITHOUT_OPENAI,
     ),
     _CrossScopeCase(
+        'vllm-include-reasoning',
+        _vllm_probe,
+        lambda: ModelSettings(extra_body={'include_reasoning': True}),
+        False,
+        lambda p: p['body'].get('include_reasoning') is False,
+        overrides=True,
+        marks=_SKIP_WITHOUT_OPENAI,
+    ),
+    _CrossScopeCase(
+        # Only `False` is translated, so a `True` has nothing to be replaced.
+        'vllm-include-reasoning-true',
+        _vllm_probe,
+        lambda: ModelSettings(extra_body={'include_reasoning': True}),
+        True,
+        lambda p: p['body'].get('include_reasoning') is False,
+        overrides=False,
+        marks=_SKIP_WITHOUT_OPENAI,
+    ),
+    _CrossScopeCase(
+        'vllm-unrelated-extra-body',
+        _vllm_probe,
+        lambda: ModelSettings(extra_body={'top_k': 5}),
+        False,
+        lambda p: p['body'].get('include_reasoning') is False,
+        overrides=False,
+        marks=_SKIP_WITHOUT_OPENAI,
+    ),
+    _CrossScopeCase(
         'bedrock-anthropic-thinking-display',
         _bedrock_probe('us.anthropic.claude-opus-5-5'),
         lambda: BedrockModelSettings(bedrock_thinking_display='omitted'),
@@ -2747,28 +2714,6 @@ def test_bedrock_settings_not_overriding_thinking_summary(variant: Any, settings
     """
     model = _bedrock_model(BedrockModelProfile(bedrock_thinking_variant=variant, supports_thinking=True))
     assert model._settings_overriding_thinking_summary(settings) == ()
-
-
-@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
-@pytest.mark.parametrize(
-    ('thinking_summary', 'extra_body', 'expected'),
-    [
-        (False, {'include_reasoning': True}, ('extra_body',)),
-        # Only `False` is translated, so a `True` has nothing to be replaced.
-        (True, {'include_reasoning': True}, ()),
-        (False, {'top_k': 5}, ()),
-        (False, None, ()),
-    ],
-)
-def test_openai_chat_extra_body_overriding_thinking_summary(
-    thinking_summary: bool, extra_body: Any, expected: tuple[str, ...]
-):
-    """On vLLM, a request's own `include_reasoning` in `extra_body` wins over `thinking_summary=False`."""
-    model = OpenAIChatModel('qwen3', provider=VLLMProvider(base_url='http://localhost:8000/v1', api_key=PROBE_KEY))
-    settings: dict[str, Any] = {'thinking_summary': thinking_summary}
-    if extra_body is not None:
-        settings['extra_body'] = extra_body
-    assert model._settings_overriding_thinking_summary(settings) == expected
 
 
 async def test_thinking_summary_on_a_model_without_a_switch_is_silent(allow_model_requests: None):
@@ -2994,20 +2939,3 @@ class TestCrossScopeThinkingOverrideWarning:
             "instead of `thinking`, or remove it from the model's `settings`."
         ]
         assert get_mock_chat_completion_kwargs(client)[0]['reasoning_effort'] == 'low'
-
-
-@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
-@pytest.mark.parametrize(('thinking', 'reasoning_effort'), [(False, 'none'), ('high', 'high')])
-async def test_ollama_gemma_4_maps_thinking(
-    allow_model_requests: None, thinking: ThinkingLevel, reasoning_effort: str
-) -> None:
-    """Gemma 4 on Ollama takes unified `thinking` as `reasoning_effort`, through the Google family profile.
-
-    Mocked because no Ollama Cloud key is available to record Gemma 4 with.
-    """
-    client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='4', role='assistant')))
-    model = OllamaModel('gemma4:31b', provider=OllamaProvider(openai_client=client))
-
-    await Agent(model).run('What is 2+2?', model_settings=ModelSettings(thinking=thinking))
-
-    assert get_mock_chat_completion_kwargs(client)[0]['reasoning_effort'] == reasoning_effort

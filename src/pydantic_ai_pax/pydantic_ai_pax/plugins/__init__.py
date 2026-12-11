@@ -966,7 +966,11 @@ class SessionEnd:
 
 @dataclass(kw_only=True)
 class TurnStart:
-    """A prompt was submitted. Edit `text` or call `cancel()` before the agent sees it."""
+    """A prompt was submitted. Edit `text` or call `cancel()` before the agent sees it.
+
+    After `on_turn_start`, `$MODEL[+EFFORT]`/`+EFFORT` words the prompt still holds are applied
+    for that turn and removed before the model sees the prompt; `TurnEnd.text` is this prompt.
+    """
 
     text: str
     automated: bool = False
