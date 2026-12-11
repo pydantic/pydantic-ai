@@ -1103,9 +1103,11 @@ async def test_new_messages_follow_processors_that_trim_the_history() -> None:
         await _consume_until(aiter(session), _is_turn_complete)
         await _until(lambda: _processed(session))
         assert session.all_messages()[0] is _SECRET_HISTORY[1]
+        assert session.new_messages() == session.all_messages()[1:]
         assert _replies(session.new_messages()) == ['One.']
 
     assert session.result is not None
+    assert session.result.new_messages() == session.result.all_messages()[1:]
     assert _replies(session.result.new_messages()) == ['One.']
 
 
