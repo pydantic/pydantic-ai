@@ -1146,17 +1146,14 @@ class TestWebSocketGuard:
         monkeypatch: pytest.MonkeyPatch,
         kinds: frozenset[egress_module.RequestKind],
     ):
-        lookups: list[str] = []
+        async def no_lookup(host: str) -> tuple[str, ...]:  # pragma: no cover
+            raise AssertionError(host)
 
-        async def record(host: str) -> tuple[str, ...]:
-            lookups.append(host)
-            return ('127.0.0.1',)
-
-        monkeypatch.setattr(egress_module, 'getaddrinfo', record)
+        monkeypatch.setattr(egress_module, 'getaddrinfo', no_lookup)
         policy = EgressPolicy(blocked_domains=['evil.example'], resolved_kinds=kinds)
         async with CDPBrowserToolset[None](policy=policy):
             reply = await socks_reply(proxy_port(chrome), name('evil.example', echo_server.port))
-        assert (reply, lookups, echo_server.connections) == (b'\x05\x02', [], [])
+        assert (reply, echo_server.connections) == (b'\x05\x02', [])
 
     async def test_a_name_connects_to_the_addresses_the_policy_checked(
         self, chrome: FakeChrome, echo_server: EchoServer, monkeypatch: pytest.MonkeyPatch
