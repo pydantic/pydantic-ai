@@ -315,6 +315,7 @@ OpenAIChatCompatibleProvider = TypeAliasType(
         'crusoe',
         'deepseek',
         'fireworks',
+        # TODO(v3): remove `'github'`
         'github',
         'github-copilot',
         'heroku',

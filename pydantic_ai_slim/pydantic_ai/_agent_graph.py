@@ -1334,6 +1334,17 @@ def _keep_capability_loads(
     return restate_loaded_instructions(original, messages), kept_from
 
 
+def _can_serve(root: AbstractCapability[Any], ctx: RunContext[Any], requested: RequestedCompaction) -> bool:
+    """Whether a capability of the run can compact for `requested`: one it's scoped to, unless it has a fallback."""
+    if not root._handles_compact_history(ctx):  # pyright: ignore[reportPrivateUsage]
+        return False
+    return (
+        requested.capabilities is None
+        or requested.fallback
+        or root._handles_compaction_for(ctx, requested.capabilities)  # pyright: ignore[reportPrivateUsage]
+    )
+
+
 def _latest_context_tokens(messages: Sequence[_messages.ModelMessage]) -> int | None:
     """The context size the latest response in `messages` reported, or `None` without one."""
     latest = next((message for message in reversed(messages) if isinstance(message, _messages.ModelResponse)), None)
@@ -5181,9 +5192,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # also covers a batch request waiting for its batch's result: it's a suspended response the step resumes.
         if requested is None or resumed_response(prepared.messages) is not None:
             return
-        if not ctx.deps.root_capability._handles_compact_history(run_context):  # pyright: ignore[reportPrivateUsage]
+        root = ctx.deps.root_capability
+        if not _can_serve(root, run_context, requested):
             # Nothing could serve it, so no compaction starts: a start event would never be followed by an end.
-            # An overflow only gets here when a hook can run (see `_overflow_retry`), so this is a pending request.
+            # An overflow only gets here when a hook can run (see `_overflow_retry`), and any capability may
+            # serve it, so this is a pending request.
             assert pending is not None
             requests.drop_unserved(pending)
             return
@@ -5214,13 +5227,15 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         request = CompactionRequest(
             reason=requested.reason,
             focus=requested.focus,
+            capabilities=requested.capabilities,
+            fallback=requested.fallback,
             messages=list(view.messages),
             conversation_request=CompactionModelRequest(
                 model=model, settings=prepared.model_settings, parameters=prepared.model_request_parameters
             ),
         )
         try:
-            result = await ctx.deps.root_capability.compact_history(run_context, request)
+            result = await root._compact_history_for(run_context, request)  # pyright: ignore[reportPrivateUsage]
         except exceptions.ModelAPIError as error:
             # A failed attempt, like an error from the model it's for, so `ModelFallback` can move on to another one.
             compaction.error = error
@@ -6017,7 +6032,6 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     Listed by tool name and ID, once per answered call. A model can give several calls the same ID; ones that
     also share a tool name are matched to their results in order.
     """
-
     _wrapped_events_iterator: AsyncIterator[_messages.AgentStreamEvent] | None = field(
         default=None, init=False, repr=False
     )

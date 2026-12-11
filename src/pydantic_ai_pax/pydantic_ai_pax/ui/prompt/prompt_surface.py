@@ -379,6 +379,10 @@ class PromptSurface(io.StringIO):
                 self._paint(modes=True)
 
     def _paint(self, *, modes: bool = False) -> None:
+        with self.transcript.painting():
+            self._paint_inner(modes=modes)
+
+    def _paint_inner(self, *, modes: bool = False) -> None:
         width, height = self._geometry()
         if not self.full_screen and self._paint_compact(modes=modes, width=width, height=height):
             return
@@ -442,10 +446,11 @@ class PromptSurface(io.StringIO):
     def _unprinted(self, *, width: int, limit: int) -> list[str] | None:
         """The transcript rows not yet in the terminal's scrollback, or `None` once there are `limit` of them."""
         shown: list[str] = []
-        for item in self.transcript.unprinted():
-            shown += self.transcript.rows(item, width=width)
-            if len(shown) >= limit:
-                return None
+        with self.transcript.painting():
+            for item in self.transcript.unprinted():
+                shown += self.transcript.rows(item, width=width)
+                if len(shown) >= limit:
+                    return None
         return shown
 
     def _paint_inline(self, lines: list[str], *, modes: bool, width: int, height: int) -> None:

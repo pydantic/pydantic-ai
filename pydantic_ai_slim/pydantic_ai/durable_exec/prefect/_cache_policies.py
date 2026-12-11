@@ -24,6 +24,7 @@ from pydantic_ai.messages import (
     ModelRequestAttempt,
     ModelResponse,
     RunInstructionSource,
+    ToolReturnPart,
     ToolsetInstructionSource,
 )
 from pydantic_ai.models import ModelRequestParameters
@@ -287,9 +288,9 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
 
 
 def _unset_newer_fields(obj: object) -> frozenset[str]:
-    """Fields added after keys were first pinned, left out while unset so the keys stay what they were before.
+    """Fields added after keys were first computed, left out while unset so keys stay what they were before them.
 
-    A set value stays in the key, since it changes what the task does or returns.
+    One independent check per field: an object can have several of them unset at once.
     """
     unset: set[str] = set()
     if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
@@ -305,6 +306,8 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset.add('pricing_provider')
     if isinstance(obj, ToolDefinition) and obj.annotations is None:
         unset.add('annotations')
+    if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
+        unset.add('answered_by')
     return frozenset(unset)
 
 

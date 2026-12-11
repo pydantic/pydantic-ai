@@ -32,7 +32,8 @@ Each capability package should normally have:
   docs with relative `.md` links (`../toolsets.md`), links its
   source module, and -- where the capability exposes a public class -- may end
   with a `::: pydantic_ai_harness.<Class>` autodoc block. The README and this
-  page are kept in sync (see [Semantic Parity](docs-conventions.md#semantic-parity)).
+  page are kept in sync (see [Semantic Parity](docs-conventions.md#semantic-parity)),
+  and each has a `## Telemetry` section (see [Telemetry](#telemetry)).
 - an entry in the `pydantic-ai-harness` agent skill
   (`src/pydantic_ai_harness/pydantic_ai_harness/.agents/skills/pydantic-ai-harness/`): a row in the
   `SKILL.md` routing tables and a section in the matching `references/` file
@@ -475,8 +476,12 @@ operator reading a trace and a developer reading the code name the same outcome 
 Code that still calls `ctx.tracer.start_span` or `start_as_current_span` predates these functions and
 moves onto them in follow-ups; don't copy it.
 
-Document the spans and their attributes in both the capability README and the docs page, and cover
-them in tests like any other public behavior.
+Document the spans and their attributes in a `## Telemetry` section of both the capability README and
+the docs page, and cover them in tests like any other public behavior. List the spans, span attributes
+(and which need `include_content`), decisions, `execute_tool` attributes, events and callbacks, and extra
+model or network calls. A capability that adds nothing says so in the section and why, for example "its
+work is ordinary tool calls, which the core `execute_tool` spans show". `tests/harness/test_docs_parity.py`
+requires the heading.
 
 ## CI And Dependency Footprint
 
@@ -491,7 +496,7 @@ When a capability needs machinery of that weight:
 - Keep its runtime dependency behind the capability's own extra, so importing the
   root package never pulls it in (see "Capability Submodules And Exports").
 - Scope its expensive CI job to the capability. The `detect` step of the
-  `harness-integration-changes` job runs `git diff` over each heavy job's paths,
+  `harness-integration-changes` job runs `git diff-tree` over each heavy job's paths,
   between the commit a change was built on and the commit CI runs (for a PR, its
   merge commit's first parent and the merge commit), and the heavy job runs only
   when a PR, merge group or branch push touched them. Run the heavy job
