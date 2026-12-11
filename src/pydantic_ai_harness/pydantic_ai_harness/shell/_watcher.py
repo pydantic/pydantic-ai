@@ -55,6 +55,12 @@ _AUTOMATIC_NOTIFICATION_HINT = (
     'whose supervisor was killed, give no notice. Check those yourself.'
 )
 
+_DEFAULT_TOOLS_NOTIFICATION_HINT = (
+    'Background shell jobs you start in this session notify you automatically when they finish; do not poll '
+    'in a loop waiting for one. Jobs started before a restart, or whose supervisor was killed, give no notice. '
+    'Check those yourself.'
+)
+
 _DeliverCompletion = Callable[['_CompletedJob', PendingMessagePriority], str | None]
 
 
@@ -125,13 +131,15 @@ def _completion_part(completion: _CompletedJob) -> ShellJobFinishedPart:
     )
 
 
-def _has_background_shell(ctx: RunContext[object]) -> bool:
-    """Whether an active `Shell` capability on `ctx` offers background jobs (`shell` or `start_command`)."""
+def _launch_tool_kinds(ctx: RunContext[object]) -> tuple[bool, bool]:
+    """Which background launch tools an active `Shell` capability on `ctx` offers: (`shell`, `start_command`)."""
     active = ctx.active_capability_ids
-    return any(
-        isinstance(cap, Shell) and ('shell' in cap.tools or 'start_command' in cap.tools) and cap_id in active
-        for cap_id, cap in ctx.capabilities.items()
-    )
+    has_shell = has_start = False
+    for cap_id, cap in ctx.capabilities.items():
+        if isinstance(cap, Shell) and cap_id in active:
+            has_shell = has_shell or 'shell' in cap.tools
+            has_start = has_start or 'start_command' in cap.tools
+    return has_shell, has_start
 
 
 class ShellJobWatcher:
@@ -525,7 +533,9 @@ class ShellJobReports(AbstractCapability[object]):
         """Tell the model about automatic background-job notifications when active, cache-safely."""
 
         def _instructions(ctx: RunContext[object]) -> InstructionPart:
-            text = _AUTOMATIC_NOTIFICATION_HINT if (self.watcher.active and _has_background_shell(ctx)) else ''
+            has_shell, has_start = _launch_tool_kinds(ctx) if self.watcher.active else (False, False)
+            hint = _AUTOMATIC_NOTIFICATION_HINT if has_shell else _DEFAULT_TOOLS_NOTIFICATION_HINT
+            text = hint if (has_shell or has_start) else ''
             return InstructionPart(text, dynamic=True, name='notifications', on_change='append')
 
         return _instructions

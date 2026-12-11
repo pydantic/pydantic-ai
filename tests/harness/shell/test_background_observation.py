@@ -573,6 +573,36 @@ class TestShellBackgroundEvents:
             ).run('resumed', conversation_id='conv-1')
         assert 'Jobs started before a restart' in resumed_instructions[0]
 
+    async def test_shell_job_reports_instructions_default_tools_wording(self, tmp_path: Path) -> None:
+        """With the default `Shell()` tools (no `shell`), the instructions state automatic notification without the `shell`-description override."""
+        instructions: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            instructions.append(info.instructions or '')
+            return ModelResponse(parts=[TextPart('ok')])
+
+        watcher = ShellJobWatcher(
+            conversation_id=lambda: 'conv-1',
+            can_wake=lambda: True,
+            wake=lambda: None,
+        )
+        agent = Agent(
+            streamed(respond),
+            capabilities=[
+                Shell(working_dir=tmp_path, denied_commands=[]),
+                watcher.reports(),
+            ],
+        )
+        async with watcher.opened():
+            await agent.run('default-tools', conversation_id='conv-1')
+
+        assert 'Despite what the `shell` tool description says' not in instructions[0]
+        assert (
+            'Background shell jobs you start in this session notify you automatically when they finish'
+            in instructions[0]
+        )
+        assert 'Jobs started before a restart' in instructions[0]
+
     @_requires_posix
     async def test_failed_stop_or_check_does_not_emit_collected_event(self, tmp_path: Path) -> None:
         """If `stop_command`'s kill or `check_command`'s read fails, `CommandCollectedEvent` is not emitted."""
