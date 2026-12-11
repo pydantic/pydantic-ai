@@ -1,4 +1,4 @@
-"""Desktop notifications stay optional and do not expose conversation content."""
+"""Notifications stay optional and carry no conversation content, over the desktop notifier locally and OSC 9 over SSH, tmux, or fallback."""
 
 import io
 import subprocess
