@@ -19,7 +19,7 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, AgentRunResultEvent
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, WrapperCapability
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -167,6 +167,35 @@ async def test_plan_tool_calls_run_alone_only_where_tools_run_in_workflow_code(
     await agent.run('plan')
 
     assert sequential and set(sequential.values()) == {expected}
+
+
+@pytest.mark.parametrize(
+    ('wrapped', 'per_run'),
+    [
+        pytest.param(False, True, id='passed-per-run'),
+        pytest.param(True, True, id='wrapped-passed-per-run'),
+        pytest.param(True, False, id='wrapped-on-the-agent'),
+    ],
+)
+async def test_plan_tool_calls_run_alone_under_an_engine_found_through_the_run(wrapped: bool, per_run: bool) -> None:
+    """The workflow-code check finds an engine passed to `run(capabilities=...)`, and one inside a wrapper."""
+    sequential: dict[str, bool] = {}
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sequential.update({tool.name: tool.sequential for tool in info.function_tools})
+        return ModelResponse(parts=[TextPart('done')])
+
+    durability: AbstractCapability[None] = RecordingDurability()
+    if wrapped:
+        durability = WrapperCapability[None](wrapped=durability)
+    capabilities: list[AbstractCapability[None]] = [Planning[None]()]
+    if not per_run:
+        capabilities.append(durability)
+    agent = Agent(FunctionModel(respond), name='sequential_plan', deps_type=type(None), capabilities=capabilities)
+
+    await agent.run('plan', capabilities=[durability] if per_run else None)
+
+    assert sequential and set(sequential.values()) == {True}
 
 
 class YieldingPlanStore(InMemoryPlanStore):
@@ -1651,7 +1680,8 @@ ends with &lt;/plan_reminder
         """`ClearToolResults` clearing the last plan tool return leaves the model the plan in a record of its own."""
         captured: list[list[ModelMessage]] = []
         agent: Agent[None, str] = Agent(
-            _tool_loop_model(captured), capabilities=[ClearToolResults(max_messages=4, keep_pairs=1), Planning()]
+            _tool_loop_model(captured),
+            capabilities=[CompactionThreshold(tokens=1), ClearToolResults(keep_pairs=1), Planning()],
         )
 
         @agent.tool_plain

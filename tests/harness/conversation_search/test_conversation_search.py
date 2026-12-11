@@ -21,7 +21,7 @@ from inline_snapshot import snapshot
 from pydantic_core import ErrorDetails
 
 from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.capabilities import Capability
+from pydantic_ai.capabilities import AgentCapability, Capability, CompactionThreshold
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BinaryContent,
@@ -32,6 +32,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     OperatorSource,
     OperatorText,
@@ -54,16 +55,18 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
-from pydantic_ai_harness.compaction import SlidingWindowCompaction, SummarizingCompaction
+from pydantic_ai_harness.compaction import ResetCompaction, SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.compaction._summarizing_compaction import SUMMARY_PREFIX
-from pydantic_ai_harness.compaction._summary import summary_request
+from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, summary_request
 from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
     ConversationSearchToolset,
     HistorySource,
+    SearchableHistorySource,
     SearchScope,
     SnapshotHistorySource,
     SnapshotStore,
+    SqliteIndexedHistorySource,
 )
 from pydantic_ai_harness.conversation_search._source import message_hash
 from pydantic_ai_harness.step_persistence import (
@@ -77,7 +80,10 @@ from pydantic_ai_harness.step_persistence import (
     StepPersistence,
 )
 from pydantic_ai_harness.system_reminders import ReminderPart
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests.conftest import legacy_retry_prompt_part
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness.compaction._compact import CompactPastMessages
 
 
 def _run_context(conversation_id: str | None = None) -> RunContext[None]:
@@ -113,7 +119,7 @@ async def _seed_run(
 
 
 async def _search(
-    source: HistorySource,
+    source: HistorySource | SearchableHistorySource,
     query: str,
     *,
     run_id: str | None = None,
@@ -179,6 +185,13 @@ def _status_mode_text(ctx: RunContext[_Todo]) -> str:
     return f'Mode: {ctx.deps.status}.'
 
 
+async def _restated(ctx: RunContext[None]) -> str:
+    return 'the restated task'
+
+
+_work_log = WorkLog[None](InMemoryWorkLogStore())
+
+
 class TestSnapshotHistorySource:
     async def test_union_recovers_precompaction_originals(self) -> None:
         store = InMemoryStepStore()
@@ -193,6 +206,151 @@ class TestSnapshotHistorySource:
         history = await SnapshotHistorySource(store).run_history(run_id='r1')
         assert history == [original, reply, follow_up]
 
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    @pytest.mark.parametrize(
+        'compaction',
+        [
+            pytest.param([_work_log, ResetCompaction(_work_log, restate=_restated)], id='reset'),
+            pytest.param([SlidingWindowCompaction(keep_messages=3)], id='sliding-window'),
+            pytest.param([SlidingWindowCompaction(keep_messages=3, receipts=True)], id='sliding-window-receipts'),
+            pytest.param(
+                [SummarizingCompaction(TestModel(custom_output_text='older work'), keep_messages=3, receipts=True)],
+                id='summarizing-receipts',
+            ),
+        ],
+    )
+    async def test_messages_kept_by_a_mid_run_compaction_stay_in_the_record_once(
+        self, compaction: list[AgentCapability[None]]
+    ) -> None:
+        """Each compaction here puts something ahead of the newest messages it keeps, such as the first request or a note.
+
+        The run compacts several times, so what each one kept, and what it wrote, could pile up.
+        """
+        calls = iter(range(6))
+        # Long enough that a summary and its receipt take less space than what they replace.
+        rest = ' stood in the shallows' * 40
+
+        def call_lookup(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if (call := next(calls)) == 5:
+                return _reply('all found')
+            return ModelResponse(parts=[ToolCallPart('lookup', {'call': call}, tool_call_id=f'call-{call}')])
+
+        def lookup(call: int) -> str:
+            return f'HERON-{call}{rest}'
+
+        store = InMemoryStepStore()
+        agent = Agent(
+            FunctionModel(call_lookup),
+            deps_type=type(None),
+            tools=[lookup],
+            capabilities=[CompactPastMessages(messages=8), *compaction, StepPersistence(store=store)],
+        )
+        earlier = [_user('find the ZEBRA'), _reply('not yet'), _user('try the OTTER'), _reply('nor that')]
+        await agent.run('try the HERONS', message_history=earlier)
+
+        (run,) = await store.list_runs()
+        latest = (await store.list_snapshots(run_id=run.run_id))[-1].messages
+        # The last compaction dropped the first result, which only an earlier snapshot still holds.
+        assert not any('HERON-0' in str(message.parts) for message in latest)
+        source = SnapshotHistorySource(store)
+        history = await source.run_history(run_id=run.run_id)
+        contents = [
+            part.content
+            for message in history
+            for part in message.parts
+            if isinstance(part, UserPromptPart | ToolReturnPart | TextPart)
+        ]
+        assert contents == [
+            *('find the ZEBRA', 'not yet', 'try the OTTER', 'nor that', 'try the HERONS'),
+            *(f'HERON-{call}{rest}' for call in range(5)),
+            'all found',
+        ]
+        # Those, the five calls, and nothing a compaction wrote.
+        assert len(history) == 16
+        for query in ('ZEBRA', 'OTTER', 'HERONS'):
+            assert (await _search(source, query, context_lines=0)).count('[score:') == 1
+
+    async def test_parts_edited_in_place_do_not_duplicate_the_rest(self) -> None:
+        """The record gains only the edited part, whether the edit is ahead of the newest message or in it."""
+        store = InMemoryStepStore()
+        start = [_user('hello'), _reply('hi'), _user('look them up')]
+        call = ToolCallPart('lookup', {'bird': 'kestrel'}, tool_call_id='c1')
+        cleared_call = ToolCallPart('lookup', {}, tool_call_id='c1')
+        text, other_call = TextPart('looking'), ToolCallPart('lookup', {'bird': 'osprey'}, tool_call_id='c2')
+        result = ToolReturnPart('lookup', 'the KESTREL', tool_call_id='c1')
+        cleared_result = ToolReturnPart('lookup', '[cleared]', tool_call_id='c1')
+        other_result = ToolReturnPart('lookup', 'the OSPREY', tool_call_id='c2')
+        other_cleared_result = ToolReturnPart('lookup', '[cleared]', tool_call_id='c2')
+        calls = ModelResponse(parts=[text, call, other_call])
+        edited_calls = ModelResponse(parts=[text, cleared_call, other_call])
+        reply, final = _reply('found both'), _reply('done')
+        await _seed_run(
+            store,
+            'r1',
+            [*start, calls, ModelRequest(parts=[result, other_result])],
+            [*start, calls, ModelRequest(parts=[cleared_result, other_result])],
+            [*start, calls, ModelRequest(parts=[cleared_result, other_result]), reply],
+            [*start, edited_calls, ModelRequest(parts=[cleared_result, other_cleared_result]), reply, final],
+        )
+
+        history = await SnapshotHistorySource(store).run_history(run_id='r1')
+        assert [message.parts for message in history] == [
+            *(message.parts for message in start),
+            *([text, call, other_call], [result, other_result], [cleared_result]),
+            *([cleared_call], [other_cleared_result], [*reply.parts], [*final.parts]),
+        ]
+
+    async def test_a_reply_that_repeats_an_edited_message_stays_in_the_record(self) -> None:
+        """A snapshot that edits the newest messages can also add one whose text they already hold."""
+        store = InMemoryStepStore()
+        prompt, text = _user('look it up'), TextPart('looking')
+        call = ToolCallPart('lookup', {'bird': 'kestrel'}, tool_call_id='c1')
+        cleared_call = ToolCallPart('lookup', {}, tool_call_id='c1')
+        result = ToolReturnPart('lookup', 'the KESTREL', tool_call_id='c1')
+        cleared_result = ToolReturnPart('lookup', '[cleared]', tool_call_id='c1')
+        await _seed_run(
+            store,
+            'r1',
+            [prompt, ModelResponse(parts=[text, call]), ModelRequest(parts=[result])],
+            [
+                prompt,
+                ModelResponse(parts=[text, cleared_call]),
+                ModelRequest(parts=[cleared_result]),
+                ModelResponse(parts=[text]),
+            ],
+        )
+
+        history = await SnapshotHistorySource(store).run_history(run_id='r1')
+        assert [message.parts for message in history] == [
+            *([*prompt.parts], [text, call], [result], [cleared_call], [cleared_result], [text]),
+        ]
+
+    async def test_a_reply_that_repeats_a_dropped_one_stays_in_the_record(self) -> None:
+        store = InMemoryStepStore()
+        prompt, second_prompt, third_prompt = _user('build it'), _user('test it'), _user('ship it')
+        first = ModelResponse(parts=[TextPart('Done.')], provider_response_id='r1')
+        second = ModelResponse(parts=[TextPart('It passes.')], provider_response_id='r2')
+        third = ModelResponse(parts=[TextPart('Done.')], provider_response_id='r3')
+        await _seed_run(store, 'r1', [prompt, first, second_prompt, second], [prompt, third_prompt, third])
+
+        history = await SnapshotHistorySource(store).run_history(run_id='r1')
+        assert history == [prompt, first, second_prompt, second, third_prompt, third]
+
+    async def test_a_message_repeated_after_a_compaction_keeps_its_position(self) -> None:
+        store = InMemoryStepStore()
+        prompt, reply, latest, final = _user('start'), _reply('working'), _reply('nearly'), _reply('done')
+        repeated = _user('repeat this exactly')
+        await _seed_run(
+            store,
+            'r1',
+            [prompt, repeated, reply, repeated, latest],
+            # The compaction dropped the first `repeated` and `reply`; the last `repeated` is new.
+            [prompt, repeated, latest, repeated, final],
+        )
+
+        history = await SnapshotHistorySource(store).run_history(run_id='r1')
+        assert history == [prompt, repeated, reply, repeated, latest, repeated, final]
+
     async def test_a_compaction_part_summary_is_skipped(self) -> None:
         store = InMemoryStepStore()
         original = _user('the ZEBRA passphrase is 42')
@@ -204,12 +362,17 @@ class TestSnapshotHistorySource:
         history = await SnapshotHistorySource(store).run_history(run_id='r1')
         assert history == [original, reply, follow_up]
 
-    async def test_a_legacy_summary_merged_with_a_user_turn_keeps_the_turn(self) -> None:
-        """Continuing a history merges the old summary's request with real turns; only the summary is dropped."""
+    @pytest.mark.parametrize(
+        'summary',
+        [
+            pytest.param(summary_request('older context').parts[0], id='summary'),
+            pytest.param(SystemPromptPart(content=f'{SUMMARY_PREFIX}older context'), id='legacy-summary'),
+        ],
+    )
+    async def test_a_summary_merged_with_a_user_turn_keeps_the_turn(self, summary: ModelRequestPart) -> None:
+        """Continuing a history merges the summary's request with real turns; only the summary is dropped."""
         store = InMemoryStepStore()
-        merged = ModelRequest(
-            parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}older context'), UserPromptPart('the HERON detail')]
-        )
+        merged = ModelRequest(parts=[summary, UserPromptPart('the HERON detail')])
         await _seed_run(store, 'r1', [merged, _reply('ok')])
 
         history = await SnapshotHistorySource(store).run_history(run_id='r1')
@@ -240,7 +403,7 @@ class TestSnapshotHistorySource:
         assert 'OSPREY' in await _search(SnapshotHistorySource(store), 'OSPREY')
 
     async def test_an_app_authored_compaction_part_stays_searchable(self) -> None:
-        """Only the summaries `SummarizingCompaction` wrote are artifacts; an application's own is content."""
+        """Of the summaries, only those `SummarizingCompaction` wrote are artifacts; an application's own is content."""
         store = InMemoryStepStore()
         prompt = _user('go on')
         app = ModelRequest(parts=[CompactionPart(content='the PELICAN plan'), UserPromptPart('continuing')])
@@ -250,6 +413,51 @@ class TestSnapshotHistorySource:
         assert history == [prompt, app]
         assert 'PELICAN' in await _search(SnapshotHistorySource(store), 'PELICAN')
 
+    @pytest.mark.parametrize(
+        'message',
+        [
+            pytest.param(
+                ModelRequest(
+                    parts=[CompactionPart(content='', metadata={SUMMARY_METADATA_KEY: True}), UserPromptPart('on')]
+                ),
+                id='empty',
+            ),
+            pytest.param(
+                ModelRequest(
+                    parts=[CompactionPart(content='S', metadata={SUMMARY_METADATA_KEY: 'yes'}), UserPromptPart('on')]
+                ),
+                id='wrong-marker',
+            ),
+            # Core rejects a provider's compaction part in a request, so it only appears in a response.
+            pytest.param(
+                ModelResponse(
+                    parts=[
+                        CompactionPart(content='S', provider_name='anthropic', metadata={SUMMARY_METADATA_KEY: True})
+                    ]
+                ),
+                id='provider',
+            ),
+        ],
+    )
+    async def test_a_part_marked_like_a_summary_but_not_one_stays(self, message: ModelMessage) -> None:
+        """A part carrying the summary marker that is not a whole `SummarizingCompaction` summary is the application's."""
+        store = InMemoryStepStore()
+        prompt = _user('go on')
+        await _seed_run(store, 'r1', [prompt, message])
+
+        assert await SnapshotHistorySource(store).run_history(run_id='r1') == [prompt, message]
+
+    async def test_an_app_authored_truncation_note_stays_out(self) -> None:
+        """Any strategy's note of what it left out is an artifact, an application's included; the turn beside it stays."""
+        store = InMemoryStepStore()
+        prompt, turn = _user('go on'), UserPromptPart('continuing')
+        note = CompactionPart(content='the PELICAN was left out', kind='truncation')
+        await _seed_run(store, 'r1', [prompt, ModelRequest(parts=[note, turn])])
+
+        history = await SnapshotHistorySource(store).run_history(run_id='r1')
+        assert [message.parts for message in history] == [prompt.parts, [turn]]
+        assert (await _search(SnapshotHistorySource(store), 'PELICAN')).count('[score:') == 0
+
     async def test_repeated_identical_messages_keep_distinct_positions(self) -> None:
         store = InMemoryStepStore()
         repeated = _user('repeat this exactly')
@@ -258,22 +466,6 @@ class TestSnapshotHistorySource:
 
         history = await SnapshotHistorySource(store).run_history(run_id='r1')
         assert history == [repeated, repeated, reply]
-
-    async def test_summary_skip_stays_in_sync_with_compaction(self) -> None:
-        # Drift guard: the source hand-copies the prefix `SummarizingCompaction` emits. If
-        # that prefix ever changes, an artifact built with the real (current) prefix would no
-        # longer be recognized and would pollute the corpus. Building the artifact from the
-        # compaction module's own constant makes this test fail the moment the two drift
-        # apart. The cross-capability import is deliberately test-only; the source keeps a
-        # local literal to avoid runtime coupling.
-
-        store = InMemoryStepStore()
-        artifact = ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}older summarized context')])
-        original = _user('KEEPME original detail')
-        await _seed_run(store, 'r1', [artifact, original])
-
-        history = await SnapshotHistorySource(store).run_history(run_id='r1')
-        assert history == [original]
 
     async def test_user_authored_summary_lookalike_stays_in_the_corpus(self) -> None:
         # The artifact marker is compaction's full literal, blank line included. A
@@ -517,7 +709,8 @@ class TestConversationSearch:
             capabilities=[
                 StepPersistence(store=store),
                 ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
-                SlidingWindowCompaction(max_messages=2),
+                CompactionThreshold(tokens=1),
+                SlidingWindowCompaction(keep_messages=2),
             ],
         )
         result = await agent.run('remember the ZEBRA passphrase')
@@ -537,8 +730,8 @@ class TestConversationSearch:
             capabilities=[
                 StepPersistence(store=store),
                 ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
+                CompactionThreshold(tokens=1),
                 SummarizingCompaction(
-                    max_messages=2,
                     keep_messages=1,
                     model=TestModel(custom_output_text='SUMMARY TEXT'),
                 ),
@@ -622,8 +815,8 @@ class TestConversationSearch:
             TestModel(custom_output_text='reply'),
             capabilities=[
                 StepPersistence(store=store),
+                CompactionThreshold(tokens=1),
                 SummarizingCompaction(
-                    max_messages=2,
                     keep_messages=1,
                     model=TestModel(custom_output_text='SUMMARY TEXT'),
                 ),
@@ -1543,6 +1736,62 @@ Found 2 match(es) for 'ORCHID' in 4 persisted messages:
         assert 'run: r1' in rendered
         assert 'run: r2' not in rendered
 
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    @pytest.mark.parametrize('indexed', [False, True], ids=['scan', 'sqlite-index'])
+    async def test_runs_continuing_a_reset_history_index_it_once(self, tmp_path: Path, indexed: bool) -> None:
+        """Continuing a reset history merges the requests the reset kept into one that no earlier run holds."""
+
+        def respond(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            turn, call = divmod(next(steps), 4)
+            if call == 3:
+                return _reply(f'REPLY{turn}')
+            return ModelResponse(parts=[ToolCallPart('lookup', {'key': f'{turn}{call}'}, tool_call_id=f'{turn}{call}')])
+
+        def lookup(key: str) -> str:
+            return f'RESULT{key}'
+
+        steps = iter(range(12))
+        work_log = WorkLog[None](InMemoryWorkLogStore())
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            tools=[lookup],
+            capabilities=[
+                CompactPastMessages(messages=6),
+                work_log,
+                ResetCompaction(work_log),
+                StepPersistence(store=store),
+            ],
+        )
+        history: list[ModelMessage] = []
+        for turn in range(3):
+            result = await agent.run(f'PROMPT{turn}', message_history=history, conversation_id='c1')
+            history = result.all_messages()
+
+        source = SnapshotHistorySource(store)
+        last_run = (await store.list_runs())[-1]
+        merged = (await source.run_history(run_id=last_run.run_id))[0]
+        assert [part.content for part in merged.parts if isinstance(part, UserPromptPart)] == ['PROMPT0', 'PROMPT1']
+
+        searched = SqliteIndexedHistorySource(store) if indexed else source
+        for turn in range(3):
+            for query in (f'PROMPT{turn}', *(f'RESULT{turn}{call}' for call in range(3)), f'REPLY{turn}'):
+                assert (await _search(searched, query)).startswith(f"Found 1 match(es) for '{query}'")
+
+    async def test_a_reply_that_repeats_an_inherited_one_is_not_inherited(self) -> None:
+        """A run that only answers the last prompt it inherited can repeat an inherited reply word for word."""
+        first_prompt, second_prompt = _user('build it'), _user('build it again')
+        first = ModelResponse(parts=[TextPart('the LOTUS build passed')], provider_response_id='resp-1')
+        second = replace(first, provider_response_id='resp-2')
+        inherited = [first_prompt, first, second_prompt]
+        source = _StubSource({'r1': inherited, 'r2': [*inherited, second]})
+
+        rendered = await _search(source, 'LOTUS', context_lines=0)
+
+        assert rendered.count('[score:') == 2
+        assert 'run: r2]\n[3] Assistant: the LOTUS build passed' in rendered
+
     async def test_fresh_runs_asking_the_same_question_stay_distinct(self) -> None:
         """Without `message_history`, a repeated prompt is new history, not an inherited copy.
 
@@ -1603,6 +1852,21 @@ status FINISHED
         assert (await _search(source, 'HERON')).count('[score:') == 1
         # The request that carries the change is indexed whole, so its tool return repeats once.
         assert (await _search(source, 'ok')).count('[score:') == 2
+
+    async def test_a_run_branching_from_before_an_instruction_change_does_not_repeat_it(self) -> None:
+        delta = InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='state'), content='status HERON')
+        prompt, reply = _user('start'), _reply('the LOTUS reply')
+        changed = replace(prompt, parts=[*prompt.parts, delta])
+        source = _StubSource(
+            {
+                'r1': [changed, reply],
+                'r2': [prompt, _reply('another reply')],
+                'r3': [changed, reply, _user('next step')],
+            }
+        )
+
+        for query in ('HERON', 'LOTUS'):
+            assert (await _search(source, query, context_lines=0)).count('[score:') == 1
 
 
 class TestExcerptRendering:

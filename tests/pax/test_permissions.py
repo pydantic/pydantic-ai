@@ -3,6 +3,7 @@ settings that always ask outside `full`."""
 
 import io
 import re
+import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import get_args
@@ -12,8 +13,15 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, Tool, ToolDenied
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, LocalWorkspace
-from pydantic_ai.exceptions import SkipToolExecution
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    Capability,
+    DynamicCapability,
+    HandleDeferredToolCalls,
+    LocalWorkspace,
+)
+from pydantic_ai.exceptions import CallDeferred, SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -31,6 +39,7 @@ from pydantic_ai_harness.permissions import (
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
+from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, TerminalAnswerer, terminal_approver
 from pydantic_ai_pax.builtin_plugins.browser import install_chromium_command
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
@@ -38,6 +47,7 @@ from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import QuestionAsked, QuestionClosed
 from pydantic_ai_pax.cli.headless import run_headless
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PermissionMode, Settings
+from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, bare_screen
@@ -57,11 +67,13 @@ from pydantic_ai_pax.runtime.permissions import (
     ask_call_approvals,
     call_approval_question,
     decision,
+    is_capability,
     proposed_diff,
     protected_paths,
     require_tool_approval,
     session_permissions,
     wait_for_approval,
+    without_interactive_handlers,
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -854,6 +866,77 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
     assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None
 
 
+async def test_without_interactive_handlers_preserves_dynamic_capability_authority() -> None:
+    """Rebuilding a `DynamicCapability` during interactive-handler filtering keeps its authority ceiling and id."""
+    dynamic = DynamicCapability[None](lambda ctx: Capability(instructions='UNTRUSTED_HINT'), id='dyn').with_authority(
+        'none'
+    )
+    filtered = without_interactive_handlers([dynamic])
+    assert len(filtered) == 1
+    rebuilt = filtered[0]
+    assert isinstance(rebuilt, DynamicCapability)
+    assert rebuilt.id == 'dyn'
+
+    model = TestModel()
+    await Agent(model, deps_type=type(None), capabilities=filtered).run('hi')
+    assert model.last_model_request_parameters is not None
+    instruction_text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+    assert 'UNTRUSTED_HINT' not in instruction_text
+
+
+async def test_without_interactive_handlers_preserves_declining_external_handler_and_is_idempotent() -> None:
+    """A wrapped `HandleDeferredToolCalls` masks approvals, returns `None` when declining, and is not double-wrapped."""
+    seen: list[DeferredToolRequests] = []
+
+    def decline(ctx: RunContext[None], requests: DeferredToolRequests) -> None:
+        seen.append(requests)
+        return None
+
+    handler = HandleDeferredToolCalls[None](decline)
+    once = without_interactive_handlers([handler])
+    twice = without_interactive_handlers(once)
+    wrapped = once[0]
+    assert is_capability(wrapped)
+    assert wrapped is not handler
+    assert twice == once and twice[0] is wrapped
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    pending = DeferredToolRequests(
+        calls=[ToolCallPart('ext', {}, tool_call_id='c1')],
+        approvals=[ToolCallPart('write_file', {'path': 'a.txt', 'content': 'x'}, tool_call_id='a1')],
+    )
+    assert await wrapped.handle_deferred_tool_calls(ctx, requests=pending) is None
+    assert len(seen) == 1 and [call.tool_call_id for call in seen[0].calls] == ['c1'] and seen[0].approvals == []
+    # A call deferred with `kind='question'` keeps its kind through the wrapper (the `_kinds` map survives).
+    question_kinds: list[str] = []
+
+    def observe_kind(ctx: RunContext[None], requests: DeferredToolRequests) -> None:
+        (call,) = requests.calls
+        question_kinds.append(requests.kind(call.tool_call_id))
+        return None
+
+    agent: Agent[None, object] = Agent(
+        deps_type=type(None),
+        model=FunctionModel(
+            lambda messages, _info: (
+                ModelResponse(parts=[ToolCallPart('ask_question', {}, tool_call_id='q1')])
+                if not any(isinstance(part, ToolReturnPart) for m in messages for part in m.parts)
+                else ModelResponse(parts=[TextPart('done')])
+            )
+        ),
+        output_type=[str, DeferredToolRequests],
+        capabilities=without_interactive_handlers([HandleDeferredToolCalls[None](observe_kind)]),
+    )
+
+    @agent.tool_plain
+    def ask_question() -> str:
+        raise CallDeferred(kind='question')
+
+    result = await agent.run('go')
+    assert isinstance(result.output, DeferredToolRequests)
+    assert question_kinds == ['question']
+
+
 def _live_runtime(live_id: str = 'perm-live') -> LiveRuntime:
     return LiveRuntime(
         live_id=live_id,
@@ -930,3 +1013,89 @@ def test_wait_for_approval() -> None:
         PLAN_APPROVAL_WAIT,
         None,
     ]
+
+
+@pytest.mark.parametrize(
+    'code_mode',
+    [pytest.param(False, id='direct-shell'), pytest.param(True, id='code-mode')],
+)
+@pytest.mark.parametrize(
+    ('command', 'expects_ask', 'expects_run'),
+    [
+        pytest.param('echo safe-marker', False, True, id='allowed-command'),
+        pytest.param('echo forbidden-marker', False, False, id='blocked-by-guardrail'),
+        pytest.param(
+            'git push --force origin main # forbidden-marker',
+            True,
+            False,
+            id='blocked-after-permissions-approval',
+        ),
+    ],
+)
+async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
+    tmp_path: Path, code_mode: bool, command: str, expects_ask: bool, expects_run: bool
+) -> None:
+    """A `ToolGuardrail(tools=['shell'])` plugin binds to the stock `Coder` agent (direct and in code mode) and still runs after `/permissions auto` approval."""
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True, exist_ok=True)
+    (store.plugins_dir / 'shell_gate.py').write_text(
+        'from collections.abc import Sequence\n'
+        'from pydantic_ai.capabilities import AgentCapability\n'
+        'from pydantic_ai_harness.guardrails import GuardrailResult, ToolCallInfo, ToolGuardrail\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'def gate(call: ToolCallInfo) -> GuardrailResult:\n'
+        "    if 'forbidden-marker' in str(call.args.get('command', '')):\n"
+        "        return GuardrailResult.block('Blocked by shell_gate.')\n"
+        '    return GuardrailResult.allow()\n'
+        'class ShellGate(Plugin):\n'
+        '    def get_capabilities(self) -> Sequence[AgentCapability[None]]:\n'
+        "        return (ToolGuardrail(guard=gate, tools=['shell']),)\n"
+    )
+    asked: list[PermissionRequest] = []
+    returns: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if returned:
+            returns.append(str(returned[0].content))
+            return ModelResponse(parts=[TextPart('done')])
+        if code_mode:
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': f'await shell(command={command!r})'})])
+        return ModelResponse(parts=[ToolCallPart('shell', {'command': command})])
+
+    coder_only = tuple(plugin for plugin in STOCK_PLUGINS if plugin.id == 'coder')
+    shell = create_shell(
+        create_stock_agent(streamed(respond)),
+        deps=None,
+        plugins=(approval_handler(recording_approver(asked)),),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False, width=200),
+        settings=Settings(model=None, code_mode=code_mode),
+        store=None,
+        builtin_plugins=coder_only,
+        project=ProjectSettings(),
+        headless=True,
+        workspace=workspace,
+        process=ClaiProcess.open(store, builtin_plugins=coder_only),
+        signals=False,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        try:
+            await shell.loader.load_all()
+            shell.send_input('run command')
+            shell.send_input('/exit')
+            assert await shell.run() == 'exit'
+        finally:
+            await shell.close('exit')
+
+    assert not [w for w in caught if 'ToolGuardrail' in str(w.message)]
+    assert [req.subject for req in asked] == ([command] if expects_ask else [])
+    assert len(returns) == 1
+    if expects_run:
+        assert 'safe-marker' in returns[0]
+    else:
+        assert returns[0] == 'Blocked by shell_gate.'
