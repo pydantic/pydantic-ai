@@ -65,9 +65,9 @@ from ...messages import (
     UserPromptPart,
     VideoUrl,
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
+    _tool_output_with_files,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     narrow_message_parts,
-    tool_return_content_ta,
 )
 from ...output import OutputDataT
 from ...tools import (
@@ -1137,7 +1137,7 @@ def _tool_return_content_from_parts(parts: list[UserContent]) -> ToolReturnConte
     if len(parts) == 1 and isinstance(parts[0], str):
         return rehydrate_tool_return_content(parts[0])
     if parts:
-        return tool_return_content_ta.validate_python(parts[0] if len(parts) == 1 else parts)
+        return _tool_output_with_files(parts[0] if len(parts) == 1 else parts)
     return None
 
 

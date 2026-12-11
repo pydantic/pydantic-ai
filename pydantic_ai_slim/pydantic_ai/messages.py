@@ -2192,6 +2192,25 @@ tool_return_content_ta: pydantic.TypeAdapter[ToolReturnContent] = pydantic.TypeA
 typed as `Any` (e.g. Vercel's `ToolOutputAvailablePart.output`)."""
 
 
+_tool_output_item_ta: pydantic.TypeAdapter[Any] = pydantic.TypeAdapter(
+    Annotated[Annotated[MultiModalContent, _RequireUrlMediaType] | Any, pydantic.Field(union_mode='left_to_right')],
+    config=pydantic.ConfigDict(defer_build=True),
+)
+
+
+def _tool_output_with_files(output: Any) -> Any:
+    """A tool output a client sent in JSON form, with the file items in it typed: the output itself, or an item of a list it is.
+
+    A file shape nested deeper is data, as in a tool result loaded from history (see `_RecordsContentFiles`), where
+    only these positions hold files. A URL item needs an explicit `media_type`, as in history saved before files were
+    stored apart, so a mapping without one stays data too. Used by the UI adapters to rehydrate a client-side tool's
+    output, which `sanitize_messages` then checks like any file the client sends.
+    """
+    if isinstance(output, list):
+        return [_tool_output_item_ta.validate_python(item) for item in cast(list[Any], output)]
+    return _tool_output_item_ta.validate_python(output)
+
+
 ToolPartKind: TypeAlias = str
 """What a tool is, independent of its name: the [`id`][pydantic_ai.messages.ToolKind.id] of a [`ToolKind`][pydantic_ai.messages.ToolKind].
 

@@ -57,10 +57,10 @@ from ...messages import (
     UserPromptPart,
     VideoUrl,
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
+    _tool_output_with_files,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     narrow_message_parts,
     parse_tool_kind,
-    tool_return_content_ta,
     tool_return_ta,
 )
 from ...output import OutputDataT
@@ -1732,12 +1732,15 @@ def _retried_structured_content(tool_result: ToolReturnPart | None) -> list[Any]
 def _validate_tool_output(output: Any) -> Any:
     """Rehydrate `ToolOutputAvailablePart.output` (typed `Any` on the wire) into `ToolReturnContent`.
 
-    `tool_return_content_ta` resolves the `ToolReturnContent` union, so multimodal items
-    (`BinaryContent`, `ImageUrl`, etc.) come back as their subclasses instead of raw dicts.
-    `BinaryContent` instances with image media types are narrowed to `BinaryImage`. The file shapes a
-    browser tool is documented to return are completed first (see `_normalize_client_file_shapes`).
+    The output itself, or each item of a list it is, comes back as the multimodal item it spells
+    (`BinaryContent`, `ImageUrl`, etc.) instead of a raw dict; a file shape nested deeper stays data, as it
+    does in stored history. `BinaryContent` instances with image media types are narrowed to `BinaryImage`.
+    The file shapes a browser tool is documented to return are completed first (see
+    `_normalize_client_file_shapes`).
     """
-    return tool_return_content_ta.validate_python(_normalize_client_file_shapes(output))
+    if isinstance(output, list):
+        return _tool_output_with_files([_normalize_client_file_shapes(item) for item in cast(list[Any], output)])
+    return _tool_output_with_files(_normalize_client_file_shapes(output))
 
 
 _multi_modal_content_ta: TypeAdapter[MultiModalContent] = TypeAdapter(MultiModalContent)
@@ -1764,16 +1767,15 @@ def _normalize_client_file_shapes(value: Any) -> Any:
       ordinary mapping it is, and with `null`, the value our own dump writes for such a URL, as a file
       with no media type.
 
-    Everything else is passed through, and a plain user mapping that merely reuses one of our `kind`
-    values keeps the values its tool put in it: the binary branch is gated on the `media_type` a real
+    Only `value` itself is completed, as only it can be a file: the caller passes the output, or each item of
+    a list it is. Everything else is passed through, and a plain user mapping that merely reuses one of our
+    `kind` values keeps the values its tool put in it: the binary branch is gated on the `media_type` a real
     `BinaryContent` carries, and the URL branch validates the mapping as it stands, so it writes a
     media type only into a mapping that is already the file it claims to be.
     """
-    if isinstance(value, list):
-        return [_normalize_client_file_shapes(v) for v in value]  # pyright: ignore[reportUnknownVariableType]
     if not isinstance(value, dict):
         return value
-    normalized: dict[str, Any] = {k: _normalize_client_file_shapes(v) for k, v in value.items()}  # pyright: ignore[reportUnknownVariableType]
+    normalized: dict[str, Any] = dict(cast(dict[str, Any], value))
     kind = normalized.get('kind')
     if kind == 'binary' and 'media_type' in normalized:
         normalized['data'] = _js_binary_to_bytes(normalized.get('data'))
@@ -1794,9 +1796,8 @@ def _normalize_client_file_shapes(value: Any) -> Any:
 def _js_binary_to_bytes(data: Any) -> Any:
     """Map a JS-serialized `Uint8Array`/`Buffer` shape to `bytes`; pass through other values.
 
-    Any shape that isn't a canonical, in-range byte sequence is passed through unchanged so that
-    `tool_return_content_ta` surfaces a clean `ValidationError`, rather than this helper raising
-    `KeyError`/`ValueError` on malformed client input.
+    Any shape that isn't a canonical, in-range byte sequence is passed through unchanged, so the mapping
+    stays data rather than this helper raising `KeyError`/`ValueError` on malformed client input.
     """
     if not isinstance(data, dict):
         return data
