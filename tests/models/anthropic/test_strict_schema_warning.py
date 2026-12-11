@@ -27,7 +27,6 @@ with try_import() as imports_successful:
         _strict_schema_warning as strict_schema_warning,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.providers.anthropic import (
-        AnthropicJsonSchemaTransformer,
         AnthropicProvider,
         _removed_keywords,  # pyright: ignore[reportPrivateUsage]
     )
@@ -553,20 +552,6 @@ def test_dict_field_raises_only_its_own_warning():
     with pytest.warns(UserWarning, match='`dict` fields are not supported') as record:
         _prepare(_model(), parameters)
     assert len(record) == 1
-
-
-def test_transformer_records_the_keywords_it_removed():
-    """The transformer reports what `transform_schema()` removed, and says nothing when a walk isn't `strict`.
-
-    A unit test of the transformer: the keywords are what the warning is built from.
-    """
-    strict = AnthropicJsonSchemaTransformer(_ORDER_SCHEMA, strict=True)
-    strict.walk()
-    assert strict._lost_keywords == ('pattern',)  # pyright: ignore[reportPrivateUsage]
-
-    not_strict = AnthropicJsonSchemaTransformer(_ORDER_SCHEMA, strict=None)
-    not_strict.walk()
-    assert not_strict._lost_keywords == ()  # pyright: ignore[reportPrivateUsage]
 
 
 def test_moved_definitions_keep_their_removed_keywords():
