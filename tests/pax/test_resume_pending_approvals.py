@@ -3,6 +3,7 @@
 import io
 import json
 import logging
+import os
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import closing
@@ -16,7 +17,13 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenied, ToolFailed
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, ValidatedToolArgs, WrapToolExecuteHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CombinedCapability,
+    ValidatedToolArgs,
+    WrapToolExecuteHandler,
+)
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
     ModelMessage,
@@ -31,7 +38,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import (
     AskUser,
     AskUserAnswer,
@@ -40,13 +47,12 @@ from pydantic_ai_harness.ask_user import (
     Question,
 )
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
-from pydantic_ai_harness.step_persistence import StepPersistence
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.cli.headless import run_headless
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Plugin, TurnStart
+from pydantic_ai_pax.plugins import Plugin, PluginHost, TurnStart, load_plugin
 from pydantic_ai_pax.runtime.pending_deferred import (
     PendingDeferredStore,
     pending_notice,
@@ -54,8 +60,9 @@ from pydantic_ai_pax.runtime.pending_deferred import (
 )
 from pydantic_ai_pax.runtime.permissions import UNANSWERED, approval_handler
 from pydantic_ai_pax.runtime.process import ClaiProcess
-from pydantic_ai_pax.runtime.session import _GateAroundGroup, _PendingCheckpointGate  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.runtime.session import Session, _GateAroundGroup, _PendingCheckpointGate, _would_flatten_group  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.sessions import PersistencePlugin
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.function_models import streamed
@@ -63,18 +70,15 @@ from tests.pax.function_models import streamed
 COMMAND = 'rm -rf doomed'
 
 
-def _snapshot_database(source: Path, dest: Path, *, keep_owner: bool = False) -> None:
+def _snapshot_database(source: Path, dest: Path) -> None:
     """Copy `sessions.db` mid-wait to simulate a hard crash, clearing `owner_pid` so the process appears dead."""
     with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(dest)) as dst:
         src.backup(dst)
-    if keep_owner:
-        return
     with closing(sqlite3.connect(dest)) as conn:
         for conversation_id, raw in conn.execute('SELECT id, metadata FROM conversations').fetchall():
             meta = json.loads(raw)
-            if meta.get('owner_pid') is not None:
-                meta['owner_pid'] = None
-                conn.execute('UPDATE conversations SET metadata = ? WHERE id = ?', (json.dumps(meta), conversation_id))
+            meta['owner_pid'] = None
+            conn.execute('UPDATE conversations SET metadata = ? WHERE id = ?', (json.dumps(meta), conversation_id))
         conn.commit()
 
 
@@ -86,12 +90,13 @@ def _shell(
 ) -> tuple[SessionRuntime[None, str], io.StringIO]:
     output = io.StringIO()
     process = ClaiProcess.open(SettingsStore(db_dir / 'config.db'))
+    console = Console(file=output, force_terminal=False, width=200)
     shell = create_shell(
         agent,
         deps=None,
         plugins=plugins,
         usage_limits=None,
-        console=Console(file=output, force_terminal=False, width=200),
+        console=console,
         settings=Settings(model=None, code_mode=False, session_namer=False),
         store=None,
         builtin_plugins=(),
@@ -101,8 +106,8 @@ def _shell(
         process=process,
         signals=False,
     )
-    if shell.session.step_store is not None:
-        shell.plugins = (*shell.plugins, StepPersistence(store=shell.session.step_store, capture_frontier=True))
+    host = PluginHost[None](name='persistence', console=console, settings={}, conversation=shell.session)
+    shell.plugins = (*shell.plugins, *load_plugin(PersistencePlugin, host).capabilities)
     return shell, output
 
 
@@ -569,9 +574,9 @@ async def test_stale_run_pending_row_is_not_restored_or_previewed_as_pending(
 
     asked: list[PermissionRequest] = []
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        asked.append(held)
-        return PermissionDecision(approved=True)
+    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        asked.append(held)  # pragma: no cover
+        return PermissionDecision(approved=True)  # pragma: no cover
 
     resumed, _ = _shell(workspace, tmp_path / 'stale_after', _removing_agent(ran), plugins=(approval_handler(approve),))
     await resumed.sessions.resume(conversation_id)
@@ -622,9 +627,9 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
 
     asked: list[PermissionRequest] = []
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        asked.append(held)
-        return PermissionDecision(approved=True)
+    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        asked.append(held)  # pragma: no cover
+        return PermissionDecision(approved=True)  # pragma: no cover
 
     resumed, _ = _shell(
         workspace,
@@ -691,9 +696,9 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
 
     asked2: list[PermissionRequest] = []
 
-    async def approve2(held: PermissionRequest) -> PermissionDecision:
-        asked2.append(held)
-        return PermissionDecision(approved=True)
+    async def approve2(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        asked2.append(held)  # pragma: no cover
+        return PermissionDecision(approved=True)  # pragma: no cover
 
     deleter, _ = _shell(workspace, tmp_path / 'del_after', _removing_agent(ran), plugins=(approval_handler(approve2),))
     await deleter.sessions.resume(settled_id)
@@ -749,7 +754,16 @@ async def test_busy_resume_fork_does_not_restore_pending(tmp_path: Path) -> None
         # Snapshot mid-wait keeping the live `owner_pid`: a second Pax sees this conversation as busy.
         busy_dir = tmp_path / 'busy_after'
         busy_dir.mkdir(parents=True, exist_ok=True)
-        _snapshot_database(live_dir / 'sessions.db', busy_dir / 'sessions.db', keep_owner=True)
+        _snapshot_database(live_dir / 'sessions.db', busy_dir / 'sessions.db')
+        # The snapshot clears the owner as a crash would; this process still runs the live shell,
+        # so restore its pid to keep the copied conversation busy.
+        with closing(sqlite3.connect(busy_dir / 'sessions.db')) as conn:
+            row = conn.execute('SELECT metadata FROM conversations WHERE id = ?', (conversation_id,)).fetchone()
+            assert row is not None
+            meta = json.loads(row[0])
+            meta['owner_pid'] = os.getpid()
+            conn.execute('UPDATE conversations SET metadata = ? WHERE id = ?', (json.dumps(meta), conversation_id))
+            conn.commit()
         shell, _ = _shell(workspace, busy_dir, _removing_agent(ran))
         await shell.sessions.resume(conversation_id)
         # The fork lands interrupted with no restored pause and nothing re-asked or run.
@@ -918,6 +932,7 @@ async def test_pending_deferred_store_and_notice_edges(
     store = PendingDeferredStore(database=tmp_path / 'missing.db')
     assert await store.get('none') is None
     await store.delete('none')
+    assert await store.settle('none') is True
 
     # Database without table returns None and delete is a no-op.
     empty_db = tmp_path / 'empty.db'
@@ -967,6 +982,8 @@ async def test_pending_deferred_store_and_notice_edges(
             await store.save('x', run_id='r', requests=DeferredToolRequests(), messages=[])
         with pytest.raises(sqlite3.OperationalError, match='disk I/O'):
             await store.delete('x')
+        with pytest.raises(sqlite3.OperationalError, match='disk I/O'):
+            await store.settle('x')
 
 
 async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tmp_path: Path) -> None:
@@ -1354,9 +1371,9 @@ async def test_cancel_after_tool_executes_keeps_gate_deleted_checkpoint_gone(tmp
 
     asked: list[PermissionRequest] = []
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        asked.append(held)
-        return PermissionDecision(approved=True)
+    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        asked.append(held)  # pragma: no cover
+        return PermissionDecision(approved=True)  # pragma: no cover
 
     cancelling, _ = _shell(
         workspace,
@@ -1451,6 +1468,52 @@ async def test_concurrent_restored_calls_share_one_checkpoint_delete() -> None:
     assert order == ['delete-start', 'delete-done', 'handler', 'handler']
 
 
+async def test_gate_delete_cancelled_while_waiting_cancels_delete_and_skips_handler() -> None:
+    """Cancelling a caller awaiting the shared checkpoint delete cancels the delete and never runs the handler.
+
+    Drives the gate directly because the shell path cancels whole turns, not one gated call mid-delete.
+    """
+    order: list[str] = []
+    delete_started = anyio.Event()
+    delete_cancelled = anyio.Event()
+
+    async def slow_delete() -> None:
+        order.append('delete-start')
+        delete_started.set()
+        try:
+            await anyio.sleep_forever()
+        except BaseException:
+            order.append('delete-cancelled')
+            delete_cancelled.set()
+            raise
+
+    async def handler(args: ValidatedToolArgs) -> str:  # pragma: no cover
+        order.append('handler')  # pragma: no cover
+        return 'ok'  # pragma: no cover
+
+    gate = _PendingCheckpointGate[object](slow_delete, frozenset({'a'}))
+    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
+    tool_def = ToolDefinition(name='remove_file', parameters_json_schema={'type': 'object', 'properties': {}})
+
+    async def call_once() -> str:
+        return await gate.wrap_tool_execute(
+            ctx,
+            call=ToolCallPart(tool_name='remove_file', tool_call_id='a', args={}),
+            tool_def=tool_def,
+            args={},
+            handler=handler,
+        )
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(call_once)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await delete_started.wait()
+        tg.cancel_scope.cancel()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await delete_cancelled.wait()
+    assert order == ['delete-start', 'delete-cancelled']
+
+
 async def test_gate_around_group_runs_wrapped_hooks_after_delete() -> None:
     """A sole-group wrap runs the group's execution hooks after the checkpoint delete.
 
@@ -1492,64 +1555,52 @@ async def test_gate_around_group_runs_wrapped_hooks_after_delete() -> None:
     assert order == ['delete', 'group-before', 'handler', 'group-after']
 
 
-async def test_shell_without_step_store_skips_step_persistence_attach(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A shell whose session has no step store gets no `StepPersistence` attach, and prompts still run."""
+async def test_cancelled_row_is_not_restored_but_flags_checkpoint_for_clear(tmp_path: Path) -> None:
+    """A settled (`cancelled`) row is not restored on resume, but flags the checkpoint so the next clear deletes it."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     ran: list[str] = []
-    real_create_shell = create_shell
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'cancelled_before', tmp_path / 'cancelled_after', _removing_agent(ran)
+    )
+    probe, _ = _shell(workspace, tmp_path / 'cancelled_after', _removing_agent(ran))
+    store = probe.session.pending_deferred_store
+    assert store is not None
+    assert await store.settle(conversation_id) is True
+    await probe.sessions.resume(conversation_id)
+    assert probe.session.pending_deferred is None
+    assert probe.session._pending_checkpoint  # pyright: ignore[reportPrivateUsage]
+    row = await store.get(conversation_id)
+    assert row is not None and row.cancelled
+    await probe.close('exit')
 
-    def storeless_create_shell(
-        agent: Agent[None, str],
-        *,
-        deps: None,
-        plugins: Sequence[AgentCapability[None]],
-        usage_limits: UsageLimits | None,
-        console: Console,
-        settings: Settings | None,
-        store: SettingsStore | None,
-        builtin_plugins: Sequence[PluginSettings],
-        project: ProjectSettings,
-        headless: bool,
-        workspace: Path | None,
-        process: ClaiProcess[None] | None,
-        signals: bool,
-    ) -> SessionRuntime[None, str]:
-        shell = real_create_shell(
-            agent,
-            deps=deps,
-            plugins=plugins,
-            usage_limits=usage_limits,
-            console=console,
-            settings=settings,
-            store=store,
-            builtin_plugins=builtin_plugins,
-            project=project,
-            headless=headless,
-            workspace=workspace,
-            process=process,
-            signals=signals,
-        )
-        shell.session.step_store = None
-        return shell
 
-    monkeypatch.setattr('tests.pax.test_resume_pending_approvals.create_shell', storeless_create_shell)
-    shell, _ = _shell(workspace, tmp_path / 'nostore', _removing_agent(ran))
-    assert shell.session.step_store is None
-    assert not any(isinstance(plugin, StepPersistence) for plugin in shell.plugins)
-    # Prompting still works without the attach (and creates the conversation row snapshot helpers need).
-    shell.send_input('hello')
-    shell.send_input('/exit')
-    assert await shell.run() == 'exit'
+async def test_gate_wraps_sole_combined_group_instead_of_prepending(tmp_path: Path) -> None:
+    """A sole non-deferred `CombinedCapability` subclass is wrapped by the gate, not flattened (#16708).
+
+    Drives `_gate_restored_calls` directly because the run-level capability composition a prompt
+    builds is not observable from outside the run.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    shell, _ = _shell(workspace, tmp_path / 'group_after', _removing_agent(ran))
+    session: Session[None, str] = shell.session
+    assert session.pending_deferred_store is not None
+    session._pending_checkpoint = True  # pyright: ignore[reportPrivateUsage]
+    pending = DeferredToolRequests(approvals=[ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='cmd-1')])
+
+    class SoleGroup(CombinedCapability[None]):
+        pass
+
+    sole = SoleGroup(())
+    assert _would_flatten_group([sole])
+    assert not _would_flatten_group([CombinedCapability[None](())])
+    assert not _would_flatten_group([sole, sole])
+    gated = session._gate_restored_calls([sole], pending)  # pyright: ignore[reportPrivateUsage]
+    assert len(gated) == 1
+    assert isinstance(gated[0], _GateAroundGroup)
     await shell.close('exit')
-    # Snapshotting the closed shell's db clears the owner; a second pass over the cleared db
-    # exercises the `owner_pid is None` arm of the helper.
-    (tmp_path / 'nostore2').mkdir()
-    (tmp_path / 'nostore3').mkdir()
-    _snapshot_database(tmp_path / 'nostore' / 'sessions.db', tmp_path / 'nostore2' / 'sessions.db')
-    _snapshot_database(tmp_path / 'nostore2' / 'sessions.db', tmp_path / 'nostore3' / 'sessions.db')
 
 
 async def test_pending_question_row_previews_zero_approvals_one_question(
