@@ -1313,7 +1313,7 @@ async def test_locked_gate_delete_blocks_executing_approved_call(
     )
 
     async def approve(held: PermissionRequest) -> PermissionDecision:
-        return PermissionDecision(approved=True)  # pragma: no cover
+        return PermissionDecision(approved=True)
 
     resumed, _ = _shell(workspace, tmp_path / 'lock_after', _removing_agent(ran), plugins=(approval_handler(approve),))
     await resumed.sessions.resume(conversation_id)
@@ -1371,9 +1371,9 @@ async def test_cancel_after_tool_executes_keeps_gate_deleted_checkpoint_gone(tmp
 
     asked: list[PermissionRequest] = []
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
-        asked.append(held)  # pragma: no cover
-        return PermissionDecision(approved=True)  # pragma: no cover
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        asked.append(held)
+        return PermissionDecision(approved=True)
 
     cancelling, _ = _shell(
         workspace,
