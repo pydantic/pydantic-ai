@@ -9,7 +9,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import closing
 from functools import partial
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from types import SimpleNamespace
+from typing import Generic, TypeVar, cast
 
 import anyio
 import pytest
@@ -48,6 +49,7 @@ from pydantic_ai_pax.runtime.forks import USAGE, Forks, parse_fork_args
 from pydantic_ai_pax.runtime.rewind import ForkPoint, fork_points
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.write_diffs import WriteDiffs
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
@@ -540,6 +542,43 @@ class Script:
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.terminal.PromptSession', Prompt)
 
 
+def test_shell_keeps_preset_write_diffs(tmp_path: Path) -> None:
+    """A shell built around a session that already has a recorder keeps that instance."""
+    shell = shell_for(tmp_path, Model(), io.StringIO())
+    preset = WriteDiffs()
+    shell.session.write_diffs = preset
+    shell.__post_init__()
+    assert shell.session.write_diffs is preset
+
+
+async def test_fork_save_listener_ignores_events_without_a_child() -> None:
+    """A fork-save listener with no child yet ignores file-change events."""
+    listener_events: list[object] = []
+
+    class NoChildSave(AbstractCapability[None]):
+        child: Session[None, str] | None = None
+
+        async def on_event(self, ctx: RunContext[None], *, event: AgentStreamEvent) -> None:
+            if isinstance(event, FileChangeRequestedEvent):
+                listener_events.append(event)
+                if self.child is not None and self.child.write_diffs is not None:
+                    self.child.write_diffs.commit(self.child.messages)
+
+    listener = NoChildSave()
+    ctx = cast(RunContext[None], SimpleNamespace())
+    event = FileChangeRequestedEvent(
+        path='a.py',
+        root_dir='/tmp',
+        operation='write',
+        diff='diff-line',
+        truncated=False,
+        tool_call_id='w1',
+    )
+    await listener.on_event(ctx, event=event)
+    assert listener_events == [event]
+    assert listener.child is None
+
+
 async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_diff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -558,18 +597,22 @@ async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_
                 )
             }
 
-    class ForkSave(AbstractCapability[Any]):
+    class ForkSave(AbstractCapability[None]):
         async def on_event(self, ctx: RunContext[None], *, event: AgentStreamEvent) -> None:
             # The fork's save lands while the foreground's write is announced but uncommitted.
             if isinstance(event, FileChangeRequestedEvent):
                 if self.child is not None and self.child.write_diffs is not None:
-                    self.child.write_diffs.stamp(self.child.messages)
+                    self.child.write_diffs.commit(self.child.messages)
 
         child: Session[None, str] | None = None
 
     listener = ForkSave()
     shell = create_shell(
-        Agent(FunctionModel(stream_function=turns), capabilities=[FileSystem(root_dir=tmp_path), listener]),
+        Agent(
+            FunctionModel(stream_function=turns),
+            deps_type=type(None),
+            capabilities=[FileSystem(root_dir=tmp_path), listener],
+        ),
         deps=None,
         plugins=(),
         usage_limits=None,
@@ -593,6 +636,8 @@ async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_
     assert return_part.metadata is None
     assert shell.session.write_diffs is not None
     assert 'w1' in shell.session.write_diffs.committed_entries()
+    assert listener.child.write_diffs is not None
+    assert listener.child.write_diffs.committed_entries() == {}
 
 
 async def test_cancelled_turn_takes_forks_down(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

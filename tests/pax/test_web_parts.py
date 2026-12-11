@@ -12,7 +12,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import ParamSpec
+from typing import ParamSpec, cast
 
 import anyio
 import httpx
@@ -36,6 +36,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     NativeToolCallPart,
     TextPart,
@@ -127,7 +128,7 @@ from pydantic_ai_pax.runtime.permissions import call_approval_question
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 from pydantic_ai_pax.runtime.worktrees import Worktree
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, WriteDiffs, stamped_history
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, WriteDiffs, stamped_history, unstamped_history
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from tests._ports import reserve_loopback_port
@@ -400,6 +401,11 @@ def test_a_reloaded_write_overwrite_shows_the_live_diff(make_web: MakeWeb) -> No
     [reloaded_item] = [item for item in reloaded_snapshot.items if isinstance(item, Item) and item.id == 'w1']
     assert reloaded_item.diffs == [live_diff]
 
+    # The saved-transcript path rebuilds the same diff from the side store (populated branch).
+    transcript = web_.portal.call(web_.plugin.service.transcript, web_.shell.session.summary.id)
+    [transcript_item] = [item for item in transcript.items if isinstance(item, Item) and item.id == 'w1']
+    assert transcript_item.diffs == [live_diff]
+
     round_tripped = ModelMessagesTypeAdapter.validate_json(
         ModelMessagesTypeAdapter.dump_json(web_.shell.session.messages)
     )
@@ -520,6 +526,47 @@ async def test_only_committed_writes_are_stamped(tmp_path: Path) -> None:
     assert returns['wraced'].outcome != 'success'
     assert returns['wraced'].metadata is None
     assert returns['e1'].metadata is None
+
+
+async def test_write_diff_empty_and_unbound_branches(tmp_path: Path) -> None:
+    """Empty stamp, unbound store, and pruning absent calls all no-op safely."""
+    parts: list[ModelRequestPart] = [
+        cast(ModelRequestPart, ToolCallPart(tool_name='write_file', args={'path': 'a.py'}, tool_call_id='c1')),
+        cast(
+            ModelRequestPart,
+            ToolReturnPart(tool_name='write_file', content='ok', tool_call_id='c1', metadata={}),
+        ),
+    ]
+    msgs: list[ModelMessage] = [ModelRequest(parts=parts)]
+    assert stamped_history(msgs, {}) == msgs
+    assert unstamped_history(msgs) == unstamped_history(msgs)
+    bare = WriteDiffs()
+    bare.commit(list(msgs))  # no announced writes: returns immediately
+    assert bare.load_store() == {}
+    bare.sync_store()  # unbound: no-op
+    bare.stamp(list(msgs))  # no committed entries: returns immediately
+    bare.unstamp(list(msgs))
+    assert bare.committed_entries() == {}
+    bare.seed_committed({'c1': ('a.py', 'diff', False)})
+    stamped = stamped_history(list(msgs), bare.committed_entries())
+    stamped_request = stamped[0]
+    assert isinstance(stamped_request, ModelRequest)
+    part = stamped_request.parts[1]
+    assert isinstance(part, ToolReturnPart)
+    metadata = part.metadata
+    assert isinstance(metadata, dict) and WRITE_DIFF in metadata
+    bare.unstamp(stamped)
+    metadata_after = part.metadata
+    assert metadata_after is None or WRITE_DIFF not in metadata_after
+    # pruning a missing announced call against an empty history still drops it
+    event = FileChangeRequestedEvent(
+        path='gone.py', root_dir=str(tmp_path), operation='write', diff='x', truncated=False, tool_call_id='gone'
+    )
+    ctx: RunContext[None] = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    await bare.on_event(ctx, event=event)
+    bare.commit([])
+    assert bare.committed_entries() == {'c1': ('a.py', 'diff', False)}
+    assert 'gone' not in bare.committed_entries()
 
 
 async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Path) -> None:

@@ -1108,22 +1108,6 @@ class StockAgent(Agent[DepsT, OutputT]):
         )
 
 
-def _unstamp_history(messages: list[ModelMessage]) -> None:
-    """Remove `pax_write_diff` metadata in place from every tool return in `messages`."""
-    for message in messages:
-        if not isinstance(message, ModelRequest):
-            continue
-        for part in message.parts:
-            if not isinstance(part, ToolReturnPart):
-                continue
-            md_raw = part.metadata
-            if not isinstance(md_raw, dict):
-                continue
-            md = cast(dict[str, Any], md_raw)
-            if WRITE_DIFF in md:
-                part.metadata = {str(k): v for k, v in md.items() if k != WRITE_DIFF} or None
-
-
 class Session(Generic[DepsT, OutputT]):
     """Run prompts to completion, retaining successful and interrupted turns in memory.
 
@@ -1540,7 +1524,8 @@ class Session(Generic[DepsT, OutputT]):
         Returns the adopted list; `clean` overrides it when a saved copy was unstamped separately.
         """
         adopted = list(messages) if clean is None else clean
-        _unstamp_history(adopted)
+        unstamped = unstamped_history(adopted)
+        adopted[:] = unstamped
         return adopted
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:

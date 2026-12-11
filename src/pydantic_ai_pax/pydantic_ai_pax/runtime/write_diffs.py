@@ -125,6 +125,10 @@ class SqliteWriteDiffs:
                 ],
             )
 
+    def delete(self) -> None:
+        with self._open() as conn:
+            conn.execute('DELETE FROM write_diffs WHERE conversation_id = ?', (self.conversation_id,))
+
     def load(self) -> dict[str, tuple[str, str, bool]]:
         with self._open() as conn:
             rows = conn.execute(
@@ -132,16 +136,6 @@ class SqliteWriteDiffs:
                 (self.conversation_id,),
             ).fetchall()
         return {row[0]: (row[1], row[2], bool(row[3])) for row in rows}
-
-    def delete(self) -> None:
-        with self._open() as conn:
-            conn.execute('DELETE FROM write_diffs WHERE conversation_id = ?', (self.conversation_id,))
-
-    def copy_to(self, target: 'SqliteWriteDiffs') -> None:
-        """Copy this conversation's rows into `target`'s store/conversation, replacing its rows."""
-        if self.database == target.database and self.conversation_id == target.conversation_id:
-            return
-        target.replace(self.load())
 
 
 @dataclass
