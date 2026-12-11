@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 from pydantic import TypeAdapter
 
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import UsageLimitUnavailableWarning, UserError
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequestAttempt, ModelResponse
 from pydantic_ai.models._continuation import (
@@ -657,7 +658,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         expose_tools: bool = False,
         id: str | None = 'spend_limits',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         **unsupported: Any,
     ) -> SpendLimits[Any]:
         """Build from an agent spec, covering the fields a spec can express.

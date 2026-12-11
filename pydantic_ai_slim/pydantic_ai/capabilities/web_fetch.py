@@ -12,6 +12,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
 from ._native_restrictions import NativeRestriction, same_restriction
+from .abstract import DeferLoading
 from .native_or_local import NativeOrLocalTool
 
 
@@ -71,7 +72,7 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
         enable_citations: bool | None = None,
         max_content_tokens: int | None = None,
         id: str | None = 'web_fetch',
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         description: str | None = None,
     ) -> None:
         self.id = id

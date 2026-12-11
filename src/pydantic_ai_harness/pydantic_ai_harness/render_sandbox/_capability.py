@@ -9,6 +9,7 @@ from typing import Any
 from render import RenderAsync
 
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -90,7 +91,7 @@ class RenderSandbox(AbstractCapability[AgentDepsT]):
         *,
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         allow_internet_access: bool = True,
         sandbox_timeout: int = DEFAULT_SANDBOX_TIMEOUT,
         working_dir: str | None = None,

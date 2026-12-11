@@ -8,6 +8,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.tools import AgentDepsT, Tool
@@ -225,7 +226,7 @@ class FirecrawlSearch(AbstractCapability[AgentDepsT]):
         native: bool = False,
         id: str | None = 'firecrawl_search',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> FirecrawlSearch[AgentDepsT]:
         """Construct the capability from serializable spec options.
 

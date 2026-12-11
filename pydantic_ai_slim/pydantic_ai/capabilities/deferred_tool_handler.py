@@ -23,7 +23,7 @@ from pydantic_ai.external_events import (
 from pydantic_ai.messages import DeferredToolCallsWaitEndEvent, DeferredToolCallsWaitStartEvent
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResults, RunContext, ToolDenied
 
-from .abstract import AbstractCapability, CapabilityOrdering
+from .abstract import AbstractCapability, CapabilityOrdering, DeferLoading
 from .durable_operation import durable_operation
 
 _RESULTS_ADAPTER = TypeAdapter(DeferredToolResults)
@@ -158,7 +158,7 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
             *,
             id: str | None = None,
             description: str | None = None,
-            defer_loading: bool = False,
+            defer_loading: DeferLoading = False,
         ) -> None: ...
 
         @overload
@@ -170,7 +170,7 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
             name: str = _DEFAULT_WAIT_NAME,
             id: str | None = None,
             description: str | None = None,
-            defer_loading: bool = False,
+            defer_loading: DeferLoading = False,
         ) -> None: ...
 
         def __init__(
@@ -181,7 +181,7 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
             name: str = _DEFAULT_WAIT_NAME,
             id: str | None = None,
             description: str | None = None,
-            defer_loading: bool = False,
+            defer_loading: DeferLoading = False,
         ) -> None: ...
 
     def __post_init__(self) -> None:

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal, get_args
 from youdotcom import models
 
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
@@ -389,7 +390,7 @@ class YouResearch(AbstractCapability[AgentDepsT]):
         timeout_ms: int = DEFAULT_RESEARCH_TIMEOUT_MS,
         id: str | None = 'you_research',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> YouResearch[AgentDepsT]:
         """Construct the capability from serializable spec options.
 

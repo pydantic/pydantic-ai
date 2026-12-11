@@ -9,6 +9,7 @@ from typing import Any, Literal
 from pydantic_ai import Agent
 from pydantic_ai._framing import second_model_prompt
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.messages import ToolCallPart, ToolReturn
 from pydantic_ai.models import KnownModelName, Model
@@ -202,7 +203,7 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
         denial_message: str = _DEFAULT_DENIAL_MESSAGE,
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> ToolCallJudge[AgentDepsT]:
         """Build the serializable configuration, excluding live models and callbacks."""
         return cls(

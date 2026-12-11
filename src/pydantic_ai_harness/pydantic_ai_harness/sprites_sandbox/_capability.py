@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from sprites import AsyncSpritesClient
 
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -97,7 +98,7 @@ class SpritesSandbox(AbstractCapability[AgentDepsT]):
         *,
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         runtime: str | None = None,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
