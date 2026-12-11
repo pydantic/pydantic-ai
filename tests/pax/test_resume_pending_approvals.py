@@ -498,6 +498,9 @@ async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
     await shell.close('exit')
 
     # A settled (cancelled) pause is not previewed as pending; the row stays `state='cancelled'` until cleared.
+    # The saved summary can still read `running` when the turn save lost to a locked db, so settle the row on
+    # the snapshot and preview with outcome `running` — there the `cancelled` guard, not the outcome, is what
+    # suppresses the pending counts.
     probe, _ = _shell(workspace, db_dir, _removing_agent(ran))
     previews: list[str] = []
 
@@ -506,6 +509,15 @@ async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
         return ''
 
     monkeypatch.setattr(SessionBrowser, 'run', inspect_preview)
+    assert await probe.sessions.command([]) == ''
+    assert len(previews) == 1
+    assert 'Pending approvals:' not in previews[0]
+    # Same preview with the saved summary still `running` (a crash left it running) but the row settled:
+    # there the `cancelled` guard, not the outcome check, is what suppresses the pending counts.
+    running_store = probe.session.pending_deferred_store
+    assert running_store is not None
+    assert await running_store.settle(conversation_id) is True
+    previews.clear()
     assert await probe.sessions.command([]) == ''
     assert len(previews) == 1
     assert 'Pending approvals:' not in previews[0]
