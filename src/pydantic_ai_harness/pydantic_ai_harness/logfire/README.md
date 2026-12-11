@@ -516,8 +516,9 @@ value from code.
   select is the operator's to list, with `AgentControl(allowed_models=[...])`: exact model names, or
   `'<provider>:*'` for every model of one provider (never matching a name containing `://`, so a
   model that carries an endpoint, like `huggingface:https://...`, has to be listed exactly). Without
-  `allowed_models`, a published model is accepted only with the same provider prefix as the code
-  model (its `system`) and no `://`; a model-less `Agent(None, ...)` needs `allowed_models` to select
+  `allowed_models`, a published model is accepted only with no `://` and the same provider prefix
+  as the model string the agent was configured with (or the code model's provider, its `system`,
+  when it was given as a `Model`); a model-less `Agent(None, ...)` needs `allowed_models` to select
   any. Whoever can edit the variable can pick any model that admits, using the app's credentials. A
   model outside it is refused before its provider is built: the run keeps the code model, a warning
   is logged to the variable's Logfire project on every such run, and the refusal is reported under

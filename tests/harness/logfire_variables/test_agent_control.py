@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
 import httpx
@@ -16,10 +17,12 @@ from logfire.variables import Variable, VariablesConfig
 
 from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability
+from pydantic_ai.capabilities.abstract import WrapModelRequestHandler
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import InstructionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
@@ -1261,7 +1264,7 @@ async def test_a_url_valued_managed_model_is_refused_before_any_request(
         (['openai:*'], 'nonesuch:x', 'which `allowed_models` does not list'),
         (['nonesuch:*'], 'nonesuch:https://example.com/x', 'which `allowed_models` does not list'),
         ([], 'nonesuch:x', 'which `allowed_models` does not list'),
-        (None, 'nonesuch:x', "which does not use the code model's provider 'test'"),
+        (None, 'nonesuch:x', r"which does not share a provider prefix with the agent's model \('test'\)"),
         (None, 'test:https://example.com/x', r'which names an endpoint \(`://`\)'),
     ],
 )
@@ -1272,6 +1275,90 @@ async def test_allowed_models_decides_which_managed_models_are_built(
     control = AgentControl('allowlisted', label='production', on_unmatched='error', allowed_models=allowed_models)
     with pytest.raises(UserError, match=f'selects model {published!r}, {outcome}'):
         await Agent(TestModel(), capabilities=[control]).run('hello')
+
+
+@dataclass
+class _AnswerLocally(AbstractCapability[object]):
+    """Answer every model request without sending it, recording the name of the model it was for."""
+
+    model_names: list[str] = field(default_factory=list[str])
+
+    async def wrap_model_request(
+        self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+    ) -> ModelResponse:
+        self.model_names.append(ctx.model.model_name)
+        return ModelResponse(parts=[TextPart('answered locally')])
+
+
+@pytest.fixture
+def provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Credentials the providers under test need to be built; no request is ever sent with them."""
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-not-a-real-key')
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'sk-ant-not-a-real-key')
+    monkeypatch.setenv('PYDANTIC_AI_GATEWAY_API_KEY', 'pylf_v1_us_not_a_real_key')
+    monkeypatch.setenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.example.com')
+
+
+@pytest.mark.parametrize('defer_model_check', [False, True], ids=['inferred', 'deferred'])
+@pytest.mark.parametrize(
+    ('configured', 'published', 'refusal'),
+    [
+        # The literal prefix the agent was configured with.
+        ('openai-responses:gpt-5', 'openai-responses:gpt-6', None),
+        ('gateway/openai:gpt-5', 'gateway/openai:gpt-6', None),
+        # The code model's provider, as before.
+        ('openai-responses:gpt-5', 'openai:gpt-6', None),
+        (
+            'openai-responses:gpt-5',
+            'anthropic:claude-x',
+            r"which does not share a provider prefix with the agent's model \('openai-responses' or 'openai'\)",
+        ),
+        ('openai-responses:gpt-5', 'openai-responses:https://example.com/x', r'which names an endpoint \(`://`\)'),
+    ],
+)
+async def test_the_default_rule_compares_the_configured_model_string(
+    configured: str,
+    published: str,
+    refusal: str | None,
+    defer_model_check: bool,
+    publish: Publish,
+    provider_env: None,
+) -> None:
+    publish('configured_prefix', {'model': published})
+    answer = _AnswerLocally()
+    control = AgentControl('configured_prefix', label='production', on_unmatched='error')
+    agent = Agent(configured, capabilities=[control, answer], defer_model_check=defer_model_check)
+    if refusal is None:
+        await agent.run('hello')
+        assert answer.model_names == ['gpt-6']
+    else:
+        with pytest.raises(UserError, match=f'selects model {re.escape(repr(published))}, {refusal}'):
+            await agent.run('hello')
+        assert answer.model_names == []
+
+
+async def test_the_default_rule_falls_back_to_the_provider_without_a_model_string(
+    publish: Publish, provider_env: None
+) -> None:
+    """Given a `Model`, or a model assigned after construction, only the code model's provider is known."""
+    publish('model_instance', {'model': 'openai-responses:gpt-6'})
+    control = AgentControl('model_instance', label='production', on_unmatched='error')
+    refusal = r"which does not share a provider prefix with the agent's model \('openai'\)"
+
+    with pytest.raises(UserError, match=refusal):
+        await Agent(OpenAIResponsesModel('gpt-5'), capabilities=[control]).run('hello')
+
+    reassigned = Agent('openai-responses:gpt-5', capabilities=[control])
+    reassigned.model = OpenAIChatModel('gpt-4.1')
+    with pytest.raises(UserError, match=refusal):
+        await reassigned.run('hello')
+
+    # One control shared by agents configured differently compares each with its own model string.
+    answer = _AnswerLocally()
+    await Agent('openai-responses:gpt-5', capabilities=[control, answer]).run('hello')
+    with pytest.raises(UserError, match=r"agent's model \('openai-chat' or 'openai'\)"):
+        await Agent('openai-chat:gpt-5', capabilities=[control, answer]).run('hello')
+    assert answer.model_names == ['gpt-6']
 
 
 async def test_an_allowlisted_managed_model_is_applied(publish: Publish) -> None:
@@ -1300,12 +1387,14 @@ async def test_a_refused_managed_model_is_reported_under_on_unmatched(
     """A refusal warns once per process, like any other drop, and is logged to Logfire on every run."""
     publish('refused_model', {'model': 'nonesuch:x'})
     agent = Agent(TestModel(), capabilities=[AgentControl('refused_model', label='production')])
-    with pytest.warns(UserWarning, match="which does not use the code model's provider 'test'") as caught:
+    with pytest.warns(
+        UserWarning, match=r"which does not share a provider prefix with the agent's model \('test'\)"
+    ) as caught:
         await agent.run('hello')
         await agent.run('again')
     assert len(caught) == 1
     # The warning is deduplicated; the log is per run, so the project sees every run that kept the code model.
-    reason = "which does not use the code model's provider 'test'; list it in `allowed_models` to allow it"
+    reason = "which does not share a provider prefix with the agent's model ('test'); list it in `allowed_models` to allow it"
     assert [(log['model'], log['reason'], log['logfire.level_num']) for log in refusal_logs(capfire)] == [
         ('nonesuch:x', reason, 13),
         ('nonesuch:x', reason, 13),

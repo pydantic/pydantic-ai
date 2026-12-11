@@ -160,9 +160,11 @@ Each entry is a model name as `Agent` takes it, or `'<provider>:*'` for every mo
 provider pattern never matches a name containing `://`: a model that carries an endpoint has to be
 listed exactly. `allowed_models=[]` refuses every published model.
 
-Without `allowed_models`, a published model is accepted only if it has the same provider prefix as the
-model in your code (its [`system`][pydantic_ai.models.Model.system], such as `anthropic`) and contains
-no `://`. An agent with no model of its own, `Agent(None, ...)`, has no provider to compare with, so it
+Without `allowed_models`, a published model is accepted only if it contains no `://` and has the same
+provider prefix as the model string the agent was configured with (or the code model's provider, its
+[`system`][pydantic_ai.models.Model.system], when it was given as a `Model`). An agent built with
+`'openai-responses:gpt-5'` accepts `'openai-responses:gpt-6'`, one built with `'gateway/openai:gpt-5'`
+accepts `'gateway/openai:gpt-6'`, and either accepts its provider's own `'openai:gpt-6'`. An agent with no model of its own, `Agent(None, ...)`, has no provider to compare with, so it
 needs `allowed_models` to be driven from Logfire at all.
 
 Either way, whoever can edit the variable can pick any model the list (or that default) admits, and

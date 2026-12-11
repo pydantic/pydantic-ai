@@ -20,6 +20,7 @@ import json
 import os
 import threading
 import warnings
+import weakref
 from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -264,7 +265,9 @@ def _check_allowed_models(allowed_models: Sequence[str] | None) -> frozenset[str
     return frozenset(allowed_models)
 
 
-def _model_refusal(model: str, allowed_models: frozenset[str] | None, code_model: Model | None) -> str | None:
+def _model_refusal(
+    model: str, allowed_models: frozenset[str] | None, code_model: Model | None, code_prefix: str | None
+) -> str | None:
     """Why a managed `model` may not be selected, or `None` when it may.
 
     Decided on the name alone, before anything is built from it: inferring a model constructs its
@@ -272,6 +275,9 @@ def _model_refusal(model: str, allowed_models: frozenset[str] | None, code_model
     deployment holds for that provider to it. Whoever can publish the variable is not necessarily
     whoever was trusted with those credentials, so the names it may select are the operator's to list,
     and a name nobody listed is refused rather than tried.
+
+    `code_prefix` is the provider prefix of the model string the agent was configured with, such as
+    `'openai-responses'` or `'gateway/openai'`, or `None` when the agent was given a `Model` instance.
     """
     provider, _ = parse_model_id(model)
     if allowed_models is not None:
@@ -282,14 +288,16 @@ def _model_refusal(model: str, allowed_models: frozenset[str] | None, code_model
         if provider is not None and '://' not in model and f'{provider}:*' in allowed_models:
             return None
         return 'which `allowed_models` does not list'
-    # Without a list, the interim default: the code model's provider, and no endpoint in the name.
+    # Without a list, the interim default: the provider prefix the agent's model was configured with (or
+    # the code model's provider), and no endpoint in the name.
     if code_model is None:
         return 'which only `allowed_models` can allow: the agent has no code model whose provider it could share'
     if '://' in model:
         return 'which names an endpoint (`://`); list it in `allowed_models` to allow it'
-    if provider != code_model.system:
+    accepted = [code_model.system] if code_prefix in (None, code_model.system) else [code_prefix, code_model.system]
+    if provider not in accepted:
         return (
-            f"which does not use the code model's provider {code_model.system!r}; "
+            f"which does not share a provider prefix with the agent's model ({' or '.join(map(repr, accepted))}); "
             'list it in `allowed_models` to allow it'
         )
     return None
@@ -309,6 +317,7 @@ def _usable_model(
     *,
     allowed_models: frozenset[str] | None,
     code_model: Model | None,
+    code_prefix: str | None,
     logfire_instance: Logfire,
 ) -> Model | None:
     """The published model if it is allowed and this deployment can run it, else `None`, reported under `policy`.
@@ -319,7 +328,7 @@ def _usable_model(
     """
     if model is None:
         return None
-    refusal = _model_refusal(model, allowed_models, code_model)
+    refusal = _model_refusal(model, allowed_models, code_model, code_prefix)
     if refusal is not None:
         message = f'Managed agent config selects model {model!r}, {refusal}'
         if policy != 'ignore':
@@ -950,10 +959,13 @@ class AgentControl(AbstractCapability[AgentDepsT]):
     the refusal is reported under `on_unmatched` like any other published value this deployment does
     not apply.
 
-    When `None` (the default), a published model is allowed only if it has the same provider prefix
-    as the code model (its [`system`][pydantic_ai.models.Model.system], such as `'openai'`) and
-    contains no `://`. An agent with no code model of its own -- `Agent(None, ...)` driven entirely
-    from Logfire -- has no provider to compare with, so it needs `allowed_models` to select any.
+    When `None` (the default), a published model is allowed only if it contains no `://` and has the
+    same provider prefix as the model string the agent was configured with, such as `'openai-responses'`
+    or `'gateway/openai'`, or as the code model's provider (its
+    [`system`][pydantic_ai.models.Model.system], such as `'openai'`), which is all there is to compare
+    with when the agent was given a `Model`. An agent with no code model of its own -- `Agent(None, ...)`
+    driven entirely from Logfire -- has no provider to compare with, so it needs `allowed_models` to
+    select any.
     """
 
     logfire_instance: Logfire | None = field(default=None, kw_only=True)
@@ -981,6 +993,17 @@ class AgentControl(AbstractCapability[AgentDepsT]):
     `SubAgents.shared_capabilities` passes the same object to every sub-agent -- and each reads its own."""
 
     _build_lock: threading.Lock = field(init=False, default_factory=threading.Lock, repr=False, compare=False)
+
+    _configured_model_names: dict[int, str] = field(
+        init=False, default_factory=dict[int, str], repr=False, compare=False
+    )
+    """The model string each agent was constructed with, recorded when the agent binds this capability.
+
+    `Agent` replaces a model string with the `Model` it infers right after binding its capabilities, and
+    the default `allowed_models` rule compares a published model's literal provider prefix with this
+    string's, which the inferred `Model` no longer carries. Keyed by agent for the same reason as
+    `_variables_by_agent`, and by `id` because an agent is not hashable; each entry is dropped when its
+    agent is collected, before its `id` can be reused."""
 
     _resolved: ContextVar[ResolvedVariable[AgentConfig] | None] = field(init=False, repr=False, compare=False)
     """Per-run resolution, isolated across concurrent runs."""
@@ -1100,7 +1123,26 @@ class AgentControl(AbstractCapability[AgentDepsT]):
                 'refused rather than inferred. Give the agent a `name=...`, or pass an explicit `name` to '
                 '`AgentControl`.'
             )
+        # Recorded once per agent: a run that binds capabilities again finds the `Model` built from it.
+        if isinstance(agent.model, str) and id(agent) not in self._configured_model_names:
+            self._configured_model_names[id(agent)] = agent.model
+            weakref.finalize(agent, self._configured_model_names.pop, id(agent), None)
         return CombinedCapability([self, _AgentControlOverrides(self)])
+
+    def _code_prefix(self, agent: AbstractAgent[AgentDepsT, Any]) -> str | None:
+        """The provider prefix of the model string `agent` is configured with, or `None` when it has a `Model`.
+
+        A model string is still on the agent when its check was deferred; otherwise it is the one recorded
+        at binding, as long as the agent still holds the model built from it rather than one assigned since.
+        """
+        configured = agent.model
+        if isinstance(configured, str):
+            return parse_model_id(configured)[0]
+        recorded = self._configured_model_names.get(id(agent))
+        if recorded is None or configured is None:
+            return None
+        prefix, model_name = parse_model_id(recorded)
+        return prefix if configured.model_name == model_name else None
 
     def _model_selector(self) -> Callable[[ModelSelectionContext[AgentDepsT]], ModelSelection]:
         """Build the per-run selector `get_model` returns.
@@ -1128,6 +1170,7 @@ class AgentControl(AbstractCapability[AgentDepsT]):
                     self.on_unmatched,
                     allowed_models=self._allowed_models,
                     code_model=code_model,
+                    code_prefix=self._code_prefix(ctx.agent),
                     logfire_instance=variable.logfire_instance,
                 )
                 if model is not None:
