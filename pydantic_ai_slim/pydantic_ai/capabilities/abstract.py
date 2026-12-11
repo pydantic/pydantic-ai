@@ -336,6 +336,13 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     registered durable operations.
     """
 
+    _undeferrable_reason: ClassVar[str | None] = None
+    """Why this capability applies to the whole run and cannot be placed under `defer_loading=True`.
+
+    Internal, in-tree only. Run-scoped capabilities such as [`Egress`][pydantic_ai.capabilities.Egress] set it so
+    `Agent` rejects `defer_loading=True` on them or on a wrapper or group containing them.
+    """
+
     _durable_operations_need_id: ClassVar[bool] = True
     """Whether binding this capability's durable operations requires an `id`.
 

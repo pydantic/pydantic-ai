@@ -624,6 +624,14 @@ class TestExtractHostAndPort:
         assert port == 443
         assert is_https is True
 
+    def test_semicolon_parameters_preserved(self) -> None:
+        """A `;params` segment is part of the path, so it has to survive the rebuild of the request path."""
+        hostname, path, port, is_https = extract_host_and_port('https://example.com/path;param?x=1#frag')
+        assert hostname == 'example.com'
+        assert path == '/path;param?x=1#frag'
+        assert port == 443
+        assert is_https is True
+
     def test_empty_path(self) -> None:
         hostname, path, port, is_https = extract_host_and_port('https://example.com')
         assert hostname == 'example.com'
@@ -703,6 +711,22 @@ class TestResolveRedirectUrl:
         """Test that protocol-relative URLs preserve query strings and fragments."""
         result = resolve_redirect_url('https://example.com/path', '//cdn.example.com/file.txt?token=abc#section')
         assert result == 'https://cdn.example.com/file.txt?token=abc#section'
+
+    @pytest.mark.parametrize(
+        ('location', 'expected'),
+        [
+            # A query-only reference replaces the query and keeps the path, rather than the directory index.
+            ('?new=2', 'https://example.com/a/file?new=2'),
+            # A fragment-only reference changes nothing the server sees, so the query has to survive too.
+            ('#section', 'https://example.com/a/file?old=1#section'),
+            # A network-path reference keeps its `;params` segment (RFC 3986 §3.3).
+            ('//other.example/path;param?x=1', 'https://other.example/path;param?x=1'),
+        ],
+        ids=['query-only', 'fragment-only', 'params-preserved'],
+    )
+    def test_relative_reference_keeps_the_parts_it_does_not_restate(self, location: str, expected: str) -> None:
+        """Reference resolution follows RFC 3986 section 5, so a partial reference keeps what it omits."""
+        assert resolve_redirect_url('https://example.com/a/file?old=1', location) == expected
 
 
 class TestResolveHostname:
@@ -812,10 +836,15 @@ class TestValidateAndResolveUrl:
             await validate_and_resolve_url('http://attacker.example.com/path', allow_local=True)
 
     async def test_zone_scoped_link_local_still_reachable_with_allow_local(self) -> None:
-        """A zone is dropped for classification only; the connection still carries it."""
+        """A zone is dropped for classification only, and reaches the socket layer in the spelling it reads.
+
+        A URL writes the zone identifier's `%` as `%25` (RFC 6874), and `socket` reads the digits after a bare
+        `%` as the zone number, so `%251` names zone 1: the connect URL has to say `%1` or the request goes out
+        of interface 251.
+        """
         resolved = await validate_and_resolve_url('http://[fe80::1%251]/status', allow_local=True)
-        assert resolved.resolved_ip == 'fe80::1%251'
-        assert build_url_with_ip(resolved) == 'http://[fe80::1%251]/status'
+        assert resolved.resolved_ip == 'fe80::1%1'
+        assert build_url_with_ip(resolved) == 'http://[fe80::1%1]/status'
 
     async def test_zone_scoped_private_ip_blocked_by_default(self) -> None:
         with pytest.raises(ValueError, match='Access to private/internal IP address'):
@@ -1708,8 +1737,14 @@ class TestSafeDownload:
         [
             ('/new-path/file.txt', 'https://93.184.215.14/new-path/file.txt'),
             ('file2.txt', 'https://93.184.215.14/old-path/file2.txt'),
+            # A query-only or fragment-only reference keeps the current path, rather than resolving to the
+            # directory index (RFC 3986 §5.3).
+            ('?page=2', 'https://93.184.215.14/old-path/file.txt?page=2'),
+            ('#section', 'https://93.184.215.14/old-path/file.txt#section'),
+            # A network-path reference keeps the scheme and its `;params` segment.
+            ('//other.example/path;param?x=1', 'https://93.184.215.14/path;param?x=1'),
         ],
-        ids=['absolute-path', 'relative-path'],
+        ids=['absolute-path', 'relative-path', 'query-only', 'fragment-only', 'network-path-with-params'],
     )
     async def test_relative_redirect_resolved(
         self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, location: str, expected_url: str
@@ -2394,3 +2429,55 @@ class TestDnsRebindingPrevention:
         ]
         with pytest.raises(ValueError, match='Access to private/internal IP address'):
             await validate_and_resolve_url('http://attacker.com/path', allow_local=False)
+
+
+class TestIpv6ZoneIdAndDirectValidationOrder:
+    """Direct-path malformed hosts raise `ValueError`, and RFC 6874 IPv6 zone IDs bracket cleanly."""
+
+    async def test_malformed_host_raises_value_error_before_any_lookup(self, mock_dns: AsyncMock) -> None:
+        with pytest.raises(ValueError, match='invalid hostname'):
+            await safe_download('http://evil.internal%2f/')
+        mock_dns.assert_not_called()
+
+    async def test_https_ip_literal_omits_sni_hostname(self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock) -> None:
+        """Direct-mode `safe_download` omits `sni_hostname` for IPv4 and zone-scoped IPv6 literals while keeping it for DNS names."""
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        client = MagicMock()
+
+        async def get(url: str, **_: object) -> httpx2.Response:
+            return httpx2.Response(200, content=b'ok', request=httpx2.Request('GET', url))
+
+        client.get = AsyncMock(side_effect=get)
+        mock_ssrf_client.return_value = client
+
+        await safe_download('https://93.184.215.14/')
+        await safe_download('https://[fe80::1%25eth0]/', allow_local=True)
+        await safe_download('https://example.com/')
+
+        calls = client.get.call_args_list
+        assert calls[0].kwargs['extensions'] == {}
+        assert calls[1].kwargs['extensions'] == {}
+        assert calls[2].kwargs['extensions'] == {'sni_hostname': 'example.com'}
+
+    async def test_direct_mode_percent_decoded_reg_name_matches_allowed_domains_and_rejects_malformed_hosts(
+        self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock
+    ) -> None:
+        """Direct-mode (`proxy=None`) percent-decodes reg-name hostnames before domain checks and rejects malformed authorities."""
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        client = MagicMock()
+
+        async def get(url: str, **_: object) -> httpx2.Response:
+            return httpx2.Response(200, content=b'decoded-ok', request=httpx2.Request('GET', url))
+
+        client.get = AsyncMock(side_effect=get)
+        mock_ssrf_client.return_value = client
+
+        response = await safe_download('http://EXA%6Dple.com/', allowed_domains=['example.com'])
+        assert response.content == b'decoded-ok'
+        assert mock_dns.await_args is not None
+        assert mock_dns.await_args.args[1] == 'example.com'
+
+        with pytest.raises(ValueError, match='invalid hostname'):
+            await safe_download('http://evil%2Fhost.com/')
+        with pytest.raises(ValueError, match=r'invalid IPv6 literal|cannot be in brackets'):
+            await safe_download('http://[v1.api.internal:80]/')

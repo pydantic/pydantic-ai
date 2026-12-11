@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
+from pydantic_ai._egress import EGRESS_PROXY_PAYLOAD_KEY, root_egress_endpoint_id
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai._mcp_apps import app_resource_uri
 from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomEventT, ToolNamePath
@@ -373,6 +374,8 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # runs in the unit reads its tool's own retry count.
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
+        if (egress_id := root_egress_endpoint_id(ctx.root_capability)) is not None:
+            serialized[EGRESS_PROXY_PAYLOAD_KEY] = egress_id
         # Carried only in a traced run, so an untraced run's payload doesn't change: span creation in the unit reads
         # them, and nothing else may, as their ids differ on every attempt and replay.
         if (run_span := ctx.instrumentation.run_span) is not None:
@@ -421,6 +424,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
             ctx.__dict__['agent'] = agent
             ctx.__dict__['root_capability'] = agent.root_capability
             _restore_workspace(ctx, agent, engine_spec)
+        _check_restored_egress(ctx, agent, engine_spec)
         # `pending_messages` isn't serialized across the boundary, and any code running inside a unit
         # (a tool, a `process_tool_call` hook, an `event_stream_handler`) has its result replayed
         # without re-running it, so an enqueue would be dropped.
@@ -460,6 +464,22 @@ def _restore_workspace(ctx: RunContext[Any], agent: AbstractAgent[Any, Any], eng
             )
         )
     ctx.__dict__['workspace'] = restored
+
+
+def _check_restored_egress(
+    ctx: RunContext[Any], agent: AbstractAgent[Any, Any] | None, engine_spec: DurabilityEngineSpec
+) -> None:
+    """Fail closed when the workflow dispatched under an `Egress` proxy the worker agent lacks or disagrees with."""
+    expected_key = ctx.__dict__.get(EGRESS_PROXY_PAYLOAD_KEY)
+    if not isinstance(expected_key, str):
+        return
+    restored_key = root_egress_endpoint_id(agent.root_capability) if agent is not None else None
+    if restored_key is None or restored_key != expected_key:
+        raise UserError(
+            f'Cannot restore the `Egress` proxy required by this {engine_spec.engine_name} '
+            f'{engine_spec.durable_unit_noun}: the worker must be constructed with the same '
+            f'`Egress` capability as the {engine_spec.durable_container_noun}.'
+        )
 
 
 def _tool_names_by_kind(ctx: RunContext[Any]) -> dict[str, str]:

@@ -894,6 +894,11 @@ navigation:
           - "persistence"
           - "core-concepts/storage"
           - "capabilities/persistence"
+      - page: "Network Egress"
+        path: "egress.md"
+        slug: "production/egress"
+        aliases:
+          - "egress"
       - page: "Network Requests"
         path: "network-requests.md"
         slug: "production/network-requests"

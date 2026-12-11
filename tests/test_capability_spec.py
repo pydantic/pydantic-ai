@@ -45,6 +45,8 @@ from pydantic_ai.capabilities import (
     Capability,
     Citations,
     CompactionThreshold,
+    Egress,
+    EgressProxy,
     FileUnderstanding,
     ImageGeneration,
     IncludeToolReturnSchemas,
@@ -157,6 +159,7 @@ def test_capability_types() -> None:
             'Citations': Citations,
             'CompactionThreshold': CompactionThreshold,
             'RaiseContentFilterError': RaiseContentFilterError,
+            'Egress': Egress,
             'FileUnderstanding': FileUnderstanding,
             'ImageGeneration': ImageGeneration,
             'IncludeToolReturnSchemas': IncludeToolReturnSchemas,
@@ -1457,10 +1460,13 @@ def _open_nested_dataclass_defs(schema: dict[str, Any]) -> dict[str, Any]:
     """Drop the `additionalProperties: false` that Pydantic 2.14 adds to nested stdlib-dataclass definitions.
 
     From 2.14, the schema model's `extra='forbid'` also reaches the stdlib dataclasses it nests (the native
-    tool configs and `ToolOrOutput`), where earlier versions left their definitions open. Dropping it from those
+    tool configs, `ToolOrOutput` and `EgressProxy`), where earlier versions left their definitions open. Dropping it from those
     definitions keeps the snapshot stable across the supported pydantic range; every other definition keeps it.
     """
-    dataclass_names = {cls.__name__ for cls in _subclasses(AbstractNativeTool)} | {ToolOrOutput.__name__}
+    dataclass_names = {cls.__name__ for cls in _subclasses(AbstractNativeTool)} | {
+        ToolOrOutput.__name__,
+        EgressProxy.__name__,
+    }
     defs = {
         name: {k: v for k, v in definition.items() if not (name in dataclass_names and k == 'additionalProperties')}
         for name, definition in schema['$defs'].items()
@@ -1626,6 +1632,24 @@ def test_model_json_schema_with_capabilities():
                     },
                     'required': ['display_size'],
                     'title': 'ComputerTool',
+                    'type': 'object',
+                },
+                'EgressProxy': {
+                    'properties': {
+                        'url': {'title': 'Url', 'type': 'string'},
+                        'headers': {
+                            'anyOf': [{'additionalProperties': {'type': 'string'}, 'type': 'object'}, {'type': 'null'}],
+                            'default': None,
+                            'title': 'Headers',
+                        },
+                        'verify': {
+                            'anyOf': [{'type': 'string'}, {'type': 'boolean'}],
+                            'default': True,
+                            'title': 'Verify',
+                        },
+                    },
+                    'required': ['url'],
+                    'title': 'EgressProxy',
                     'type': 'object',
                 },
                 'FileSearchProviderSettings': {
@@ -2524,6 +2548,13 @@ def test_model_json_schema_with_capabilities():
                     'title': 'XaiFileSearchToolSettings',
                     'type': 'object',
                 },
+                'short_spec_Egress': {
+                    'additionalProperties': False,
+                    'properties': {'Egress': {'title': 'Egress', 'type': 'string'}},
+                    'required': ['Egress'],
+                    'title': 'short_spec_Egress',
+                    'type': 'object',
+                },
                 'short_spec_FileUnderstanding': {
                     'additionalProperties': False,
                     'properties': {
@@ -2732,6 +2763,13 @@ def test_model_json_schema_with_capabilities():
                     'properties': {'CompactionThreshold': {'$ref': '#/$defs/spec_params_CompactionThreshold'}},
                     'required': ['CompactionThreshold'],
                     'title': 'spec_CompactionThreshold',
+                    'type': 'object',
+                },
+                'spec_Egress': {
+                    'additionalProperties': False,
+                    'properties': {'Egress': {'$ref': '#/$defs/spec_params_Egress'}},
+                    'required': ['Egress'],
+                    'title': 'spec_Egress',
                     'type': 'object',
                 },
                 'spec_Citations': {
@@ -2950,6 +2988,21 @@ def test_model_json_schema_with_capabilities():
                         'context_window': {'anyOf': [{'type': 'integer'}, {'type': 'null'}], 'title': 'Context Window'},
                     },
                     'title': 'spec_params_CompactionThreshold',
+                    'type': 'object',
+                },
+                'spec_params_Egress': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'proxy': {'title': 'Proxy', 'type': 'string'},
+                        'headers': {
+                            'anyOf': [{'additionalProperties': {'type': 'string'}, 'type': 'object'}, {'type': 'null'}],
+                            'title': 'Headers',
+                        },
+                        'verify': {'anyOf': [{'type': 'string'}, {'type': 'boolean'}], 'title': 'Verify'},
+                        'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                    },
+                    'required': ['proxy'],
+                    'title': 'spec_params_Egress',
                     'type': 'object',
                 },
                 'spec_params_Citations': {
@@ -3438,6 +3491,8 @@ def test_model_json_schema_with_capabilities():
                                 {'$ref': '#/$defs/spec_CompactionThreshold'},
                                 {'const': 'RaiseContentFilterError', 'type': 'string'},
                                 {'$ref': '#/$defs/spec_RaiseContentFilterError'},
+                                {'$ref': '#/$defs/short_spec_Egress'},
+                                {'$ref': '#/$defs/spec_Egress'},
                                 {'$ref': '#/$defs/short_spec_FileUnderstanding'},
                                 {'$ref': '#/$defs/spec_FileUnderstanding'},
                                 {'const': 'ImageGeneration', 'type': 'string'},
@@ -3542,6 +3597,15 @@ def test_model_json_schema_with_capabilities():
                         'max_content_tokens': {
                             'anyOf': [{'type': 'integer'}, {'type': 'null'}],
                             'title': 'Max Content Tokens',
+                        },
+                        'proxy': {
+                            'anyOf': [
+                                {'$ref': '#/$defs/EgressProxy'},
+                                {'type': 'string'},
+                                {'const': False, 'type': 'boolean'},
+                                {'type': 'null'},
+                            ],
+                            'title': 'Proxy',
                         },
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
@@ -3729,6 +3793,8 @@ def test_model_json_schema_with_capabilities():
                             {'$ref': '#/$defs/spec_CompactionThreshold'},
                             {'const': 'RaiseContentFilterError', 'type': 'string'},
                             {'$ref': '#/$defs/spec_RaiseContentFilterError'},
+                            {'$ref': '#/$defs/short_spec_Egress'},
+                            {'$ref': '#/$defs/spec_Egress'},
                             {'$ref': '#/$defs/short_spec_FileUnderstanding'},
                             {'$ref': '#/$defs/spec_FileUnderstanding'},
                             {'const': 'ImageGeneration', 'type': 'string'},

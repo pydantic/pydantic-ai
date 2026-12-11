@@ -448,6 +448,7 @@ class TestWebFetchLocalTool:
             allowed_domains=None,
             blocked_domains=None,
             max_bytes=50 * 1024 * 1024,
+            proxy=None,
         )
 
     async def test_safe_download_error_raises_model_retry(self):

@@ -155,7 +155,7 @@ Three separate controls, often needed together: per-caller tool exposure
 approval on the risky tools
 ([Require Tool Approval](./TOOLS-ADVANCED.md#require-tool-approval-human-in-the-loop)),
 and a sandbox for model-written code. `LocalWorkspace` isolates nothing: for untrusted code
-use a sandbox provider. See [Workspaces](./WORKSPACES.md).
+use a sandbox provider. See [Workspaces](./WORKSPACES.md). To route URL downloads, `WebFetch(native=False, local=True)` / `web_fetch_tool()`, and launched `PlaywrightBrowser` / `CDPBrowser` sessions through an egress proxy (failing closed, with original hostnames forwarded to the proxy), attach `Egress(EgressProxy(...))` (from `pydantic_ai.capabilities`) and opt provider/MCP HTTP clients in via `create_async_httpx2_client(proxy=...)`; see [Network Egress](https://pydantic.dev/docs/ai/production/egress/).
 
 ## See what happened
 

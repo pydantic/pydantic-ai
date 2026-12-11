@@ -81,14 +81,16 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         title='URL fetch and egress',
         scope='URL fetching, downloads, provider file references and browser egress',
         paths=re.compile(
-            r'pydantic_ai_slim/pydantic_ai/(_ssrf\.py|common_tools/web_fetch\.py'
-            r'|capabilities/(web_fetch|file_understanding)\.py)'
-            r'|src/pydantic_ai_harness/pydantic_ai_harness/(_browser_(egress|proxy)\.py|(playwright|browser_use|cdp_browser|firecrawl)/.*)'
+            r'pydantic_ai_slim/pydantic_ai/((_egress|_http|_ssrf)\.py|common_tools/web_fetch\.py'
+            r'|capabilities/(egress|web_fetch|file_understanding)\.py)'
+            r'|src/pydantic_ai_harness/pydantic_ai_harness/(_browser_(egress|proxy)|_egress_tunnel)\.py'
+            r'|src/pydantic_ai_harness/pydantic_ai_harness/(playwright|browser_use|cdp_browser|firecrawl)/.*'
             r'|src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/cdp_browser\.py'
-            r'|tests/test_(ssrf|web_fetch)\.py'
+            r'|tests/test_(ssrf|web_fetch|egress|egress_guard)\.py|tests/harness/test_browser_egress_proxy\.py'
         ),
         diff_tokens=re.compile(
             r'download_item\(|safe_download\(|force_download|allow_local|UploadedFile\(|_CLOUD_METADATA'
+            r'|EgressProxy\(|resolve_egress_proxy|proxied_chromium_args|open_via_egress_proxy'
         ),
         token_paths=re.compile(r'(pydantic_ai_slim|src)/.*\.py'),
         # Realtime's message helpers download media, but most changes to them are not about it.

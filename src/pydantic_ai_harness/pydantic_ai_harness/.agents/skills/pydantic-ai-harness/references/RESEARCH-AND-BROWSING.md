@@ -387,7 +387,7 @@ agent = Agent(
 ```
 
 Fields: `headless=True`, `allowed_domains=None` (exact host plus subdomains), `policy=None` (full
-`EgressPolicy`), `block_private_addresses=True`, `screenshot_on_navigate=False`,
+`EgressPolicy`), `proxy=None` (`EgressProxy`, URL, `False` to opt out, or `None` to inherit run-level `Egress`; incompatible with `cdp_url` unless `proxy=False`), `block_private_addresses=True`, `screenshot_on_navigate=False`,
 `max_content_tokens=4000`, `action_timeout_ms=5000`, `navigation_timeout_ms=60000` (`0` disables
 either), `chromium_sandbox=True`, `auto_install_chromium=False`, `storage_state=None` (Playwright
 cookies + localStorage object, for logged-in runs), `cdp_url=None` (attach to a running Chromium).
@@ -482,7 +482,8 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 `chrome_sandbox=True`, `user_data_dir=None`, `extra_args=()`, `allowed_methods=DEFAULT_ALLOWED_CDP_METHODS`,
 `allowed_domains=None`, `block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as
 `PlaywrightBrowser`, exported from `pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`,
-`session_scope='run'`.
+`session_scope='run'`, `proxy=None`
+(`EgressProxy`, URL, `False` to opt out, or `None` to inherit run-level `Egress`).
 
 - Uploads are off by default: `FILE_UPLOAD_CDP_METHODS` (`DOM.setFileInputFiles`, `Page.setInterceptFileChooserDialog`,
   `Input.dispatchDragEvent`) are not in `DEFAULT_ALLOWED_CDP_METHODS`. To allow them, add them to `allowed_methods` and

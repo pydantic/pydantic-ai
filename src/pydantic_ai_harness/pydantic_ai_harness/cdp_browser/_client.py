@@ -652,8 +652,8 @@ def find_chrome() -> str:
     )
 
 
-# The suite replaces this with a fake process; `scripts/cdp_browser_smoke.py` runs it against a real Chrome.
-async def start_process(args: list[str]) -> Process:  # pragma: no cover
+# Tests stub `anyio.open_process` or `start_process`; `scripts/cdp_browser_smoke.py` runs it against a real Chrome.
+async def start_process(args: list[str]) -> Process:
     """Start Chrome as the leader of a new process group, so teardown can reach every process it starts."""
     return await anyio.open_process(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 

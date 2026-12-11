@@ -89,7 +89,7 @@ Would you like help finding a current source or additional details on where to l
 
 The web fetch tool allows your agent to fetch the content of web pages and convert them to markdown.
 It uses [SSRF protection](https://owasp.org/www-community/attacks/Server_Side_Request_Forgery) to prevent server-side request forgery attacks.
-The private addresses it refuses are described under [Blocked addresses](input.md#blocked-addresses); `allow_local_urls=True` allows them, except cloud metadata addresses, which stay blocked.
+In direct mode, the tool refuses [private addresses](input.md#blocked-addresses) unless `allow_local_urls=True`, while cloud metadata addresses stay blocked. Under [`Egress`](egress.md) — or with `proxy=` on `web_fetch_tool` — requests go to the configured egress proxy with the original hostname: the proxy enforces private-address restrictions (`allow_local_urls` has no effect in proxy mode), literal cloud metadata IPs remain blocked client-side, and an unreachable or refusing proxy fails closed without a direct fallback (`proxy=False` explicitly selects direct mode).
 
 ### Installation
 

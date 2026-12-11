@@ -18,6 +18,8 @@ import anyio
 from pydantic import Field
 
 from pydantic_ai import RunContext
+from pydantic_ai._egress import resolve_egress_proxy
+from pydantic_ai.capabilities import EgressProxy, EgressProxyParam
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT
@@ -30,6 +32,7 @@ from pydantic_ai_harness._browser_egress import (
     request_kind,
 )
 from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
+from pydantic_ai_harness._egress_tunnel import egress_proxy_tunnel, proxied_chromium_args, proxied_egress_policy
 from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import (
     CLOSED_ERRORS,
@@ -175,6 +178,12 @@ def proxy_args(socket_port: int, http_port: int | None) -> list[str]:
         f'--proxy-server=http={http};https={http};socks=socks5://127.0.0.1:{socket_port}',
         '--proxy-bypass-list=<-loopback>',
     ]
+
+
+def _proxy_digest(proxy: EgressProxy) -> str:
+    """Identify a proxy route without recording its URL or headers, which can hold credentials."""
+    verify = proxy.verify if isinstance(proxy.verify, (bool, str)) else id(proxy.verify)
+    return hashlib.sha256(json.dumps([proxy.url, sorted((proxy.headers or {}).items()), verify]).encode()).hexdigest()
 
 
 KEPT_PROFILE_ARGS = ('--disable-extensions', '--disable-quic')
@@ -358,8 +367,13 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         driver: CDPDriver | None = None,
         session_scope: Literal['run', 'agent'] = 'run',
         id: str | None = None,
+        proxy: EgressProxyParam = None,
     ):
         self.policy = policy if policy is not None else EgressPolicy()
+        self.proxy: EgressProxyParam = proxy
+        """The proxy every connection goes through, or `None` to connect directly (or use the run's)."""
+        self._proxied: bool = False
+        self._launched_proxy: EgressProxy | None = None
         # CDP mistakes are common and cheap to correct, so allow a few in a row
         super().__init__(id=id, instructions=self._describe_tool, max_retries=3)
         self.headless = headless
@@ -395,11 +409,27 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._active_driver: PageDriver | None = None
         self._closed = False
 
+    @property
+    def _request_policy(self) -> EgressPolicy:
+        """What a paused request or navigation pre-check is judged by: `policy`, without the private-address block when proxied."""
+        if self._proxied or resolve_egress_proxy(self.proxy) is not None:
+            return proxied_egress_policy(self.policy)
+        return self.policy
+
+    def _check_egress_route(self) -> None:
+        """Refuse to use a Chrome that was started under a different egress proxy route."""
+        if self._exit_stack is not None and resolve_egress_proxy(self.proxy) != self._launched_proxy:
+            raise UserError(
+                '`CDPBrowserToolset` is already bound to a different egress proxy; '
+                "use a separate capability per egress route, or `session_scope='run'`."
+            )
+
     def _describe_tool(self) -> str:
         """The tool's instructions, read from the policy on each request so they name the hosts the guard allows."""
-        default = self.policy.allowlist_reach == DEFAULT_ALLOWLIST_REACH
+        policy = proxied_egress_policy(self.policy) if resolve_egress_proxy(self.proxy) is not None else self.policy
+        default = policy.allowlist_reach == DEFAULT_ALLOWLIST_REACH
         reach = DEFAULT_REACH if default else 'Hosts the browser may reach'
-        instructions = INSTRUCTIONS.format(reach=reach, hosts=self.policy.describe())
+        instructions = INSTRUCTIONS.format(reach=reach, hosts=policy.describe())
         return instructions if self.driver is None else instructions + DRIVE_INSTRUCTIONS
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
@@ -419,27 +449,42 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             overlay=self.overlay,
             driver=self.driver,
             id=self.id,
+            proxy=self.proxy,
         )
         toolset._lazy = self._lazy
         return toolset
 
     async def _start(self) -> None:
         stack = AsyncExitStack()
+        effective_proxy = resolve_egress_proxy(self.proxy)
         try:
-            socket_port = await stack.enter_async_context(socks_proxy(self.policy))
-            http_port = (
-                await stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
-                if self.policy.block_private_addresses
-                else None
-            )
+            if effective_proxy is None:
+                socket_port = await stack.enter_async_context(socks_proxy(self.policy))
+                http_port = (
+                    await stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
+                    if self.policy.block_private_addresses
+                    else None
+                )
+                route_args = proxy_args(socket_port, http_port)
+            else:
+                # Both tunnels dial the proxy, because Chrome's proxy flags cannot carry its credentials,
+                # headers or TLS settings. WebSockets get the full policy, since `Fetch` never sees them.
+                http_port = await stack.enter_async_context(egress_proxy_tunnel(effective_proxy, self.policy))
+                socket_port = await stack.enter_async_context(
+                    egress_proxy_tunnel(effective_proxy, self.policy, enforce_policy_on_all=True)
+                )
+                route_args = proxied_chromium_args(http_port, socket_port)
+                self._proxied = True
+            self._launched_proxy = effective_proxy
+            chrome_args = [
+                *GUARD_ARGS,
+                *(KEPT_PROFILE_ARGS if self.user_data_dir is not None else ()),
+                *self.extra_args,
+            ]
             self._client, attached = await stack.enter_async_context(
                 connect_or_launch_chrome(
-                    extra_args=[
-                        *proxy_args(socket_port, http_port),
-                        *GUARD_ARGS,
-                        *(KEPT_PROFILE_ARGS if self.user_data_dir is not None else ()),
-                        *self.extra_args,
-                    ],
+                    # Chrome keeps a repeated flag's last value, so under a proxy `extra_args` cannot undo the route.
+                    extra_args=[*route_args, *chrome_args] if effective_proxy is None else [*chrome_args, *route_args],
                     preferences=GUARD_PREFERENCES,
                     headless=self.headless,
                     chrome_path=self.chrome_path,
@@ -449,6 +494,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                     owner=json.dumps(
                         {
                             'egress': egress_owner(self.policy),
+                            # A run never attaches to a Chrome whose connections take another route.
+                            'proxy': None if effective_proxy is None else _proxy_digest(effective_proxy),
                             'sandbox': self.chrome_sandbox,
                             'headless': self.headless,
                             # A flag such as `--disable-web-security` weakens the browser for every run in it. Only a
@@ -476,12 +523,15 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         return self._tab is not None and self._client is not None and not self._client.closed
 
     async def _ensure_tab(self) -> CDPSession:
+        self._check_egress_route()
         if self._open():
             assert self._tab is not None
             return self._tab
         if self._entered == 0:
             raise RuntimeError('`CDPBrowserToolset` must be entered (by an agent run) before its tool is called')
         async with self._start_lock:
+            # Checked again: another run may have started Chrome on its own route while this one waited.
+            self._check_egress_route()
             if not self._open():
                 exited = self._exit_stack is not None
                 if exited and self.session_scope == 'run':
@@ -505,6 +555,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         async with self._start_lock:
             if self._closed:
                 raise RuntimeError('`CDPBrowserToolset` is closed: `aclose()` was called, so it starts no other Chrome')
+            self._check_egress_route()
             if self._entered == 0 and not self._lazy and self._exit_stack is None:
                 await self._start()
             self._entered += 1
@@ -537,6 +588,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                 await stack.aclose()
         finally:
             self._client = None
+            self._proxied = False
             self._targets.clear()
 
     async def _close_own_tab(self) -> None:
@@ -627,7 +679,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             top_level=top_level,
         )
         session = CDPSession(self._client, session_id)
-        if await refusal_reason(self.policy, egress) is None:
+        if await refusal_reason(self._request_policy, egress) is None:
             await session.send('Fetch.continueRequest', {'requestId': request_id})
         else:
             await session.send('Fetch.failRequest', {'requestId': request_id, 'errorReason': 'BlockedByClient'})
@@ -765,5 +817,6 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'{url!r} is not a valid URL') from None
         if scheme not in ('http', 'https'):
             raise ModelRetry(f'Only http and https URLs can be opened, got {url!r}')
-        if (reason := await refusal_reason(self.policy, EgressRequest(url=url, kind='navigation'))) is not None:
+        request = EgressRequest(url=url, kind='navigation')
+        if (reason := await refusal_reason(self._request_policy, request)) is not None:
             raise ModelRetry(f'{url!r} is refused by the egress policy: {reason}')

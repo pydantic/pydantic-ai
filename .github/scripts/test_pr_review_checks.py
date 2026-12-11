@@ -69,13 +69,21 @@ def test_general_reviews_source_and_workflows() -> None:
 def test_specialist_owns_its_files_and_general_reviews_the_rest() -> None:
     """Each check sees only the files that selected it; the general check takes no owned file."""
     files = [
+        _file('pydantic_ai_slim/pydantic_ai/_egress.py'),
         _file('pydantic_ai_slim/pydantic_ai/_ssrf.py'),
+        _file('pydantic_ai_slim/pydantic_ai/common_tools/web_fetch.py'),
+        _file('pydantic_ai_slim/pydantic_ai/capabilities/egress.py'),
         _file('pydantic_ai_slim/pydantic_ai/agent/__init__.py'),
         _file('src/pydantic_ai_harness/pydantic_ai_harness/code_mode/_toolset.py'),
     ]
     assert select(files) == {
         'general': ['pydantic_ai_slim/pydantic_ai/agent/__init__.py'],
-        'url-fetch': ['pydantic_ai_slim/pydantic_ai/_ssrf.py'],
+        'url-fetch': [
+            'pydantic_ai_slim/pydantic_ai/_egress.py',
+            'pydantic_ai_slim/pydantic_ai/_ssrf.py',
+            'pydantic_ai_slim/pydantic_ai/common_tools/web_fetch.py',
+            'pydantic_ai_slim/pydantic_ai/capabilities/egress.py',
+        ],
         'sandboxes': ['src/pydantic_ai_harness/pydantic_ai_harness/code_mode/_toolset.py'],
     }
 

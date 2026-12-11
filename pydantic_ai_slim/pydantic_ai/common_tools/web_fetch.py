@@ -20,8 +20,10 @@ import httpx2
 from anyio.lowlevel import RunVar
 from typing_extensions import TypedDict
 
+from pydantic_ai._egress import coerce_egress_proxy, resolve_egress_proxy
 from pydantic_ai._ssrf import safe_download
 from pydantic_ai._utils import is_text_like_media_type, run_in_executor
+from pydantic_ai.capabilities.egress import EgressProxyParam
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import BinaryContent
 from pydantic_ai.tools import Tool
@@ -138,6 +140,16 @@ class WebFetchLocalTool:
     The model controls the URL, so use `allowed_domains` when these include credentials.
     """
 
+    proxy: EgressProxyParam = field(default=None)
+    """The proxy to fetch through: a proxy, a proxy URL, `False` to connect directly, or `None` to use the run's.
+
+    A proxy that refuses or cannot be reached is a fetch error, not a direct connection, and the destination is
+    the proxy's to vet: nothing is resolved here, so this covers names that only resolve on its network.
+    """
+
+    def __post_init__(self) -> None:
+        self.proxy = coerce_egress_proxy(self.proxy)
+
     async def __call__(self, url: str) -> WebFetchResult | BinaryContent:
         """Fetches the content of a web page at the given URL and returns it as markdown.
 
@@ -166,12 +178,13 @@ class WebFetchLocalTool:
                 allowed_domains=self.allowed_domains,
                 blocked_domains=self.blocked_domains,
                 max_bytes=self.max_download_bytes,
+                proxy=self.proxy,
             )
         # The model picks the URL, so every way one can be bad has to come back as something it can
         # act on. `InvalidURL` (an IDNA hostname httpx2 rejects, say) subclasses neither `ValueError`
         # nor `HTTPError`, so it needs naming separately.
         except (ValueError, httpx2.InvalidURL, httpx2.HTTPStatusError, httpx2.RequestError) as e:
-            raise ModelRetry(f'Failed to fetch {url}: {e}') from e
+            raise ModelRetry(_fetch_error_message(url, e, self.proxy)) from e
 
         media_type = response.headers.get('content-type', '')
         media_type = media_type.split(';')[0].strip().lower()
@@ -222,6 +235,14 @@ class WebFetchLocalTool:
             content = content[: self.max_content_length] + '\n\n[Content truncated]'
 
         return WebFetchResult(url=url, title=title, content=content)
+
+
+def _fetch_error_message(url: str, exc: Exception, proxy: EgressProxyParam) -> str:
+    if isinstance(exc, httpx2.RequestError) and (
+        resolve_egress_proxy(proxy) is not None or isinstance(exc, httpx2.ProxyError)
+    ):
+        return f'Failed to fetch {url}: proxy request failed'
+    return f'Failed to fetch {url}: {exc}'
 
 
 def _decode_text(response: httpx2.Response) -> str:
@@ -816,6 +837,7 @@ def web_fetch_tool(
     allowed_domains: list[str] | None = None,
     blocked_domains: list[str] | None = None,
     headers: dict[str, str] | None = None,
+    proxy: EgressProxyParam = None,
 ) -> Tool[Any]:
     """Creates a web fetch tool that fetches URLs and converts content to markdown.
 
@@ -847,6 +869,8 @@ def web_fetch_tool(
             redirects, configured sensitive headers (`Authorization`, `Cookie`,
             `Proxy-Authorization`) are only forwarded to the same origin (scheme,
             host, and port) or a same-host http→https upgrade on the default ports.
+        proxy: An [`EgressProxy`][pydantic_ai.capabilities.EgressProxy] or proxy URL to fetch through, `False` to connect
+            directly, or `None` to use the one the run's [`Egress`][pydantic_ai.capabilities.Egress] set.
     """
     return Tool[Any](
         WebFetchLocalTool(
@@ -857,6 +881,7 @@ def web_fetch_tool(
             allowed_domains=allowed_domains,
             blocked_domains=blocked_domains,
             headers=headers,
+            proxy=proxy,
         ).__call__,
         name='web_fetch',
         description='Fetches the content of a web page at the given URL and returns it as markdown or binary content.',

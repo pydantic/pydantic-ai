@@ -28,7 +28,7 @@ The rest of the page answers the questions teams ask before shipping an agent, e
 | [Where do API keys go?](#keys) | Environment variables, or one Gateway key for every provider | `pydantic-ai`, or the hosted [Gateway](gateway.md) |
 | [How do I see what happened?](#observability) | OpenTelemetry traces of every run, in [Logfire](logfire.md) or any OTel backend | `pydantic-ai` (includes `logfire`) |
 | [How do I test and evaluate changes?](#quality) | Unit tests with `TestModel`, then evals on datasets and live traffic | `pydantic-ai` (includes `pydantic-evals`) |
-| [How do I limit what the agent can touch?](#safety) | Per-caller tools, approval, and a sandbox for model-written code | `pydantic-ai`, and `pydantic-ai-harness` for sandboxes |
+| [How do I limit what the agent can touch?](#safety) | Per-caller tools, approval, a sandbox for model-written code, and an [egress proxy](egress.md) for outbound fetches and browsers | `pydantic-ai`, and `pydantic-ai-harness` for sandboxes |
 | [How do I serve it to a frontend?](#frontend) | [AG-UI](ui/ag-ui.md) or [Vercel AI](ui/vercel-ai.md) streams from any ASGI app | `pydantic-ai` |
 | [How do I deploy it?](#deploy) | As your own Python process: a web app, a worker, a pipeline step or a function | Your infrastructure |
 
@@ -316,6 +316,7 @@ def test_support_agent():
 - **Authorize tools and conversation access**: give the agent only the tools the current caller may use, by [building the toolset per run](toolsets.md#dynamically-building-a-toolset) or [filtering it](toolsets.md#filtering-tools) against the user in your [dependencies](dependencies.md); check that the caller may access the [conversation](#state) it continues; and treat a history sent by a client as [untrusted input](message-history.md#loading-untrusted-history).
 - **Require approval for sensitive actions**: [deferred tools](#approval) put a person, or a second model with [`ToolCallJudge`](harness/tool-call-judge.md), in front of the call.
 - **Isolate model-written code**: run untrusted shell commands and generated code in a VM or microVM-backed [sandbox](workspace.md#supported-workspaces), such as [BoxLite](harness/boxlite-sandbox.md) or [Smol](harness/smol-sandbox.md) locally or [E2B](harness/e2b-sandbox.md) or [Modal](harness/modal-sandbox.md) remotely. On Linux, [Bubblewrapped Workspace](harness/bubblewrap-sandbox.md) keeps a trusted agent from accidentally writing outside its working directory, though it is not a security boundary. [`FileSystem`](harness/filesystem.md) path patterns guard what the model's file tools write, but they are checks, not isolation, and don't bound shell commands.
+- **Route outbound network traffic**: attach [`Egress`](egress.md) to send URL downloads, local web fetches, and launched browser sessions through your egress proxy, failing closed.
 
 [Pydantic AI Harness](harness/index.md#capabilities) adds more, such as [guardrails](harness/guardrails.md) with secret and PII detectors and a [prompt injection defender](harness/prompt-injection-defender.md) for tool results.
 

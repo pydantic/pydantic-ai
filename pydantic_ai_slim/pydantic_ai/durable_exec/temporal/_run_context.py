@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, overload
 from typing_extensions import TypeVar
 
 from pydantic_ai import _run_user
+from pydantic_ai._egress import restore_run_egress_proxy
 from pydantic_ai._run_context import CapabilityEventT, CustomEventT, set_current_run_context
 from pydantic_ai.durable_exec._run_context import DurableRunContext, restore_tracer
 from pydantic_ai.exceptions import UserError
@@ -100,6 +101,7 @@ def activity_run_context(
     So code the activity runs without a `RunContext` argument finds the run it belongs to, as it does in-process.
     """
     ctx = deserialize_run_context(run_context_type, serialized, deps=deps, agent=agent)
-    # An activity doesn't share the workflow's context, so an agent it runs inherits the run's `user_id` from here.
-    with set_current_run_context(ctx), _run_user.bind_user_id(ctx.user_id):
+    # An activity doesn't share the workflow's context, so an agent it runs inherits the run's `user_id` from here, and
+    # fetches in it also need the run's `Egress` restored.
+    with set_current_run_context(ctx), restore_run_egress_proxy(ctx), _run_user.bind_user_id(ctx.user_id):
         yield ctx

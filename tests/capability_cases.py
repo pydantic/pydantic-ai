@@ -39,6 +39,8 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     CompactionThreshold,
     DynamicCapability,
+    Egress,
+    EgressProxy,
     FileUnderstanding,
     HandleDeferredToolCalls,
     ImageGeneration,
@@ -484,6 +486,11 @@ def _check_local_workspace(merged: LocalWorkspace[None]) -> None:
     assert (merged.working_dir, merged.env, merged.read_only) == ('/second', None, False)
 
 
+def _check_egress(merged: Egress[None]) -> None:
+    # One route per run: the later proxy replaces the earlier one whole, so the first one's headers never carry over.
+    assert (merged.proxy.url, merged.proxy.headers) == ('http://127.0.0.1:4751', None)
+
+
 def _windows_workspaces() -> tuple[WindowsWorkspace[None], WindowsWorkspace[None]]:
     # Built as if on Windows, which they need; combining them touches no backend.
     with patch('pydantic_ai.workspaces.windows._on_windows', return_value=True):
@@ -601,6 +608,17 @@ CASES: dict[str, CapabilityCase] = {
             lambda: (RaiseContentFilterError(), RaiseContentFilterError()),
             _check_content_filter,
         )
+    ),
+    'Egress': CapabilityCase(
+        Combines(
+            'one egress route per run: the later configuration replaces the earlier one whole',
+            lambda: (
+                Egress(EgressProxy('http://127.0.0.1:4750', headers={'X-First': '1'})),
+                Egress('http://127.0.0.1:4751'),
+            ),
+            _check_egress,
+        ),
+        build=lambda _: Egress('http://127.0.0.1:4750'),
     ),
     'LocalWorkspace': CapabilityCase(
         Combines(

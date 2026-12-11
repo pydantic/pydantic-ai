@@ -6281,6 +6281,43 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
             )
 
 
+def _find_deferred_undeferrable(
+    root: AbstractCapability[Any], *, deferred: bool = False
+) -> AbstractCapability[Any] | None:
+    """Return a capability inside `root` placed under `defer_loading=True` that forbids deferral."""
+    is_deferred = deferred or root.defer_loading is True
+    if is_deferred and root._undeferrable_reason is not None:  # pyright: ignore[reportPrivateUsage]
+        return root
+    if isinstance(root, WrapperCapability):
+        return _find_deferred_undeferrable(root.wrapped, deferred=is_deferred)
+    if isinstance(root, CombinedCapability):
+        for child in root.capabilities:
+            if (found := _find_deferred_undeferrable(child, deferred=is_deferred)) is not None:
+                return found
+    return None
+
+
+def _validate_deferred_capability(cap: AbstractCapability[Any]) -> None:
+    """Validate `defer_loading` rules on `cap` and its wrapped or grouped subtree."""
+    if (undeferrable := _find_deferred_undeferrable(cap)) is not None:
+        reason = undeferrable._undeferrable_reason  # pyright: ignore[reportPrivateUsage]
+        raise exceptions.UserError(
+            f"`{type(undeferrable).__name__}` {reason}, so it can't be deferred. Remove `defer_loading=True`."
+        )
+    if cap.defer_loading is not True:
+        return
+    if cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+        raise exceptions.UserError(
+            f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
+            "can't be deferred. Remove `defer_loading=True`."
+        )
+    if cap.id is None:
+        raise exceptions.UserError(
+            'Deferred capabilities must use stable explicit `id` values. Pass `id=...` when using `defer_loading=True`.'
+        )
+    _reject_nested_deferral(cap)
+
+
 def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) -> set[str]:
     """Validate capability `id`s and return the set of explicit ones.
 
@@ -6298,18 +6335,7 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
     """
     owners: dict[str, AbstractCapability[Any]] = {}
     for cap in capabilities:
-        if cap.defer_loading is True and cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
-            raise exceptions.UserError(
-                f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
-                "can't be deferred. Remove `defer_loading=True`."
-            )
-        if cap.defer_loading is True and cap.id is None:
-            raise exceptions.UserError(
-                'Deferred capabilities must use stable explicit `id` values. '
-                'Pass `id=...` when using `defer_loading=True`.'
-            )
-        if cap.defer_loading is True:
-            _reject_nested_deferral(cap)
+        _validate_deferred_capability(cap)
         if cap.id is None:
             continue
         _instructions.validate_instruction_id_segment(cap.id, kind='Capability id')

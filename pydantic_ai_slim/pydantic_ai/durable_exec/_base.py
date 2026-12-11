@@ -34,6 +34,7 @@ from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import set_agent_graph_sleep
+from pydantic_ai._egress import check_construction_egress, restore_run_egress_proxy
 from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context
@@ -1425,7 +1426,20 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             'for example `agent.override(capabilities=[*agent.root_capability.capabilities, extra])`.'
         )
 
+    def _check_construction_egress(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Reject a run-level, inherited, or `SSLContext`-backed `Egress` proxy durable units cannot safely reconstruct."""
+        assert self._agent is not None
+        check_construction_egress(
+            ctx.root_capability,
+            self._agent.root_capability,
+            engine_name=self.engine_name,
+            durable_unit_noun=self.durable_unit_noun,
+        )
+
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        if not self.in_durable_context:
+            return
+        self._check_construction_egress(ctx)
         # A `CancellationToken` is a same-process handle that cannot cross the durable execution
         # boundary, and firing it inside a workflow/flow would cancel the durable task out of band
         # — non-deterministic on replay. Reject it here unless the engine opts in, but only inside
@@ -1434,7 +1448,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         # The token is attached to the run's controller during `Agent` setup, before this hook fires.
         # Read via `__dict__` so a restricted run-context subclass (e.g. `TemporalRunContext`) whose
         # `__getattribute__` rejects absent fields doesn't raise a misleading error instead.
-        if self.engine_spec.accepts_cancellation_token or not self.in_durable_context:
+        if self.engine_spec.accepts_cancellation_token:
             return
         cancellation = ctx.__dict__.get('_cancellation')
         if cancellation is not None and cancellation.has_token:
@@ -1655,13 +1669,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     @contextmanager
     def _durable_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:
-        """Guard `ctx.enqueue()` and install the guarded context as the ambient run context.
+        """Guard `ctx.enqueue()` and install the guarded context and active egress proxy as ambient run state.
 
         A unit runs outside the run's own context, so the run's `user_id` is bound from the serialized run context: a
         run the unit starts (a tool, an event handler, a model request through a Gateway-backed model) inherits it.
         """
         guarded = self._durable_run_context(ctx)
-        with set_current_run_context(guarded), _run_user.bind_user_id(ctx.user_id):
+        with (
+            set_current_run_context(guarded),
+            restore_run_egress_proxy(guarded),
+            _run_user.bind_user_id(ctx.user_id),
+        ):
             yield guarded
 
     @asynccontextmanager

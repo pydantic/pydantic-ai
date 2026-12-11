@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic_ai._egress import coerce_egress_proxy
 from pydantic_ai._warnings import suppress_provider_field_warnings
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import AbstractNativeTool, WebFetchTool
@@ -12,6 +13,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
 from ._native_restrictions import NativeRestriction, same_restriction
+from .egress import EgressProxy, EgressProxyParam
 from .native_or_local import NativeOrLocalTool
 
 
@@ -51,6 +53,13 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
     max_content_tokens: int | None
     """Maximum content length in tokens. Native-only; ignored by local tools."""
 
+    proxy: EgressProxyParam
+    """The proxy local fetches go through: a proxy, a proxy URL, `False` to connect directly, or `None` to use the run's.
+
+    An explicit `proxy=` requires `native=False` and `local=True`. Under run-level `Egress`, pass them too when every
+    fetch must go through the proxy.
+    """
+
     id: str | None = 'web_fetch'
     """One-off: an agent searches, fetches or generates one way, so the id is fixed.
 
@@ -70,6 +79,7 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
         max_uses: int | None = None,
         enable_citations: bool | None = None,
         max_content_tokens: int | None = None,
+        proxy: EgressProxyParam = None,
         id: str | None = 'web_fetch',
         defer_loading: bool = False,
         description: str | None = None,
@@ -84,9 +94,30 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
         self.max_uses = max_uses
         self.enable_citations = enable_citations
         self.max_content_tokens = max_content_tokens
+        self.proxy = proxy
         self.__post_init__()
 
     def __post_init__(self) -> None:
+        # A malformed proxy fails where it is written, not on the first fetch.
+        self.proxy = coerce_egress_proxy(self.proxy)
+        if isinstance(self.proxy, EgressProxy) and (
+            self.native is not False or self.local is None or self.local is False
+        ):
+            raise UserError(
+                '`WebFetch(proxy=...)` requires `native=False` and `local=True`: provider-native web fetch runs on '
+                "the model provider's servers, where a local proxy does not apply."
+            )
+        if self.proxy is False and (self.local is None or self.local is False):
+            raise UserError(
+                '`WebFetch(proxy=False)` requires `local=True`: `proxy` only configures the bundled local web fetch '
+                'tool.'
+            )
+        if self._local_lacks_proxy():
+            raise UserError(
+                '`WebFetch(proxy=...)` requires `local=True` (or `web_fetch_tool` with the same `proxy`): a `local` '
+                'tool of your own does not receive `WebFetch.proxy`. Configure the proxy in that tool and leave '
+                '`proxy` off `WebFetch`.'
+            )
         # Checked before the base, whose error for a constraint beside `native=False` doesn't name a way to keep it.
         if self.native is False and self._local_lacks_domain_filters():
             raise UserError(
@@ -95,6 +126,24 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
                 'filters in it and leave them off the capability.'
             )
         super().__post_init__()
+
+    def _local_lacks_proxy(self) -> bool:
+        """Whether `proxy` is set beside a `local` tool that isn't the bundled one configured with the same `proxy`."""
+        if self.proxy is None:
+            return False
+        local = self.local
+        if local is True:
+            return False
+        if callable(local) or not isinstance(local, Tool):
+            return True
+        try:
+            from pydantic_ai.common_tools.web_fetch import WebFetchLocalTool
+        except ImportError:  # pragma: no cover
+            return True
+        fetch_tool = local.function.__self__ if inspect.ismethod(local.function) else None
+        if not isinstance(fetch_tool, WebFetchLocalTool):
+            return True
+        return fetch_tool.proxy != self.proxy
 
     def _local_lacks_domain_filters(self) -> bool:
         """Whether domain filters are set beside a `local` tool that isn't the bundled one applying those filters."""
@@ -153,7 +202,7 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
                 # A filter set only on the native tool applies to the bundled tool that stands in for it too.
                 allowed_domains = self.native.allowed_domains if allowed_domains is None else allowed_domains
                 blocked_domains = self.native.blocked_domains if blocked_domains is None else blocked_domains
-            return web_fetch_tool(allowed_domains=allowed_domains, blocked_domains=blocked_domains)
+            return web_fetch_tool(allowed_domains=allowed_domains, blocked_domains=blocked_domains, proxy=self.proxy)
         raise UserError(
             f'WebFetch(local={name!r}) is not a known strategy. '
             'Pass `local=True` for the default markdownify-based tool, or a Tool/callable directly.'

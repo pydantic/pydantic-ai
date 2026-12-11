@@ -186,9 +186,10 @@ not raised to abort the agent run.
 | `action_timeout_ms` | `5000` | Default deadline for element actions (click, type, read, wait). `0` disables it. |
 | `navigation_timeout_ms` | `60000` | Default deadline for navigation and load settling, and for starting or attaching to the browser. `0` disables it. |
 | `chromium_sandbox` | `True` | Run the launched Chromium with its renderer sandbox. Turn it off only where the sandbox cannot start (a container without the kernel privileges it needs). Ignored when attaching over CDP (`cdp_url`). |
-| `auto_install_chromium` | `False` | Fetch Chromium automatically when the binary is missing. |
+| `auto_install_chromium` | `False` | Fetch Chromium automatically when the binary is missing (`playwright install chromium` runs on the host outside `Egress` / `proxy`). |
 | `storage_state` | `None` | Playwright storage state (cookies + localStorage) loaded at launch; see [Authenticated sites](#authenticated-sites). |
 | `cdp_url` | `None` | Attach to a Chromium already running at this CDP endpoint, or at the one a function of the run context returns, instead of launching one; see [Attaching to a running browser](#attaching-to-a-running-browser). |
+| `proxy` | `None` | An `EgressProxy` or proxy URL every connection goes through; `None` inherits the run's `Egress`, and `False` connects directly (see [Egress](#through-an-egress-proxy)). Incompatible with `cdp_url` (raises `UserError` unless `proxy=False`). |
 | `cdp_context` | `'new'` | Choose `'new'` for an isolated context or `'default'` for the default context's sign-ins and tabs. Only `'default'` requires a CDP endpoint and excludes `storage_state`. |
 
 ## Two of them
@@ -715,6 +716,34 @@ For untrusted-input scenarios, also run the browser in a container or VM with
 an egress firewall, or front it with a proxy, and pair it with the harness's
 tool-approval hooks for consequential actions, to cover what the policy
 doesn't.
+
+### Through an egress proxy
+
+`proxy=` sends every connection the browser makes -- `http`, `https`, `ws` and `wss` -- through an `EgressProxy`, and
+an `Egress` capability on the agent sets it for the run. Two loopback SOCKS5 tunnels carry it, because Chromium's own
+`--proxy-server` flags cannot carry a proxy credential, a custom header or a TLS setting, and it connects there or not
+at all: `http` and `https` go through one, `ws` and `wss` through the other, which applies the whole egress policy to
+the socket (where a custom `EgressPolicy.refuse` sees a WebSocket as `ws://host:port/`, without its real scheme or
+path). `<-loopback>` removes its implicit exemption for loopback and link-local destinations, non-proxied WebRTC UDP
+and QUIC are disabled, and `--host-resolver-rules` turns off browser-side hostname resolution.
+
+The two tunnels take no authentication. While the browser is running, any local process can send traffic through them
+under the upstream proxy's credentials, so don't run it on a host shared with untrusted users, or give the same agent a
+tool that reaches the host's loopback.
+
+In this mode the proxy resolves the destination and enforces its own allowlist, so the hostname goes to it as written
+and this session does not look anything up: `block_private_addresses` no longer adds a check (literal cloud-metadata IP
+addresses remain blocked client-side), and a name that only resolves on the proxy's network works. `blocked_domains`
+and the metadata IP-literal check apply at both tunnels before any connection is dialed; `allowed_domains` continues to
+apply in the route guard (covering navigation, data requests and their redirect hops while leaving passive subresources
+and sub-frame documents reachable under the default `allowlist_reach`), at the WebSocket tunnel, and at the HTTP tunnel
+too when `allowlist_reach` includes `subresource` and `subframe`. DNS rebinding is the proxy's to refuse, since it is
+the only party that resolves the name.
+
+A browser already running behind `cdp_url` owns its own network configuration, so it cannot be routed from Python:
+that combination raises `UserError` unless you pass `proxy=False`, which is how to attach such a browser under
+`Egress`. See [network egress](https://pydantic.dev/docs/ai/production/egress/) for the other paths `Egress` covers.
+
 
 ## Further reading
 

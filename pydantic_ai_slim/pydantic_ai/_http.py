@@ -17,6 +17,7 @@ if sys.platform != 'emscripten':
     import httpcore2  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
 from ._warnings import PydanticAIDeprecationWarning
+from .exceptions import UserError
 
 __all__ = (
     'DEFAULT_HTTP_LIMITS',
@@ -47,6 +48,8 @@ except ImportError:
 
 if TYPE_CHECKING:
     import httpx
+
+    from .capabilities.egress import EgressProxy
 
     AsyncHTTPClient: TypeAlias = httpx.AsyncClient | httpx2.AsyncClient
     HTTPAuth: TypeAlias = httpx.Auth | httpx2.Auth
@@ -82,6 +85,7 @@ def create_async_httpx2_client(
     timeout: float | httpx2.Timeout = httpx2.Timeout(DEFAULT_HTTP_TIMEOUT, connect=5),
     limits: httpx2.Limits = DEFAULT_HTTP_LIMITS,
     transport: httpx2.AsyncBaseTransport | None = None,
+    proxy: EgressProxy | str | None = None,
 ) -> httpx2.AsyncClient:
     """Create an `httpx2.AsyncClient` with Pydantic AI's default timeouts, connection limits and user agent.
 
@@ -105,6 +109,11 @@ def create_async_httpx2_client(
             `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` environment variables; give the transport a `proxy`
             to use one, and its `limits` too, since an `httpx2.AsyncHTTPTransport` you build has HTTPX's
             default pool of 100 connections, 20 kept alive. The timeouts and user agent still apply.
+        proxy: An [`EgressProxy`][pydantic_ai.capabilities.EgressProxy] or proxy URL every request goes through, with
+            `limits` applied to its connection pool. Proxy mode fails closed: the environment's proxy
+            variables, `NO_PROXY` and `.netrc` are not consulted, and a proxy that refuses or cannot be
+            reached is an error rather than a direct connection. Cannot be combined with `transport`; passing both
+            raises `UserError`.
 
     A request timeout whose phases are all equal, such as a number of seconds, can shorten the
     client's connect and pool timeouts but never lengthen them; see
@@ -112,14 +121,59 @@ def create_async_httpx2_client(
     """
     from .models import get_user_agent
 
+    if proxy is not None:
+        if sys.platform == 'emscripten':
+            raise UserError('Explicit egress proxies are not supported on Emscripten.')
+        if transport is not None:
+            raise UserError('Cannot specify both `transport` and `proxy` in `create_async_httpx2_client`.')
+        # Imported here: this module is imported while `pydantic_ai` itself is still initializing.
+        from ._egress import coerce_egress_proxy, to_httpx2_proxy
+
+        egress_proxy = coerce_egress_proxy(proxy)
+        httpx_proxy = to_httpx2_proxy(egress_proxy)
+        # The transport keeps `trust_env` on for the destination's own TLS settings, such as
+        # `SSL_CERT_FILE`; an explicit `proxy` is the only route it can take. `trust_env=False` on the
+        # client then drops the `.netrc` credentials HTTPX would otherwise apply by itself.
+        proxy_transport = httpx2.AsyncHTTPTransport(proxy=httpx_proxy, limits=limits)
+        if httpx_proxy.url.scheme in ('http', 'https') and any(
+            name.lower() != b'proxy-authorization' for name, _ in httpx_proxy.headers.raw
+        ):
+            transport = _CustomHeaderHTTPProxyTransport(proxy_transport)
+        else:
+            transport = proxy_transport
+
     client_timeout = httpx2.Timeout(timeout)
     return httpx2.AsyncClient(
         timeout=client_timeout,
         limits=limits,
         transport=transport,
+        trust_env=proxy is None,
         headers={'User-Agent': get_user_agent()},
         event_hooks={'request': [ConnectPoolTimeoutCap(connect=client_timeout.connect, pool=client_timeout.pool)]},
     )
+
+
+class _CustomHeaderHTTPProxyTransport(httpx2.AsyncBaseTransport):
+    """Reject plain `http://` requests when `EgressProxy.headers` carries non-`Proxy-Authorization` headers.
+
+    `httpcore2`'s forward-HTTP proxy connection merges `proxy_headers` into the forwarded `GET http://...`
+    request, which HTTP proxies forward to the `http://` origin. Failing closed on plain `http://` keeps custom
+    proxy headers strictly on `https://` `CONNECT` handshakes.
+    """
+
+    def __init__(self, wrapped: httpx2.AsyncHTTPTransport) -> None:
+        self._wrapped = wrapped
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        if request.url.scheme == 'http':
+            raise httpx2.ProxyError(
+                'Plain `http://` destinations cannot be requested when `EgressProxy.headers` sets custom headers '
+                '(other than `Proxy-Authorization`); use `https://` destinations or `Proxy-Authorization`.'
+            )
+        return await self._wrapped.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._wrapped.aclose()
 
 
 class ConnectPoolTimeoutCap:

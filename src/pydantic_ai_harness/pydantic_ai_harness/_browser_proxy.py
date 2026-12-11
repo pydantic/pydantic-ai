@@ -14,7 +14,7 @@ never pauses, through a listener applying the run's whole policy.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from ipaddress import IPv4Address, IPv6Address
@@ -25,6 +25,9 @@ import anyio
 from pydantic_ai_harness._browser_egress import EgressPolicy, EgressRequest, resolve_host, url_host
 
 Connection = tuple[asyncio.StreamReader, asyncio.StreamWriter]
+"""A connected stream, as `asyncio.open_connection` returns it."""
+Dialer = Callable[[str, int], Awaitable[Connection | None]]
+"""Opens a connection to a host and port, or returns `None` when the destination is refused."""
 
 SETUP_TIMEOUT_SECONDS = 10.0
 """How long a connection gets to name its destination and reach it."""
@@ -47,6 +50,17 @@ PRIVATE_ADDRESS_BLOCK = EgressPolicy()
 @asynccontextmanager
 async def socks_proxy(policy: EgressPolicy) -> AsyncGenerator[int]:
     """Serve the proxy on a loopback port for the lifetime of the block, and yield the port."""
+
+    async def dial(host: str, port: int) -> Connection | None:
+        return await open_destination(policy, host, port)
+
+    async with socks5_relay(dial, name='browser-proxy-relay') as port:
+        yield port
+
+
+@asynccontextmanager
+async def socks5_relay(dial: Dialer, *, name: str) -> AsyncGenerator[int]:
+    """Serve a SOCKS5 `CONNECT` proxy on a loopback port for the lifetime of the block, and yield the port."""
     connections: set[asyncio.Task[None]] = set()
     stopping = False
 
@@ -54,7 +68,7 @@ async def socks_proxy(policy: EgressPolicy) -> AsyncGenerator[int]:
         if stopping:
             writer.close()
             return
-        task = asyncio.create_task(relay(policy, reader, writer), name='browser-proxy-relay')
+        task = asyncio.create_task(relay(dial, reader, writer), name=name)
         connections.add(task)
         task.add_done_callback(connections.discard)
         task.add_done_callback(lambda _: writer.is_closing() or writer.transport.abort())
@@ -71,14 +85,14 @@ async def socks_proxy(policy: EgressPolicy) -> AsyncGenerator[int]:
             await asyncio.gather(*connections, return_exceptions=True)
 
 
-async def relay(policy: EgressPolicy, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    """Relay one connection if the policy allows its destination; anything malformed closes it unrelayed."""
+async def relay(dial: Dialer, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Relay one connection to the destination it asks for; anything malformed closes it unrelayed."""
     writers = [writer]
     try:
         with suppress(OSError, EOFError, ValueError):
             with anyio.fail_after(SETUP_TIMEOUT_SECONDS):
                 host, port = await read_destination(reader, writer)
-                destination = await open_destination(policy, host, port)
+                destination = await dial(host, port)
             if destination is None:
                 writer.write(REPLY_NOT_ALLOWED)
                 await writer.drain()

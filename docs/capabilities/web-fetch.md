@@ -29,6 +29,8 @@ web_fetch = WebFetch(native=WebFetchTool(allowed_domains=['pydantic.dev']), loca
 
 When you set `allowed_domains`, `blocked_domains`, or `max_uses` on the capability and also pass a native tool, [set the same value on both](overview.md#restrictions-and-native).
 
+For `local=True`, `proxy=` sends every fetch through an [`EgressProxy`][pydantic_ai.capabilities.EgressProxy] (or `None` to inherit the run's [`Egress`](../egress.md) proxy, or `False` to connect directly). An explicit `proxy=` requires `native=False` and `local=True`. Under run-level `Egress`, pass them too when every fetch must go through the proxy.
+
 ```python {title="web_fetch.py" lint="skip"}
 from pydantic_ai.capabilities import WebFetch
 

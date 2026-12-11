@@ -1527,3 +1527,8 @@ def _capability_active(capability: AbstractCapability[AgentDepsT], ctx: RunConte
     # `_build_run_capabilities`), which is also the key they're registered under, so we read
     # it directly rather than resolving the instance back to its run-local registry id.
     return capability.id is not None and ctx._is_deferred_capability_dispatch_active(capability.id)  # pyright: ignore[reportPrivateUsage]
+
+
+def dispatch_capabilities(combined: CombinedCapability[AgentDepsT]) -> Sequence[AbstractCapability[AgentDepsT]]:
+    """Return `combined`'s ordered hook dispatch sequence."""
+    return combined._dispatch  # pyright: ignore[reportPrivateUsage]

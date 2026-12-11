@@ -25,6 +25,7 @@ from pydantic_ai import (
     models,
     usage as _usage,
 )
+from pydantic_ai._egress import check_construction_egress
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import (
     AbstractAgent,
@@ -43,7 +44,7 @@ from pydantic_ai.agent.abstract import (
     RunOutputDataT,
     _RealtimeSessionResolution,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.capabilities.abstract import reject_durable_unsupported
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import UserError
@@ -118,6 +119,19 @@ class _EventStreamHandlerParams:
 _reject_workspace_in_workflow: RejectWorkspaceInContainer[Any] = RejectWorkspaceInContainer(
     spec=TEMPORAL_ENGINE_SPEC, capability='TemporalDurability'
 )
+
+
+@dataclass
+class _RejectRuntimeEgressInWorkflow(AbstractCapability[Any]):
+    construction_root: AbstractCapability[Any] | None
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        check_construction_egress(
+            ctx.root_capability,
+            self.construction_root,
+            engine_name=TEMPORAL_ENGINE_SPEC.engine_name,
+            durable_unit_noun=TEMPORAL_ENGINE_SPEC.durable_unit_noun,
+        )
 
 
 # TODO(v3): remove `TemporalAgent` in favor of the `TemporalDurability` capability.
@@ -1414,7 +1428,11 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             )
 
             resolved_model = None
-            capabilities = [*(capabilities or ()), _reject_workspace_in_workflow]
+            capabilities = [
+                *(capabilities or ()),
+                _reject_workspace_in_workflow,
+                _RejectRuntimeEgressInWorkflow(self.wrapped.root_capability),
+            ]
         else:
             resolved_model = self._temporal_model.resolve_model(model)
 
