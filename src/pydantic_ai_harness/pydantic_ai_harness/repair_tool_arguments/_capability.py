@@ -78,20 +78,22 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
         A call that validates is never changed, whatever its tool checks. The decoded arguments are written back to
         `call` once they validate, unless an outer hook supplied *args*, which then aren't the model's to rewrite.
         """
-        model_args = call.args
+        # Each stage gets its own copy of the arguments, so equal content, not identity, says they're the model's.
+        model_args = call.args if call.args is not None and args == call.args else None
         try:
             return await handler(args)
         except ValidationError as error:
             # The lifecycle wrote the model's own arguments back with any syntax repair, so decode those rather than
             # repair the same text again.
-            decoded = _decoded(ctx, tool_def, call.args if args == model_args else args)
+            source = call.args if model_args is not None and call.args is not None else args
+            decoded = _decoded(ctx, tool_def, source)
             if decoded is None:
                 raise
             try:
                 validated = await handler(decoded)
             except ValidationError:
                 raise error from None
-            if args == model_args:  # each stage gets its own copy of the arguments, so not `is`
+            if model_args is not None:
                 _write_back(call, original=model_args, repaired=decoded)
             return validated
 

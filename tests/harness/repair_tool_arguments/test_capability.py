@@ -101,7 +101,7 @@ def schema_checked(
 
     def check_schema(arguments: dict[str, Any]) -> None:
         try:
-            error = next(validator.iter_errors(arguments), None)
+            error = next(validator.iter_errors(arguments), None)  # pyright: ignore[reportUnknownMemberType]
         except Exception as e:  # a schema too deep or too malformed to check counts as a failed check
             raise ValueError(f'unchecked: {type(e).__name__}') from None
         if error is not None:
