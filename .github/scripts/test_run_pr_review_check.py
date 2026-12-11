@@ -33,7 +33,7 @@ from douwebot_opencode_run import (
     MISTRAL,
     OPENCODE_GO,
     OPENCODE_ZEN_FREE,
-    ZAI,
+    REFUSELESS,
     AnswerInvalid,
     AnswerRejected,
     Provider,
@@ -359,9 +359,9 @@ def _fake_opencode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     go: str,
-    zai: str = f'printf "%s\\n" {shlex.quote(_step(10))}',
+    refuseless: str = f'printf "%s\\n" {shlex.quote(_step(10))}',
 ) -> Path:
-    """Put an `opencode` on `PATH` that runs `go` for OpenCode Go and `zai`, by default one step, on the Coding Plan.
+    """Put an `opencode` on `PATH` that runs `go` for OpenCode Go and `refuseless`, by default one step, on Refuseless.
 
     Each launch appends its model and the keys it received to the returned file.
     """
@@ -370,8 +370,8 @@ def _fake_opencode(
     script.parent.mkdir()
     script.write_text(
         '#!/bin/sh\n'
-        f'echo "$4 ${{OPENCODE_API_KEY:-}} ${{ZHIPU_API_KEY:-}}" >> {shlex.quote(str(launches))}\n'
-        f'case "$4" in opencode-go/*) {go} ;; *) {zai} ;; esac\n'
+        f'echo "$4 ${{OPENCODE_API_KEY:-}} ${{REFUSELESS_API_KEY:-}}" >> {shlex.quote(str(launches))}\n'
+        f'case "$4" in opencode-go/*) {go} ;; *) {refuseless} ;; esac\n'
     )
     script.chmod(0o755)
     runner_temp = tmp_path / 'runner-temp'
@@ -379,14 +379,14 @@ def _fake_opencode(
     monkeypatch.setenv('PATH', f'{script.parent}:{os.environ["PATH"]}')
     monkeypatch.setenv('RUNNER_TEMP', str(runner_temp))
     monkeypatch.setenv('OPENCODE_API_KEY', 'go-key')
-    monkeypatch.setenv('ZAI_API_KEY', 'zai-key')
+    monkeypatch.setenv('REFUSELESS_API_KEY', 'refuseless-key')
     monkeypatch.setenv('GITHUB_RUN_NUMBER', '3188')
     monkeypatch.delenv('LOGFIRE_TOKEN', raising=False)
     return launches
 
 
 def _review(tmp_path: Path) -> tuple[Usage, Provider]:
-    """Review the way `main` does: on Go, then on the Coding Plan."""
+    """Review the way `main` does: on Go, then on Refuseless."""
     return run_with_fallback(
         lambda command, env, log, _provider: run_opencode(command, '', cwd=tmp_path, env=env, log=log, seconds=300),
         agent='reviewer',
@@ -395,22 +395,22 @@ def _review(tmp_path: Path) -> tuple[Usage, Provider]:
     )
 
 
-def test_go_refusal_reruns_the_review_on_the_coding_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A review Go refused before its first step did no work, so the Coding Plan reviews with only its own key."""
+def test_go_refusal_reruns_the_review_on_refuseless(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A review Go refused before its first step did no work, so Refuseless reviews with only its own key."""
     error = json.dumps({'type': 'error', 'error': {'type': 'provider.go-limit', 'status': 429}})
     launches = _fake_opencode(tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(error)}; exit 1')
     usage, provider = _review(tmp_path)
-    assert (provider, usage.steps, usage.tokens, usage.stopped) == (ZAI, 1, 21, False)
+    assert (provider, usage.steps, usage.tokens, usage.stopped) == (REFUSELESS, 1, 21, False)
     assert launches.read_text().splitlines() == [
         'opencode-go/deepseek-v4.1-flash go-key ',
-        'zai-coding-plan/glm-5.4  zai-key',
+        'refuseless/deepseek-v4.1-flash-fast  refuseless-key',
     ]
 
 
-def test_coding_plan_failure_names_its_error_type(
+def test_refuseless_failure_names_its_error_type(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A review the Coding Plan fails names its error type in the job log, and fails the job."""
+    """A review Refuseless fails names its error type in the job log, and fails the job."""
     refused = json.dumps({'type': 'error', 'error': {'type': 'provider.go-limit', 'status': 429}})
     failed = json.dumps({'type': 'error', 'error': {'type': 'unknown', 'message': 'Model not found'}})
     launches = _fake_opencode(
@@ -423,7 +423,7 @@ def test_coding_plan_failure_names_its_error_type(
         _review(tmp_path)
     assert len(launches.read_text().splitlines()) == 2
     assert capsys.readouterr().out.splitlines()[-1] == (
-        'OpenCode run on zai-coding-plan/glm-5.4 on the Coding Plan failed with error type unknown.'
+        'OpenCode run on refuseless/deepseek-v4.1-flash-fast on Refuseless failed with error type unknown.'
     )
 
 
@@ -598,19 +598,19 @@ ANSWER = [
     json.dumps({'type': 'text', 'part': {'messageID': 'msg_final', 'text': _result('a.py')}}),
     json.dumps({'type': 'step_finish', 'part': {'messageID': 'msg_final', 'reason': 'stop', 'tokens': {'input': 5}}}),
 ]
-# A `PR_REVIEW_MODEL_CHAIN` whose Coding Plan link has a next link, which `_fake_opencode` runs with the Coding Plan's
+# A `PR_REVIEW_MODEL_CHAIN` whose Refuseless link has a next link, which `_fake_opencode` runs with Refuseless's
 # script and without its key.
-GO_GLM_ZEN = json.dumps(
+GO_REFUSELESS_ZEN = json.dumps(
     [
         {'model': OPENCODE_GO.model, 'secret': 'OPENCODE_API_KEY'},
-        {'model': ZAI.model, 'secret': 'ZAI_API_KEY'},
+        {'model': REFUSELESS.model, 'secret': 'REFUSELESS_API_KEY'},
         {'model': OPENCODE_ZEN_FREE.model, 'secret': None},
     ]
 )
 
 
 @pytest.mark.parametrize(
-    ('zai', 'raised', 'outcome', 'failure', 'usage'),
+    ('refuseless', 'raised', 'outcome', 'failure', 'usage'),
     [
         pytest.param(
             f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}',
@@ -662,7 +662,7 @@ def test_review_span_reports_every_outcome_and_the_plan_of_its_last_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     exported: list[dict[str, object]],
-    zai: str,
+    refuseless: str,
     raised: type[BaseException] | None,
     outcome: dict[str, object],
     failure: dict[str, object],
@@ -673,7 +673,7 @@ def test_review_span_reports_every_outcome_and_the_plan_of_its_last_run(
     Each run also exports a child span with its steps and tokens and how it failed. The last link's rejected answer
     fails the review after its run served, so the review span still counts that run's steps and tokens.
     """
-    _fake_opencode(tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1', zai)
+    _fake_opencode(tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1', refuseless)
     monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
     with pytest.raises(raised) if raised else contextlib.nullcontext():
         run_pr_review_check.main()
@@ -684,15 +684,15 @@ def test_review_span_reports_every_outcome_and_the_plan_of_its_last_run(
         **REVIEW_ATTRIBUTES,
         **outcome,
         **{f'pr_review_checks.{key}': value for key, value in failure.items()},
-        'pr_review_checks.provider': 'zai-coding-plan',
-        'pr_review_checks.model': 'zai-coding-plan/glm-5.4',
-        'pr_review_checks.plan': 'the Coding Plan',
+        'pr_review_checks.provider': 'refuseless',
+        'pr_review_checks.model': 'refuseless/deepseek-v4.1-flash-fast',
+        'pr_review_checks.plan': 'Refuseless',
         'pr_review_checks.attempts': '2',
     }
     steps, tokens = usage
     assert _runs_of(span, runs) == [
         _run(OPENCODE_GO, 1, GO_LIMIT, steps=0, tokens=0),
-        _run(ZAI, 2, failure, steps=steps, tokens=tokens),
+        _run(REFUSELESS, 2, failure, steps=steps, tokens=tokens),
     ]
     assert [run.get('status') for run in runs] == [{'code': 2}, {'code': 2} if failure else None]
 
@@ -712,20 +712,20 @@ def test_review_span_marks_a_review_the_chain_restarted(
     restart: dict[str, object],
     usage: tuple[int, int],
 ) -> None:
-    """A review the Coding Plan rate-limited after steps is marked restarted; a handover before a step is not.
+    """A review Refuseless rate-limited after steps is marked restarted; a handover before a step is not.
 
-    Both reach the next link as the third attempt, and the Coding Plan's run keeps its Z.AI code.
+    Both reach the next link as the third attempt, and Refuseless's run keeps its provider code.
     """
     rate_limited = f'printf "%s\\n" {steps} {shlex.quote(RATE_LIMITED)}; exit 1'
     answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
-    zai = f'if [ "$ZHIPU_API_KEY" = zai-key ]; then {rate_limited}; else {answer}; fi'
-    launches = _fake_opencode(tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1', zai)
-    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', GO_GLM_ZEN)
+    refuseless = f'if [ "$REFUSELESS_API_KEY" = refuseless-key ]; then {rate_limited}; else {answer}; fi'
+    launches = _fake_opencode(tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1', refuseless)
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', GO_REFUSELESS_ZEN)
     monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
     run_pr_review_check.main()
     assert launches.read_text().splitlines() == [
         'opencode-go/deepseek-v4.1-flash go-key ',
-        'zai-coding-plan/glm-5.4  zai-key',
+        'refuseless/deepseek-v4.1-flash-fast  refuseless-key',
         'opencode/hy4-flash-free  ',
     ]
     *runs, span = exported
@@ -745,11 +745,11 @@ def test_review_span_marks_a_review_the_chain_restarted(
         'pr_review_checks.attempts': '3',
         **restart,
     }
-    # The Coding Plan's run keeps its steps and tokens, though the review's own come from the run that served.
+    # Refuseless's run keeps its steps and tokens, though the review's own come from the run that served.
     run_steps, run_tokens = usage
     assert _runs_of(span, runs) == [
         _run(OPENCODE_GO, 1, GO_LIMIT, steps=0, tokens=0),
-        _run(ZAI, 2, {**RATE_LIMIT, 'step_finish': bool(restart)}, steps=run_steps, tokens=run_tokens),
+        _run(REFUSELESS, 2, {**RATE_LIMIT, 'step_finish': bool(restart)}, steps=run_steps, tokens=run_tokens),
         _run(OPENCODE_ZEN_FREE, 3, {}, steps=1, tokens=5),
     ]
 
@@ -790,10 +790,10 @@ def test_go_provider_failure_restarts_the_review_on_the_next_link(
     )
     monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
     run_pr_review_check.main()
-    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model, ZAI.model]
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model, REFUSELESS.model]
     assert (
         f'opencode-go/deepseek-v4.1-flash failed the run with {kind}; '
-        'restarting the run on zai-coding-plan/glm-5.4 on the Coding Plan.'
+        'restarting the run on refuseless/deepseek-v4.1-flash-fast on Refuseless.'
     ) in capsys.readouterr().out.splitlines()
     *runs, span = exported
     attributes = _span_attributes(span)
@@ -802,7 +802,7 @@ def test_go_provider_failure_restarts_the_review_on_the_next_link(
     failure = {'error_type': kind, 'error_status': '200', 'step_finish': bool(restart)}
     assert _runs_of(span, runs) == [
         _run(OPENCODE_GO, 1, failure, steps=1 if restart else 0, tokens=21 if restart else 0),
-        _run(ZAI, 2, {}, steps=1, tokens=5),
+        _run(REFUSELESS, 2, {}, steps=1, tokens=5),
     ]
 
 
@@ -852,7 +852,7 @@ def _fake_vibe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str, resu
     script.chmod(0o755)
     monkeypatch.setenv('MISTRAL_API_KEY', 'mistral-key')
     monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
-    chain = [{'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY'}, {'model': ZAI.model, 'secret': 'ZAI_API_KEY'}]
+    chain = [{'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY'}, {'model': REFUSELESS.model, 'secret': 'REFUSELESS_API_KEY'}]
     monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', json.dumps(chain))
     return launches
 
@@ -967,14 +967,14 @@ def test_mistral_provider_failure_restarts_the_review_on_the_next_link(
     failed = vibe_failure(status, code)
     _fake_vibe(tmp_path, monkeypatch, _vibe_output([VIBE_READ], vibe_export(2, 'infrastructure_failure'), failed, 2))
     run_pr_review_check.main()
-    assert [line.split()[0] for line in launches.read_text().splitlines()] == [ZAI.model]
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [REFUSELESS.model]
     out, err = capfd.readouterr()
-    assert f'{MISTRAL.model} failed the run with {kind}; restarting the run on {ZAI.model} on {ZAI.plan}.' in out
+    assert f'{MISTRAL.model} failed the run with {kind}; restarting the run on {REFUSELESS.model} on {REFUSELESS.plan}.' in out
     assert VIBE_STDERR not in out + err
 
 
 @pytest.mark.parametrize(
-    ('go', 'zai', 'models'),
+    ('go', 'zen', 'models'),
     [
         pytest.param(
             f'printf "%s\\n" {shlex.quote(_step(10))} {shlex.quote(_provider_error("provider.content-filter"))}; exit 1',
@@ -985,10 +985,9 @@ def test_mistral_provider_failure_restarts_the_review_on_the_next_link(
         *(
             pytest.param(
                 f'printf "%s\\n" {shlex.quote(GO_REFUSAL)}; exit 1',
-                f'if [ "$ZHIPU_API_KEY" = zai-key ]; then printf "%s\\n" {shlex.quote(_step(10))} '
-                f'{shlex.quote(_provider_error(kind))}; exit 1; else exit 1; fi',
-                [OPENCODE_GO.model, ZAI.model],
-                id=f'coding-plan-{kind.removeprefix("provider.")}',
+                f'printf "%s\\n" {shlex.quote(_step(10))} {shlex.quote(_provider_error(kind))}; exit 1',
+                [OPENCODE_GO.model, OPENCODE_ZEN_FREE.model],
+                id=f'zen-{kind.removeprefix("provider.")}',
             )
             for kind in ['provider.transport', 'provider.quota']
         ),
@@ -996,15 +995,20 @@ def test_mistral_provider_failure_restarts_the_review_on_the_next_link(
 )
 @pytest.mark.usefixtures('exported')
 def test_other_provider_failures_still_fail_the_review(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, go: str, zai: str, models: list[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, go: str, zen: str, models: list[str]
 ) -> None:
-    """Only Go and Mistral links restart a review after a transport, internal, invalid-output or quota failure.
+    """Only Go, Mistral and Refuseless links restart a review after a transport, internal, invalid-output or quota failure.
 
-    Go's content filter, and a Coding Plan link's transport failure or quota spent after a step, fail the review even
-    with a link after it.
+    Go's content filter, and a Zen link's transport failure or quota spent after a step, fail the review even with a
+    link after it.
     """
-    launches = _fake_opencode(tmp_path, monkeypatch, go, zai)
-    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', GO_GLM_ZEN)
+    launches = _fake_opencode(tmp_path, monkeypatch, go, zen)
+    chain = [
+        {'model': OPENCODE_GO.model, 'secret': 'OPENCODE_API_KEY'},
+        {'model': OPENCODE_ZEN_FREE.model, 'secret': None},
+        {'model': REFUSELESS.model, 'secret': 'REFUSELESS_API_KEY'},
+    ]
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', json.dumps(chain))
     with pytest.raises(subprocess.CalledProcessError):
         run_pr_review_check.main()
     assert [line.split()[0] for line in launches.read_text().splitlines()] == models
@@ -1024,10 +1028,10 @@ def test_rejected_answer_restarts_the_review_on_the_next_link(
     launches = _fake_opencode(tmp_path, monkeypatch, f'printf "%s\\n" {shlex.quote(_step(10))}', answer)
     monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
     run_pr_review_check.main()
-    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model, ZAI.model]
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model, REFUSELESS.model]
     assert (
         'The review answer was rejected: OpenCode review did not stop normally, from opencode-go/deepseek-v4.1-flash; '
-        'restarting the run on zai-coding-plan/glm-5.4 on the Coding Plan.'
+        'restarting the run on refuseless/deepseek-v4.1-flash-fast on Refuseless.'
     ) in capsys.readouterr().out.splitlines()
     *runs, span = exported
     attributes = _span_attributes(span)
@@ -1035,7 +1039,7 @@ def test_rejected_answer_restarts_the_review_on_the_next_link(
     assert attributes['pr_review_checks.restarted'] is True
     assert _runs_of(span, runs) == [
         _run(OPENCODE_GO, 1, {'rejected': True}, steps=1, tokens=21),
-        _run(ZAI, 2, {}, steps=1, tokens=5),
+        _run(REFUSELESS, 2, {}, steps=1, tokens=5),
     ]
     assert [run.get('status') for run in runs] == [{'code': 2}, None]
 
@@ -1173,16 +1177,16 @@ def test_invalid_answer_without_a_corrected_one_restarts_the_review_on_the_next_
     run_pr_review_check.main()
     steps, tokens = usage
     go_runs = [OPENCODE_GO.model] * (2 if corrected else 1)
-    assert [line.split()[0] for line in launches.read_text().splitlines()] == [*go_runs, ZAI.model]
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [*go_runs, REFUSELESS.model]
     assert (
-        f'{reason}, from {OPENCODE_GO.model}; restarting the run on {ZAI.model} on {ZAI.plan}.'
+        f'{reason}, from {OPENCODE_GO.model}; restarting the run on {REFUSELESS.model} on {REFUSELESS.plan}.'
         in capsys.readouterr().out.splitlines()
     )
     *runs, span = exported
     assert _span_attributes(span)['pr_review_checks.restarted'] is True
     assert _runs_of(span, runs) == [
         _run(OPENCODE_GO, 1, failure, steps=steps, tokens=tokens),
-        _run(ZAI, 2, {}, steps=1, tokens=5),
+        _run(REFUSELESS, 2, {}, steps=1, tokens=5),
     ]
 
 
@@ -1237,7 +1241,7 @@ def test_last_links_invalid_answer_fails_the_review_without_a_correction_turn(
     monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
     with pytest.raises(AnswerInvalid):
         run_pr_review_check.main()
-    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model, ZAI.model]
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [OPENCODE_GO.model, REFUSELESS.model]
     *runs, span = exported
     attributes = _span_attributes(span)
     assert (attributes['pr_review_checks.outcome'], attributes['pr_review_checks.exception']) == (
@@ -1246,7 +1250,7 @@ def test_last_links_invalid_answer_fails_the_review_without_a_correction_turn(
     )
     assert _runs_of(span, runs) == [
         _run(OPENCODE_GO, 1, GO_LIMIT, steps=0, tokens=0),
-        _run(ZAI, 2, {}, steps=1, tokens=7),
+        _run(REFUSELESS, 2, {}, steps=1, tokens=7),
     ]
 
 
@@ -1455,7 +1459,6 @@ def test_only_a_repository_variable_picks_the_reviews_secrets() -> None:
     assert linked == {
         'OPENCODE_API_KEY',
         'OPENCODE_API_KEY_2',
-        'ZAI_API_KEY',
         'MISTRAL_API_KEY',
         'MISTRAL_API_KEY_2',
         'REFUSELESS_API_KEY',

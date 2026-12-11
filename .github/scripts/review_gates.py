@@ -451,7 +451,13 @@ def douwebot_approval(
         if marker and marker[2] == pull.head.sha:
             marked_ids.add(review.id)
             body = review.body[: marker.start()]
-            if (engine := marker[3]) in ('claude', 'opencode', 'opencode-zai', 'opencode-deepinfra'):
+            if (engine := marker[3]) in (
+                'claude',
+                'opencode',
+                'opencode-zai',
+                'opencode-deepinfra',
+                'opencode-refuseless',
+            ):
                 attributions = (REVIEW_ENGINES[engine], *EARLIER_REVIEW_ATTRIBUTIONS.get(engine, ()))
                 suffix = next((f'\n\n{text}' for text in attributions if body.endswith(f'\n\n{text}')), None)
                 if suffix:
