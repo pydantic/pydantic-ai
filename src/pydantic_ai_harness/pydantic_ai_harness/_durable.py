@@ -1,4 +1,6 @@
-"""Durable-execution helpers: carry a tool's `ModelRetry` out of a durable operation as data, and detect a durable run.
+"""Durable-execution helpers: carry a tool's `ModelRetry` out of a durable operation as data.
+
+To adapt to how a durable engine runs a capability's code, read `ctx.durability` instead.
 
 A capability routes a tool's I/O through a `durable_operation` so that durable execution records
 the result instead of repeating the I/O on recovery. What a durable operation records is what it

@@ -5424,7 +5424,7 @@ async def test_prefect_durability_is_active_inside_a_tool_task() -> None:
     Not a VCR test: `TestModel` calls the tool, with no provider exchange.
     """
     seen: list[tuple[bool, bool, str | None]] = []
-    agent = Agent(TestModel(), name='durability_in_tool_task', capabilities=[PrefectDurability()])
+    agent = Agent(TestModel(), name='durability_in_tool_task', deps_type=type(None), capabilities=[PrefectDurability()])
 
     @agent.tool
     async def read_durability(ctx: RunContext[None]) -> str:
