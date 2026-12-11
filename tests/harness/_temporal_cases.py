@@ -28,7 +28,7 @@ from pydantic_ai.durable_exec.temporal import TemporalDurability
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._contracts import CASES
-from ._durable_cases import PROMPT, build_case, observe_run, one_call_per_response
+from ._durable_cases import PROMPT, build_case, observe_run, streaming_one_call_per_response
 
 TASK_QUEUE = 'capability-cases'
 
@@ -112,7 +112,7 @@ def build_case_agent(
     calls = CASES[name].calls
     assert calls is not None
     return Agent(
-        one_call_per_response(calls.made, calls.model_profile),
+        streaming_one_call_per_response(calls.made, calls.model_profile),
         name=f'{name}_agent',
         deps_type=type(None),
         capabilities=[*capabilities, durability],

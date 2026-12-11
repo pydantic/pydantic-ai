@@ -9,10 +9,13 @@ from contextlib import contextmanager
 from threading import RLock, Thread
 from typing import IO
 
+from termflow.ansi.utils import visible_length
 from termflow.live import Rect, ScreenBuffer, render_diff
 from termflow.tui.layout import truncate
 
+from pydantic_ai_pax.config.input_bindings import KeyboardLabels
 from pydantic_ai_pax.ui.browser import open_browser
+from pydantic_ai_pax.ui.control_hints import ControlHints, scrolled_hint
 from pydantic_ai_pax.ui.prompt.prompt_selection import (
     LEFT,
     WHEEL_DOWN,
@@ -26,7 +29,7 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import (
 )
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, Render, TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text
-from pydantic_ai_pax.ui.prompt.transcript_view import SCROLLED_HINT, TranscriptView
+from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
 
@@ -51,7 +54,9 @@ FRAME_INTERVAL = 1 / 60
 """Writes repaint at most this often; the editor's refresh loop paints what is left."""
 MAX_HELD_OSC = 4096
 """An unterminated control longer than this is malformed and dropped, as the transcript does."""
-TRANSCRIPT_KEYS = frozenset({'pageup', 'pagedown', 'mouse'})
+_PAGE_UP = ControlHints(context='transcript').hint('page-up').keys
+_PAGE_DOWN = ControlHints(context='transcript').hint('page-down').keys
+TRANSCRIPT_KEYS = frozenset({*_PAGE_UP, *_PAGE_DOWN, 'mouse'})
 """Decoded keys that scroll the transcript or select painted text rather than act as widget input."""
 WHEEL_ROWS = 3
 
@@ -81,6 +86,7 @@ class PromptSurface(io.StringIO):
         clock: Callable[[], float] = time.monotonic,
         transcript: TranscriptBuffer | None = None,
         open_url: Callable[[str], object] = open_in_browser,
+        keyboard_labels: Callable[[], KeyboardLabels] = lambda: 'neutral',
     ) -> None:
         """Bind terminal IO and injectable geometry/time sources."""
         super().__init__()
@@ -88,6 +94,7 @@ class PromptSurface(io.StringIO):
         self.size = size
         self.clock = clock
         self.open_url = open_url
+        self.keyboard_labels = keyboard_labels
         self.transcript = transcript if transcript is not None else TranscriptBuffer()
         self.view = TranscriptView(self.transcript)
         self._lock = RLock()
@@ -126,7 +133,7 @@ class PromptSurface(io.StringIO):
         Read when the frame paints, since output before the next paint can change the rows.
         """
         self._hint_on_transcript = False
-        """Whether `SCROLLED_HINT` covers the last transcript row, as when no editor rule is pinned."""
+        """Whether the scroll hint covers the last transcript row, as when no editor rule is pinned."""
         self._select_pinned = False
         """Whether a drag or multi-click can also highlight and copy pinned rows, not only the transcript."""
         self._paint_scheduled = False
@@ -261,7 +268,7 @@ class PromptSurface(io.StringIO):
         as text, opens it here; the second click of a double-click selects instead.
         """
         if key != 'mouse':
-            self.scroll(self.page if key == 'pageup' else -self.page)
+            self.scroll(self.page if key in _PAGE_UP else -self.page)
             return None
         report = mouse_report(data)
         if report is None:
@@ -288,7 +295,7 @@ class PromptSurface(io.StringIO):
         return None
 
     def _selection_joins(self) -> tuple[bool, ...]:
-        """Pinned rows never wrap on, and neither does a row `SCROLLED_HINT` covers."""
+        """Pinned rows never wrap on, and neither does a row the scroll hint covers."""
         return self._joins[: self._transcript_rows - self._hint_on_transcript]
 
     def _url_at(self, cell: tuple[int, int]) -> str | None:
@@ -399,7 +406,9 @@ class PromptSurface(io.StringIO):
         for index, row in enumerate(rows):
             paint_row(frame.region(Rect(0, bottom + index, width, 1)), y=0, row=row, links=links)
         # A URL the hint covers part of is not opened.
-        self._hint_on_transcript = self.view.anchor is not None and _show_scrolled_hint(frame, top=bottom)
+        self._hint_on_transcript = self.view.anchor is not None and _show_scrolled_hint(
+            frame, top=bottom, keyboard=self.keyboard_labels()
+        )
         self._joins, self._transcript_rows = self.view.joins(), bottom
         self.selection.highlight(
             frame, rows=height if self._select_pinned else bottom, joins=self._selection_joins(), previous=self._frame
@@ -542,8 +551,8 @@ class PromptSurface(io.StringIO):
                 self.output.flush()
 
 
-def _show_scrolled_hint(frame: ScreenBuffer, *, top: int) -> bool:
-    """Paint `SCROLLED_HINT` at the right end of the editor's bottom rule; return whether it went on the transcript.
+def _show_scrolled_hint(frame: ScreenBuffer, *, top: int, keyboard: KeyboardLabels) -> bool:
+    """Paint the scroll hint at the right end of the editor's bottom rule; return whether it went on the transcript.
 
     That rule is the last pinned row made only of `─`, so the hint covers no text and stays put
     while the working title above the draft changes. Pinned rows without a rule, such as line input
@@ -551,6 +560,9 @@ def _show_scrolled_hint(frame: ScreenBuffer, *, top: int) -> bool:
     """
     rules = [y for y in range(top, frame.height) if frame.row_text(y) == '─' * frame.width]
     y = rules[-1] if rules else top - 1
-    hint = f'{theme.sgr(theme.MUTED)}\x1b[7m{SCROLLED_HINT[: frame.width]}\x1b[0m'
-    frame.region(Rect(0, y, frame.width, 1)).ansi(max(0, frame.width - len(SCROLLED_HINT)), 0, hint)
+    text = scrolled_hint(width=frame.width, keyboard=keyboard)
+    if not text:
+        return False
+    hint = f'{theme.sgr(theme.MUTED)}\x1b[7m{text}\x1b[0m'
+    frame.region(Rect(0, y, frame.width, 1)).ansi(max(0, frame.width - visible_length(text)), 0, hint)
     return y < top

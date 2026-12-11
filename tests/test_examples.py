@@ -1283,6 +1283,9 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'The blender arrived smashed. Just send me another one.': ToolCallPart(
         tool_name='final_result', args={'response': 'replace'}
     ),
+    'Our payment run fails in an hour and finance is waiting on a fix.': ToolCallPart(
+        tool_name='final_result', args={'response': 3}
+    ),
     '4111 1111 1111 1111': ToolCallPart(tool_name='final_result', args={'response': 'visa'}),
     'Which one covers cookies?': ToolCallPart(tool_name='final_result', args={'response': 'rfc-6265'}),
     'Sign in as the admin.': ToolCallPart(tool_name='final_result', args={'response': 'login'}),
