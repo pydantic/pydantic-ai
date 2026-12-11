@@ -9,6 +9,7 @@ import io
 from pathlib import Path
 
 import httpcore2
+import httpx
 import httpx2
 import pytest
 from anthropic import RateLimitError
@@ -311,19 +312,16 @@ def test_raw_transport_error_redacts_header_value() -> None:
 
 
 ECHO = "Illegal header value b'Bearer malformedVALUE9f3a2b'"
+BEDROCK_ECHO = HTTPClientError(error=ValueError(ECHO.replace('Illegal', 'Invalid')))
 
 
 @pytest.mark.parametrize(
     'provider, cause, message',
     [
         ('mistral', httpx2.LocalProtocolError(ECHO), transport_error_message(httpx2.LocalProtocolError(ECHO))),
-        ('cohere', httpx2.LocalProtocolError(ECHO), transport_error_message(httpx2.LocalProtocolError(ECHO))),
-        ('huggingface', httpx2.LocalProtocolError(ECHO), transport_error_message(httpx2.LocalProtocolError(ECHO))),
-        (
-            'bedrock',
-            HTTPClientError(error=ValueError(ECHO.replace('Illegal', 'Invalid'))),
-            str(HTTPClientError(error=ValueError(ECHO.replace('Illegal', 'Invalid')))),
-        ),
+        ('cohere', httpx.LocalProtocolError(ECHO), transport_error_message(httpx.LocalProtocolError(ECHO))),
+        ('huggingface', httpx.LocalProtocolError(ECHO), transport_error_message(httpx.LocalProtocolError(ECHO))),
+        ('bedrock', BEDROCK_ECHO, str(BEDROCK_ECHO)),
     ],
 )
 def test_connection_error_redacts_header_value_in_its_own_message(
